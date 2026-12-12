@@ -528,6 +528,7 @@ fn extract_zip_plan(
             let desired_target = safe_join_extract_path(dest_dir, entry.name(), options.flat)?;
             let (target, mut out) =
                 create_unique_extract_file(&desired_target).map_err(map_write_io_error)?;
+            crate::storage::try_preallocate_file(&out, entry.size());
             let was_renamed = target != desired_target;
             eof_flag.store(false, Ordering::Relaxed);
             match copy_cancellable_tracked(&mut entry, &mut out, &mut copy_buf, cancel) {

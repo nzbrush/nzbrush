@@ -957,6 +957,9 @@ fn extract_7z_plan(
                         return Err(sevenz_rust::Error::other(msg));
                     }
                 };
+                if entry.has_stream {
+                    crate::storage::try_preallocate_file(&out_file, entry.size());
+                }
                 let was_renamed = target != desired_target;
                 let mut out = Crc32Writer::new(
                     CancellableWriter::new(BufWriter::with_capacity(64 * 1024, out_file), cancel),

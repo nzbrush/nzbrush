@@ -230,6 +230,23 @@ pub(super) fn create_unique_extract_file_with_style(
     Ok((fallback, f))
 }
 
+/// Atomically move `src` (already extracted on the same filesystem) to `desired` without
+/// overwriting any existing file, applying the exact same collision suffix rules as
+/// [`create_unique_extract_file_with_style`].
+fn move_unique_extract_file_with_style(
+    src: &Path,
+    desired: &Path,
+    style: ExtractCollisionStyle,
+) -> std::io::Result<PathBuf> {
+    let (actual_dst, placeholder) = create_unique_extract_file_with_style(desired, style)?;
+    drop(placeholder);
+    if let Err(e) = std::fs::rename(src, &actual_dst) {
+        let _ = std::fs::remove_file(&actual_dst);
+        return Err(e);
+    }
+    Ok(actual_dst)
+}
+
 /// Supported self-contained archive formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,6 +258,17 @@ pub enum ArchiveFormat {
     Tar,
     TarGz,
     TarBz2,
+}
+
+impl ArchiveFormat {
+    pub(super) fn collision_style(self) -> ExtractCollisionStyle {
+        match self {
+            Self::Rar4 | Self::Rar5 => ExtractCollisionStyle::Parens,
+            Self::Zip | Self::SevenZ | Self::Tar | Self::TarGz | Self::TarBz2 => {
+                ExtractCollisionStyle::Underscore
+            }
+        }
+    }
 }
 
 /// Password candidate with provenance for diagnostics & redaction.
@@ -694,6 +722,53 @@ pub struct ExtractReport {
     pub source_volumes: Vec<PathBuf>,
     pub used_password_source: Option<String>,
     pub encrypted: bool,
+}
+
+impl ExtractReport {
+    /// Move all extracted files recorded in this report from an isolated parallel staging slot
+    /// directory `slot_dir` into `dest_dir` via same-filesystem `std::fs::rename`, preserving
+    /// relative paths, resolving filename collisions with this archive format's collision style,
+    /// and updating `extracted_files`, `corrupt_files`, and `collision_renames` in place.
+    pub fn relocate_from_slot_dir(&mut self, slot_dir: &Path, dest_dir: &Path) -> Result<()> {
+        let style = self.format.collision_style();
+        let mut remapped: std::collections::HashMap<PathBuf, PathBuf> =
+            std::collections::HashMap::with_capacity(self.extracted_files.len());
+        let mut merge_collisions = 0usize;
+
+        for ef in &mut self.extracted_files {
+            if !ef.is_file() {
+                return Err(NzbError::Storage(format!(
+                    "Extracted file disappeared during unpack: {}",
+                    ef.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".into())
+                )));
+            }
+            let rel = ef.strip_prefix(slot_dir).map_err(|_| {
+                NzbError::Archive(format!(
+                    "Extracted file '{}' is outside parallel staging slot '{}'",
+                    ef.display(),
+                    slot_dir.display()
+                ))
+            })?;
+            let desired_dst = dest_dir.join(rel);
+            let actual_dst = move_unique_extract_file_with_style(ef, &desired_dst, style)
+                .map_err(map_write_io_error)?;
+            if actual_dst != desired_dst {
+                merge_collisions += 1;
+            }
+            remapped.insert(ef.clone(), actual_dst.clone());
+            *ef = actual_dst;
+        }
+
+        for cf in &mut self.corrupt_files {
+            if let Some(new_path) = remapped.get(cf) {
+                *cf = new_path.clone();
+            }
+        }
+        self.collision_renames += merge_collisions;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]

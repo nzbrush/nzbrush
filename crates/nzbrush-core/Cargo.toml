@@ -34,6 +34,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
 # Unlocks sha2's inline-asm ARMv8 SHA-256 backend (runtime-detected via cpufeatures) for 7z
 # AES-256-SHA256 key derivation without pulling `.S` assembly onto Windows MSVC.

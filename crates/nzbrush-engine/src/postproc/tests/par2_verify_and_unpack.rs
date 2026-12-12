@@ -1278,3 +1278,283 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
         assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
     }
 }
+
+fn assert_no_parallel_slot_dirs_anywhere(root: &Path) {
+    if !root.exists() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("._nzbrush_par_set_"),
+                "leaked parallel unpack slot directory '{}' under '{}'",
+                name,
+                dir.display()
+            );
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_deterministically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nzb_files = ["ep01.zip", "ep02.zip", "ep03.zip", "ep04.zip", "ep05.zip"];
+    let (mut cfg, store, mut job) =
+        make_postproc_test_env(&tmp.path().join("par_zip_pack"), "Season.Pack", &nzb_files);
+    cfg.deobfuscate_final_filenames = false;
+    cfg.flat_unpack = false;
+
+    // Make ep01 significantly larger (>= 256 KiB, also exercising ZIP preallocation) so ep02..ep05
+    // finish faster on parallel workers while deterministic 0..N merge still gives ep01 `info.nfo`.
+    let mut expected_episodes: Vec<(String, Vec<u8>)> = Vec::new();
+    for (idx, zip_name) in nzb_files.iter().enumerate() {
+        let ep_num = idx + 1;
+        let ep_len: usize = if ep_num == 1 { 256 * 1024 } else { 8 * 1024 };
+        let ep_payload: Vec<u8> = (0usize..ep_len)
+            .map(|b| ((b.wrapping_mul(ep_num * 17 + 3)) & 0xFF) as u8)
+            .collect();
+        let ep_filename = format!("S01E0{ep_num}.mkv");
+        let nfo_bytes = format!("nfo-ep{ep_num}").into_bytes();
+        let sub_bytes = format!("sub-ep{ep_num}").into_bytes();
+        let zip_bytes = build_stored_zip_bytes(&[
+            (ep_filename.as_str(), ep_payload.as_slice()),
+            ("info.nfo", nfo_bytes.as_slice()),
+            ("Subs/en.srt", sub_bytes.as_slice()),
+        ]);
+        std::fs::write(job.work_dir.join(zip_name), zip_bytes).unwrap();
+        expected_episodes.push((ep_filename, ep_payload));
+    }
+    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+    let res = run_post_processing(
+        &cfg,
+        &store,
+        &mut job,
+        "alt.binaries.test",
+        1,
+        10,
+        300 * 1024,
+        None,
+        None,
+        None,
+        &NoopPar2Fetcher,
+        &FaultInjector::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+
+    match res {
+        PostProcResult::Completed { final_dir, .. } => {
+            assert_no_parallel_slot_dirs_anywhere(tmp.path());
+            for (ep_name, ep_bytes) in &expected_episodes {
+                assert_eq!(
+                    std::fs::read(final_dir.join(ep_name)).unwrap(),
+                    *ep_bytes,
+                    "mismatch for {ep_name}"
+                );
+            }
+            // Deterministic 0..N collision resolution matching sequential ZIP underscore style:
+            assert_eq!(std::fs::read(final_dir.join("info.nfo")).unwrap(), b"nfo-ep1");
+            assert_eq!(std::fs::read(final_dir.join("info_1.nfo")).unwrap(), b"nfo-ep2");
+            assert_eq!(std::fs::read(final_dir.join("info_2.nfo")).unwrap(), b"nfo-ep3");
+            assert_eq!(std::fs::read(final_dir.join("info_3.nfo")).unwrap(), b"nfo-ep4");
+            assert_eq!(std::fs::read(final_dir.join("info_4.nfo")).unwrap(), b"nfo-ep5");
+
+            assert_eq!(
+                std::fs::read(final_dir.join("Subs/en.srt")).unwrap(),
+                b"sub-ep1"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("Subs/en_1.srt")).unwrap(),
+                b"sub-ep2"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("Subs/en_2.srt")).unwrap(),
+                b"sub-ep3"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("Subs/en_3.srt")).unwrap(),
+                b"sub-ep4"
+            );
+            assert_eq!(
+                std::fs::read(final_dir.join("Subs/en_4.srt")).unwrap(),
+                b"sub-ep5"
+            );
+
+            let unpack_stage = job
+                .stage_log
+                .iter()
+                .find(|s| s.name == "Unpack")
+                .expect("Unpack stage log present");
+            let rename_entries = unpack_stage
+                .actions
+                .iter()
+                .filter(|a| a.as_str() == "Renamed 2 colliding archive member(s)")
+                .count();
+            assert_eq!(
+                rename_entries, 4,
+                "expected 4 collision-rename stage entries (ep02..ep05), got {:?}",
+                unpack_stage.actions
+            );
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. 4 independent RAR5 archives with colliding `release.nfo` use RAR `{stem}({i}){ext}` style
+    //    and preallocate `>= 64 KiB` episode payloads cleanly.
+    {
+        let nzb_files = ["S01E01.rar", "S01E02.rar", "S01E03.rar", "S01E04.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join("par_rar_ok"), "Rar.Season", &nzb_files);
+        cfg.deobfuscate_final_filenames = false;
+
+        for (idx, rar_name) in nzb_files.iter().enumerate() {
+            let ep = idx + 1;
+            let len: usize = if ep == 1 { 128 * 1024 } else { 72 * 1024 };
+            let data: Vec<u8> = (0usize..len)
+                .map(|i| ((i.wrapping_mul(ep * 29 + 7)) & 0xFF) as u8)
+                .collect();
+            let member = format!("S01E0{ep}.bin");
+            let nfo = format!("rar-ep{ep}").into_bytes();
+            create_rar5_volumes(
+                &[
+                    (member.as_str(), data.as_slice()),
+                    ("release.nfo", nfo.as_slice()),
+                ],
+                &job.work_dir,
+                &[(*rar_name).to_string()],
+                false,
+                None,
+            )
+            .unwrap();
+        }
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            8,
+            400 * 1024,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+        match res {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_no_parallel_slot_dirs_anywhere(tmp.path());
+                assert_eq!(
+                    std::fs::read(final_dir.join("release.nfo")).unwrap(),
+                    b"rar-ep1"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("release(1).nfo")).unwrap(),
+                    b"rar-ep2"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("release(2).nfo")).unwrap(),
+                    b"rar-ep3"
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("release(3).nfo")).unwrap(),
+                    b"rar-ep4"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    // 2. WrongPassword on one archive in a 4-archive pack pauses/fails cleanly (NEVER Cancelled)
+    //    and removes `_UNPACK_` along with all `._nzbrush_par_set_*` directories.
+    for policy in [EncryptedArchivePolicy::Pause, EncryptedArchivePolicy::Abort] {
+        let tag = format!("par_rar_pw_{policy:?}");
+        let nzb_files = ["S01E01.rar", "S01E02.rar", "S01E03.rar", "S01E04.rar"];
+        let (mut cfg, store, mut job) =
+            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
+        cfg.pause_on_pwrar = policy;
+        job.password = Some("wrong_pw".into());
+        store.update_job(&job).unwrap();
+
+        for (idx, rar_name) in nzb_files.iter().enumerate() {
+            let ep = idx + 1;
+            let payload = vec![ep as u8; if ep == 1 { 192 * 1024 } else { 16 * 1024 }];
+            let member = format!("ep{ep}.bin");
+            let pw = if ep == 3 { Some("actual_secret") } else { None };
+            create_rar5_volumes(
+                &[(member.as_str(), payload.as_slice())],
+                &job.work_dir,
+                &[(*rar_name).to_string()],
+                false,
+                pw,
+            )
+            .unwrap();
+        }
+        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+
+        let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let res = run_post_processing(
+            &cfg,
+            &store,
+            &mut job,
+            "alt.binaries.test",
+            1,
+            8,
+            256 * 1024,
+            None,
+            None,
+            None,
+            &NoopPar2Fetcher,
+            &FaultInjector::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("WrongPassword must not return Err(NzbError::Cancelled)");
+
+        match (policy, res) {
+            (EncryptedArchivePolicy::Pause, PostProcResult::Paused { reason, .. }) => {
+                assert!(
+                    reason.contains("Unpacking failed"),
+                    "unexpected pause reason: {reason}"
+                );
+            }
+            (EncryptedArchivePolicy::Abort, PostProcResult::Failed { reason, .. }) => {
+                assert!(
+                    reason.contains("Unpacking failed"),
+                    "unexpected fail reason: {reason}"
+                );
+            }
+            (pol, other) => panic!("unexpected outcome for {pol:?}: {other:?}"),
+        }
+        assert!(
+            !unpack_staging.exists(),
+            "unpack_staging should be removed on WrongPassword: {}",
+            unpack_staging.display()
+        );
+        assert_no_parallel_slot_dirs_anywhere(&job.work_dir);
+    }
+}

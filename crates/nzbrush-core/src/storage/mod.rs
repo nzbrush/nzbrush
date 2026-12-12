@@ -1,9 +1,11 @@
 mod pool;
+mod prealloc;
 mod range_set;
 
 #[cfg(test)]
 use pool::{ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL, ARTICLE_BUF_POOL_MAX_COUNT};
 pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
+pub use prealloc::try_preallocate_file;
 pub use range_set::{ByteRange, RangeSet};
 
 use crate::error::{NzbError, Result};
@@ -111,6 +113,9 @@ pub struct FileAssembler {
     declared_file_crc32: Option<u32>,
     /// Persistent open file handle (opened lazily without truncating existing data).
     open_file: Option<File>,
+    /// Largest target size already passed to `try_preallocate_file` on `open_file` (avoids retrying
+    /// unsupported-FS preallocation syscalls on every segment flush).
+    preallocated_size: u64,
     /// Buffered chunks awaiting flush: offset -> data bytes.
     pending_cache: BTreeMap<u64, Vec<u8>>,
     cached_bytes: usize,
@@ -151,6 +156,7 @@ impl FileAssembler {
             has_unverified_part_crc: false,
             declared_file_crc32: None,
             open_file: None,
+            preallocated_size: 0,
             pending_cache: BTreeMap::new(),
             cached_bytes: 0,
             written_ranges: RangeSet::new(),
@@ -583,6 +589,15 @@ impl FileAssembler {
                 .open(&self.path)
                 .map_err(map_disk_err)?;
             self.open_file = Some(file);
+        }
+        if let (Some(file), Some(target)) = (
+            self.open_file.as_ref(),
+            self.authoritative_size.or(self.total_size),
+        ) {
+            if target > self.preallocated_size {
+                try_preallocate_file(file, target);
+                self.preallocated_size = target;
+            }
         }
         Ok(self.open_file.as_mut().unwrap())
     }

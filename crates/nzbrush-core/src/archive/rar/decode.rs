@@ -315,6 +315,9 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
         || -> std::result::Result<CrcCountingWriter<'_, BufWriter<File>>, RarDecodeFailure> {
             let f = File::create(target)
                 .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
+            if !spec.unp_unknown {
+                crate::storage::try_preallocate_file(&f, spec.unpacked_size);
+            }
             Ok(CrcCountingWriter::new(
                 BufWriter::with_capacity(64 * 1024, f),
                 enable_blake2sp,

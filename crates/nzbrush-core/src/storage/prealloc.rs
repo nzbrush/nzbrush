@@ -1,0 +1,74 @@
+use std::fs::File;
+
+const MIN_PREALLOC_BYTES: u64 = 64 * 1024;
+const MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Best-effort physical extent preallocation hint (`[0, size)`) that **never** changes the
+/// file's logical EOF (`st_size` / `File::metadata().len()`).
+///
+/// - Skips files smaller than 64 KiB (e.g. `.nfo`, `.sfv`) and sizes above 64 GiB (protecting
+///   against bogus/corrupted archive or yEnc headers).
+/// - On Linux: uses `fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, size)`.
+/// - On macOS: uses `fcntl(fd, F_PREALLOCATE, &mut fstore_t)` with contiguous preference and
+///   non-contiguous fallback (`APFS` / `HFS+` keep `st_size` unchanged).
+/// - Ignores unsupported-filesystem (`EOPNOTSUPP`, `ENOSYS`, `EINVAL`) or space (`ENOSPC`)
+///   errors so downstream `write_all` + `StorageFaultProbe` handling remains authoritative.
+pub fn try_preallocate_file(file: &File, size: u64) -> bool {
+    if !(MIN_PREALLOC_BYTES..=MAX_PREALLOC_BYTES).contains(&size) {
+        return false;
+    }
+    try_preallocate_file_os(file, size)
+}
+
+#[cfg(target_os = "linux")]
+fn try_preallocate_file_os(file: &File, size: u64) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(len) = libc::off_t::try_from(size) else {
+        return false;
+    };
+    // SAFETY: `file` owns a live open descriptor for the duration of the call, and
+    // `FALLOC_FL_KEEP_SIZE` reserves physical extents without mutating logical `st_size`.
+    unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len) == 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn try_preallocate_file_os(file: &File, size: u64) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // `F_PEOFPOSMODE` allocates relative to current physical EOF; subtract any preexisting file
+    // length so resuming a partial file never over-allocates beyond `size`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let cur_len = if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_size > 0 {
+        st.st_size as u64
+    } else {
+        0
+    };
+    if cur_len >= size {
+        return true;
+    }
+    let Ok(len) = libc::off_t::try_from(size - cur_len) else {
+        return false;
+    };
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: len,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: `fd` is a valid open file descriptor and `&mut store` points to an initialized
+    // `libc::fstore_t` for `F_PREALLOCATE`, which reserves physical blocks while preserving `st_size`.
+    if unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) } != -1 {
+        return true;
+    }
+    store.fst_flags = libc::F_ALLOCATEALL;
+    store.fst_bytesalloc = 0;
+    unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) != -1 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn try_preallocate_file_os(_file: &File, _size: u64) -> bool {
+    false
+}

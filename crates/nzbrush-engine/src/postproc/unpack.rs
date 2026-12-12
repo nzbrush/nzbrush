@@ -33,6 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "parallel_unpack.rs"]
+mod parallel_unpack;
+
 /// Summarize password candidate sources WITHOUT ever logging plaintext passwords.
 fn summarize_password_sources(passwords: &[PasswordCandidate]) -> String {
     if passwords.is_empty() {
@@ -234,6 +237,377 @@ pub(super) struct UnpackStageOutput {
 pub(super) enum UnpackStageOutcome {
     Continue(UnpackStageOutput),
     Finish(PostProcResult),
+}
+
+struct OuterUnpackFoldCtx<'a> {
+    pub cfg: &'a Config,
+    pub store: &'a Arc<StateStore>,
+    pub job: &'a mut JobRecord,
+    pub primary_group: &'a str,
+    pub passwords: &'a [PasswordCandidate],
+    pub pw_sources: &'a str,
+    pub faults: &'a FaultInjector,
+    pub cancel: &'a Arc<AtomicBool>,
+    pub unpack_staging: &'a Path,
+    pub outer_rar_recovery_attempted: &'a mut bool,
+    pub stages: &'a mut Vec<StageLogEntry>,
+    pub unpack_actions: &'a mut Vec<String>,
+    pub partial_broken_reasons: &'a mut Vec<String>,
+    pub partial_broken_pp_status: &'a mut i32,
+    pub broken_output_files: &'a mut HashSet<PathBuf>,
+    pub rar_repaired_paths: &'a mut HashSet<PathBuf>,
+    pub script_ctx: &'a mut PostProcScriptContext,
+    pub extracted_any: &'a mut bool,
+    pub expected_extracted_files: &'a mut Vec<PathBuf>,
+    pub archive_source_files: &'a mut HashSet<PathBuf>,
+}
+
+async fn apply_outer_extract_outcome(
+    ctx: &mut OuterUnpackFoldCtx<'_>,
+    arch_name: &str,
+    arch_fmt: Option<ArchiveFormat>,
+    extract_elapsed_ms: u64,
+    outcome: ExtractOutcome,
+) -> Result<Option<PostProcResult>> {
+    let arch_fmt_label = archive_format_label(arch_fmt);
+    match outcome {
+        ExtractOutcome::Success(rep) => {
+            for ef in &rep.extracted_files {
+                if !ef.is_file() {
+                    return Err(NzbError::Storage(format!(
+                        "Extracted file disappeared during unpack: {}",
+                        ef.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "unknown".into())
+                    )));
+                }
+            }
+            *ctx.extracted_any = true;
+            ctx.expected_extracted_files
+                .extend(rep.extracted_files.iter().cloned());
+            record_extract_password_meta(
+                &rep,
+                ctx.passwords,
+                ctx.job.password.as_deref(),
+                ctx.script_ctx,
+            );
+            for src in &rep.source_volumes {
+                ctx.archive_source_files.insert(src.clone());
+            }
+            let extracted_bytes: u64 = rep
+                .extracted_files
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            let nested_archives =
+                find_archive_entrypoints_with_passwords(&rep.extracted_files, ctx.passwords).len();
+            tracing::info!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                format = archive_format_label(Some(rep.format)),
+                archive = %arch_name,
+                volumes = rep.source_volumes.len(),
+                extracted_files = rep.extracted_files.len(),
+                extracted_bytes,
+                nested_archives,
+                collision_renames = rep.collision_renames,
+                encrypted = rep.encrypted,
+                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
+                elapsed_ms = extract_elapsed_ms,
+                "Archive extracted"
+            );
+            ctx.unpack_actions.push(format!(
+                "Unpacked {:?}: {} file(s) (pw_source={:?})",
+                rep.format,
+                rep.extracted_files.len(),
+                rep.used_password_source
+            ));
+            if rep.collision_renames > 0 {
+                ctx.unpack_actions.push(format!(
+                    "Renamed {} colliding archive member(s)",
+                    rep.collision_renames
+                ));
+            }
+            Ok(None)
+        }
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            for ef in &report.extracted_files {
+                if !ef.is_file() {
+                    return Err(NzbError::Storage(format!(
+                        "Extracted file disappeared during partial unpack: {}",
+                        ef.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "unknown".into())
+                    )));
+                }
+            }
+            *ctx.extracted_any = true;
+            ctx.expected_extracted_files
+                .extend(report.extracted_files.iter().cloned());
+            record_extract_password_meta(
+                &report,
+                ctx.passwords,
+                ctx.job.password.as_deref(),
+                ctx.script_ctx,
+            );
+            for src in &report.source_volumes {
+                ctx.archive_source_files.insert(src.clone());
+            }
+            for cf in &report.corrupt_files {
+                ctx.broken_output_files.insert(cf.clone());
+            }
+            let clean_reason = sanitize_error_paths_for_config(&reason, ctx.cfg);
+            tracing::warn!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                format = archive_format_label(Some(report.format)),
+                archive = %arch_name,
+                error = %clean_reason,
+                encrypted_policy = ?ctx.cfg.pause_on_pwrar,
+                keep_broken_archives = ctx.cfg.keep_broken_archives,
+                retained_files = report.extracted_files.len(),
+                broken_files = report.corrupt_files.len(),
+                elapsed_ms = extract_elapsed_ms,
+                "Archive extraction partially failed (keep_broken_archives)"
+            );
+            let warn_msg = format!(
+                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
+                report.extracted_files.len(),
+                report.corrupt_files.len()
+            );
+            ctx.partial_broken_reasons.push(clean_reason);
+            *ctx.partial_broken_pp_status |= 2;
+            ctx.unpack_actions.push(warn_msg.clone());
+            if report.collision_renames > 0 {
+                ctx.unpack_actions.push(format!(
+                    "Renamed {} colliding archive member(s)",
+                    report.collision_renames
+                ));
+            }
+            let _ = ctx.store.record_warning("WARNING", &warn_msg);
+            Ok(None)
+        }
+        ExtractOutcome::WrongPassword { .. } => {
+            let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+            ctx.script_ctx.encrypted = true;
+            tracing::warn!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                format = arch_fmt_label,
+                archive = %arch_name,
+                error = "wrong_or_missing_password",
+                candidates_tried = ctx.passwords.len(),
+                password_sources = %ctx.pw_sources,
+                encrypted_policy = ?ctx.cfg.pause_on_pwrar,
+                keep_broken_archives = ctx.cfg.keep_broken_archives,
+                retained_files = 0usize,
+                broken_files = 0usize,
+                elapsed_ms = extract_elapsed_ms,
+                "Archive extraction failed: password required or rejected"
+            );
+            let msg = if ctx.passwords.is_empty() {
+                "Unpacking failed, archive requires a password".to_string()
+            } else {
+                let sources: Vec<&str> = ctx.passwords.iter().map(|c| c.source.as_str()).collect();
+                format!(
+                    "Unpacking failed: decryption or integrity check failed (tried password sources: {})",
+                    sources.join(", ")
+                )
+            };
+            ctx.unpack_actions.push(msg.clone());
+            ctx.stages.push(StageLogEntry {
+                name: "Unpack".into(),
+                actions: std::mem::take(ctx.unpack_actions),
+            });
+            match ctx.cfg.pause_on_pwrar {
+                EncryptedArchivePolicy::Pause => Ok(Some(PostProcResult::Paused {
+                    reason: msg,
+                    stages: std::mem::take(ctx.stages),
+                })),
+                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
+                    ctx.job.fail_message = msg.clone();
+                    let script_log = maybe_run_pp_script(
+                        ctx.cfg,
+                        ctx.job,
+                        &ctx.job.work_dir,
+                        2,
+                        false,
+                        &[],
+                        ctx.primary_group,
+                        ctx.script_ctx,
+                        ctx.faults,
+                    )
+                    .await;
+                    Ok(Some(PostProcResult::Failed {
+                        reason: msg,
+                        stages: std::mem::take(ctx.stages),
+                        script_log,
+                    }))
+                }
+            }
+        }
+        ExtractOutcome::Corrupt(err) => {
+            let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+            let msg = sanitize_error_paths_for_config(&format!("Unpack failed: {err}"), ctx.cfg);
+            tracing::error!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                format = arch_fmt_label,
+                archive = %arch_name,
+                error = %msg,
+                encrypted_policy = ?ctx.cfg.pause_on_pwrar,
+                keep_broken_archives = ctx.cfg.keep_broken_archives,
+                retained_files = 0usize,
+                broken_files = 0usize,
+                elapsed_ms = extract_elapsed_ms,
+                "Archive extraction failed"
+            );
+            ctx.unpack_actions.push(msg.clone());
+            ctx.stages.push(StageLogEntry {
+                name: "Unpack".into(),
+                actions: std::mem::take(ctx.unpack_actions),
+            });
+            ctx.job.fail_message = msg.clone();
+            let script_log = maybe_run_pp_script(
+                ctx.cfg,
+                ctx.job,
+                &ctx.job.work_dir,
+                2,
+                false,
+                &[],
+                ctx.primary_group,
+                ctx.script_ctx,
+                ctx.faults,
+            )
+            .await;
+            Ok(Some(PostProcResult::Failed {
+                reason: msg,
+                stages: std::mem::take(ctx.stages),
+                script_log,
+            }))
+        }
+    }
+}
+
+async fn unpack_outer_archives_sequential(
+    first_archives: &[PathBuf],
+    work_files: &mut Vec<PathBuf>,
+    ctx: &mut OuterUnpackFoldCtx<'_>,
+) -> Result<Option<PostProcResult>> {
+    let extract_opts = ExtractOptions {
+        flat: ctx.cfg.flat_unpack,
+        keep_broken: ctx.cfg.keep_broken_archives,
+    };
+    for arch in first_archives {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+            return Err(NzbError::Cancelled);
+        }
+        let arch_fmt = detect_archive_format(arch);
+        let arch_name = arch
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| arch.display().to_string());
+        let is_rar = matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
+        let extract_start = Instant::now();
+        let mut outcome = match run_extract_in_blocking(
+            arch,
+            work_files,
+            ctx.unpack_staging,
+            extract_opts,
+            ctx.passwords,
+            ctx.cancel,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(NzbError::Cancelled) => {
+                let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+                return Err(NzbError::Cancelled);
+            }
+            Err(e) => return Err(e),
+        };
+
+        // On RAR corruption or partial extraction, attempt RAR Recovery Record / `.rev` repair once
+        // before failing or settling for partial output.
+        if is_rar
+            && !*ctx.outer_rar_recovery_attempted
+            && matches!(
+                outcome,
+                ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
+            )
+        {
+            *ctx.outer_rar_recovery_attempted = true;
+            let rar_cands = collect_rar_candidates(work_files);
+            tracing::info!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                trigger = "corrupt_extract_retry",
+                archive = %arch_name,
+                rar_candidates = rar_cands.len(),
+                "Attempting RAR .rev/RR recovery after corrupt extraction"
+            );
+            if ctx.job.status != JobStatus::Repairing {
+                ctx.job.status = JobStatus::Repairing;
+                let _ = ctx.store.update_job_progress(ctx.job);
+            }
+            let rrep =
+                match run_rar_recovery_in_dir(&ctx.job.work_dir, rar_cands, ctx.cancel).await {
+                    Ok(r) => r,
+                    Err(NzbError::Cancelled) => {
+                        let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+                        return Err(NzbError::Cancelled);
+                    }
+                    Err(e) => return Err(e),
+                };
+            if ctx.job.status != JobStatus::Unpacking {
+                ctx.job.status = JobStatus::Unpacking;
+                let _ = ctx.store.update_job_progress(ctx.job);
+            }
+            if rrep.did_repair() {
+                record_rar_repaired_paths(&ctx.job.work_dir, &rrep, ctx.rar_repaired_paths);
+                if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
+                    for f in &report.extracted_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                let sanitized: Vec<String> = rrep
+                    .actions
+                    .iter()
+                    .map(|a| sanitize_error_paths_for_config(a, ctx.cfg))
+                    .collect();
+                ctx.unpack_actions.extend(sanitized.iter().cloned());
+                append_repair_stage_actions(ctx.stages, sanitized);
+                *work_files = list_non_meta_files(&ctx.job.work_dir)?;
+                outcome = match run_extract_in_blocking(
+                    arch,
+                    work_files,
+                    ctx.unpack_staging,
+                    extract_opts,
+                    ctx.passwords,
+                    ctx.cancel,
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(NzbError::Cancelled) => {
+                        let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+                        return Err(NzbError::Cancelled);
+                    }
+                    Err(e) => return Err(e),
+                };
+            }
+        }
+
+        let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
+        if let Some(finish) =
+            apply_outer_extract_outcome(ctx, &arch_name, arch_fmt, extract_elapsed_ms, outcome)
+                .await?
+        {
+            return Ok(Some(finish));
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,336 +883,48 @@ pub(super) async fn run_unpack_stage(
                     "Archive sets discovered for unpack"
                 );
                 std::fs::create_dir_all(&unpack_staging)?;
-                for arch in first_archives {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = std::fs::remove_dir_all(&unpack_staging);
-                        return Err(NzbError::Cancelled);
-                    }
-                    let arch_fmt = detect_archive_format(&arch);
-                    let arch_fmt_label = archive_format_label(arch_fmt);
-                    let arch_name = arch
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| arch.display().to_string());
-                    let is_rar =
-                        matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
-                    let extract_opts = ExtractOptions {
-                        flat: cfg.flat_unpack,
-                        keep_broken: cfg.keep_broken_archives,
-                    };
-                    let extract_start = Instant::now();
-                    let mut outcome = match run_extract_in_blocking(
-                        &arch,
-                        &work_files,
-                        &unpack_staging,
-                        extract_opts,
-                        &passwords,
-                        cancel,
+                let concurrency =
+                    parallel_unpack::parallel_concurrency_for(first_archives.len());
+                let mut fold_ctx = OuterUnpackFoldCtx {
+                    cfg,
+                    store,
+                    job,
+                    primary_group,
+                    passwords: &passwords,
+                    pw_sources: &pw_sources,
+                    faults,
+                    cancel,
+                    unpack_staging: &unpack_staging,
+                    outer_rar_recovery_attempted,
+                    stages,
+                    unpack_actions: &mut unpack_actions,
+                    partial_broken_reasons,
+                    partial_broken_pp_status,
+                    broken_output_files,
+                    rar_repaired_paths,
+                    script_ctx,
+                    extracted_any: &mut extracted_any,
+                    expected_extracted_files: &mut expected_extracted_files,
+                    archive_source_files: &mut archive_source_files,
+                };
+                let finish_opt = if concurrency >= 2 {
+                    parallel_unpack::unpack_outer_archives_parallel(
+                        &first_archives,
+                        &mut work_files,
+                        concurrency,
+                        &mut fold_ctx,
                     )
-                    .await
-                    {
-                        Ok(o) => o,
-                        Err(NzbError::Cancelled) => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            return Err(NzbError::Cancelled);
-                        }
-                        Err(e) => return Err(e),
-                    };
-
-                    // On RAR corruption or partial extraction, attempt RAR Recovery Record / `.rev` repair once
-                    // before failing or settling for partial output.
-                    if is_rar
-                        && !*outer_rar_recovery_attempted
-                        && matches!(
-                            outcome,
-                            ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
-                        )
-                    {
-                        *outer_rar_recovery_attempted = true;
-                        let rar_cands = collect_rar_candidates(&work_files);
-                        tracing::info!(
-                            component = "unpack",
-                            nzo_id = %job.nzo_id,
-                            trigger = "corrupt_extract_retry",
-                            archive = %arch_name,
-                            rar_candidates = rar_cands.len(),
-                            "Attempting RAR .rev/RR recovery after corrupt extraction"
-                        );
-                        if job.status != JobStatus::Repairing {
-                            job.status = JobStatus::Repairing;
-                            let _ = store.update_job_progress(job);
-                        }
-                        let rrep =
-                            match run_rar_recovery_in_dir(&job.work_dir, rar_cands, cancel).await {
-                                Ok(r) => r,
-                                Err(NzbError::Cancelled) => {
-                                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                                    return Err(NzbError::Cancelled);
-                                }
-                                Err(e) => return Err(e),
-                            };
-                        if job.status != JobStatus::Unpacking {
-                            job.status = JobStatus::Unpacking;
-                            let _ = store.update_job_progress(job);
-                        }
-                        if rrep.did_repair() {
-                            record_rar_repaired_paths(&job.work_dir, &rrep, rar_repaired_paths);
-                            if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
-                                for f in &report.extracted_files {
-                                    let _ = std::fs::remove_file(f);
-                                }
-                            }
-                            let sanitized: Vec<String> = rrep
-                                .actions
-                                .iter()
-                                .map(|a| sanitize_error_paths_for_config(a, cfg))
-                                .collect();
-                            unpack_actions.extend(sanitized.iter().cloned());
-                            append_repair_stage_actions(stages, sanitized);
-                            work_files = list_non_meta_files(&job.work_dir)?;
-                            outcome = match run_extract_in_blocking(
-                                &arch,
-                                &work_files,
-                                &unpack_staging,
-                                extract_opts,
-                                &passwords,
-                                cancel,
-                            )
-                            .await
-                            {
-                                Ok(o) => o,
-                                Err(NzbError::Cancelled) => {
-                                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                                    return Err(NzbError::Cancelled);
-                                }
-                                Err(e) => return Err(e),
-                            };
-                        }
-                    }
-
-                    let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
-                    match outcome {
-                        ExtractOutcome::Success(rep) => {
-                            for ef in &rep.extracted_files {
-                                if !ef.is_file() {
-                                    return Err(NzbError::Storage(format!(
-                                        "Extracted file disappeared during unpack: {}",
-                                        ef.file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "unknown".into())
-                                    )));
-                                }
-                            }
-                            extracted_any = true;
-                            expected_extracted_files.extend(rep.extracted_files.iter().cloned());
-                            record_extract_password_meta(
-                                &rep,
-                                &passwords,
-                                job.password.as_deref(),
-                                script_ctx,
-                            );
-                            for src in &rep.source_volumes {
-                                archive_source_files.insert(src.clone());
-                            }
-                            let extracted_bytes: u64 = rep
-                                .extracted_files
-                                .iter()
-                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                                .sum();
-                            let nested_archives = find_archive_entrypoints_with_passwords(
-                                &rep.extracted_files,
-                                &passwords,
-                            )
-                            .len();
-                            tracing::info!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                format = archive_format_label(Some(rep.format)),
-                                archive = %arch_name,
-                                volumes = rep.source_volumes.len(),
-                                extracted_files = rep.extracted_files.len(),
-                                extracted_bytes,
-                                nested_archives,
-                                collision_renames = rep.collision_renames,
-                                encrypted = rep.encrypted,
-                                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
-                                elapsed_ms = extract_elapsed_ms,
-                                "Archive extracted"
-                            );
-                            unpack_actions.push(format!(
-                                "Unpacked {:?}: {} file(s) (pw_source={:?})",
-                                rep.format,
-                                rep.extracted_files.len(),
-                                rep.used_password_source
-                            ));
-                            if rep.collision_renames > 0 {
-                                unpack_actions.push(format!(
-                                    "Renamed {} colliding archive member(s)",
-                                    rep.collision_renames
-                                ));
-                            }
-                        }
-                        ExtractOutcome::PartialCorrupt { report, reason } => {
-                            for ef in &report.extracted_files {
-                                if !ef.is_file() {
-                                    return Err(NzbError::Storage(format!(
-                                        "Extracted file disappeared during partial unpack: {}",
-                                        ef.file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "unknown".into())
-                                    )));
-                                }
-                            }
-                            extracted_any = true;
-                            expected_extracted_files.extend(report.extracted_files.iter().cloned());
-                            record_extract_password_meta(
-                                &report,
-                                &passwords,
-                                job.password.as_deref(),
-                                script_ctx,
-                            );
-                            for src in &report.source_volumes {
-                                archive_source_files.insert(src.clone());
-                            }
-                            for cf in &report.corrupt_files {
-                                broken_output_files.insert(cf.clone());
-                            }
-                            let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
-                            tracing::warn!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                format = archive_format_label(Some(report.format)),
-                                archive = %arch_name,
-                                error = %clean_reason,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = report.extracted_files.len(),
-                                broken_files = report.corrupt_files.len(),
-                                elapsed_ms = extract_elapsed_ms,
-                                "Archive extraction partially failed (keep_broken_archives)"
-                            );
-                            let warn_msg = format!(
-                                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
-                                report.extracted_files.len(),
-                                report.corrupt_files.len()
-                            );
-                            partial_broken_reasons.push(clean_reason);
-                            *partial_broken_pp_status |= 2;
-                            unpack_actions.push(warn_msg.clone());
-                            if report.collision_renames > 0 {
-                                unpack_actions.push(format!(
-                                    "Renamed {} colliding archive member(s)",
-                                    report.collision_renames
-                                ));
-                            }
-                            let _ = store.record_warning("WARNING", &warn_msg);
-                        }
-                        ExtractOutcome::WrongPassword { .. } => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            script_ctx.encrypted = true;
-                            tracing::warn!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                format = arch_fmt_label,
-                                archive = %arch_name,
-                                error = "wrong_or_missing_password",
-                                candidates_tried = passwords.len(),
-                                password_sources = %pw_sources,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = 0usize,
-                                broken_files = 0usize,
-                                elapsed_ms = extract_elapsed_ms,
-                                "Archive extraction failed: password required or rejected"
-                            );
-                            let msg = if passwords.is_empty() {
-                                "Unpacking failed, archive requires a password".to_string()
-                            } else {
-                                let sources: Vec<&str> =
-                                    passwords.iter().map(|c| c.source.as_str()).collect();
-                                format!(
-                                    "Unpacking failed: decryption or integrity check failed (tried password sources: {})",
-                                    sources.join(", ")
-                                )
-                            };
-                            unpack_actions.push(msg.clone());
-                            stages.push(StageLogEntry {
-                                name: "Unpack".into(),
-                                actions: unpack_actions,
-                            });
-                            return match cfg.pause_on_pwrar {
-                                EncryptedArchivePolicy::Pause => {
-                                    Ok(UnpackStageOutcome::Finish(PostProcResult::Paused {
-                                        reason: msg,
-                                        stages: std::mem::take(stages),
-                                    }))
-                                }
-                                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
-                                    job.fail_message = msg.clone();
-                                    let script_log = maybe_run_pp_script(
-                                        cfg,
-                                        job,
-                                        &job.work_dir,
-                                        2,
-                                        false,
-                                        &[],
-                                        primary_group,
-                                        script_ctx,
-                                        faults,
-                                    )
-                                    .await;
-                                    Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                                        reason: msg,
-                                        stages: std::mem::take(stages),
-                                        script_log,
-                                    }))
-                                }
-                            };
-                        }
-                        ExtractOutcome::Corrupt(err) => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            let msg = sanitize_error_paths_for_config(
-                                &format!("Unpack failed: {err}"),
-                                cfg,
-                            );
-                            tracing::error!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                format = arch_fmt_label,
-                                archive = %arch_name,
-                                error = %msg,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = 0usize,
-                                broken_files = 0usize,
-                                elapsed_ms = extract_elapsed_ms,
-                                "Archive extraction failed"
-                            );
-                            unpack_actions.push(msg.clone());
-                            stages.push(StageLogEntry {
-                                name: "Unpack".into(),
-                                actions: unpack_actions,
-                            });
-                            job.fail_message = msg.clone();
-                            let script_log = maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                2,
-                                false,
-                                &[],
-                                primary_group,
-                                script_ctx,
-                                faults,
-                            )
-                            .await;
-                            return Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                                reason: msg,
-                                stages: std::mem::take(stages),
-                                script_log,
-                            }));
-                        }
-                    }
+                    .await?
+                } else {
+                    unpack_outer_archives_sequential(
+                        &first_archives,
+                        &mut work_files,
+                        &mut fold_ctx,
+                    )
+                    .await?
+                };
+                if let Some(finish) = finish_opt {
+                    return Ok(UnpackStageOutcome::Finish(finish));
                 }
             }
         }

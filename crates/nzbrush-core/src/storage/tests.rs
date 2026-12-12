@@ -1098,3 +1098,129 @@ fn test_early_par2_yenc_headers_conflicted_checkpoint_persistence_and_0byte_cach
         assert_eq!(fin.total_size, 4096);
     }
 }
+
+#[test]
+fn test_try_preallocate_file_preserves_zero_logical_len_and_bounds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("prealloc_empty.bin");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+
+    // Below 64 KiB lower bound -> skipped.
+    assert!(!try_preallocate_file(&file, 0));
+    assert!(!try_preallocate_file(&file, 64 * 1024 - 1));
+    assert_eq!(file.metadata().unwrap().len(), 0);
+
+    // Above 64 GiB upper bound -> skipped.
+    assert!(!try_preallocate_file(&file, 64 * 1024 * 1024 * 1024 + 1));
+    assert!(!try_preallocate_file(&file, u64::MAX));
+    assert_eq!(file.metadata().unwrap().len(), 0);
+
+    // Within [64 KiB, 64 GiB] -> whether the underlying filesystem supports preallocation or not,
+    // logical EOF (`st_size` / `metadata().len()`) MUST remain 0.
+    let _ = try_preallocate_file(&file, 256 * 1024);
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+}
+
+#[test]
+fn test_file_assembler_preallocation_write_and_finalize() {
+    let dir = tempdir().unwrap();
+    // Use 32 KiB segment chunks (< ARTICLE_BUF_MIN_CAP = 64 KiB so concurrent `ARTICLE_BUF_POOL`
+    // unit tests never see stray pooled buffers) totaling 192 KiB (>= 64 KiB prealloc threshold).
+    let seg_len = 32 * 1024usize;
+    let num_segs = 6usize;
+    let total_len = (seg_len * num_segs) as u64; // 192 KiB
+    let payload: Vec<u8> = (0..(seg_len * num_segs))
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+        .collect();
+    let whole_crc = crc32fast::hash(&payload);
+
+    // 1. Direct-write mode: flushing segment 1 ([0, 32 KiB)) triggers preallocation for 192 KiB
+    //    while keeping logical on-disk length at 32 KiB until remaining segments are written.
+    {
+        let path = dir.path().join("prealloc_direct.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics);
+
+        let s1 = payload[0..seg_len].to_vec();
+        assert!(asm
+            .write_segment(
+                1,
+                0,
+                s1.clone(),
+                crc32fast::hash(&s1),
+                total_len,
+                Some(whole_crc),
+            )
+            .unwrap());
+        assert_eq!(asm.preallocated_size, total_len);
+        // Logical EOF reflects only written bytes (32 KiB), NOT preallocated 192 KiB!
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), seg_len as u64);
+
+        for idx in (1..num_segs).rev() {
+            let chunk = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    chunk.clone(),
+                    crc32fast::hash(&chunk),
+                    total_len,
+                    None,
+                )
+                .unwrap());
+        }
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, total_len);
+        assert_eq!(fin.computed_crc32, Some(whole_crc));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    // 2. Authoritative PAR2 size applied after initial open grows preallocation cleanly without
+    //    altering logical length or interfering with finalize.
+    {
+        let path = dir.path().join("prealloc_auth_grow.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), false, 16 * 1024, metrics);
+        let s1 = payload[0..seg_len].to_vec();
+        // Initial tentative yEnc size is bogusly smaller (128 KiB), then PAR2 confirms 192 KiB.
+        assert!(asm
+            .write_segment(
+                1,
+                0,
+                s1.clone(),
+                crc32fast::hash(&s1),
+                (seg_len * 4) as u64,
+                None,
+            )
+            .unwrap());
+        assert_eq!(asm.preallocated_size, (seg_len * 4) as u64);
+        asm.apply_authoritative_size(total_len).unwrap();
+        assert_eq!(asm.preallocated_size, total_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), seg_len as u64);
+
+        for idx in 1..num_segs {
+            let chunk = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    chunk.clone(),
+                    crc32fast::hash(&chunk),
+                    total_len,
+                    None,
+                )
+                .unwrap());
+        }
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, total_len);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+}

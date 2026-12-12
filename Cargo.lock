@@ -1468,6 +1468,7 @@ dependencies = [
  "globset",
  "hex",
  "jiff",
+ "libc",
  "md-5",
  "memchr",
  "parking_lot",
