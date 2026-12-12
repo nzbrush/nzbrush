@@ -46,7 +46,7 @@ pub struct RssPollReport {
     pub warnings: Vec<String>,
 }
 
-/// Parse RSS 2.0 / Newznab XML feed into entries.
+/// Parse RSS 2.0 / Newznab / Atom XML feed into entries.
 ///
 /// Rejects Newznab `<error .../>` API error responses, non-RSS/HTML documents, empty bodies,
 /// missing `<channel>` in `<rss>` feeds, and truncated/unclosed XML documents so callers never
@@ -55,6 +55,7 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
     let mut depth = 0usize;
+    let mut item_depth = 0usize;
     let mut root_tag: Option<String> = None;
     let mut root_closed = false;
     let mut saw_channel = false;
@@ -102,8 +103,13 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 if depth == 0 && root_tag.is_some() {
                     root_closed = true;
                 }
-                if local == "item" && in_item {
+                let is_entry_tag = local == "item"
+                    || (root_tag.as_deref() == Some("feed") && local == "entry");
+                if is_entry_tag && in_item && depth + 1 == item_depth {
                     in_item = false;
+                    item_depth = 0;
+                    cur_tag.clear();
+                    text_buf.clear();
                     let final_url = if !enclosure_url.is_empty() {
                         enclosure_url.clone()
                     } else {
@@ -124,14 +130,23 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             category: category.clone(),
                         });
                     }
-                } else if in_item && local == cur_tag {
+                } else if in_item && depth == item_depth && local == cur_tag {
                     let v = text_buf.trim().to_string();
                     match cur_tag.as_str() {
                         "title" => title = v,
-                        "link" => link = v,
+                        "link" => {
+                            if !v.is_empty() {
+                                link = v;
+                            }
+                        }
                         "guid" => guid = v,
+                        "id" if root_tag.as_deref() == Some("feed") => {
+                            if guid.is_empty() {
+                                guid = v;
+                            }
+                        }
                         "category" => {
-                            if category.is_empty() {
+                            if category.is_empty() && !v.is_empty() {
                                 category = v;
                             }
                         }
@@ -140,6 +155,15 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                                 pub_date = zdt.timestamp().as_second();
                             } else if let Ok(ts) = v.parse::<Timestamp>() {
                                 pub_date = ts.as_second();
+                            }
+                        }
+                        "updated" | "published" if root_tag.as_deref() == Some("feed") => {
+                            if pub_date == 0 || cur_tag == "published" {
+                                if let Ok(ts) = v.parse::<Timestamp>() {
+                                    pub_date = ts.as_second();
+                                } else if let Ok(zdt) = jiff::fmt::rfc2822::parse(&v) {
+                                    pub_date = zdt.timestamp().as_second();
+                                }
                             }
                         }
                         "size" => {
@@ -210,9 +234,12 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
         if local == "channel" {
             saw_channel = true;
         }
-        if local == "item" {
+        let is_entry_tag =
+            local == "item" || (root_tag.as_deref() == Some("feed") && local == "entry");
+        if !in_item && is_entry_tag {
             if !is_empty_event {
                 in_item = true;
+                item_depth = depth;
                 cur_tag.clear();
                 text_buf.clear();
                 title.clear();
@@ -224,6 +251,14 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 size_bytes = 0;
             }
         } else if in_item {
+            let is_direct_child = if is_empty_event {
+                depth == item_depth
+            } else {
+                depth == item_depth + 1
+            };
+            if !is_direct_child {
+                continue;
+            }
             if local == "enclosure" {
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -240,6 +275,61 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             size_bytes = sz;
                         }
                     }
+                }
+            } else if local == "link" && root_tag.as_deref() == Some("feed") {
+                let mut href = String::new();
+                let mut rel = String::new();
+                let mut length = String::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = attr
+                        .unescape_value()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(attr.value.as_ref()))
+                        });
+                    if k == "href" {
+                        href = v;
+                    } else if k == "rel" {
+                        rel = v.to_ascii_lowercase();
+                    } else if k == "length" {
+                        length = v;
+                    }
+                }
+                if !href.is_empty() {
+                    if rel == "enclosure" {
+                        enclosure_url = href;
+                        if let Ok(sz) = length.parse::<u64>() {
+                            size_bytes = sz;
+                        }
+                    } else if (rel.is_empty() || rel == "alternate") && link.is_empty() {
+                        link = href;
+                        if size_bytes == 0 {
+                            if let Ok(sz) = length.parse::<u64>() {
+                                size_bytes = sz;
+                            }
+                        }
+                    }
+                } else if !is_empty_event {
+                    cur_tag = local;
+                    text_buf.clear();
+                }
+            } else if local == "category" && root_tag.as_deref() == Some("feed") {
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                    let v = attr
+                        .unescape_value()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| {
+                            unescape_xml_lenient(&String::from_utf8_lossy(attr.value.as_ref()))
+                        });
+                    if k == "term" && category.is_empty() && !v.is_empty() {
+                        category = v;
+                    }
+                }
+                if !is_empty_event {
+                    cur_tag = local;
+                    text_buf.clear();
                 }
             } else if local == "attr" {
                 let mut aname = String::new();
@@ -760,5 +850,69 @@ mod tests {
 
         let valid_empty_atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"></feed>"#;
         assert!(parse_rss_xml(valid_empty_atom).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_rss_xml_parses_atom_feed_entries() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Example Atom NZB Feed</title>
+  <id>urn:uuid:feed-root-1</id>
+  <updated>2026-01-15T12:00:00Z</updated>
+  <entry>
+    <title>Example.Show.S01E02.1080p</title>
+    <id>urn:uuid:atom-entry-42</id>
+    <updated>2026-01-15T12:34:56Z</updated>
+    <link rel="alternate" href="https://idx.example/details/42" />
+    <link rel="enclosure" href="https://idx.example/get?id=42&amp;apikey=tok" length="4194304" type="application/x-nzb" />
+    <category term="TV/HD" />
+    <source>
+      <title>Nested Source Title Should Not Clobber</title>
+      <id>urn:uuid:nested-source</id>
+    </source>
+  </entry>
+</feed>"#;
+
+        let entries = parse_rss_xml(atom).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Example.Show.S01E02.1080p");
+        assert_eq!(entries[0].guid, "urn:uuid:atom-entry-42");
+        assert_eq!(
+            entries[0].url,
+            "https://idx.example/get?id=42&apikey=tok"
+        );
+        assert_eq!(entries[0].size_bytes, 4_194_304);
+        assert_eq!(entries[0].category, "TV/HD");
+        assert_eq!(
+            entries[0].pub_date,
+            "2026-01-15T12:34:56Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_second()
+        );
+
+        // Also verify fallback to rel="alternate" / no-rel link and <published>
+        let atom_alt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>AltLinkRelease</title>
+    <id>urn:uuid:alt-1</id>
+    <published>2026-02-01T08:00:00Z</published>
+    <link rel="self" href="https://idx.example/self/1" />
+    <link rel="alternate" href="https://idx.example/download/1.nzb" />
+    <category term="Movies" />
+  </entry>
+</feed>"#;
+        let alt_entries = parse_rss_xml(atom_alt).unwrap();
+        assert_eq!(alt_entries.len(), 1);
+        assert_eq!(alt_entries[0].url, "https://idx.example/download/1.nzb");
+        assert_eq!(alt_entries[0].category, "Movies");
+        assert_eq!(
+            alt_entries[0].pub_date,
+            "2026-02-01T08:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_second()
+        );
     }
 }
