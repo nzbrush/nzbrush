@@ -74,8 +74,29 @@ pub struct NntpConnection {
     pool_generation: u64,
 }
 
+/// Install `aws-lc-rs` as the process-wide default [`rustls::crypto::CryptoProvider`] once.
+///
+/// Required because `reqwest` 0.12 with `rustls-tls-webpki-roots-no-provider` looks up
+/// `CryptoProvider::get_default()` when building an HTTP client and panics (`"No provider set"`)
+/// if no process-wide provider has been installed yet.
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 impl NntpConnection {
     pub async fn connect(server: &ServerConfig, proxy: &ProxyConfig) -> NntpResult<Self> {
+        Self::connect_with_tls_config(server, proxy, None).await
+    }
+
+    pub async fn connect_with_tls_config(
+        server: &ServerConfig,
+        proxy: &ProxyConfig,
+        tls_config: Option<Arc<ClientConfig>>,
+    ) -> NntpResult<Self> {
+        ensure_rustls_crypto_provider();
         let connect_start = Instant::now();
         let timeout = Duration::from_secs(server.timeout_secs.max(1));
         let proxy_mode = proxy_mode_for(&server.host, proxy);
@@ -108,22 +129,25 @@ impl NntpConnection {
         let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
-            let tls_cfg = match build_tls_config(server) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    tracing::warn!(
-                        component = "nntp",
-                        server = %server.name,
-                        host = %server.host,
-                        port = server.port,
-                        proxy_mode,
-                        reason = %e,
-                        "NNTP TLS configuration failed"
-                    );
-                    return Err(e);
-                }
+            let tls_cfg = match tls_config {
+                Some(cfg) => cfg,
+                None => match build_tls_client_config(server) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %server.name,
+                            host = %server.host,
+                            port = server.port,
+                            proxy_mode,
+                            reason = %e,
+                            "NNTP TLS configuration failed"
+                        );
+                        return Err(e);
+                    }
+                },
             };
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let connector = TlsConnector::from(tls_cfg);
             let sni = match ServerName::try_from(server.host.clone()) {
                 Ok(sni) => sni,
                 Err(_) => {
@@ -257,6 +281,14 @@ impl NntpConnection {
 
     pub(crate) fn set_pool_generation(&mut self, generation: u64) {
         self.pool_generation = generation;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tls_handshake_kind(&self) -> Option<rustls::HandshakeKind> {
+        match &self.transport {
+            NntpTransport::Plain(_) => None,
+            NntpTransport::Tls(s) => s.get_ref().1.handshake_kind(),
+        }
     }
 
     async fn authenticate(&mut self, user: &str, pass: &str) -> NntpResult<()> {
@@ -607,7 +639,7 @@ impl NntpConnection {
     }
 }
 
-fn proxy_mode_for(target_host: &str, proxy: &ProxyConfig) -> &'static str {
+pub(crate) fn proxy_mode_for(target_host: &str, proxy: &ProxyConfig) -> &'static str {
     if !is_no_proxy(target_host, &proxy.no_proxy) {
         if let Some(ref socks_url) = proxy.socks5_url {
             let trimmed = socks_url.trim();
@@ -641,8 +673,18 @@ fn normalize_cipher_token(s: &str) -> String {
         .to_string()
 }
 
+/// Build a shareable [`rustls::ClientConfig`] for an NNTP server configuration.
+///
+/// Sharing the returned `Arc<ClientConfig>` across pooled connections and reconnects avoids
+/// rebuilding `RootCertStore` on each connect and shares rustls's default in-memory TLS 1.3
+/// session-ticket store (`Resumption::in_memory_sessions(256)`).
+pub fn build_tls_client_config(server: &ServerConfig) -> NntpResult<Arc<ClientConfig>> {
+    build_tls_config(server).map(Arc::new)
+}
+
 fn build_tls_config(server: &ServerConfig) -> NntpResult<ClientConfig> {
-    let mut provider = rustls::crypto::ring::default_provider();
+    ensure_rustls_crypto_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
 
     // Apply optional custom `ssl_ciphers` filter (colon or comma separated)
     if !server.ssl_ciphers.trim().is_empty() {
@@ -813,7 +855,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

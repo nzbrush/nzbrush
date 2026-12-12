@@ -261,6 +261,8 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
     }
 }
 
+pub use nzbrush_nntp::client::ensure_rustls_crypto_provider;
+
 /// Build a `reqwest::Client` honoring explicit `ProxyConfig` (SOCKS5/HTTP/HTTPS/NO_PROXY)
 /// with NO silent direct fallback when an explicit proxy is configured.
 /// When no explicit proxy is set in `ProxyConfig`, falls back to standard environment variables
@@ -270,6 +272,7 @@ pub fn build_http_client(
     target_url: &str,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
+    ensure_rustls_crypto_provider();
     let _ = target_url.trim();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))

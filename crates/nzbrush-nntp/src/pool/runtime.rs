@@ -3,6 +3,7 @@ use super::slots::{ConnSlots, ConnectInFlightGuard, HighPriorityGuard};
 use super::stats::ProviderStats;
 use super::ProviderWaitScope;
 use crate::client::NntpConnection;
+use crate::protocol::NntpResult;
 use jiff::Timestamp;
 use nzbrush_core::config::ServerConfig;
 use nzbrush_core::state::ServerStatsRecord;
@@ -72,6 +73,7 @@ impl HpPreemptTestHook {
 /// health/backoff state machine, traffic statistics, and connection slots.
 pub struct ProviderRuntime {
     config: Mutex<ServerConfig>,
+    tls_config_cache: Mutex<Option<(u64, Arc<rustls::ClientConfig>)>>,
     health: ProviderHealth,
     stats: ProviderStats,
     slots: Arc<ConnSlots>,
@@ -88,6 +90,7 @@ impl ProviderRuntime {
         health.refresh_local_quota(quota_bytes, stats.quota_bytes_used());
         Self {
             config: Mutex::new(cfg),
+            tls_config_cache: Mutex::new(None),
             health,
             stats,
             slots: Arc::new(ConnSlots::new(max_conns)),
@@ -102,6 +105,41 @@ impl ProviderRuntime {
         self.config.lock().clone()
     }
 
+    pub(super) fn config_and_generation(&self) -> (ServerConfig, u64) {
+        let cfg = self.config.lock();
+        (cfg.clone(), self.slots.generation())
+    }
+
+    pub(super) fn tls_client_config(
+        &self,
+        srv_cfg: &ServerConfig,
+        conn_gen: u64,
+    ) -> NntpResult<Option<Arc<rustls::ClientConfig>>> {
+        if !srv_cfg.ssl {
+            return Ok(None);
+        }
+        {
+            let cache = self.tls_config_cache.lock();
+            if let Some((g, ref cfg)) = *cache {
+                if g == conn_gen {
+                    return Ok(Some(Arc::clone(cfg)));
+                }
+            }
+        }
+        let built = crate::client::build_tls_client_config(srv_cfg)?;
+        let mut cache = self.tls_config_cache.lock();
+        if self.conn_generation() == conn_gen {
+            if let Some((g, ref existing)) = *cache {
+                if g == conn_gen {
+                    return Ok(Some(Arc::clone(existing)));
+                }
+            }
+            *cache = Some((conn_gen, Arc::clone(&built)));
+            return Ok(Some(built));
+        }
+        Ok(Some(built))
+    }
+
     pub(super) fn name(&self) -> String {
         self.config.lock().name.clone()
     }
@@ -113,8 +151,12 @@ impl ProviderRuntime {
     pub(super) fn replace_config_and_reset(&self, cfg: ServerConfig) {
         let new_max = cfg.connections.max(1);
         let new_quota_bytes = cfg.quota_bytes;
-        *self.config.lock() = cfg;
-        self.slots.bump_generation();
+        {
+            let mut cfg_guard = self.config.lock();
+            *cfg_guard = cfg;
+            *self.tls_config_cache.lock() = None;
+            self.slots.bump_generation();
+        }
         drop(self.slots.drain_idle());
         self.slots.set_max_conns(new_max);
         self.health.reset_all_failures();
@@ -123,7 +165,14 @@ impl ProviderRuntime {
     }
 
     pub(super) fn on_proxy_config_changed(&self) {
-        self.slots.bump_generation();
+        {
+            let _cfg_guard = self.config.lock();
+            let mut tls_cache = self.tls_config_cache.lock();
+            let new_gen = self.slots.bump_generation();
+            if let Some((ref mut g, _)) = *tls_cache {
+                *g = new_gen;
+            }
+        }
         drop(self.slots.drain_idle());
         self.health.reset_all_failures();
     }
@@ -134,11 +183,17 @@ impl ProviderRuntime {
             return false;
         }
         cfg.enabled = enabled;
+        if !enabled {
+            let mut tls_cache = self.tls_config_cache.lock();
+            let new_gen = self.slots.bump_generation();
+            if let Some((ref mut g, _)) = *tls_cache {
+                *g = new_gen;
+            }
+        }
         drop(cfg);
         if enabled {
             self.health.reset_all_failures();
         } else {
-            self.slots.bump_generation();
             drop(self.slots.drain_idle());
         }
         true
@@ -538,5 +593,395 @@ impl ProviderRuntime {
         Fut: std::future::Future<Output = T>,
     {
         self.slots.with_limit_probe(f).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::{
+        ArticleProviderContext, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderPool,
+        StatCheckResult,
+    };
+    use crate::protocol::dot_stuff_body;
+    use nzbrush_core::config::{ProxyConfig, TlsVerifyLevel};
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, Notify};
+    use tokio_rustls::TlsAcceptor;
+
+    fn generate_test_certs() -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "NZBrush Runtime Test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let srv_key = KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::default();
+        srv_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        srv_params
+            .subject_alt_names
+            .push(SanType::DnsName("localhost".try_into().unwrap()));
+        srv_params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        (
+            ca_pem,
+            srv_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(srv_key.serialize_der().into()),
+        )
+    }
+
+    fn make_tls_server_config(port: u16, ca_pem: &str, connections: usize) -> ServerConfig {
+        ServerConfig {
+            name: "tls-primary".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            ssl: true,
+            ssl_verify: TlsVerifyLevel::Strict,
+            custom_ca_pem: Some(ca_pem.to_string()),
+            enabled: true,
+            priority: 0,
+            connections,
+            timeout_secs: 5,
+            articles_per_request: Some(1),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tls_client_config_cache_sharing_invalidation_and_stale_gen_protection() {
+        let (ca_pem, _, _) = generate_test_certs();
+        let mut plain_cfg = make_tls_server_config(563, &ca_pem, 4);
+        plain_cfg.ssl = false;
+
+        let ssl_cfg = make_tls_server_config(563, &ca_pem, 4);
+        let runtime = Arc::new(ProviderRuntime::new(ssl_cfg.clone(), None));
+        let gen0 = runtime.conn_generation();
+
+        // Non-SSL configuration returns None without populating cache.
+        assert!(runtime.tls_client_config(&plain_cfg, gen0).unwrap().is_none());
+        assert!(runtime.tls_config_cache.lock().is_none());
+
+        // Concurrent initial callers converge on a single shared Arc<ClientConfig>.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let rt = Arc::clone(&runtime);
+            let cfg = ssl_cfg.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                rt.tls_client_config(&cfg, gen0).unwrap().unwrap()
+            }));
+        }
+        let configs: Vec<Arc<rustls::ClientConfig>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = Arc::clone(&configs[0]);
+        for cfg in &configs[1..] {
+            assert!(
+                Arc::ptr_eq(&first, cfg),
+                "all concurrent callers at the same generation must share one Arc<ClientConfig>"
+            );
+        }
+
+        // Subsequent repeated lookup returns the exact same Arc<ClientConfig>.
+        let repeated = runtime.tls_client_config(&ssl_cfg, gen0).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &repeated));
+
+        // Proxy changes and enable/disable toggles bump connection generation without
+        // invalidating the cached Arc<ClientConfig> so TLS session tickets stay warm.
+        runtime.on_proxy_config_changed();
+        let proxy_gen = runtime.conn_generation();
+        assert_ne!(proxy_gen, gen0);
+        let after_proxy = runtime
+            .tls_client_config(&ssl_cfg, proxy_gen)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &after_proxy));
+
+        assert!(runtime.set_enabled_if_name("tls-primary", false));
+        assert!(runtime.set_enabled_if_name("tls-primary", true));
+        let toggle_gen = runtime.conn_generation();
+        assert_ne!(toggle_gen, proxy_gen);
+        let after_toggle = runtime
+            .tls_client_config(&ssl_cfg, toggle_gen)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &after_toggle));
+
+        // replace_config_and_reset clears the cache and produces a distinct Arc<ClientConfig>.
+        let mut updated_cfg = ssl_cfg.clone();
+        updated_cfg.ssl_verify = TlsVerifyLevel::Minimal;
+        runtime.replace_config_and_reset(updated_cfg.clone());
+        let gen_after_replace = runtime.conn_generation();
+        assert_ne!(gen_after_replace, toggle_gen);
+        assert!(runtime.tls_config_cache.lock().is_none());
+
+        // Stale-generation call while cache is still None must NOT populate the cache.
+        let stale_while_empty = runtime
+            .tls_client_config(&ssl_cfg, toggle_gen)
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &stale_while_empty));
+        assert!(
+            runtime.tls_config_cache.lock().is_none(),
+            "stale-generation build must not populate a newer generation's empty cache"
+        );
+
+        // Populate the new generation and confirm it produces a distinct cached Arc.
+        let replaced_cached = runtime
+            .tls_client_config(&updated_cfg, gen_after_replace)
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &replaced_cached));
+
+        // Stale-generation call after new generation is populated must NOT clobber it.
+        let _stale_after_populated = runtime
+            .tls_client_config(&ssl_cfg, gen0)
+            .unwrap()
+            .unwrap();
+        let current_cached = runtime
+            .tls_client_config(&updated_cfg, gen_after_replace)
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&replaced_cached, &current_cached),
+            "stale-generation call must never overwrite the newer generation's cached Arc<ClientConfig>"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_pool_tls13_reuses_client_config_and_resumes_sessions() {
+        let (ca_pem, srv_cert, srv_key) = generate_test_certs();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let rustls_srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![srv_cert], srv_key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(rustls_srv_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_handshakes: Arc<Mutex<Vec<Option<rustls::HandshakeKind>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let concurrent_body_in_flight = Arc::new(AtomicUsize::new(0));
+        let both_concurrent_arrived = Arc::new(Notify::new());
+        let hold_concurrent = Arc::new(AtomicBool::new(false));
+
+        let hs_clone = Arc::clone(&server_handshakes);
+        let in_flight_clone = Arc::clone(&concurrent_body_in_flight);
+        let arrived_clone = Arc::clone(&both_concurrent_arrived);
+        let hold_clone = Arc::clone(&hold_concurrent);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
+                let acc = acceptor.clone();
+                let hs_log = Arc::clone(&hs_clone);
+                let in_flight = Arc::clone(&in_flight_clone);
+                let arrived = Arc::clone(&arrived_clone);
+                let hold = Arc::clone(&hold_clone);
+
+                tokio::spawn(async move {
+                    let Ok(mut tls_stream) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    hs_log.lock().push(tls_stream.get_ref().1.handshake_kind());
+
+                    if tls_stream
+                        .write_all(b"200 Mock TLS NNTP Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tls_stream.flush().await;
+
+                    let mut reader = BufReader::new(tls_stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let cmd = line.trim_end_matches(['\r', '\n']);
+                                if cmd == "QUIT" {
+                                    let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
+                                    let _ = reader.get_mut().flush().await;
+                                    break;
+                                } else if let Some(mid) = cmd.strip_prefix("STAT ") {
+                                    let resp = format!("223 0 {}\r\n", mid.trim());
+                                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = reader.get_mut().flush().await;
+                                } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                                    if hold.load(Ordering::Acquire) {
+                                        let notified = arrived.notified();
+                                        tokio::pin!(notified);
+                                        notified.as_mut().enable();
+                                        if in_flight.fetch_add(1, Ordering::AcqRel) + 1 >= 2 {
+                                            arrived.notify_waiters();
+                                        } else {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(3),
+                                                notified,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    let mid = mid.trim();
+                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                    resp.extend_from_slice(&dot_stuff_body(b"hello-tls13-body"));
+                                    if reader.get_mut().write_all(&resp).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = reader.get_mut().flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let srv_cfg = make_tls_server_config(port, &ca_pem, 2);
+        let pool = Arc::new(ProviderPool::new(
+            vec![srv_cfg.clone()],
+            ProxyConfig::default(),
+            1,
+            2,
+            0,
+            &[],
+        ));
+        let runtime = Arc::clone(&pool.providers.lock()[0]);
+
+        // 1. Initial connection performs a full TLS 1.3 handshake and receives NewSessionTicket(s).
+        let st1 = pool.stat_article_checked("<art1@test>", None, None).await;
+        assert!(matches!(st1, StatCheckResult::Found));
+        assert_eq!(
+            server_handshakes.lock().as_slice(),
+            &[Some(rustls::HandshakeKind::Full)]
+        );
+        let cached_cfg_1 = runtime
+            .tls_client_config(&srv_cfg, runtime.conn_generation())
+            .unwrap()
+            .unwrap();
+
+        // 2. Close idle connection and reconnect: must reuse Arc<ClientConfig> and resume TLS 1.3!
+        pool.disconnect_idle().await;
+        let conn2 = pool
+            .checkout_conn(&runtime, &ArticleProviderContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            conn2.tls_handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "client TlsStream must report HandshakeKind::Resumed on reconnect"
+        );
+        assert_eq!(
+            server_handshakes.lock().as_slice(),
+            &[
+                Some(rustls::HandshakeKind::Full),
+                Some(rustls::HandshakeKind::Resumed),
+            ],
+            "server TlsStream must report HandshakeKind::Resumed on reconnect"
+        );
+        pool.checkin_conn(&runtime, conn2);
+
+        // 3. Disconnect idle and open 2 concurrent connections via fetch_stream: both must
+        //    share the cached Arc<ClientConfig> and achieve TLS 1.3 session resumption.
+        pool.disconnect_idle().await;
+        hold_concurrent.store(true, Ordering::Release);
+        let (tx, mut rx) = mpsc::channel::<FetchWorkResult>(4);
+        let items = vec![
+            FetchWorkItem {
+                id: 0,
+                message_id: "<art-c1@test>".to_string(),
+                expected_bytes: 32,
+            },
+            FetchWorkItem {
+                id: 1,
+                message_id: "<art-c2@test>".to_string(),
+                expected_bytes: 32,
+            },
+        ];
+        let summary = pool
+            .fetch_stream(
+                items,
+                FetchStreamOptions::default(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        assert!(summary.cancelled_items.is_empty());
+        let mut fetched = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            fetched.push(res.outcome.unwrap());
+        }
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(concurrent_body_in_flight.load(Ordering::Acquire), 2);
+        assert_eq!(
+            server_handshakes.lock().as_slice(),
+            &[
+                Some(rustls::HandshakeKind::Full),
+                Some(rustls::HandshakeKind::Resumed),
+                Some(rustls::HandshakeKind::Resumed),
+                Some(rustls::HandshakeKind::Resumed),
+            ],
+            "concurrent pooled TLS 1.3 connections must share tickets and resume"
+        );
+        hold_concurrent.store(false, Ordering::Release);
+
+        // 4. Proxy config change keeps TLS config cache warm so the next reconnect still resumes.
+        let updated_proxy = ProxyConfig {
+            no_proxy: vec!["127.0.0.1".to_string(), "localhost".to_string()],
+            ..Default::default()
+        };
+        pool.apply_network_config(updated_proxy, 0);
+        let cached_after_proxy = runtime
+            .tls_client_config(&srv_cfg, runtime.conn_generation())
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached_cfg_1, &cached_after_proxy));
+        let st_after_proxy = pool.stat_article_checked("<art2@test>", None, None).await;
+        assert!(matches!(st_after_proxy, StatCheckResult::Found));
+        assert_eq!(
+            server_handshakes.lock().last().copied().flatten(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+
+        // 5. Replacing server config via upsert_server invalidates the cached ClientConfig,
+        //    forcing a fresh Full TLS handshake on the next connection.
+        pool.upsert_server(srv_cfg.clone());
+        let st_after_upsert = pool.stat_article_checked("<art3@test>", None, None).await;
+        assert!(matches!(st_after_upsert, StatCheckResult::Found));
+        assert_eq!(
+            server_handshakes.lock().last().copied().flatten(),
+            Some(rustls::HandshakeKind::Full)
+        );
+        let cached_after_upsert = runtime
+            .tls_client_config(&srv_cfg, runtime.conn_generation())
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cached_cfg_1, &cached_after_upsert));
+
+        pool.disconnect_idle().await;
+        srv_task.abort();
     }
 }

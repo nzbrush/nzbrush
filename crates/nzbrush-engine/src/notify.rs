@@ -56,6 +56,7 @@ pub struct Notifier {
 
 impl Default for Notifier {
     fn default() -> Self {
+        nzbrush_nntp::client::ensure_rustls_crypto_provider();
         Self {
             deliveries: Mutex::new(Vec::new()),
             notices: broadcast::channel(NOTICE_BACKLOG).0,
@@ -772,7 +773,8 @@ impl AsyncWrite for SmtpStream {
 }
 
 fn build_smtp_tls_connector(custom_ca_pem: Option<&str>) -> Result<TlsConnector, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    nzbrush_nntp::client::ensure_rustls_crypto_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut root_store = RootCertStore::empty();
     if let Some(pem) = custom_ca_pem {
         let mut cursor = std::io::Cursor::new(pem.as_bytes());

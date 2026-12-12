@@ -41,6 +41,7 @@ async fn service_acknowledges_restart_and_shutdown_before_exiting() {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    nzbrush_engine::http_client::ensure_rustls_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))

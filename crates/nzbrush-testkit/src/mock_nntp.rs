@@ -159,6 +159,7 @@ pub struct MockNntpServer {
 
 impl MockNntpServer {
     pub async fn start_plain(state: Arc<MockNntpState>) -> Self {
+        nzbrush_nntp::client::ensure_rustls_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let st = state.clone();
@@ -178,7 +179,8 @@ impl MockNntpServer {
     }
 
     pub async fn start_tls(state: Arc<MockNntpState>, certs: &TlsTestCerts) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        nzbrush_nntp::client::ensure_rustls_crypto_provider();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

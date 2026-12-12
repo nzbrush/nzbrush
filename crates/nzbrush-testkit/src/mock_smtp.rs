@@ -87,7 +87,8 @@ impl MockSmtpServer {
 }
 
 fn make_acceptor(certs: &crate::mock_nntp::TlsTestCerts) -> TlsAcceptor {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    nzbrush_nntp::client::ensure_rustls_crypto_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

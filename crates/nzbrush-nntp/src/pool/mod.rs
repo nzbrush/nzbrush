@@ -315,6 +315,7 @@ impl ProviderPool {
         bandwidth_limit_bps: u64,
         persisted_stats: &[ServerStatsRecord],
     ) -> Self {
+        crate::client::ensure_rustls_crypto_provider();
         let stats_map: HashMap<&str, &ServerStatsRecord> = persisted_stats
             .iter()
             .map(|s| (s.server_name.as_str(), s))
@@ -1292,16 +1293,34 @@ impl ProviderPool {
         provider: &ProviderRuntime,
         article_ctx: &ArticleProviderContext,
     ) -> NntpResult<NntpConnection> {
-        let srv_cfg = provider.config_snapshot();
+        let (srv_cfg, conn_gen) = provider.config_and_generation();
         let proxy_cfg = self.proxy.lock().clone();
-        let conn_gen = provider.conn_generation();
         let connect_guard = provider.begin_connect();
+        let tls_cfg = match provider.tls_client_config(&srv_cfg, conn_gen) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let proxy_mode = crate::client::proxy_mode_for(&srv_cfg.host, &proxy_cfg);
+                tracing::warn!(
+                    component = "nntp",
+                    server = %srv_cfg.name,
+                    host = %srv_cfg.host,
+                    port = srv_cfg.port,
+                    proxy_mode,
+                    reason = %e,
+                    "NNTP TLS configuration failed"
+                );
+                drop(connect_guard);
+                return Err(e);
+            }
+        };
         // Bound failed TCP/DNS/tunnel setup per fresh connection. Retrying it per
         // article would keep a dead provider busy for an entire large queue.
         let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
         let mut attempt = 1;
         let result = loop {
-            let result = NntpConnection::connect(&srv_cfg, &proxy_cfg).await;
+            let result =
+                NntpConnection::connect_with_tls_config(&srv_cfg, &proxy_cfg, tls_cfg.clone())
+                    .await;
             if attempt >= max_tries || !matches!(result, Err(NntpError::ConnectFailed(_))) {
                 break result;
             }
