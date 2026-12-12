@@ -175,6 +175,43 @@ impl ProviderRuntime {
         self.health.auth_lock_reason()
     }
 
+    pub(super) fn is_remote_quota_exhausted(&self) -> bool {
+        self.health.is_remote_quota_exhausted()
+    }
+
+    pub(super) fn required_unavailable_reason(&self, post_date: Option<i64>) -> Option<String> {
+        let (enabled, required, quota_bytes, retention_days) = {
+            let cfg = self.config.lock();
+            (cfg.enabled, cfg.required, cfg.quota_bytes, cfg.retention_days)
+        };
+        if !enabled || !required || !Self::retention_matches(retention_days, post_date) {
+            return None;
+        }
+        if let Some(reason) = self
+            .health
+            .quota_exhaustion_reason(quota_bytes, self.stats.quota_bytes_used())
+        {
+            return Some(reason);
+        }
+        self.health.auth_lock_reason()
+    }
+
+    pub(super) fn required_unavailable_info(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &std::collections::HashSet<String>,
+    ) -> Option<(u8, String, String)> {
+        let (priority, name) = {
+            let cfg = self.config.lock();
+            if !cfg.enabled || !cfg.required || excluded_servers.contains(&cfg.name) {
+                return None;
+            }
+            (cfg.priority, cfg.name.clone())
+        };
+        let reason = self.required_unavailable_reason(post_date)?;
+        Some((priority, name, reason))
+    }
+
     pub(super) fn active_auth_cooldown_warning(&self) -> Option<String> {
         let (enabled, name) = {
             let cfg = self.config.lock();
@@ -236,7 +273,7 @@ impl ProviderRuntime {
         }
         if !self.health.check_available_with_quota(
             quota_bytes,
-            self.stats.bytes_total(),
+            self.stats.quota_bytes_used(),
             Instant::now(),
         ) {
             return false;
@@ -265,6 +302,7 @@ impl ProviderRuntime {
     }
 
     pub(super) fn reset_quota(&self) {
+        self.stats.reset_quota_baseline();
         self.health.reset_quota();
     }
 

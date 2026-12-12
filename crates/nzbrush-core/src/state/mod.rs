@@ -287,6 +287,8 @@ pub struct ServerStatsRecord {
     pub articles_success: u64,
     pub articles_failed: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub quota_baseline_bytes: u64,
 }
 
 /// RSS item state stored across polls.
@@ -579,7 +581,8 @@ impl StateStore {
                 articles_tried INTEGER NOT NULL DEFAULT 0,
                 articles_success INTEGER NOT NULL DEFAULT 0,
                 articles_failed INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT
+                last_error TEXT,
+                quota_baseline_bytes INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS rss_items (
@@ -593,6 +596,12 @@ impl StateStore {
                 status TEXT NOT NULL,
                 nzo_id TEXT,
                 PRIMARY KEY (feed_name, guid)
+            );
+
+            CREATE TABLE IF NOT EXISTS rss_feed_state (
+                feed_name TEXT PRIMARY KEY,
+                initialized_at INTEGER NOT NULL,
+                last_poll_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS app_warnings (
@@ -744,6 +753,27 @@ impl StateStore {
         if !job_cols.contains("indexer_password") {
             conn.execute("ALTER TABLE jobs ADD COLUMN indexer_password TEXT", [])
                 .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        // Idempotent schema upgrade for pre-existing databases lacking server_stats.quota_baseline_bytes.
+        let mut server_stat_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(server_stats)")
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                server_stat_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
+            }
+        }
+        if !server_stat_cols.contains("quota_baseline_bytes") {
+            conn.execute(
+                "ALTER TABLE server_stats ADD COLUMN quota_baseline_bytes INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
         }
         Ok(())
     }

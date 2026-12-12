@@ -1,7 +1,7 @@
 use super::{
     safe_nntp_err, ArticleProviderContext, BatchFetchOutcome, ProviderAuthFailure, ProviderPool,
-    ProviderRuntime, ProviderWaitScope, RequiredServerFailure, TemporaryProviderDecision,
-    TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
+    ProviderRuntime, ProviderWaitScope, RequiredServerFailure, StatCheckResult,
+    TemporaryProviderDecision, TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
 };
 use crate::protocol::{NntpError, NntpResult};
 use jiff::Timestamp;
@@ -10,17 +10,81 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 impl ProviderPool {
-    /// Check article availability using `STAT` across priority groups (pre-check).
-    pub async fn stat_article(
+    #[allow(clippy::too_many_arguments)]
+    fn classify_stat_provider_error(
+        &self,
+        provider: &ProviderRuntime,
+        post_date: Option<i64>,
+        is_required: bool,
+        apply_limit_backoff: bool,
+        err: NntpError,
+        last_limit_err: &mut Option<NntpError>,
+        last_primary_auth_err: &mut Option<NntpError>,
+        last_transport_err: &mut Option<NntpError>,
+    ) -> Option<RequiredServerFailure> {
+        let srv_name = provider.name();
+        if err.is_temporary_provider_backoff() {
+            if apply_limit_backoff {
+                self.apply_connection_limit_backoff(provider, &err);
+            }
+            if !is_required {
+                *last_limit_err = Some(err);
+                return None;
+            }
+        } else if matches!(err, NntpError::AuthFailed(_)) {
+            let is_global_backup = self.is_backup_priority_provider(provider);
+            let is_date_backup = self.is_backup_priority_provider_for_date(provider, post_date);
+            self.record_auth_failure(provider, &err, !is_required && is_global_backup);
+            if !is_required {
+                if !is_date_backup && last_primary_auth_err.is_none() {
+                    *last_primary_auth_err = Some(err);
+                }
+                return None;
+            }
+        } else {
+            if matches!(err, NntpError::QuotaExceeded(_)) {
+                provider.on_quota_exceeded(err.to_string());
+            }
+            if !is_required {
+                *last_transport_err = Some(err);
+                return None;
+            }
+        }
+        tracing::warn!(
+            component = "nntp",
+            server = %srv_name,
+            reason = %safe_nntp_err(&err),
+            "Required server failed during STAT pre-check"
+        );
+        Some(RequiredServerFailure {
+            server_name: srv_name,
+            reason: err.to_string(),
+        })
+    }
+
+    /// Check article availability using `STAT` across priority groups (pre-check), distinguishing
+    /// `required` server failures from recoverable non-required provider errors and genuine `430`.
+    pub async fn stat_article_checked(
         &self,
         bracketed_id: &str,
         group: Option<&str>,
         post_date: Option<i64>,
-    ) -> NntpResult<bool> {
+    ) -> StatCheckResult {
+        let empty_excluded = HashSet::new();
+        if let Some(rf) = self.required_provider_unavailable(post_date, &empty_excluded) {
+            tracing::warn!(
+                component = "nntp",
+                server = %rf.server_name,
+                reason = %rf.reason,
+                "STAT pre-check blocked: required server already unavailable"
+            );
+            return StatCheckResult::RequiredFailure(rf);
+        }
+
         let groups = self.priority_groups(post_date);
         if groups.is_empty() {
             if let Some(tu) =
-                self.temporary_unavailable_from_backoff(post_date, &HashSet::new(), None, true)
+                self.temporary_unavailable_from_backoff(post_date, &empty_excluded, None, true)
             {
                 tracing::warn!(
                     component = "nntp",
@@ -31,10 +95,10 @@ impl ProviderPool {
                     reason = %tu.reason,
                     "STAT pre-check blocked: all eligible providers in active backoff"
                 );
-                return Err(NntpError::ConnectionLimit(tu.reason));
+                return StatCheckResult::TemporaryError(NntpError::ConnectionLimit(tu.reason));
             }
             if let Some(af) =
-                self.auth_failure_from_disabled_providers(post_date, &HashSet::new(), None)
+                self.auth_failure_from_disabled_providers(post_date, &empty_excluded, None)
             {
                 tracing::warn!(
                     component = "nntp",
@@ -42,71 +106,75 @@ impl ProviderPool {
                     reason = %af.reason,
                     "STAT pre-check blocked: all eligible providers auth-locked"
                 );
-                return Err(NntpError::AuthFailed(af.reason));
+                return StatCheckResult::TemporaryError(NntpError::AuthFailed(af.reason));
             }
-            return Ok(false);
+            return StatCheckResult::NotFound;
         }
         let mut last_limit_err: Option<NntpError> = None;
         let mut last_primary_auth_err: Option<NntpError> = None;
         let mut last_transport_err: Option<NntpError> = None;
         let article_ctx = ArticleProviderContext {
             post_date,
-            excluded_servers: Arc::new(HashSet::new()),
+            excluded_servers: Arc::new(empty_excluded),
         };
         for prio_group in groups {
             for provider in prio_group {
+                let (srv_name, is_required, send_group) = {
+                    let c = provider.config_snapshot();
+                    (c.name, c.required, c.send_group)
+                };
                 let _hp = provider.enter_high_priority();
                 let permit = provider.acquire_permit().await;
                 drop(_hp);
-                let permit = permit.ok_or(NntpError::ConnectionClosed)?;
+                let Some(permit) = permit else {
+                    if is_required {
+                        return StatCheckResult::RequiredFailure(RequiredServerFailure {
+                            server_name: srv_name,
+                            reason: NntpError::ConnectionClosed.to_string(),
+                        });
+                    }
+                    return StatCheckResult::TemporaryError(NntpError::ConnectionClosed);
+                };
                 let mut conn = match self.checkout_conn(&provider, &article_ctx).await {
                     Ok(c) => c,
                     Err(e) => {
-                        if e.is_temporary_provider_backoff() {
-                            last_limit_err = Some(e);
-                        } else if matches!(e, NntpError::AuthFailed(_)) {
-                            let is_global_backup = self.is_backup_priority_provider(&provider);
-                            let is_date_backup =
-                                self.is_backup_priority_provider_for_date(&provider, post_date);
-                            self.record_auth_failure(&provider, &e, is_global_backup);
-                            if !is_date_backup && last_primary_auth_err.is_none() {
-                                last_primary_auth_err = Some(e);
-                            }
-                        } else {
-                            if matches!(e, NntpError::QuotaExceeded(_)) {
-                                provider.on_quota_exceeded(e.to_string());
-                            }
-                            last_transport_err = Some(e);
-                        }
+                        let req_fail = self.classify_stat_provider_error(
+                            &provider,
+                            post_date,
+                            is_required,
+                            false,
+                            e,
+                            &mut last_limit_err,
+                            &mut last_primary_auth_err,
+                            &mut last_transport_err,
+                        );
                         drop(permit);
+                        if let Some(rf) = req_fail {
+                            return StatCheckResult::RequiredFailure(rf);
+                        }
                         continue;
                     }
                 };
                 if let Some(g) = group {
-                    if provider.config_snapshot().send_group {
+                    if send_group {
                         if let Err(e) = conn.ensure_group(g).await {
                             if !e.is_no_such_group() {
-                                if e.is_temporary_provider_backoff() {
-                                    self.apply_connection_limit_backoff(&provider, &e);
-                                    last_limit_err = Some(e);
-                                } else if matches!(e, NntpError::AuthFailed(_)) {
-                                    let is_global_backup =
-                                        self.is_backup_priority_provider(&provider);
-                                    let is_date_backup = self
-                                        .is_backup_priority_provider_for_date(&provider, post_date);
-                                    self.record_auth_failure(&provider, &e, is_global_backup);
-                                    if !is_date_backup && last_primary_auth_err.is_none() {
-                                        last_primary_auth_err = Some(e);
-                                    }
-                                } else {
-                                    if matches!(e, NntpError::QuotaExceeded(_)) {
-                                        provider.on_quota_exceeded(e.to_string());
-                                    }
-                                    last_transport_err = Some(e);
-                                }
+                                let req_fail = self.classify_stat_provider_error(
+                                    &provider,
+                                    post_date,
+                                    is_required,
+                                    true,
+                                    e,
+                                    &mut last_limit_err,
+                                    &mut last_primary_auth_err,
+                                    &mut last_transport_err,
+                                );
                                 drop(conn);
                                 provider.record_conn_closed();
                                 drop(permit);
+                                if let Some(rf) = req_fail {
+                                    return StatCheckResult::RequiredFailure(rf);
+                                }
                                 continue;
                             }
                         }
@@ -118,7 +186,7 @@ impl ProviderPool {
                         provider.on_command_success();
                         self.checkin_conn(&provider, conn);
                         drop(permit);
-                        return Ok(true);
+                        return StatCheckResult::Found;
                     }
                     Ok(false) => {
                         provider.on_command_success();
@@ -126,36 +194,32 @@ impl ProviderPool {
                         drop(permit);
                     }
                     Err(e) => {
-                        if e.is_temporary_provider_backoff() {
-                            self.apply_connection_limit_backoff(&provider, &e);
-                            last_limit_err = Some(e);
-                        } else if matches!(e, NntpError::AuthFailed(_)) {
-                            let is_global_backup = self.is_backup_priority_provider(&provider);
-                            let is_date_backup =
-                                self.is_backup_priority_provider_for_date(&provider, post_date);
-                            self.record_auth_failure(&provider, &e, is_global_backup);
-                            if !is_date_backup && last_primary_auth_err.is_none() {
-                                last_primary_auth_err = Some(e);
-                            }
-                        } else {
-                            if matches!(e, NntpError::QuotaExceeded(_)) {
-                                provider.on_quota_exceeded(e.to_string());
-                            }
-                            last_transport_err = Some(e);
-                        }
+                        let req_fail = self.classify_stat_provider_error(
+                            &provider,
+                            post_date,
+                            is_required,
+                            true,
+                            e,
+                            &mut last_limit_err,
+                            &mut last_primary_auth_err,
+                            &mut last_transport_err,
+                        );
                         drop(conn);
                         provider.record_conn_closed();
                         drop(permit);
+                        if let Some(rf) = req_fail {
+                            return StatCheckResult::RequiredFailure(rf);
+                        }
                     }
                 }
             }
         }
         if let Some(err) = last_limit_err {
-            return Err(err);
+            return StatCheckResult::TemporaryError(err);
         }
         // A backup miss cannot confirm absence on an inaccessible top-eligible tier.
         if let Some(err) = last_primary_auth_err {
-            return Err(err);
+            return StatCheckResult::TemporaryError(err);
         }
         // Earlier calls may already have backed off or auth-locked the top retention-eligible tier
         // out of `priority_groups(post_date)`. Check relative to `post_date` retention.
@@ -170,20 +234,38 @@ impl ProviderPool {
                 Some(priority),
                 include_optional,
             ) {
-                return Err(NntpError::ConnectionLimit(tu.reason));
+                return StatCheckResult::TemporaryError(NntpError::ConnectionLimit(tu.reason));
             }
             if let Some(af) = self.auth_failure_from_disabled_providers(
                 post_date,
                 &article_ctx.excluded_servers,
                 Some(priority),
             ) {
-                return Err(NntpError::AuthFailed(af.reason));
+                return StatCheckResult::TemporaryError(NntpError::AuthFailed(af.reason));
             }
         }
         if let Some(err) = last_transport_err {
-            return Err(err);
+            return StatCheckResult::TemporaryError(err);
         }
-        Ok(false)
+        StatCheckResult::NotFound
+    }
+
+    /// Check article availability using `STAT` across priority groups (pre-check).
+    pub async fn stat_article(
+        &self,
+        bracketed_id: &str,
+        group: Option<&str>,
+        post_date: Option<i64>,
+    ) -> NntpResult<bool> {
+        match self.stat_article_checked(bracketed_id, group, post_date).await {
+            StatCheckResult::Found => Ok(true),
+            StatCheckResult::NotFound => Ok(false),
+            StatCheckResult::RequiredFailure(rf) => Err(NntpError::ConnectFailed(format!(
+                "Required server '{}' failed: {}",
+                rf.server_name, rf.reason
+            ))),
+            StatCheckResult::TemporaryError(e) => Err(e),
+        }
     }
 
     /// Fetch a batch of articles using priority-group failover and per-connection pipelining
@@ -225,6 +307,25 @@ impl ProviderPool {
         let mut saw_healthy_430: Vec<bool> = vec![false; n];
         let mut quota_alerts: Vec<String> = Vec::new();
         let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
+
+        if let Some(rf) = self.required_provider_unavailable(post_date, excluded_servers) {
+            tracing::warn!(
+                component = "nntp",
+                server = %rf.server_name,
+                reason = %rf.reason,
+                "Batch fetch blocked: required server already unavailable"
+            );
+            return BatchFetchOutcome {
+                results: (0..n)
+                    .map(|_| Err(NntpError::ConnectFailed(rf.reason.clone())))
+                    .collect(),
+                required_failure: Some(rf),
+                temporary_unavailable: None,
+                auth_failure: None,
+                provider_warnings,
+                quota_alerts,
+            };
+        }
 
         let prio_groups: Vec<Vec<Arc<ProviderRuntime>>> = self
             .priority_groups(post_date)

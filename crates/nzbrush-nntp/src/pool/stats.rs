@@ -116,6 +116,7 @@ impl PeriodBytesTracker {
 /// Traffic counters, article tallies, and rolling throughput window for one NNTP provider.
 pub(super) struct ProviderStats {
     bytes_total: AtomicU64,
+    quota_baseline_bytes: AtomicU64,
     period_bytes: Mutex<PeriodBytesTracker>,
     speed_window: Mutex<VecDeque<(Instant, u64)>>,
     articles_tried: AtomicU64,
@@ -126,8 +127,14 @@ pub(super) struct ProviderStats {
 impl ProviderStats {
     pub(super) fn new(initial: Option<&ServerStatsRecord>) -> Self {
         let now = Timestamp::now();
+        let bytes_total = initial.map(|s| s.bytes_total).unwrap_or(0);
+        let quota_baseline_bytes = initial
+            .map(|s| s.quota_baseline_bytes)
+            .unwrap_or(0)
+            .min(bytes_total);
         Self {
-            bytes_total: AtomicU64::new(initial.map(|s| s.bytes_total).unwrap_or(0)),
+            bytes_total: AtomicU64::new(bytes_total),
+            quota_baseline_bytes: AtomicU64::new(quota_baseline_bytes),
             period_bytes: Mutex::new(PeriodBytesTracker::new(
                 now,
                 initial.map(|s| s.bytes_day).unwrap_or(0),
@@ -143,6 +150,16 @@ impl ProviderStats {
 
     pub(super) fn bytes_total(&self) -> u64 {
         self.bytes_total.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn quota_bytes_used(&self) -> u64 {
+        self.bytes_total()
+            .saturating_sub(self.quota_baseline_bytes.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn reset_quota_baseline(&self) {
+        self.quota_baseline_bytes
+            .store(self.bytes_total(), Ordering::Relaxed);
     }
 
     pub(super) fn record_bytes_at(&self, bytes: u64, ts: Timestamp) {
@@ -188,6 +205,7 @@ impl ProviderStats {
         let is_full = self.period_bytes.lock().reset(scope, now);
         if is_full {
             self.bytes_total.store(0, Ordering::Relaxed);
+            self.quota_baseline_bytes.store(0, Ordering::Relaxed);
             self.articles_tried.store(0, Ordering::Relaxed);
             self.articles_success.store(0, Ordering::Relaxed);
             self.articles_failed.store(0, Ordering::Relaxed);
@@ -213,6 +231,7 @@ impl ProviderStats {
             articles_success: self.articles_success.load(Ordering::Relaxed),
             articles_failed: self.articles_failed.load(Ordering::Relaxed),
             last_error,
+            quota_baseline_bytes: self.quota_baseline_bytes.load(Ordering::Relaxed),
         }
     }
 }

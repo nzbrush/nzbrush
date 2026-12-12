@@ -69,6 +69,23 @@ impl ProviderPool {
             return summary;
         }
 
+        if let Some(rf) =
+            self.required_provider_unavailable(options.post_date, &options.excluded_servers)
+        {
+            tracing::warn!(
+                component = "nntp",
+                server = %rf.server_name,
+                reason = %rf.reason,
+                "Dynamic stream blocked: required server already unavailable"
+            );
+            summary.required_failure = Some(rf);
+            while let Ok(w) = work_rx.try_recv() {
+                let (w, _) = split(w);
+                summary.cancelled_items.push(w.item);
+            }
+            return summary;
+        }
+
         let prio_groups: Vec<Vec<Arc<ProviderRuntime>>> = self
             .priority_groups(options.post_date)
             .into_iter()
@@ -279,6 +296,25 @@ impl ProviderPool {
                     } else {
                         (stream_post_date, Vec::new())
                     };
+
+                    if let Some(rf) = feeder_pool
+                        .required_provider_unavailable(effective_date, &corrupt_excluded)
+                    {
+                        tracing::warn!(
+                            component = "nntp",
+                            server = %rf.server_name,
+                            reason = %rf.reason,
+                            "Dynamic stream stopped: required server unavailable for item"
+                        );
+                        let mut st = all_states[0].lock();
+                        if st.required_failure.is_none() {
+                            st.required_failure = Some(rf);
+                        }
+                        st.cancelled_out.push(w.item);
+                        internal_stop.store(true, Ordering::SeqCst);
+                        control.notify.notify_waiters();
+                        break;
+                    }
 
                     let (mut carried_limit, mut carried_auth) =
                         if effective_date == stream_post_date && !is_corrupt_failover {

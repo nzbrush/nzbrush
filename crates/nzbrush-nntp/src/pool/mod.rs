@@ -189,6 +189,21 @@ pub struct RequiredServerFailure {
     pub reason: String,
 }
 
+/// Outcome of a pre-check `STAT` probe across the provider pool.
+#[derive(Debug)]
+pub enum StatCheckResult {
+    /// Article exists on an available provider (`223`).
+    Found,
+    /// Article was not found (`430`) across available providers (or no providers configured).
+    NotFound,
+    /// A `required` provider is unavailable or failed during `STAT`; callers must NOT fall
+    /// through to backup servers or proceed to download, and should pause the global queue.
+    RequiredFailure(RequiredServerFailure),
+    /// A non-required provider/network error prevented confirming absence; callers should defer
+    /// to main download retries/failover rather than failing early.
+    TemporaryError(NntpError),
+}
+
 /// Scope of a temporary provider unavailability wait returned by [`ProviderPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderWaitScope {
@@ -709,13 +724,15 @@ impl ProviderPool {
         }
     }
 
-    /// Fully reset temporary backoff timers, escalation rounds, and credential-failure locks
-    /// across all providers (called on explicit user resume or config reload).
+    /// Fully reset temporary backoff timers, escalation rounds, remote quota exhaustion, and
+    /// credential-failure locks across all providers (called on explicit user resume or config reload).
     pub fn reset_provider_failures_on_manual_resume(&self) {
         let guard = self.providers.lock();
         for p in guard.iter() {
-            let was_blocked =
-                p.remaining_backoff().is_some() || p.is_auth_locked() || p.needs_serialized_probe();
+            let was_blocked = p.remaining_backoff().is_some()
+                || p.is_auth_locked()
+                || p.needs_serialized_probe()
+                || p.is_remote_quota_exhausted();
             p.reset_all_failures();
             if was_blocked {
                 tracing::debug!(
@@ -941,6 +958,32 @@ impl ProviderPool {
                 success_epoch_at_failure: snap.success_epoch,
                 single_retry_only: false,
             }
+        })
+    }
+
+    /// If any enabled `required` provider matching `post_date` retention (and not in
+    /// `excluded_servers`) is already unavailable due to quota exhaustion or auth lock,
+    /// return its [`RequiredServerFailure`] so callers immediately stop without touching
+    /// backup/fill providers.
+    pub(super) fn required_provider_unavailable(
+        &self,
+        post_date: Option<i64>,
+        excluded_servers: &HashSet<String>,
+    ) -> Option<RequiredServerFailure> {
+        let guard = self.providers.lock();
+        let mut best: Option<(u8, String, String)> = None;
+        for p in guard.iter() {
+            if let Some((prio, name, reason)) =
+                p.required_unavailable_info(post_date, excluded_servers)
+            {
+                if best.as_ref().is_none_or(|(bp, _, _)| prio < *bp) {
+                    best = Some((prio, name, reason));
+                }
+            }
+        }
+        best.map(|(_, server_name, reason)| RequiredServerFailure {
+            server_name,
+            reason,
         })
     }
 

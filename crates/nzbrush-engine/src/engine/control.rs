@@ -968,6 +968,9 @@ impl NzbEngine {
     pub fn reset_quota(&self) {
         let prev_bytes_used = self.quota_bytes_used.swap(0, Ordering::SeqCst);
         self.pool.reset_quotas();
+        for st in self.pool.all_stats() {
+            let _ = self.store.upsert_server_stats(&st);
+        }
         let auto_resume = self.config.lock().quota_resume;
         let was_quota_paused = self.quota_paused.swap(false, Ordering::SeqCst);
         let auto_resumed = was_quota_paused && auto_resume;

@@ -269,8 +269,9 @@ impl StateStore {
             r#"
             INSERT OR REPLACE INTO server_stats (
                 server_name, bytes_total, bytes_day, bytes_week, bytes_month,
-                articles_tried, articles_success, articles_failed, last_error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                articles_tried, articles_success, articles_failed, last_error,
+                quota_baseline_bytes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
             params![
                 stats.server_name,
@@ -282,6 +283,7 @@ impl StateStore {
                 stats.articles_success as i64,
                 stats.articles_failed as i64,
                 stats.last_error,
+                stats.quota_baseline_bytes as i64,
             ],
         )
         .map_err(db_err)?;
@@ -293,7 +295,8 @@ impl StateStore {
         query_rows(
             &conn,
             "SELECT server_name, bytes_total, bytes_day, bytes_week, bytes_month,
-                    articles_tried, articles_success, articles_failed, last_error
+                    articles_tried, articles_success, articles_failed, last_error,
+                    quota_baseline_bytes
              FROM server_stats",
             [],
             row_to_server_stats,
@@ -340,6 +343,36 @@ impl StateStore {
         conn.execute(
             "DELETE FROM rss_items WHERE feed_name = ?1",
             params![feed_name],
+        )
+        .map_err(db_err)?;
+        conn.execute(
+            "DELETE FROM rss_feed_state WHERE feed_name = ?1",
+            params![feed_name],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn is_rss_feed_initialized(&self, feed_name: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT initialized_at FROM rss_feed_state WHERE feed_name = ?1",
+                params![feed_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_rss_feed_initialized(&self, feed_name: &str, now: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO rss_feed_state (feed_name, initialized_at, last_poll_at)
+             VALUES (?1, ?2, ?2)
+             ON CONFLICT(feed_name) DO UPDATE SET last_poll_at = excluded.last_poll_at",
+            params![feed_name, now],
         )
         .map_err(db_err)?;
         Ok(())

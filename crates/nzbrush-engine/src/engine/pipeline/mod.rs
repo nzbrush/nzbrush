@@ -3,19 +3,26 @@ mod par2_select;
 
 use super::checkpoint::{disk_signature_matches, DownloadPhaseOutcome};
 use super::*;
+use nzbrush_nntp::pool::StatCheckResult;
+use nzbrush_nntp::RequiredServerFailure;
 use par2_fetch::EnginePar2Fetcher;
 use par2_select::{count_par2_sets_in_dir, Par2FetchPause};
 #[cfg(test)]
 pub(super) use par2_select::{parse_par2_volume_slice_count, select_recovery_volume_batch};
 use tracing::Instrument;
 
+/// Clock-skew tolerance for file post timestamps when evaluating propagation delay.
+/// Bogus future timestamps beyond this threshold are ignored so they cannot stall a job forever.
+const FUTURE_CLOCK_SKEW_TOLERANCE_SECS: i64 = 15 * 60;
+
 /// Releases the schedule loop's in-flight expiry dispatch flag on completion, panic, or abort.
 struct ExpiryDispatchGuard(Arc<AtomicBool>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum PreCheckOutcome {
     Passed,
     FailedEarly,
+    RequiredServerFailed(RequiredServerFailure),
     AbortedRemoved,
     Interrupted,
 }
@@ -27,6 +34,46 @@ impl Drop for ExpiryDispatchGuard {
 }
 
 impl NzbEngine {
+    fn effective_propagation_post_date(&self, job: &JobRecord, now: i64) -> Result<Option<i64>> {
+        let max_valid = now.saturating_add(FUTURE_CLOCK_SKEW_TOLERANCE_SECS);
+        let newest_file_date = self
+            .store
+            .get_job_files(&job.nzo_id)?
+            .into_iter()
+            .filter(|f| !f.deleted && f.post_date > 0 && f.post_date <= max_valid)
+            .map(|f| f.post_date)
+            .max();
+        Ok(newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid)))
+    }
+
+    async fn pause_for_required_server_failure(
+        &self,
+        job: &mut JobRecord,
+        req_fail: RequiredServerFailure,
+        elapsed_secs: u64,
+        stage: &str,
+    ) -> Result<()> {
+        let msg = format!(
+            "Required server '{}' failed: {}",
+            req_fail.server_name, req_fail.reason
+        );
+        tracing::warn!(
+            component = "pipeline",
+            nzo_id = %job.nzo_id,
+            stage,
+            server = %req_fail.server_name,
+            reason = %req_fail.reason,
+            elapsed_secs,
+            "Download paused: required server failed"
+        );
+        job.status = JobStatus::Queued;
+        self.store.update_job_progress(job)?;
+        let _ = self.store.record_warning("WARNING", &msg);
+        self.provider_auth_paused.store(true, Ordering::SeqCst);
+        self.pause_global(Some(msg)).await;
+        Ok(())
+    }
+
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
     fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
@@ -95,9 +142,9 @@ impl NzbEngine {
                 }
                 // Propagation delay check: Force skips propagation delay!
                 if cfg.propagation_delay_mins > 0 {
-                    if let Some(pdate) = job.post_date {
+                    if let Some(pdate) = self.effective_propagation_post_date(&job, now)? {
                         let age_secs = now.saturating_sub(pdate);
-                        if age_secs < (cfg.propagation_delay_mins as i64) * 60 {
+                        if age_secs < (cfg.propagation_delay_mins as i64).saturating_mul(60) {
                             if cfg.top_only && is_top {
                                 return Ok(None);
                             }
@@ -182,7 +229,7 @@ impl NzbEngine {
                         return Ok(PreCheckOutcome::Interrupted);
                     }
                     tokio::select! {
-                        res = self.pool.stat_article(&bid, group, f.article_date()) => res,
+                        res = self.pool.stat_article_checked(&bid, group, f.article_date()) => res,
                         _ = shutdown => return Ok(PreCheckOutcome::Interrupted),
                     }
                 };
@@ -193,11 +240,22 @@ impl NzbEngine {
                     return Ok(PreCheckOutcome::Interrupted);
                 }
                 match stat_res {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    StatCheckResult::Found => {}
+                    StatCheckResult::NotFound => {
                         missing += 1;
                     }
-                    Err(err) => {
+                    StatCheckResult::RequiredFailure(rf) => {
+                        tracing::warn!(
+                            component = "pipeline",
+                            nzo_id = %job.nzo_id,
+                            server = %rf.server_name,
+                            reason = %rf.reason,
+                            decision = "pause_required",
+                            "Pre-check paused: required server failed"
+                        );
+                        return Ok(PreCheckOutcome::RequiredServerFailed(rf));
+                    }
+                    StatCheckResult::TemporaryError(err) => {
                         let missing_pct = if checked == 0 {
                             0.0
                         } else {
@@ -213,8 +271,9 @@ impl NzbEngine {
                             reason = %err,
                             "Pre-check deferred to main download due to provider/network error"
                         );
-                        // Any provider, auth, transport, timeout, TLS, or protocol error is not a
-                        // confirmed missing article; defer to main download retries and failover.
+                        // Any non-required provider, auth, transport, timeout, TLS, or protocol
+                        // error is not a confirmed missing article; defer to main download retries
+                        // and failover.
                         return Ok(PreCheckOutcome::Passed);
                     }
                 }
@@ -332,6 +391,19 @@ impl NzbEngine {
                     self.finalize_failed_job(&mut job, fail_msg, 0, 0).await?;
                     drop(_guard);
                     self.check_idle_and_end_of_queue().await?;
+                    return Ok(true);
+                }
+                PreCheckOutcome::RequiredServerFailed(req_fail) => {
+                    for st in self.pool.all_stats() {
+                        let _ = self.store.upsert_server_stats(&st);
+                    }
+                    self.pause_for_required_server_failure(
+                        &mut job,
+                        req_fail,
+                        dl_start.elapsed().as_secs(),
+                        "pre_check",
+                    )
+                    .await?;
                     return Ok(true);
                 }
                 PreCheckOutcome::AbortedRemoved => {
@@ -536,22 +608,13 @@ impl NzbEngine {
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    server = %req_fail.server_name,
-                    reason = %req_fail.reason,
-                    elapsed_secs = download_time,
-                    "Download paused: required server failed"
-                );
-                job.status = JobStatus::Queued;
-                self.store.update_job_progress(&job)?;
-                self.provider_auth_paused.store(true, Ordering::SeqCst);
-                self.pause_global(Some(format!(
-                    "Required server '{}' failed: {}",
-                    req_fail.server_name, req_fail.reason
-                )))
-                .await;
+                self.pause_for_required_server_failure(
+                    &mut job,
+                    req_fail,
+                    download_time,
+                    "download",
+                )
+                .await?;
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {

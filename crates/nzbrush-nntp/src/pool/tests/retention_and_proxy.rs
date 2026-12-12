@@ -1080,3 +1080,289 @@ async fn test_conn_slots_shrink_debt_retires_permits_without_leaking_semaphore_a
     assert_eq!(slots.semaphore_strong_count(), 1);
     assert!(slots.has_idle_capacity());
 }
+
+#[tokio::test]
+async fn test_stat_article_checked_enforces_required_provider_and_preserves_430_fill() {
+    // 1. Required primary returning 502 quota exceeded + healthy backup:
+    //    - 1st STAT returns RequiredFailure with 0 backup requests.
+    //    - 2nd STAT immediately returns RequiredFailure with 0 backup requests (already exhausted).
+    //    - dynamic_stream entry immediately returns required_failure with 0 backup requests.
+    {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let primary_stat_calls = Arc::new(AtomicUsize::new(0));
+        let primary_stat_srv = Arc::clone(&primary_stat_calls);
+
+        let primary_srv = tokio::spawn(async move {
+            while let Ok((socket, _)) = primary_listener.accept().await {
+                let stats = Arc::clone(&primary_stat_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let _ = w.write_all(b"200 Primary Ready\r\n").await;
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim().to_string();
+                        line.clear();
+                        if cmd.starts_with("STAT ") {
+                            stats.fetch_add(1, Ordering::SeqCst);
+                            let _ = w.write_all(b"502 Download quota limit exceeded\r\n").await;
+                            let _ = w.flush().await;
+                            break;
+                        } else if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut backup_bodies = HashMap::new();
+        backup_bodies.insert("<art1@test>".to_string(), b"backup-body\r\n".to_vec());
+        let backup_state = MockServerState::new(backup_bodies);
+        let (backup_port, backup_srv) = spawn_mock_nntp(Arc::clone(&backup_state)).await;
+
+        let mut primary_cfg = make_server_cfg("req_primary", primary_port, 0, 1, 1);
+        primary_cfg.required = true;
+        let backup_cfg = make_server_cfg("healthy_backup", backup_port, 1, 1, 1);
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![primary_cfg, backup_cfg],
+            ProxyConfig::default(),
+            1,
+            1,
+            0,
+            &[],
+        ));
+
+        match pool.stat_article_checked("<art1@test>", None, None).await {
+            StatCheckResult::RequiredFailure(rf) => {
+                assert_eq!(rf.server_name, "req_primary");
+                assert!(
+                    rf.reason.to_ascii_lowercase().contains("quota"),
+                    "expected quota reason, got {:?}",
+                    rf.reason
+                );
+            }
+            other => panic!("expected RequiredFailure on 1st STAT, got {other:?}"),
+        }
+        assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "backup server must receive 0 connections when required primary fails STAT"
+        );
+
+        // 2nd STAT call: required primary is already remote-quota-exhausted -> immediate RequiredFailure,
+        // 0 additional requests to primary and 0 connections to backup!
+        match pool.stat_article_checked("<art1@test>", None, None).await {
+            StatCheckResult::RequiredFailure(rf) => {
+                assert_eq!(rf.server_name, "req_primary");
+            }
+            other => panic!("expected RequiredFailure on 2nd STAT, got {other:?}"),
+        }
+        assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "backup server must still receive 0 connections on 2nd STAT"
+        );
+
+        // dynamic_stream entry must also immediately report required_failure with 0 backup connections!
+        let (wtx, wrx) = mpsc::channel(4);
+        let (rtx, _rrx) = mpsc::channel(4);
+        wtx.send(DynamicWorkItem {
+            item: FetchWorkItem {
+                id: 0,
+                message_id: "<art1@test>".into(),
+                expected_bytes: 0,
+            },
+            group: None,
+            excluded_servers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        drop(wtx);
+        let sum = pool
+            .fetch_stream_dynamic(wrx, FetchStreamOptions::default(), rtx, StreamControl::new())
+            .await;
+        let rf = sum
+            .required_failure
+            .expect("dynamic_stream entry must report required_failure");
+        assert_eq!(rf.server_name, "req_primary");
+        assert_eq!(sum.cancelled_items.len(), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "dynamic_stream must never touch backup when required primary is already exhausted"
+        );
+
+        primary_srv.abort();
+        backup_srv.abort();
+    }
+
+    // 2. Required primary returning 430 + backup returning 223 -> Found (430 fill behavior preserved).
+    {
+        let primary_state = MockServerState::new(HashMap::new());
+        let (primary_port, primary_srv) = spawn_mock_nntp(Arc::clone(&primary_state)).await;
+
+        let mut backup_bodies = HashMap::new();
+        backup_bodies.insert("<fill@test>".to_string(), b"fill-body\r\n".to_vec());
+        let backup_state = MockServerState::new(backup_bodies);
+        let (backup_port, backup_srv) = spawn_mock_nntp(Arc::clone(&backup_state)).await;
+
+        let mut primary_cfg = make_server_cfg("req_primary_430", primary_port, 0, 1, 1);
+        primary_cfg.required = true;
+        let backup_cfg = make_server_cfg("fill_backup", backup_port, 1, 1, 1);
+
+        let pool = ProviderPool::new(
+            vec![primary_cfg, backup_cfg],
+            ProxyConfig::default(),
+            1,
+            1,
+            0,
+            &[],
+        );
+
+        assert!(
+            matches!(
+                pool.stat_article_checked("<fill@test>", None, None).await,
+                StatCheckResult::Found
+            ),
+            "required primary 430 must still allow fill backup to report Found"
+        );
+        assert_eq!(primary_state.connections_accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_state.connections_accepted.load(Ordering::SeqCst), 1);
+
+        primary_srv.abort();
+        backup_srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_local_quota_reset_baseline_and_manual_resume_remote_quota_separation() {
+    // Part A: Local quota_bytes tracks usage relative to quota_baseline_bytes;
+    //         reset_quotas() advances baseline while preserving lifetime bytes_total,
+    //         and reset_provider_failures_on_manual_resume() does NOT bypass local quota.
+    let mut bodies = HashMap::new();
+    bodies.insert("<q1@test>".to_string(), vec![b'A'; 600]);
+    bodies.insert("<q2@test>".to_string(), vec![b'B'; 600]);
+    let (port, srv) = spawn_mock_nntp(MockServerState::new(bodies)).await;
+
+    let mut cfg = make_server_cfg("local_q", port, 0, 1, 1);
+    cfg.quota_bytes = 500;
+    let pool = ProviderPool::new(vec![cfg.clone()], ProxyConfig::default(), 1, 1, 0, &[]);
+
+    // Download 600 bytes (> 500 quota).
+    let b1 = pool.fetch_batch(&["<q1@test>".to_string()], None, None).await;
+    assert!(b1.results[0].is_ok());
+
+    let st_before = pool.all_stats();
+    let total_after_first = st_before[0].bytes_total;
+    assert!(total_after_first >= 600);
+    assert_eq!(st_before[0].quota_baseline_bytes, 0);
+
+    // Local quota is now exhausted; manual resume MUST NOT bypass configured local quota.
+    assert!(!pool.providers.lock()[0].is_available(None));
+    pool.reset_provider_failures_on_manual_resume();
+    assert!(
+        !pool.providers.lock()[0].is_available(None),
+        "manual resume must preserve local quota exhaustion"
+    );
+
+    // reset_quotas() advances quota_baseline_bytes to bytes_total without wiping lifetime bytes_total.
+    pool.reset_quotas();
+    let st_after_reset = pool.all_stats();
+    assert_eq!(st_after_reset[0].bytes_total, total_after_first);
+    assert_eq!(st_after_reset[0].quota_baseline_bytes, total_after_first);
+    assert!(pool.providers.lock()[0].is_available(None));
+
+    // Reloading a fresh ProviderPool from persisted stats preserves quota_baseline_bytes.
+    let reloaded = ProviderPool::new(
+        vec![cfg],
+        ProxyConfig::default(),
+        1,
+        1,
+        0,
+        &st_after_reset,
+    );
+    assert!(
+        reloaded.providers.lock()[0].is_available(None),
+        "persisted quota_baseline_bytes must keep provider available across restart"
+    );
+
+    // Next download succeeds and increases lifetime bytes_total past baseline.
+    let b2 = reloaded
+        .fetch_batch(&["<q2@test>".to_string()], None, None)
+        .await;
+    assert!(b2.results[0].is_ok());
+    let st_after_second = reloaded.all_stats();
+    assert!(st_after_second[0].bytes_total > total_after_first);
+    assert_eq!(st_after_second[0].quota_baseline_bytes, total_after_first);
+    assert!(!reloaded.providers.lock()[0].is_available(None));
+
+    // Part B: Remote NNTP 502 quota exhaustion IS cleared by reset_provider_failures_on_manual_resume().
+    let remote_fail = Arc::new(AtomicBool::new(true));
+    let remote_fail_srv = Arc::clone(&remote_fail);
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_port = r_listener.local_addr().unwrap().port();
+    let r_srv = tokio::spawn(async move {
+        while let Ok((socket, _)) = r_listener.accept().await {
+            let fail = Arc::clone(&remote_fail_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let _ = w.write_all(b"200 Ready\r\n").await;
+                let _ = w.flush().await;
+                let mut br = BufReader::new(r);
+                let mut line = String::new();
+                while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let cmd = line.trim().to_string();
+                    line.clear();
+                    if let Some(mid) = cmd.strip_prefix("BODY ") {
+                        if fail.load(Ordering::SeqCst) {
+                            let _ = w.write_all(b"502 Download quota limit exceeded\r\n").await;
+                            let _ = w.flush().await;
+                            break;
+                        } else {
+                            let resp = format!("222 0 {mid}\r\nrecovered\r\n.\r\n");
+                            let _ = w.write_all(resp.as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    } else if cmd.starts_with("QUIT") {
+                        let _ = w.write_all(b"205 Bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let r_pool = ProviderPool::new(
+        vec![make_server_cfg("remote_q", r_port, 0, 1, 1)],
+        ProxyConfig::default(),
+        1,
+        1,
+        0,
+        &[],
+    );
+    let r1 = r_pool
+        .fetch_batch(&["<r1@test>".to_string()], None, None)
+        .await;
+    assert!(matches!(r1.results[0], Err(NntpError::QuotaExceeded(_))));
+    assert!(!r_pool.providers.lock()[0].is_available(None));
+
+    // Remote server recovers, and manual resume clears remote quota exhaustion.
+    remote_fail.store(false, Ordering::SeqCst);
+    r_pool.reset_provider_failures_on_manual_resume();
+    assert!(r_pool.providers.lock()[0].is_available(None));
+
+    let r2 = r_pool
+        .fetch_batch(&["<r1@test>".to_string()], None, None)
+        .await;
+    assert_eq!(r2.results[0].as_ref().unwrap().1, b"recovered\r\n");
+
+    srv.abort();
+    r_srv.abort();
+}

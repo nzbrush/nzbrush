@@ -26,11 +26,17 @@ struct HealthInner {
     auth_failed: bool,
     auth_backoff_until: Option<Instant>,
     auth_fail_rounds: usize,
-    quota_exhausted: bool,
+    local_quota_exhausted: bool,
+    remote_quota_exhausted: bool,
+    remote_quota_reason: Option<String>,
     last_error: Option<String>,
 }
 
 impl HealthInner {
+    fn is_quota_exhausted(&self) -> bool {
+        self.local_quota_exhausted || self.remote_quota_exhausted
+    }
+
     fn is_auth_locked_at(&self, now: Instant) -> bool {
         if !self.auth_failed {
             return false;
@@ -49,6 +55,8 @@ impl HealthInner {
         self.auth_failed = false;
         self.auth_backoff_until = None;
         self.auth_fail_rounds = 0;
+        self.remote_quota_exhausted = false;
+        self.remote_quota_reason = None;
         self.consecutive_failures = 0;
     }
 }
@@ -76,7 +84,9 @@ impl ProviderHealth {
                 auth_failed: false,
                 auth_backoff_until: None,
                 auth_fail_rounds: 0,
-                quota_exhausted: false,
+                local_quota_exhausted: false,
+                remote_quota_exhausted: false,
+                remote_quota_reason: None,
                 last_error: initial_last_error,
             }),
         }
@@ -146,33 +156,65 @@ impl ProviderHealth {
         inner.in_limit_backoff || inner.auth_fail_rounds > 0
     }
 
+    pub(super) fn is_remote_quota_exhausted(&self) -> bool {
+        self.inner.lock().remote_quota_exhausted
+    }
+
+    /// Return the active quota exhaustion reason (local configured quota or remote NNTP 502 quota),
+    /// tripping `local_quota_exhausted` when `quota_bytes > 0 && quota_used_bytes >= quota_bytes`.
+    pub(super) fn quota_exhaustion_reason(
+        &self,
+        quota_bytes: u64,
+        quota_used_bytes: u64,
+    ) -> Option<String> {
+        let mut inner = self.inner.lock();
+        if quota_bytes > 0 && quota_used_bytes >= quota_bytes {
+            inner.local_quota_exhausted = true;
+            return Some("Local server quota exceeded".to_string());
+        }
+        if inner.local_quota_exhausted {
+            return Some("Local server quota exceeded".to_string());
+        }
+        if inner.remote_quota_exhausted {
+            return Some(
+                inner
+                    .remote_quota_reason
+                    .clone()
+                    .or_else(|| inner.last_error.clone())
+                    .unwrap_or_else(|| "Remote server quota exceeded".to_string()),
+            );
+        }
+        None
+    }
+
     pub(super) fn is_eligible_without_backoff_check(&self) -> bool {
         let now = Instant::now();
         let inner = self.inner.lock();
-        !inner.quota_exhausted && !inner.is_auth_locked_at(now)
+        !inner.is_quota_exhausted() && !inner.is_auth_locked_at(now)
     }
 
     pub(super) fn is_healthy_at(&self, now: Instant) -> bool {
         let inner = self.inner.lock();
-        if inner.quota_exhausted || inner.is_auth_locked_at(now) {
+        if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) {
             return false;
         }
         !inner.backoff_until.is_some_and(|until| now < until)
     }
 
-    /// Check availability while also tripping `quota_exhausted` if `bytes_total >= quota_bytes`.
+    /// Check availability while also tripping `local_quota_exhausted` if
+    /// `quota_bytes > 0 && quota_used_bytes >= quota_bytes`.
     pub(super) fn check_available_with_quota(
         &self,
         quota_bytes: u64,
-        bytes_total: u64,
+        quota_used_bytes: u64,
         now: Instant,
     ) -> bool {
         let mut inner = self.inner.lock();
-        if inner.quota_exhausted || inner.is_auth_locked_at(now) {
+        if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) {
             return false;
         }
-        if quota_bytes > 0 && bytes_total >= quota_bytes {
-            inner.quota_exhausted = true;
+        if quota_bytes > 0 && quota_used_bytes >= quota_bytes {
+            inner.local_quota_exhausted = true;
             return false;
         }
         !inner.backoff_until.is_some_and(|until| now < until)
@@ -182,7 +224,7 @@ impl ProviderHealth {
     /// in a future limit-backoff window (and neither quota-exhausted nor auth-locked).
     pub(super) fn active_limit_backoff_snapshot(&self, now: Instant) -> Option<ActiveLimitBackoff> {
         let inner = self.inner.lock();
-        if inner.quota_exhausted || inner.is_auth_locked_at(now) || !inner.in_limit_backoff {
+        if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) || !inner.in_limit_backoff {
             return None;
         }
         let until = inner.backoff_until?;
@@ -240,14 +282,18 @@ impl ProviderHealth {
 
     pub(super) fn reset_quota(&self) {
         let mut inner = self.inner.lock();
-        inner.quota_exhausted = false;
+        inner.local_quota_exhausted = false;
+        inner.remote_quota_exhausted = false;
+        inner.remote_quota_reason = None;
         inner.backoff_until = None;
         inner.limit_wave_escalated = false;
     }
 
     pub(super) fn clear_on_stats_reset(&self) {
         let mut inner = self.inner.lock();
-        inner.quota_exhausted = false;
+        inner.local_quota_exhausted = false;
+        inner.remote_quota_exhausted = false;
+        inner.remote_quota_reason = None;
         inner.last_error = None;
     }
 
@@ -414,9 +460,10 @@ impl ProviderHealth {
 
     pub(super) fn on_quota_exceeded(&self, err_msg: String) {
         let mut inner = self.inner.lock();
+        inner.remote_quota_exhausted = true;
+        inner.remote_quota_reason = Some(err_msg.clone());
         inner.last_error = Some(err_msg);
         inner.consecutive_failures += 1;
-        inner.quota_exhausted = true;
     }
 
     pub(super) fn on_general_error(&self, err_msg: String, is_optional: bool) {

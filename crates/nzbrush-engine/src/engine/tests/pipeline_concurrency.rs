@@ -1021,3 +1021,499 @@ async fn pre_check_defers_on_stat_transport_error_and_still_fails_on_genuine_430
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn pre_check_required_server_quota_502_pauses_globally_without_touching_backup() {
+    let payload = b"required-precheck-502-payload-0123456789".to_vec();
+
+    // Test both without a backup server and with a healthy backup server.
+    for with_backup in [false, true] {
+        let label = if with_backup {
+            "req_502_with_backup"
+        } else {
+            "req_502_solo"
+        };
+        let (nzb_xml, bodies) = build_single_file_yenc_nzb(label, "req.bin", &payload);
+        let (primary_port, primary_stat, primary_body, primary_srv) = spawn_pipeline_mock_nntp(
+            bodies.clone(),
+            PreCheckStatMode::Reply("502 Download quota limit exceeded\r\n"),
+        )
+        .await;
+
+        let mut servers = vec![ServerConfig {
+            name: "req_primary".into(),
+            host: "127.0.0.1".into(),
+            port: primary_port,
+            priority: 0,
+            connections: 1,
+            required: true,
+            ..Default::default()
+        }];
+
+        let backup = if with_backup {
+            let (bport, bstat, bbody, bsrv) =
+                spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+            servers.push(ServerConfig {
+                name: "backup_fill".into(),
+                host: "127.0.0.1".into(),
+                port: bport,
+                priority: 1,
+                connections: 1,
+                required: false,
+                ..Default::default()
+            });
+            Some((bstat, bbody, bsrv))
+        } else {
+            None
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.pre_check = true;
+        cfg.servers = servers;
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let add = engine
+            .add_nzb_bytes(
+                &format!("{label}.nzb"),
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("ReqPreCheck_{label}")),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+
+        engine.run_until_idle().await.unwrap();
+
+        assert!(
+            engine.is_global_paused(),
+            "{label}: required server 502 during pre-check must pause global queue"
+        );
+        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::Queued,
+            "{label}: job must remain Queued when required server fails pre-check"
+        );
+        assert!(
+            !job.pre_check_done,
+            "{label}: pre_check_done must stay false when required server fails pre-check"
+        );
+        assert_eq!(primary_stat.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            primary_body.load(Ordering::SeqCst),
+            0,
+            "{label}: must not proceed to BODY download after required pre-check failure"
+        );
+        if let Some((bstat, bbody, bsrv)) = backup {
+            assert_eq!(
+                bstat.load(Ordering::SeqCst),
+                0,
+                "{label}: backup server must receive 0 STAT requests"
+            );
+            assert_eq!(
+                bbody.load(Ordering::SeqCst),
+                0,
+                "{label}: backup server must receive 0 BODY requests"
+            );
+            bsrv.abort();
+        }
+        primary_srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn provider_quota_reset_baseline_persists_and_manual_resume_recovers_remote_502() {
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Part A: Single server with local quota_bytes = 1000.
+    // Job 1 (~1100B) completes -> Job 2 fails with 0 NNTP requests -> engine.reset_quota() ->
+    // Job 3 downloads and completes while lifetime bytes_total increases and quota_baseline_bytes persists.
+    {
+        let payload = vec![b'Q'; 1100];
+        let (nzb1, bodies1) = build_single_file_yenc_nzb("qjob1", "file1.bin", &payload);
+        let (nzb2, bodies2) = build_single_file_yenc_nzb("qjob2", "file2.bin", &payload);
+        let (nzb3, bodies3) = build_single_file_yenc_nzb("qjob3", "file3.bin", &payload);
+        let mut all_bodies = HashMap::new();
+        all_bodies.extend(bodies1);
+        all_bodies.extend(bodies2);
+        all_bodies.extend(bodies3);
+
+        let (port, _stat_calls, body_calls, srv) =
+            spawn_pipeline_mock_nntp(all_bodies, PreCheckStatMode::Ok223).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut cfg = Config::with_base_dir(data_dir.clone());
+        cfg.pre_check = false;
+        cfg.servers = vec![ServerConfig {
+            name: "quota_srv".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            quota_bytes: 1000,
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg.clone()).unwrap();
+
+        // Job 1 downloads and completes, exceeding quota_bytes (1000).
+        let j1 = engine
+            .add_nzb_bytes(
+                "q1.nzb",
+                nzb1.as_bytes(),
+                AddJobOptions {
+                    name: Some("QuotaJob1".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine.run_until_idle().await.unwrap();
+        assert_eq!(
+            engine.store.get_history_item(&j1).unwrap().unwrap().status,
+            "Completed"
+        );
+        assert_eq!(body_calls.load(Ordering::SeqCst), 1);
+
+        let stats_after_j1 = engine.store.list_server_stats().unwrap();
+        let s1 = stats_after_j1
+            .iter()
+            .find(|s| s.server_name == "quota_srv")
+            .unwrap();
+        let total_after_j1 = s1.bytes_total;
+        assert!(total_after_j1 >= 1000);
+        assert_eq!(s1.quota_baseline_bytes, 0);
+
+        // Job 2 must fail with 0 NNTP requests because local quota is exhausted.
+        let j2 = engine
+            .add_nzb_bytes(
+                "q2.nzb",
+                nzb2.as_bytes(),
+                AddJobOptions {
+                    name: Some("QuotaJob2".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine.run_until_idle().await.unwrap();
+        assert_eq!(
+            engine.store.get_history_item(&j2).unwrap().unwrap().status,
+            "Failed"
+        );
+        assert_eq!(
+            body_calls.load(Ordering::SeqCst),
+            1,
+            "second job must fail with 0 additional NNTP BODY requests when local quota is exceeded"
+        );
+
+        // Reset quota: persists quota_baseline_bytes = bytes_total without wiping lifetime bytes_total.
+        engine.reset_quota();
+        let stats_after_reset = engine.store.list_server_stats().unwrap();
+        let s_reset = stats_after_reset
+            .iter()
+            .find(|s| s.server_name == "quota_srv")
+            .unwrap();
+        assert_eq!(s_reset.bytes_total, total_after_j1);
+        assert_eq!(s_reset.quota_baseline_bytes, total_after_j1);
+
+        // Re-instantiate engine from the same SQLite DB to verify quota_baseline_bytes survives restart!
+        drop(engine);
+        let engine2 = NzbEngine::new(cfg).unwrap();
+        let j3 = engine2
+            .add_nzb_bytes(
+                "q3.nzb",
+                nzb3.as_bytes(),
+                AddJobOptions {
+                    name: Some("QuotaJob3".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        engine2.run_until_idle().await.unwrap();
+        let h3 = engine2.store.get_history_item(&j3).unwrap().unwrap();
+        assert_eq!(h3.status, "Completed");
+        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read(PathBuf::from(&h3.path).join("file3.bin")).unwrap(),
+            payload
+        );
+
+        let stats_after_j3 = engine2.store.list_server_stats().unwrap();
+        let s3 = stats_after_j3
+            .iter()
+            .find(|s| s.server_name == "quota_srv")
+            .unwrap();
+        assert!(
+            s3.bytes_total > total_after_j1,
+            "lifetime bytes_total must increase rather than being wiped"
+        );
+        assert_eq!(s3.quota_baseline_bytes, total_after_j1);
+
+        srv.abort();
+    }
+
+    // Part B: Remote 502 quota exhaustion pauses queue; after remote server recovers,
+    //         manual `engine.resume_global().await` clears remote quota lock and job completes!
+    {
+        let payload = b"remote-502-recovery-payload-0123456789".to_vec();
+        let (nzb_xml, bodies) = build_single_file_yenc_nzb("rem502", "recovered.bin", &payload);
+        let fail_502 = Arc::new(AtomicBool::new(true));
+        let fail_502_srv = Arc::clone(&fail_502);
+        let srv_bodies = Arc::new(bodies);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let fail = Arc::clone(&fail_502_srv);
+                let bodies = Arc::clone(&srv_bodies);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let _ = w.write_all(b"200 Ready\r\n").await;
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim().to_string();
+                        line.clear();
+                        if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                            let mid = mid.trim();
+                            if fail.load(Ordering::SeqCst) {
+                                let _ = w.write_all(b"502 Download quota limit exceeded\r\n").await;
+                                let _ = w.flush().await;
+                                break;
+                            } else if let Some(body) = bodies.get(mid) {
+                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
+                                resp.extend_from_slice(&dot_stuff_body(body));
+                                let _ = w.write_all(&resp).await;
+                                let _ = w.flush().await;
+                            } else {
+                                let _ = w.write_all(b"430 Missing\r\n").await;
+                                let _ = w.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.pre_check = false;
+        cfg.servers = vec![ServerConfig {
+            name: "remote_req".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            required: true,
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "rem502.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("Remote502Job".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        assert!(engine.is_global_paused());
+        assert_eq!(
+            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+
+        // Remote server recovers -> manual resume allows controlled probe -> job completes!
+        fail_502.store(false, Ordering::SeqCst);
+        engine.resume_global().await;
+        engine.run_until_idle().await.unwrap();
+
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        assert_eq!(
+            std::fs::read(PathBuf::from(&hist.path).join("recovered.bin")).unwrap(),
+            payload
+        );
+
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_force() {
+    use nzbrush_core::yenc::encode_yenc;
+
+    fn build_two_file_nzb(
+        prefix: &str,
+        date1: i64,
+        date2: i64,
+        payload1: &[u8],
+        payload2: &[u8],
+    ) -> (String, HashMap<String, Vec<u8>>) {
+        let mid1 = format!("{prefix}_f1@engine.test");
+        let mid2 = format!("{prefix}_f2@engine.test");
+        let mut bodies = HashMap::new();
+        bodies.insert(format!("<{mid1}>"), encode_yenc(payload1, "f1.bin", 128, None));
+        bodies.insert(format!("<{mid2}>"), encode_yenc(payload2, "f2.bin", 128, None));
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+             \x20 <file poster=\"t\" date=\"{date1}\" subject=\"{prefix} [1/2] - &quot;f1.bin&quot; yEnc (1/1)\">\n\
+             \x20   <groups><group>alt.binaries.test</group></groups>\n\
+             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid1}</segment></segments>\n\
+             \x20 </file>\n\
+             \x20 <file poster=\"t\" date=\"{date2}\" subject=\"{prefix} [2/2] - &quot;f2.bin&quot; yEnc (1/1)\">\n\
+             \x20   <groups><group>alt.binaries.test</group></groups>\n\
+             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid2}</segment></segments>\n\
+             \x20 </file>\n\
+             </nzb>",
+            payload1.len(),
+            payload2.len(),
+        );
+        (xml, bodies)
+    }
+
+    let now = Timestamp::now().as_second();
+    let two_hours_ago = now - 2 * 3600;
+    let two_mins_ago = now - 120;
+    let bogus_future = now + 86_400 * 30;
+    let p1 = b"propagation-file-1-payload".to_vec();
+    let p2 = b"propagation-file-2-payload".to_vec();
+
+    // 1. File 1 posted 2h ago, File 2 posted 2m ago with propagation_delay_mins = 60:
+    //    job.post_date still shows oldest (2h ago), but download is deferred with 0 NNTP requests!
+    {
+        let (nzb_xml, bodies) =
+            build_two_file_nzb("prop_recent", two_hours_ago, two_mins_ago, &p1, &p2);
+        let (port, stat_calls, body_calls, srv) =
+            spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.propagation_delay_mins = 60;
+        cfg.servers = vec![ServerConfig {
+            name: "prop_srv".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "prop_recent.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("PropRecent".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            job.post_date,
+            Some(two_hours_ago),
+            "job.post_date must preserve oldest_post_date for UI display"
+        );
+        assert!(
+            !engine.download_next_job().await.unwrap(),
+            "job with newest file posted 2m ago must be deferred under 60m propagation delay"
+        );
+        assert_eq!(
+            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+        assert_eq!(stat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+
+        // Priority::Force must bypass propagation delay and complete immediately!
+        engine.change_job_priority(&nzo_id, Priority::Force).unwrap();
+        engine.run_until_idle().await.unwrap();
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    // 2. File 1 posted 2h ago, File 2 has bogus future timestamp (+30d):
+    //    must ignore the bogus future timestamp and download normally (not stalled forever)!
+    {
+        let (nzb_xml, bodies) =
+            build_two_file_nzb("prop_future", two_hours_ago, bogus_future, &p1, &p2);
+        let (port, _stat_calls, body_calls, srv) =
+            spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.propagation_delay_mins = 60;
+        cfg.servers = vec![ServerConfig {
+            name: "prop_future_srv".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 1,
+            ..Default::default()
+        }];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "prop_future.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    name: Some("PropFuture".into()),
+                    pp: Some(PostProcessLevel::Download),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        engine.run_until_idle().await.unwrap();
+        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(
+            hist.status, "Completed",
+            "bogus +30d future timestamp must not stall job under propagation_delay_mins"
+        );
+        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+}

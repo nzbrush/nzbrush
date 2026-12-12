@@ -250,6 +250,7 @@ pub(super) fn row_to_server_stats(r: &Row<'_>) -> rusqlite::Result<ServerStatsRe
         articles_success: r.get::<_, i64>(6)? as u64,
         articles_failed: r.get::<_, i64>(7)? as u64,
         last_error: r.get(8)?,
+        quota_baseline_bytes: r.get::<_, i64>(9)? as u64,
     })
 }
 
