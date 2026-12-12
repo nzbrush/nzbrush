@@ -24,6 +24,9 @@ pub(in crate::engine) fn us_to_ms_ceil_nonzero(us: u64) -> u64 {
 #[derive(Debug, Clone)]
 pub(in crate::engine) struct DownloadPerfSnapshot {
     pub(in crate::engine) last_article_received_ms: Option<u64>,
+    pub(in crate::engine) last_request_finished_ms: Option<u64>,
+    pub(in crate::engine) network_drain_ms: u64,
+    pub(in crate::engine) network_drain_us: u64,
     pub(in crate::engine) local_tail_started_at: Instant,
     pub(in crate::engine) download_drain_ms: u64,
     pub(in crate::engine) disk_write_wait_ms: u64,
@@ -53,10 +56,13 @@ pub(in crate::engine) fn build_job_perf_telemetry(
         .saturating_add(pp_perf.db_commit_us)
         .saturating_add(extra_db_commit_us);
 
+    let network_drain_us = dl_perf.map_or(0, |d| d.network_drain_us);
     let (time_to_complete_ms, time_to_complete_wall_ms) = if is_completed {
         let tail_start = dl_perf.map_or(pp_start, |d| d.local_tail_started_at);
         let wall_us = duration_to_us(completed_at.saturating_duration_since(tail_start));
-        let local_us = wall_us.saturating_sub(supplemental_par2_download_us);
+        let local_us = wall_us
+            .saturating_sub(supplemental_par2_download_us)
+            .saturating_sub(network_drain_us);
         (
             Some(us_to_ms_ceil_nonzero(local_us)),
             Some(us_to_ms_ceil_nonzero(wall_us)),
@@ -67,6 +73,8 @@ pub(in crate::engine) fn build_job_perf_telemetry(
 
     JobPerfTelemetry {
         last_article_received_ms: dl_perf.and_then(|d| d.last_article_received_ms),
+        last_request_finished_ms: dl_perf.and_then(|d| d.last_request_finished_ms),
+        network_drain_ms: dl_perf.map_or(0, |d| d.network_drain_ms),
         download_drain_ms: dl_perf.map_or(0, |d| d.download_drain_ms),
         supplemental_par2_download_ms,
         disk_write_wait_ms: dl_perf.map_or(0, |d| d.disk_write_wait_ms),
@@ -106,6 +114,10 @@ pub(super) fn log_postproc_completed(
         storage = %final_dir.display(),
         download_secs = download_time,
         postproc_secs = pp_time,
+        last_article_received_ms = perf.last_article_received_ms.unwrap_or(0),
+        last_request_finished_ms = perf.last_request_finished_ms.unwrap_or(0),
+        network_drain_ms = perf.network_drain_ms,
+        download_drain_ms = perf.download_drain_ms,
         time_to_complete_ms = perf.time_to_complete_ms.unwrap_or(0),
         time_to_complete_wall_ms = perf.time_to_complete_wall_ms.unwrap_or(0),
         postproc_total_ms = perf.postproc_total_ms,

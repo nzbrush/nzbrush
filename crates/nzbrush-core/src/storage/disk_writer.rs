@@ -916,12 +916,18 @@ impl super::FileAssembler {
         if runs.is_empty() {
             return None;
         }
+        let prealloc_target = if self.direct_write || self.dispatched_ranges.contiguous_prefix() > 0
+        {
+            self.preallocation_target()
+        } else {
+            None
+        };
         self.cached_bytes = self.cached_bytes.saturating_sub(total_bytes);
         Some(DiskWriteBatch::new(
             file_index,
             filename.to_owned(),
             self.path.clone(),
-            self.preallocation_target(),
+            prealloc_target,
             runs,
             verified_segs,
             total_bytes,
@@ -929,8 +935,33 @@ impl super::FileAssembler {
         ))
     }
 
+    /// Extract strictly the contiguous sequential prefix starting at the current dispatched write
+    /// cursor once at least `min_seq_bytes` are available, never spilling non-contiguous ranges.
+    pub fn take_sequential_flush_batch(
+        &mut self,
+        file_index: usize,
+        filename: &str,
+        min_seq_bytes: usize,
+    ) -> Option<DiskWriteBatch> {
+        if self.pending_cache.is_empty() {
+            return None;
+        }
+        let (seq_keys, seq_bytes) = self.sequential_keys_from_dispatched();
+        if !seq_keys.is_empty() && seq_bytes >= min_seq_bytes {
+            self.pop_keys_into_batch(file_index, filename, seq_keys)
+        } else {
+            None
+        }
+    }
+
     /// Extract a sequential-preferred or spill-triggered [`DiskWriteBatch`] for [`DiskWriter`]
     /// without blocking on disk syscalls.
+    ///
+    /// - When `self.direct_write == true`: flushes contiguous prefix runs at `min_seq_bytes` and
+    ///   spills out-of-order segments once non-sequential cached bytes reach `spill_bytes`.
+    /// - When `self.direct_write == false`: strictly flushes contiguous prefix runs from the
+    ///   current write offset (`dispatched_ranges.contiguous_prefix()`), never writing sparse
+    ///   out-of-order ranges unless emergency cache pressure reaches `self.cache_limit_bytes`.
     pub fn take_flush_batch(
         &mut self,
         file_index: usize,
@@ -942,9 +973,27 @@ impl super::FileAssembler {
             return None;
         }
         let (seq_keys, seq_bytes) = self.sequential_keys_from_dispatched();
-        let spill_limit = spill_bytes.min(self.cache_limit_bytes).max(4096);
         let remaining_after_seq = self.cached_bytes.saturating_sub(seq_bytes);
 
+        if !self.direct_write {
+            let emergency_limit = self.cache_limit_bytes.max(4096);
+            if !seq_keys.is_empty()
+                && (seq_bytes >= min_seq_bytes || self.cached_bytes >= emergency_limit)
+            {
+                if remaining_after_seq >= emergency_limit {
+                    let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
+                    return self.pop_keys_into_batch(file_index, filename, all_keys);
+                }
+                return self.pop_keys_into_batch(file_index, filename, seq_keys);
+            }
+            if remaining_after_seq >= emergency_limit {
+                let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
+                return self.pop_keys_into_batch(file_index, filename, all_keys);
+            }
+            return None;
+        }
+
+        let spill_limit = spill_bytes.min(self.cache_limit_bytes).max(4096);
         if remaining_after_seq >= spill_limit {
             let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
             return self.pop_keys_into_batch(file_index, filename, all_keys);

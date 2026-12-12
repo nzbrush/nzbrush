@@ -276,7 +276,7 @@ impl NzbEngine {
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
 
-        type DecodeTaskOutput = (usize, String, Result<YencFrame>, StreamingPar2Work);
+        type DecodeTaskOutput = (usize, String, Instant, Result<YencFrame>, StreamingPar2Work);
         let mut decode_tasks: FuturesUnordered<tokio::task::JoinHandle<DecodeTaskOutput>> =
             FuturesUnordered::new();
         let mut rx_closed = false;
@@ -591,8 +591,9 @@ impl NzbEngine {
                                         af.last_has_unverified_part_crc,
                                         af.last_declared_file_crc_conflicted,
                                     );
-                                    telemetry
-                                        .record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
+                                    telemetry.record(TelemetryEvent::DbFlush(
+                                        db_flush_started.elapsed(),
+                                    ));
                                     db_flush_res?;
                                 }
                                 last_db_flush = Instant::now();
@@ -707,9 +708,10 @@ impl NzbEngine {
                     rx_closed = true;
                 }
                 StepEvent::Received(Some(work_res)) => {
-                    last_progress_at = Instant::now();
+                    let received_at = Instant::now();
+                    last_progress_at = received_at;
                     last_stall_warn_at = None;
-                    telemetry.record(TelemetryEvent::PrimaryArticleReceived(last_progress_at));
+                    telemetry.record(TelemetryEvent::PrimaryRequestFinished(received_at));
                     let (declared_bytes, file_index) = {
                         let meta_mut = dispatch_meta.get_mut(work_res.id);
                         for srv in &work_res.tried_providers {
@@ -773,7 +775,7 @@ impl NzbEngine {
                                         par2_spec.as_deref(),
                                         full_md5,
                                     );
-                                    (id, provider_id, decoded, par2_work)
+                                    (id, provider_id, received_at, decoded, par2_work)
                                 }));
                             } else if let Some(decoded) = pre_decoded {
                                 telemetry.record(TelemetryEvent::DecodedInline);
@@ -785,7 +787,8 @@ impl NzbEngine {
                                     par2_spec.as_deref(),
                                     false,
                                 );
-                                ready_decoded = Some((id, provider_id, decoded, par2_work));
+                                ready_decoded =
+                                    Some((id, provider_id, received_at, decoded, par2_work));
                             }
                         }
                         Err(err) => {
@@ -1014,7 +1017,9 @@ impl NzbEngine {
                 }
             }
 
-            if let Some((work_id, first_srv, decoded_res, mut par2_work)) = ready_decoded {
+            if let Some((work_id, first_srv, received_at, decoded_res, mut par2_work)) =
+                ready_decoded
+            {
                 let (budget_bytes, file_index, post_date, seg_number) = {
                     let meta_ref = dispatch_meta.get(work_id);
                     (
@@ -1162,6 +1167,9 @@ impl NzbEngine {
                             );
                             match write_seg_res {
                                 Ok(accepted_new) => {
+                                    telemetry.record(TelemetryEvent::PrimaryArticleReceived(
+                                        received_at,
+                                    ));
                                     if missing_part_crc {
                                         af.assembler.mark_missing_part_crc();
                                     }
@@ -1230,7 +1238,9 @@ impl NzbEngine {
                                         {
                                             quota_exceeded = true;
                                         }
-                                    } else if af.assembler.is_range_written(frame_offset, decoded_len)
+                                    } else if af
+                                        .assembler
+                                        .is_range_written(frame_offset, decoded_len)
                                     {
                                         af.pending_db_verified.push((
                                             meta.seg_number,
@@ -1422,6 +1432,64 @@ impl NzbEngine {
                         should_flush_db = af.pending_db_verified.len() >= DB_BATCH_SIZE
                             || af.pending_db_states.len() >= DB_BATCH_SIZE
                             || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL;
+                    }
+                }
+
+                // In `direct_write = false` mode, keep global RAM buffered across concurrent
+                // active files bounded by `article_cache_limit_bytes`: drain any ready sequential
+                // prefixes first, and emergency-spill the largest cached file only if out-of-order
+                // assembly buffers across active files still exceed the global limit.
+                if !cfg.direct_write && active_files.len() > 1 {
+                    let global_cache_limit = cfg.article_cache_limit_bytes.max(64 * 1024);
+                    let mut total_cached: usize = active_files
+                        .values()
+                        .map(|a| a.assembler.cached_bytes())
+                        .sum();
+                    if total_cached >= global_cache_limit {
+                        let mut fidxs: Vec<usize> = active_files.keys().copied().collect();
+                        fidxs.sort_unstable();
+                        for fidx in &fidxs {
+                            if total_cached < global_cache_limit {
+                                break;
+                            }
+                            if let Some(a) = active_files.get_mut(fidx) {
+                                if a.awaiting_finalize_op.is_none() {
+                                    if let Some(batch) = a.assembler.take_sequential_flush_batch(
+                                        a.file.file_index,
+                                        &a.file.filename,
+                                        1,
+                                    ) {
+                                        total_cached =
+                                            total_cached.saturating_sub(batch.total_bytes);
+                                        disk_coord.enqueue_write_batch(batch)?;
+                                    }
+                                }
+                            }
+                        }
+                        while total_cached >= global_cache_limit {
+                            let Some(victim_idx) = active_files
+                                .iter()
+                                .filter(|(_, a)| {
+                                    a.awaiting_finalize_op.is_none()
+                                        && a.assembler.cached_bytes() > 0
+                                })
+                                .max_by_key(|(idx, a)| (a.assembler.cached_bytes(), *idx))
+                                .map(|(&idx, _)| idx)
+                            else {
+                                break;
+                            };
+                            let Some(a) = active_files.get_mut(&victim_idx) else {
+                                break;
+                            };
+                            let Some(batch) = a
+                                .assembler
+                                .take_all_flush_batch(a.file.file_index, &a.file.filename)
+                            else {
+                                break;
+                            };
+                            total_cached = total_cached.saturating_sub(batch.total_bytes);
+                            disk_coord.enqueue_write_batch(batch)?;
+                        }
                     }
                 }
 

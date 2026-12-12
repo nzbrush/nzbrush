@@ -843,3 +843,178 @@ async fn hdd_vs_ssd_storage_io_profile_caps_active_files_and_adapts_flush_batche
         "25 MiB on SSD = 6 x 4 + 1 MiB (7 batches)"
     );
 }
+
+#[tokio::test]
+async fn direct_write_false_holds_out_of_order_segments_in_ram_with_zero_sparse_writes_and_direct_write_true_spills(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    // Exact Codex P2-01 reproduction geometry:
+    // 36 MiB file (72 x 512 KiB segments), 6 NNTP connections, `articles_per_request = 2`,
+    // `article_cache_limit_bytes = 134_217_728` (128 MiB), segment 1 held back on a gate while
+    // segments 2..=72 (35.5 MiB > 24 MiB SSD spill threshold, < 128 MiB cache limit) arrive.
+    let seg_size = 512 * 1024;
+    let num_segs = 72usize;
+    let payload = deterministic_payload(seg_size * num_segs, 151); // 36 MiB
+    let expected_sha = sha256_hex(&payload);
+    let (xml, bodies, mids) = build_test_nzb("p2_01_seq", &[("movie.bin", &payload, seg_size)]);
+    assert_eq!(mids[0].len(), num_segs);
+
+    // 1. `direct_write = false`: zero bytes / zero sparse holes on disk before segment 1 arrives!
+    {
+        let ctrl = Arc::new(GatedNntpControl::default());
+        ctrl.gate([mids[0][0].clone()]);
+        let (port, srv) = spawn_gated_nntp_server(bodies.clone(), Arc::clone(&ctrl)).await;
+
+        let mut cfg = make_sim_cfg(&tmp.path().join("dw_false"), port, 6);
+        cfg.direct_write = false;
+        cfg.articles_per_request = 2;
+        cfg.article_cache_limit_bytes = 134_217_728; // 128 MiB
+        cfg.storage_io_profile = StorageIoProfile::Ssd;
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes("p2_01_false.nzb", xml.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let work_dir = engine.get_job(&nzo_id).unwrap().unwrap().work_dir;
+
+        let eng_bg = Arc::clone(&engine);
+        let run_handle = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+        // Wait until all segments not queued behind gated segment 1 on its pipelined socket
+        // (`72 - articles_per_request = 70` segments = 35.0 MiB > 24 MiB SSD spill threshold)
+        // have been decoded and buffered inside `FileAssembler` RAM while segment 1 remains gated.
+        let expected_buffered = (num_segs - 2) * seg_size; // 35.0 MiB
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cached = engine
+                .limiter
+                .metrics
+                .current_cache_bytes
+                .load(Ordering::SeqCst);
+            if ctrl.count_for(&mids[0][0]) >= 1 && cached >= expected_buffered {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for segments 2..=72 in RAM (cached={cached}, expected={expected_buffered})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Settle briefly to verify no async DiskWriter spill batch was enqueued.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let target_on_disk = work_dir.join("movie.bin");
+        let on_disk_len = std::fs::metadata(&target_on_disk)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(
+            on_disk_len, 0,
+            "direct_write=false MUST NOT write sparse out-of-order bytes before segment 1 arrives (found {on_disk_len} bytes on disk)"
+        );
+        if let Ok(entries) = std::fs::read_dir(&work_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name().and_then(|s| s.to_str()) == Some("__nzbrush_job.nzb") {
+                    continue;
+                }
+                if p.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    assert_eq!(
+                        len,
+                        0,
+                        "unexpected non-empty file '{}' ({len} bytes) in work_dir before segment 1 arrived",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            engine
+                .limiter
+                .metrics
+                .total_bytes_written
+                .load(Ordering::Relaxed),
+            0,
+            "zero disk write bytes may execute before segment 1 arrives when direct_write=false"
+        );
+        assert_eq!(
+            engine
+                .limiter
+                .metrics
+                .total_write_ops
+                .load(Ordering::Relaxed),
+            0,
+            "zero disk write ops may execute before segment 1 arrives when direct_write=false"
+        );
+
+        // Release segment 1 -> contiguous 36 MiB flushes sequentially from offset 0 and completes!
+        ctrl.release_all();
+        run_handle.await.unwrap().unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        let out_bytes = std::fs::read(resolve_published_file(&hist, "movie.bin")).unwrap();
+        assert_eq!(sha256_hex(&out_bytes), expected_sha);
+        srv.abort();
+    }
+
+    // 2. Control (`direct_write = true`): out-of-order segments DO spill past the 24 MiB SSD
+    //    spill threshold before segment 1 arrives, then finalize cleanly once segment 1 releases.
+    {
+        let ctrl = Arc::new(GatedNntpControl::default());
+        ctrl.gate([mids[0][0].clone()]);
+        let (port, srv) = spawn_gated_nntp_server(bodies, Arc::clone(&ctrl)).await;
+
+        let mut cfg = make_sim_cfg(&tmp.path().join("dw_true"), port, 6);
+        cfg.direct_write = true;
+        cfg.articles_per_request = 2;
+        cfg.article_cache_limit_bytes = 134_217_728; // 128 MiB
+        cfg.storage_io_profile = StorageIoProfile::Ssd;
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let add = engine
+            .add_nzb_bytes("p2_01_true.nzb", xml.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        let work_dir = engine.get_job(&nzo_id).unwrap().unwrap().work_dir;
+
+        let eng_bg = Arc::clone(&engine);
+        let run_handle = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let written = engine
+                .limiter
+                .metrics
+                .total_bytes_written
+                .load(Ordering::Relaxed);
+            if written >= 24 * 1024 * 1024 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected direct_write=true control to spill >= 24 MiB before segment 1 released (written={written})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let target_len = std::fs::metadata(work_dir.join("movie.bin"))
+            .expect("direct_write=true spill must create target file")
+            .len();
+        assert!(
+            target_len >= 24 * 1024 * 1024,
+            "direct_write=true target file must reflect spilled out-of-order offset, got {target_len}"
+        );
+
+        ctrl.release_all();
+        run_handle.await.unwrap().unwrap();
+
+        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        let out_bytes = std::fs::read(resolve_published_file(&hist, "movie.bin")).unwrap();
+        assert_eq!(sha256_hex(&out_bytes), expected_sha);
+        srv.abort();
+    }
+}

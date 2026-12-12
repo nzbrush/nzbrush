@@ -386,3 +386,141 @@ fn disk_writer_fifo_truncate_after_inflight_write_and_abort_cleanup() {
     assert_eq!(fault_writer.open_handle_count(), 0);
     writer.shutdown_and_join_blocking();
 }
+
+#[test]
+fn take_flush_batch_respects_direct_write_false_sequential_policy_and_emergency_cap() {
+    clear_article_buf_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(StorageMetrics::default());
+
+    // 1. `direct_write = false` with 128 MiB cache limit: 6 MiB of out-of-order segments (exceeding
+    //    both 1 MiB `min_seq_bytes` and 2 MiB `spill_bytes`) MUST remain in RAM while segment 1
+    //    (offset 0) is missing, and flush as one contiguous sequential run once segment 1 arrives.
+    {
+        let fpath = dir.path().join("seq_no_spill.bin");
+        let seg_len = 512 * 1024;
+        let num_segs = 13usize; // 6.5 MiB total
+        let total_len = seg_len * num_segs;
+        let payload = make_deterministic_bytes(total_len, 53);
+        let file_crc = crc32fast::hash(&payload);
+
+        let mut asm = FileAssembler::new(
+            fpath.clone(),
+            false,
+            128 * 1024 * 1024,
+            Arc::clone(&metrics),
+        );
+        for idx in 1..num_segs {
+            let start = idx * seg_len;
+            let chunk = payload[start..start + seg_len].to_vec();
+            let seg_crc = crc32fast::hash(&chunk);
+            assert!(asm
+                .accept_segment_staged(
+                    (idx + 1) as u32,
+                    start as u64,
+                    chunk,
+                    seg_crc,
+                    total_len as u64,
+                    Some(file_crc),
+                )
+                .unwrap());
+            assert!(
+                asm.take_flush_batch(0, "seq_no_spill.bin", 1024 * 1024, 2 * 1024 * 1024)
+                    .is_none(),
+                "direct_write=false must NOT spill out-of-order segments below cache_limit_bytes"
+            );
+        }
+        assert!(!fpath.exists());
+        assert_eq!(asm.cached_bytes(), (num_segs - 1) * seg_len);
+
+        // Deliver segment 1 (offset 0) -> entire 6.5 MiB contiguous prefix flushes in 1 run.
+        let seg0 = payload[0..seg_len].to_vec();
+        assert!(asm
+            .accept_segment_staged(
+                1,
+                0,
+                seg0.clone(),
+                crc32fast::hash(&seg0),
+                total_len as u64,
+                Some(file_crc),
+            )
+            .unwrap());
+        let batch = asm
+            .take_flush_batch(0, "seq_no_spill.bin", 1024 * 1024, 2 * 1024 * 1024)
+            .expect("contiguous prefix from offset 0 must flush once segment 1 arrives");
+        assert_eq!(batch.total_bytes, total_len);
+        assert_eq!(batch.runs.len(), 1);
+        assert_eq!(
+            (batch.runs[0].start, batch.runs[0].end),
+            (0, total_len as u64)
+        );
+        assert_eq!(batch.prealloc_target, Some(total_len as u64));
+        drop(batch);
+    }
+
+    // 2. Emergency spill when out-of-order bytes reach `cache_limit_bytes`: spills with
+    //    `prealloc_target = None` while offset 0 is still absent, then bridges cleanly once offset 0 arrives.
+    {
+        let fpath = dir.path().join("seq_emergency_spill.bin");
+        let seg_len = 256 * 1024;
+        let payload = make_deterministic_bytes(seg_len * 4, 71);
+        let mut asm = FileAssembler::new(fpath, false, seg_len * 2, Arc::clone(&metrics));
+
+        for idx in [1usize, 2] {
+            let s = idx * seg_len;
+            let c = payload[s..s + seg_len].to_vec();
+            asm.accept_segment_staged(
+                (idx + 1) as u32,
+                s as u64,
+                c.clone(),
+                crc32fast::hash(&c),
+                (seg_len * 4) as u64,
+                None,
+            )
+            .unwrap();
+        }
+        let emergency = asm
+            .take_flush_batch(0, "seq_emergency_spill.bin", seg_len, seg_len)
+            .expect("reaching cache_limit_bytes must trigger emergency spill");
+        assert_eq!(emergency.prealloc_target, None);
+        assert_eq!(
+            (emergency.runs[0].start, emergency.runs[0].end),
+            (seg_len as u64, (seg_len * 3) as u64)
+        );
+        drop(emergency);
+
+        // Segment 4 (offset 768 KiB) stays buffered while offset 0 is still missing; then segment 1
+        // bridges `[0..256 KiB)` + `[256..768 KiB)` + `[768..1024 KiB)`!
+        let c3 = payload[seg_len * 3..seg_len * 4].to_vec();
+        asm.accept_segment_staged(
+            4,
+            (seg_len * 3) as u64,
+            c3.clone(),
+            crc32fast::hash(&c3),
+            (seg_len * 4) as u64,
+            None,
+        )
+        .unwrap();
+        assert!(asm
+            .take_flush_batch(0, "seq_emergency_spill.bin", seg_len, seg_len)
+            .is_none());
+
+        let c0 = payload[0..seg_len].to_vec();
+        asm.accept_segment_staged(
+            1,
+            0,
+            c0.clone(),
+            crc32fast::hash(&c0),
+            (seg_len * 4) as u64,
+            None,
+        )
+        .unwrap();
+        let bridged = asm
+            .take_flush_batch(0, "seq_emergency_spill.bin", seg_len, seg_len)
+            .expect("segment 1 must bridge across previously spilled range");
+        assert_eq!(bridged.total_bytes, seg_len * 2);
+        assert_eq!(bridged.prealloc_target, Some((seg_len * 4) as u64));
+        drop(bridged);
+    }
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+}

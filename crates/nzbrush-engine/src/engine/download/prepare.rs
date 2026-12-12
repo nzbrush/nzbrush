@@ -17,6 +17,7 @@ use super::{
 struct DiskPrefixProbe {
     file_len: u64,
     starts_with_par2_magic: bool,
+    is_rar_volume: bool,
     /// MD5 of the first 16,384 bytes when the file is at least that long.
     digest_16k: Option<[u8; 16]>,
     /// Entire file contents when it is shorter than 16,384 bytes.
@@ -88,6 +89,7 @@ impl NzbEngine {
             std::io::Read::read_exact(&mut f, &mut buf).ok()?;
         }
         let starts_with_par2_magic = buf.len() >= 8 && &buf[..8] == b"PAR2\0PKT";
+        let is_rar_volume = super::is_rar_volume_header(fpath, &buf);
         let digest_16k = StreamingPar2Verifier::compute_prefix_16k_md5(&buf);
         if digest_16k.is_some() {
             buf = Vec::new();
@@ -95,6 +97,7 @@ impl NzbEngine {
         Some(DiskPrefixProbe {
             file_len,
             starts_with_par2_magic,
+            is_rar_volume,
             digest_16k,
             short_prefix: buf,
         })
@@ -474,7 +477,8 @@ impl NzbEngine {
         }
 
         // Completed data files whose names do not match a registered descriptor need their leading
-        // 16 KiB read and hashed for `hash_16k` binding; do that disk I/O off the async worker.
+        // 16 KiB read and hashed for `hash_16k` binding; also pre-probe RAR magic off-thread for
+        // any resumed completed files still awaiting DirectUnpack dispatch so Tokio never blocks.
         let mut disk_prefix_probes: HashMap<usize, DiskPrefixProbe> = HashMap::new();
         if streaming_par2.has_registered_specs() {
             let probe_targets: Vec<(usize, PathBuf)> = ordered_files
@@ -492,6 +496,31 @@ impl NzbEngine {
                         .filter_map(|(order_idx, p)| {
                             NzbEngine::probe_disk_prefix(&p).map(|probe| (order_idx, probe))
                         })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+            }
+        }
+        let mut resumed_rar_hints: HashMap<usize, bool> = HashMap::new();
+        if du_session.is_enabled() {
+            let du_start_order = du_session.next_du_order();
+            let rar_targets: Vec<(usize, PathBuf)> = ordered_files
+                .iter()
+                .enumerate()
+                .filter(|(order_idx, f)| {
+                    *order_idx >= du_start_order
+                        && f.completed
+                        && !f.is_par2
+                        && !disk_prefix_probes.contains_key(order_idx)
+                })
+                .map(|(order_idx, f)| (order_idx, job.work_dir.join(&f.filename)))
+                .collect();
+            if !rar_targets.is_empty() {
+                resumed_rar_hints = tokio::task::spawn_blocking(move || {
+                    rar_targets
+                        .into_iter()
+                        .map(|(order_idx, p)| (order_idx, super::probe_rar_volume_on_disk(&p)))
                         .collect()
                 })
                 .await
@@ -573,11 +602,20 @@ impl NzbEngine {
                         .insert(file.file_index, (file.filename.clone(), file_seg_count));
                     files_resumed += 1;
                     if order_idx >= du_session.next_du_order() {
-                        du_session.record_completed_volume_with_size(
+                        let rar_hint = if file.is_par2 {
+                            Some(false)
+                        } else {
+                            disk_prefix_probes
+                                .get(&order_idx)
+                                .map(|p| p.is_rar_volume)
+                                .or_else(|| resumed_rar_hints.get(&order_idx).copied())
+                        };
+                        du_session.record_completed_volume_with_hint(
                             order_idx,
                             &file.filename,
                             Some(fpath),
                             disk_len,
+                            rar_hint,
                         );
                     }
                     continue;

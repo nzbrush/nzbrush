@@ -6,6 +6,10 @@ pub struct JobPerfTelemetry {
     #[serde(default)]
     pub last_article_received_ms: Option<u64>,
     #[serde(default)]
+    pub last_request_finished_ms: Option<u64>,
+    #[serde(default)]
+    pub network_drain_ms: u64,
+    #[serde(default)]
     pub download_drain_ms: u64,
     #[serde(default)]
     pub supplemental_par2_download_ms: u64,

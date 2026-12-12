@@ -31,6 +31,20 @@ impl NzbEngine {
                 .is_some_and(|(start, len)| start == 0 && len >= 8)
     }
 
+    fn assembler_rar_volume_hint(assembler: &FileAssembler, fpath: &Path) -> Option<bool> {
+        assembler
+            .cached_verified_prefix(8)
+            .map(|hdr| super::is_rar_volume_header(fpath, hdr))
+    }
+
+    fn effective_truncate_prealloc(assembler: &FileAssembler) -> Option<u64> {
+        if assembler.direct_write() || assembler.contiguous_verified_prefix() > 0 {
+            assembler.preallocation_target()
+        } else {
+            None
+        }
+    }
+
     /// Compute `(consistent_declared_size, non_conflicting_max_end)` for safe PAR2 prefix-alias
     /// binding of an in-progress [`FileAssembler`].
     ///
@@ -288,7 +302,7 @@ impl NzbEngine {
         // `DiskWriter` before updating SQLite or running off-thread PAR2 disk backfill reads.
         let fidx = af.file.file_index;
         let fpath = af.fpath.clone();
-        let prealloc_target = af.assembler.preallocation_target();
+        let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
         disk_coord
             .truncate_file(
                 fidx,
@@ -454,7 +468,7 @@ impl NzbEngine {
                     df.file.file_index,
                     df.fpath.clone(),
                     spec.length,
-                    df.assembler.preallocation_target(),
+                    NzbEngine::effective_truncate_prealloc(&df.assembler),
                     None,
                     telemetry,
                 )
@@ -532,11 +546,22 @@ impl NzbEngine {
                     )?;
                     let known_len = df.assembler.total_size().or(df.last_total_size);
                     streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
-                    du_session.record_completed_volume_with_size(
+                    let mut rar_hint =
+                        NzbEngine::assembler_rar_volume_hint(&df.assembler, &df.fpath);
+                    if rar_hint.is_none() && du_session.is_enabled() {
+                        let p = df.fpath.clone();
+                        rar_hint = tokio::task::spawn_blocking(move || {
+                            super::probe_rar_volume_on_disk(&p)
+                        })
+                        .await
+                        .ok();
+                    }
+                    du_session.record_completed_volume_with_hint(
                         df.order_idx,
                         &df.file.filename,
                         Some(df.fpath),
                         known_len,
+                        rar_hint,
                     );
                 }
                 Err(NzbError::DiskFull(msg)) => {
@@ -801,7 +826,7 @@ impl NzbEngine {
                     let _ = af.assembler.apply_authoritative_size_in_memory(contig);
                     let fidx = af.file.file_index;
                     let fpath = af.fpath.clone();
-                    let prealloc_target = af.assembler.preallocation_target();
+                    let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
                     disk_coord
                         .truncate_file(
                             fidx,
@@ -979,11 +1004,24 @@ impl NzbEngine {
                 if !is_par2_on_disk {
                     streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
                 }
-                du_session.record_completed_volume_with_size(
+                let mut rar_hint = if is_par2_on_disk {
+                    Some(false)
+                } else {
+                    NzbEngine::assembler_rar_volume_hint(&af.assembler, &af.fpath)
+                };
+                if rar_hint.is_none() && du_session.is_enabled() {
+                    let p = af.fpath.clone();
+                    rar_hint =
+                        tokio::task::spawn_blocking(move || super::probe_rar_volume_on_disk(&p))
+                            .await
+                            .ok();
+                }
+                du_session.record_completed_volume_with_hint(
                     af.order_idx,
                     &af.file.filename,
                     Some(af.fpath),
                     known_len,
+                    rar_hint,
                 );
                 Ok(None)
             }
@@ -1035,9 +1073,9 @@ impl NzbEngine {
                                 .await;
                             disk_coord.drain_deferred_flushes(active_files);
                             af.assembler.close_open_file();
-                            return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
-                                "Storage I/O error writing '{fname}': {io_err}"
-                            ))));
+                            return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(
+                                format!("Storage I/O error writing '{fname}': {io_err}"),
+                            )));
                         }
                         Err(_) => {}
                     }

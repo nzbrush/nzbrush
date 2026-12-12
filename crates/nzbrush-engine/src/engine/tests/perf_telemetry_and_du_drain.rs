@@ -530,6 +530,8 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     );
     for ev in &events {
         for required_key in [
+            "last_request_finished_ms",
+            "network_drain_ms",
             "time_to_complete_ms",
             "direct_unpack_ms",
             "direct_unpack_drain_ms",
@@ -883,6 +885,255 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
                 work_dir.display()
             );
         }
+    }
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_trailing_failed_ignorable_nfo_request_separates_network_drain_from_last_article_received(
+) {
+    use tracing::instrument::WithSubscriber;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let movie_bytes = make_payload(64 * 1024, 33); // 2 x 32 KiB valid segments
+    let nfo_placeholder = b"release info companion".to_vec();
+
+    let (nzb, mut bodies, mids) = build_nzb_and_bodies(
+        "p3_04_trail",
+        &[
+            ("movie.mkv", &movie_bytes, 32 * 1024),
+            ("info.nfo", &nfo_placeholder, 32 * 1024),
+        ],
+    );
+    assert_eq!(mids[0].len(), 2);
+    assert_eq!(mids[1].len(), 1);
+    // Remove `info.nfo` from server bodies so NNTP returns `430 missing` after a 380ms delay.
+    let nfo_mid = mids[1][0].clone();
+    assert!(bodies.remove(&nfo_mid).is_some());
+    let mut delays = HashMap::new();
+    delays.insert(nfo_mid, Duration::from_millis(380));
+
+    let (port, srv) = spawn_mock_nntp_with_delays(bodies, delays).await;
+
+    let captured_events: Arc<Mutex<Vec<HashMap<String, String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureCompletionSubscriber {
+        next_id: Arc::new(AtomicU64::new(1)),
+        events: Arc::clone(&captured_events),
+    };
+    let _guard = tracing::subscriber::set_default(subscriber.clone());
+
+    let data_dir = tmp.path().join("data");
+    let mut cfg = make_engine_cfg(&data_dir, port, true);
+    cfg.quick_check_ext_ignore = vec!["nfo".to_string()];
+    let eng = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = eng
+        .add_nzb_bytes(
+            "movie_with_missing_nfo.nzb",
+            nzb.as_bytes(),
+            AddJobOptions {
+                pp: Some(PostProcessLevel::Delete),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    eng.run_until_idle()
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+
+    let hist = eng.get_history_item(&nzo_id).unwrap().expect("history");
+    assert_eq!(hist.status, "Completed");
+    let out_movie = if Path::new(&hist.storage).is_file() {
+        PathBuf::from(&hist.storage)
+    } else {
+        Path::new(&hist.storage).join("movie.mkv")
+    };
+    assert_eq!(std::fs::read(&out_movie).unwrap(), movie_bytes);
+
+    let perf = hist.perf_telemetry.expect("perf_telemetry");
+    let last_art_ms = perf
+        .last_article_received_ms
+        .expect("last_article_received_ms");
+    let last_req_ms = perf
+        .last_request_finished_ms
+        .expect("last_request_finished_ms");
+    let ttc_local = perf.time_to_complete_ms.expect("time_to_complete_ms");
+    let ttc_wall = perf
+        .time_to_complete_wall_ms
+        .expect("time_to_complete_wall_ms");
+
+    assert!(
+        last_art_ms < 150,
+        "last_article_received_ms ({last_art_ms}) must reflect last valid 222 article, not trailing 430 (perf={perf:?})"
+    );
+    assert!(
+        last_req_ms >= 350,
+        "last_request_finished_ms ({last_req_ms}) must capture trailing 380ms 430 completion (perf={perf:?})"
+    );
+    assert_eq!(
+        perf.network_drain_ms,
+        last_req_ms.saturating_sub(last_art_ms)
+    );
+    assert!(
+        perf.network_drain_ms >= 200,
+        "network_drain_ms ({}) must expose trailing failed-request wait >= 200ms (perf={perf:?})",
+        perf.network_drain_ms
+    );
+    assert!(
+        perf.download_drain_ms < 150,
+        "download_drain_ms ({}) must exclude network_drain_ms (perf={perf:?})",
+        perf.download_drain_ms
+    );
+    assert!(
+        ttc_wall >= 200,
+        "time_to_complete_wall_ms ({ttc_wall}) must preserve full wall wait after last valid article (perf={perf:?})"
+    );
+    assert!(
+        ttc_local < 200,
+        "time_to_complete_ms ({ttc_local}) must reflect local processing excluding network_drain_ms (perf={perf:?})"
+    );
+
+    let events = captured_events.lock().clone();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains_key("last_request_finished_ms"));
+    assert!(events[0].contains_key("network_drain_ms"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_plain_mkv_records_zero_direct_unpack_backlog_while_obfuscated_rar_unpacks_and_counts_backlog(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Codex P3-05 reproduction: plain 1 MiB `movie.mkv` (no RAR archives) with `direct_unpack = true`
+    //    MUST record `direct_unpack_queued_peak_vols == 0` and `direct_unpack_queued_peak_bytes == 0`!
+    let plain_mkv = make_payload(1024 * 1024, 57); // 1 MiB
+    let (nzb_plain, bodies_plain, _) =
+        build_nzb_and_bodies("p3_05_plain", &[("movie.mkv", &plain_mkv, 64 * 1024)]);
+
+    // 2. Obfuscated RAR4 volumes (`8f9e1a2b`, `7c6d5e4f` with RAR4 magic headers and no `.rar` extension)
+    //    MUST be recognized from their RAR4 magic in RAM, counted in `direct_unpack_queued_peak_*`,
+    //    and unpacked directly by `DirectUnpacker`!
+    let rar_src_dir = tmp.path().join("obf_rar_src");
+    std::fs::create_dir_all(&rar_src_dir).unwrap();
+    let rar_payload = make_payload(320 * 1024, 89);
+    let tmp_rar_names = vec![
+        "obfsrc.part1.rar".to_string(),
+        "obfsrc.part2.rar".to_string(),
+    ];
+    let rar_paths = create_rar4_volumes_real(
+        &[("unpacked_feature.mkv", rar_payload.as_slice())],
+        &rar_src_dir,
+        &tmp_rar_names,
+        true,
+        None,
+    )
+    .unwrap();
+    let obf_v0 = std::fs::read(&rar_paths[0]).unwrap();
+    let obf_v1 = std::fs::read(&rar_paths[1]).unwrap();
+    assert!(obf_v0.starts_with(b"Rar!\x1a\x07\x00"));
+    assert!(obf_v1.starts_with(b"Rar!\x1a\x07\x00"));
+
+    let (nzb_obf, bodies_obf, _) = build_nzb_and_bodies(
+        "p3_05_obf",
+        &[
+            ("8f9e1a2b", &obf_v0, 32 * 1024),
+            ("7c6d5e4f", &obf_v1, 32 * 1024),
+        ],
+    );
+
+    let mut all_bodies = bodies_plain;
+    all_bodies.extend(bodies_obf);
+    let (port, srv) = spawn_mock_nntp_with_delays(all_bodies, HashMap::new()).await;
+
+    // Run Case 1: Plain `movie.mkv`
+    {
+        let eng =
+            NzbEngine::new(make_engine_cfg(&tmp.path().join("data_plain"), port, true)).unwrap();
+        let id = eng
+            .add_nzb_bytes(
+                "plain_movie.nzb",
+                nzb_plain.as_bytes(),
+                AddJobOptions {
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        eng.run_until_idle().await.unwrap();
+
+        let hist = eng.get_history_item(&id).unwrap().expect("plain history");
+        assert_eq!(hist.status, "Completed");
+        let out_file = if Path::new(&hist.storage).is_file() {
+            PathBuf::from(&hist.storage)
+        } else {
+            Path::new(&hist.storage).join("movie.mkv")
+        };
+        assert_eq!(std::fs::read(&out_file).unwrap(), plain_mkv);
+        let perf = hist.perf_telemetry.expect("plain perf_telemetry");
+        assert_eq!(
+            perf.direct_unpack_queued_peak_vols, 0,
+            "plain non-RAR file must not count toward direct_unpack_queued_peak_vols (perf={perf:?})"
+        );
+        assert_eq!(
+            perf.direct_unpack_queued_peak_bytes, 0,
+            "plain non-RAR file must not count toward direct_unpack_queued_peak_bytes (perf={perf:?})"
+        );
+        assert_eq!(perf.direct_unpack_ms, 0);
+    }
+
+    // Run Case 2: Obfuscated RAR volumes (`8f9e1a2b`, `7c6d5e4f`)
+    {
+        let eng =
+            NzbEngine::new(make_engine_cfg(&tmp.path().join("data_obf"), port, true)).unwrap();
+        let id = eng
+            .add_nzb_bytes(
+                "obfuscated_rar.nzb",
+                nzb_obf.as_bytes(),
+                AddJobOptions {
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        eng.run_until_idle().await.unwrap();
+
+        let hist = eng.get_history_item(&id).unwrap().expect("obf history");
+        assert_eq!(hist.status, "Completed");
+        let out_file = if Path::new(&hist.storage).is_file() {
+            PathBuf::from(&hist.storage)
+        } else {
+            Path::new(&hist.storage).join("unpacked_feature.mkv")
+        };
+        assert_eq!(std::fs::read(&out_file).unwrap(), rar_payload);
+        let perf = hist.perf_telemetry.expect("obf perf_telemetry");
+        assert_eq!(
+            perf.publish_method.as_deref(),
+            Some("direct_unpack_dir_rename"),
+            "obfuscated RAR volumes must be extracted by DirectUnpacker during download (perf={perf:?})"
+        );
+        assert!(
+            perf.direct_unpack_queued_peak_vols >= 1,
+            "obfuscated RAR volumes must record direct_unpack_queued_peak_vols >= 1 (perf={perf:?})"
+        );
+        assert!(
+            perf.direct_unpack_queued_peak_bytes >= obf_v0.len().min(obf_v1.len()) as u64,
+            "obfuscated RAR volumes must record direct_unpack_queued_peak_bytes > 0 (perf={perf:?})"
+        );
     }
 
     srv.abort();

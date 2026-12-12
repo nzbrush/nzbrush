@@ -512,6 +512,8 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
 
     let telemetry = JobPerfTelemetry {
         last_article_received_ms: Some(1840),
+        last_request_finished_ms: Some(1845),
+        network_drain_ms: 5,
         download_drain_ms: 12,
         supplemental_par2_download_ms: 65,
         disk_write_wait_ms: 28,

@@ -17,6 +17,36 @@ use tracker::{
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 
+/// Returns `true` if `path` (given its leading `header` bytes) is a RAR4 or RAR5 data volume
+/// eligible for `DirectUnpacker`, matching `nzbrush_core::archive::detect_archive_format`'s
+/// RAR4/RAR5 rules without disk I/O when `header` comes from `FileAssembler`'s RAM prefix cache.
+pub(in crate::engine::download) fn is_rar_volume_header(path: &Path, header: &[u8]) -> bool {
+    if nzbrush_core::rar_recovery::is_rar_rev_file(path)
+        || nzbrush_core::archive::is_7z_continuation_volume(path)
+        || nzbrush_core::archive::parse_zip_volume_path(path).is_some()
+    {
+        return false;
+    }
+    (header.len() >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00")
+        || (header.len() >= 7 && &header[..7] == b"Rar!\x1a\x07\x00")
+}
+
+pub(in crate::engine::download) fn probe_rar_volume_on_disk(path: &Path) -> bool {
+    if nzbrush_core::rar_recovery::is_rar_rev_file(path)
+        || nzbrush_core::archive::is_7z_continuation_volume(path)
+        || nzbrush_core::archive::parse_zip_volume_path(path).is_some()
+    {
+        return false;
+    }
+    let mut header = [0u8; 8];
+    let n = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut header).ok())
+        .unwrap_or(0);
+    (n >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00")
+        || (n >= 7 && &header[..7] == b"Rar!\x1a\x07\x00")
+}
+
 /// Asynchronous coordinator offloading `DirectUnpacker` disk probes, RAR4/RAR5 header parsing,
 /// AES decryption, LZ/Huffman decompression, and `_UNPACK_<id>` writes/cleanup onto a dedicated
 /// background OS thread per active download session so NNTP socket consumption never stalls.
@@ -274,13 +304,13 @@ impl DirectUnpackSession {
         trigger_filename: &str,
         path: Option<PathBuf>,
     ) {
-        self.record_completed_volume_with_size(order_idx, trigger_filename, path, None);
+        self.record_completed_volume_with_hint(order_idx, trigger_filename, path, None, None);
     }
 
     /// Record a completed (`Some(fpath)`) or failed/incomplete (`None`) volume at `order_idx` and
     /// immediately dispatch any newly contiguous volumes starting at `next_du_order` to the
-    /// background worker thread without performing disk I/O on the async download task when
-    /// `known_bytes` is provided.
+    /// background worker thread.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::engine) fn record_completed_volume_with_size(
         &mut self,
         order_idx: usize,
@@ -288,15 +318,60 @@ impl DirectUnpackSession {
         path: Option<PathBuf>,
         known_bytes: Option<u64>,
     ) {
+        self.record_completed_volume_with_hint(
+            order_idx,
+            trigger_filename,
+            path,
+            known_bytes,
+            None,
+        );
+    }
+
+    /// Record a completed file at `order_idx` with an optional pre-verified RAR4/RAR5 magic hint
+    /// from `FileAssembler`'s in-memory prefix cache. Non-RAR files advance `next_du_order` as
+    /// `path: None, byte_len: 0` so non-archive files (e.g. `.mkv`, `.nfo`, `.par2`, `.zip`, `.7z`)
+    /// never inflate `direct_unpack_queued_peak_vols` / `direct_unpack_queued_peak_bytes` or open
+    /// files unnecessarily on the DirectUnpack worker thread, while obfuscated RAR volumes with
+    /// RAR4/RAR5 headers still enqueue and unpack normally.
+    pub(in crate::engine) fn record_completed_volume_with_hint(
+        &mut self,
+        order_idx: usize,
+        trigger_filename: &str,
+        path: Option<PathBuf>,
+        known_bytes: Option<u64>,
+        is_rar_hint: Option<bool>,
+    ) {
         if order_idx < self.next_du_order {
             return;
         }
-        if let Some(sz) = known_bytes {
-            self.completed_sizes.insert(order_idx, sz);
+        let is_enabled = self.is_enabled();
+        let effective_path = match path {
+            Some(fpath) => {
+                let is_rar = is_rar_hint.unwrap_or_else(|| {
+                    if is_enabled {
+                        probe_rar_volume_on_disk(&fpath)
+                    } else {
+                        false
+                    }
+                });
+                if is_rar {
+                    Some(fpath)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if effective_path.is_some() {
+            if let Some(sz) = known_bytes {
+                self.completed_sizes.insert(order_idx, sz);
+            } else {
+                self.completed_sizes.remove(&order_idx);
+            }
         } else {
             self.completed_sizes.remove(&order_idx);
         }
-        self.completed_for_du.insert(order_idx, path);
+        self.completed_for_du.insert(order_idx, effective_path);
         self.trigger_filenames
             .insert(order_idx, trigger_filename.to_string());
         self.drain_ready();

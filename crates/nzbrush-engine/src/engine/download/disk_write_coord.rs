@@ -218,9 +218,13 @@ impl DiskWriteCoordinator {
         let flush_bytes = cfg
             .article_cache_limit_bytes
             .clamp(64 * 1024, params.direct_write_flush_bytes);
-        let spill_bytes = params
-            .effective_spill_bytes(caching_files.max(1), inflight_byte_budget)
-            .min(cfg.article_cache_limit_bytes.max(64 * 1024));
+        let spill_bytes = if cfg.direct_write {
+            params
+                .effective_spill_bytes(caching_files.max(1), inflight_byte_budget)
+                .min(cfg.article_cache_limit_bytes.max(64 * 1024))
+        } else {
+            cfg.article_cache_limit_bytes.max(64 * 1024)
+        };
         (flush_bytes, spill_bytes)
     }
 

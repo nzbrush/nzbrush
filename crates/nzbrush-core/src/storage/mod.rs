@@ -397,7 +397,8 @@ impl FileAssembler {
             .filter(|(num, _)| !bad_seg_nums.contains(num))
             .map(|(_, rec)| {
                 let end = rec.offset.saturating_add(rec.len);
-                let was_written = rec.len > 0 && self.written_ranges.contains_range(rec.offset, end);
+                let was_written =
+                    rec.len > 0 && self.written_ranges.contains_range(rec.offset, end);
                 let was_dispatched =
                     rec.len > 0 && self.dispatched_ranges.contains_range(rec.offset, end);
                 (rec.clone(), was_written, was_dispatched)
@@ -487,6 +488,22 @@ impl FileAssembler {
         }
 
         Ok(rep)
+    }
+
+    /// Return up to `max_bytes` of the verified contiguous prefix `[0 .. min(contiguous_prefix, max_bytes))`
+    /// directly from the in-memory 16 KiB `prefix_cache` without allocating or performing disk I/O.
+    /// Returns `None` only when `contiguous_prefix > 0` and the leading bytes are not resident in
+    /// `prefix_cache` (e.g. after a cross-process clean-restart metadata restore before any read).
+    pub fn cached_verified_prefix(&self, max_bytes: usize) -> Option<&[u8]> {
+        let avail = self.verified_ranges.contiguous_prefix();
+        let want = (avail.min(max_bytes as u64)) as usize;
+        if want == 0 {
+            return Some(&[]);
+        }
+        (want <= PREFIX_CACHE_BYTES
+            && self.prefix_cached_ranges.contiguous_prefix() >= want as u64
+            && self.prefix_cache.len() >= want)
+            .then(|| &self.prefix_cache[..want])
     }
 
     /// Read up to `max_bytes` from the verified contiguous prefix `[0 .. min(contiguous_prefix, max_bytes))`,
@@ -771,6 +788,10 @@ impl FileAssembler {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn direct_write(&self) -> bool {
+        self.direct_write
     }
 
     pub fn total_size(&self) -> Option<u64> {
@@ -1144,9 +1165,7 @@ impl FileAssembler {
                 } else if off == cursor {
                     seq_keys.push(off);
                     seq_bytes += blen;
-                    cursor = self
-                        .written_ranges
-                        .advance_over_covered(off + blen as u64);
+                    cursor = self.written_ranges.advance_over_covered(off + blen as u64);
                 } else {
                     break;
                 }
@@ -1200,9 +1219,7 @@ impl FileAssembler {
             } else if off == cursor {
                 seq_keys.push(off);
                 seq_bytes += blen;
-                cursor = self
-                    .written_ranges
-                    .advance_over_covered(off + blen as u64);
+                cursor = self.written_ranges.advance_over_covered(off + blen as u64);
             } else {
                 break;
             }

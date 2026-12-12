@@ -6,11 +6,13 @@ mod stream_loop;
 mod summary;
 
 pub(in crate::engine) use direct_unpack_worker::DirectUnpackStats;
+use direct_unpack_worker::{
+    is_rar_volume_header, probe_rar_volume_on_disk, DirectUnpackDrainOutcome, DirectUnpackDrainPoll,
+};
 #[cfg(test)]
 pub(in crate::engine) use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
 #[cfg(not(test))]
 use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
-use direct_unpack_worker::{DirectUnpackDrainOutcome, DirectUnpackDrainPoll};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(in crate::engine) use disk_write_coord::{
@@ -60,6 +62,7 @@ pub(super) fn compute_download_pipeline_limits(
 enum TelemetryEvent {
     Inflight(usize, usize),
     PrimaryArticleReceived(Instant),
+    PrimaryRequestFinished(Instant),
     SelectWait(Duration),
     WriteSeg(Duration),
     DiskWriteOp(Duration),
@@ -161,6 +164,7 @@ struct DownloadPipelineTelemetry {
     peak_inflight_segs: usize,
     peak_inflight_bytes: usize,
     last_primary_article_at: Option<Instant>,
+    last_primary_request_at: Option<Instant>,
     select_wait_us: u64,
     write_seg_us: u64,
     db_flush_us: u64,
@@ -206,7 +210,14 @@ impl DownloadPipelineTelemetry {
                 }
             }
             TelemetryEvent::PrimaryArticleReceived(at) => {
-                self.last_primary_article_at = Some(at);
+                if self.last_primary_article_at.is_none_or(|prev| at > prev) {
+                    self.last_primary_article_at = Some(at);
+                }
+            }
+            TelemetryEvent::PrimaryRequestFinished(at) => {
+                if self.last_primary_request_at.is_none_or(|prev| at > prev) {
+                    self.last_primary_request_at = Some(at);
+                }
             }
             TelemetryEvent::SelectWait(d) => Self::record_us(&mut self.select_wait_us, d),
             TelemetryEvent::WriteSeg(d) => Self::record_us(&mut self.write_seg_us, d),
@@ -234,22 +245,45 @@ impl DownloadPipelineTelemetry {
         dl_done: Instant,
         du_final: &DirectUnpackFinalState,
     ) -> super::pipeline::perf_telemetry::DownloadPerfSnapshot {
-        use super::pipeline::perf_telemetry::us_to_ms_ceil_nonzero;
+        use super::pipeline::perf_telemetry::{duration_to_us, us_to_ms_ceil_nonzero};
 
         let last_article_received_ms = self.last_primary_article_at.map(|t| {
             let d = t.saturating_duration_since(dl_start);
             (d.as_millis() as u64).max(u64::from(!d.is_zero()))
         });
+        let last_request_finished_ms = self.last_primary_request_at.map(|t| {
+            let d = t.saturating_duration_since(dl_start);
+            (d.as_millis() as u64).max(u64::from(!d.is_zero()))
+        });
+        let (network_drain_ms, network_drain_us) = match (
+            self.last_primary_article_at,
+            self.last_primary_request_at,
+            last_article_received_ms,
+            last_request_finished_ms,
+        ) {
+            (Some(t_art), Some(t_req), Some(art_ms), Some(req_ms)) => (
+                req_ms.saturating_sub(art_ms),
+                duration_to_us(t_req.saturating_duration_since(t_art)),
+            ),
+            _ => (0, 0),
+        };
         let local_tail_started_at = self.last_primary_article_at.unwrap_or(dl_start);
-        let tail_total_ms = dl_done
-            .saturating_duration_since(local_tail_started_at)
+        let request_tail_started_at = self
+            .last_primary_request_at
+            .or(self.last_primary_article_at)
+            .unwrap_or(dl_start);
+        let post_request_tail_ms = dl_done
+            .saturating_duration_since(request_tail_started_at)
             .as_millis() as u64;
         let direct_unpack_drain_ms = du_final.drain_ms;
-        let download_drain_ms = tail_total_ms.saturating_sub(direct_unpack_drain_ms);
+        let download_drain_ms = post_request_tail_ms.saturating_sub(direct_unpack_drain_ms);
         let disk_write_us = self.write_seg_us.saturating_add(self.file_finalize_us);
 
         super::pipeline::perf_telemetry::DownloadPerfSnapshot {
             last_article_received_ms,
+            last_request_finished_ms,
+            network_drain_ms,
+            network_drain_us,
             local_tail_started_at,
             download_drain_ms,
             disk_write_wait_ms: us_to_ms_ceil_nonzero(disk_write_us),
