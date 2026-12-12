@@ -237,6 +237,23 @@ impl NzbEngine {
                 .store
                 .delete_watch_file_state(&pruned.to_string_lossy());
         }
+        if let Some((claim_path, false)) = &claimed_info {
+            if !partial.completed_indices.is_empty() || partial.had_enqueued {
+                if let Some(rec) = self.watch_scanner.record_partial_container_progress(
+                    claim_path,
+                    pre_read_meta,
+                    partial.completed_indices.clone(),
+                    partial.had_enqueued,
+                ) {
+                    let _ = self.store.upsert_watch_file_state(&rec);
+                }
+                self.watch_scanner
+                    .clear_partial_container_progress(&original_path);
+                let _ = self
+                    .store
+                    .delete_watch_file_state(&original_path.to_string_lossy());
+            }
+        }
 
         let raw = match std::fs::read(&read_path) {
             Ok(b) => b,
@@ -332,8 +349,25 @@ impl NzbEngine {
             ..Default::default()
         };
 
+        let progress_persist_path = read_path.clone();
+        let initial_had_enqueued = partial.had_enqueued;
         match self
-            .add_nzb_bytes_for_watch(&filename, &raw, opts, &partial.completed_indices)
+            .add_nzb_bytes_for_watch(
+                &filename,
+                &raw,
+                opts,
+                &partial.completed_indices,
+                |completed_indices, batch_had_enqueued| {
+                    if let Some(rec) = self.watch_scanner.record_partial_container_progress(
+                        &progress_persist_path,
+                        pre_read_meta,
+                        completed_indices.clone(),
+                        initial_had_enqueued || batch_had_enqueued,
+                    ) {
+                        let _ = self.store.upsert_watch_file_state(&rec);
+                    }
+                },
+            )
             .await
         {
             Ok(out) if !out.transient_errors.is_empty() => {
@@ -443,12 +477,20 @@ impl NzbEngine {
                         match std::fs::remove_file(&claim_path) {
                             Ok(()) => true,
                             Err(rm_err) => {
+                                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                                    if let Some(rec) = self
+                                        .watch_scanner
+                                        .record_ingested(&claim_path, pre_read_meta)
+                                    {
+                                        let _ = self.store.upsert_watch_file_state(&rec);
+                                    }
+                                }
                                 tracing::warn!(
                                     component = "watch",
                                     file = %safe_cand_filename,
                                     claim_path = %claim_path.display(),
                                     error = %sanitize_log_filename(&rm_err.to_string()),
-                                    "Ingested claimed watch file could not be removed"
+                                    "Ingested claimed watch file could not be removed; marked for cleanup-only recovery"
                                 );
                                 false
                             }

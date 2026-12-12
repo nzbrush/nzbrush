@@ -49,15 +49,19 @@ impl NzbEngine {
     }
 
     /// Watch-folder variant of [`Self::add_nzb_bytes`] that tracks per-entry outcomes so partial
-    /// transient failures inside multi-NZB containers retain the container and skip already-handled
-    /// entries on retry instead of deleting the container or duplicating sibling jobs.
-    async fn add_nzb_bytes_for_watch(
+    /// transient failures or mid-container crashes inside multi-NZB containers retain progress and
+    /// skip already-handled entries on retry instead of deleting the container or duplicating sibling jobs.
+    async fn add_nzb_bytes_for_watch<F>(
         &self,
         filename: &str,
         raw: &[u8],
         opts: AddJobOptions,
         skip_entry_indices: &HashSet<usize>,
-    ) -> Result<WatchContainerIngestOutcome> {
+        mut on_entry_progress: F,
+    ) -> Result<WatchContainerIngestOutcome>
+    where
+        F: FnMut(&HashSet<usize>, bool),
+    {
         let raw_len = raw.len();
         let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
             tracing::warn!(
@@ -85,6 +89,7 @@ impl NzbEngine {
             );
         }
 
+        let is_multi_entry = entries.len() > 1;
         let mut outcome = WatchContainerIngestOutcome {
             enqueued_ids: Vec::new(),
             completed_entry_indices: skip_entry_indices.clone(),
@@ -111,6 +116,12 @@ impl NzbEngine {
                     if let Some(rej) = out.rejected_reason {
                         outcome.last_rejection = Some(rej);
                     }
+                    if is_multi_entry {
+                        on_entry_progress(
+                            &outcome.completed_entry_indices,
+                            !outcome.enqueued_ids.is_empty(),
+                        );
+                    }
                 }
                 Err(e) => {
                     let safe_entry = sanitize_log_filename(&entry.name);
@@ -124,6 +135,12 @@ impl NzbEngine {
                     if sources::is_permanent_watch_ingest_error(&e) {
                         outcome.completed_entry_indices.insert(entry_idx);
                         outcome.permanent_errors.push((entry.name, e.to_string()));
+                        if is_multi_entry {
+                            on_entry_progress(
+                                &outcome.completed_entry_indices,
+                                !outcome.enqueued_ids.is_empty(),
+                            );
+                        }
                     } else {
                         outcome.transient_errors.push((entry.name, e));
                     }

@@ -1477,3 +1477,261 @@ async fn watch_scan_partial_multi_nzb_container_persists_across_restart() {
         "partial watch_file_state row must be deleted after container completes"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_persists_per_entry_container_progress_before_mid_container_crash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_mid_crash");
+    let script_dir = tmp.path().join("scripts");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&script_dir).unwrap();
+
+    let first_seen = tmp.path().join("first_seen.flag");
+    let second_started = tmp.path().join("second_started.flag");
+    let release_second = tmp.path().join("release_second.flag");
+    let script_path = script_dir.join("pause_second_entry.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         if [ ! -f \"{first}\" ]; then\n\
+           touch \"{first}\"\n\
+           echo 1\n\
+           exit 0\n\
+         fi\n\
+         touch \"{started}\"\n\
+         i=0\n\
+         while [ ! -f \"{release}\" ] && [ \"$i\" -lt 200 ]; do\n\
+           sleep 0.05\n\
+           i=$((i + 1))\n\
+         done\n\
+         echo 1\n",
+        first = first_seen.display(),
+        started = second_started.display(),
+        release = release_second.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = Config::with_base_dir(&data_dir);
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.script_dir = Some(script_dir);
+    cfg.pre_script = Some("pause_second_entry.sh".into());
+
+    let nzb_first = make_p2_02b_watch_nzb("MidCrashAlpha", "mid-crash-seg-a");
+    let nzb_second = make_p2_02b_watch_nzb("MidCrashBeta", "mid-crash-seg-b");
+    let zip_bytes =
+        build_p2_02b_stored_zip(&[("first.nzb", &nzb_first), ("second.nzb", &nzb_second)]);
+    let batch_zip = watch_dir.join("batch.zip");
+    std::fs::write(&batch_zip, zip_bytes).unwrap();
+
+    let engine1 = std::sync::Arc::new(NzbEngine::new(cfg.clone()).unwrap());
+    let scan1 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![batch_zip.clone()]);
+
+    // Pass 2 claims batch.zip, ingests first.nzb, and blocks in second.nzb's pre_script.
+    let engine1_bg = std::sync::Arc::clone(&engine1);
+    let scan2_task = tokio::spawn(async move { engine1_bg.scan_watch_dir(true).await });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !second_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for second.nzb pre_script to start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // While add_nzb_bytes_for_watch is still in flight on second.nzb, SQLite MUST already hold
+    // partial progress for entry 0 on the active claim path.
+    let mid_rows = engine1.store.list_watch_file_states().unwrap();
+    assert_eq!(mid_rows.len(), 1, "mid-container rows: {mid_rows:?}");
+    let claim_row = &mid_rows[0];
+    assert!(
+        claim_row.path.contains(".nzbrush_claim_") && claim_row.path.ends_with("_batch.zip"),
+        "expected persisted partial state on active claim path, got {claim_row:?}"
+    );
+    assert_eq!(claim_row.status, "partial");
+    assert_eq!(claim_row.completed_indices, vec![0]);
+    assert!(claim_row.had_enqueued);
+    assert_eq!(engine1.store.list_active_jobs().unwrap().len(), 1);
+
+    // Simulate abrupt mid-container crash leaving the .nzbrush_claim_*_batch.zip file on disk.
+    scan2_task.abort();
+    let _ = scan2_task.await;
+    std::fs::write(&release_second, b"ok").unwrap();
+    drop(engine1);
+
+    let claim_path = std::path::PathBuf::from(&claim_row.path);
+    assert!(
+        claim_path.exists(),
+        "orphaned claim file must remain on disk after mid-container crash"
+    );
+    assert!(!batch_zip.exists());
+
+    // Engine 2 on the same SQLite DB recovers the orphaned claim, skips entry 0, enqueues ONLY second.nzb.
+    let engine2 = NzbEngine::new(cfg).unwrap();
+    let scan_recover = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(
+        scan_recover.enqueued_jobs.len(),
+        1,
+        "Engine 2 must enqueue only second.nzb: {scan_recover:?}"
+    );
+    assert!(scan_recover.failed_files.is_empty(), "{scan_recover:?}");
+    assert!(!claim_path.exists(), "claim file must be removed");
+    assert!(!batch_zip.exists(), "restored batch.zip must be removed");
+
+    let mut names: Vec<String> = engine2
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["MidCrashAlpha".to_string(), "MidCrashBeta".to_string()],
+        "first.nzb must NOT be duplicated after mid-container crash"
+    );
+    assert!(
+        engine2.store.list_watch_file_states().unwrap().is_empty(),
+        "watch_file_state must be empty after container completes"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_ingested_claim_remove_failure_cleans_up_without_duplicating() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_claim_rm_fail");
+    let script_dir = tmp.path().join("scripts");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let _watch_guard = RestoreDirModeOnDrop(watch_dir.clone());
+
+    let script_path = script_dir.join("lock_watch_dir_on_ingest.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         chmod 0555 \"{watch}\"\n\
+         echo 1\n",
+        watch = watch_dir.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = Config::with_base_dir(&data_dir);
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.script_dir = Some(script_dir);
+    cfg.pre_script = Some("lock_watch_dir_on_ingest.sh".into());
+
+    // Part 1: Same-engine cleanup after transient remove_file failure on a claimed NZB.
+    let nzb1 = watch_dir.join("claim_cleanup_one.nzb");
+    std::fs::write(
+        &nzb1,
+        make_p2_02b_watch_nzb("ClaimCleanupOne", "claim-rm-seg-1"),
+    )
+    .unwrap();
+
+    let engine1 = NzbEngine::new(cfg.clone()).unwrap();
+    let scan1 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![nzb1.clone()]);
+
+    // Scan 2 atomically claims nzb1, pre_script chmods watch_dir to 0o555, job enqueues,
+    // and remove_file(&claim_path) fails with PermissionDenied.
+    let scan2 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan2.enqueued_jobs.len(), 1, "scan2: {scan2:?}");
+    assert!(scan2.removed_files.is_empty(), "scan2: {scan2:?}");
+    assert!(!nzb1.exists());
+
+    let persisted1 = engine1.store.list_watch_file_states().unwrap();
+    assert_eq!(persisted1.len(), 1, "persisted1: {persisted1:?}");
+    assert!(
+        persisted1[0].path.contains(".nzbrush_claim_")
+            && persisted1[0].path.ends_with("_claim_cleanup_one.nzb"),
+        "expected ingested marker on claim path: {persisted1:?}"
+    );
+    assert_eq!(persisted1[0].status, "ingested");
+    let claim1 = std::path::PathBuf::from(&persisted1[0].path);
+    assert!(claim1.exists());
+
+    // While watch_dir is still 0o555, another scan must NOT restore or duplicate the job.
+    let scan3 = engine1.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan3.enqueued_jobs.is_empty()
+            && scan3.failed_files.is_empty()
+            && scan3.skipped_in_progress.is_empty(),
+        "scan3 while read-only: {scan3:?}"
+    );
+    assert!(claim1.exists());
+    assert_eq!(engine1.store.list_active_jobs().unwrap().len(), 1);
+
+    // Restore 0o755 -> next scan deletes claim1 cleanly with 0 duplicate jobs and prunes DB row.
+    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let scan4 = engine1.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan4.enqueued_jobs.is_empty()
+            && scan4.failed_files.is_empty()
+            && scan4.skipped_in_progress.is_empty(),
+        "scan4 after chmod 0755: {scan4:?}"
+    );
+    assert!(!claim1.exists(), "ingested claim1 must be deleted");
+    assert!(!nzb1.exists(), "original nzb1 must NOT be restored");
+    assert_eq!(engine1.store.list_active_jobs().unwrap().len(), 1);
+    assert!(engine1.store.list_watch_file_states().unwrap().is_empty());
+
+    // Part 2: Cross-restart Engine 2 cleanup on the same SQLite DB.
+    let nzb2 = watch_dir.join("claim_cleanup_two.nzb");
+    std::fs::write(
+        &nzb2,
+        make_p2_02b_watch_nzb("ClaimCleanupTwo", "claim-rm-seg-2"),
+    )
+    .unwrap();
+    let scan5 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan5.skipped_in_progress, vec![nzb2.clone()]);
+    let scan6 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan6.enqueued_jobs.len(), 1, "scan6: {scan6:?}");
+    let persisted2 = engine1.store.list_watch_file_states().unwrap();
+    assert_eq!(persisted2.len(), 1);
+    assert_eq!(persisted2[0].status, "ingested");
+    let claim2 = std::path::PathBuf::from(&persisted2[0].path);
+    assert!(claim2.exists());
+    drop(engine1);
+
+    // Engine 2 hydrates from SQLite: still 0o555 -> no duplicate; then 0o755 -> deletes claim2 with 0 duplicates.
+    let engine2 = NzbEngine::new(cfg).unwrap();
+    let scan7 = engine2.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan7.enqueued_jobs.is_empty()
+            && scan7.failed_files.is_empty()
+            && scan7.skipped_in_progress.is_empty(),
+        "Engine 2 scan while 0o555: {scan7:?}"
+    );
+    assert!(claim2.exists());
+    assert_eq!(engine2.store.list_active_jobs().unwrap().len(), 2);
+
+    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let scan8 = engine2.scan_watch_dir(true).await.unwrap();
+    assert!(
+        scan8.enqueued_jobs.is_empty()
+            && scan8.failed_files.is_empty()
+            && scan8.skipped_in_progress.is_empty(),
+        "Engine 2 cleanup scan after 0o755: {scan8:?}"
+    );
+    assert!(!claim2.exists(), "ingested claim2 must be deleted after restart");
+    assert!(!nzb2.exists(), "original nzb2 must NOT be restored");
+    assert_eq!(
+        engine2.store.list_active_jobs().unwrap().len(),
+        2,
+        "total active jobs must stay 2 with 0 duplicates"
+    );
+    assert!(
+        engine2.store.list_watch_file_states().unwrap().is_empty(),
+        "watch_file_state must be empty after cleanup"
+    );
+}

@@ -566,6 +566,48 @@ impl WatchScanner {
                 if is_owned {
                     continue;
                 }
+                if let Some(&(ing_len, ing_mtime)) = ingested.get(&path) {
+                    match std::fs::metadata(&path) {
+                        Ok(meta) if meta.len() == ing_len && meta.modified().ok() == ing_mtime => {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    ingested.remove(&path);
+                                    pruned.push(path.clone());
+                                    tracing::info!(
+                                        component = "watch",
+                                        claim = %fname,
+                                        "Cleaned up previously ingested watch claim file"
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    ingested.remove(&path);
+                                    pruned.push(path.clone());
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        component = "watch",
+                                        claim = %fname,
+                                        error = %e,
+                                        "Previously ingested watch claim file could not be removed; retaining cleanup marker"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(_) => {
+                            ingested.remove(&path);
+                            pruned.push(path.clone());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            ingested.remove(&path);
+                            pruned.push(path.clone());
+                            continue;
+                        }
+                        Err(_) => {
+                            continue;
+                        }
+                    }
+                }
                 let Some(orig_name) = parse_orphaned_watch_claim_filename(&fname) else {
                     continue;
                 };
@@ -908,5 +950,42 @@ mod tests {
         assert!(progress.completed_indices.contains(&0));
         assert!(progress.completed_indices.contains(&2));
         assert!(progress.had_enqueued);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_scanner_ingested_claim_cleanup_only_never_restores_or_reingests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let watch = dir.path();
+        let claim = watch.join(".nzbrush_claim_0123456789abcdef0123456789abcdef_done.nzb");
+        let original = watch.join("done.nzb");
+        std::fs::write(&claim, b"<nzb/>").unwrap();
+        let meta = WatchScanner::file_meta_sig(&claim);
+
+        let scanner = WatchScanner::new();
+        let rec = scanner.record_ingested(&claim, meta).unwrap();
+        assert_eq!(rec.status, "ingested");
+
+        // While watch dir is read-only, cleanup fails silently without restoring or emitting candidate.
+        std::fs::set_permissions(watch, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (ready_ro, skipped_ro) = scanner.discover_candidates(watch, true).unwrap();
+        std::fs::set_permissions(watch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ready_ro.is_empty());
+        assert!(skipped_ro.is_empty());
+        assert!(claim.exists());
+        assert!(!original.exists());
+        assert!(scanner.take_claimed_retries().is_empty());
+        assert!(scanner.take_pruned_paths().is_empty());
+
+        // Once writable again, discover_candidates deletes the claim file and prunes its DB state.
+        let (ready_rw, skipped_rw) = scanner.discover_candidates(watch, true).unwrap();
+        assert!(ready_rw.is_empty());
+        assert!(skipped_rw.is_empty());
+        assert!(!claim.exists());
+        assert!(!original.exists());
+        assert!(scanner.take_claimed_retries().is_empty());
+        assert_eq!(scanner.take_pruned_paths(), vec![claim]);
     }
 }
