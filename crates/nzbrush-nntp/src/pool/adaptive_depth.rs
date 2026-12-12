@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 /// Automatic upper ceiling when `ServerConfig::max_pipeline_depth == 0`.
 pub const DEFAULT_AUTO_MAX_PIPELINE_DEPTH: usize = 12;
-/// Hard safety cap when `ServerConfig::max_pipeline_depth > 0`.
+/// Hard safety cap for NNTP command pipeline depth (`1..=64`).
 pub const HARD_MAX_PIPELINE_DEPTH: usize = 64;
 /// RTT threshold (5 ms) above which deeper pipelining hides non-trivial network BDP latency.
 const NON_TRIVIAL_RTT_US: u64 = 5_000;
@@ -74,8 +74,7 @@ impl AdaptivePipelineController {
         adaptive_pipeline: bool,
         configured_max_pipeline_depth: usize,
     ) -> Self {
-        let base = base_depth.max(1);
-        let max = compute_max_depth(base, configured_max_pipeline_depth);
+        let (base, max) = resolve_bounds(base_depth, configured_max_pipeline_depth);
         Self {
             base_depth: AtomicUsize::new(base),
             adaptive_enabled: AtomicBool::new(adaptive_pipeline),
@@ -96,14 +95,13 @@ impl AdaptivePipelineController {
         adaptive_pipeline: bool,
         configured_max_pipeline_depth: usize,
     ) {
-        let new_base = base_depth.max(1);
-        let new_max = compute_max_depth(new_base, configured_max_pipeline_depth);
+        let (new_base, new_max) = resolve_bounds(base_depth, configured_max_pipeline_depth);
+        let mut win = self.window.lock();
+        self.max_depth.store(new_max, Ordering::Relaxed);
         let old_base = self.base_depth.swap(new_base, Ordering::Relaxed);
         self.adaptive_enabled
             .store(adaptive_pipeline, Ordering::Relaxed);
-        self.max_depth.store(new_max, Ordering::Relaxed);
 
-        let mut win = self.window.lock();
         if !adaptive_pipeline || old_base != new_base {
             self.current_depth.store(new_base, Ordering::Relaxed);
         } else {
@@ -127,7 +125,9 @@ impl AdaptivePipelineController {
 
     #[inline]
     pub fn base_depth(&self) -> usize {
-        self.base_depth.load(Ordering::Relaxed).max(1)
+        self.base_depth
+            .load(Ordering::Relaxed)
+            .clamp(1, self.max_depth())
     }
 
     #[inline]
@@ -137,19 +137,21 @@ impl AdaptivePipelineController {
 
     #[inline]
     pub fn max_depth(&self) -> usize {
-        self.max_depth.load(Ordering::Relaxed).max(1)
+        self.max_depth
+            .load(Ordering::Relaxed)
+            .clamp(1, HARD_MAX_PIPELINE_DEPTH)
     }
 
-    /// Unclamped target pipeline depth (`base_depth` when `adaptive_pipeline == false`).
+    /// Target pipeline depth ignoring downstream backpressure (`base_depth` capped by `max_depth`
+    /// when `adaptive_pipeline == false`).
     #[inline]
     pub fn target_depth(&self) -> usize {
-        let base = self.base_depth();
+        let max = self.max_depth();
+        let base = self.base_depth.load(Ordering::Relaxed).clamp(1, max);
         if !self.is_adaptive() {
             return base;
         }
-        self.current_depth
-            .load(Ordering::Relaxed)
-            .clamp(1, self.max_depth())
+        self.current_depth.load(Ordering::Relaxed).clamp(1, max)
     }
 
     /// Effective pipeline depth accounting for downstream storage/cache backpressure.
@@ -159,12 +161,12 @@ impl AdaptivePipelineController {
         if !self.is_adaptive() {
             return base;
         }
+        let target = self.target_depth();
         if downstream_backpressured {
-            return base.clamp(1, 2);
+            target.min(base.clamp(1, 2))
+        } else {
+            target
         }
-        self.current_depth
-            .load(Ordering::Relaxed)
-            .clamp(1, self.max_depth())
     }
 
     #[inline]
@@ -236,8 +238,8 @@ impl AdaptivePipelineController {
         win.window_wire_bytes = win.window_wire_bytes.saturating_add(wire_bytes);
         win.window_turnaround_us = win.window_turnaround_us.saturating_add(elapsed_us);
 
-        let cur = self.current_depth.load(Ordering::Relaxed).max(1);
         let max = self.max_depth();
+        let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
         let eval_threshold = cur.max(4);
         if win.window_articles < eval_threshold {
             return;
@@ -296,7 +298,8 @@ impl AdaptivePipelineController {
         }
         let now = Instant::now();
         let mut win = self.window.lock();
-        let cur = self.current_depth.load(Ordering::Relaxed).max(1);
+        let max = self.max_depth();
+        let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
         let backed_off = (cur / 2).max(1);
         self.current_depth.store(backed_off, Ordering::Relaxed);
         win.cooldown_until = Some(now + win.cooldown_duration);
@@ -308,12 +311,16 @@ impl AdaptivePipelineController {
 }
 
 #[inline]
-fn compute_max_depth(base_depth: usize, configured_max: usize) -> usize {
-    let base = base_depth.max(1);
+fn resolve_bounds(raw_base: usize, configured_max: usize) -> (usize, usize) {
     if configured_max > 0 {
-        configured_max.clamp(1, HARD_MAX_PIPELINE_DEPTH).max(base)
+        let max_depth = configured_max.clamp(1, HARD_MAX_PIPELINE_DEPTH);
+        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH).min(max_depth);
+        (effective_base, max_depth)
     } else {
-        base.max(DEFAULT_AUTO_MAX_PIPELINE_DEPTH)
+        let effective_base = raw_base.clamp(1, HARD_MAX_PIPELINE_DEPTH);
+        let max_depth =
+            effective_base.clamp(DEFAULT_AUTO_MAX_PIPELINE_DEPTH, HARD_MAX_PIPELINE_DEPTH);
+        (effective_base, max_depth)
     }
 }
 

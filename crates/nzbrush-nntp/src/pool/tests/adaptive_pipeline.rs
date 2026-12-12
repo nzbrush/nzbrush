@@ -83,7 +83,7 @@ fn adaptive_pipeline_controller_scales_up_backs_off_clamps_and_respects_opt_out(
     assert_eq!(ctrl.target_depth(), 1);
 
     // 5. `update_config` refreshes `base_depth`, `adaptive_pipeline`, and `max_pipeline_depth`
-    //    (clamping `max_pipeline_depth` to `base_depth..=64`).
+    //    (clamping explicit `max_pipeline_depth > 0` to `1..=64` and capping `base_depth` to it).
     ctrl.update_config(4, true, 100);
     assert_eq!(ctrl.base_depth(), 4);
     assert_eq!(ctrl.max_depth(), 64);
@@ -94,6 +94,64 @@ fn adaptive_pipeline_controller_scales_up_backs_off_clamps_and_respects_opt_out(
     assert_eq!(ctrl.base_depth(), 1);
     assert_eq!(ctrl.max_depth(), 6);
     assert_eq!(ctrl.effective_depth(true), 1); // `1.min(2) == 1`
+
+    // Explicit `max_pipeline_depth` below `base_depth` acts as a hard upper bound in both modes.
+    ctrl.update_config(4, true, 2);
+    assert_eq!(ctrl.base_depth(), 2);
+    assert_eq!(ctrl.max_depth(), 2);
+    assert_eq!(ctrl.target_depth(), 2);
+    assert_eq!(ctrl.effective_depth(false), 2);
+    assert_eq!(ctrl.effective_depth(true), 2);
+
+    ctrl.update_config(4, false, 1);
+    assert_eq!(ctrl.base_depth(), 1);
+    assert_eq!(ctrl.max_depth(), 1);
+    assert_eq!(ctrl.target_depth(), 1);
+    assert_eq!(ctrl.effective_depth(false), 1);
+    assert_eq!(ctrl.effective_depth(true), 1);
+}
+
+#[test]
+fn backpressure_never_raises_error_backed_off_pipeline_depth() {
+    // P3-02 regression: when `base_depth = 2` backs off to `1` after a transient error/timeout,
+    // turning on downstream disk backpressure must never raise effective depth from `1` back to `2`.
+    let ctrl = AdaptivePipelineController::new(2, true, 0);
+    assert_eq!(ctrl.base_depth(), 2);
+    assert_eq!(ctrl.target_depth(), 2);
+    assert_eq!(ctrl.effective_depth(false), 2);
+    assert_eq!(ctrl.effective_depth(true), 2);
+
+    ctrl.record_error_or_timeout();
+    assert_eq!(ctrl.target_depth(), 1);
+    assert_eq!(ctrl.effective_depth(false), 1);
+    assert_eq!(
+        ctrl.effective_depth(true),
+        1,
+        "downstream backpressure must be monotonic and never jump backed-off depth 1 -> 2"
+    );
+
+    // Same guarantee when `base_depth = 4` backs off across multiple errors (`4 -> 2 -> 1`).
+    let ctrl4 = AdaptivePipelineController::new(4, true, 12);
+    ctrl4.record_error_or_timeout();
+    assert_eq!(ctrl4.target_depth(), 2);
+    assert_eq!(ctrl4.effective_depth(true), 2);
+    ctrl4.record_error_or_timeout();
+    assert_eq!(ctrl4.target_depth(), 1);
+    assert_eq!(ctrl4.effective_depth(true), 1);
+
+    // End-to-end pool integration check via `ProviderPool::pipeline_depth_for`.
+    let mut srv_cfg = make_server_cfg("p3_02_srv", 119, 0, 1, 2);
+    srv_cfg.adaptive_pipeline = true;
+    srv_cfg.max_pipeline_depth = 0;
+    let pool = ProviderPool::new(vec![srv_cfg], ProxyConfig::default(), 2, 3, 0, &[]);
+    let provider = Arc::clone(&pool.providers.lock()[0]);
+    assert_eq!(pool.pipeline_depth_for(&provider), 2);
+    provider
+        .adaptive_pipeline_controller()
+        .record_error_or_timeout();
+    assert_eq!(provider.adaptive_pipeline_controller().target_depth(), 1);
+    pool.set_downstream_backpressure(true);
+    assert_eq!(pool.pipeline_depth_for(&provider), 1);
 }
 
 #[tokio::test]
@@ -507,6 +565,285 @@ async fn adaptive_pipeline_clamps_under_downstream_backpressure_and_stays_pinned
         assert!(
             arrivals.iter().all(|&inflight| inflight <= 1),
             "adaptive_pipeline=false with depth=2 must never have >1 prior command in flight, got {arrivals:?}"
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_max_pipeline_depth_below_base_caps_wire_burst_and_live_update_config() {
+    // P3-01 wire-level regression: when base `articles_per_request = 4` (and pool default = 4)
+    // is paired with an explicit lower `max_pipeline_depth` (`1` or `2`), the mock server holding
+    // the response to the first `BODY` command must observe an exact pipelined burst equal to
+    // `max_pipeline_depth` (both `adaptive_pipeline = true` and `adaptive_pipeline = false`).
+    for (max_cap, adaptive_pipeline) in [(1usize, false), (1, true), (2, false), (2, true)] {
+        let count = 12usize;
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..count)
+            .map(|i| format!("<p3_01_cap{max_cap}_ad{adaptive_pipeline}_{i}@test>"))
+            .collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(
+                mid.clone(),
+                format!("cap-payload-{max_cap}-{i:04}\r\n").into_bytes(),
+            );
+        }
+
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let arrived_fut = arrived.notified();
+        tokio::pin!(arrived_fut);
+        arrived_fut.as_mut().enable();
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
+        st.proc_delay = Duration::from_millis(6);
+        st.actions.insert(
+            ids[0].clone(),
+            MockAction::HoldUntil {
+                arrived: Arc::clone(&arrived),
+                release: Arc::clone(&release),
+            },
+        );
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let mut srv_cfg = make_server_cfg("p3_01_srv", port, 0, 1, 4);
+        srv_cfg.adaptive_pipeline = adaptive_pipeline;
+        srv_cfg.max_pipeline_depth = max_cap;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![srv_cfg],
+            ProxyConfig::default(),
+            4,
+            3,
+            0,
+            &[],
+        ));
+        let provider = Arc::clone(&pool.providers.lock()[0]);
+        assert_eq!(
+            provider.adaptive_pipeline_controller().base_depth(),
+            max_cap
+        );
+        assert_eq!(provider.adaptive_pipeline_controller().max_depth(), max_cap);
+        assert_eq!(
+            provider.adaptive_pipeline_controller().target_depth(),
+            max_cap
+        );
+        assert_eq!(pool.pipeline_depth_for(&provider), max_cap);
+
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(count + 4);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(count + 4);
+        for (i, mid) in ids.iter().enumerate() {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 64,
+                    },
+                    group: None,
+                    excluded_servers: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(work_tx);
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions::default(),
+                    res_tx,
+                    StreamControl::new(),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived_fut)
+            .await
+            .expect("first BODY command must arrive at mock server");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while st.in_flight_on_arrival.lock().len() < max_cap && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Keep first response held briefly so any erroneously pipelined extra commands would arrive.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let initial_burst = st.in_flight_on_arrival.lock().clone();
+        let expected_priors: Vec<usize> = (0..max_cap).collect();
+        assert_eq!(
+            initial_burst, expected_priors,
+            "expected exact initial wire burst == {max_cap} before first response (adaptive={adaptive_pipeline}), got {initial_burst:?}"
+        );
+
+        release.notify_one();
+
+        let mut got = HashMap::new();
+        while let Some(res) = res_rx.recv().await {
+            got.insert(res.id, res.outcome.expect("article fetch must succeed"));
+        }
+        let summary = stream_task.await.unwrap();
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(got.len(), count);
+        for (i, mid) in ids.iter().enumerate() {
+            assert_eq!(&got[&i], &bodies[mid]);
+        }
+
+        let all_arrivals = st.in_flight_on_arrival.lock().clone();
+        assert_eq!(all_arrivals.len(), count);
+        let peak_wire_depth = all_arrivals.iter().copied().max().unwrap_or(0) + 1;
+        assert_eq!(
+            peak_wire_depth, max_cap,
+            "wire pipeline depth must never exceed explicit max_pipeline_depth={max_cap} (adaptive={adaptive_pipeline}), arrivals={all_arrivals:?}"
+        );
+        srv.abort();
+    }
+
+    // Live `update_config` / `upsert_server` lower cap: start at `(base=4, max=8, adaptive=true)`
+    // so initial burst is 4 and adaptive depth ramps >= 4, then live-cap `max_pipeline_depth = 1`
+    // while keeping `articles_per_request = Some(4)` and verify wire depth clamps down to `1`.
+    {
+        let count = 36usize;
+        let mut bodies = HashMap::new();
+        let ids: Vec<String> = (0..count)
+            .map(|i| format!("<p3_01_live_{i}@test>"))
+            .collect();
+        for (i, mid) in ids.iter().enumerate() {
+            bodies.insert(mid.clone(), format!("live-cap-{i:04}\r\n").into_bytes());
+        }
+
+        let arrived0 = Arc::new(Notify::new());
+        let release0 = Arc::new(Notify::new());
+        let arrived0_fut = arrived0.notified();
+        tokio::pin!(arrived0_fut);
+        arrived0_fut.as_mut().enable();
+
+        let arrived16 = Arc::new(Notify::new());
+        let release16 = Arc::new(Notify::new());
+        let arrived16_fut = arrived16.notified();
+        tokio::pin!(arrived16_fut);
+        arrived16_fut.as_mut().enable();
+
+        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
+            .ok()
+            .unwrap();
+        st.proc_delay = Duration::from_millis(6);
+        st.actions.insert(
+            ids[0].clone(),
+            MockAction::HoldUntil {
+                arrived: Arc::clone(&arrived0),
+                release: Arc::clone(&release0),
+            },
+        );
+        st.actions.insert(
+            ids[16].clone(),
+            MockAction::HoldUntil {
+                arrived: Arc::clone(&arrived16),
+                release: Arc::clone(&release16),
+            },
+        );
+        let st = Arc::new(st);
+        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let mut srv_cfg = make_server_cfg("p3_01_live_srv", port, 0, 1, 4);
+        srv_cfg.adaptive_pipeline = true;
+        srv_cfg.max_pipeline_depth = 8;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![srv_cfg.clone()],
+            ProxyConfig::default(),
+            4,
+            3,
+            0,
+            &[],
+        ));
+        let provider = Arc::clone(&pool.providers.lock()[0]);
+        assert_eq!(pool.pipeline_depth_for(&provider), 4);
+
+        let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(count + 4);
+        let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(count + 4);
+        for (i, mid) in ids.iter().enumerate() {
+            work_tx
+                .send(DynamicWorkItem {
+                    item: FetchWorkItem {
+                        id: i,
+                        message_id: mid.clone(),
+                        expected_bytes: 64,
+                    },
+                    group: None,
+                    excluded_servers: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(work_tx);
+
+        let stream_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch_stream_dynamic(
+                    work_rx,
+                    FetchStreamOptions::default(),
+                    res_tx,
+                    StreamControl::new(),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived0_fut)
+            .await
+            .expect("article 0 must arrive");
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while st.in_flight_on_arrival.lock().len() < 4 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            st.in_flight_on_arrival.lock().as_slice(),
+            &[0, 1, 2, 3],
+            "initial burst with base=4, max=8 must send 4 pipelined BODY commands"
+        );
+        release0.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), arrived16_fut)
+            .await
+            .expect("article 16 must arrive");
+        assert!(
+            provider.adaptive_pipeline_controller().target_depth() >= 4,
+            "expected active depth >= 4 before live lower cap"
+        );
+
+        // Apply live lower cap `max_pipeline_depth = 1` while `articles_per_request` remains `4`.
+        let mut capped_cfg = srv_cfg;
+        capped_cfg.max_pipeline_depth = 1;
+        pool.upsert_server(capped_cfg);
+        assert_eq!(provider.adaptive_pipeline_controller().base_depth(), 1);
+        assert_eq!(provider.adaptive_pipeline_controller().max_depth(), 1);
+        assert_eq!(provider.adaptive_pipeline_controller().target_depth(), 1);
+        assert_eq!(pool.pipeline_depth_for(&provider), 1);
+
+        release16.notify_one();
+
+        let mut got = HashMap::new();
+        while let Some(res) = res_rx.recv().await {
+            got.insert(res.id, res.outcome.expect("article fetch must succeed"));
+        }
+        let summary = stream_task.await.unwrap();
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(got.len(), count);
+
+        let all_arrivals = st.in_flight_on_arrival.lock().clone();
+        assert_eq!(all_arrivals.len(), count);
+        let tail = &all_arrivals[count - 10..];
+        assert!(
+            tail.iter().all(|&prior| prior == 0),
+            "tail commands after live max_pipeline_depth=1 cap must have 0 prior commands in flight, got tail={tail:?}"
         );
         srv.abort();
     }
