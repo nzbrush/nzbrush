@@ -136,7 +136,7 @@ impl NzbEngine {
             self.clean_par2_cache
                 .lock()
                 .insert(job.nzo_id.clone(), streaming_par2);
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -144,7 +144,12 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
+            if self.paused_jobs.lock().contains(&job.nzo_id) {
+                job.paused = true;
+                job.status = JobStatus::Paused;
+            }
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
         }
@@ -526,6 +531,7 @@ impl NzbEngine {
                 StepEvent::Received(Some(work_res)) => {
                     last_progress_at = Instant::now();
                     last_stall_warn_at = None;
+                    telemetry.record(TelemetryEvent::PrimaryArticleReceived(last_progress_at));
                     let (declared_bytes, file_index) = {
                         let meta_mut = dispatch_meta.get_mut(work_res.id);
                         for srv in &work_res.tried_providers {
@@ -886,6 +892,11 @@ impl NzbEngine {
                                             .declared_file_crc32()
                                             .or(af.last_declared_crc32);
                                         let missing_before = missing_data_segments;
+                                        let wops_before = self
+                                            .limiter
+                                            .metrics
+                                            .total_write_ops
+                                            .load(Ordering::Relaxed);
                                         let finalize_started = Instant::now();
                                         let fin_res = NzbEngine::finalize_or_defer_active_file(
                                             &self.store,
@@ -905,9 +916,20 @@ impl NzbEngine {
                                             ignorable_aux_indices.contains(&af_idx),
                                         )
                                         .await;
-                                        telemetry.record(TelemetryEvent::FileFinalize(
-                                            finalize_started.elapsed(),
-                                        ));
+                                        let finalize_elapsed = finalize_started.elapsed();
+                                        telemetry
+                                            .record(TelemetryEvent::FileFinalize(finalize_elapsed));
+                                        if self
+                                            .limiter
+                                            .metrics
+                                            .total_write_ops
+                                            .load(Ordering::Relaxed)
+                                            > wops_before
+                                        {
+                                            telemetry.record(TelemetryEvent::DiskWriteOp(
+                                                finalize_elapsed,
+                                            ));
+                                        }
                                         let fin_res = fin_res?;
                                         let missing_delta = missing_data_segments
                                             .saturating_sub(missing_before)
@@ -1092,6 +1114,8 @@ impl NzbEngine {
                             }
 
                             let missing_part_crc = frame.declared_part_crc32.is_none();
+                            let wops_before =
+                                self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
                             let write_seg_started = Instant::now();
                             let write_seg_res = af.assembler.write_segment(
                                 meta.seg_number,
@@ -1101,7 +1125,13 @@ impl NzbEngine {
                                 frame.total_size,
                                 frame.declared_file_crc32,
                             );
-                            telemetry.record(TelemetryEvent::WriteSeg(write_seg_started.elapsed()));
+                            let write_seg_elapsed = write_seg_started.elapsed();
+                            telemetry.record(TelemetryEvent::WriteSeg(write_seg_elapsed));
+                            if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed)
+                                > wops_before
+                            {
+                                telemetry.record(TelemetryEvent::DiskWriteOp(write_seg_elapsed));
+                            }
                             match write_seg_res {
                                 Ok(accepted_new) => {
                                     if missing_part_crc {
@@ -1235,15 +1265,29 @@ impl NzbEngine {
                                     if cfg.direct_write
                                         && af.assembler.cached_bytes() >= direct_write_flush_bytes
                                     {
+                                        let wops_before = self
+                                            .limiter
+                                            .metrics
+                                            .total_write_ops
+                                            .load(Ordering::Relaxed);
                                         let flush_started = Instant::now();
                                         let flush_res =
                                             af.assembler.flush_direct_write_prefer_sequential(
                                                 direct_write_flush_bytes,
                                                 direct_write_spill_bytes,
                                             );
-                                        telemetry.record(TelemetryEvent::WriteSeg(
-                                            flush_started.elapsed(),
-                                        ));
+                                        let flush_elapsed = flush_started.elapsed();
+                                        telemetry.record(TelemetryEvent::WriteSeg(flush_elapsed));
+                                        if self
+                                            .limiter
+                                            .metrics
+                                            .total_write_ops
+                                            .load(Ordering::Relaxed)
+                                            > wops_before
+                                        {
+                                            telemetry
+                                                .record(TelemetryEvent::DiskWriteOp(flush_elapsed));
+                                        }
                                         if let Err(e) = flush_res {
                                             control.request_abort();
                                             early_outcome = Some(match e {
@@ -1408,6 +1452,8 @@ impl NzbEngine {
                                 .declared_file_crc32()
                                 .or(af.last_declared_crc32);
                             let missing_before = missing_data_segments;
+                            let wops_before =
+                                self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
                             let finalize_started = Instant::now();
                             let fin_res = NzbEngine::finalize_or_defer_active_file(
                                 &self.store,
@@ -1427,8 +1473,13 @@ impl NzbEngine {
                                 ignorable_aux_indices.contains(&af_idx),
                             )
                             .await;
-                            telemetry
-                                .record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
+                            let finalize_elapsed = finalize_started.elapsed();
+                            telemetry.record(TelemetryEvent::FileFinalize(finalize_elapsed));
+                            if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed)
+                                > wops_before
+                            {
+                                telemetry.record(TelemetryEvent::DiskWriteOp(finalize_elapsed));
+                            }
                             let fin_res = fin_res?;
                             let missing_delta =
                                 missing_data_segments.saturating_sub(missing_before) as u64;

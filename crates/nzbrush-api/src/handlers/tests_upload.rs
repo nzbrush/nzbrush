@@ -1178,6 +1178,7 @@ async fn test_history_del_files_protects_shared_omit_subdir_dir() {
                 password: None,
                 failure_url: None,
                 content_hash: String::new(),
+                perf_telemetry: None,
             })
             .unwrap();
     }

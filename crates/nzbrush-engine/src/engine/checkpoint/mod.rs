@@ -77,6 +77,7 @@ pub(super) enum DownloadPhaseOutcome {
         streaming_par2: Box<StreamingPar2Verifier>,
         direct_unpack_report: Option<Box<nzbrush_core::archive::ExtractReport>>,
         bytes_tried: u64,
+        dl_perf: Box<super::pipeline::perf_telemetry::DownloadPerfSnapshot>,
     },
 }
 
@@ -260,6 +261,13 @@ impl NzbEngine {
     /// prior to checkpoints, via on-disk PAR2 metadata verification) so it can resume directly
     /// at `JobStatus::Verifying` without re-downloading articles.
     pub(super) fn can_resume_in_postproc(&self, job: &JobRecord) -> Result<bool> {
+        if self
+            .paused_direct_unpack_cache
+            .lock()
+            .contains_key(&job.nzo_id)
+        {
+            return Ok(false);
+        }
         if job.published || !job.work_dir.is_dir() {
             tracing::debug!(
                 component = "checkpoint",
@@ -316,6 +324,13 @@ impl NzbEngine {
     /// Async wrapper running on-disk post-processing checkpoint / PAR2 verification off the
     /// Tokio worker thread (used by `download_job_files`, `resume_job_async`, and `retry_job_async`).
     pub(super) async fn can_resume_in_postproc_async(&self, job: &JobRecord) -> Result<bool> {
+        if self
+            .paused_direct_unpack_cache
+            .lock()
+            .contains_key(&job.nzo_id)
+        {
+            return Ok(false);
+        }
         if job.published || !job.work_dir.is_dir() {
             tracing::debug!(
                 component = "checkpoint",
@@ -397,6 +412,7 @@ impl NzbEngine {
         next_du_order: usize,
         completed_for_du: BTreeMap<usize, Option<PathBuf>>,
         flat_unpack: bool,
+        stats: super::download::DirectUnpackStats,
     ) {
         if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
             drop(direct_unpacker.take());
@@ -417,6 +433,7 @@ impl NzbEngine {
                                 completed_for_du,
                                 flat_unpack,
                                 unpack_dir,
+                                stats,
                             },
                         )
                         .map(|mut st| {

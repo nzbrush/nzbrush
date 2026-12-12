@@ -156,6 +156,7 @@ async fn test_retry_and_retry_all_response_shapes() {
         password: None,
         failure_url: None,
         content_hash: String::new(),
+        perf_telemetry: None,
     };
     engine.upsert_history_record(&rec).unwrap();
     let hist = get_json(api("mode=history&nzo_ids=hist-gone")).await;
@@ -312,7 +313,11 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
     // 1. Failed unpublished job retried via `mode=retry` with an uploaded `.zip` supplemental
     //    container carrying `{{SuppPw99}}` in the uploaded filename.
     let add = engine
-        .add_nzb_bytes("base.nzb", sample_nzb().as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "base.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let old_id = add.nzo_ids[0].clone();
@@ -342,6 +347,7 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
             password: None,
             failure_url: None,
             content_hash: String::new(),
+            perf_telemetry: None,
         })
         .unwrap();
 
@@ -398,6 +404,7 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
             password: Some("SavedHistPw".into()),
             failure_url: None,
             content_hash: String::new(),
+            perf_telemetry: None,
         })
         .unwrap();
 
@@ -405,7 +412,8 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
         .text("value", "NZBrush_nzo_hist_only")
         .part(
             "nzbfile",
-            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("{{movies}}Replacement.nzb"),
+            multipart::Part::bytes(sample_nzb().into_bytes())
+                .file_name("{{movies}}Replacement.nzb"),
         );
     let repl_resp: Value = client
         .post(api("mode=retry&value=NZBrush_nzo_hist_only"))

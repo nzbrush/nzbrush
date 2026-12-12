@@ -366,7 +366,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
                 .collect(),
         })
         .collect();
-    json!({
+    let mut slot = json!({
         "nzo_id": h.nzo_id,
         "name": h.name,
         "nzb_name": h.nzb_name,
@@ -397,7 +397,15 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "loaded": false,
         "retry": h.status == "Failed" && engine.history_retry_available(&h.nzo_id),
         "stage_log": safe_stage_log,
-    })
+    });
+    if let Some(ref perf) = h.perf_telemetry {
+        slot["perf_telemetry"] = serde_json::to_value(perf).unwrap_or(Value::Null);
+        slot["postproc_time_ms"] = json!(perf.postproc_total_ms);
+        if let Some(ttc) = perf.time_to_complete_ms {
+            slot["time_to_complete_ms"] = json!(ttc);
+        }
+    }
+    slot
 }
 
 /// `retry`: answers `{"status": true, "nzo_id": NEW}` with the attempt to follow, or

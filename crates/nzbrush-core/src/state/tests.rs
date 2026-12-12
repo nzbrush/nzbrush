@@ -290,6 +290,7 @@ fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
         password: None,
         failure_url: None,
         content_hash: String::new(),
+        perf_telemetry: None,
     };
     store.upsert_history(&hist).unwrap();
     assert!(!store.history_retry_available("old_attempt").unwrap());
@@ -420,6 +421,7 @@ fn failed_fetch_placeholder_keeps_retry_source_until_history_delete() {
         password: None,
         failure_url: None,
         content_hash: String::new(),
+        perf_telemetry: None,
     };
     store.upsert_history(&hist).unwrap();
     // Re-writing the row (INSERT OR REPLACE) keeps the source.
@@ -1631,8 +1633,12 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
             .unwrap();
 
         // `ep2.mkv`: seg 1 & 3 verified, seg 2 missing, file incomplete.
-        store.mark_segment_verified(nzo_id, 1, 1, 0, 120, 11).unwrap();
-        store.mark_segment_verified(nzo_id, 1, 3, 240, 120, 13).unwrap();
+        store
+            .mark_segment_verified(nzo_id, 1, 1, 0, 120, 11)
+            .unwrap();
+        store
+            .mark_segment_verified(nzo_id, 1, 3, 240, 120, 13)
+            .unwrap();
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
             .unwrap();
@@ -1653,11 +1659,11 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
             content_hash: "h_p301_sup_diff".into(),
         };
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_diff).unwrap();
-        assert_eq!(added, 6, "both incompatible files must be replaced in place");
         assert_eq!(
-            replaced,
-            vec!["ep1.mkv".to_string(), "ep2.mkv".to_string()]
+            added, 6,
+            "both incompatible files must be replaced in place"
         );
+        assert_eq!(replaced, vec!["ep1.mkv".to_string(), "ep2.mkv".to_string()]);
 
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
@@ -1863,17 +1869,116 @@ fn merge_retry_nzb_allocates_replacement_when_all_files_already_verified() {
 
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv", "extra.par2", "extra.1.par2"]);
+        assert_eq!(
+            names,
+            vec!["ep1.mkv", "ep2.mkv", "extra.par2", "extra.1.par2"]
+        );
         assert!(files[0].completed);
         assert!(files[1].completed);
-        assert!(files[2].completed, "existing verified extra.par2 must not be clobbered");
-        assert!(!files[3].completed, "extra.1.par2 must be queued as pending");
+        assert!(
+            files[2].completed,
+            "existing verified extra.par2 must not be clobbered"
+        );
+        assert!(
+            !files[3].completed,
+            "extra.1.par2 must be queued as pending"
+        );
         let orig_par_segs = store.get_file_segments(nzo_id, 2).unwrap();
-        assert!(orig_par_segs.iter().all(|s| s.state == SegmentState::Verified));
+        assert!(orig_par_segs
+            .iter()
+            .all(|s| s.state == SegmentState::Verified));
         assert_eq!(orig_par_segs[0].message_id, "orig-par-1@ex");
         let alt_par_segs = store.get_file_segments(nzo_id, 3).unwrap();
         assert_eq!(alt_par_segs.len(), 2);
         assert_eq!(alt_par_segs[0].message_id, "clean-par-1@ex");
-        assert!(alt_par_segs.iter().all(|s| s.state == SegmentState::Pending));
+        assert!(alt_par_segs
+            .iter()
+            .all(|s| s.state == SegmentState::Pending));
     }
+}
+
+#[test]
+fn history_perf_telemetry_roundtrip_and_legacy_schema_migration() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_history.db");
+
+    // 1. Pre-migration `history` table lacking `perf_json`.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (
+                nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, nzb_name TEXT NOT NULL,
+                category TEXT NOT NULL, pp TEXT NOT NULL, script TEXT NOT NULL,
+                status TEXT NOT NULL, fail_message TEXT NOT NULL, bytes INTEGER NOT NULL,
+                storage TEXT NOT NULL, path TEXT NOT NULL, completed INTEGER NOT NULL,
+                download_time INTEGER NOT NULL, postproc_time INTEGER NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0, stage_log_json TEXT NOT NULL DEFAULT '[]',
+                retry_count INTEGER NOT NULL DEFAULT 0, password TEXT, failure_url TEXT,
+                content_hash TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO history (
+                nzo_id, name, nzb_name, category, pp, script, status, fail_message,
+                bytes, storage, path, completed, download_time, postproc_time
+            ) VALUES (
+                'legacy_hist_1', 'LegacyRelease', 'LegacyRelease.nzb', 'tv', 'D', '',
+                'Completed', '', 1048576, '/complete/LegacyRelease', '/complete/LegacyRelease',
+                1700000500, 3, 1
+            );",
+        )
+        .unwrap();
+    }
+
+    // 2. Opening StateStore runs idempotent ALTER TABLE migration; empty `perf_json` maps to `None`.
+    let store = StateStore::open(&db_path).unwrap();
+    let legacy = store
+        .get_history_item("legacy_hist_1")
+        .unwrap()
+        .expect("legacy history row");
+    assert_eq!(legacy.perf_telemetry, None);
+    assert_eq!(legacy.download_time, 3);
+    assert_eq!(legacy.postproc_time, 1);
+
+    // 3. Upsert a history record with full `JobPerfTelemetry` and verify lossless round-trip.
+    let sample_perf = JobPerfTelemetry {
+        last_article_received_ms: Some(412),
+        download_drain_ms: 8,
+        supplemental_par2_download_ms: 95,
+        disk_write_wait_ms: 19,
+        disk_write_p95_ms: 4,
+        db_commit_ms: 6,
+        direct_unpack_ms: 140,
+        direct_unpack_drain_ms: 35,
+        direct_unpack_queued_peak_vols: 3,
+        direct_unpack_queued_peak_bytes: 15_728_640,
+        direct_unpack_bytes_per_sec: 112_347_428,
+        par2_verify_ms: 22,
+        par2_reread_bytes: 0,
+        par2_repair_ms: 48,
+        unpack_ms: 0,
+        publish_ms: 3,
+        script_ms: 12,
+        publish_method: Some("direct_unpack_dir_rename".into()),
+        postproc_total_ms: 180,
+        time_to_complete_ms: Some(128),
+        time_to_complete_wall_ms: Some(223),
+    };
+    let mut with_perf = legacy.clone();
+    with_perf.nzo_id = "perf_hist_2".into();
+    with_perf.perf_telemetry = Some(sample_perf.clone());
+    store.upsert_history(&with_perf).unwrap();
+
+    drop(store);
+    let reopened = StateStore::open(&db_path).unwrap();
+    let loaded = reopened
+        .get_history_item("perf_hist_2")
+        .unwrap()
+        .expect("perf history row");
+    assert_eq!(loaded.perf_telemetry, Some(sample_perf));
+
+    let (page, _totals) = reopened
+        .recent_history_page(false, 0, 10, 1_700_000_600)
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    let legacy_after = reopened.get_history_item("legacy_hist_1").unwrap().unwrap();
+    assert_eq!(legacy_after.perf_telemetry, None);
 }

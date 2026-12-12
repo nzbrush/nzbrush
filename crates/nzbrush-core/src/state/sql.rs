@@ -14,7 +14,7 @@ pub(super) const JOB_SELECT_COLS: &str =
 pub(super) const HISTORY_SELECT_COLS: &str =
     "nzo_id, name, nzb_name, category, pp, script, status, fail_message,
      bytes, storage, path, completed, download_time, postproc_time,
-     archived, stage_log_json, retry_count, password, failure_url, content_hash";
+     archived, stage_log_json, retry_count, password, failure_url, content_hash, perf_json";
 
 pub(super) fn normalize_work_dir_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
@@ -194,6 +194,12 @@ pub(super) fn row_to_segment(r: &Row<'_>) -> rusqlite::Result<JobSegmentRecord> 
 pub(super) fn row_to_history(r: &Row<'_>) -> rusqlite::Result<HistoryRecord> {
     let sl_s: String = r.get(15)?;
     let stage_log: Vec<StageLogEntry> = serde_json::from_str(&sl_s).unwrap_or_default();
+    let perf_s: String = r.get(20)?;
+    let perf_telemetry: Option<JobPerfTelemetry> = if perf_s.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str(&perf_s).ok()
+    };
     Ok(HistoryRecord {
         nzo_id: r.get(0)?,
         name: r.get(1)?,
@@ -215,6 +221,7 @@ pub(super) fn row_to_history(r: &Row<'_>) -> rusqlite::Result<HistoryRecord> {
         password: r.get(17)?,
         failure_url: r.get(18)?,
         content_hash: r.get(19)?,
+        perf_telemetry,
     })
 }
 

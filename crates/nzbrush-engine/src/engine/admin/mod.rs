@@ -338,6 +338,13 @@ impl NzbEngine {
             });
         }
         self.cancelled_jobs.lock().insert(nzo_id.to_string());
+        if del_files {
+            self.cancelled_del_files_jobs
+                .lock()
+                .insert(nzo_id.to_string());
+        } else {
+            self.cancelled_del_files_jobs.lock().remove(nzo_id);
+        }
         self.abort_active_streams_for_job(nzo_id);
         self.deferred_jobs.lock().remove(nzo_id);
         self.deferred_job_rounds.lock().remove(nzo_id);
@@ -559,7 +566,11 @@ impl NzbEngine {
 
     /// Returns true if any other history record (archived or active) or active queue job
     /// references `canon_dir` or a path inside `canon_dir`.
-    fn is_dir_shared_with_other_records(&self, canon_dir: &Path, excluding_nzo_id: &str) -> bool {
+    pub(in crate::engine) fn is_dir_shared_with_other_records(
+        &self,
+        canon_dir: &Path,
+        excluding_nzo_id: &str,
+    ) -> bool {
         let mut all_hist = self
             .store
             .list_history(false, false, None, None)
@@ -817,7 +828,11 @@ impl NzbEngine {
         std::fs::rename(src_path, trash_path).is_ok()
     }
 
-    pub(super) fn sweep_target_fs_staging_for_job(&self, cfg: &Config, nzo_id: &str) -> usize {
+    pub(in crate::engine) fn sweep_target_fs_staging_for_job(
+        &self,
+        cfg: &Config,
+        nzo_id: &str,
+    ) -> usize {
         let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
         if safe_id.is_empty() {
             return 0;

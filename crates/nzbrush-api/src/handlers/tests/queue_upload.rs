@@ -364,6 +364,7 @@ async fn test_history_status_and_server_stats_schema() {
         password: None,
         failure_url: None,
         content_hash: "abcdef0123456789".into(),
+        perf_telemetry: None,
     };
     engine.upsert_history_record(&rec).unwrap();
     engine
@@ -993,6 +994,7 @@ async fn test_queue_and_history_limit_zero_and_start_semantics() {
         password: None,
         failure_url: None,
         content_hash: "hash1".to_string(),
+        perf_telemetry: None,
     };
     engine.upsert_history_record(&hist_rec).unwrap();
 

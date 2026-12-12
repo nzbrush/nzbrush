@@ -8,7 +8,7 @@ use super::fs_ops::{
     unique_file_path, PathMatchIndex, StagingDirGuard,
 };
 use super::par2_helpers::format_capped_list;
-use super::PostProcResult;
+use super::{PostProcPerfSnapshot, PostProcResult};
 use crate::fault::FaultInjector;
 use crate::scripts::{run_post_proc_script, PostProcScriptContext};
 use nzbrush_core::config::{Config, PostProcessLevel, UnwantedExtAction};
@@ -677,7 +677,9 @@ pub(super) async fn stage_and_publish_output(
     par2_repair_reports: Vec<Par2RepairReport>,
     mut stages: Vec<StageLogEntry>,
     mut script_ctx: PostProcScriptContext,
+    mut pp_perf: PostProcPerfSnapshot,
 ) -> Result<PostProcResult> {
+    let full_publish_start = Instant::now();
     super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
 
     // Step 3: Gather candidate files & evaluate sorting/deobfuscation plans BEFORE creating
@@ -857,6 +859,8 @@ pub(super) async fn stage_and_publish_output(
 
     let mut publish_on_target_fs = false;
     let mut moved_from_unpack_staging = false;
+    let mut did_direct_rename_unpack = false;
+    let mut staged_cross_fs_copy = false;
     let publish_staging: PathBuf;
     let staged_count: usize;
     let cleanup: CleanupReport;
@@ -933,7 +937,6 @@ pub(super) async fn stage_and_publish_output(
                 }
             };
 
-        let mut did_direct_rename_unpack = false;
         if can_direct_rename_unpack {
             let direct_src_dir = planned[0].root_dir.clone();
             let retained_srcs: Vec<PathBuf> = planned.iter().map(|item| item.src.clone()).collect();
@@ -990,6 +993,9 @@ pub(super) async fn stage_and_publish_output(
                     moved_from_unpack_staging = true;
                     stage_ephemeral_unpack_file(&item.src, &dest)?;
                 } else {
+                    if paths_on_different_filesystems(&item.src, &publish_staging) {
+                        staged_cross_fs_copy = true;
+                    }
                     stage_file_hardlink_or_copy(&item.src, &dest)?;
                 }
                 staged_files.push(dest);
@@ -1140,7 +1146,10 @@ pub(super) async fn stage_and_publish_output(
     }
     if job.status != JobStatus::Moving {
         job.status = JobStatus::Moving;
+        let t_db = Instant::now();
         let _ = store.update_job_progress(job);
+        let db_us = u64::try_from(t_db.elapsed().as_micros()).unwrap_or(u64::MAX);
+        pp_perf.db_commit_us = pp_perf.db_commit_us.saturating_add(db_us);
     }
     let (target_base, omit_subdir) = resolve_job_target_dir(cfg, &job.category);
     if let Err(err) = assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs()) {
@@ -1228,13 +1237,17 @@ pub(super) async fn stage_and_publish_output(
     }
     let pre_publish_stages = std::mem::take(&mut stages);
     let expected_publish_count = cleanup.retained_files.len();
-    let publish_start = Instant::now();
+    let target_base_c = target_base.clone();
     let span = tracing::Span::current();
 
     let publish_res = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
         let mut remote_staging_guard = remote_staging_guard;
         let mut used_direct_work_dir_rename = false;
+        let dest_cross_fs =
+            force_cross || paths_on_different_filesystems(&staging_c, &target_base_c);
+        let work_dir_cross_fs =
+            force_cross || paths_on_different_filesystems(&work_dir_c, &target_base_c);
         let mut stash_dir = PathBuf::new();
         let mut stashed_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
 
@@ -1336,7 +1349,7 @@ pub(super) async fn stage_and_publish_output(
                 let _ = std::fs::remove_dir_all(&stash_dir);
             }
             // Preserve fault-injection point between publish and DB commit.
-            return Ok((dest_c, Vec::new(), job_snap, true));
+            return Ok((dest_c, Vec::new(), job_snap, true, "fault_injected", 0u64));
         }
 
         let final_files = match published_files_opt {
@@ -1397,12 +1410,34 @@ pub(super) async fn stage_and_publish_output(
         if has_script {
             job_snap.status = JobStatus::RunningScript;
         }
+        let db_commit_start = Instant::now();
         if let Err(db_err) = store_pub.update_job_progress(&job_snap) {
             if used_direct_work_dir_rename && std::fs::rename(&dest_c, &work_dir_c).is_ok() {
                 restore_work_dir_stash(&stashed_moves, &stash_dir);
             }
             return Err(db_err);
         }
+        let publish_db_us = u64::try_from(db_commit_start.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
+        let publish_method = if used_direct_work_dir_rename {
+            "direct_work_dir_rename"
+        } else if use_non_mutating_work_dir_plan {
+            if work_dir_cross_fs {
+                "cross_fs_copy"
+            } else {
+                "hardlink"
+            }
+        } else if dest_cross_fs || staged_cross_fs_copy {
+            "cross_fs_copy"
+        } else if did_direct_rename_unpack {
+            "direct_unpack_dir_rename"
+        } else if moved_from_unpack_staging {
+            "staging_rename"
+        } else {
+            "hardlink"
+        };
 
         // Clean up temporary staging, stash & work directory only AFTER `published = true` is durable.
         if used_direct_work_dir_rename && stash_dir.exists() {
@@ -1412,12 +1447,20 @@ pub(super) async fn stage_and_publish_output(
         remote_staging_guard.disarm(&unpack_c);
         let _ = std::fs::remove_dir_all(&work_dir_c);
 
-        Ok::<_, NzbError>((dest_c, final_files, job_snap, false))
+        Ok::<_, NzbError>((
+            dest_c,
+            final_files,
+            job_snap,
+            false,
+            publish_method,
+            publish_db_us,
+        ))
     })
     .await
     .map_err(|je| NzbError::Storage(format!("Publish worker panicked: {je}")))??;
 
-    let (final_dir, final_files, updated_job, injected_commit_fault) = publish_res;
+    let (final_dir, final_files, updated_job, injected_commit_fault, publish_method, publish_db_us) =
+        publish_res;
     if injected_commit_fault {
         // Record final_dir on job so caller can test crash between publish and DB commit
         job.final_dir = Some(final_dir);
@@ -1427,6 +1470,11 @@ pub(super) async fn stage_and_publish_output(
         ));
     }
     *job = updated_job;
+    let full_publish_d = full_publish_start.elapsed();
+    let full_publish_ms = (full_publish_d.as_millis() as u64).max(1);
+    pp_perf.publish_ms = full_publish_ms;
+    pp_perf.publish_method = Some(publish_method.to_string());
+    pp_perf.db_commit_us = pp_perf.db_commit_us.saturating_add(publish_db_us);
     tracing::info!(
         component = "postproc",
         nzo_id = %job.nzo_id,
@@ -1443,7 +1491,8 @@ pub(super) async fn stage_and_publish_output(
         } else {
             "local"
         },
-        elapsed_ms = publish_start.elapsed().as_millis() as u64,
+        publish_method,
+        elapsed_ms = full_publish_ms,
         "Published job output"
     );
 
@@ -1454,6 +1503,7 @@ pub(super) async fn stage_and_publish_output(
     } else {
         0
     };
+    let script_wall_start = Instant::now();
     let script_log = maybe_run_pp_script(
         cfg,
         job,
@@ -1466,6 +1516,9 @@ pub(super) async fn stage_and_publish_output(
         faults,
     )
     .await;
+    if script_log.is_some() {
+        pp_perf.script_ms = (script_wall_start.elapsed().as_millis() as u64).max(1);
+    }
 
     if let Some(ref sl) = script_log {
         stages.push(StageLogEntry {
@@ -1497,6 +1550,7 @@ pub(super) async fn stage_and_publish_output(
             reason,
             stages,
             script_log,
+            perf: Box::new(pp_perf),
         });
     }
 
@@ -1508,5 +1562,6 @@ pub(super) async fn stage_and_publish_output(
         used_direct_unpack,
         stages,
         script_log,
+        perf: Box::new(pp_perf),
     })
 }

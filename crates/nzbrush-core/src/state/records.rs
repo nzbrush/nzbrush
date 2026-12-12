@@ -34,16 +34,23 @@ impl StateStore {
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
         let conn = self.conn.lock();
         let stage_log_json = serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
+        let perf_json = rec
+            .perf_telemetry
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok())
+            .unwrap_or_default();
         conn.execute(
             r#"
             INSERT OR REPLACE INTO history (
                 nzo_id, name, nzb_name, category, pp, script, status, fail_message,
                 bytes, storage, path, completed, download_time, postproc_time,
-                archived, stage_log_json, retry_count, password, failure_url, content_hash
+                archived, stage_log_json, retry_count, password, failure_url, content_hash,
+                perf_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21
             )
             "#,
             params![
@@ -67,6 +74,7 @@ impl StateStore {
                 rec.password,
                 rec.failure_url,
                 rec.content_hash,
+                perf_json,
             ],
         )
         .map_err(db_err)?;
@@ -699,20 +707,16 @@ impl StateStore {
                     }
                     None => false,
                 };
-                let has_active_job_files = self
-                    .get_job_files(&job.nzo_id)?
-                    .iter()
-                    .any(|f| !f.deleted);
+                let has_active_job_files =
+                    self.get_job_files(&job.nzo_id)?.iter().any(|f| !f.deleted);
                 let has_work_dir_payload = job.work_dir.is_dir()
-                    && std::fs::read_dir(&job.work_dir)
-                        .ok()
-                        .is_some_and(|rd| {
-                            rd.flatten().any(|e| {
-                                let name = e.file_name();
-                                let s = name.to_string_lossy();
-                                !s.starts_with("__nzbrush_") && !s.starts_with("._nzbrush_")
-                            })
-                        });
+                    && std::fs::read_dir(&job.work_dir).ok().is_some_and(|rd| {
+                        rd.flatten().any(|e| {
+                            let name = e.file_name();
+                            let s = name.to_string_lossy();
+                            !s.starts_with("__nzbrush_") && !s.starts_with("._nzbrush_")
+                        })
+                    });
                 if !has_active_job_files
                     || (job.work_dir.is_dir() && (has_checkpoint_intact || has_work_dir_payload))
                 {

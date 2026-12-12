@@ -19,6 +19,7 @@ pub(super) struct EnginePar2Fetcher {
     work_dir: PathBuf,
     paused_outcome: Mutex<Option<Par2FetchPause>>,
     provider_warnings: Mutex<Vec<String>>,
+    fetch_elapsed_us: AtomicU64,
 }
 
 impl EnginePar2Fetcher {
@@ -46,13 +47,15 @@ impl EnginePar2Fetcher {
             work_dir,
             paused_outcome: Mutex::new(None),
             provider_warnings: Mutex::new(Vec::new()),
+            fetch_elapsed_us: AtomicU64::new(0),
         }
     }
 
-    pub(super) fn into_results(self) -> (Vec<String>, Option<Par2FetchPause>) {
+    pub(super) fn into_results(self) -> (Vec<String>, Option<Par2FetchPause>, u64) {
         (
             self.provider_warnings.into_inner(),
             self.paused_outcome.into_inner(),
+            self.fetch_elapsed_us.into_inner(),
         )
     }
 
@@ -65,6 +68,18 @@ impl EnginePar2Fetcher {
             if !out.contains(w) {
                 out.push(w.clone());
             }
+        }
+    }
+}
+
+/// Accumulates wall time spent actively fetching supplemental PAR2 volumes over NNTP.
+struct FetchWallTimerGuard<'a>(&'a AtomicU64, Instant);
+impl Drop for FetchWallTimerGuard<'_> {
+    fn drop(&mut self) {
+        let d = self.1.elapsed();
+        if !d.is_zero() {
+            let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1);
+            self.0.fetch_add(us, Ordering::Relaxed);
         }
     }
 }
@@ -1027,8 +1042,10 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                 candidate_slices_total = 0usize,
                 "PAR2 recovery fetch skipped: no undownloaded recovery volumes remain"
             );
+            return Ok(Par2RecoveryFetchReport::default());
         }
 
+        let _wall_timer = FetchWallTimerGuard(&self.fetch_elapsed_us, fetch_start);
         let mut acc = Par2FetchAccum::default();
         let mut batch_round = 0usize;
 
@@ -1101,8 +1118,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
                     slice_count_targets
                         .into_iter()
                         .map(|(idx, path, _is_complete)| {
-                            let exps =
-                                load_verified_exponents_from_file(&path, target_set_id);
+                            let exps = load_verified_exponents_from_file(&path, target_set_id);
                             (idx, exps)
                         })
                         .collect::<Vec<(usize, Vec<u32>)>>()
@@ -1267,6 +1283,7 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         }
 
         let fetch_start = Instant::now();
+        let _wall_timer = FetchWallTimerGuard(&self.fetch_elapsed_us, fetch_start);
         let cfg = self.cfg.clone();
         let _fetch_active = FetchActiveGuard(&self.progress, &self.store);
         self.init_fetch_progress(&files)?;

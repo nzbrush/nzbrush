@@ -1,9 +1,11 @@
 mod jobs;
+mod perf;
 mod records;
 mod retry_merge;
 mod segments;
 mod sql;
 
+pub use perf::JobPerfTelemetry;
 pub use segments::FileSegmentSummary;
 
 use sql::{collect_par2_flag_updates, db_err};
@@ -236,6 +238,8 @@ pub struct HistoryRecord {
     pub password: Option<String>,
     pub failure_url: Option<String>,
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf_telemetry: Option<JobPerfTelemetry>,
 }
 
 /// Byte totals for the history API's rolling time windows.
@@ -537,7 +541,8 @@ impl StateStore {
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 password TEXT,
                 failure_url TEXT,
-                content_hash TEXT NOT NULL DEFAULT ''
+                content_hash TEXT NOT NULL DEFAULT '',
+                perf_json TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_history_recent
@@ -799,6 +804,27 @@ impl StateStore {
         if !server_stat_cols.contains("quota_baseline_bytes") {
             conn.execute(
                 "ALTER TABLE server_stats ADD COLUMN quota_baseline_bytes INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| NzbError::Database(e.to_string()))?;
+        }
+
+        // Idempotent schema upgrade for pre-existing databases lacking history.perf_json.
+        let mut history_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(history)")
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| NzbError::Database(e.to_string()))?;
+            for row in rows {
+                history_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
+            }
+        }
+        if !history_cols.contains("perf_json") {
+            conn.execute(
+                "ALTER TABLE history ADD COLUMN perf_json TEXT NOT NULL DEFAULT ''",
                 [],
             )
             .map_err(|e| NzbError::Database(e.to_string()))?;

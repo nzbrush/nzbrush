@@ -4,7 +4,12 @@ mod prepare;
 mod stream_loop;
 mod summary;
 
-use direct_unpack_worker::DirectUnpackSession;
+pub(in crate::engine) use direct_unpack_worker::DirectUnpackStats;
+#[cfg(test)]
+pub(in crate::engine) use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
+#[cfg(not(test))]
+use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
+use direct_unpack_worker::{DirectUnpackDrainOutcome, DirectUnpackDrainPoll};
 
 use super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
 use super::ingest::sanitize_log_filename;
@@ -47,14 +52,96 @@ pub(super) fn compute_download_pipeline_limits(
 
 enum TelemetryEvent {
     Inflight(usize, usize),
+    PrimaryArticleReceived(Instant),
     SelectWait(Duration),
     WriteSeg(Duration),
+    DiskWriteOp(Duration),
     DbFlush(Duration),
     FileFinalize(Duration),
     BudgetThrottleHit,
     WorkChanFullHit,
     DecodedInline,
     DecodedBlocking,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiskWriteHistogram {
+    buckets: [u32; 192],
+    total_ops: u64,
+    max_ms: u64,
+}
+
+impl Default for DiskWriteHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: [0; 192],
+            total_ops: 0,
+            max_ms: 0,
+        }
+    }
+}
+
+impl DiskWriteHistogram {
+    #[inline]
+    fn bucket_for_ms(ms: u64) -> usize {
+        if ms < 64 {
+            ms as usize
+        } else if ms < 192 {
+            64 + ((ms - 64) / 4) as usize
+        } else if ms < 704 {
+            96 + ((ms - 192) / 16) as usize
+        } else if ms < 2752 {
+            128 + ((ms - 704) / 64) as usize
+        } else {
+            (160 + ((ms - 2752) / 256) as usize).min(191)
+        }
+    }
+
+    #[inline]
+    fn bucket_value_ms(&self, idx: usize) -> u64 {
+        if idx < 64 {
+            idx as u64
+        } else if idx < 96 {
+            64 + ((idx - 64) as u64) * 4 + 3
+        } else if idx < 128 {
+            192 + ((idx - 96) as u64) * 16 + 15
+        } else if idx < 160 {
+            704 + ((idx - 128) as u64) * 64 + 63
+        } else if idx < 191 {
+            2752 + ((idx - 160) as u64) * 256 + 255
+        } else {
+            self.max_ms.max(10_688)
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, elapsed: Duration) {
+        let ms = elapsed.as_millis() as u64;
+        if ms > self.max_ms {
+            self.max_ms = ms;
+        }
+        let idx = Self::bucket_for_ms(ms);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.total_ops = self.total_ops.saturating_add(1);
+    }
+
+    fn p95_ms(&self) -> u64 {
+        if self.total_ops == 0 {
+            return 0;
+        }
+        let target_rank = self.total_ops.saturating_mul(95).div_ceil(100).max(1);
+        let mut cumulative: u64 = 0;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            cumulative = cumulative.saturating_add(u64::from(count));
+            if cumulative >= target_rank {
+                return self.bucket_value_ms(idx);
+            }
+        }
+        self.max_ms
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -66,10 +153,12 @@ struct DownloadPipelineTelemetry {
     inflight_byte_budget: usize,
     peak_inflight_segs: usize,
     peak_inflight_bytes: usize,
+    last_primary_article_at: Option<Instant>,
     select_wait_us: u64,
     write_seg_us: u64,
     db_flush_us: u64,
     file_finalize_us: u64,
+    disk_write_hist: DiskWriteHistogram,
     budget_throttle_hits: u64,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
@@ -109,8 +198,12 @@ impl DownloadPipelineTelemetry {
                     self.peak_inflight_bytes = bytes;
                 }
             }
+            TelemetryEvent::PrimaryArticleReceived(at) => {
+                self.last_primary_article_at = Some(at);
+            }
             TelemetryEvent::SelectWait(d) => Self::record_us(&mut self.select_wait_us, d),
             TelemetryEvent::WriteSeg(d) => Self::record_us(&mut self.write_seg_us, d),
+            TelemetryEvent::DiskWriteOp(d) => self.disk_write_hist.record(d),
             TelemetryEvent::DbFlush(d) => Self::record_us(&mut self.db_flush_us, d),
             TelemetryEvent::FileFinalize(d) => Self::record_us(&mut self.file_finalize_us, d),
             TelemetryEvent::BudgetThrottleHit => {
@@ -125,6 +218,41 @@ impl DownloadPipelineTelemetry {
             TelemetryEvent::DecodedBlocking => {
                 self.decoded_blocking_segs = self.decoded_blocking_segs.saturating_add(1);
             }
+        }
+    }
+
+    fn build_perf_snapshot(
+        &self,
+        dl_start: Instant,
+        dl_done: Instant,
+        du_final: &DirectUnpackFinalState,
+    ) -> super::pipeline::perf_telemetry::DownloadPerfSnapshot {
+        use super::pipeline::perf_telemetry::us_to_ms_ceil_nonzero;
+
+        let last_article_received_ms = self.last_primary_article_at.map(|t| {
+            let d = t.saturating_duration_since(dl_start);
+            (d.as_millis() as u64).max(u64::from(!d.is_zero()))
+        });
+        let local_tail_started_at = self.last_primary_article_at.unwrap_or(dl_start);
+        let tail_total_ms = dl_done
+            .saturating_duration_since(local_tail_started_at)
+            .as_millis() as u64;
+        let direct_unpack_drain_ms = du_final.drain_ms;
+        let download_drain_ms = tail_total_ms.saturating_sub(direct_unpack_drain_ms);
+        let disk_write_us = self.write_seg_us.saturating_add(self.file_finalize_us);
+
+        super::pipeline::perf_telemetry::DownloadPerfSnapshot {
+            last_article_received_ms,
+            local_tail_started_at,
+            download_drain_ms,
+            disk_write_wait_ms: us_to_ms_ceil_nonzero(disk_write_us),
+            disk_write_p95_ms: self.disk_write_hist.p95_ms(),
+            db_flush_us: self.db_flush_us,
+            direct_unpack_ms: du_final.stats.direct_unpack_ms(),
+            direct_unpack_drain_ms,
+            direct_unpack_queued_peak_vols: du_final.stats.queued_peak_vols,
+            direct_unpack_queued_peak_bytes: du_final.stats.queued_peak_bytes,
+            direct_unpack_bytes_per_sec: du_final.stats.bytes_per_sec(),
         }
     }
 }
@@ -753,7 +881,7 @@ struct ServerDownloadStats {
     bytes: u64,
 }
 
-struct DirectUnpackTracker {
+pub(in crate::engine) struct DirectUnpackTracker {
     enabled: bool,
     total_vols: usize,
     logged_started: bool,
@@ -762,7 +890,7 @@ struct DirectUnpackTracker {
 }
 
 impl DirectUnpackTracker {
-    fn new(enabled: bool, total_vols: usize) -> Self {
+    pub(in crate::engine) fn new(enabled: bool, total_vols: usize) -> Self {
         Self {
             enabled,
             total_vols,

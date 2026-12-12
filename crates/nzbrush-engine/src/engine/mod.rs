@@ -255,6 +255,7 @@ pub(super) struct PendingPostProcData {
     download_time: u64,
     download_duration_ms: u64,
     bytes_tried: u64,
+    dl_perf: Option<pipeline::perf_telemetry::DownloadPerfSnapshot>,
 }
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
@@ -292,6 +293,7 @@ pub(super) struct PausedDirectUnpackState {
     completed_for_du: BTreeMap<usize, Option<PathBuf>>,
     flat_unpack: bool,
     unpack_dir: PathBuf,
+    stats: download::DirectUnpackStats,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +307,9 @@ type PropagationPostDateCache = HashMap<String, (u32, u64, Vec<i64>)>;
 
 #[cfg(test)]
 type PostQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+pub(in crate::engine) type DirectUnpackVolumeHook = Arc<dyn Fn(&str, usize) + Send + Sync>;
 
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
@@ -355,6 +360,7 @@ pub struct NzbEngine {
     paused_categories: Mutex<HashSet<String>>,
     paused_jobs: Mutex<HashSet<String>>,
     cancelled_jobs: Mutex<HashSet<String>>,
+    cancelled_del_files_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,
     pause_until: Mutex<Option<Timestamp>>,
     provider_limit_backoff_until: Mutex<Option<Timestamp>>,
@@ -404,6 +410,7 @@ pub struct NzbEngine {
     restart_notify: Arc<tokio::sync::Notify>,
     shutdown_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
+    pub(in crate::engine) drain_interrupt_notify: Arc<tokio::sync::Notify>,
     active_download_workers: AtomicUsize,
     active_postproc_workers: AtomicUsize,
     flush_done_notify: Arc<tokio::sync::Notify>,
@@ -415,6 +422,12 @@ pub struct NzbEngine {
     pub(super) propagation_post_date_post_query_hook: Mutex<Option<PostQueryHook>>,
     #[cfg(test)]
     pub(super) propagation_post_date_fail_query: AtomicBool,
+    #[cfg(test)]
+    pub(super) direct_unpack_before_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,
+    #[cfg(test)]
+    pub(super) direct_unpack_after_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,
+    #[cfg(test)]
+    pub(super) direct_unpack_fed_log: Arc<Mutex<Vec<(String, usize)>>>,
 }
 
 impl NzbEngine {
@@ -984,7 +997,18 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
-        let rec = self.history_record_for(job, download_time, postproc_time);
+        self.record_history_entry_with_perf(job, download_time, postproc_time, None)
+    }
+
+    pub(super) fn record_history_entry_with_perf(
+        &self,
+        job: &JobRecord,
+        download_time: u64,
+        postproc_time: u64,
+        perf_telemetry: Option<nzbrush_core::state::JobPerfTelemetry>,
+    ) -> Result<()> {
+        let mut rec = self.history_record_for(job, download_time, postproc_time);
+        rec.perf_telemetry = perf_telemetry;
         self.store.upsert_history(&rec)
     }
 
@@ -1083,6 +1107,7 @@ impl NzbEngine {
             password: job.password.clone(),
             failure_url: job.failure_url.clone(),
             content_hash: job.content_hash.clone(),
+            perf_telemetry: None,
         }
     }
 }

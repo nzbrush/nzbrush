@@ -6,9 +6,10 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
-    compute_download_pipeline_limits, DirectUnpackSession, DirectUnpackTracker,
-    DownloadPipelineTelemetry, DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta,
-    ServerDownloadStats, TelemetryEvent,
+    compute_download_pipeline_limits, DirectUnpackDrainOutcome, DirectUnpackDrainPoll,
+    DirectUnpackSession, DirectUnpackStats, DirectUnpackTracker, DownloadPipelineTelemetry,
+    DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta, ServerDownloadStats,
+    TelemetryEvent,
 };
 
 /// Leading bytes of a completed on-disk data file, read off the async worker so phase start never
@@ -207,6 +208,7 @@ impl NzbEngine {
         let cached_du = self.paused_direct_unpack_cache.lock().remove(&job.nzo_id);
         let mut next_du_order: usize = 0;
         let mut completed_for_du: BTreeMap<usize, Option<PathBuf>> = BTreeMap::new();
+        let mut prior_du_stats = DirectUnpackStats::default();
         let mut du_resumed_from_pause = false;
         let direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
@@ -268,6 +270,7 @@ impl NzbEngine {
             if let Some(st) = reusable_du {
                 next_du_order = st.next_du_order;
                 completed_for_du = st.completed_for_du;
+                prior_du_stats = st.stats;
                 du_resumed_from_pause = st.unpacker.is_started();
                 Some(st.unpacker)
             } else {
@@ -315,13 +318,21 @@ impl NzbEngine {
                 .unwrap_or("unknown");
             du_tracker.mark_resumed_from_pause(&job.nzo_id, first_vol);
         }
-        let mut du_session = DirectUnpackSession::new(
+        let mut du_session = DirectUnpackSession::new_with_prior_stats(
             &job.nzo_id,
             direct_unpacker,
             du_tracker,
             next_du_order,
             completed_for_du,
+            prior_du_stats,
             Some(&self.direct_unpack_progress),
+        );
+        #[cfg(test)]
+        du_session.install_engine_test_hooks(
+            &job.nzo_id,
+            self.direct_unpack_before_volume_hook.lock().clone(),
+            self.direct_unpack_after_volume_hook.lock().clone(),
+            Arc::clone(&self.direct_unpack_fed_log),
         );
         let du_progress = du_session.progress_handle().map(|handle| {
             self.direct_unpack_progress
@@ -383,6 +394,11 @@ impl NzbEngine {
                 du_final.abort_reason.as_deref(),
                 du_final.report.as_ref(),
             );
+            let skipped_perf = DownloadPipelineTelemetry::default().build_perf_snapshot(
+                dl_start,
+                Instant::now(),
+                &du_final,
+            );
             tracing::info!(
                 component = "download",
                 nzo_id = %job.nzo_id,
@@ -406,6 +422,7 @@ impl NzbEngine {
                     streaming_par2: Box::new(StreamingPar2Verifier::default()),
                     direct_unpack_report: du_final.report.map(Box::new),
                     bytes_tried: job.bytes_downloaded.max(job.bytes_total),
+                    dl_perf: Box::new(skipped_perf),
                 },
             ));
         }
@@ -514,8 +531,9 @@ impl NzbEngine {
                     .as_ref()
                     .map(|s| s.length)
                     .or(file.actual_total_size);
-                let on_disk_ok = std::fs::metadata(&fpath)
-                    .map(|m| expected_sz.map(|sz| m.len() == sz).unwrap_or(m.len() > 0))
+                let disk_len = std::fs::metadata(&fpath).ok().map(|m| m.len());
+                let on_disk_ok = disk_len
+                    .map(|len| expected_sz.map(|sz| len == sz).unwrap_or(len > 0))
                     .unwrap_or(false);
                 if on_disk_ok {
                     if may_hide_obfuscated_recovery(&file) {
@@ -555,7 +573,12 @@ impl NzbEngine {
                         .insert(file.file_index, (file.filename.clone(), file_seg_count));
                     files_resumed += 1;
                     if order_idx >= du_session.next_du_order() {
-                        du_session.record_completed_volume(order_idx, &file.filename, Some(fpath));
+                        du_session.record_completed_volume_with_size(
+                            order_idx,
+                            &file.filename,
+                            Some(fpath),
+                            disk_len,
+                        );
                     }
                     continue;
                 } else {
@@ -584,8 +607,14 @@ impl NzbEngine {
             file_total_segs.insert(file.file_index, (file.filename.clone(), total));
             pending_files.push_back((order_idx, file));
         }
+        let meta_db_started = Instant::now();
         self.store
             .update_job_files_meta_batch(&job.nzo_id, &meta_updates)?;
+        let meta_db_elapsed = if meta_updates.is_empty() {
+            Duration::ZERO
+        } else {
+            meta_db_started.elapsed()
+        };
 
         let files_pending = pending_files.len();
         tracing::info!(
@@ -625,43 +654,114 @@ impl NzbEngine {
             max_inflight,
             cfg.article_cache_limit_bytes,
         );
-        let telemetry =
+        let mut telemetry =
             DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);
+        if !meta_db_elapsed.is_zero() {
+            telemetry.record(TelemetryEvent::DbFlush(meta_db_elapsed));
+        }
 
         if pending_files.is_empty() {
-            self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            let du_final = du_session
-                .finish_and_commit(&self.local_unpack_ids, &job.nzo_id)
+            let drain_outcome = du_session
+                .finish_and_commit_interruptible(
+                    &self.local_unpack_ids,
+                    &job.nzo_id,
+                    &self.shutdown_notify,
+                    &self.drain_interrupt_notify,
+                    || {
+                        if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                            DirectUnpackDrainPoll::Cancel
+                        } else if self.is_shutdown_requested() {
+                            DirectUnpackDrainPoll::Shutdown
+                        } else if self.should_pause_download(job) {
+                            DirectUnpackDrainPoll::Pause
+                        } else {
+                            DirectUnpackDrainPoll::Continue
+                        }
+                    },
+                )
                 .await;
-            self.finalize_download_summary_and_stage(
-                job,
-                cfg,
-                dl_start,
-                bytes_downloaded_at_start,
-                segments_ok,
-                segments_missing,
-                segments_total,
-                available_par2_slices_est,
-                &per_server,
-                &file_missing_segs,
-                &streaming_par2,
-                &du_final.tracker,
-                du_final.was_started,
-                du_final.was_aborted,
-                du_final.abort_reason.as_deref(),
-                du_final.report.as_ref(),
-                None,
-                true,
-                &telemetry,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPrepOutcome::Early(
-                DownloadPhaseOutcome::ReadyForPostProc {
-                    streaming_par2: Box::new(streaming_par2),
-                    direct_unpack_report: du_final.report.map(Box::new),
-                    bytes_tried: job.bytes_downloaded,
-                },
-            ));
+            match drain_outcome {
+                DirectUnpackDrainOutcome::Cancelled => {
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                    return Ok(DownloadPrepOutcome::Early(DownloadPhaseOutcome::Cancelled));
+                }
+                DirectUnpackDrainOutcome::PausedByShutdown => {
+                    let mut empty_active = HashMap::new();
+                    let mut empty_deferred = Vec::new();
+                    self.persist_clean_restart_checkpoint(
+                        job,
+                        cfg,
+                        &mut empty_active,
+                        &mut empty_deferred,
+                        persisted_clean_files,
+                        persisted_clean_crc_flags,
+                        &mut streaming_par2,
+                    );
+                    self.store.update_job_progress(job)?;
+                    return Ok(DownloadPrepOutcome::Early(
+                        DownloadPhaseOutcome::PausedByShutdown,
+                    ));
+                }
+                DirectUnpackDrainOutcome::PausedByUser(paused) => {
+                    let mut unpacker = paused.unpacker;
+                    self.clean_par2_cache
+                        .lock()
+                        .insert(job.nzo_id.clone(), streaming_par2);
+                    self.save_paused_direct_unpack(
+                        &job.nzo_id,
+                        &mut unpacker,
+                        paused.next_du_order,
+                        paused.completed_for_du,
+                        cfg.flat_unpack,
+                        paused.stats,
+                    );
+                    if self.paused_jobs.lock().contains(&job.nzo_id) {
+                        job.paused = true;
+                        job.status = JobStatus::Paused;
+                    }
+                    self.store.update_job_progress(job)?;
+                    return Ok(DownloadPrepOutcome::Early(
+                        DownloadPhaseOutcome::PausedByUser,
+                    ));
+                }
+                DirectUnpackDrainOutcome::Committed(du_final) => {
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                    self.finalize_download_summary_and_stage(
+                        job,
+                        cfg,
+                        dl_start,
+                        bytes_downloaded_at_start,
+                        segments_ok,
+                        segments_missing,
+                        segments_total,
+                        available_par2_slices_est,
+                        &per_server,
+                        &file_missing_segs,
+                        &streaming_par2,
+                        &du_final.tracker,
+                        du_final.was_started,
+                        du_final.was_aborted,
+                        du_final.abort_reason.as_deref(),
+                        du_final.report.as_ref(),
+                        None,
+                        true,
+                        &telemetry,
+                    );
+                    let db_t = Instant::now();
+                    self.store.update_job_progress(job)?;
+                    telemetry.record(TelemetryEvent::DbFlush(db_t.elapsed()));
+                    let dl_perf =
+                        telemetry.build_perf_snapshot(dl_start, Instant::now(), &du_final);
+                    return Ok(DownloadPrepOutcome::Early(
+                        DownloadPhaseOutcome::ReadyForPostProc {
+                            streaming_par2: Box::new(streaming_par2),
+                            direct_unpack_report: du_final.report.map(Box::new),
+                            bytes_tried: job.bytes_downloaded,
+                            dl_perf: Box::new(dl_perf),
+                        },
+                    ));
+                }
+            }
         }
         Ok(DownloadPrepOutcome::Ready(Box::new(PreparedDownload {
             cooldown_warnings_at_start,
@@ -1108,6 +1208,7 @@ impl NzbEngine {
                 .declared_file_crc32()
                 .or(af.last_declared_crc32);
             let missing_before = *missing_data_segments;
+            let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
             let finalize_started = Instant::now();
             let fin_res = NzbEngine::finalize_or_defer_active_file(
                 &self.store,
@@ -1127,7 +1228,11 @@ impl NzbEngine {
                 ignorable_aux_indices.contains(&af_idx),
             )
             .await;
-            telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
+            let finalize_elapsed = finalize_started.elapsed();
+            telemetry.record(TelemetryEvent::FileFinalize(finalize_elapsed));
+            if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
+                telemetry.record(TelemetryEvent::DiskWriteOp(finalize_elapsed));
+            }
             let fin_res = fin_res?;
             let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
             if missing_delta > 0 {

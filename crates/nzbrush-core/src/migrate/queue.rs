@@ -128,6 +128,10 @@ pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                perf_telemetry: item
+                    .get("perf_telemetry")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
             }
         };
         store.upsert_history(&rec)?;

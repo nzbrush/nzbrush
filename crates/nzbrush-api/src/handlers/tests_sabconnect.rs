@@ -1,6 +1,9 @@
 use super::tests::setup_test_api;
 use crate::spawn_http_server;
-use nzbrush_core::{config::Config, state::HistoryRecord};
+use nzbrush_core::{
+    config::Config,
+    state::{HistoryRecord, JobPerfTelemetry},
+};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -63,6 +66,7 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
             password: None,
             failure_url: None,
             content_hash: String::new(),
+            perf_telemetry: None,
         };
         engine.upsert_history_record(&rec).unwrap();
     }
@@ -310,6 +314,7 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
             password: None,
             failure_url: None,
             content_hash: String::new(),
+            perf_telemetry: None,
         };
         engine.upsert_history_record(&rec).unwrap();
     }
@@ -490,5 +495,134 @@ async fn cancel_pp_and_retry_answer_alike_on_both_endpoints_under_url_base() {
         engine.get_job(&id).unwrap().unwrap().status,
         JobStatus::Verifying
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.url_base = "/nzb/".into();
+    cfg.api_key = "test-api-key".into();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let now = jiff::Timestamp::now().as_second();
+
+    let telemetry = JobPerfTelemetry {
+        last_article_received_ms: Some(1840),
+        download_drain_ms: 12,
+        supplemental_par2_download_ms: 65,
+        disk_write_wait_ms: 28,
+        disk_write_p95_ms: 4,
+        db_commit_ms: 9,
+        direct_unpack_ms: 310,
+        direct_unpack_drain_ms: 95,
+        direct_unpack_queued_peak_vols: 3,
+        direct_unpack_queued_peak_bytes: 1_572_864,
+        direct_unpack_bytes_per_sec: 8_250_000,
+        par2_verify_ms: 14,
+        par2_reread_bytes: 0,
+        par2_repair_ms: 0,
+        unpack_ms: 0,
+        publish_ms: 7,
+        script_ms: 0,
+        publish_method: Some("direct_unpack_dir_rename".into()),
+        postproc_total_ms: 86,
+        time_to_complete_ms: Some(116),
+        time_to_complete_wall_ms: Some(181),
+    };
+
+    engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: "job-with-perf".into(),
+            name: "perf_job".into(),
+            nzb_name: "perf_job.nzb".into(),
+            category: "tv".into(),
+            pp: "D".into(),
+            script: String::new(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 4 * 1024 * 1024,
+            storage: "/tmp/complete/perf_job".into(),
+            path: "/tmp/incomplete/perf_job".into(),
+            completed: now,
+            download_time: 2,
+            postproc_time: 1,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+            perf_telemetry: Some(telemetry.clone()),
+        })
+        .unwrap();
+
+    engine
+        .upsert_history_record(&HistoryRecord {
+            nzo_id: "job-legacy".into(),
+            name: "legacy_job".into(),
+            nzb_name: "legacy_job.nzb".into(),
+            category: "tv".into(),
+            pp: "D".into(),
+            script: String::new(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 1024,
+            storage: String::new(),
+            path: String::new(),
+            completed: now - 10,
+            download_time: 5,
+            postproc_time: 0,
+            archived: false,
+            stage_log: vec![],
+            retry_count: 0,
+            password: None,
+            failure_url: None,
+            content_hash: String::new(),
+            perf_telemetry: None,
+        })
+        .unwrap();
+
+    for path in ["/nzb/api", "/nzb/sabconnect/api"] {
+        let url = format!("http://{addr}{path}");
+        let resp = call(&url, "mode=history&limit=10").await;
+        let slots = resp["history"]["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 2, "{path}");
+
+        let s_perf = &slots[0];
+        assert_eq!(s_perf["nzo_id"], "job-with-perf");
+        assert_eq!(s_perf["download_time"], 2);
+        assert_eq!(s_perf["postproc_time"], 1);
+        assert_eq!(s_perf["postproc_time_ms"], 86);
+        assert_eq!(s_perf["time_to_complete_ms"], 116);
+        assert_eq!(
+            s_perf["perf_telemetry"]["publish_method"],
+            "direct_unpack_dir_rename"
+        );
+        assert_eq!(
+            s_perf["perf_telemetry"]["supplemental_par2_download_ms"],
+            65
+        );
+        assert_eq!(
+            s_perf["perf_telemetry"]["direct_unpack_queued_peak_vols"],
+            3
+        );
+        assert_eq!(s_perf["perf_telemetry"]["time_to_complete_wall_ms"], 181);
+        let parsed: JobPerfTelemetry =
+            serde_json::from_value(s_perf["perf_telemetry"].clone()).unwrap();
+        assert_eq!(parsed, telemetry);
+
+        let s_legacy = &slots[1];
+        assert_eq!(s_legacy["nzo_id"], "job-legacy");
+        assert_eq!(s_legacy["download_time"], 5);
+        assert_eq!(s_legacy["postproc_time"], 0);
+        assert!(s_legacy.get("perf_telemetry").is_none());
+        assert!(s_legacy.get("postproc_time_ms").is_none());
+        assert!(s_legacy.get("time_to_complete_ms").is_none());
+    }
+
     task.abort();
 }

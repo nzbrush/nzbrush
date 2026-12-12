@@ -2,7 +2,10 @@ use super::super::checkpoint::{
     file_has_par2_recovery_slices_intact, DeferredTentativeFile, DownloadPhaseOutcome,
 };
 use super::super::*;
-use super::{DirectUnpackSession, DownloadTeardownState, TelemetryEvent};
+use super::{
+    DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackSession, DownloadTeardownState,
+    TelemetryEvent,
+};
 
 impl NzbEngine {
     pub(super) async fn complete_download_phase(
@@ -83,7 +86,15 @@ impl NzbEngine {
                     af.pending_db_verified.clear();
                     streaming_par2.clear_file_state(&af.file.filename);
                 } else {
-                    match af.assembler.flush_all() {
+                    let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
+                    let flush_started = Instant::now();
+                    let flush_res = af.assembler.flush_all();
+                    let flush_elapsed = flush_started.elapsed();
+                    telemetry.record(TelemetryEvent::WriteSeg(flush_elapsed));
+                    if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
+                        telemetry.record(TelemetryEvent::DiskWriteOp(flush_elapsed));
+                    }
+                    match flush_res {
                         Ok(()) => {}
                         Err(NzbError::DiskFull(msg)) => {
                             job.bytes_downloaded =
@@ -103,10 +114,9 @@ impl NzbEngine {
                             af.pending_db_verified.clear();
                             streaming_par2.clear_file_state(&fname);
                             if early_outcome.is_none() {
-                                early_outcome =
-                                    Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
-                                        "Storage I/O error writing '{fname}': {e}"
-                                    )));
+                                early_outcome = Some(DownloadPhaseOutcome::InterruptedForRecovery(
+                                    format!("Storage I/O error writing '{fname}': {e}"),
+                                ));
                             }
                         }
                         Err(_) => {}
@@ -285,14 +295,20 @@ impl NzbEngine {
                         cfg.direct_write,
                         cfg.article_cache_limit_bytes,
                     );
-                    let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
-                        du_session.pause_and_into_parts().await;
+                    let (
+                        mut direct_unpacker,
+                        _du_tracker,
+                        next_du_order,
+                        completed_for_du,
+                        du_stats,
+                    ) = du_session.pause_and_into_parts().await;
                     self.save_paused_direct_unpack(
                         &job.nzo_id,
                         &mut direct_unpacker,
                         next_du_order,
                         completed_for_du,
                         cfg.flat_unpack,
+                        du_stats,
                     );
                 }
                 _ => {
@@ -333,7 +349,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -341,6 +357,7 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
@@ -386,7 +403,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -394,6 +411,7 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
@@ -420,7 +438,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -428,6 +446,7 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByProviderAuth(auth_fail));
@@ -503,7 +522,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -511,7 +530,12 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
+            if self.paused_jobs.lock().contains(&job.nzo_id) {
+                job.paused = true;
+                job.status = JobStatus::Paused;
+            }
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByUser);
         }
@@ -582,7 +606,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du) =
+            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -590,6 +614,7 @@ impl NzbEngine {
                 next_du_order,
                 completed_for_du,
                 cfg.flat_unpack,
+                du_stats,
             );
             self.store.update_job_progress(job)?;
             return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
@@ -622,6 +647,7 @@ impl NzbEngine {
                     .declared_file_crc32()
                     .or(af.last_declared_crc32);
                 let missing_before = missing_data_segments;
+                let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
                 let finalize_started = Instant::now();
                 let fin_res = NzbEngine::finalize_or_defer_active_file(
                     &self.store,
@@ -641,7 +667,11 @@ impl NzbEngine {
                     ignorable_aux_indices.contains(&af_idx),
                 )
                 .await;
-                telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
+                let finalize_elapsed = finalize_started.elapsed();
+                telemetry.record(TelemetryEvent::FileFinalize(finalize_elapsed));
+                if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
+                    telemetry.record(TelemetryEvent::DiskWriteOp(finalize_elapsed));
+                }
                 let fin_res = fin_res?;
                 let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
                 if missing_delta > 0 {
@@ -843,8 +873,6 @@ impl NzbEngine {
             segments_missing = segments_missing.saturating_add(missing_delta_deferred);
         }
 
-        self.clear_clean_resume_cache_for_job(&job.nzo_id);
-
         let zero_progress_transport_failure = transport_failure.is_some()
             && segments_ok == 0
             && bytes_downloaded_at_start == 0
@@ -852,6 +880,7 @@ impl NzbEngine {
 
         if (missing_data_segments > 0 && !has_confirmed_recovery) || zero_progress_transport_failure
         {
+            self.clear_clean_resume_cache_for_job(&job.nzo_id);
             let fail_reason =
                 transport_failure.unwrap_or_else(|| super::ARTICLES_MISSING.to_owned());
             let du_final = du_session.abort_and_shutdown().await;
@@ -880,9 +909,103 @@ impl NzbEngine {
             return Ok(DownloadPhaseOutcome::Failed(fail_reason));
         }
 
-        let du_final = du_session
-            .finish_and_commit(&self.local_unpack_ids, &job.nzo_id)
+        let drain_outcome = du_session
+            .finish_and_commit_interruptible(
+                &self.local_unpack_ids,
+                &job.nzo_id,
+                &self.shutdown_notify,
+                &self.drain_interrupt_notify,
+                || {
+                    if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                        DirectUnpackDrainPoll::Cancel
+                    } else if self.is_shutdown_requested() {
+                        DirectUnpackDrainPoll::Shutdown
+                    } else if control.is_stop_sending() || self.should_pause_download(job) {
+                        DirectUnpackDrainPoll::Pause
+                    } else {
+                        DirectUnpackDrainPoll::Continue
+                    }
+                },
+            )
             .await;
+
+        let du_final = match drain_outcome {
+            DirectUnpackDrainOutcome::Cancelled => {
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %job.nzo_id,
+                    outcome = "cancelled",
+                    server = "none",
+                    reason = "job cancelled during Direct Unpack drain",
+                    completed_segs = segments_ok,
+                    remaining_segs = 0u64,
+                    "Download cancelled during Direct Unpack drain"
+                );
+                self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                return Ok(DownloadPhaseOutcome::Cancelled);
+            }
+            DirectUnpackDrainOutcome::PausedByShutdown => {
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %job.nzo_id,
+                    outcome = "paused_by_shutdown",
+                    server = "none",
+                    reason = "shutdown requested during Direct Unpack drain",
+                    completed_segs = segments_ok,
+                    remaining_segs = 0u64,
+                    "Download paused due to shutdown during Direct Unpack drain"
+                );
+                self.persist_clean_restart_checkpoint(
+                    job,
+                    &cfg,
+                    &mut active_files,
+                    &mut deferred_tentative,
+                    persisted_clean_files,
+                    persisted_clean_crc_flags,
+                    &mut streaming_par2,
+                );
+                self.store.update_job_progress(job)?;
+                return Ok(DownloadPhaseOutcome::PausedByShutdown);
+            }
+            DirectUnpackDrainOutcome::PausedByUser(paused) => {
+                let mut unpacker = paused.unpacker;
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %job.nzo_id,
+                    outcome = "paused_by_user",
+                    server = "none",
+                    reason = "paused by user/queue/category during Direct Unpack drain",
+                    completed_segs = segments_ok,
+                    remaining_segs = 0u64,
+                    "Download paused during Direct Unpack drain"
+                );
+                self.save_clean_resume_state(
+                    &job.nzo_id,
+                    &mut active_files,
+                    &mut deferred_tentative,
+                    streaming_par2,
+                    cfg.direct_write,
+                    cfg.article_cache_limit_bytes,
+                );
+                self.save_paused_direct_unpack(
+                    &job.nzo_id,
+                    &mut unpacker,
+                    paused.next_du_order,
+                    paused.completed_for_du,
+                    cfg.flat_unpack,
+                    paused.stats,
+                );
+                if self.paused_jobs.lock().contains(&job.nzo_id) {
+                    job.paused = true;
+                    job.status = JobStatus::Paused;
+                }
+                self.store.update_job_progress(job)?;
+                return Ok(DownloadPhaseOutcome::PausedByUser);
+            }
+            DirectUnpackDrainOutcome::Committed(final_state) => *final_state,
+        };
+
+        self.clear_clean_resume_cache_for_job(&job.nzo_id);
         self.finalize_download_summary_and_stage(
             job,
             &cfg,
@@ -904,12 +1027,16 @@ impl NzbEngine {
             false,
             &telemetry,
         );
+        let db_t = Instant::now();
         self.store.update_job_progress(job)?;
+        telemetry.record(TelemetryEvent::DbFlush(db_t.elapsed()));
+        let dl_perf = telemetry.build_perf_snapshot(dl_start, Instant::now(), &du_final);
 
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2: Box::new(streaming_par2),
             direct_unpack_report: du_final.report.map(Box::new),
             bytes_tried: total_bytes_tried.max(job.bytes_downloaded),
+            dl_perf: Box::new(dl_perf),
         })
     }
 

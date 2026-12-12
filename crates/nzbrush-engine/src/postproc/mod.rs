@@ -83,6 +83,19 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
 
+/// Millisecond and microsecond performance breakdown collected across post-processing stages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostProcPerfSnapshot {
+    pub par2_verify_ms: u64,
+    pub par2_reread_bytes: u64,
+    pub par2_repair_ms: u64,
+    pub unpack_ms: u64,
+    pub publish_ms: u64,
+    pub script_ms: u64,
+    pub publish_method: Option<String>,
+    pub db_commit_us: u64,
+}
+
 /// Detailed post-processing execution outcome.
 #[derive(Debug, Clone)]
 pub enum PostProcResult {
@@ -94,6 +107,7 @@ pub enum PostProcResult {
         used_direct_unpack: bool,
         stages: Vec<StageLogEntry>,
         script_log: Option<ScriptLogRecord>,
+        perf: Box<PostProcPerfSnapshot>,
     },
     /// Partial/broken output was published because `keep_broken_archives` is enabled.
     /// Broken/truncated files are marked with `.broken`, `fail_message` is populated,
@@ -107,6 +121,7 @@ pub enum PostProcResult {
         reason: String,
         stages: Vec<StageLogEntry>,
         script_log: Option<ScriptLogRecord>,
+        perf: Box<PostProcPerfSnapshot>,
     },
     /// Job paused awaiting user action (e.g. password needed or unwanted ext pause or disk full).
     Paused {
@@ -334,6 +349,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut missing_obf_index_max_bytes: Vec<u64> = Vec::new();
     let mut obfuscated_par2_allowances: Vec<ObfuscatedPar2SetAllowance> = Vec::new();
     let mut any_par2_set_failed = false;
+    let mut par2_verify_us: u64 = 0;
+    let mut par2_repair_us: u64 = 0;
+    let mut pp_db_commit_us: u64 = 0;
+    let dur_us = |d: std::time::Duration| -> u64 {
+        if d.is_zero() {
+            0
+        } else {
+            u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1)
+        }
+    };
     let mut script_ctx = PostProcScriptContext {
         download_time,
         download_duration_ms,
@@ -538,7 +563,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .map_err(|je| {
                             NzbError::Par2(format!("PAR2 verify worker panicked: {je}"))
                         })??;
-                        let phase1_ms = verify_start.elapsed().as_millis() as u64;
+                        let phase1_d = verify_start.elapsed();
+                        par2_verify_us = par2_verify_us.saturating_add(dur_us(phase1_d));
+                        let phase1_ms = phase1_d.as_millis() as u64;
                         prepared_sets.push((sid, set, vrep, phase1_ms));
                     }
                     owned_by_set = resolve_multi_set_owned_paths(&job.work_dir, &prepared_sets);
@@ -595,7 +622,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .map_err(|je| {
                             NzbError::Par2(format!("PAR2 verify worker panicked: {je}"))
                         })??;
-                        let elapsed_ms = verify_start.elapsed().as_millis() as u64;
+                        let verify_d = verify_start.elapsed();
+                        par2_verify_us = par2_verify_us.saturating_add(dur_us(verify_d));
+                        let elapsed_ms = verify_d.as_millis() as u64;
                         prepared_sets.push((sid, set, vrep, elapsed_ms));
                     }
                 }
@@ -668,8 +697,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .map_err(|je| {
                             NzbError::Par2(format!("PAR2 Phase 2 worker panicked: {je}"))
                         })??;
-                        verify_elapsed_ms = verify_elapsed_ms
-                            .saturating_add(phase2_start.elapsed().as_millis() as u64);
+                        let phase2_d = phase2_start.elapsed();
+                        par2_verify_us = par2_verify_us.saturating_add(dur_us(phase2_d));
+                        verify_elapsed_ms =
+                            verify_elapsed_ms.saturating_add(phase2_d.as_millis() as u64);
                         set = s2;
                         vrep = v2;
                     }
@@ -883,6 +914,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     }
                                     let work_dir_iv = job.work_dir.clone();
                                     let cancel_iv = Arc::clone(&cancel);
+                                    let ifsc_verify_start = Instant::now();
                                     let span = tracing::Span::current();
                                     let (re_set, re_vrep) =
                                         tokio::task::spawn_blocking(move || {
@@ -907,6 +939,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                                 ))
                                             },
                                         )??;
+                                    par2_verify_us = par2_verify_us
+                                        .saturating_add(dur_us(ifsc_verify_start.elapsed()));
                                     set = re_set;
                                     vrep = re_vrep;
                                     if (has_heuristic_files || !claimed_protected_paths.is_empty())
@@ -981,11 +1015,17 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 );
                                 if job.status != JobStatus::Repairing {
                                     job.status = JobStatus::Repairing;
+                                    let t_db = Instant::now();
                                     let _ = store.update_job_progress(job);
+                                    pp_db_commit_us =
+                                        pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
                                 }
+                                let rar_rec_start = Instant::now();
                                 let rrep =
                                     run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel)
                                         .await?;
+                                par2_repair_us =
+                                    par2_repair_us.saturating_add(dur_us(rar_rec_start.elapsed()));
                                 if rrep.did_repair() {
                                     had_rar_repair = true;
                                     record_rar_repaired_paths(
@@ -1091,6 +1131,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                             suffix
                                         ));
                                     }
+                                    let reverify_d = reverify_start.elapsed();
+                                    par2_verify_us =
+                                        par2_verify_us.saturating_add(dur_us(reverify_d));
                                     log_par2_set_verification(
                                         &job.nzo_id,
                                         "outer_after_rar_recovery",
@@ -1099,7 +1142,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                         &vrep,
                                         &job.work_dir,
                                         &cfg.quick_check_ext_ignore,
-                                        reverify_start.elapsed().as_millis() as u64,
+                                        reverify_d.as_millis() as u64,
                                     );
                                 }
                             }
@@ -1245,7 +1288,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
                         if job.status != JobStatus::Repairing {
                             job.status = JobStatus::Repairing;
+                            let t_db = Instant::now();
                             let _ = store.update_job_progress(job);
+                            pp_db_commit_us =
+                                pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
                         }
                         let work_dir_rep = job.work_dir.clone();
                         let par2_inplace = cfg.par2_inplace;
@@ -1283,7 +1329,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             .map_err(|je| {
                                 NzbError::Par2(format!("PAR2 repair worker panicked: {je}"))
                             })??;
-                        let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
+                        let repair_d = repair_start.elapsed();
+                        par2_repair_us = par2_repair_us.saturating_add(dur_us(repair_d));
+                        let repair_elapsed_ms = repair_d.as_millis() as u64;
                         set = repaired_set;
                         vrep = repaired_vrep;
                         tracing::info!(
@@ -1305,7 +1353,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             "PAR2 repair finished"
                         );
                         if rrep.verified_after_repair {
+                            let t_db = Instant::now();
                             sync_par2_renamed_job_files(store, &job.nzo_id, &job.work_dir, &vrep);
+                            pp_db_commit_us =
+                                pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
                             record_par2_covered_paths(
                                 &job.work_dir,
                                 &set,
@@ -1499,9 +1550,13 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     );
                     if job.status != JobStatus::Repairing {
                         job.status = JobStatus::Repairing;
+                        let t_db = Instant::now();
                         let _ = store.update_job_progress(job);
+                        pp_db_commit_us = pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
                     }
+                    let rar_rec_start = Instant::now();
                     let rrep = run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await?;
+                    par2_repair_us = par2_repair_us.saturating_add(dur_us(rar_rec_start.elapsed()));
                     if rrep.did_repair() {
                         had_rar_repair = true;
                         if !any_par2_set_failed {
@@ -1688,6 +1743,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     }
 
     // Step 2: Unpack (Level >= 2)
+    let unpack_stage_start = Instant::now();
     let UnpackStageOutput {
         unpack_staging,
         unpack_on_target_fs,
@@ -1722,6 +1778,14 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     {
         UnpackStageOutcome::Continue(output) => output,
         UnpackStageOutcome::Finish(result) => return Ok(result),
+    };
+    let unpack_stage_d = unpack_stage_start.elapsed();
+    let unpack_ms = if job.pp_level.as_i32() < PostProcessLevel::Unpack.as_i32() {
+        0
+    } else if !used_direct_unpack && extracted_any {
+        (dur_us(unpack_stage_d) / 1000).max(1)
+    } else {
+        unpack_stage_d.as_millis() as u64
     };
 
     // Completeness Gate (runs at ALL `pp_level`s, including `PostProcessLevel::Download`)
@@ -1771,6 +1835,29 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         });
     }
 
+    let par2_reread_bytes = par2_verify_reports
+        .iter()
+        .map(|r| r.disk_reread_bytes)
+        .fold(0u64, u64::saturating_add);
+    let pp_perf = PostProcPerfSnapshot {
+        par2_verify_ms: if par2_verify_us == 0 {
+            0
+        } else {
+            (par2_verify_us / 1000).max(1)
+        },
+        par2_reread_bytes,
+        par2_repair_ms: if par2_repair_us == 0 {
+            0
+        } else {
+            (par2_repair_us / 1000).max(1)
+        },
+        unpack_ms,
+        publish_ms: 0,
+        script_ms: 0,
+        publish_method: None,
+        db_commit_us: pp_db_commit_us,
+    };
+
     // Steps 3-6: Stage, cleanup, atomic/cross-FS publish, and post-processing script
     stage_and_publish_output(
         cfg,
@@ -1796,6 +1883,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         par2_repair_reports,
         stages,
         script_ctx,
+        pp_perf,
     )
     .await
 }

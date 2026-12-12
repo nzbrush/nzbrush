@@ -463,11 +463,13 @@ impl NzbEngine {
                         df.assembler.declared_file_crc32(),
                         true,
                     )?;
+                    let known_len = df.assembler.total_size().or(df.last_total_size);
                     streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
-                    du_session.record_completed_volume(
+                    du_session.record_completed_volume_with_size(
                         df.order_idx,
                         &df.file.filename,
                         Some(df.fpath),
+                        known_len,
                     );
                 }
                 Err(NzbError::DiskFull(msg)) => {
@@ -503,9 +505,9 @@ impl NzbEngine {
                             df.assembler.close_open_file();
                             still_deferred.extend(drained);
                             *deferred_tentative = still_deferred;
-                            return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
-                                "Storage I/O error writing '{fname}': {io_err}"
-                            ))));
+                            return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(
+                                format!("Storage I/O error writing '{fname}': {io_err}"),
+                            )));
                         }
                         Err(_) => {
                             let _ = df.assembler.flush_available();
@@ -806,10 +808,16 @@ impl NzbEngine {
                         return Ok(Some(fail_out));
                     }
                 }
+                let known_len = af.assembler.total_size().or(af.last_total_size);
                 if !is_par2_on_disk {
                     streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
                 }
-                du_session.record_completed_volume(af.order_idx, &af.file.filename, Some(af.fpath));
+                du_session.record_completed_volume_with_size(
+                    af.order_idx,
+                    &af.file.filename,
+                    Some(af.fpath),
+                    known_len,
+                );
                 Ok(None)
             }
             Err(NzbError::DiskFull(msg)) => {

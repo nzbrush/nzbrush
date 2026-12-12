@@ -12,6 +12,8 @@ impl NzbEngine {
                 entry.control.request_stop_sending();
             }
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
     }
 
     fn stop_active_streams_for_category(&self, cat: &str) {
@@ -22,6 +24,8 @@ impl NzbEngine {
                 entry.control.request_stop_sending();
             }
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
     }
 
     pub(super) fn stop_active_streams_for_job(&self, nzo_id: &str) {
@@ -31,6 +35,8 @@ impl NzbEngine {
                 entry.control.request_stop_sending();
             }
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
     }
 
     pub(super) fn refresh_active_streams_for_job(
@@ -43,20 +49,32 @@ impl NzbEngine {
         let new_cat_lower = new_category.map(str::to_ascii_lowercase);
         let global_paused = self.global_paused.load(Ordering::SeqCst);
         let paused_cats = self.paused_categories.lock().clone();
+        let should_stop = new_priority == Priority::Paused
+            || (!is_force
+                && (global_paused
+                    || new_cat_lower
+                        .as_ref()
+                        .is_some_and(|c| paused_cats.contains(c))));
         let mut streams = self.active_streams.lock();
+        let mut notified_stop = should_stop;
         for entry in streams.iter_mut() {
             if entry.nzo_id == nzo_id {
                 if let Some(ref cat_l) = new_cat_lower {
                     entry.category_lower = cat_l.clone();
                 }
                 entry.is_force = is_force;
-                let should_stop = new_priority == Priority::Paused
+                let entry_stop = new_priority == Priority::Paused
                     || (!is_force
                         && (global_paused || paused_cats.contains(&entry.category_lower)));
-                if should_stop {
+                if entry_stop {
                     entry.control.request_stop_sending();
+                    notified_stop = true;
                 }
             }
+        }
+        drop(streams);
+        if notified_stop {
+            self.drain_interrupt_notify.notify_waiters();
         }
     }
 
@@ -69,6 +87,8 @@ impl NzbEngine {
                 aborted += 1;
             }
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
         if aborted > 0 {
             tracing::debug!(
                 component = "queue",
@@ -85,6 +105,8 @@ impl NzbEngine {
         for entry in streams.iter() {
             entry.control.request_stop_sending();
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
     }
 
     fn abort_all_active_streams(&self) {
@@ -92,6 +114,8 @@ impl NzbEngine {
         for entry in streams.iter() {
             entry.control.request_abort();
         }
+        drop(streams);
+        self.drain_interrupt_notify.notify_waiters();
     }
 
     pub async fn pause_global(&self, reason: Option<String>) {
@@ -1112,7 +1136,12 @@ impl NzbEngine {
                 .get_job(&job.nzo_id)
                 .ok()
                 .flatten()
-                .map(|j| (j.priority == Priority::Force, j.category.to_ascii_lowercase()))
+                .map(|j| {
+                    (
+                        j.priority == Priority::Force,
+                        j.category.to_ascii_lowercase(),
+                    )
+                })
                 .unwrap_or_else(|| {
                     (
                         job.priority == Priority::Force,
@@ -1345,6 +1374,7 @@ impl NzbEngine {
             paused_categories: Mutex::new(HashSet::new()),
             paused_jobs: Mutex::new(HashSet::new()),
             cancelled_jobs: Mutex::new(HashSet::new()),
+            cancelled_del_files_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),
             pause_until: Mutex::new(None),
             provider_limit_backoff_until: Mutex::new(None),
@@ -1373,6 +1403,7 @@ impl NzbEngine {
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            drain_interrupt_notify: Arc::new(tokio::sync::Notify::new()),
             active_download_workers: AtomicUsize::new(0),
             active_postproc_workers: AtomicUsize::new(0),
             flush_done_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1384,6 +1415,12 @@ impl NzbEngine {
             propagation_post_date_post_query_hook: Mutex::new(None),
             #[cfg(test)]
             propagation_post_date_fail_query: AtomicBool::new(false),
+            #[cfg(test)]
+            direct_unpack_before_volume_hook: Mutex::new(None),
+            #[cfg(test)]
+            direct_unpack_after_volume_hook: Mutex::new(None),
+            #[cfg(test)]
+            direct_unpack_fed_log: Arc::new(Mutex::new(Vec::new())),
         });
 
         // Apply startup schedule recomputation
@@ -1437,7 +1474,10 @@ impl NzbEngine {
 
     pub(super) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {
         match action {
-            ScheduleAction::PauseDownload => self.global_paused.store(true, Ordering::SeqCst),
+            ScheduleAction::PauseDownload => {
+                self.global_paused.store(true, Ordering::SeqCst);
+                self.drain_interrupt_notify.notify_waiters();
+            }
             ScheduleAction::ResumeDownload => {
                 self.global_paused.store(false, Ordering::SeqCst);
                 self.notify_queue();

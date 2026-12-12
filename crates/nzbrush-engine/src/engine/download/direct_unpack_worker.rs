@@ -3,12 +3,63 @@ use super::DirectUnpackTracker;
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 
-pub(super) struct DirectUnpackFinalState {
-    pub(super) was_started: bool,
-    pub(super) was_aborted: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::engine) struct DirectUnpackStats {
+    pub(in crate::engine) active_unpack_us: u64,
+    pub(in crate::engine) queued_peak_vols: usize,
+    pub(in crate::engine) queued_peak_bytes: u64,
+    pub(in crate::engine) unpacked_bytes: u64,
+}
+
+impl DirectUnpackStats {
+    pub(in crate::engine) fn direct_unpack_ms(self) -> u64 {
+        if self.active_unpack_us == 0 {
+            0
+        } else {
+            (self.active_unpack_us / 1000).max(1)
+        }
+    }
+
+    pub(in crate::engine) fn bytes_per_sec(self) -> u64 {
+        let ms = self.direct_unpack_ms();
+        if ms > 0 && self.unpacked_bytes > 0 {
+            self.unpacked_bytes.saturating_mul(1000) / ms.max(1)
+        } else {
+            0
+        }
+    }
+}
+
+pub(in crate::engine) struct DirectUnpackFinalState {
+    pub(in crate::engine) was_started: bool,
+    pub(in crate::engine) was_aborted: bool,
     pub(super) abort_reason: Option<String>,
     pub(super) report: Option<ExtractReport>,
     pub(super) tracker: DirectUnpackTracker,
+    pub(in crate::engine) stats: DirectUnpackStats,
+    pub(in crate::engine) drain_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectUnpackDrainPoll {
+    Continue,
+    Cancel,
+    Shutdown,
+    Pause,
+}
+
+pub(super) struct DirectUnpackPausedDrain {
+    pub(super) unpacker: Option<DirectUnpacker>,
+    pub(super) next_du_order: usize,
+    pub(super) completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+    pub(super) stats: DirectUnpackStats,
+}
+
+pub(super) enum DirectUnpackDrainOutcome {
+    Committed(Box<DirectUnpackFinalState>),
+    Cancelled,
+    PausedByShutdown,
+    PausedByUser(Box<DirectUnpackPausedDrain>),
 }
 
 enum WorkerCommand {
@@ -16,7 +67,9 @@ enum WorkerCommand {
         order_idx: usize,
         trigger_filename: String,
         path: Option<PathBuf>,
+        byte_len: u64,
     },
+    DrainBarrier(oneshot::Sender<()>),
     Wakeup,
 }
 
@@ -30,17 +83,32 @@ enum ShutdownMode {
 #[cfg(test)]
 type VolumeHook = Arc<dyn Fn(usize) + Send + Sync>;
 
+#[cfg(test)]
+type EngineFedLog = Arc<Mutex<Vec<(String, usize)>>>;
+
 struct WorkerShared {
     abort_info: Mutex<Option<(String, String)>>,
     abort_flag: AtomicBool,
     stop_immediately: AtomicBool,
     shutdown_mode: Mutex<ShutdownMode>,
+    queued_vols: AtomicUsize,
+    queued_bytes: AtomicU64,
+    peak_queued_vols: AtomicUsize,
+    peak_queued_bytes: AtomicU64,
+    active_unpack_us: AtomicU64,
+    unpacked_bytes: AtomicU64,
     #[cfg(test)]
     test_on_before_volume: Option<VolumeHook>,
     #[cfg(test)]
     test_on_after_volume: Option<VolumeHook>,
     #[cfg(test)]
     test_fed_orders: Mutex<Vec<usize>>,
+    #[cfg(test)]
+    test_engine_before_volume: Mutex<Option<VolumeHook>>,
+    #[cfg(test)]
+    test_engine_after_volume: Mutex<Option<VolumeHook>>,
+    #[cfg(test)]
+    test_engine_fed_log: Mutex<Option<EngineFedLog>>,
 }
 
 impl WorkerShared {
@@ -50,12 +118,95 @@ impl WorkerShared {
             abort_flag: AtomicBool::new(false),
             stop_immediately: AtomicBool::new(false),
             shutdown_mode: Mutex::new(ShutdownMode::AbortAndDrop),
+            queued_vols: AtomicUsize::new(0),
+            queued_bytes: AtomicU64::new(0),
+            peak_queued_vols: AtomicUsize::new(0),
+            peak_queued_bytes: AtomicU64::new(0),
+            active_unpack_us: AtomicU64::new(0),
+            unpacked_bytes: AtomicU64::new(0),
             #[cfg(test)]
             test_on_before_volume: None,
             #[cfg(test)]
             test_on_after_volume: None,
             #[cfg(test)]
             test_fed_orders: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_engine_before_volume: Mutex::new(None),
+            #[cfg(test)]
+            test_engine_after_volume: Mutex::new(None),
+            #[cfg(test)]
+            test_engine_fed_log: Mutex::new(None),
+        }
+    }
+
+    fn seed_stats(&self, prior: DirectUnpackStats) {
+        if prior.active_unpack_us > 0 {
+            self.active_unpack_us
+                .fetch_add(prior.active_unpack_us, Ordering::Relaxed);
+        }
+        if prior.queued_peak_vols > 0 {
+            self.peak_queued_vols
+                .fetch_max(prior.queued_peak_vols, Ordering::Relaxed);
+        }
+        if prior.queued_peak_bytes > 0 {
+            self.peak_queued_bytes
+                .fetch_max(prior.queued_peak_bytes, Ordering::Relaxed);
+        }
+        if prior.unpacked_bytes > 0 {
+            self.unpacked_bytes
+                .fetch_max(prior.unpacked_bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn on_enqueue_volume(&self, byte_len: u64) {
+        let qv = self.queued_vols.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_queued_vols.fetch_max(qv, Ordering::AcqRel);
+        let qb = self.queued_bytes.fetch_add(byte_len, Ordering::AcqRel) + byte_len;
+        self.peak_queued_bytes.fetch_max(qb, Ordering::AcqRel);
+    }
+
+    fn on_dequeue_volume(&self, byte_len: u64) {
+        let mut cur_v = self.queued_vols.load(Ordering::Relaxed);
+        loop {
+            match self.queued_vols.compare_exchange_weak(
+                cur_v,
+                cur_v.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur_v = v,
+            }
+        }
+        let mut cur_b = self.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            match self.queued_bytes.compare_exchange_weak(
+                cur_b,
+                cur_b.saturating_sub(byte_len),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(b) => cur_b = b,
+            }
+        }
+    }
+
+    fn record_active_unpack(&self, elapsed: Duration) {
+        if !elapsed.is_zero() {
+            let us = u64::try_from(elapsed.as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            self.active_unpack_us.fetch_add(us, Ordering::AcqRel);
+        }
+    }
+
+    fn snapshot_stats(&self) -> DirectUnpackStats {
+        DirectUnpackStats {
+            active_unpack_us: self.active_unpack_us.load(Ordering::Acquire),
+            queued_peak_vols: self.peak_queued_vols.load(Ordering::Acquire),
+            queued_peak_bytes: self.peak_queued_bytes.load(Ordering::Acquire),
+            unpacked_bytes: self.unpacked_bytes.load(Ordering::Acquire),
         }
     }
 }
@@ -64,7 +215,8 @@ struct PausedWorkerExit {
     unpacker: Option<DirectUnpacker>,
     tracker: DirectUnpackTracker,
     worker_next_du_order: usize,
-    unconsumed_items: Vec<(usize, String, Option<PathBuf>)>,
+    unconsumed_items: Vec<(usize, String, Option<PathBuf>, u64)>,
+    stats: DirectUnpackStats,
 }
 
 enum WorkerExit {
@@ -93,18 +245,21 @@ struct ActiveWorker {
 /// Asynchronous coordinator offloading `DirectUnpacker` disk probes, RAR4/RAR5 header parsing,
 /// AES decryption, LZ/Huffman decompression, and `_UNPACK_<id>` writes/cleanup onto a dedicated
 /// background OS thread per active download session so NNTP socket consumption never stalls.
-pub(super) struct DirectUnpackSession {
+pub(in crate::engine) struct DirectUnpackSession {
     enabled: bool,
     total_vols: usize,
     next_du_order: usize,
     completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+    completed_sizes: HashMap<usize, u64>,
     trigger_filenames: HashMap<usize, String>,
     disabled_tracker: Option<DirectUnpackTracker>,
+    fallback_stats: DirectUnpackStats,
     worker: Option<ActiveWorker>,
 }
 
 impl DirectUnpackSession {
-    pub(super) fn new(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::engine) fn new(
         nzo_id: &str,
         direct_unpacker: Option<DirectUnpacker>,
         du_tracker: DirectUnpackTracker,
@@ -112,15 +267,58 @@ impl DirectUnpackSession {
         completed_for_du: BTreeMap<usize, Option<PathBuf>>,
         progress_map: Option<&DirectUnpackProgressMap>,
     ) -> Self {
+        Self::new_with_prior_stats(
+            nzo_id,
+            direct_unpacker,
+            du_tracker,
+            next_du_order,
+            completed_for_du,
+            DirectUnpackStats::default(),
+            progress_map,
+        )
+    }
+
+    pub(super) fn new_with_prior_stats(
+        nzo_id: &str,
+        direct_unpacker: Option<DirectUnpacker>,
+        du_tracker: DirectUnpackTracker,
+        next_du_order: usize,
+        completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+        prior_stats: DirectUnpackStats,
+        progress_map: Option<&DirectUnpackProgressMap>,
+    ) -> Self {
+        let shared = Arc::new(WorkerShared::new());
+        shared.seed_stats(prior_stats);
         Self::new_with_shared(
             nzo_id,
             direct_unpacker,
             du_tracker,
             next_du_order,
             completed_for_du,
-            Arc::new(WorkerShared::new()),
+            shared,
             progress_map,
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn install_engine_test_hooks(
+        &self,
+        nzo_id: &str,
+        before: Option<super::super::DirectUnpackVolumeHook>,
+        after: Option<super::super::DirectUnpackVolumeHook>,
+        fed_log: EngineFedLog,
+    ) {
+        if let Some(ref w) = self.worker {
+            if let Some(b) = before {
+                let id = nzo_id.to_string();
+                *w.shared.test_engine_before_volume.lock() = Some(Arc::new(move |idx| b(&id, idx)));
+            }
+            if let Some(a) = after {
+                let id = nzo_id.to_string();
+                *w.shared.test_engine_after_volume.lock() = Some(Arc::new(move |idx| a(&id, idx)));
+            }
+            *w.shared.test_engine_fed_log.lock() = Some(fed_log);
+        }
     }
 
     fn new_with_shared(
@@ -134,14 +332,17 @@ impl DirectUnpackSession {
     ) -> Self {
         let enabled = du_tracker.enabled;
         let total_vols = du_tracker.total_vols;
+        let fallback_stats = shared.snapshot_stats();
         let Some(du) = direct_unpacker else {
             return Self {
                 enabled,
                 total_vols,
                 next_du_order,
                 completed_for_du,
+                completed_sizes: HashMap::new(),
                 trigger_filenames: HashMap::new(),
                 disabled_tracker: Some(du_tracker),
+                fallback_stats,
                 worker: None,
             };
         };
@@ -206,8 +407,10 @@ impl DirectUnpackSession {
                 total_vols,
                 next_du_order,
                 completed_for_du,
+                completed_sizes: HashMap::new(),
                 trigger_filenames: HashMap::new(),
                 disabled_tracker: None,
+                fallback_stats,
                 worker: Some(ActiveWorker {
                     cmd_tx: Some(cmd_tx),
                     shared,
@@ -251,8 +454,10 @@ impl DirectUnpackSession {
                     total_vols,
                     next_du_order,
                     completed_for_du,
+                    completed_sizes: HashMap::new(),
                     trigger_filenames: HashMap::new(),
                     disabled_tracker: Some(fallback_tracker),
+                    fallback_stats,
                     worker: None,
                 }
             }
@@ -273,20 +478,48 @@ impl DirectUnpackSession {
 
     pub(super) fn clear_pending_completed_cache(&mut self) {
         self.completed_for_du.clear();
+        self.completed_sizes.clear();
         self.trigger_filenames.clear();
     }
 
-    /// Record a completed (`Some(fpath)`) or failed/incomplete (`None`) volume at `order_idx` and
-    /// immediately dispatch any newly contiguous volumes starting at `next_du_order` to the
-    /// background worker thread without performing disk I/O on the async download task.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::engine) fn queued_backlog(&self) -> (usize, u64) {
+        match self.worker.as_ref() {
+            Some(w) => (
+                w.shared.queued_vols.load(Ordering::Acquire),
+                w.shared.queued_bytes.load(Ordering::Acquire),
+            ),
+            None => (0, 0),
+        }
+    }
+
     pub(super) fn record_completed_volume(
         &mut self,
         order_idx: usize,
         trigger_filename: &str,
         path: Option<PathBuf>,
     ) {
+        self.record_completed_volume_with_size(order_idx, trigger_filename, path, None);
+    }
+
+    /// Record a completed (`Some(fpath)`) or failed/incomplete (`None`) volume at `order_idx` and
+    /// immediately dispatch any newly contiguous volumes starting at `next_du_order` to the
+    /// background worker thread without performing disk I/O on the async download task when
+    /// `known_bytes` is provided.
+    pub(in crate::engine) fn record_completed_volume_with_size(
+        &mut self,
+        order_idx: usize,
+        trigger_filename: &str,
+        path: Option<PathBuf>,
+        known_bytes: Option<u64>,
+    ) {
         if order_idx < self.next_du_order {
             return;
+        }
+        if let Some(sz) = known_bytes {
+            self.completed_sizes.insert(order_idx, sz);
+        } else {
+            self.completed_sizes.remove(&order_idx);
         }
         self.completed_for_du.insert(order_idx, path);
         self.trigger_filenames
@@ -299,6 +532,7 @@ impl DirectUnpackSession {
         while let Some(path) = self.completed_for_du.remove(&self.next_du_order) {
             let order_idx = self.next_du_order;
             self.next_du_order += 1;
+            let known_sz = self.completed_sizes.remove(&order_idx);
             let trigger_filename = self
                 .trigger_filenames
                 .remove(&order_idx)
@@ -311,11 +545,32 @@ impl DirectUnpackSession {
                 .unwrap_or_else(|| "unknown".to_string());
             if let Some(ref worker) = self.worker {
                 if let Some(ref tx) = worker.cmd_tx {
-                    let _ = tx.send(WorkerCommand::Volume {
-                        order_idx,
-                        trigger_filename,
-                        path,
-                    });
+                    let has_path = path.is_some();
+                    let byte_len = if has_path {
+                        known_sz.unwrap_or_else(|| {
+                            path.as_ref()
+                                .and_then(|p| std::fs::metadata(p).ok())
+                                .map(|m| m.len())
+                                .unwrap_or(0)
+                        })
+                    } else {
+                        0
+                    };
+                    if has_path {
+                        worker.shared.on_enqueue_volume(byte_len);
+                    }
+                    if tx
+                        .send(WorkerCommand::Volume {
+                            order_idx,
+                            trigger_filename,
+                            path,
+                            byte_len,
+                        })
+                        .is_err()
+                        && has_path
+                    {
+                        worker.shared.on_dequeue_volume(byte_len);
+                    }
                 }
             }
         }
@@ -349,6 +604,7 @@ impl DirectUnpackSession {
         DirectUnpackTracker,
         usize,
         BTreeMap<usize, Option<PathBuf>>,
+        DirectUnpackStats,
     ) {
         let Some(mut worker) = self.worker.take() else {
             let tracker = self
@@ -360,6 +616,7 @@ impl DirectUnpackSession {
                 tracker,
                 self.next_du_order,
                 std::mem::take(&mut self.completed_for_du),
+                self.fallback_stats,
             );
         };
 
@@ -377,8 +634,13 @@ impl DirectUnpackSession {
                     tracker,
                     worker_next_du_order,
                     unconsumed_items,
+                    stats,
                 } = *paused;
-                for (order_idx, trigger_filename, path) in unconsumed_items {
+                self.fallback_stats = stats;
+                for (order_idx, trigger_filename, path, byte_len) in unconsumed_items {
+                    if path.is_some() {
+                        self.completed_sizes.insert(order_idx, byte_len);
+                    }
                     self.completed_for_du.insert(order_idx, path);
                     self.trigger_filenames.insert(order_idx, trigger_filename);
                 }
@@ -388,26 +650,66 @@ impl DirectUnpackSession {
                     tracker,
                     self.next_du_order,
                     std::mem::take(&mut self.completed_for_du),
+                    stats,
                 );
             }
         }
+        let stats = worker.shared.snapshot_stats();
+        self.fallback_stats = stats;
         (
             None,
             DirectUnpackTracker::new(self.enabled, self.total_vols),
             self.next_du_order,
             std::mem::take(&mut self.completed_for_du),
+            stats,
         )
+    }
+
+    async fn commit_worker_now(
+        &mut self,
+        mut worker: ActiveWorker,
+        drain_started_at: Instant,
+        had_pending_backlog: bool,
+    ) -> DirectUnpackFinalState {
+        *worker.shared.shutdown_mode.lock() = ShutdownMode::FinishAndCommit;
+        drop(worker.cmd_tx.take());
+
+        if let Some(done_rx) = worker.done_rx.take() {
+            if let Ok(WorkerExit::Finished(mut state)) = done_rx.await {
+                let drain_elapsed = drain_started_at.elapsed();
+                state.drain_ms = if !state.was_started {
+                    0
+                } else if had_pending_backlog && !drain_elapsed.is_zero() {
+                    (drain_elapsed.as_millis() as u64).max(1)
+                } else {
+                    drain_elapsed.as_millis() as u64
+                };
+                self.fallback_stats = state.stats;
+                return *state;
+            }
+        }
+        let stats = worker.shared.snapshot_stats();
+        self.fallback_stats = stats;
+        DirectUnpackFinalState {
+            was_started: false,
+            was_aborted: true,
+            abort_reason: Some("Direct Unpack worker terminated unexpectedly".to_string()),
+            report: None,
+            tracker: DirectUnpackTracker::new(self.enabled, self.total_vols),
+            stats,
+            drain_ms: 0,
+        }
     }
 
     /// Drain all remaining queued volumes and call `DirectUnpacker::finish()` on the worker thread
     /// while registering `nzo_id` in `local_unpack_ids` during the final wait.
-    pub(super) async fn finish_and_commit(
+    pub(in crate::engine) async fn finish_and_commit(
         &mut self,
         local_unpack_ids: &Mutex<HashSet<String>>,
         nzo_id: &str,
     ) -> DirectUnpackFinalState {
         self.drain_ready();
-        let Some(mut worker) = self.worker.take() else {
+        let Some(worker) = self.worker.take() else {
             let tracker = self
                 .disabled_tracker
                 .take()
@@ -418,29 +720,164 @@ impl DirectUnpackSession {
                 abort_reason: None,
                 report: None,
                 tracker,
+                stats: self.fallback_stats,
+                drain_ms: 0,
             };
         };
 
+        let had_pending_backlog = worker.shared.queued_vols.load(Ordering::Acquire) > 0;
+        let drain_started_at = Instant::now();
         local_unpack_ids.lock().insert(nzo_id.to_string());
         let _activity = ActiveJobGuard {
             set: local_unpack_ids,
             nzo_id: nzo_id.to_string(),
         };
-        *worker.shared.shutdown_mode.lock() = ShutdownMode::FinishAndCommit;
-        drop(worker.cmd_tx.take());
+        self.commit_worker_now(worker, drain_started_at, had_pending_backlog)
+            .await
+    }
 
-        if let Some(done_rx) = worker.done_rx.take() {
-            if let Ok(WorkerExit::Finished(state)) = done_rx.await {
-                return *state;
+    /// Drain all remaining queued volumes while polling for user/queue/category pause, job
+    /// cancellation, or engine shutdown so a 100%-downloaded job never blocks uninterruptibly or
+    /// overwrites `Paused` with `Completed`.
+    pub(super) async fn finish_and_commit_interruptible<F>(
+        &mut self,
+        local_unpack_ids: &Mutex<HashSet<String>>,
+        nzo_id: &str,
+        shutdown_notify: &tokio::sync::Notify,
+        interrupt_notify: &tokio::sync::Notify,
+        mut poll_interrupt: F,
+    ) -> DirectUnpackDrainOutcome
+    where
+        F: FnMut() -> DirectUnpackDrainPoll,
+    {
+        self.drain_ready();
+
+        match poll_interrupt() {
+            DirectUnpackDrainPoll::Cancel => {
+                let _ = self.abort_and_shutdown().await;
+                return DirectUnpackDrainOutcome::Cancelled;
+            }
+            DirectUnpackDrainPoll::Shutdown => {
+                let _ = self.abort_and_shutdown().await;
+                return DirectUnpackDrainOutcome::PausedByShutdown;
+            }
+            DirectUnpackDrainPoll::Pause => {
+                let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                    self.pause_and_into_parts().await;
+                return DirectUnpackDrainOutcome::PausedByUser(Box::new(DirectUnpackPausedDrain {
+                    unpacker,
+                    next_du_order,
+                    completed_for_du,
+                    stats,
+                }));
+            }
+            DirectUnpackDrainPoll::Continue => {}
+        }
+
+        let Some(ref worker_ref) = self.worker else {
+            return DirectUnpackDrainOutcome::Committed(Box::new(
+                self.finish_and_commit(local_unpack_ids, nzo_id).await,
+            ));
+        };
+
+        let had_pending_backlog = worker_ref.shared.queued_vols.load(Ordering::Acquire) > 0;
+        let drain_started_at = Instant::now();
+        local_unpack_ids.lock().insert(nzo_id.to_string());
+        let _activity = ActiveJobGuard {
+            set: local_unpack_ids,
+            nzo_id: nzo_id.to_string(),
+        };
+
+        let (barrier_tx, mut barrier_rx) = oneshot::channel::<()>();
+        let sent_barrier = worker_ref
+            .cmd_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(WorkerCommand::DrainBarrier(barrier_tx)).is_ok());
+
+        if sent_barrier {
+            let mut tick = tokio::time::interval(Duration::from_millis(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let interrupt_fut = interrupt_notify.notified();
+                tokio::pin!(interrupt_fut);
+                interrupt_fut.as_mut().enable();
+                if poll_interrupt() == DirectUnpackDrainPoll::Continue {
+                    tokio::select! {
+                        biased;
+                        _ = &mut barrier_rx => {
+                            break;
+                        }
+                        _ = interrupt_fut => {}
+                        _ = shutdown_notify.notified() => {}
+                        _ = tick.tick() => {}
+                    }
+                }
+                match poll_interrupt() {
+                    DirectUnpackDrainPoll::Continue => {}
+                    DirectUnpackDrainPoll::Cancel => {
+                        drop(_activity);
+                        let _ = self.abort_and_shutdown().await;
+                        return DirectUnpackDrainOutcome::Cancelled;
+                    }
+                    DirectUnpackDrainPoll::Shutdown => {
+                        drop(_activity);
+                        let _ = self.abort_and_shutdown().await;
+                        return DirectUnpackDrainOutcome::PausedByShutdown;
+                    }
+                    DirectUnpackDrainPoll::Pause => {
+                        drop(_activity);
+                        let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                            self.pause_and_into_parts().await;
+                        return DirectUnpackDrainOutcome::PausedByUser(Box::new(
+                            DirectUnpackPausedDrain {
+                                unpacker,
+                                next_du_order,
+                                completed_for_du,
+                                stats,
+                            },
+                        ));
+                    }
+                }
             }
         }
-        DirectUnpackFinalState {
-            was_started: false,
-            was_aborted: true,
-            abort_reason: Some("Direct Unpack worker terminated unexpectedly".to_string()),
-            report: None,
-            tracker: DirectUnpackTracker::new(self.enabled, self.total_vols),
+
+        // Re-check right after barrier completion so a pause/cancel arriving just as the last
+        // volume finished `feed_volume` still preserves paused DirectUnpacker state instead of
+        // calling `du.finish()` and advancing to post-processing.
+        match poll_interrupt() {
+            DirectUnpackDrainPoll::Cancel => {
+                drop(_activity);
+                let _ = self.abort_and_shutdown().await;
+                return DirectUnpackDrainOutcome::Cancelled;
+            }
+            DirectUnpackDrainPoll::Shutdown => {
+                drop(_activity);
+                let _ = self.abort_and_shutdown().await;
+                return DirectUnpackDrainOutcome::PausedByShutdown;
+            }
+            DirectUnpackDrainPoll::Pause => {
+                drop(_activity);
+                let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                    self.pause_and_into_parts().await;
+                return DirectUnpackDrainOutcome::PausedByUser(Box::new(DirectUnpackPausedDrain {
+                    unpacker,
+                    next_du_order,
+                    completed_for_du,
+                    stats,
+                }));
+            }
+            DirectUnpackDrainPoll::Continue => {}
         }
+
+        let Some(worker) = self.worker.take() else {
+            return DirectUnpackDrainOutcome::Committed(Box::new(
+                self.finish_and_commit(local_unpack_ids, nzo_id).await,
+            ));
+        };
+        DirectUnpackDrainOutcome::Committed(Box::new(
+            self.commit_worker_now(worker, drain_started_at, had_pending_backlog)
+                .await,
+        ))
     }
 
     /// Stop after any currently active volume (skipping unstarted queued volumes), drop
@@ -458,6 +895,8 @@ impl DirectUnpackSession {
                 abort_reason: None,
                 report: None,
                 tracker,
+                stats: self.fallback_stats,
+                drain_ms: 0,
             };
         };
 
@@ -470,15 +909,20 @@ impl DirectUnpackSession {
 
         if let Some(done_rx) = worker.done_rx.take() {
             if let Ok(WorkerExit::Finished(state)) = done_rx.await {
+                self.fallback_stats = state.stats;
                 return *state;
             }
         }
+        let stats = worker.shared.snapshot_stats();
+        self.fallback_stats = stats;
         DirectUnpackFinalState {
             was_started: false,
             was_aborted: true,
             abort_reason: Some("Direct Unpack worker terminated unexpectedly".to_string()),
             report: None,
             tracker: DirectUnpackTracker::new(self.enabled, self.total_vols),
+            stats,
+            drain_ms: 0,
         }
     }
 }
@@ -527,7 +971,7 @@ fn run_direct_unpack_worker(
 ) {
     let mut du_opt = Some(du);
     let mut applied_external_abort = false;
-    let mut unconsumed_items: Vec<(usize, String, Option<PathBuf>)> = Vec::new();
+    let mut unconsumed_items: Vec<(usize, String, Option<PathBuf>, u64)> = Vec::new();
 
     loop {
         apply_pending_abort(
@@ -556,22 +1000,34 @@ fn run_direct_unpack_worker(
                 order_idx,
                 trigger_filename,
                 path,
+                byte_len,
             } = cmd
             {
-                unconsumed_items.push((order_idx, trigger_filename, path));
+                if path.is_some() {
+                    shared.on_dequeue_volume(byte_len);
+                }
+                unconsumed_items.push((order_idx, trigger_filename, path, byte_len));
             }
             break;
         }
 
         match cmd {
             WorkerCommand::Wakeup => {}
+            WorkerCommand::DrainBarrier(barrier_tx) => {
+                let _ = barrier_tx.send(());
+            }
             WorkerCommand::Volume {
                 order_idx,
                 trigger_filename,
                 path,
+                byte_len,
             } => {
                 #[cfg(test)]
                 if let Some(ref hook) = shared.test_on_before_volume {
+                    hook(order_idx);
+                }
+                #[cfg(test)]
+                if let Some(hook) = shared.test_engine_before_volume.lock().clone() {
                     hook(order_idx);
                 }
                 apply_pending_abort(
@@ -582,12 +1038,17 @@ fn run_direct_unpack_worker(
                     &mut applied_external_abort,
                 );
                 if shared.stop_immediately.load(Ordering::Acquire) {
-                    unconsumed_items.push((order_idx, trigger_filename, path));
+                    if path.is_some() {
+                        shared.on_dequeue_volume(byte_len);
+                    }
+                    unconsumed_items.push((order_idx, trigger_filename, path, byte_len));
                     break;
                 }
                 worker_next_du_order = order_idx + 1;
+                let has_path = path.is_some();
                 if let (Some(fpath), Some(du)) = (path, du_opt.as_mut()) {
                     if !du.is_aborted() && !shared.abort_flag.load(Ordering::Acquire) {
+                        let unpack_started = Instant::now();
                         let is_rar = nzbrush_core::archive::detect_archive_format(&fpath)
                             .map(|f| {
                                 matches!(
@@ -603,14 +1064,27 @@ fn run_direct_unpack_worker(
                             && (du.is_started() || is_first_rar_volume(&fpath))
                         {
                             #[cfg(test)]
-                            shared.test_fed_orders.lock().push(order_idx);
+                            {
+                                shared.test_fed_orders.lock().push(order_idx);
+                                if let Some(log) = shared.test_engine_fed_log.lock().clone() {
+                                    log.lock().push((nzo_id.clone(), order_idx));
+                                }
+                            }
                             let _ = du.feed_volume(&fpath);
+                            shared.record_active_unpack(unpack_started.elapsed());
                         }
                     }
+                }
+                if has_path {
+                    shared.on_dequeue_volume(byte_len);
                 }
                 du_tracker.observe(&nzo_id, &du_opt, &trigger_filename);
                 #[cfg(test)]
                 if let Some(ref hook) = shared.test_on_after_volume {
+                    hook(order_idx);
+                }
+                #[cfg(test)]
+                if let Some(hook) = shared.test_engine_after_volume.lock().clone() {
                     hook(order_idx);
                 }
             }
@@ -633,9 +1107,13 @@ fn run_direct_unpack_worker(
                     order_idx,
                     trigger_filename,
                     path,
+                    byte_len,
                 } = cmd
                 {
-                    unconsumed_items.push((order_idx, trigger_filename, path));
+                    if path.is_some() {
+                        shared.on_dequeue_volume(byte_len);
+                    }
+                    unconsumed_items.push((order_idx, trigger_filename, path, byte_len));
                 }
             }
             if let Some(ref mut du) = du_opt {
@@ -645,32 +1123,70 @@ fn run_direct_unpack_worker(
                         drop(aborted_du);
                     }
                 } else {
+                    let flush_started = Instant::now();
                     du.flush_active_files();
+                    if du.is_started() {
+                        shared.record_active_unpack(flush_started.elapsed());
+                    }
                 }
             }
+            let stats = shared.snapshot_stats();
             let _ = done_tx.send(WorkerExit::Paused(Box::new(PausedWorkerExit {
                 unpacker: du_opt,
                 tracker: du_tracker,
                 worker_next_du_order,
                 unconsumed_items,
+                stats,
             })));
         }
         ShutdownMode::FinishAndCommit => {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if let WorkerCommand::Volume { path, byte_len, .. } = cmd {
+                    if path.is_some() {
+                        shared.on_dequeue_volume(byte_len);
+                    }
+                }
+            }
             let was_started = du_opt.as_ref().is_some_and(|du| du.is_started());
             let was_aborted = du_opt.as_ref().is_some_and(|du| du.is_aborted());
             let abort_reason = du_opt
                 .as_ref()
                 .and_then(|du| du.abort_reason().map(str::to_string));
+            let finish_started = Instant::now();
             let report = du_opt.take().and_then(|du| du.finish());
+            if was_started && !was_aborted {
+                shared.record_active_unpack(finish_started.elapsed());
+            }
+            if let Some(ref rep) = report {
+                let extracted_bytes: u64 = rep
+                    .extracted_files
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .fold(0u64, u64::saturating_add);
+                shared
+                    .unpacked_bytes
+                    .store(extracted_bytes, Ordering::Release);
+            }
+            let stats = shared.snapshot_stats();
             let _ = done_tx.send(WorkerExit::Finished(Box::new(DirectUnpackFinalState {
                 was_started,
                 was_aborted,
                 abort_reason,
                 report,
                 tracker: du_tracker,
+                stats,
+                drain_ms: 0,
             })));
         }
         ShutdownMode::AbortAndDrop => {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if let WorkerCommand::Volume { path, byte_len, .. } = cmd {
+                    if path.is_some() {
+                        shared.on_dequeue_volume(byte_len);
+                    }
+                }
+            }
             let was_started = du_opt.as_ref().is_some_and(|du| du.is_started());
             let was_aborted = du_opt.as_ref().is_some_and(|du| du.is_aborted());
             let abort_reason = du_opt
@@ -680,12 +1196,15 @@ fn run_direct_unpack_worker(
                 du.detach_unpack_dir();
                 drop(du);
             }
+            let stats = shared.snapshot_stats();
             let _ = done_tx.send(WorkerExit::Finished(Box::new(DirectUnpackFinalState {
                 was_started,
                 was_aborted,
                 abort_reason,
                 report: None,
                 tracker: du_tracker,
+                stats,
+                drain_ms: 0,
             })));
         }
     }
@@ -933,11 +1452,13 @@ mod tests {
             cvar.notify_all();
         });
 
-        let (paused_du, paused_tracker, next_du_order, completed_for_du) =
+        let (paused_du, paused_tracker, next_du_order, completed_for_du, paused_stats) =
             session1.pause_and_into_parts().await;
         release_hook.await.unwrap();
 
         assert_eq!(*shared1.test_fed_orders.lock(), vec![0]);
+        assert!(paused_stats.direct_unpack_ms() >= 1);
+        assert_eq!(paused_stats.queued_peak_vols, 3);
         assert_eq!(next_du_order, 1);
         assert_eq!(
             completed_for_du.keys().copied().collect::<Vec<_>>(),
@@ -1297,7 +1818,7 @@ mod tests {
                 assert!(Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let (paused_du, _, _, _) = session.pause_and_into_parts().await;
+            let (paused_du, _, _, _, _) = session.pause_and_into_parts().await;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 engine.await_direct_unpack_worker_exit(id),
