@@ -4,6 +4,7 @@
 mod huffman;
 mod rar20;
 mod rar29;
+mod stream_rar4;
 mod window;
 
 #[cfg(test)]
@@ -12,10 +13,11 @@ pub(crate) use super::bitstream::{BitSource, MsbBitReader};
 pub(crate) use huffman::CanonHuff;
 pub use rar20::{decompress_rar20_stream, Rar20Decoder};
 pub use rar29::{compress_rar29_stream, Rar29Decoder};
+pub use stream_rar4::{Rar4StreamDecoder, Rar4StreamStatus};
 
 #[cfg(test)]
 #[allow(unused_imports)]
-use super::ppmd::ModelPpm;
+pub(crate) use super::ppmd::{ModelPpm, PpmTestEncoder};
 #[cfg(test)]
 #[allow(unused_imports)]
 use super::vm::{RarVmEngine, VM_MEMSIZE};

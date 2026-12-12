@@ -4,6 +4,7 @@ use super::super::io_helpers::{
     create_unique_rar_extract_file, safe_join_extract_path, ArchiveFormat, ExtractReport,
     PasswordCandidate,
 };
+use super::super::rar::lz::{Rar4StreamDecoder, Rar4StreamStatus};
 use super::super::rar::{
     decode_rar_file_to_file, parse_rar_volume_headers_from_file_cached,
     rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32,
@@ -48,7 +49,9 @@ struct DirectUnpackActiveFile {
     aes_stream: Option<AesCbcStreamDecryptor>,
     /// Live incremental streaming decoder for compressed RAR5 multi-volume Direct Unpack
     rar5_stream: Option<Rar5StreamDecoder>,
-    /// Disk slice locations for compressed RAR4 multi-volume Direct Unpack (zero RAM buffering)
+    /// Live incremental streaming decoder for non-solid compressed RAR4 multi-volume Direct Unpack
+    rar4_stream: Option<Rar4StreamDecoder>,
+    /// Disk slice locations for compressed RAR4 multi-volume Direct Unpack fallback (zero RAM buffering)
     rar4_disk_chunks: Vec<RarChunkDiskSlice>,
     /// Buffered output writer kept open across chunks and flushed after each volume
     out_file: Option<BufWriter<File>>,
@@ -875,12 +878,6 @@ impl DirectUnpacker {
                 }
                 let ch_is_stored =
                     (ch.is_rar5 && ch.method == 0) || (!ch.is_rar5 && ch.method == 0x30);
-                let out_file = if ch_is_stored || ch.is_rar5 {
-                    Some(BufWriter::with_capacity(64 * 1024, reserved_file))
-                } else {
-                    drop(reserved_file);
-                    None
-                };
                 let rar5_stream = if ch.is_rar5 && !ch_is_stored {
                     let exp = if ch.unp_unknown {
                         None
@@ -889,6 +886,26 @@ impl DirectUnpacker {
                     };
                     Some(Rar5StreamDecoder::new(exp, ch.use_large_dc, ch.dict_size))
                 } else {
+                    None
+                };
+                let rar4_stream = if !ch.is_rar5
+                    && !ch_is_stored
+                    && !ch.is_solid
+                    && !ch.unp_unknown
+                    && ch.unpacked_size < u64::MAX
+                    && ch.unp_ver >= 20
+                {
+                    Rar4StreamDecoder::new(ch.unpacked_size, ch.unp_ver).ok()
+                } else {
+                    None
+                };
+                let out_file = if ch_is_stored || ch.is_rar5 || rar4_stream.is_some() {
+                    if !ch.unp_unknown {
+                        crate::storage::try_preallocate_file(&reserved_file, ch.unpacked_size);
+                    }
+                    Some(BufWriter::with_capacity(64 * 1024, reserved_file))
+                } else {
+                    drop(reserved_file);
                     None
                 };
                 self.active_files.insert(
@@ -919,6 +936,7 @@ impl DirectUnpacker {
                         written: 0,
                         aes_stream,
                         rar5_stream,
+                        rar4_stream,
                         rar4_disk_chunks: Vec::new(),
                         out_file,
                     },
@@ -951,6 +969,9 @@ impl DirectUnpacker {
             if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
                 entry.unpacked_size = ch.unpacked_size;
                 entry.unp_unknown = false;
+                if let Some(ref mut dec4) = entry.rar4_stream {
+                    dec4.set_unpacked_size(ch.unpacked_size);
+                }
             }
 
             let entry_is_stored =
@@ -1114,6 +1135,123 @@ impl DirectUnpacker {
                     data_offset: ch.data_offset,
                     pack_size: ch.pack_size,
                 });
+                if entry.rar4_stream.is_some() {
+                    let rar4_ambiguous_key_mode = entry.encrypted
+                        && self.confirmed_rar350_mode.is_none()
+                        && self
+                            .used_password
+                            .as_ref()
+                            .is_some_and(|p| p.value.encode_utf16().count() >= 28);
+                    let mut vf = File::open(&ch.volume_path)?;
+                    vf.seek(SeekFrom::Start(ch.data_offset))?;
+                    let mut remaining = ch.pack_size;
+                    let mut decode_err: Option<String> = None;
+                    let mut fallback_to_disk = false;
+                    let written_at_err;
+                    let expected_at_err;
+                    {
+                        let (Some(dec), Some(out_w)) =
+                            (entry.rar4_stream.as_mut(), entry.out_file.as_mut())
+                        else {
+                            let written = entry.written;
+                            let expected = entry.unpacked_size;
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&entry_key),
+                                written,
+                                expected,
+                                "Missing RAR4 stream or output handle in Direct Unpack stream",
+                                None,
+                            );
+                            return Ok(false);
+                        };
+                        while remaining > 0 {
+                            let to_read = (read_buf.len() as u64).min(remaining) as usize;
+                            let n = vf.read(&mut read_buf[..to_read])?;
+                            if n == 0 {
+                                decode_err = Some(format!(
+                                    "Truncated RAR4 compressed volume chunk on '{}'",
+                                    ch.filename
+                                ));
+                                break;
+                            }
+                            remaining -= n as u64;
+
+                            let chunk_slice: &[u8] = if let Some(ref mut aes) = entry.aes_stream {
+                                plain_buf.clear();
+                                aes.decrypt_into(&read_buf[..n], &mut plain_buf);
+                                &plain_buf
+                            } else {
+                                &read_buf[..n]
+                            };
+                            if chunk_slice.is_empty() {
+                                continue;
+                            }
+                            dec.feed(chunk_slice);
+                            let mut io_err: Option<std::io::Error> = None;
+                            let dec_res = dec.decode_available_with(None, |plain_chunk| {
+                                if let Err(e) = out_w.write_all(plain_chunk) {
+                                    io_err = Some(e);
+                                    return Err(NzbError::Archive(
+                                        "Direct Unpack write failed".into(),
+                                    ));
+                                }
+                                entry.hasher.update(plain_chunk);
+                                entry.written += plain_chunk.len() as u64;
+                                Ok(())
+                            });
+                            if let Some(e) = io_err {
+                                return Err(e.into());
+                            }
+                            match dec_res {
+                                Ok(Rar4StreamStatus::Ok) => {}
+                                Ok(Rar4StreamStatus::FallbackPpmd) => {
+                                    fallback_to_disk = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    if rar4_ambiguous_key_mode {
+                                        fallback_to_disk = true;
+                                    } else {
+                                        decode_err = Some(format!(
+                                            "Direct Unpack RAR4 streaming decode failed on '{}': {e}",
+                                            ch.filename
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if fallback_to_disk {
+                            entry.rar4_stream = None;
+                            if let Some(w) = entry.out_file.take() {
+                                if let Ok(f) = w.into_inner() {
+                                    let _ = f.set_len(0);
+                                }
+                            }
+                            entry.aes_stream = None;
+                            entry.written = 0;
+                            entry.hasher = crc32fast::Hasher::new();
+                        } else if decode_err.is_none() {
+                            out_w.flush()?;
+                        }
+                        written_at_err = entry.written;
+                        expected_at_err = entry.unpacked_size;
+                    }
+                    if let Some(msg) = decode_err {
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            written_at_err,
+                            expected_at_err,
+                            &msg,
+                            None,
+                        );
+                        return Ok(false);
+                    }
+                }
             }
 
             self.open_splits.retain(|(k, _)| k != &entry_key);
@@ -1270,55 +1408,144 @@ impl DirectUnpacker {
                             return Ok(false);
                         }
                     }
+                } else if fin.rar4_stream.is_some() {
+                    let rar4_ambiguous_key_mode = fin.encrypted
+                        && self.confirmed_rar350_mode.is_none()
+                        && self
+                            .used_password
+                            .as_ref()
+                            .is_some_and(|p| p.value.encode_utf16().count() >= 28);
+                    let mut out_file = fin.out_file.take();
+                    let mut io_err: Option<std::io::Error> = None;
+                    let fin_res = fin
+                        .rar4_stream
+                        .as_mut()
+                        .expect("rar4_stream checked is_some")
+                        .finish_with(None, |tail| {
+                            if let Some(ref mut w) = out_file {
+                                if let Err(e) = w.write_all(tail) {
+                                    io_err = Some(e);
+                                    return Err(NzbError::Archive(
+                                        "Direct Unpack write failed".into(),
+                                    ));
+                                }
+                                fin.hasher.update(tail);
+                                fin.written += tail.len() as u64;
+                            }
+                            Ok(())
+                        });
+                    if let Some(e) = io_err {
+                        return Err(e.into());
+                    }
+                    match fin_res {
+                        Ok(Rar4StreamStatus::FallbackPpmd) => {
+                            drop(out_file);
+                            fin.rar4_stream = None;
+                            let Some(bytes) = self.finalize_rar4_from_disk_chunks(
+                                vol_index,
+                                &vol_name,
+                                &entry_key,
+                                &ch.filename,
+                                &fin,
+                            ) else {
+                                return Ok(false);
+                            };
+                            completed_bytes = bytes;
+                        }
+                        Ok(Rar4StreamStatus::Ok) => {
+                            if let Some(mut w) = out_file {
+                                w.flush()?;
+                            }
+                            let raw_crc = fin.hasher.clone().finalize();
+                            let size_mismatch =
+                                !fin.unp_unknown && fin.written != fin.unpacked_size;
+                            let crc_mismatch = fin.has_crc32 && raw_crc != fin.expected_crc32;
+                            if size_mismatch || crc_mismatch {
+                                if rar4_ambiguous_key_mode {
+                                    fin.rar4_stream = None;
+                                    let Some(bytes) = self.finalize_rar4_from_disk_chunks(
+                                        vol_index,
+                                        &vol_name,
+                                        &entry_key,
+                                        &ch.filename,
+                                        &fin,
+                                    ) else {
+                                        return Ok(false);
+                                    };
+                                    completed_bytes = bytes;
+                                } else {
+                                    let msg = format!(
+                                        "Direct Unpack RAR4 final CRC/size mismatch on '{}'",
+                                        ch.filename
+                                    );
+                                    let detail = format!(
+                                        "{msg} (size_mismatch={size_mismatch}, crc_mismatch={crc_mismatch})"
+                                    );
+                                    self.abort_with_context(
+                                        vol_index,
+                                        &vol_name,
+                                        Some(&entry_key),
+                                        fin.written,
+                                        fin.unpacked_size,
+                                        &msg,
+                                        Some(&detail),
+                                    );
+                                    return Ok(false);
+                                }
+                            } else {
+                                if fin.encrypted
+                                    && fin.unpacked_size > 0
+                                    && self.confirmed_rar350_mode.is_none()
+                                {
+                                    self.confirmed_rar350_mode = Some(true);
+                                }
+                                completed_bytes = fin.written;
+                            }
+                        }
+                        Err(e) => {
+                            drop(out_file);
+                            if rar4_ambiguous_key_mode {
+                                fin.rar4_stream = None;
+                                let Some(bytes) = self.finalize_rar4_from_disk_chunks(
+                                    vol_index,
+                                    &vol_name,
+                                    &entry_key,
+                                    &ch.filename,
+                                    &fin,
+                                ) else {
+                                    return Ok(false);
+                                };
+                                completed_bytes = bytes;
+                            } else {
+                                let msg = format!(
+                                    "Direct Unpack RAR4 finish failed on '{}': {e}",
+                                    ch.filename
+                                );
+                                self.abort_with_context(
+                                    vol_index,
+                                    &vol_name,
+                                    Some(&entry_key),
+                                    fin.written,
+                                    fin.unpacked_size,
+                                    &msg,
+                                    None,
+                                );
+                                return Ok(false);
+                            }
+                        }
+                    }
                 } else {
                     drop(fin.out_file.take());
-                    let mut dec_state = RarArchiveDecoderState::new();
-                    std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
-                    let spec = RarFileStreamSpec {
-                        is_rar5: fin.is_rar5,
-                        unpacked_size: fin.unpacked_size,
-                        unp_unknown: fin.unp_unknown,
-                        expected_crc32: fin.expected_crc32,
-                        has_crc32: fin.has_crc32,
-                        expected_blake2sp: fin.expected_blake2sp,
-                        method: fin.method,
-                        unp_ver: fin.unp_ver,
-                        is_solid: fin.is_solid,
-                        use_large_dc: fin.use_large_dc,
-                        dict_size: fin.dict_size,
-                        encrypted: fin.encrypted,
-                        rar4_salt: fin.rar4_salt,
-                        rar5_crypt: fin.rar5_crypt.as_ref(),
-                        confirmed_rar350_mode: self.confirmed_rar350_mode,
-                    };
-                    let decode_res = decode_rar_file_to_file(
-                        &fin.rar4_disk_chunks,
-                        &spec,
-                        self.used_password.as_ref().map(|p| p.value.as_str()),
-                        &fin.target,
-                        &mut dec_state,
-                    );
-                    std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
-                    if let Err(e) = decode_res {
-                        let written = std::fs::metadata(&fin.target).map(|m| m.len()).unwrap_or(0);
-                        let msg = format!(
-                            "Direct Unpack compressed decode failed on '{}': {e:?}",
-                            ch.filename
-                        );
-                        self.abort_with_context(
-                            vol_index,
-                            &vol_name,
-                            Some(&entry_key),
-                            written,
-                            fin.unpacked_size,
-                            &msg,
-                            None,
-                        );
+                    let Some(bytes) = self.finalize_rar4_from_disk_chunks(
+                        vol_index,
+                        &vol_name,
+                        &entry_key,
+                        &ch.filename,
+                        &fin,
+                    ) else {
                         return Ok(false);
-                    }
-                    completed_bytes = std::fs::metadata(&fin.target)
-                        .map(|m| m.len())
-                        .unwrap_or(fin.unpacked_size);
+                    };
+                    completed_bytes = bytes;
                 }
                 tracing::debug!(
                     component = "unpack",
@@ -1361,12 +1588,70 @@ impl DirectUnpacker {
         }
         self.last_parsed_order = cur_parsed.map(|(_, _, ord)| ord);
         self.last_vol_has_next_volume = info.is_multivolume && info.has_next_volume;
-        self.expecting_more_volumes =
-            !self.open_splits.is_empty() || self.last_vol_has_next_volume;
+        self.expecting_more_volumes = !self.open_splits.is_empty() || self.last_vol_has_next_volume;
         self.consumed_volumes.push(volume_path.to_path_buf());
         self.progress
             .store(self.consumed_volumes.len(), Ordering::Relaxed);
         Ok(true)
+    }
+
+    fn finalize_rar4_from_disk_chunks(
+        &mut self,
+        vol_index: usize,
+        vol_name: &str,
+        entry_key: &str,
+        ch_filename: &str,
+        fin: &DirectUnpackActiveFile,
+    ) -> Option<u64> {
+        let mut dec_state = RarArchiveDecoderState::new();
+        std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
+        let spec = RarFileStreamSpec {
+            is_rar5: fin.is_rar5,
+            unpacked_size: fin.unpacked_size,
+            unp_unknown: fin.unp_unknown,
+            expected_crc32: fin.expected_crc32,
+            has_crc32: fin.has_crc32,
+            expected_blake2sp: fin.expected_blake2sp,
+            method: fin.method,
+            unp_ver: fin.unp_ver,
+            is_solid: fin.is_solid,
+            use_large_dc: fin.use_large_dc,
+            dict_size: fin.dict_size,
+            encrypted: fin.encrypted,
+            rar4_salt: fin.rar4_salt,
+            rar5_crypt: fin.rar5_crypt.as_ref(),
+            confirmed_rar350_mode: self.confirmed_rar350_mode,
+        };
+        let decode_res = decode_rar_file_to_file(
+            &fin.rar4_disk_chunks,
+            &spec,
+            self.used_password.as_ref().map(|p| p.value.as_str()),
+            &fin.target,
+            &mut dec_state,
+        );
+        std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
+        if self.confirmed_rar350_mode.is_none() {
+            self.confirmed_rar350_mode = dec_state.confirmed_rar350_mode;
+        }
+        if let Err(e) = decode_res {
+            let written = std::fs::metadata(&fin.target).map(|m| m.len()).unwrap_or(0);
+            let msg = format!("Direct Unpack compressed decode failed on '{ch_filename}': {e:?}");
+            self.abort_with_context(
+                vol_index,
+                vol_name,
+                Some(entry_key),
+                written,
+                fin.unpacked_size,
+                &msg,
+                None,
+            );
+            return None;
+        }
+        Some(
+            std::fs::metadata(&fin.target)
+                .map(|m| m.len())
+                .unwrap_or(fin.unpacked_size),
+        )
     }
 
     pub fn abort(&mut self, reason: &str) {

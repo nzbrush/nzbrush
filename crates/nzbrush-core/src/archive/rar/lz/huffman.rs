@@ -103,6 +103,11 @@ impl CanonHuff {
     }
 
     #[inline(always)]
+    pub(super) fn fast_peek(&self, bit_buf: u64) -> u16 {
+        self.fast[(bit_buf >> (64 - FAST_HUFF_BITS)) as usize]
+    }
+
+    #[inline(always)]
     pub fn decode<B: BitSource>(&self, br: &mut B) -> Result<u16> {
         if br.bit_cnt() < 15 {
             br.refill()?;
@@ -185,12 +190,15 @@ impl CanonHuff {
                 let fc = self.first_code[len];
                 if c >= fc && c - fc < cnt {
                     if check_eof && (br.bit_cnt() as usize) < len {
-                        return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+                        return Err(br.underflow_error());
                     }
                     br.consume_unchecked(len);
                     return Ok(self.symbols[self.first_sym[len] + (c - fc) as usize]);
                 }
             }
+        }
+        if check_eof && br.is_streaming_incomplete() && (br.bit_cnt() as usize) < self.max_len {
+            return Err(br.underflow_error());
         }
         Err(NzbError::Archive(
             "Invalid canonical Huffman code in RAR stream".into(),
@@ -205,7 +213,7 @@ impl CanonHuff {
         let bits = (entry & 0x0F) as usize;
         if bits != 0 {
             if (br.bit_cnt() as usize) < bits {
-                return Err(NzbError::Archive("Unexpected EOF in RAR bitstream".into()));
+                return Err(br.underflow_error());
             }
             br.consume_unchecked(bits);
             return Ok(entry >> 4);

@@ -1,7 +1,7 @@
 //! RAR 2.9 / 3.x / 4.x (`UnpVer == 29`) streaming LZ77, Canonical Huffman, PPMd-H,
 //! and RarVM filter decoder, plus spec-compliant RAR 2.9 encoder.
 
-use super::super::bitstream::{BitSource, MsbBitReader, StreamingBitReader};
+use super::super::bitstream::{BitSource, ChunkedBitReader, MsbBitReader, StreamingBitReader};
 use super::super::ppmd::ModelPpm;
 use super::super::vm::{RarVmEngine, VM_MEMSIZE};
 use super::huffman::{CanonHuff, LBITS, LDECODE, SDBITS, SDDECODE};
@@ -34,17 +34,31 @@ const fn build_rar29_dist_tables() -> ([usize; 60], [usize; 60]) {
 
 pub(super) const RAR29_DIST_TABLES: ([usize; 60], [usize; 60]) = build_rar29_dist_tables();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rar29TableOutcome {
+    LzReady,
+    PpmdReady,
+    PpmdUnsupportedInStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rar29StepOutcome {
+    Continue,
+    EndOfFileBlock,
+    PpmdUnsupportedInStream,
+}
+
 /// Stateful streaming RAR 2.9 / RAR 3.x / RAR 4.x (`UnpVer == 29`) LZ77, Canonical Huffman,
 /// PPMd-H, and RarVM filter decoder with a fixed 4 MiB circular sliding window supporting solid
 /// archives across consecutive files.
 pub struct Rar29Decoder {
     pub(super) window: SlidingWindow,
     old_table: [u8; 404],
-    main_tbl: CanonHuff,
+    pub(super) main_tbl: CanonHuff,
     dist_tbl: CanonHuff,
     low_dist_tbl: CanonHuff,
     rep_len_tbl: CanonHuff,
-    tables_ready: bool,
+    pub(super) tables_ready: bool,
     old_dist: [usize; 4],
     last_dist: usize,
     last_length: usize,
@@ -53,8 +67,8 @@ pub struct Rar29Decoder {
     ppm_mode: bool,
     ppm_esc_char: u8,
     ppm: ModelPpm,
-    vm: RarVmEngine,
-    written_file_size: u64,
+    pub(super) vm: RarVmEngine,
+    pub(super) written_file_size: u64,
 }
 
 impl Default for Rar29Decoder {
@@ -120,12 +134,21 @@ impl Rar29Decoder {
     }
 
     #[inline]
-    fn has_ready_pending_filter(&self) -> bool {
+    pub(super) fn has_ready_pending_filter(&self) -> bool {
         self.window.bytes_until_first_pending_filter_end(&self.vm) == Some(0)
     }
 
     #[inline]
-    fn flush_output<W: Write>(&mut self, out: &mut W, final_flush: bool) -> Result<()> {
+    pub(super) fn has_any_next_window_filter(&self) -> bool {
+        self.vm
+            .prg_stack
+            .iter()
+            .flatten()
+            .any(|flt| flt.next_window)
+    }
+
+    #[inline]
+    pub(super) fn flush_output<W: Write>(&mut self, out: &mut W, final_flush: bool) -> Result<()> {
         self.window
             .flush_with_vm(&mut self.vm, &mut self.written_file_size, out, final_flush)
     }
@@ -201,13 +224,7 @@ impl Rar29Decoder {
         self.window.add_vm_code(&mut self.vm, first_byte, &vm_code)
     }
 
-    fn decode_from_bits<B: BitSource, W: Write>(
-        &mut self,
-        br: &mut B,
-        unpacked_size: u64,
-        solid: bool,
-        out: &mut W,
-    ) -> Result<u64> {
+    pub(super) fn prepare_file(&mut self, solid: bool) {
         self.window.ensure_allocated();
         self.written_file_size = 0;
         if !solid {
@@ -225,11 +242,203 @@ impl Rar29Decoder {
         } else {
             self.vm.reset_prg_stack();
         }
+    }
+
+    #[inline]
+    fn literal_run_budget(
+        &self,
+        unpacked_size: u64,
+        max_decoded_guard: u64,
+        decoded_in_file: u64,
+    ) -> Result<(u64, usize)> {
+        let has_filters = self.vm.has_pending_filters();
+        let flush_thresh = self.window.flush_threshold(has_filters);
+        let max_bytes = if has_filters {
+            let guard_rem = max_decoded_guard.saturating_sub(decoded_in_file);
+            match self.window.bytes_until_first_pending_filter_end(&self.vm) {
+                Some(n) if n > 0 => guard_rem.min(n as u64),
+                _ => guard_rem,
+            }
+        } else {
+            unpacked_size
+                .saturating_sub(self.written_file_size + (self.window.pending_bytes() as u64))
+        };
+        if max_bytes == 0 {
+            return Err(NzbError::Archive(format!(
+                "RAR 2.9 decompressed length overflow beyond {unpacked_size}"
+            )));
+        }
+        Ok((max_bytes, flush_thresh))
+    }
+
+    /// Execute one atomic suspendable RAR 2.9 LZ step over `ChunkedBitReader`.
+    /// Never mutates decoder state until all bits required by the step have been read.
+    pub(super) fn decode_lz29_streaming_step<W: Write>(
+        &mut self,
+        br: &mut ChunkedBitReader,
+        unpacked_size: u64,
+        max_decoded_guard: u64,
+        decoded_in_file: &mut u64,
+        out: &mut W,
+    ) -> Result<Rar29StepOutcome> {
+        let sym = self.main_tbl.decode(br)? as usize;
+        if sym < 256 {
+            let has_filters = self.vm.has_pending_filters();
+            if self.window.needs_flush(has_filters) {
+                self.flush_output(out, false)?;
+            }
+            let (max_bytes, flush_thresh) =
+                self.literal_run_budget(unpacked_size, max_decoded_guard, *decoded_in_file)?;
+            let written = self.window.push_literal_and_fast_run(
+                sym as u8,
+                max_bytes,
+                flush_thresh,
+                &self.main_tbl,
+                br,
+            );
+            *decoded_in_file += written as u64;
+            if self.window.needs_flush(self.vm.has_pending_filters()) {
+                self.flush_output(out, false)?;
+            }
+            return Ok(Rar29StepOutcome::Continue);
+        }
+        self.decode_non_literal_lz29_sym(sym, br, unpacked_size, false, decoded_in_file, out)
+    }
+
+    fn decode_non_literal_lz29_sym<B: BitSource, W: Write>(
+        &mut self,
+        sym: usize,
+        br: &mut B,
+        unpacked_size: u64,
+        allow_ppmd: bool,
+        decoded_in_file: &mut u64,
+        out: &mut W,
+    ) -> Result<Rar29StepOutcome> {
+        let (ref ddecode, ref dbits) = RAR29_DIST_TABLES;
+        if sym == 256 {
+            // End-of-block / table switch (ReadEndOfBlock)
+            let bit0 = br.read_bits(1)?;
+            if bit0 == 1 {
+                return match self.read_tables29_inner(br, allow_ppmd)? {
+                    Rar29TableOutcome::LzReady | Rar29TableOutcome::PpmdReady => {
+                        Ok(Rar29StepOutcome::Continue)
+                    }
+                    Rar29TableOutcome::PpmdUnsupportedInStream => {
+                        Ok(Rar29StepOutcome::PpmdUnsupportedInStream)
+                    }
+                };
+            }
+            let bit1 = br.read_bits(1)?;
+            self.tables_ready = bit1 == 0;
+            Ok(Rar29StepOutcome::EndOfFileBlock)
+        } else if sym == 257 {
+            self.read_vm_code(br)?;
+            Ok(Rar29StepOutcome::Continue)
+        } else if sym == 258 {
+            if self.last_length != 0 {
+                let len = self.clamp_match_len(self.last_length, unpacked_size)?;
+                *decoded_in_file += self.copy_match_29(self.last_dist, len, out)?;
+            }
+            Ok(Rar29StepOutcome::Continue)
+        } else if (259..263).contains(&sym) {
+            let len_slot = self.rep_len_tbl.decode(br)? as usize;
+            let mut length = LDECODE[len_slot] + 2;
+            let lbits = LBITS[len_slot];
+            if lbits > 0 {
+                length += br.read_bits(lbits)? as usize;
+            }
+            // Mutate old_dist only after all bitstream reads for this repeat-match succeed.
+            let idx = sym - 259; // 0 = most recent, 1 = 2nd, 2 = 3rd, 3 = 4th
+            let dist = self.old_dist[idx];
+            for k in (1..=idx).rev() {
+                self.old_dist[k] = self.old_dist[k - 1];
+            }
+            self.old_dist[0] = dist;
+            self.last_dist = dist;
+            self.last_length = length;
+            let len = self.clamp_match_len(length, unpacked_size)?;
+            *decoded_in_file += self.copy_match_29(dist, len, out)?;
+            Ok(Rar29StepOutcome::Continue)
+        } else if (263..271).contains(&sym) {
+            let sd_idx = sym - 263;
+            let mut dist = SDDECODE[sd_idx] + 1;
+            let sdb = SDBITS[sd_idx];
+            if sdb > 0 {
+                dist += br.read_bits(sdb)? as usize;
+            }
+            self.insert_old_dist(dist);
+            self.last_dist = dist;
+            self.last_length = 2;
+            let len = self.clamp_match_len(2, unpacked_size)?;
+            *decoded_in_file += self.copy_match_29(dist, len, out)?;
+            Ok(Rar29StepOutcome::Continue)
+        } else if (271..299).contains(&sym) {
+            let len_slot = sym - 271;
+            let mut length = LDECODE[len_slot] + 3;
+            let lbits = LBITS[len_slot];
+            if lbits > 0 {
+                length += br.read_bits(lbits)? as usize;
+            }
+            let dist_slot = self.dist_tbl.decode(br)? as usize;
+            let mut dist = ddecode[dist_slot] + 1;
+            let bits = dbits[dist_slot];
+            let mut new_rep_count = self.low_dist_rep_count;
+            let mut new_prev_ld = self.prev_low_dist;
+            if bits > 0 {
+                if dist_slot > 9 {
+                    if bits > 4 {
+                        dist += (br.read_bits(bits - 4)? as usize) << 4;
+                    }
+                    if new_rep_count > 0 {
+                        new_rep_count -= 1;
+                        dist += new_prev_ld;
+                    } else {
+                        let ld = self.low_dist_tbl.decode(br)? as usize;
+                        if ld == 16 {
+                            new_rep_count = 15;
+                            dist += new_prev_ld;
+                        } else {
+                            dist += ld;
+                            new_prev_ld = ld;
+                        }
+                    }
+                } else {
+                    dist += br.read_bits(bits)? as usize;
+                }
+            }
+            if dist >= 0x2000 {
+                length += 1;
+                if dist >= 0x40000 {
+                    length += 1;
+                }
+            }
+            self.low_dist_rep_count = new_rep_count;
+            self.prev_low_dist = new_prev_ld;
+            self.insert_old_dist(dist);
+            self.last_dist = dist;
+            self.last_length = length;
+            let len = self.clamp_match_len(length, unpacked_size)?;
+            *decoded_in_file += self.copy_match_29(dist, len, out)?;
+            Ok(Rar29StepOutcome::Continue)
+        } else {
+            Err(NzbError::Archive(format!(
+                "Invalid RAR 2.9 main symbol {sym}"
+            )))
+        }
+    }
+
+    fn decode_from_bits<B: BitSource, W: Write>(
+        &mut self,
+        br: &mut B,
+        unpacked_size: u64,
+        solid: bool,
+        out: &mut W,
+    ) -> Result<u64> {
+        self.prepare_file(solid);
         if unpacked_size == 0 {
             return Ok(0);
         }
 
-        let (ref ddecode, ref dbits) = RAR29_DIST_TABLES;
         let max_decoded_guard = unpacked_size
             .saturating_mul(2)
             .saturating_add((VM_MEMSIZE as u64) * 2);
@@ -355,26 +564,8 @@ impl Rar29Decoder {
                 if self.window.needs_flush(has_filters) {
                     self.flush_output(out, false)?;
                 }
-                let has_filters = self.vm.has_pending_filters();
-                let flush_thresh = self.window.flush_threshold(has_filters);
-                let max_bytes = if has_filters {
-                    let guard_rem = max_decoded_guard.saturating_sub(decoded_in_file);
-                    match self.window.bytes_until_first_pending_filter_end(&self.vm) {
-                        Some(n) if n > 0 => guard_rem.min(n as u64),
-                        _ => guard_rem,
-                    }
-                } else {
-                    unpacked_size.saturating_sub(
-                        self.written_file_size + (self.window.pending_bytes() as u64),
-                    )
-                };
-                if max_bytes == 0 {
-                    // Already at exact unpacked_size without pending filters, yet stream emitted
-                    // an extra literal instead of EOF marker (sym 256).
-                    return Err(NzbError::Archive(format!(
-                        "RAR 2.9 decompressed length overflow beyond {unpacked_size}"
-                    )));
-                }
+                let (max_bytes, flush_thresh) =
+                    self.literal_run_budget(unpacked_size, max_decoded_guard, decoded_in_file)?;
                 let (written, next_sym) = self.window.decode_literal_run(
                     sym as u8,
                     max_bytes,
@@ -392,101 +583,18 @@ impl Rar29Decoder {
                     continue;
                 }
             }
-            if sym == 256 {
-                // End-of-block / table switch (ReadEndOfBlock)
-                let bit0 = br.read_bits(1)?;
-                if bit0 == 1 {
-                    self.tables_ready = false;
-                    self.read_tables29(br)?;
-                } else {
-                    let bit1 = br.read_bits(1)?;
-                    self.tables_ready = bit1 == 0;
-                    break;
-                }
-            } else if sym == 257 {
-                self.read_vm_code(br)?;
-            } else if sym == 258 {
-                if self.last_length != 0 {
-                    let len = self.clamp_match_len(self.last_length, unpacked_size)?;
-                    decoded_in_file += self.copy_match_29(self.last_dist, len, out)?;
-                }
-            } else if (259..263).contains(&sym) {
-                let idx = sym - 259; // 0 = most recent, 1 = 2nd, 2 = 3rd, 3 = 4th
-                let dist = self.old_dist[idx];
-                for k in (1..=idx).rev() {
-                    self.old_dist[k] = self.old_dist[k - 1];
-                }
-                self.old_dist[0] = dist;
-
-                let len_slot = self.rep_len_tbl.decode(br)? as usize;
-                let mut length = LDECODE[len_slot] + 2;
-                let lbits = LBITS[len_slot];
-                if lbits > 0 {
-                    length += br.read_bits(lbits)? as usize;
-                }
-                self.last_dist = dist;
-                self.last_length = length;
-                let len = self.clamp_match_len(length, unpacked_size)?;
-                decoded_in_file += self.copy_match_29(dist, len, out)?;
-            } else if (263..271).contains(&sym) {
-                let sd_idx = sym - 263;
-                let mut dist = SDDECODE[sd_idx] + 1;
-                let sdb = SDBITS[sd_idx];
-                if sdb > 0 {
-                    dist += br.read_bits(sdb)? as usize;
-                }
-                self.insert_old_dist(dist);
-                self.last_dist = dist;
-                self.last_length = 2;
-                let len = self.clamp_match_len(2, unpacked_size)?;
-                decoded_in_file += self.copy_match_29(dist, len, out)?;
-            } else if (271..299).contains(&sym) {
-                let len_slot = sym - 271;
-                let mut length = LDECODE[len_slot] + 3;
-                let lbits = LBITS[len_slot];
-                if lbits > 0 {
-                    length += br.read_bits(lbits)? as usize;
-                }
-                let dist_slot = self.dist_tbl.decode(br)? as usize;
-                let mut dist = ddecode[dist_slot] + 1;
-                let bits = dbits[dist_slot];
-                if bits > 0 {
-                    if dist_slot > 9 {
-                        if bits > 4 {
-                            dist += (br.read_bits(bits - 4)? as usize) << 4;
-                        }
-                        if self.low_dist_rep_count > 0 {
-                            self.low_dist_rep_count -= 1;
-                            dist += self.prev_low_dist;
-                        } else {
-                            let ld = self.low_dist_tbl.decode(br)? as usize;
-                            if ld == 16 {
-                                self.low_dist_rep_count = 15;
-                                dist += self.prev_low_dist;
-                            } else {
-                                dist += ld;
-                                self.prev_low_dist = ld;
-                            }
-                        }
-                    } else {
-                        dist += br.read_bits(bits)? as usize;
-                    }
-                }
-                if dist >= 0x2000 {
-                    length += 1;
-                    if dist >= 0x40000 {
-                        length += 1;
-                    }
-                }
-                self.insert_old_dist(dist);
-                self.last_dist = dist;
-                self.last_length = length;
-                let len = self.clamp_match_len(length, unpacked_size)?;
-                decoded_in_file += self.copy_match_29(dist, len, out)?;
-            } else {
-                return Err(NzbError::Archive(format!(
-                    "Invalid RAR 2.9 main symbol {sym}"
-                )));
+            if matches!(
+                self.decode_non_literal_lz29_sym(
+                    sym,
+                    br,
+                    unpacked_size,
+                    true,
+                    &mut decoded_in_file,
+                    out,
+                )?,
+                Rar29StepOutcome::EndOfFileBlock
+            ) {
+                break;
             }
         }
 
@@ -525,6 +633,16 @@ impl Rar29Decoder {
     }
 
     fn read_tables29<B: BitSource>(&mut self, br: &mut B) -> Result<()> {
+        self.read_tables29_inner(br, true).map(|_| ())
+    }
+
+    /// Decode a RAR 2.9 table block without mutating `self` until all bits have been read and
+    /// validated (enabling exact checkpoint/rollback across arbitrary volume boundaries).
+    pub(super) fn read_tables29_inner<B: BitSource>(
+        &mut self,
+        br: &mut B,
+        allow_ppmd: bool,
+    ) -> Result<Rar29TableOutcome> {
         const NC: usize = 299;
         const DC: usize = 60;
         const LDC: usize = 17;
@@ -535,6 +653,9 @@ impl Rar29Decoder {
         br.align_byte()?;
         let is_ppmd = br.read_bits(1)? != 0;
         if is_ppmd {
+            if !allow_ppmd {
+                return Ok(Rar29TableOutcome::PpmdUnsupportedInStream);
+            }
             let lo7 = br.read_bits(7)? as u8;
             let max_order_byte = 0x80 | lo7;
             self.ppm
@@ -543,16 +664,15 @@ impl Rar29Decoder {
             // Leave tables_ready = false so the next solid file calls read_tables29 to
             // re-initialize the PPMd range coder (or switch back to LZ).
             self.tables_ready = false;
-            return Ok(());
+            return Ok(Rar29TableOutcome::PpmdReady);
         }
 
-        self.ppm_mode = false;
-        self.low_dist_rep_count = 0;
-        self.prev_low_dist = 0;
         let keep_old = br.read_bits(1)? != 0;
-        if !keep_old {
-            self.old_table = [0u8; TOTAL];
-        }
+        let base_old = if keep_old {
+            self.old_table
+        } else {
+            [0u8; TOTAL]
+        };
 
         let mut bit_lengths = [0u8; BC];
         let mut i = 0;
@@ -582,7 +702,7 @@ impl Rar29Decoder {
         while idx < TOTAL {
             let sym = pre_tbl.decode(br)? as usize;
             if sym < 16 {
-                table[idx] = (self.old_table[idx] + sym as u8) & 15;
+                table[idx] = (base_old[idx] + sym as u8) & 15;
                 idx += 1;
             } else if sym < 18 {
                 let rep = if sym == 16 {
@@ -613,13 +733,21 @@ impl Rar29Decoder {
             }
         }
 
+        let main_tbl = CanonHuff::from_lengths(&table[0..NC])?;
+        let dist_tbl = CanonHuff::from_lengths(&table[NC..NC + DC])?;
+        let low_dist_tbl = CanonHuff::from_lengths(&table[NC + DC..NC + DC + LDC])?;
+        let rep_len_tbl = CanonHuff::from_lengths(&table[NC + DC + LDC..TOTAL])?;
+
+        self.ppm_mode = false;
+        self.low_dist_rep_count = 0;
+        self.prev_low_dist = 0;
         self.old_table = table;
-        self.main_tbl = CanonHuff::from_lengths(&table[0..NC])?;
-        self.dist_tbl = CanonHuff::from_lengths(&table[NC..NC + DC])?;
-        self.low_dist_tbl = CanonHuff::from_lengths(&table[NC + DC..NC + DC + LDC])?;
-        self.rep_len_tbl = CanonHuff::from_lengths(&table[NC + DC + LDC..TOTAL])?;
+        self.main_tbl = main_tbl;
+        self.dist_tbl = dist_tbl;
+        self.low_dist_tbl = low_dist_tbl;
+        self.rep_len_tbl = rep_len_tbl;
         self.tables_ready = true;
-        Ok(())
+        Ok(Rar29TableOutcome::LzReady)
     }
 }
 

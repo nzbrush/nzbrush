@@ -1,6 +1,6 @@
 //! Bounded circular LZ77 sliding window shared by RAR 2.0 and RAR 2.9 decoders.
 
-use super::super::bitstream::BitSource;
+use super::super::bitstream::{BitSource, ChunkedBitReader};
 use super::super::vm::RarVmEngine;
 use super::huffman::CanonHuff;
 use crate::error::{NzbError, Result};
@@ -194,6 +194,61 @@ impl SlidingWindow {
         self.pending += written;
         self.total_written += written as u64;
         Ok((written, next_sym))
+    }
+
+    /// Write `first_byte` and greedily decode consecutive `<= 10`-bit literals (`sym < 256`)
+    /// from `ChunkedBitReader` while at least 64 bits remain buffered, stopping cleanly *before*
+    /// consuming any non-literal (`sym >= 256`), `> 10`-bit code, or near-boundary tail bits.
+    #[inline]
+    pub(super) fn push_literal_and_fast_run(
+        &mut self,
+        first_byte: u8,
+        max_bytes: u64,
+        flush_thresh: usize,
+        main_tbl: &CanonHuff,
+        br: &mut ChunkedBitReader,
+    ) -> usize {
+        let max_run = max_bytes
+            .min((flush_thresh - self.pending) as u64)
+            .min((self.size - self.write_pos) as u64) as usize;
+        debug_assert!(max_run >= 1);
+        let mut wp = self.write_pos;
+        let end_wp = wp + max_run;
+        self.buf[wp] = first_byte;
+        wp += 1;
+
+        while wp < end_wp && br.remaining_bits() >= 64 {
+            let _ = br.refill();
+            let mut buf = br.bit_buf();
+            let start_cnt = br.bit_cnt();
+            let mut cnt = start_cnt;
+            let mut hit_non_fast_lit = false;
+            while cnt >= 10 && wp < end_wp {
+                let e = main_tbl.fast_peek(buf);
+                if e.wrapping_sub(1) >= 0x0FFF {
+                    hit_non_fast_lit = true;
+                    break;
+                }
+                let b = (e & 0x0F) as u32;
+                buf <<= b;
+                cnt -= b;
+                self.buf[wp] = (e >> 4) as u8;
+                wp += 1;
+            }
+            let consumed = (start_cnt - cnt) as usize;
+            if consumed != 0 {
+                br.commit_bits(buf, consumed);
+            }
+            if hit_non_fast_lit {
+                break;
+            }
+        }
+
+        let written = wp - self.write_pos;
+        self.write_pos = wp & self.mask;
+        self.pending += written;
+        self.total_written += written as u64;
+        written
     }
 
     #[inline]

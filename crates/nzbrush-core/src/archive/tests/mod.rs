@@ -11,6 +11,7 @@ use tempfile::tempdir;
 mod extraction_and_keep_broken;
 mod obfuscated_rar_multifile_and_dedup;
 mod obfuscated_rar_ordering;
+mod rar4_direct_unpack_stream;
 mod rar_volumes_and_splits;
 mod regression_audit;
 mod sevenz_and_passwords;

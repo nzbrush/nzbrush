@@ -1186,7 +1186,11 @@ fn test_rar4_split_continuation_method_mismatch_does_not_panic() {
 
             if head_type == 0x74 && !mutated_file {
                 assert!(head_size >= 32);
-                assert_eq!(bytes[pos + 25], 0x30, "expected initial stored method 0x30");
+                assert_ne!(
+                    bytes[pos + 25],
+                    new_method,
+                    "expected header method to differ before mutation"
+                );
                 bytes[pos + 25] = new_method;
                 let crc16 = (crc32fast::hash(&bytes[pos + 2..pos + head_size]) & 0xFFFF) as u16;
                 bytes[pos..pos + 2].copy_from_slice(&crc16.to_le_bytes());
@@ -1222,17 +1226,18 @@ fn test_rar4_split_continuation_method_mismatch_does_not_panic() {
         .collect();
 
     // 1. Forward mismatch (P2-2 panic reproducer):
-    //    Volume 1 claims compressed `0x33` (`split_after = true`, so DirectUnpacker leaves
-    //    `entry.out_file = None`), while Volume 2 claims stored `0x30` (`split_before = true`).
+    //    Volume 1 is compressed `0x33` (`split_after = true`), while Volume 2 claims stored `0x30`
+    //    (`split_before = true`).
     let fwd_dir = dir.path().join("fwd_mismatch");
-    let fwd_vols = create_rar4_volumes(
+    let fwd_vols = crate::archive::rar::create_rar4_volumes_real(
         &[("episode.mkv", &payload)],
         &fwd_dir,
         &["show.part1.rar".into(), "show.part2.rar".into()],
+        true,
         None,
     )
     .unwrap();
-    mutate_rar4_file_header_method(&fwd_vols[0], 0x33);
+    mutate_rar4_file_header_method(&fwd_vols[1], 0x30);
 
     let mut du_fwd = DirectUnpacker::new(dir.path().join("out_du_fwd"), false);
     assert!(
