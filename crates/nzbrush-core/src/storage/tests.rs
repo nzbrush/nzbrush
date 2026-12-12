@@ -989,7 +989,14 @@ fn test_early_par2_yenc_headers_conflicted_checkpoint_persistence_and_0byte_cach
         let mut asm = FileAssembler::new(path.clone(), true, 1024 * 1024, metrics.clone());
         let chunk0 = vec![0x5Au8; 64 * 1024];
         assert!(asm
-            .write_segment(1, 0, chunk0.clone(), crc32fast::hash(&chunk0), 64 * 1024, None)
+            .write_segment(
+                1,
+                0,
+                chunk0.clone(),
+                crc32fast::hash(&chunk0),
+                64 * 1024,
+                None
+            )
             .unwrap());
         assert_eq!(asm.cached_bytes(), 64 * 1024);
 
@@ -1085,12 +1092,7 @@ fn test_early_par2_yenc_headers_conflicted_checkpoint_persistence_and_0byte_cach
         let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
         asm.restore_crc_flags(true, false);
         let rep = asm
-            .reconcile_from_disk_with_par2(
-                Some(4096),
-                Some(0xBAD0_C0DE),
-                persisted,
-                Some(&spec),
-            )
+            .reconcile_from_disk_with_par2(Some(4096), Some(0xBAD0_C0DE), persisted, Some(&spec))
             .unwrap();
         assert_eq!(rep.kept_segments, vec![1, 2]);
         assert!(asm.yenc_headers_conflicted());
@@ -1222,5 +1224,303 @@ fn test_file_assembler_preallocation_write_and_finalize() {
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, total_len);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+}
+
+#[test]
+fn test_tentative_yenc_preallocation_bounded_by_declared_wire_bytes() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempdir().unwrap();
+    // Use 32 KiB chunks (< ARTICLE_BUF_MIN_CAP = 64 KiB) to avoid touching global ARTICLE_BUF_POOL.
+    let chunk_len = 32 * 1024usize;
+    let chunk: Vec<u8> = (0..chunk_len)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+        .collect();
+    let chunk_crc = crc32fast::hash(&chunk);
+
+    // 1. Bogus 32 GiB `=ybegin size=` on a 128 KiB NZB entry must NOT preallocate physical blocks.
+    {
+        let path = dir.path().join("bogus_32gib_yenc.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
+            .with_declared_wire_bytes(128 * 1024);
+
+        let bogus_total = 32 * 1024 * 1024 * 1024u64; // 32 GiB
+        assert!(asm
+            .write_segment(1, 0, chunk.clone(), chunk_crc, bogus_total, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(
+                2,
+                chunk_len as u64,
+                chunk.clone(),
+                chunk_crc,
+                bogus_total,
+                None,
+            )
+            .unwrap());
+        asm.flush_all().unwrap();
+
+        assert_eq!(asm.preallocated_size, 0);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (chunk_len * 2) as u64
+        );
+        #[cfg(unix)]
+        {
+            let allocated_bytes = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_bytes <= 512 * 1024,
+                "bogus 32 GiB yEnc size must not reserve physical blocks; got {allocated_bytes} bytes"
+            );
+        }
+    }
+
+    // 2. Zero declared wire bytes disables tentative preallocation until authoritative PAR2 size binds.
+    {
+        let path = dir.path().join("zero_declared_wire.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm =
+            FileAssembler::new(path.clone(), true, 16 * 1024, metrics).with_declared_wire_bytes(0);
+
+        assert!(asm
+            .write_segment(1, 0, chunk.clone(), chunk_crc, 256 * 1024, None)
+            .unwrap());
+        asm.flush_all().unwrap();
+        assert_eq!(asm.preallocated_size, 0);
+
+        // Once PAR2 confirms authoritative size, preallocation proceeds normally.
+        asm.apply_authoritative_size(256 * 1024).unwrap();
+        assert_eq!(asm.preallocated_size, 256 * 1024);
+    }
+
+    // 3. Conflicted yEnc size headers buffered before first flush skip tentative preallocation.
+    {
+        let path = dir.path().join("conflicted_before_flush.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics)
+            .with_declared_wire_bytes(2 * 1024 * 1024);
+
+        assert!(asm
+            .write_segment(1, 0, chunk.clone(), chunk_crc, 1024 * 1024, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(
+                2,
+                chunk_len as u64,
+                chunk.clone(),
+                chunk_crc,
+                512 * 1024,
+                None,
+            )
+            .unwrap());
+        asm.flush_all().unwrap();
+        assert_eq!(asm.preallocated_size, 0);
+    }
+
+    // 4. Legitimate yEnc `size=` within `with_declared_wire_bytes` cap still preallocates cleanly.
+    {
+        let path = dir.path().join("legit_2mib_yenc.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
+            .with_declared_wire_bytes(2 * 1024 * 1024);
+
+        let legit_total = 2 * 1024 * 1024u64;
+        assert!(asm
+            .write_segment(1, 0, chunk.clone(), chunk_crc, legit_total, None)
+            .unwrap());
+        assert!(asm
+            .write_segment(
+                2,
+                chunk_len as u64,
+                chunk.clone(),
+                chunk_crc,
+                legit_total,
+                None,
+            )
+            .unwrap());
+        asm.flush_all().unwrap();
+
+        assert_eq!(asm.preallocated_size, legit_total);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (chunk_len * 2) as u64
+        );
+    }
+}
+
+#[test]
+fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempdir().unwrap();
+    // Use 32 KiB chunks (< ARTICLE_BUF_MIN_CAP = 64 KiB) to avoid touching global ARTICLE_BUF_POOL.
+    let seg_len = 32 * 1024usize;
+    let payload: Vec<u8> = (0..(seg_len * 6))
+        .map(|i| ((i.wrapping_mul(41).wrapping_add(19)) & 0xFF) as u8)
+        .collect();
+
+    // 1. Exact EOF shrink: preallocate 8 MiB on first 128 KiB flush, then PAR2 shrinks
+    //    `authoritative_size` to 128 KiB (`actual_len == total_size < preallocated_size`).
+    {
+        let path = dir.path().join("shrink_exact_eof.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
+            .with_declared_wire_bytes(8 * 1024 * 1024);
+
+        let inflated_hint = 8 * 1024 * 1024u64;
+        let auth_len = (seg_len * 4) as u64; // 128 KiB
+        for idx in 0..4 {
+            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    s.clone(),
+                    crc32fast::hash(&s),
+                    inflated_hint,
+                    None,
+                )
+                .unwrap());
+        }
+        asm.flush_all().unwrap();
+        assert_eq!(asm.preallocated_size, inflated_hint);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
+
+        asm.apply_authoritative_size(auth_len).unwrap();
+        assert_eq!(asm.preallocated_size, auth_len);
+        #[cfg(unix)]
+        {
+            let allocated_after_auth = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_after_auth <= 512 * 1024,
+                "apply_authoritative_size must reclaim excess post-EOF KEEP_SIZE blocks; got {allocated_after_auth} bytes"
+            );
+        }
+
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, auth_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
+        assert_eq!(std::fs::read(&path).unwrap(), &payload[..auth_len as usize]);
+        #[cfg(unix)]
+        {
+            let allocated_after_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_after_fin <= 512 * 1024,
+                "finalize must leave no excess post-EOF KEEP_SIZE blocks; got {allocated_after_fin} bytes"
+            );
+        }
+    }
+
+    // 2. Mid-download shrink: preallocate 8 MiB after writing 64 KiB, then PAR2 shrinks
+    //    `authoritative_size` to 192 KiB (`actual_len < authoritative_size < preallocated_size`).
+    {
+        let path = dir.path().join("shrink_mid_download.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
+            .with_declared_wire_bytes(8 * 1024 * 1024);
+
+        let inflated_hint = 8 * 1024 * 1024u64;
+        let auth_len = (seg_len * 6) as u64; // 192 KiB
+        for idx in 0..2 {
+            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    s.clone(),
+                    crc32fast::hash(&s),
+                    inflated_hint,
+                    None,
+                )
+                .unwrap());
+        }
+        asm.flush_all().unwrap();
+        assert_eq!(asm.preallocated_size, inflated_hint);
+
+        asm.apply_authoritative_size(auth_len).unwrap();
+        assert_eq!(asm.preallocated_size, auth_len);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (seg_len * 2) as u64
+        );
+        #[cfg(unix)]
+        {
+            let allocated_mid = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_mid <= 512 * 1024,
+                "mid-download authoritative shrink must replace 8 MiB extent with 192 KiB; got {allocated_mid} bytes"
+            );
+        }
+
+        for idx in 2..6 {
+            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    s.clone(),
+                    crc32fast::hash(&s),
+                    auth_len,
+                    None,
+                )
+                .unwrap());
+        }
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, auth_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            let allocated_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_fin <= 512 * 1024,
+                "finalized file must have no excess post-EOF blocks; got {allocated_fin} bytes"
+            );
+        }
+    }
+
+    // 3. Direct `finalize()` extent trim when `actual_len == total_size < preallocated_size`
+    //    without a prior `apply_authoritative_size` trim (e.g. `set_expected_meta` override).
+    {
+        let path = dir.path().join("shrink_on_finalize_only.bin");
+        let metrics = Arc::new(StorageMetrics::default());
+        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
+            .with_declared_wire_bytes(8 * 1024 * 1024);
+
+        let inflated_hint = 8 * 1024 * 1024u64;
+        let final_len = (seg_len * 4) as u64; // 128 KiB
+        for idx in 0..4 {
+            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * seg_len) as u64,
+                    s.clone(),
+                    crc32fast::hash(&s),
+                    inflated_hint,
+                    None,
+                )
+                .unwrap());
+        }
+        asm.flush_all().unwrap();
+        assert_eq!(asm.preallocated_size, inflated_hint);
+
+        asm.set_expected_meta(Some(final_len), None);
+        let fin = asm.finalize().unwrap();
+        assert_eq!(fin.total_size, final_len);
+        assert_eq!(asm.preallocated_size, final_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), final_len);
+        #[cfg(unix)]
+        {
+            let allocated_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
+            assert!(
+                allocated_fin <= 512 * 1024,
+                "finalize alone must reclaim excess post-EOF KEEP_SIZE extents; got {allocated_fin} bytes"
+            );
+        }
     }
 }

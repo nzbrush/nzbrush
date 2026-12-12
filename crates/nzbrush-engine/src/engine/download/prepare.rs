@@ -756,6 +756,7 @@ impl NzbEngine {
             cfg.article_cache_limit_bytes,
             self.limiter.metrics.clone(),
         )
+        .with_declared_wire_bytes(file.declared_bytes)
         .with_fault_probe(self.faults.storage_fault_probe());
 
         // Guard against edge-case migrated/resumed rows marked Verified without offset/len
@@ -881,6 +882,7 @@ impl NzbEngine {
                                     cfg.article_cache_limit_bytes,
                                     self.limiter.metrics.clone(),
                                 )
+                                .with_declared_wire_bytes(file.declared_bytes)
                                 .with_fault_probe(self.faults.storage_fault_probe());
                             }
                         }
@@ -911,6 +913,7 @@ impl NzbEngine {
                                 cfg.article_cache_limit_bytes,
                                 self.limiter.metrics.clone(),
                             )
+                            .with_declared_wire_bytes(file.declared_bytes)
                             .with_fault_probe(self.faults.storage_fault_probe());
                         }
                     }

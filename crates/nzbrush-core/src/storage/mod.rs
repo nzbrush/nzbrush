@@ -2,9 +2,10 @@ mod pool;
 mod prealloc;
 mod range_set;
 
+pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
 #[cfg(test)]
 use pool::{ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL, ARTICLE_BUF_POOL_MAX_COUNT};
-pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
+use prealloc::set_len_and_trim_prealloc;
 pub use prealloc::try_preallocate_file;
 pub use range_set::{ByteRange, RangeSet};
 
@@ -113,9 +114,12 @@ pub struct FileAssembler {
     declared_file_crc32: Option<u32>,
     /// Persistent open file handle (opened lazily without truncating existing data).
     open_file: Option<File>,
-    /// Largest target size already passed to `try_preallocate_file` on `open_file` (avoids retrying
-    /// unsupported-FS preallocation syscalls on every segment flush).
+    /// Largest target size currently reserved via `try_preallocate_file` on `open_file` (avoids
+    /// retrying unsupported-FS preallocation syscalls on every segment flush).
     preallocated_size: u64,
+    /// Optional upper bound on unverified tentative yEnc `=ybegin size=` preallocation derived
+    /// from NZB declared segment wire bytes (`None` when constructed standalone without NZB metadata).
+    max_tentative_prealloc_bytes: Option<u64>,
     /// Buffered chunks awaiting flush: offset -> data bytes.
     pending_cache: BTreeMap<u64, Vec<u8>>,
     cached_bytes: usize,
@@ -134,6 +138,10 @@ pub struct FileAssembler {
 
 /// Maximum provisional segment end offset accepted before an authoritative PAR2 boundary is known.
 const MAX_TENTATIVE_FILE_OFFSET: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
+
+/// Conservative fallback tentative preallocation cap (256 MiB) when `FileAssembler` is constructed
+/// without [`FileAssembler::with_declared_wire_bytes`].
+const FALLBACK_TENTATIVE_PREALLOC_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
 impl FileAssembler {
     pub fn new(
@@ -157,6 +165,7 @@ impl FileAssembler {
             declared_file_crc32: None,
             open_file: None,
             preallocated_size: 0,
+            max_tentative_prealloc_bytes: None,
             pending_cache: BTreeMap::new(),
             cached_bytes: 0,
             written_ranges: RangeSet::new(),
@@ -357,13 +366,28 @@ impl FileAssembler {
         }
         self.seq_cursor = self.written_ranges.contiguous_prefix();
 
-        // 3. Truncate on-disk file if any previously flushed bytes extended past `authoritative_len`.
+        // 3. Truncate on-disk file if any previously flushed bytes extended past `authoritative_len`,
+        //    reclaim any excess post-EOF `KEEP_SIZE` extents when `preallocated_size > authoritative_len`,
+        //    and grow preallocation up to `authoritative_len` if already open/present on disk.
         if self.open_file.is_some() || self.path.is_file() {
-            let file = self.ensure_open_file()?;
-            if file.metadata()?.len() > authoritative_len {
-                file.set_len(authoritative_len).map_err(map_disk_err)?;
-                file.flush().map_err(map_disk_err)?;
+            let prev_prealloc = self.preallocated_size;
+            let trimmed_to = {
+                let file = self.open_file_handle()?;
+                let actual_len = file.metadata().map_err(map_disk_err)?.len();
+                if actual_len > authoritative_len || prev_prealloc > authoritative_len {
+                    let trim_to = actual_len.min(authoritative_len);
+                    set_len_and_trim_prealloc(file, actual_len, trim_to, prev_prealloc)
+                        .map_err(map_disk_err)?;
+                    file.flush().map_err(map_disk_err)?;
+                    Some(trim_to)
+                } else {
+                    None
+                }
+            };
+            if let Some(trim_to) = trimmed_to {
+                self.preallocated_size = trim_to;
             }
+            let _ = self.ensure_open_file()?;
         }
 
         if !self.direct_write && !self.pending_cache.is_empty() {
@@ -576,7 +600,7 @@ impl FileAssembler {
         Ok(())
     }
 
-    fn ensure_open_file(&mut self) -> Result<&mut File> {
+    fn open_file_handle(&mut self) -> Result<&mut File> {
         if self.open_file.is_none() {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -590,16 +614,48 @@ impl FileAssembler {
                 .map_err(map_disk_err)?;
             self.open_file = Some(file);
         }
-        if let (Some(file), Some(target)) = (
-            self.open_file.as_ref(),
-            self.authoritative_size.or(self.total_size),
-        ) {
+        Ok(self.open_file.as_mut().unwrap())
+    }
+
+    fn preallocation_target(&self) -> Option<u64> {
+        if let Some(auth) = self.authoritative_size {
+            return Some(auth);
+        }
+        if self.yenc_headers_conflicted || self.tentative_size_conflict.is_some() {
+            return None;
+        }
+        let tentative = self.total_size?;
+        let cap = self
+            .max_tentative_prealloc_bytes
+            .unwrap_or(FALLBACK_TENTATIVE_PREALLOC_CAP_BYTES);
+        (tentative <= cap).then_some(tentative)
+    }
+
+    fn ensure_open_file(&mut self) -> Result<&mut File> {
+        self.open_file_handle()?;
+        let target = self.preallocation_target();
+        if let (Some(file), Some(target)) = (self.open_file.as_ref(), target) {
             if target > self.preallocated_size {
                 try_preallocate_file(file, target);
                 self.preallocated_size = target;
             }
         }
         Ok(self.open_file.as_mut().unwrap())
+    }
+
+    /// Bound tentative (pre-PAR2) physical extent preallocation using the NZB's declared total
+    /// segment wire bytes (`<segment bytes="...">` sum), preventing corrupt or malicious
+    /// `=ybegin size=` headers from preallocating up to 64 GiB of disk blocks.
+    pub fn with_declared_wire_bytes(mut self, declared_wire_bytes: u64) -> Self {
+        let cap = if declared_wire_bytes == 0 {
+            0
+        } else {
+            declared_wire_bytes
+                .saturating_add(declared_wire_bytes / 4)
+                .saturating_add(256 * 1024)
+        };
+        self.max_tentative_prealloc_bytes = Some(cap);
+        self
     }
 
     /// Attach a live fault-injection probe queried on storage flushes.
@@ -1205,14 +1261,23 @@ impl FileAssembler {
             )));
         }
 
-        // Ensure exact file length on disk and release persistent file handle cleanly
+        // Ensure exact file length on disk, reclaim any excess post-EOF KEEP_SIZE extents,
+        // and release persistent file handle cleanly.
         {
-            let file = self.ensure_open_file()?;
-            let actual_len = file.metadata()?.len();
-            if actual_len != total_size {
-                file.set_len(total_size)?;
+            let prev_prealloc = self.preallocated_size;
+            let trimmed = {
+                let file = self.ensure_open_file()?;
+                let actual_len = file.metadata()?.len();
+                let need_trim = actual_len != total_size || prev_prealloc > total_size;
+                if need_trim {
+                    set_len_and_trim_prealloc(file, actual_len, total_size, prev_prealloc)?;
+                }
+                file.flush()?;
+                need_trim
+            };
+            if trimmed {
+                self.preallocated_size = total_size;
             }
-            file.flush()?;
         }
         self.open_file = None;
 
@@ -1289,6 +1354,7 @@ impl FileAssembler {
         let size_mismatch_with_par2 =
             par2_spec.is_some_and(|spec| total_size.is_some_and(|ts| ts != spec.length));
         self.open_file = None;
+        self.preallocated_size = 0;
         self.tentative_yenc_size = total_size;
         self.tentative_size_conflict = None;
         self.overlap_conflict = None;
