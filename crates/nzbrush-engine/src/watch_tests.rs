@@ -1298,3 +1298,264 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         "watch_file_state must be empty after remount recovery completes"
     );
 }
+
+#[test]
+fn watch_scanner_cold_start_stray_temp_files_preserve_persisted_state() {
+    // Temp/in-progress suffixes and dotfiles must never count as watchable/claim content.
+    for excluded in [
+        "stray.tmp",
+        "incoming.nzb.part",
+        "browser.crdownload",
+        "client.downloading",
+        "UPPER.NZB.PART",
+        "UPPER.TMP",
+        ".hidden.nzb",
+        ".DS_Store",
+        ".nzbrush_claim_short_a.nzb",
+        ".nzbrush_claim_0123456789abcdef0123456789abcdef_a.tmp",
+    ] {
+        assert!(
+            !WatchScanner::is_watchable_or_claim_filename(excluded),
+            "{excluded} must not prove an active mounted watch directory"
+        );
+    }
+    for included in [
+        "show.nzb",
+        "archive.ZIP",
+        "item.nzb.gz",
+        ".nzbrush_claim_0123456789abcdef0123456789abcdef_show.nzb",
+    ] {
+        assert!(
+            WatchScanner::is_watchable_or_claim_filename(included),
+            "{included} must count as watchable/claim content"
+        );
+    }
+
+    let tmp = tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_mount");
+    let staging_dir = tmp.path().join("nas_backing");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&staging_dir).unwrap();
+
+    // Create real durable files across all three persisted statuses (ingested/partial/rejected)
+    // and capture their exact (len, mtime) records before simulating an unmounted mountpoint.
+    let done_nzb = watch_dir.join("done.nzb");
+    let batch_zip = watch_dir.join("batch.zip");
+    let bad_nzb = watch_dir.join("bad.nzb");
+    std::fs::write(&done_nzb, b"<nzb>ingested</nzb>").unwrap();
+    std::fs::write(&batch_zip, b"partial-zip-bytes").unwrap();
+    std::fs::write(&bad_nzb, b"<nzb>rejected</nzb>").unwrap();
+
+    let helper = WatchScanner::new();
+    let persisted = vec![
+        helper
+            .persisted_record_for(&done_nzb, "ingested", None, &[], false)
+            .unwrap(),
+        helper
+            .persisted_record_for(&batch_zip, "partial", None, &[0], true)
+            .unwrap(),
+        helper
+            .persisted_record_for(&bad_nzb, "rejected", None, &[], false)
+            .unwrap(),
+    ];
+
+    // Move durable files off the mountpoint so watch_dir is a bare unmounted directory.
+    let staged_done = staging_dir.join("done.nzb");
+    let staged_batch = staging_dir.join("batch.zip");
+    let staged_bad = staging_dir.join("bad.nzb");
+    std::fs::rename(&done_nzb, &staged_done).unwrap();
+    std::fs::rename(&batch_zip, &staged_batch).unwrap();
+    std::fs::rename(&bad_nzb, &staged_bad).unwrap();
+
+    // Cold-start scanner (no prior in-memory mount_root baseline): stray temp files directly
+    // in watch_dir or inside a category subdirectory must NOT prune persisted SQLite state.
+    let scanner = WatchScanner::new();
+    let movies_dir = watch_dir.join("movies");
+    let temp_cases = [
+        ("root .tmp", watch_dir.join("stray.tmp")),
+        ("root .part", watch_dir.join("incoming.nzb.part")),
+        ("root .crdownload", watch_dir.join("browser.crdownload")),
+        ("root .downloading", watch_dir.join("client.downloading")),
+        ("root uppercase .TMP", watch_dir.join("STRAY.TMP")),
+        ("subdir .tmp", movies_dir.join("stray.tmp")),
+        ("subdir .part", movies_dir.join("incoming.nzb.part")),
+        ("subdir .crdownload", movies_dir.join("browser.crdownload")),
+        ("subdir .downloading", movies_dir.join("client.downloading")),
+    ];
+    for (label, stray_path) in temp_cases {
+        if let Some(parent) = stray_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&stray_path, b"in-flight-temp").unwrap();
+        for tick in 1..=2 {
+            scanner.ensure_hydrated(&watch_dir, || Ok(persisted.clone()));
+            let (ready, in_progress) = scanner.discover_candidates(&watch_dir, false).unwrap();
+            assert!(
+                ready.is_empty() && in_progress.is_empty(),
+                "{label} tick {tick}: expected empty discovery on bare unmounted mountpoint, got ready={ready:?} in_progress={in_progress:?}"
+            );
+            assert!(
+                scanner.take_pruned_paths().is_empty(),
+                "{label} tick {tick}: stray temp file must not prune persisted SQLite watch_file_state"
+            );
+        }
+        std::fs::remove_file(&stray_path).unwrap();
+    }
+    std::fs::remove_dir(&movies_dir).unwrap();
+
+    // Mount comes up (original durable files reappear with matching len+mtime alongside a new .nzb):
+    // ingested/rejected rows stay suppressed, partial progress survives, and fresh.nzb ingests.
+    std::fs::rename(&staged_done, &done_nzb).unwrap();
+    std::fs::rename(&staged_batch, &batch_zip).unwrap();
+    std::fs::rename(&staged_bad, &bad_nzb).unwrap();
+    let fresh_nzb = watch_dir.join("fresh.nzb");
+    std::fs::write(&fresh_nzb, b"<nzb>fresh</nzb>").unwrap();
+
+    scanner.ensure_hydrated(&watch_dir, || Ok(persisted.clone()));
+    let (ready, in_progress) = scanner.discover_candidates(&watch_dir, false).unwrap();
+    let ready_paths: HashSet<PathBuf> = ready.iter().map(|c| c.path.clone()).collect();
+    assert!(
+        !ready_paths.contains(&done_nzb),
+        "previously ingested durable file must not be re-enqueued after mount"
+    );
+    assert!(
+        !ready_paths.contains(&bad_nzb),
+        "previously rejected durable file must not be re-enqueued after mount"
+    );
+    assert!(
+        ready_paths.contains(&fresh_nzb),
+        "new .nzb must ingest normally once mount is active"
+    );
+    assert!(
+        ready_paths.contains(&batch_zip),
+        "partial container must remain eligible for retry after mount"
+    );
+    assert!(in_progress.is_empty());
+    assert!(
+        scanner.take_pruned_paths().is_empty(),
+        "restored durable files with unchanged len+mtime must not be pruned"
+    );
+    let progress =
+        scanner.get_partial_container_progress(&batch_zip, WatchScanner::file_meta_sig(&batch_zip));
+    assert!(progress.completed_indices.contains(&0));
+    assert!(progress.had_enqueued);
+
+    // Second cold-start scenario: bare unmounted dir holds only a category-subdir `.tmp`, then
+    // mount comes up with old durable files deleted and a real new `.nzb` present.
+    let watch_dir_fresh = tmp.path().join("watch_mount_fresh_only");
+    let fresh_movies = watch_dir_fresh.join("movies");
+    std::fs::create_dir_all(&fresh_movies).unwrap();
+    let vanished_done = watch_dir_fresh.join("old_done.nzb");
+    let vanished_persisted = vec![WatchFileStateRecord {
+        path: vanished_done.to_string_lossy().into_owned(),
+        file_len: 16,
+        mtime_sec: Some(1_700_000_000),
+        mtime_nsec: Some(0),
+        status: "ingested".into(),
+        completed_indices: Vec::new(),
+        had_enqueued: false,
+    }];
+    let cold_scanner = WatchScanner::new();
+    let stray_sub_tmp = fresh_movies.join("stray.tmp");
+    std::fs::write(&stray_sub_tmp, b"temp").unwrap();
+    cold_scanner.ensure_hydrated(&watch_dir_fresh, || Ok(vanished_persisted.clone()));
+    let (r0, ip0) = cold_scanner
+        .discover_candidates(&watch_dir_fresh, false)
+        .unwrap();
+    assert!(r0.is_empty() && ip0.is_empty());
+    assert!(cold_scanner.take_pruned_paths().is_empty());
+
+    let arrived_nzb = watch_dir_fresh.join("arrived.nzb");
+    std::fs::write(&arrived_nzb, b"<nzb>arrived</nzb>").unwrap();
+    cold_scanner.ensure_hydrated(&watch_dir_fresh, || Ok(vanished_persisted));
+    let (r1, ip1) = cold_scanner
+        .discover_candidates(&watch_dir_fresh, false)
+        .unwrap();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].path, arrived_nzb);
+    assert_eq!(ip1, vec![stray_sub_tmp]);
+    assert_eq!(cold_scanner.take_pruned_paths(), vec![vanished_done]);
+}
+
+#[test]
+fn watch_scanner_active_dir_temp_files_in_progress_and_rename_to_ready() {
+    let tmp = tempdir().unwrap();
+    let watch_dir = tmp.path().join("active_watch");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    // Case 1: Active mounted dir where a durable file IS present alongside `incoming.nzb.part`.
+    let done_nzb = watch_dir.join("done.nzb");
+    std::fs::write(&done_nzb, b"<nzb>already-done</nzb>").unwrap();
+    let helper = WatchScanner::new();
+    let done_rec = helper
+        .persisted_record_for(&done_nzb, "ingested", None, &[], false)
+        .unwrap();
+
+    let incoming_part = watch_dir.join("incoming.nzb.part");
+    let incoming_nzb = watch_dir.join("incoming.nzb");
+    std::fs::write(&incoming_part, b"<nzb>downloading").unwrap();
+
+    let scanner = WatchScanner::new();
+    scanner.ensure_hydrated(&watch_dir, || Ok(vec![done_rec.clone()]));
+    let (ready1, in_progress1) = scanner.discover_candidates(&watch_dir, true).unwrap();
+    assert!(
+        ready1.is_empty(),
+        "ingested done.nzb and downloading .part must not be ready"
+    );
+    assert_eq!(
+        in_progress1,
+        vec![incoming_part.clone()],
+        "active dir must still report incoming.nzb.part as in_progress"
+    );
+    assert!(
+        scanner.take_pruned_paths().is_empty(),
+        "done.nzb must remain tracked while present"
+    );
+
+    // Once download completes and renames to `incoming.nzb`, two-pass stability discovers it
+    // while `done.nzb` stays suppressed and tracked.
+    std::fs::rename(&incoming_part, &incoming_nzb).unwrap();
+    let (ready2, in_progress2) = scanner.discover_candidates(&watch_dir, true).unwrap();
+    assert!(ready2.is_empty());
+    assert_eq!(in_progress2, vec![incoming_nzb.clone()]);
+    assert!(scanner.take_pruned_paths().is_empty());
+
+    let (ready3, in_progress3) = scanner.discover_candidates(&watch_dir, true).unwrap();
+    assert_eq!(ready3.len(), 1);
+    assert_eq!(ready3[0].path, incoming_nzb);
+    assert!(in_progress3.is_empty());
+    assert!(scanner.take_pruned_paths().is_empty());
+
+    // Case 2: Dir where `done.nzb` was deleted while `incoming.nzb.part` is downloading;
+    // renaming `incoming.nzb.part` -> `incoming.nzb` activates scanning, prunes `done.nzb`,
+    // and ingests `incoming.nzb` cleanly.
+    std::fs::remove_file(&done_nzb).unwrap();
+    std::fs::remove_file(&incoming_nzb).unwrap();
+    std::fs::write(&incoming_part, b"<nzb>second-download</nzb>").unwrap();
+
+    let scanner2 = WatchScanner::new();
+    scanner2.ensure_hydrated(&watch_dir, || Ok(vec![done_rec.clone()]));
+    let (r_part, ip_part) = scanner2.discover_candidates(&watch_dir, true).unwrap();
+    assert!(
+        r_part.is_empty() && ip_part.is_empty(),
+        "without done.nzb or any real watchable file, .part alone must preserve persisted state"
+    );
+    assert!(scanner2.take_pruned_paths().is_empty());
+
+    std::fs::rename(&incoming_part, &incoming_nzb).unwrap();
+    scanner2.ensure_hydrated(&watch_dir, || Ok(vec![done_rec]));
+    let (r_pass1, ip_pass1) = scanner2.discover_candidates(&watch_dir, true).unwrap();
+    assert!(r_pass1.is_empty());
+    assert_eq!(ip_pass1, vec![incoming_nzb.clone()]);
+    assert_eq!(
+        scanner2.take_pruned_paths(),
+        vec![done_nzb],
+        "renamed incoming.nzb must trigger pruning of vanished done.nzb"
+    );
+
+    let (r_pass2, ip_pass2) = scanner2.discover_candidates(&watch_dir, true).unwrap();
+    assert_eq!(r_pass2.len(), 1);
+    assert_eq!(r_pass2[0].path, incoming_nzb);
+    assert!(ip_pass2.is_empty());
+    assert!(scanner2.take_pruned_paths().is_empty());
+}

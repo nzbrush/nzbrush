@@ -294,6 +294,11 @@ impl WatchScanner {
         })
     }
 
+    /// Returns `true` only for real supported watchable files or valid `.nzbrush_claim_*` files.
+    /// Temporary/in-progress download suffixes (`.part`, `.tmp`, `.crdownload`, `.downloading`)
+    /// are excluded from `has_watchable_content` because only real watchable files or claim files
+    /// prove an active mounted watch directory; stray temp files in a bare unmounted mountpoint
+    /// on cold start must not prune persisted SQLite `watch_file_state`.
     fn is_watchable_or_claim_filename(fname: &str) -> bool {
         if fname.starts_with(".nzbrush_claim_") {
             return parse_orphaned_watch_claim_filename(fname).is_some();
@@ -302,11 +307,7 @@ impl WatchScanner {
             return false;
         }
         let lower = fname.to_ascii_lowercase();
-        lower.ends_with(".part")
-            || lower.ends_with(".tmp")
-            || lower.ends_with(".crdownload")
-            || lower.ends_with(".downloading")
-            || is_watch_supported_ext(&lower)
+        is_watch_supported_ext(&lower)
     }
 
     /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
