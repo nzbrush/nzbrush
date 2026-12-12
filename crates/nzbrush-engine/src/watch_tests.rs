@@ -814,6 +814,7 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
     *direct.hydrated_dir.lock() = Some(HydratedWatchDir {
         dir: watch_dir.clone(),
         dev: Some(mounted_dev),
+        parent_dev: Some(parent_dev),
         loaded: true,
         failed: false,
     });
@@ -846,20 +847,23 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
             "tick {tick}: mounted st_dev baseline must stay intact while unmounted"
         );
     }
-    // Stray .nzb written into bare unmounted mountpoint (cur_dev == parent_dev != mounted_dev):
-    // must STILL protect mounted-side persisted rows and not overwrite mounted_dev!
+    // Stray .nzb AND same-named durable collision written into bare unmounted mountpoint
+    // (cur_dev == parent_dev == baseline_parent_dev != baseline_dev): must STILL protect all
+    // mounted-side persisted rows and never overwrite mounted_dev!
     let stray_nzb = watch_dir.join("stray_local.nzb");
+    let colliding_stray = batch_zip.clone();
     std::fs::write(&stray_nzb, b"<nzb/>").unwrap();
+    std::fs::write(&colliding_stray, b"stray-same-name").unwrap();
     for tick in 1..=2 {
         direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
         let (r_stray, s_stray) = direct.discover_candidates(&watch_dir, false).unwrap();
         assert!(
             r_stray.is_empty() && s_stray.is_empty(),
-            "tick {tick}: stray .nzb on unmounted parent FS must not bypass mountpoint guard"
+            "tick {tick}: stray or same-named file on unmounted parent FS must not bypass guard"
         );
         assert!(
             direct.take_pruned_paths().is_empty(),
-            "tick {tick}: stray .nzb on unmounted parent FS must not prune mounted persisted rows"
+            "tick {tick}: stray or same-named file on unmounted parent FS must not prune mounted rows"
         );
         assert_eq!(
             direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
@@ -868,6 +872,7 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
     }
     std::fs::remove_file(&stray_nzb).unwrap();
+    std::fs::remove_file(&colliding_stray).unwrap();
     std::fs::remove_file(&not_mounted).unwrap();
 
     // P2-1: Remounted onto a NEW filesystem (remounted_dev != parent_dev) where old files were
@@ -889,6 +894,44 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         2,
         "stale records from deleted files must be pruned after remount: {pruned_after_remount:?}"
     );
+
+    // Subdirectory inside a remounted filesystem: baseline (200, 200) -> remount (300, 300)
+    // must NOT be misclassified as unmounted_to_parent_fs; ingests new.nzb immediately!
+    let subdir_scanner = WatchScanner::new();
+    *subdir_scanner.hydrated_dir.lock() = Some(HydratedWatchDir {
+        dir: watch_dir.clone(),
+        dev: Some(mounted_dev),
+        parent_dev: Some(mounted_dev),
+        loaded: true,
+        failed: false,
+    });
+    *subdir_scanner.dev_override.lock() = Some((Some(remounted_dev), Some(remounted_dev)));
+    subdir_scanner.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+    let (r_subdir, _) = subdir_scanner.discover_candidates(&watch_dir, false).unwrap();
+    assert_eq!(
+        r_subdir.len(),
+        1,
+        "watch_dir as subdirectory of remounted mount must not stall"
+    );
+    assert_eq!(
+        subdir_scanner.hydrated_dir.lock().as_ref().map(|h| (h.dev, h.parent_dev)),
+        Some((Some(remounted_dev), Some(remounted_dev)))
+    );
+    assert_eq!(subdir_scanner.take_pruned_paths().len(), 2);
+
+    // Symlinked watch_dir resolves parent dev via canonical target rather than symlink's parent.
+    #[cfg(unix)]
+    {
+        let link_holder = tmp.path().join("link_holder");
+        std::fs::create_dir_all(&link_holder).unwrap();
+        let sym_watch = link_holder.join("watch_link");
+        std::os::unix::fs::symlink(&watch_dir, &sym_watch).unwrap();
+        let sym_scanner = WatchScanner::new();
+        let (sym_cur, sym_parent) = sym_scanner.current_watch_and_parent_devs(&sym_watch);
+        let (real_cur, real_parent) = sym_scanner.current_watch_and_parent_devs(&watch_dir);
+        assert_eq!((sym_cur, sym_parent), (real_cur, real_parent));
+    }
+
     std::fs::remove_file(&new_nzb).unwrap();
     *direct.dev_override.lock() = None;
 
