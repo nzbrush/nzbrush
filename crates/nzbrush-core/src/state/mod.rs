@@ -359,6 +359,19 @@ pub struct PostProcCheckpoint {
     pub files: Vec<PostProcCheckpointFile>,
 }
 
+/// Persisted watch-folder file state so unremovable ingested files, permanently rejected files,
+/// and partially ingested multi-NZB containers survive process restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchFileStateRecord {
+    pub path: String,
+    pub file_len: u64,
+    pub mtime_sec: Option<i64>,
+    pub mtime_nsec: Option<u32>,
+    pub status: String,
+    pub completed_indices: Vec<usize>,
+    pub had_enqueued: bool,
+}
+
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -615,6 +628,17 @@ impl StateStore {
                 nzo_id TEXT PRIMARY KEY REFERENCES jobs(nzo_id) ON DELETE CASCADE,
                 raw_url TEXT NOT NULL,
                 opts_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watch_file_state (
+                path TEXT PRIMARY KEY,
+                file_len INTEGER NOT NULL,
+                mtime_sec INTEGER,
+                mtime_nsec INTEGER,
+                status TEXT NOT NULL,
+                completed_indices_json TEXT NOT NULL DEFAULT '[]',
+                had_enqueued INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
             );
 
             -- Monotonic `last_history_update` source. Every write that changes what the

@@ -1808,6 +1808,13 @@ async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_see
     assert!(p1.items_enqueued.is_empty() && p1.feeds_failed.is_empty());
 
     *empty_feed_state.lock() = (200, make_rss_xml(&[("e01", "Episode E01")]));
+    let feed_cfg = engine1.config_snapshot().rss_feeds[0].clone();
+    let preview = engine1.preview_rss_feed(&feed_cfg).await.unwrap();
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(
+        preview.items[0].decision, "matched",
+        "preview after empty first poll must report matched, not initial_skip_matched: {preview:?}"
+    );
     let p2 = engine1.poll_rss(false).await.unwrap();
     assert_eq!(
         p2.items_enqueued.len(),
@@ -1865,4 +1872,58 @@ async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_see
     assert_eq!(f3.items_enqueued[0].1, "New E01");
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn watch_scan_recovers_orphaned_claim_files_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    // Orphaned claim whose original path is unoccupied + orphaned claim whose original path
+    // is already occupied by a newer external file of the same name.
+    let orphan_unoccupied =
+        watch_dir.join(".nzbrush_claim_0123456789abcdef0123456789abcdef_orphan.nzb");
+    let orphan_occupied =
+        watch_dir.join(".nzbrush_claim_fedcba9876543210fedcba9876543210_occupied.nzb");
+    let newer_occupied = watch_dir.join("occupied.nzb");
+
+    std::fs::write(&orphan_unoccupied, make_watch_test_nzb("OrphanUnoccupied", "seg-u")).unwrap();
+    std::fs::write(&orphan_occupied, make_watch_test_nzb("OrphanOccupied", "seg-o1")).unwrap();
+    std::fs::write(&newer_occupied, make_watch_test_nzb("NewerOccupied", "seg-o2")).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.watch_dir = Some(watch_dir.clone());
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let report = engine.scan_watch_dir(false).await.unwrap();
+    assert!(report.failed_files.is_empty(), "report: {report:?}");
+    assert_eq!(report.enqueued_jobs.len(), 3, "report: {report:?}");
+
+    let mut names: Vec<String> = engine
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "NewerOccupied".to_string(),
+            "OrphanOccupied".to_string(),
+            "OrphanUnoccupied".to_string(),
+        ]
+    );
+
+    let leftover_claims: Vec<_> = std::fs::read_dir(&watch_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".nzbrush_claim_"))
+        .collect();
+    assert!(
+        leftover_claims.is_empty(),
+        "no .nzbrush_claim_* files should remain: {leftover_claims:?}"
+    );
 }

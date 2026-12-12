@@ -289,6 +289,20 @@ pub(super) fn row_to_clean_restart_file(r: &Row<'_>) -> rusqlite::Result<CleanRe
     })
 }
 
+pub(super) fn row_to_watch_file_state(r: &Row<'_>) -> rusqlite::Result<WatchFileStateRecord> {
+    let completed_s: String = r.get(5)?;
+    let completed_indices: Vec<usize> = serde_json::from_str(&completed_s).unwrap_or_default();
+    Ok(WatchFileStateRecord {
+        path: r.get(0)?,
+        file_len: r.get::<_, i64>(1)? as u64,
+        mtime_sec: r.get(2)?,
+        mtime_nsec: r.get::<_, Option<i64>>(3)?.map(|v| v as u32),
+        status: r.get(4)?,
+        completed_indices,
+        had_enqueued: r.get::<_, i32>(6)? != 0,
+    })
+}
+
 pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) -> Result<()> {
     let source_json = serde_json::to_string(&job.source).unwrap_or_default();
     let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());

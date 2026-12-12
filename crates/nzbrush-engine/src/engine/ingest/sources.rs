@@ -1,6 +1,6 @@
 use super::super::*;
 use super::{redact_braced_passwords, sanitize_log_filename};
-use crate::watch::WatchClaimedRetry;
+use crate::watch::{WatchActiveClaimGuard, WatchClaimedRetry};
 use std::time::SystemTime;
 
 pub(super) fn is_permanent_watch_ingest_error(err: &NzbError) -> bool {
@@ -34,48 +34,50 @@ enum WatchIngestTarget {
 }
 
 impl WatchIngestTarget {
-    fn file_meta_sig(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()))
-    }
-
     fn build_claim_path(original_path: &Path, filename: &str) -> PathBuf {
-        let claim_name = if filename.len() <= 180 {
-            format!(".nzbrush_claim_{}_{}", uuid::Uuid::new_v4().simple(), filename)
+        let suffix = if filename.len() <= 180 {
+            filename.to_string()
         } else {
-            format!(".nzbrush_claim_{}", uuid::Uuid::new_v4().simple())
+            let lower = filename.to_ascii_lowercase();
+            let ext_len = [
+                ".nzb.gzip",
+                ".nzb.gz",
+                ".nzb.bz2",
+                ".nzb",
+                ".zip",
+                ".rar",
+                ".7z",
+                ".gzip",
+                ".gz",
+                ".bz2",
+            ]
+            .iter()
+            .find(|ext| lower.ends_with(*ext))
+            .map(|ext| ext.len())
+            .unwrap_or(0);
+            let stem_end = filename.len().saturating_sub(ext_len);
+            let ext = &filename[stem_end..];
+            let max_stem_bytes = 180usize.saturating_sub(ext.len());
+            let mut cut = max_stem_bytes.min(stem_end);
+            while cut > 0 && !filename.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let stem = &filename[..cut];
+            if stem.is_empty() {
+                format!("nzb{ext}")
+            } else {
+                format!("{stem}{ext}")
+            }
         };
+        let claim_name = format!(
+            ".nzbrush_claim_{}_{}",
+            uuid::Uuid::new_v4().simple(),
+            suffix
+        );
         original_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(claim_name)
-    }
-
-    /// Atomically restore `claim_path` back to `original_path` without overwriting a newer file
-    /// that may have appeared at `original_path` while processing the claimed copy.
-    fn restore_claim_if_unoccupied(claim_path: &Path, original_path: &Path) -> bool {
-        match std::fs::hard_link(claim_path, original_path) {
-            Ok(()) => {
-                if let Err(e) = std::fs::remove_file(claim_path) {
-                    tracing::warn!(
-                        component = "watch",
-                        claim_path = %claim_path.display(),
-                        error = %e,
-                        "Restored claimed watch file via hard link but failed removing claim alias"
-                    );
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(_) => {
-                if original_path.exists() {
-                    false
-                } else {
-                    std::fs::rename(claim_path, original_path).is_ok()
-                }
-            }
-        }
     }
 }
 
@@ -93,11 +95,29 @@ impl NzbEngine {
         let Some(watch_dir) = self.config.lock().watch_dir.clone() else {
             return Ok(report);
         };
+        self.watch_scanner
+            .ensure_hydrated(|| self.store.list_watch_file_states());
         let (candidates, skipped) = self
             .watch_scanner
             .discover_candidates(&watch_dir, require_two_pass_stability)?;
+        for pruned in self.watch_scanner.take_pruned_paths() {
+            let _ = self
+                .store
+                .delete_watch_file_state(&pruned.to_string_lossy());
+        }
+        for relocated in self.watch_scanner.take_relocated_records() {
+            let _ = self.store.upsert_watch_file_state(&relocated);
+        }
         report.skipped_in_progress = skipped;
-        let claimed_retries = self.watch_scanner.take_claimed_retries();
+        let claimed_retries: Vec<(WatchClaimedRetry, WatchActiveClaimGuard<'_>)> = self
+            .watch_scanner
+            .take_claimed_retries()
+            .into_iter()
+            .map(|retry| {
+                let guard = WatchActiveClaimGuard::new(&self.watch_scanner, retry.claim_path.clone());
+                (retry, guard)
+            })
+            .collect();
         if candidates.is_empty() && claimed_retries.is_empty() {
             if !report.skipped_in_progress.is_empty() {
                 tracing::debug!(
@@ -109,10 +129,13 @@ impl NzbEngine {
             return Ok(report);
         }
 
-        for retry in claimed_retries {
+        for (retry, _active_guard) in claimed_retries {
             if !retry.claim_path.exists() {
                 self.watch_scanner
                     .clear_partial_container_progress(&retry.claim_path);
+                let _ = self
+                    .store
+                    .delete_watch_file_state(&retry.claim_path.to_string_lossy());
                 continue;
             }
             self.process_watch_target(
@@ -130,6 +153,10 @@ impl NzbEngine {
 
         for cand in candidates {
             let claim_path = WatchIngestTarget::build_claim_path(&cand.path, &cand.filename);
+            let mut active_guard = Some(WatchActiveClaimGuard::new(
+                &self.watch_scanner,
+                claim_path.clone(),
+            ));
             let target = match std::fs::rename(&cand.path, &claim_path) {
                 Ok(()) => WatchIngestTarget::Claimed {
                     claim_path,
@@ -140,16 +167,20 @@ impl NzbEngine {
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     self.watch_scanner.clear_candidate(&cand.path);
+                    let _ = self
+                        .store
+                        .delete_watch_file_state(&cand.path.to_string_lossy());
                     continue;
                 }
                 Err(e) => {
+                    active_guard = None;
                     tracing::debug!(
                         component = "watch",
                         file = %sanitize_log_filename(&cand.filename),
                         error = %sanitize_log_filename(&e.to_string()),
                         "Atomic claim rename unavailable; falling back to in-place watch ingest"
                     );
-                    let pre_read_meta = WatchIngestTarget::file_meta_sig(&cand.path);
+                    let pre_read_meta = WatchScanner::file_meta_sig(&cand.path);
                     WatchIngestTarget::InPlace {
                         path: cand.path,
                         filename: cand.filename,
@@ -159,6 +190,7 @@ impl NzbEngine {
                 }
             };
             self.process_watch_target(target, &mut report).await;
+            drop(active_guard);
         }
 
         Ok(report)
@@ -174,7 +206,7 @@ impl NzbEngine {
                     subdir_category,
                     is_retry_claim,
                 } => {
-                    let meta = WatchIngestTarget::file_meta_sig(&claim_path);
+                    let meta = WatchScanner::file_meta_sig(&claim_path);
                     (
                         claim_path.clone(),
                         original_path,
@@ -200,6 +232,11 @@ impl NzbEngine {
         let partial = self
             .watch_scanner
             .get_partial_container_progress(progress_key, pre_read_meta);
+        for pruned in self.watch_scanner.take_pruned_paths() {
+            let _ = self
+                .store
+                .delete_watch_file_state(&pruned.to_string_lossy());
+        }
 
         let raw = match std::fs::read(&read_path) {
             Ok(b) => b,
@@ -209,24 +246,53 @@ impl NzbEngine {
                         if e.kind() == std::io::ErrorKind::NotFound {
                             self.watch_scanner
                                 .clear_partial_container_progress(claim_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&claim_path.to_string_lossy());
                             if !*is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
+                                let _ = self
+                                    .store
+                                    .delete_watch_file_state(&original_path.to_string_lossy());
                             }
                             return;
                         }
                         if !*is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&original_path.to_string_lossy());
                         }
-                        if WatchIngestTarget::restore_claim_if_unoccupied(claim_path, &original_path) {
+                        if crate::watch::WatchScanner::restore_claim_if_unoccupied(
+                            claim_path,
+                            &original_path,
+                        ) {
                             self.watch_scanner
                                 .clear_partial_container_progress(claim_path);
-                            self.watch_scanner.record_partial_container_progress(
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&claim_path.to_string_lossy());
+                            if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &original_path,
                                 pre_read_meta,
                                 partial.completed_indices,
                                 partial.had_enqueued,
-                            );
+                            ) {
+                                let _ = self.store.upsert_watch_file_state(&rec);
+                            }
                         } else {
+                            if !*is_retry_claim {
+                                if let Some(rec) =
+                                    self.watch_scanner.record_partial_container_progress(
+                                        claim_path,
+                                        pre_read_meta,
+                                        partial.completed_indices,
+                                        partial.had_enqueued,
+                                    )
+                                {
+                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                }
+                            }
                             self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
                                 claim_path: claim_path.clone(),
                                 original_path: original_path.clone(),
@@ -236,7 +302,15 @@ impl NzbEngine {
                         }
                     }
                     None => {
-                        self.watch_scanner.clear_candidate(&original_path);
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            self.watch_scanner.clear_candidate(&original_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&original_path.to_string_lossy());
+                        } else {
+                            self.watch_scanner
+                                .clear_candidate_keep_partial(&original_path);
+                        }
                     }
                 }
                 tracing::warn!(
@@ -293,23 +367,36 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
+                        let _ = self
+                            .store
+                            .delete_watch_file_state(&claim_path.to_string_lossy());
                         if !is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&original_path.to_string_lossy());
                         }
-                        if WatchIngestTarget::restore_claim_if_unoccupied(&claim_path, &original_path) {
-                            self.watch_scanner.record_partial_container_progress(
+                        if crate::watch::WatchScanner::restore_claim_if_unoccupied(
+                            &claim_path,
+                            &original_path,
+                        ) {
+                            if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &original_path,
                                 pre_read_meta,
                                 out.completed_entry_indices,
                                 had_enqueued,
-                            );
+                            ) {
+                                let _ = self.store.upsert_watch_file_state(&rec);
+                            }
                         } else {
-                            self.watch_scanner.record_partial_container_progress(
+                            if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                                 &claim_path,
                                 pre_read_meta,
                                 out.completed_entry_indices,
                                 had_enqueued,
-                            );
+                            ) {
+                                let _ = self.store.upsert_watch_file_state(&rec);
+                            }
                             self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
                                 claim_path,
                                 original_path,
@@ -320,12 +407,17 @@ impl NzbEngine {
                     }
                     None => {
                         self.watch_scanner.clear_candidate(&original_path);
-                        self.watch_scanner.record_partial_container_progress(
+                        let _ = self
+                            .store
+                            .delete_watch_file_state(&original_path.to_string_lossy());
+                        if let Some(rec) = self.watch_scanner.record_partial_container_progress(
                             &original_path,
                             pre_read_meta,
                             out.completed_entry_indices,
                             had_enqueued,
-                        );
+                        ) {
+                            let _ = self.store.upsert_watch_file_state(&rec);
+                        }
                     }
                 }
             }
@@ -339,8 +431,14 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
+                        let _ = self
+                            .store
+                            .delete_watch_file_state(&claim_path.to_string_lossy());
                         if !is_retry_claim {
                             self.watch_scanner.clear_candidate(&original_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&original_path.to_string_lossy());
                         }
                         match std::fs::remove_file(&claim_path) {
                             Ok(()) => true,
@@ -358,16 +456,23 @@ impl NzbEngine {
                     }
                     None => {
                         let unchanged = pre_read_meta.is_some()
-                            && WatchIngestTarget::file_meta_sig(&original_path) == pre_read_meta;
+                            && WatchScanner::file_meta_sig(&original_path) == pre_read_meta;
                         if unchanged {
                             match std::fs::remove_file(&original_path) {
                                 Ok(()) => {
                                     self.watch_scanner.clear_candidate(&original_path);
+                                    let _ = self
+                                        .store
+                                        .delete_watch_file_state(&original_path.to_string_lossy());
                                     true
                                 }
                                 Err(rm_err) => {
-                                    self.watch_scanner
-                                        .record_ingested(&original_path, pre_read_meta);
+                                    if let Some(rec) = self
+                                        .watch_scanner
+                                        .record_ingested(&original_path, pre_read_meta)
+                                    {
+                                        let _ = self.store.upsert_watch_file_state(&rec);
+                                    }
                                     tracing::warn!(
                                         component = "watch",
                                         file = %safe_cand_filename,
@@ -379,6 +484,9 @@ impl NzbEngine {
                             }
                         } else {
                             self.watch_scanner.clear_candidate(&original_path);
+                            let _ = self
+                                .store
+                                .delete_watch_file_state(&original_path.to_string_lossy());
                             tracing::info!(
                                 component = "watch",
                                 file = %safe_cand_filename,
@@ -412,17 +520,30 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
-                        if WatchIngestTarget::restore_claim_if_unoccupied(&claim_path, &original_path) {
-                            self.watch_scanner.record_rejected(&original_path);
+                        let _ = self
+                            .store
+                            .delete_watch_file_state(&claim_path.to_string_lossy());
+                        if crate::watch::WatchScanner::restore_claim_if_unoccupied(
+                            &claim_path,
+                            &original_path,
+                        ) {
+                            if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
+                                let _ = self.store.upsert_watch_file_state(&rec);
+                            }
                         } else {
                             let _ = std::fs::remove_file(&claim_path);
                             if !is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
+                                let _ = self
+                                    .store
+                                    .delete_watch_file_state(&original_path.to_string_lossy());
                             }
                         }
                     }
                     None => {
-                        self.watch_scanner.record_rejected(&original_path);
+                        if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
+                            let _ = self.store.upsert_watch_file_state(&rec);
+                        }
                     }
                 }
                 tracing::warn!(
@@ -440,20 +561,60 @@ impl NzbEngine {
                     Some((claim_path, is_retry_claim)) => {
                         self.watch_scanner
                             .clear_partial_container_progress(&claim_path);
+                        let _ = self
+                            .store
+                            .delete_watch_file_state(&claim_path.to_string_lossy());
                         if permanent {
-                            if WatchIngestTarget::restore_claim_if_unoccupied(&claim_path, &original_path) {
-                                self.watch_scanner.record_rejected(&original_path);
+                            if crate::watch::WatchScanner::restore_claim_if_unoccupied(
+                                &claim_path,
+                                &original_path,
+                            ) {
+                                if let Some(rec) =
+                                    self.watch_scanner.record_rejected(&original_path)
+                                {
+                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                }
                             } else {
                                 let _ = std::fs::remove_file(&claim_path);
                                 if !is_retry_claim {
                                     self.watch_scanner.clear_candidate(&original_path);
+                                    let _ = self
+                                        .store
+                                        .delete_watch_file_state(&original_path.to_string_lossy());
                                 }
                             }
                         } else {
                             if !is_retry_claim {
                                 self.watch_scanner.clear_candidate(&original_path);
+                                let _ = self
+                                    .store
+                                    .delete_watch_file_state(&original_path.to_string_lossy());
                             }
-                            if !WatchIngestTarget::restore_claim_if_unoccupied(&claim_path, &original_path) {
+                            if crate::watch::WatchScanner::restore_claim_if_unoccupied(
+                                &claim_path,
+                                &original_path,
+                            ) {
+                                if let Some(rec) =
+                                    self.watch_scanner.record_partial_container_progress(
+                                        &original_path,
+                                        pre_read_meta,
+                                        partial.completed_indices,
+                                        partial.had_enqueued,
+                                    )
+                                {
+                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                }
+                            } else {
+                                if let Some(rec) =
+                                    self.watch_scanner.record_partial_container_progress(
+                                        &claim_path,
+                                        pre_read_meta,
+                                        partial.completed_indices,
+                                        partial.had_enqueued,
+                                    )
+                                {
+                                    let _ = self.store.upsert_watch_file_state(&rec);
+                                }
                                 self.watch_scanner.record_claimed_retry(WatchClaimedRetry {
                                     claim_path,
                                     original_path: original_path.clone(),
@@ -465,9 +626,12 @@ impl NzbEngine {
                     }
                     None => {
                         if permanent {
-                            self.watch_scanner.record_rejected(&original_path);
+                            if let Some(rec) = self.watch_scanner.record_rejected(&original_path) {
+                                let _ = self.store.upsert_watch_file_state(&rec);
+                            }
                         } else {
-                            self.watch_scanner.clear_candidate(&original_path);
+                            self.watch_scanner
+                                .clear_candidate_keep_partial(&original_path);
                         }
                     }
                 }
@@ -729,7 +893,7 @@ impl NzbEngine {
 
             if feed.is_cart {
                 self.store.clear_rss_items(&feed.name)?;
-            } else if total_entries > 0 || url_errors.is_empty() {
+            } else {
                 self.store.mark_rss_feed_initialized(&feed.name, now)?;
             }
         }
@@ -919,5 +1083,27 @@ mod tests {
                 "expected transient retry for {transient:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_claim_path_truncates_long_utf8_names_preserving_watch_extension() {
+        let long_utf8 = format!("{}.nzb.gz", "あ".repeat(90));
+        let claim = super::WatchIngestTarget::build_claim_path(
+            std::path::Path::new("/tmp/watch/x.nzb.gz"),
+            &long_utf8,
+        );
+        let fname = claim.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with(".nzbrush_claim_"));
+        assert!(fname.ends_with(".nzb.gz"), "fname={fname}");
+        assert!(fname.len() <= 255, "fname len={}", fname.len());
+
+        let long_bz2 = format!("{}.NZB.BZ2", "a".repeat(220));
+        let claim2 = super::WatchIngestTarget::build_claim_path(
+            std::path::Path::new("/tmp/watch/y.NZB.BZ2"),
+            &long_bz2,
+        );
+        let fname2 = claim2.file_name().unwrap().to_str().unwrap();
+        assert!(fname2.ends_with(".NZB.BZ2"), "fname2={fname2}");
+        assert!(fname2.len() <= 255, "fname2 len={}", fname2.len());
     }
 }

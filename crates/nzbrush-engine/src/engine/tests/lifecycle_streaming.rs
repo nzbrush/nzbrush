@@ -1196,3 +1196,284 @@ async fn queue_edits_cannot_replay_stale_worker_state() {
     assert_eq!(latest.status, JobStatus::Verifying);
     assert_eq!(latest.bytes_downloaded, 128);
 }
+
+#[cfg(unix)]
+struct RestoreDirModeOnDrop(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreDirModeOnDrop {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+fn make_p2_02b_watch_nzb(title: &str, seg_id: &str) -> Vec<u8> {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+           <head><meta type=\"title\">{title}</meta></head>\n\
+           <file poster=\"p@test\" date=\"1700000000\" subject='\"{title}.bin\" yEnc (1/1)'>\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"512\" number=\"1\">{seg_id}@watch.test</segment></segments>\n\
+           </file>\n\
+         </nzb>"
+    )
+    .into_bytes()
+}
+
+#[cfg(unix)]
+fn build_p2_02b_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip_bytes = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32fast::hash(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        let local_offset = zip_bytes.len() as u32;
+
+        zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&crc.to_le_bytes());
+        zip_bytes.extend_from_slice(&size.to_le_bytes());
+        zip_bytes.extend_from_slice(&size.to_le_bytes());
+        zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(name_bytes);
+        zip_bytes.extend_from_slice(data);
+
+        central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = zip_bytes.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    let count = entries.len() as u16;
+    zip_bytes.extend_from_slice(&central_dir);
+
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&count.to_le_bytes());
+    zip_bytes.extend_from_slice(&count.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_readonly_dir_persists_ingested_and_rejected_state_across_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_ro_restart");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let valid_path = watch_dir.join("readonly.nzb");
+    let corrupt_path = watch_dir.join("corrupt.nzb");
+    std::fs::write(
+        &valid_path,
+        make_p2_02b_watch_nzb("ReadOnlyRestartJob", "ro-restart-1"),
+    )
+    .unwrap();
+    std::fs::write(&corrupt_path, b"<nzb>not valid xml").unwrap();
+
+    let mut cfg = Config::with_base_dir(&data_dir);
+    cfg.watch_dir = Some(watch_dir.clone());
+
+    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _ro_guard = RestoreDirModeOnDrop(watch_dir.clone());
+
+    // Engine 1: scan 4 times -> 1 job enqueued, corrupt file permanently rejected.
+    let engine1 = NzbEngine::new(cfg.clone()).unwrap();
+    let mut enqueued_e1 = Vec::new();
+    for _ in 0..4 {
+        let rep = engine1.scan_watch_dir(true).await.unwrap();
+        enqueued_e1.extend(rep.enqueued_jobs);
+    }
+    assert_eq!(
+        enqueued_e1.len(),
+        1,
+        "Engine 1 must enqueue readonly.nzb exactly once across 4 scans"
+    );
+    let first_nzo_id = enqueued_e1[0].clone();
+    let persisted = engine1.store.list_watch_file_states().unwrap();
+    assert_eq!(persisted.len(), 2, "persisted watch state: {persisted:?}");
+    assert!(persisted
+        .iter()
+        .any(|r| r.path == valid_path.to_string_lossy() && r.status == "ingested"));
+    assert!(persisted
+        .iter()
+        .any(|r| r.path == corrupt_path.to_string_lossy() && r.status == "rejected"));
+    drop(engine1);
+
+    // Engine 2 on the exact same SQLite DB & watch dir: scan 4 times -> 0 new jobs, 0 re-rejections.
+    let engine2 = NzbEngine::new(cfg).unwrap();
+    for idx in 0..4 {
+        let rep = engine2.scan_watch_dir(true).await.unwrap();
+        assert!(
+            rep.enqueued_jobs.is_empty()
+                && rep.skipped_in_progress.is_empty()
+                && rep.failed_files.is_empty(),
+            "Engine 2 scan {} must skip persisted ingested/rejected watch files: {rep:?}",
+            idx + 1
+        );
+    }
+    let jobs_after_restart = engine2.store.list_active_jobs().unwrap();
+    assert_eq!(jobs_after_restart.len(), 1);
+    assert_eq!(jobs_after_restart[0].nzo_id, first_nzo_id);
+
+    // Restore write permissions and overwrite both files with modified valid NZBs -> both enqueue.
+    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        &valid_path,
+        make_p2_02b_watch_nzb("ReadOnlyRestartJobUpdatedLonger", "ro-restart-2"),
+    )
+    .unwrap();
+    std::fs::write(
+        &corrupt_path,
+        make_p2_02b_watch_nzb("RepairedCorruptJob", "ro-restart-3"),
+    )
+    .unwrap();
+
+    let scan_mod1 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan_mod1.skipped_in_progress.len(), 2);
+    let scan_mod2 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(
+        scan_mod2.enqueued_jobs.len(),
+        2,
+        "modified watch files must be enqueued after overwrite: {scan_mod2:?}"
+    );
+    assert!(!valid_path.exists());
+    assert!(!corrupt_path.exists());
+    assert_eq!(engine2.store.list_active_jobs().unwrap().len(), 3);
+    assert!(
+        engine2.store.list_watch_file_states().unwrap().is_empty(),
+        "watch_file_state rows must be deleted once modified files are removed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_partial_multi_nzb_container_persists_across_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_partial_restart");
+    let script_dir = tmp.path().join("scripts");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&script_dir).unwrap();
+
+    let mut cfg = Config::with_base_dir(&data_dir);
+    let download_dir = cfg.download_dir.clone();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
+
+    let seen_first = tmp.path().join("seen_first.flag");
+    let locked_once = tmp.path().join("locked_once.flag");
+    let script_path = script_dir.join("flip_dl_ro_restart.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         if [ ! -f \"{first}\" ]; then\n\
+           touch \"{first}\"\n\
+         elif [ ! -f \"{locked}\" ]; then\n\
+           touch \"{locked}\"\n\
+           chmod 0555 \"{dl}\"\n\
+         fi\n\
+         echo 1\n",
+        first = seen_first.display(),
+        locked = locked_once.display(),
+        dl = download_dir.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.script_dir = Some(script_dir);
+    cfg.pre_script = Some("flip_dl_ro_restart.sh".into());
+
+    let nzb_a = make_p2_02b_watch_nzb("RestartBatchAlpha", "rbatch-seg-a");
+    let nzb_b = make_p2_02b_watch_nzb("RestartBatchBeta", "rbatch-seg-b");
+    let zip_bytes = build_p2_02b_stored_zip(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]);
+    let batch_zip = watch_dir.join("batch.zip");
+    std::fs::write(&batch_zip, zip_bytes).unwrap();
+
+    // Engine 1: a.nzb enqueues, b.nzb fails transiently -> batch.zip retained with partial state in SQLite.
+    let engine1 = NzbEngine::new(cfg.clone()).unwrap();
+    let scan1 = engine1.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![batch_zip.clone()]);
+
+    let scan2 = engine1.scan_watch_dir(true).await.unwrap();
+    std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(scan2.enqueued_jobs.len(), 1, "scan2: {scan2:?}");
+    assert_eq!(scan2.failed_files.len(), 1, "scan2: {scan2:?}");
+    assert!(scan2.removed_files.is_empty(), "scan2: {scan2:?}");
+    assert!(batch_zip.exists());
+
+    let partial_rows = engine1.store.list_watch_file_states().unwrap();
+    assert_eq!(partial_rows.len(), 1, "partial rows: {partial_rows:?}");
+    assert_eq!(partial_rows[0].path, batch_zip.to_string_lossy());
+    assert_eq!(partial_rows[0].status, "partial");
+    assert_eq!(partial_rows[0].completed_indices, vec![0]);
+    assert!(partial_rows[0].had_enqueued);
+    drop(engine1);
+
+    // Engine 2 on the same SQLite DB & watch dir: only b.nzb enqueues, batch.zip removed.
+    let engine2 = NzbEngine::new(cfg).unwrap();
+    let scan3 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan3.skipped_in_progress, vec![batch_zip.clone()]);
+
+    let scan4 = engine2.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4: {scan4:?}");
+    assert!(scan4.failed_files.is_empty(), "scan4: {scan4:?}");
+    assert_eq!(scan4.removed_files, vec![batch_zip.clone()]);
+    assert!(!batch_zip.exists(), "batch.zip must be removed once complete");
+
+    let mut names: Vec<String> = engine2
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "RestartBatchAlpha".to_string(),
+            "RestartBatchBeta".to_string(),
+        ],
+        "a.nzb must NOT be duplicated across restart when retrying b.nzb"
+    );
+    assert!(
+        engine2.store.list_watch_file_states().unwrap().is_empty(),
+        "partial watch_file_state row must be deleted after container completes"
+    );
+}

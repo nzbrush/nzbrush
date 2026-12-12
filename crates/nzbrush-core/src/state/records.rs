@@ -1,7 +1,8 @@
 use super::sql::{
     build_orphan_job_record, db_err, delete_clean_restart_rows, query_rows,
     resolve_safe_backup_dest, row_to_clean_restart_file, row_to_history, row_to_rss_item,
-    row_to_script_log, row_to_server_stats, row_to_warning, run_sqlite_backup, HISTORY_SELECT_COLS,
+    row_to_script_log, row_to_server_stats, row_to_warning, row_to_watch_file_state,
+    run_sqlite_backup, HISTORY_SELECT_COLS,
 };
 use super::*;
 
@@ -1043,6 +1044,58 @@ impl StateStore {
         conn.execute(
             "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
             params![nzo_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Load all persisted watch-folder file states (`ingested`, `rejected`, `partial`).
+    pub fn list_watch_file_states(&self) -> Result<Vec<WatchFileStateRecord>> {
+        let conn = self.conn.lock();
+        query_rows(
+            &conn,
+            "SELECT path, file_len, mtime_sec, mtime_nsec, status, completed_indices_json, had_enqueued
+             FROM watch_file_state
+             ORDER BY path ASC",
+            [],
+            row_to_watch_file_state,
+        )
+    }
+
+    /// Persist or update watch-folder file state for `rec.path`.
+    pub fn upsert_watch_file_state(&self, rec: &WatchFileStateRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        let completed_json =
+            serde_json::to_string(&rec.completed_indices).unwrap_or_else(|_| "[]".into());
+        let now = Timestamp::now().as_second();
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO watch_file_state (
+                path, file_len, mtime_sec, mtime_nsec, status,
+                completed_indices_json, had_enqueued, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                rec.path,
+                rec.file_len as i64,
+                rec.mtime_sec,
+                rec.mtime_nsec.map(i64::from),
+                rec.status,
+                completed_json,
+                rec.had_enqueued as i32,
+                now,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete any persisted watch-folder file state for `path`.
+    pub fn delete_watch_file_state(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM watch_file_state WHERE path = ?1",
+            params![path],
         )
         .map_err(db_err)?;
         Ok(())

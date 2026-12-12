@@ -615,6 +615,8 @@ impl NzbEngine {
         self.paused_direct_unpack_cache.lock().clear();
         self.deferred_jobs.lock().clear();
         self.deferred_job_rounds.lock().clear();
+        self.watch_scanner
+            .reset_and_hydrate(self.store.list_watch_file_states().unwrap_or_default());
         Ok(())
     }
 
