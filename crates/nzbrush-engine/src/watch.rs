@@ -62,10 +62,19 @@ pub struct WatchScanReport {
 
 type WatchFileSig = (u64, Option<SystemTime>);
 
+#[derive(Debug, Clone)]
+struct HydratedWatchDir {
+    dir: PathBuf,
+    dev: Option<u64>,
+    loaded: bool,
+}
+
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
 pub struct WatchScanner {
-    hydrated_dir: Mutex<Option<(PathBuf, Option<u64>)>>,
+    hydrated_dir: Mutex<Option<HydratedWatchDir>>,
+    mount_boundary_crossed: Mutex<bool>,
+    empty_mount_warned: Mutex<bool>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -193,6 +202,11 @@ impl WatchScanner {
     /// If `watch_dir` changed, switched filesystem devices (`st_dev`), or was previously reset
     /// after disappearing/unmounting (e.g. NAS unmount), in-memory state is cleared and reloaded
     /// using only records belonging to `watch_dir`.
+    ///
+    /// When `st_dev` changes on the same `watch_dir` path, the previously observed mounted device
+    /// ID is preserved and `mount_boundary_crossed` is armed so `discover_candidates` can avoid
+    /// pruning durable SQLite records across mount/unmount boundaries (even if the underlying
+    /// mountpoint contains sentinel files like `NOT_MOUNTED`).
     pub fn ensure_hydrated(
         &self,
         watch_dir: &Path,
@@ -200,12 +214,26 @@ impl WatchScanner {
     ) {
         let cur_dev = Self::watch_dir_dev(watch_dir);
         let mut hydrated_dir = self.hydrated_dir.lock();
-        if let Some((prev_dir, prev_dev)) = hydrated_dir.as_ref() {
-            if prev_dir == watch_dir && *prev_dev == cur_dev {
-                return;
+        let mut preserve_dev: Option<Option<u64>> = None;
+        let mut crossed_mount = false;
+        if let Some(prev) = hydrated_dir.as_ref() {
+            if prev.dir == watch_dir {
+                let dev_changed = prev.dev.is_some() && prev.dev != cur_dev;
+                if prev.loaded && !dev_changed {
+                    return;
+                }
+                if dev_changed {
+                    preserve_dev = Some(prev.dev);
+                    crossed_mount = true;
+                }
+                self.clear_in_memory_state();
+            } else {
+                // Watch directory path itself changed in config; start a fresh baseline.
+                *self.mount_boundary_crossed.lock() = false;
+                *self.empty_mount_warned.lock() = false;
+                self.clear_in_memory_state();
+                *hydrated_dir = None;
             }
-            self.clear_in_memory_state();
-            *hydrated_dir = None;
         }
         if let Ok(records) = load() {
             let scoped: Vec<WatchFileStateRecord> = records
@@ -214,7 +242,14 @@ impl WatchScanner {
                 .collect();
             self.clear_in_memory_state();
             self.hydrate_persisted_state(scoped);
-            *hydrated_dir = Some((watch_dir.to_path_buf(), cur_dev));
+            if crossed_mount {
+                *self.mount_boundary_crossed.lock() = true;
+            }
+            *hydrated_dir = Some(HydratedWatchDir {
+                dir: watch_dir.to_path_buf(),
+                dev: preserve_dev.unwrap_or(cur_dev),
+                loaded: true,
+            });
         }
     }
 
@@ -222,6 +257,8 @@ impl WatchScanner {
     /// (for example after restoring a SQLite state backup).
     pub fn reset_and_hydrate(&self, records: Vec<WatchFileStateRecord>) {
         let mut hydrated_dir = self.hydrated_dir.lock();
+        *self.mount_boundary_crossed.lock() = false;
+        *self.empty_mount_warned.lock() = false;
         self.clear_in_memory_state();
         self.hydrate_persisted_state(records);
         *hydrated_dir = None;
@@ -504,37 +541,32 @@ impl WatchScanner {
         if !watch_dir.is_dir() {
             let mut hydrated_dir = self.hydrated_dir.lock();
             self.clear_in_memory_state();
-            *hydrated_dir = None;
+            *self.mount_boundary_crossed.lock() = false;
+            if let Some(prev) = hydrated_dir.as_mut() {
+                if prev.dir == watch_dir {
+                    prev.loaded = false;
+                } else {
+                    *hydrated_dir = None;
+                }
+            }
             return Ok((ready, in_progress));
         }
 
         let cur_dev = Self::watch_dir_dev(watch_dir);
-        {
-            let mut hydrated_dir = self.hydrated_dir.lock();
-            if let Some((prev_dir, prev_dev)) = hydrated_dir.as_ref() {
-                if prev_dir == watch_dir && prev_dev.is_some() && *prev_dev != cur_dev {
-                    tracing::warn!(
-                        component = "watch",
-                        dir = %watch_dir.display(),
-                        prev_dev = ?prev_dev,
-                        cur_dev = ?cur_dev,
-                        "Watch directory filesystem device changed; preserving persisted watch state across mount boundary"
-                    );
-                    self.clear_in_memory_state();
-                    *hydrated_dir = None;
-                    return Ok((ready, in_progress));
-                }
-            }
-        }
+        let direct_dev_changed = {
+            let hydrated_dir = self.hydrated_dir.lock();
+            hydrated_dir.as_ref().is_some_and(|prev| {
+                prev.dir == watch_dir && prev.dev.is_some() && prev.dev != cur_dev
+            })
+        };
+        let crossed_mount_boundary =
+            std::mem::replace(&mut *self.mount_boundary_crossed.lock(), false) || direct_dev_changed;
 
-        let mut watch_dir_has_entries = false;
+        let mut has_visible_entry = false;
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {
-                Ok(e) => {
-                    watch_dir_has_entries = true;
-                    e
-                }
+                Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(
                         component = "watch",
@@ -546,6 +578,11 @@ impl WatchScanner {
                 }
             };
             let p = entry.path();
+            let entry_name = entry.file_name();
+            let is_hidden = entry_name.to_string_lossy().starts_with('.');
+            if !is_hidden {
+                has_visible_entry = true;
+            }
             if p.is_file() {
                 raw_files.push((p, None));
             } else if p.is_dir() {
@@ -589,24 +626,60 @@ impl WatchScanner {
         }
         raw_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        if !watch_dir_has_entries {
+        let present_paths: HashSet<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
+        let (has_durable_state, any_durable_present) = {
+            let rejected = self.rejected_files.lock();
+            let ingested = self.ingested_files.lock();
+            let partial = self.partial_containers.lock();
+            let has_durable = !rejected.is_empty() || !ingested.is_empty() || !partial.is_empty();
+            let any_present = has_durable
+                && (rejected.keys().any(|p| present_paths.contains(p))
+                    || ingested.keys().any(|p| present_paths.contains(p))
+                    || partial.keys().any(|p| present_paths.contains(p)));
+            (has_durable, any_present)
+        };
+
+        if has_durable_state && !any_durable_present && (crossed_mount_boundary || !has_visible_entry)
+        {
             let mut hydrated_dir = self.hydrated_dir.lock();
-            let has_durable_state = !self.rejected_files.lock().is_empty()
-                || !self.ingested_files.lock().is_empty()
-                || !self.partial_containers.lock().is_empty();
-            if has_durable_state {
-                tracing::warn!(
-                    component = "watch",
-                    dir = %watch_dir.display(),
-                    "Watch directory is completely empty while durable watch state exists; preserving persisted state against unmounted mountpoint"
-                );
-                self.clear_in_memory_state();
-                *hydrated_dir = None;
-                return Ok((ready, in_progress));
+            if !std::mem::replace(&mut *self.empty_mount_warned.lock(), true) {
+                if crossed_mount_boundary {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        cur_dev = ?cur_dev,
+                        "Watch directory filesystem device changed with no persisted watch entries visible; preserving persisted watch state across mount boundary"
+                    );
+                } else {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        "Watch directory has no visible entries while durable watch state exists; preserving persisted state against unmounted mountpoint"
+                    );
+                }
             }
+            self.clear_in_memory_state();
+            if let Some(prev) = hydrated_dir.as_mut() {
+                if prev.dir == watch_dir {
+                    prev.loaded = false;
+                } else {
+                    *hydrated_dir = None;
+                }
+            }
+            return Ok((ready, in_progress));
         }
 
-        let present_paths: HashSet<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
+        // Normal mounted state (either durable files are visible again, or no durable state exists).
+        if crossed_mount_boundary {
+            let mut hydrated_dir = self.hydrated_dir.lock();
+            if let Some(prev) = hydrated_dir.as_mut() {
+                if prev.dir == watch_dir {
+                    prev.dev = cur_dev;
+                }
+            }
+        }
+        *self.empty_mount_warned.lock() = false;
+
         let mut seen = self.seen_sizes.lock();
         let mut rejected = self.rejected_files.lock();
         let mut ingested = self.ingested_files.lock();
@@ -1791,7 +1864,12 @@ mod tests {
         assert!(watch_dir.is_dir());
         assert!(std::fs::read_dir(&watch_dir).unwrap().next().is_none());
 
-        // Direct unit verification: empty-dir guard and st_dev mismatch guard must not emit pruned paths.
+        // Direct unit verification:
+        // 1) Completely empty dir must not prune persisted rows.
+        // 2) Hidden-only dir (.DS_Store) must not prune persisted rows.
+        // 3) Engine scan order (ensure_hydrated -> discover_candidates) across st_dev change
+        //    with a non-empty sentinel file (NOT_MOUNTED) must preserve persisted rows across
+        //    repeated ticks without dropping the mounted device baseline.
         let direct = WatchScanner::new();
         direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
         let (d_ready, d_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
@@ -1800,22 +1878,51 @@ mod tests {
             direct.take_pruned_paths().is_empty(),
             "empty mountpoint dir must not prune persisted rows"
         );
+
+        let ds_store = watch_dir.join(".DS_Store");
+        std::fs::write(&ds_store, b"finder").unwrap();
         direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
-        let cur_dev = WatchScanner::watch_dir_dev(&watch_dir).expect("unix st_dev");
-        *direct.hydrated_dir.lock() = Some((watch_dir.clone(), Some(cur_dev.wrapping_add(1))));
-        let (dev_ready, dev_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
-        assert!(dev_ready.is_empty() && dev_skip.is_empty());
+        let (ds_ready, ds_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
+        assert!(ds_ready.is_empty() && ds_skip.is_empty());
         assert!(
             direct.take_pruned_paths().is_empty(),
-            "st_dev change must not prune persisted rows"
+            ".DS_Store-only mountpoint dir must not prune persisted rows"
         );
-        let mut rehydrated_calls = 0usize;
-        *direct.hydrated_dir.lock() = Some((watch_dir.clone(), Some(cur_dev.wrapping_add(1))));
-        direct.ensure_hydrated(&watch_dir, || {
-            rehydrated_calls += 1;
-            Ok(persisted_before.clone())
+        std::fs::remove_file(&ds_store).unwrap();
+
+        let not_mounted = watch_dir.join("NOT_MOUNTED");
+        std::fs::write(&not_mounted, b"unmounted").unwrap();
+        let cur_dev = WatchScanner::watch_dir_dev(&watch_dir).expect("unix st_dev");
+        let mounted_dev = cur_dev.wrapping_add(1);
+        *direct.hydrated_dir.lock() = Some(HydratedWatchDir {
+            dir: watch_dir.clone(),
+            dev: Some(mounted_dev),
+            loaded: true,
         });
-        assert_eq!(rehydrated_calls, 1, "st_dev mismatch must trigger re-hydration");
+        // Run engine order (ensure_hydrated -> discover_candidates) twice while unmounted:
+        for tick in 1..=2 {
+            let mut rehydrated_calls = 0usize;
+            direct.ensure_hydrated(&watch_dir, || {
+                rehydrated_calls += 1;
+                Ok(persisted_before.clone())
+            });
+            assert_eq!(
+                rehydrated_calls, 1,
+                "tick {tick}: st_dev mismatch must reload persisted state"
+            );
+            let (dev_ready, dev_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
+            assert!(dev_ready.is_empty() && dev_skip.is_empty());
+            assert!(
+                direct.take_pruned_paths().is_empty(),
+                "tick {tick}: engine-order st_dev change with NOT_MOUNTED must not prune persisted rows"
+            );
+            assert_eq!(
+                direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+                Some(mounted_dev),
+                "tick {tick}: mounted st_dev baseline must be preserved while unmounted"
+            );
+        }
+        std::fs::remove_file(&not_mounted).unwrap();
 
         // Engine scans while unmounted (empty dir) must preserve both SQLite rows across scans.
         for _ in 0..2 {
