@@ -45,6 +45,13 @@ fn build_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
 async fn spawn_mock_nntp_server(
     articles: Arc<HashMap<String, Vec<u8>>>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
+    spawn_mock_nntp_server_with_log(articles, None).await
+}
+
+async fn spawn_mock_nntp_server_with_log(
+    articles: Arc<HashMap<String, Vec<u8>>>,
+    fetched_mids: Option<Arc<parking_lot::Mutex<Vec<String>>>>,
+) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
@@ -53,6 +60,7 @@ async fn spawn_mock_nntp_server(
                 break;
             };
             let articles = Arc::clone(&articles);
+            let fetched_mids = fetched_mids.clone();
             tokio::spawn(async move {
                 let (rd, mut wr) = stream.into_split();
                 if wr.write_all(b"200 Mock NNTP Ready\r\n").await.is_err() {
@@ -85,6 +93,9 @@ async fn spawn_mock_nntp_server(
                     } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
                         let is_art = upper.starts_with("ARTICLE ");
                         let mid = trimmed[if is_art { 8 } else { 5 }..].trim();
+                        if let Some(ref log) = fetched_mids {
+                            log.lock().push(mid.to_string());
+                        }
                         if let Some(body) = articles.get(mid) {
                             let code = if is_art { 220 } else { 222 };
                             let hdr = if is_art {
@@ -1478,4 +1489,343 @@ async fn supplemental_retry_refreshes_post_date_for_retention_filter() {
     assert_eq!(got, fresh_data);
     short_srv_handle.abort();
     long_srv_handle.abort();
+}
+
+#[tokio::test]
+async fn retry_in_place_incompatible_supplemental_deletes_stale_file_before_downloadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+
+    let orig_seg = vec![0x44u8; 128];
+    let orig_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 600,
+        &[
+            ("orig-1@inplacerace.test", &orig_seg),
+            ("orig-2@inplacerace.test", &orig_seg),
+            ("orig-3@inplacerace.test", &orig_seg),
+        ],
+        &[1],
+        &mut articles,
+    );
+
+    let sup_seg = vec![0x33u8; 128];
+    let sup_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 120,
+        &[
+            ("sup-1@inplacerace.test", &sup_seg),
+            ("sup-2@inplacerace.test", &sup_seg),
+            ("sup-3@inplacerace.test", &sup_seg),
+        ],
+        &[],
+        &mut articles,
+    );
+
+    let (port, srv_handle) = spawn_mock_nntp_server(Arc::new(articles)).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "inplacerace.nzb",
+            orig_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    // Pause the job in place and plant a stale on-disk partial file containing old 0x44 bytes.
+    engine.pause_job(&nzo_id).unwrap();
+    let work_dir = engine.get_job(&nzo_id).unwrap().unwrap().work_dir;
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let stale_partial = work_dir.join("payload.bin");
+    std::fs::write(&stale_partial, vec![0x44u8; 384]).unwrap();
+
+    // An invalid supplemental NZB must error out cleanly without leaking `active_download_ids`.
+    assert!(engine
+        .retry_job(&nzo_id, Some(b"<nzb><broken"), None)
+        .is_err());
+    assert!(
+        !engine.active_download_ids.lock().contains(&nzo_id),
+        "failed in-place retry must release active_download_ids"
+    );
+
+    // Pause `retry_in_place` right after SQLite commits `status = 'Queued'` and right BEFORE
+    // `cleanup_replaced_retry_files` removes `payload.bin`, verifying the scheduler cannot claim
+    // the job in that window.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    NzbEngine::set_retry_pre_cleanup_hook(&nzo_id, move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let eng_retry = Arc::clone(&engine);
+    let nzo_retry = nzo_id.clone();
+    let sup_bytes = sup_xml.into_bytes();
+    let retry_task = tokio::task::spawn_blocking(move || {
+        eng_retry.retry_job(&nzo_retry, Some(&sup_bytes), None)
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("retry_in_place must reach pre-cleanup hook")
+        .unwrap();
+
+    // Inside the post-commit, pre-cleanup window:
+    let mid_job = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(mid_job.status, JobStatus::Queued);
+    assert!(!mid_job.paused);
+    assert!(
+        stale_partial.exists(),
+        "stale partial file must still exist at pre-cleanup hook"
+    );
+    assert!(
+        engine.active_download_ids.lock().contains(&nzo_id),
+        "active_download_ids must guard nzo_id until stale files are deleted"
+    );
+    assert!(
+        !engine.download_next_job().await.unwrap(),
+        "download_next_job must NOT claim job before cleanup_replaced_retry_files finishes"
+    );
+
+    // Let cleanup complete and verify `active_download_ids` is released cleanly.
+    release_tx.send(()).unwrap();
+    let outcome = retry_task.await.unwrap().unwrap();
+    assert_eq!(outcome, RetryOutcome::Started(nzo_id.clone()));
+    assert!(
+        !stale_partial.exists(),
+        "stale partial file must be deleted before retry returns"
+    );
+    assert!(
+        !engine.active_download_ids.lock().contains(&nzo_id),
+        "active_download_ids must be released cleanly once retry completes"
+    );
+
+    // Now `download_next_job` must immediately pick up the job and finish with the new 0x33 bytes.
+    assert!(
+        engine.download_next_job().await.unwrap(),
+        "download_next_job must immediately claim job after retry releases active_download_ids"
+    );
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("retried in-place job should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
+    let storage_path = PathBuf::from(&hist.storage);
+    let final_path = if storage_path.is_file() {
+        storage_path
+    } else {
+        storage_path.join("payload.bin")
+    };
+    let got = std::fs::read(&final_path).unwrap();
+    assert_eq!(got, vec![0x33u8; 384]);
+    srv_handle.abort();
+}
+
+fn build_multipart_file_xml_fragment(
+    filename: &str,
+    date: i64,
+    parts: &[(&str, &[u8])],
+    skip_articles: &[usize],
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    let total_size: u64 = parts.iter().map(|(_, p)| p.len() as u64).sum();
+    let mut full_data = Vec::with_capacity(total_size as usize);
+    for (_, p) in parts {
+        full_data.extend_from_slice(p);
+    }
+    let full_crc = crc32fast::hash(&full_data);
+    let total_parts = parts.len() as u32;
+
+    let mut seg_xml = String::new();
+    let mut begin = 1u64;
+    for (idx, (mid, chunk)) in parts.iter().enumerate() {
+        let part_num = (idx + 1) as u32;
+        let end = begin + chunk.len() as u64 - 1;
+        let file_crc = (part_num == total_parts).then_some(full_crc);
+        let yenc = encode_yenc(
+            chunk,
+            filename,
+            128,
+            Some((part_num, total_parts, begin, end, total_size, file_crc)),
+        );
+        seg_xml.push_str(&format!(
+            "      <segment bytes=\"{}\" number=\"{part_num}\">{mid}</segment>\n",
+            yenc.len()
+        ));
+        if !skip_articles.contains(&idx) {
+            articles.insert(format!("<{mid}>"), yenc);
+        }
+        begin = end + 1;
+    }
+
+    format!(
+        "  <file poster=\"t@test\" date=\"{date}\" subject=\"&quot;{filename}&quot; yEnc (1/{total_parts})\">\n\
+           <groups><group>alt.binaries.test</group></groups>\n\
+           <segments>\n{seg_xml}    </segments>\n\
+         </file>\n"
+    )
+}
+
+#[tokio::test]
+async fn supplemental_retry_multifile_reuses_completed_file_without_redownloading_or_duplicating() {
+    // Codex P3-01: original multi-file NZB has `ep1.mkv` (3 segs, succeeds) and `ep2.mkv`
+    // (3 segs, seg 2 returns 430 -> job fails). Retrying with a full-pack supplemental NZB
+    // containing both `ep1.mkv` and `ep2.mkv` under different Message-IDs must reuse already-
+    // complete `ep1.mkv`, fetch ONLY the 3 segments of `ep2.mkv`, and publish ONLY 2 files
+    // (`ep1.mkv`, `ep2.mkv`, NO `ep1.1.mkv`).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+
+    let ep1_chunks = [vec![0x11u8; 128], vec![0x12u8; 128], vec![0x13u8; 128]];
+    let ep2_chunks = [vec![0x21u8; 128], vec![0x22u8; 128], vec![0x23u8; 128]];
+    let expected_ep1: Vec<u8> = ep1_chunks.iter().flatten().copied().collect();
+    let expected_ep2: Vec<u8> = ep2_chunks.iter().flatten().copied().collect();
+
+    let orig_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{}{}</nzb>",
+        build_multipart_file_xml_fragment(
+            "ep1.mkv",
+            now - 600,
+            &[
+                ("orig-ep1-1@p301.test", &ep1_chunks[0]),
+                ("orig-ep1-2@p301.test", &ep1_chunks[1]),
+                ("orig-ep1-3@p301.test", &ep1_chunks[2]),
+            ],
+            &[],
+            &mut articles,
+        ),
+        build_multipart_file_xml_fragment(
+            "ep2.mkv",
+            now - 600,
+            &[
+                ("orig-ep2-1@p301.test", &ep2_chunks[0]),
+                ("orig-ep2-2@p301.test", &ep2_chunks[1]),
+                ("orig-ep2-3@p301.test", &ep2_chunks[2]),
+            ],
+            &[1], // seg 2 returns 430 -> job fails
+            &mut articles,
+        ),
+    );
+
+    let sup_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{}{}</nzb>",
+        build_multipart_file_xml_fragment(
+            "ep1.mkv",
+            now - 120,
+            &[
+                ("sup-ep1-1@p301.test", &ep1_chunks[0]),
+                ("sup-ep1-2@p301.test", &ep1_chunks[1]),
+                ("sup-ep1-3@p301.test", &ep1_chunks[2]),
+            ],
+            &[],
+            &mut articles,
+        ),
+        build_multipart_file_xml_fragment(
+            "ep2.mkv",
+            now - 120,
+            &[
+                ("sup-ep2-1@p301.test", &ep2_chunks[0]),
+                ("sup-ep2-2@p301.test", &ep2_chunks[1]),
+                ("sup-ep2-3@p301.test", &ep2_chunks[2]),
+            ],
+            &[],
+            &mut articles,
+        ),
+    );
+
+    let fetched_mids = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (port, srv_handle) =
+        spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "p301_pack.nzb",
+            orig_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("initial failing attempt should finish")
+        .unwrap();
+
+    let failed = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(failed.status, "Failed");
+
+    // Clear recorded fetches before starting the supplemental retry.
+    fetched_mids.lock().clear();
+
+    let new_id = engine
+        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+        .unwrap()
+        .started()
+        .expect("retry must start")
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("retried attempt should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
+
+    let mut retry_fetches = fetched_mids.lock().clone();
+    retry_fetches.sort();
+    assert_eq!(
+        retry_fetches,
+        vec![
+            "<sup-ep2-1@p301.test>".to_string(),
+            "<sup-ep2-2@p301.test>".to_string(),
+            "<sup-ep2-3@p301.test>".to_string(),
+        ],
+        "retry must fetch ONLY ep2.mkv's 3 segments (not ep1.mkv)"
+    );
+
+    let storage_dir = PathBuf::from(&hist.storage);
+    assert!(storage_dir.is_dir(), "expected published directory");
+    let mut published_names: Vec<String> = std::fs::read_dir(&storage_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    published_names.sort();
+    assert_eq!(
+        published_names,
+        vec!["ep1.mkv".to_string(), "ep2.mkv".to_string()],
+        "published directory must contain ONLY ep1.mkv and ep2.mkv (no ep1.1.mkv)"
+    );
+    assert_eq!(
+        std::fs::read(storage_dir.join("ep1.mkv")).unwrap(),
+        expected_ep1
+    );
+    assert_eq!(
+        std::fs::read(storage_dir.join("ep2.mkv")).unwrap(),
+        expected_ep2
+    );
+    srv_handle.abort();
 }

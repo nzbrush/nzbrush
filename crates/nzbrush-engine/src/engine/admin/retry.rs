@@ -13,7 +13,42 @@ impl Drop for RetryGateGuard<'_> {
     }
 }
 
+/// Keeps a retried job's ID in `NzbEngine::active_download_ids` until SQLite mutations,
+/// stale-file cleanup, and option updates have all finished (or the retry aborts early).
+struct RetryDownloadClaimGuard<'a> {
+    active_downloads: &'a Mutex<HashSet<String>>,
+    nzo_id: String,
+}
+
+impl Drop for RetryDownloadClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.active_downloads.lock().remove(&self.nzo_id);
+    }
+}
+
+#[cfg(test)]
+type RetryPreCleanupHookMap = Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+fn retry_pre_cleanup_hooks() -> &'static RetryPreCleanupHookMap {
+    static HOOKS: std::sync::OnceLock<RetryPreCleanupHookMap> = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn run_retry_pre_cleanup_hook(nzo_id: &str) {
+    if let Some(hook) = retry_pre_cleanup_hooks().lock().remove(nzo_id) {
+        hook();
+    }
+}
+
 impl NzbEngine {
+    #[cfg(test)]
+    pub(crate) fn set_retry_pre_cleanup_hook(nzo_id: &str, hook: impl FnOnce() + Send + 'static) {
+        retry_pre_cleanup_hooks()
+            .lock()
+            .insert(nzo_id.to_string(), Box::new(hook));
+    }
     /// Retry a failed/incomplete job from history: re-fetches ONLY missing segments,
     /// optionally merging a supplemental NZB or updating password.
     /// Retry a failed attempt. A failed job keeps its working directory and verified segments
@@ -276,6 +311,8 @@ impl NzbEngine {
         if replaced_filenames.is_empty() {
             return;
         }
+        #[cfg(test)]
+        run_retry_pre_cleanup_hook(nzo_id);
         for fname in replaced_filenames {
             let path = work_dir.join(fname);
             match std::fs::remove_file(&path) {
@@ -342,6 +379,13 @@ impl NzbEngine {
         self.clear_clean_resume_cache_for_job(old_id);
         let _ = self.store.clear_postproc_checkpoint(old_id);
         let new_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+        let dl_claim = {
+            self.active_download_ids.lock().insert(new_id.clone());
+            RetryDownloadClaimGuard {
+                active_downloads: &self.active_download_ids,
+                nzo_id: new_id.clone(),
+            }
+        };
         if !self.store.rekey_failed_job_for_retry(old_id, &new_id)? {
             let reason = "No such failed job";
             tracing::warn!(
@@ -396,6 +440,7 @@ impl NzbEngine {
             "Retry accepted"
         );
         self.queue_was_active.store(true, Ordering::SeqCst);
+        drop(dl_claim);
         self.notify_queue();
         Ok(RetryOutcome::Started(new_id))
     }
@@ -463,18 +508,24 @@ impl NzbEngine {
     ) -> Result<RetryOutcome> {
         let has_supplemental_nzb = supplemental_nzb.is_some();
         let has_new_password = new_password.is_some();
-        if self.active_download_ids.lock().contains(nzo_id)
-            || self.active_postproc_ids.lock().contains(nzo_id)
-        {
-            let reason = "Job is currently active and cannot be retried in place";
-            tracing::warn!(
-                component = "admin",
-                nzo_id = %nzo_id,
-                reason,
-                "Retry refused"
-            );
-            return Ok(RetryOutcome::Refused(reason.into()));
-        }
+        let dl_claim = {
+            let mut active_dl = self.active_download_ids.lock();
+            if active_dl.contains(nzo_id) || self.active_postproc_ids.lock().contains(nzo_id) {
+                let reason = "Job is currently active and cannot be retried in place";
+                tracing::warn!(
+                    component = "admin",
+                    nzo_id = %nzo_id,
+                    reason,
+                    "Retry refused"
+                );
+                return Ok(RetryOutcome::Refused(reason.into()));
+            }
+            active_dl.insert(nzo_id.to_string());
+            RetryDownloadClaimGuard {
+                active_downloads: &self.active_download_ids,
+                nzo_id: nzo_id.to_string(),
+            }
+        };
 
         if let Some((sup_fname, raw)) = supplemental_nzb {
             let (doc, fallback_pw) = self.parse_supplemental_nzb(nzo_id, sup_fname, raw)?;
@@ -541,6 +592,7 @@ impl NzbEngine {
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         self.queue_was_active.store(true, Ordering::SeqCst);
+        drop(dl_claim);
         self.notify_queue();
         Ok(RetryOutcome::Started(nzo_id.to_string()))
     }

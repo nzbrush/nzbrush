@@ -1385,6 +1385,20 @@ impl StateStore {
                     .push(entry_idx);
             }
         }
+        let job_has_incomplete_files = existing_files.iter().any(|f| {
+            !f.deleted
+                && (!f.completed
+                    || existing_segs_by_fidx.get(&f.file_index).is_none_or(|s| {
+                        s.is_empty() || s.iter().any(|seg| seg.state != SegmentState::Verified)
+                    }))
+        });
+        let mut new_nzb_name_counts: HashMap<String, usize> =
+            HashMap::with_capacity(kept_new_indices.len());
+        for &idx in &kept_new_indices {
+            *new_nzb_name_counts
+                .entry(normalized_filename_key(&new_nzb.files[idx].filename))
+                .or_insert(0) += 1;
+        }
         let mut next_fidx = existing_files
             .iter()
             .map(|f| f.file_index + 1)
@@ -1504,8 +1518,32 @@ impl StateStore {
                             .as_ref()
                             .is_some_and(|f| f.completed && existing_segs.is_empty())
                     {
-                        // Case 1: Deleted or already completely verified existing file with an
-                        // incompatible replacement — fall through to allocate a fresh file_index.
+                        // Case 1: Skip already-complete verified non-PAR2 file when the job failed
+                        // due to incomplete sibling files and the replacement has plausible size.
+                        if !is_deleted && all_existing_verified && job_has_incomplete_files {
+                            if let Some(ef) = existing_file.as_ref() {
+                                let new_decl = file.declared_bytes();
+                                let ref_bytes =
+                                    ef.declared_bytes.max(ef.actual_total_size.unwrap_or(0));
+                                if ef.completed
+                                    && !ef.is_par2
+                                    && new_nzb_name_counts
+                                        .get(&normalized_filename_key(&file.filename))
+                                        .copied()
+                                        .unwrap_or(0)
+                                        == 1
+                                    && new_decl > 0
+                                    && ref_bytes > 0
+                                    && new_decl
+                                        .abs_diff(ref_bytes)
+                                        .checked_mul(10)
+                                        .is_some_and(|d| d <= ref_bytes.max(new_decl))
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                        // Otherwise fall through to allocate a fresh file_index.
                     } else {
                         // Case 3: Incompatible replacement of an incomplete existing file —
                         // cleanly replace segments and metadata in place and mark stale file
