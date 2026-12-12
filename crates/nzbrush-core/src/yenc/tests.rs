@@ -750,3 +750,102 @@ fn test_malformed_ybegin_yend_tokens_and_single_part_yend_part_mismatch_rejected
         }
     }
 }
+
+#[test]
+fn test_single_part_ybegin_with_yend_part_1_allowed_and_part_ge_2_rejected() {
+    let payload = b"single-part nfo payload with =yend part=1 trailer\r\nline two\n";
+    let crc = crc32fast::hash(payload);
+
+    for trailer in [
+        format!("=yend size={} part=1 crc32={crc:08x}\r\n", payload.len()),
+        format!("=yend size={} part=1 pcrc32={crc:08x}\r\n", payload.len()),
+        format!(
+            "=yend size={} part=1 pcrc32={crc:08x} crc32={crc:08x}\r\n",
+            payload.len()
+        ),
+    ] {
+        let mut raw = format!(
+            "=ybegin line=128 size={} name=release.nfo\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        encode_yenc_body(payload, 128, &mut raw);
+        raw.extend_from_slice(trailer.as_bytes());
+
+        let one_shot =
+            decode_yenc(&raw).expect("single-part =ybegin with =yend part=1 must succeed");
+        assert_eq!(one_shot.name, "release.nfo");
+        assert_eq!(one_shot.part, None);
+        assert_eq!(one_shot.total_parts, None);
+        assert_eq!(one_shot.offset, 0);
+        assert_eq!(one_shot.total_size, payload.len() as u64);
+        assert_eq!(one_shot.expected_len, payload.len() as u64);
+        assert_eq!(one_shot.data, payload);
+        assert_eq!(one_shot.actual_crc32, crc);
+        assert_eq!(one_shot.declared_part_crc32, Some(crc));
+        assert!(
+            one_shot.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            one_shot.warnings
+        );
+
+        for step in [1, 7, 32, raw.len()] {
+            let mut dec = YencStreamDecoder::new(payload.len());
+            for chunk in raw.chunks(step) {
+                dec.feed(chunk);
+            }
+            let streamed = dec
+                .finish()
+                .unwrap_or_else(|e| panic!("stream decode failed for step={step}: {e}"));
+            assert_eq!(streamed.name, one_shot.name);
+            assert_eq!(streamed.part, one_shot.part);
+            assert_eq!(streamed.total_parts, one_shot.total_parts);
+            assert_eq!(streamed.offset, 0);
+            assert_eq!(streamed.total_size, one_shot.total_size);
+            assert_eq!(streamed.expected_len, one_shot.expected_len);
+            assert_eq!(streamed.data, one_shot.data);
+            assert_eq!(streamed.actual_crc32, one_shot.actual_crc32);
+            assert_eq!(streamed.declared_part_crc32, one_shot.declared_part_crc32);
+            assert_eq!(streamed.declared_file_crc32, one_shot.declared_file_crc32);
+            assert_eq!(streamed.warnings, one_shot.warnings);
+        }
+    }
+
+    // Single-part `=ybegin` paired with `=yend part=2` (or higher) must still be rejected.
+    for bad_part in [2u32, 3] {
+        let mut bad_raw = format!(
+            "=ybegin line=128 size={} name=release.nfo\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        encode_yenc_body(payload, 128, &mut bad_raw);
+        bad_raw.extend_from_slice(
+            format!(
+                "=yend size={} part={bad_part} crc32={crc:08x}\r\n",
+                payload.len()
+            )
+            .as_bytes(),
+        );
+
+        let err =
+            decode_yenc(&bad_raw).expect_err("single-part =ybegin with =yend part>=2 must fail");
+        assert!(
+            matches!(err, NzbError::Integrity(ref m) if m.contains("=ybegin/=yend part mismatch")),
+            "expected =ybegin/=yend part mismatch, got {err:?}"
+        );
+
+        for step in [1, 11, bad_raw.len()] {
+            let mut dec = YencStreamDecoder::new(payload.len());
+            for chunk in bad_raw.chunks(step) {
+                dec.feed(chunk);
+            }
+            let serr = dec
+                .finish()
+                .expect_err("streaming single-part =ybegin with =yend part>=2 must fail");
+            assert!(
+                matches!(serr, NzbError::Integrity(ref m) if m.contains("=ybegin/=yend part mismatch")),
+                "expected =ybegin/=yend part mismatch for step={step}, got {serr:?}"
+            );
+        }
+    }
+}

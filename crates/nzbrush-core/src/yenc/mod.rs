@@ -131,7 +131,7 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencFrame> {
                 "yEnc part number mismatch: =ybegin part={bp} vs =yend part={ep}"
             )));
         }
-        (None, Some(_)) => {
+        (None, Some(ep)) if ep != 1 => {
             return Err(NzbError::Integrity("=ybegin/=yend part mismatch".into()));
         }
         _ => {}
@@ -1414,7 +1414,7 @@ impl YencStreamDecoder {
                     "yEnc part number mismatch: =ybegin part={bp} vs =yend part={ep}"
                 )));
             }
-            (None, Some(_)) => {
+            (None, Some(ep)) if ep != 1 => {
                 return Err(NzbError::Integrity("=ybegin/=yend part mismatch".into()));
             }
             _ => {}
