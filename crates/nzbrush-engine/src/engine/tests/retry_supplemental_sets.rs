@@ -1137,3 +1137,266 @@ async fn supplemental_retry_password_only_same_msgids_syncs_nzb_and_completes() 
     assert_eq!(read_published_single_file(&hist.storage, "mkv"), payload);
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn supplemental_retry_direct_posted_multifile_within_10pct_replaces_completed_v1_with_v2() {
+    // P2 regression: Direct-posted multi-file V1 (`movie.mkv` 65,536 B completes 100% +
+    // `sample.mkv` 4,096 B fails on seg 2 with 430, both without and with real V1 `release.par2`)
+    // retried with incompatible V2 (`movie.mkv` 64,000 B within <=10% + `sample.mkv` 4,096 B,
+    // distinct content and 0 shared Message-IDs, plus V2 `release.par2` when `with_par2 = true`).
+    // Retry must replace BOTH files in place, fetch V2 `movie.mkv` and V2 `sample.mkv`, and
+    // publish ONLY `movie.mkv` and `sample.mkv` matching V2 byte-for-byte.
+    for with_par2 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let v1_dir = tmp.path().join("v1");
+        let v2_dir = tmp.path().join("v2");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+
+        let v1_movie: Vec<u8> = (0..65_536usize)
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let v1_sample: Vec<u8> = (0..4_096usize)
+            .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+            .collect();
+        let v2_movie: Vec<u8> = (0..64_000usize)
+            .map(|i| ((i * 43 + 91) & 0xFF) as u8)
+            .collect();
+        let v2_sample: Vec<u8> = (0..4_096usize)
+            .map(|i| ((i * 53 + 23) & 0xFF) as u8)
+            .collect();
+        assert_ne!(v1_movie, v2_movie);
+        assert_ne!(v1_sample, v2_sample);
+
+        let v1_movie_c = split_chunks(&v1_movie, 2);
+        let v1_sample_c = split_chunks(&v1_sample, 2);
+        let v2_movie_c = split_chunks(&v2_movie, 2);
+        let v2_sample_c = split_chunks(&v2_sample, 2);
+
+        let mut articles = HashMap::new();
+        let now = jiff::Timestamp::now().as_second();
+
+        let mut orig_frags = format!(
+            "{}{}",
+            build_multipart_file_xml_fragment(
+                "movie.mkv",
+                now - 600,
+                &[
+                    ("v1-movie-1@p2multi.test", v1_movie_c[0]),
+                    ("v1-movie-2@p2multi.test", v1_movie_c[1]),
+                ],
+                &[],
+                &mut articles,
+            ),
+            build_multipart_file_xml_fragment(
+                "sample.mkv",
+                now - 600,
+                &[
+                    ("v1-sample-1@p2multi.test", v1_sample_c[0]),
+                    ("v1-sample-2@p2multi.test", v1_sample_c[1]),
+                ],
+                &[1], // seg 2 returns 430 -> Failed
+                &mut articles,
+            ),
+        );
+
+        let mut sup_frags = format!(
+            "{}{}",
+            build_multipart_file_xml_fragment(
+                "movie.mkv",
+                now - 120,
+                &[
+                    ("v2-movie-1@p2multi.test", v2_movie_c[0]),
+                    ("v2-movie-2@p2multi.test", v2_movie_c[1]),
+                ],
+                &[],
+                &mut articles,
+            ),
+            build_multipart_file_xml_fragment(
+                "sample.mkv",
+                now - 120,
+                &[
+                    ("v2-sample-1@p2multi.test", v2_sample_c[0]),
+                    ("v2-sample-2@p2multi.test", v2_sample_c[1]),
+                ],
+                &[],
+                &mut articles,
+            ),
+        );
+
+        if with_par2 {
+            let v1_m_path = v1_dir.join("movie.mkv");
+            let v1_s_path = v1_dir.join("sample.mkv");
+            std::fs::write(&v1_m_path, &v1_movie).unwrap();
+            std::fs::write(&v1_s_path, &v1_sample).unwrap();
+            // 1024-byte blocks => missing seg 2 of sample.mkv drops 2 slices > 1 recovery block.
+            let par2_v1 = create_par2_set(
+                &[v1_m_path, v1_s_path],
+                &v1_dir,
+                "release",
+                1_024,
+                &[(0, 1)],
+            )
+            .unwrap();
+            let p1_idx_name = par2_v1[0].file_name().unwrap().to_string_lossy().to_string();
+            let p1_vol_name = par2_v1[1].file_name().unwrap().to_string_lossy().to_string();
+            let p1_idx_bytes = std::fs::read(&par2_v1[0]).unwrap();
+            let p1_vol_bytes = std::fs::read(&par2_v1[1]).unwrap();
+            orig_frags.push_str(&build_multipart_file_xml_fragment(
+                &p1_idx_name,
+                now - 600,
+                &[("v1-par-idx@p2multi.test", &p1_idx_bytes)],
+                &[],
+                &mut articles,
+            ));
+            orig_frags.push_str(&build_multipart_file_xml_fragment(
+                &p1_vol_name,
+                now - 600,
+                &[("v1-par-vol@p2multi.test", &p1_vol_bytes)],
+                &[],
+                &mut articles,
+            ));
+
+            let v2_m_path = v2_dir.join("movie.mkv");
+            let v2_s_path = v2_dir.join("sample.mkv");
+            std::fs::write(&v2_m_path, &v2_movie).unwrap();
+            std::fs::write(&v2_s_path, &v2_sample).unwrap();
+            let par2_v2 = create_par2_set(
+                &[v2_m_path, v2_s_path],
+                &v2_dir,
+                "release",
+                1_024,
+                &[(0, 1)],
+            )
+            .unwrap();
+            let p2_idx_name = par2_v2[0].file_name().unwrap().to_string_lossy().to_string();
+            let p2_vol_name = par2_v2[1].file_name().unwrap().to_string_lossy().to_string();
+            let p2_idx_bytes = std::fs::read(&par2_v2[0]).unwrap();
+            let p2_vol_bytes = std::fs::read(&par2_v2[1]).unwrap();
+            sup_frags.push_str(&build_multipart_file_xml_fragment(
+                &p2_idx_name,
+                now - 120,
+                &[("v2-par-idx@p2multi.test", &p2_idx_bytes)],
+                &[],
+                &mut articles,
+            ));
+            sup_frags.push_str(&build_multipart_file_xml_fragment(
+                &p2_vol_name,
+                now - 120,
+                &[("v2-par-vol@p2multi.test", &p2_vol_bytes)],
+                &[],
+                &mut articles,
+            ));
+        }
+
+        let orig_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{orig_frags}</nzb>"
+        );
+        let sup_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{sup_frags}</nzb>"
+        );
+
+        let fetched_mids = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let (port, srv_handle) =
+            spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids)))
+                .await;
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.fail_hopeless_jobs = false;
+        cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
+        let engine = NzbEngine::new(cfg).unwrap();
+
+        let nzo_id = engine
+            .add_nzb_bytes(
+                "p2_direct_multi.nzb",
+                orig_xml.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+
+        tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+            .await
+            .expect("initial V1 attempt should finish")
+            .unwrap();
+        assert_eq!(
+            engine.get_history_item(&nzo_id).unwrap().unwrap().status,
+            "Failed",
+            "V1 must fail when sample.mkv seg 2 returns 430 (with_par2={with_par2})"
+        );
+        let v1_files = engine.store.get_job_files(&nzo_id).unwrap();
+        let v1_movie_rec = v1_files
+            .iter()
+            .find(|f| f.filename == "movie.mkv")
+            .expect("movie.mkv row");
+        assert!(
+            v1_movie_rec.completed,
+            "V1 movie.mkv must have completed 100% before retry (with_par2={with_par2})"
+        );
+
+        fetched_mids.lock().clear();
+
+        let new_id = engine
+            .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+            .unwrap()
+            .started()
+            .expect("supplemental V2 retry must start")
+            .to_string();
+
+        tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+            .await
+            .expect("retried V2 attempt should finish")
+            .unwrap();
+
+        let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+        assert_eq!(
+            hist.status, "Completed",
+            "V2 retry must complete (with_par2={with_par2}); fail_message={}",
+            hist.fail_message
+        );
+
+        let retry_fetches = fetched_mids.lock().clone();
+        for expected_mid in [
+            "<v2-movie-1@p2multi.test>",
+            "<v2-movie-2@p2multi.test>",
+            "<v2-sample-1@p2multi.test>",
+            "<v2-sample-2@p2multi.test>",
+        ] {
+            assert!(
+                retry_fetches.iter().any(|m| m == expected_mid),
+                "retry must fetch {expected_mid} (with_par2={with_par2}); got {retry_fetches:?}"
+            );
+        }
+        if with_par2 {
+            assert!(
+                retry_fetches.iter().any(|m| m == "<v2-par-idx@p2multi.test>"),
+                "retry must fetch V2 release.par2 index; got {retry_fetches:?}"
+            );
+        }
+        assert!(
+            !retry_fetches.iter().any(|m| m.starts_with("<v1-")),
+            "retry must not fetch any stale V1 article (with_par2={with_par2}): {retry_fetches:?}"
+        );
+
+        let published = read_published_files_map(&hist.storage);
+        let mut published_names: Vec<&str> = published.keys().map(String::as_str).collect();
+        published_names.sort_unstable();
+        assert_eq!(
+            published_names,
+            vec!["movie.mkv", "sample.mkv"],
+            "published dir must contain ONLY movie.mkv and sample.mkv (no .1.mkv, with_par2={with_par2})"
+        );
+        assert_eq!(
+            published.get("movie.mkv").map(Vec::as_slice),
+            Some(v2_movie.as_slice()),
+            "published movie.mkv must match V2 byte-for-byte (with_par2={with_par2})"
+        );
+        assert_eq!(
+            published.get("sample.mkv").map(Vec::as_slice),
+            Some(v2_sample.as_slice()),
+            "published sample.mkv must match V2 byte-for-byte (with_par2={with_par2})"
+        );
+        srv_handle.abort();
+    }
+}

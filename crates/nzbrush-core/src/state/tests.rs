@@ -1475,8 +1475,8 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
     // Supplemental NZB:
     // - `same.bin`: shares verified `<s1@ex>` & `s3@ex`, replaces missing seg 2 with `s2-fill@ex`,
     //   and provides a newer `post_date` + additional group.
-    // - `done.bin`: unrelated Message-ID against already-complete verified `done.bin` -> Case 1
-    //   allocates `done.1.bin` without touching `done.bin`.
+    // - `done.bin`: unrelated Message-ID against already-complete verified non-PAR2 `done.bin` ->
+    //   Case 3 replaces `done.bin` in place without creating a duplicate `done.1.bin`.
     let sup = crate::nzb::NzbDocument {
         meta: Default::default(),
         files: vec![
@@ -1521,8 +1521,8 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
     };
 
     let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
-    assert_eq!(added, 2); // seg 2 of same.bin + seg 1 of done.1.bin
-    assert!(replaced.is_empty());
+    assert_eq!(added, 2); // seg 2 of same.bin + seg 1 of done.bin
+    assert_eq!(replaced, vec!["done.bin".to_string()]);
 
     let same_segs = store.get_file_segments(&job.nzo_id, 0).unwrap();
     assert_eq!(same_segs[0].state, SegmentState::Verified);
@@ -1534,7 +1534,7 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
     assert_eq!(same_segs[2].message_id, "s3@ex");
 
     let files = store.get_job_files(&job.nzo_id).unwrap();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 2);
     assert_eq!(files[0].filename, "same.bin");
     assert_eq!(files[0].post_date, 1_760_000_000);
     assert_eq!(
@@ -1542,12 +1542,15 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
         vec!["alt.binaries.a".to_string(), "alt.binaries.b".to_string()]
     );
     assert_eq!(files[1].filename, "done.bin");
-    assert!(files[1].completed);
-    assert_eq!(files[2].filename, "done.1.bin");
+    assert!(!files[1].completed);
+    let done_segs = store.get_file_segments(&job.nzo_id, 1).unwrap();
+    assert_eq!(done_segs.len(), 1);
+    assert_eq!(done_segs[0].state, SegmentState::Pending);
+    assert_eq!(done_segs[0].message_id, "d-other@ex");
 
     let updated_job = store.get_job(&job.nzo_id).unwrap().unwrap();
-    assert_eq!(updated_job.bytes_downloaded, 340); // 120 + 120 + 100
-    assert_eq!(updated_job.post_date, Some(1_700_000_000)); // min(1_760_000_000, 1_700_000_000)
+    assert_eq!(updated_job.bytes_downloaded, 240); // 120 + 120 from verified segs of same.bin
+    assert_eq!(updated_job.post_date, Some(1_760_000_000));
 }
 
 #[test]
@@ -1570,108 +1573,155 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
             .collect(),
     };
 
-    let orig = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
-            make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
-            make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
-        ],
-        content_hash: "h_p301_orig".into(),
-    };
-    let job = JobRecord {
-        nzo_id: "nzo_p301_multifile".into(),
-        name: "MultiFileRetry".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
-        fail_message: "Missing segment 2 in ep2.mkv".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_p301_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_p301"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
-        bytes_total: 768,
-        bytes_downloaded: 600,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
-    };
-    store.insert_job(&job, &orig).unwrap();
+    let setup_multifile_job = |nzo_id: &str, work_name: &str| {
+        let orig = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
+                make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
+            ],
+            content_hash: format!("h_{nzo_id}_orig"),
+        };
+        let job = JobRecord {
+            nzo_id: nzo_id.into(),
+            name: "MultiFileRetry".into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: "orig.nzb".into(),
+                original_filename: Some("orig.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Unpack,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Failed,
+            paused: false,
+            fail_message: "Missing segment 2 in ep2.mkv".into(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("h_{nzo_id}_orig"),
+            failure_url: None,
+            work_dir: dir.path().join(work_name),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_650_000_100,
+            completed_at: Some(1_650_000_200),
+            bytes_total: 768,
+            bytes_downloaded: 600,
+            post_date: Some(1_650_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &orig).unwrap();
 
-    // `ep1.mkv`: all 3 segments verified and file completed.
-    for n in 1..=3u32 {
+        // `ep1.mkv`: all 3 segments verified and file completed.
+        for n in 1..=3u32 {
+            store
+                .mark_segment_verified(nzo_id, 0, n, u64::from(n - 1) * 120, 120, n)
+                .unwrap();
+        }
         store
-            .mark_segment_verified(&job.nzo_id, 0, n, u64::from(n - 1) * 120, 120, n)
+            .update_job_file_meta(nzo_id, 0, Some(360), Some(0x1234_5678), true)
             .unwrap();
-    }
-    store
-        .update_job_file_meta(&job.nzo_id, 0, Some(360), Some(0x1234_5678), true)
-        .unwrap();
 
-    // `ep2.mkv`: seg 1 & 3 verified, seg 2 missing, file incomplete.
-    store
-        .mark_segment_verified(&job.nzo_id, 1, 1, 0, 120, 11)
-        .unwrap();
-    store
-        .mark_segment_verified(&job.nzo_id, 1, 3, 240, 120, 13)
-        .unwrap();
-    store
-        .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 2)])
-        .unwrap();
-
-    // Supplemental NZB from a different source (different Message-IDs, slight yEnc size variance)
-    // containing the full pack (`ep1.mkv` + `ep2.mkv`).
-    let sup = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
-            make_file("ep1.mkv", "sup-ep1", 132, 1_750_000_000),
-            make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
-        ],
-        content_hash: "h_p301_sup".into(),
+        // `ep2.mkv`: seg 1 & 3 verified, seg 2 missing, file incomplete.
+        store.mark_segment_verified(nzo_id, 1, 1, 0, 120, 11).unwrap();
+        store.mark_segment_verified(nzo_id, 1, 3, 240, 120, 13).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
+            .unwrap();
     };
 
-    let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
-    assert_eq!(added, 3, "only ep2.mkv's 3 segments should be queued");
-    assert_eq!(replaced, vec!["ep2.mkv".to_string()]);
+    // Case A: Different-source full pack (0 shared Message-IDs, even with <= 10% size variance
+    // 132 vs 128) must replace BOTH `ep1.mkv` and `ep2.mkv` in place with no `.1.mkv`.
+    {
+        let nzo_id = "nzo_p301_diff_source";
+        setup_multifile_job(nzo_id, "work_p301_diff");
 
-    let files = store.get_job_files(&job.nzo_id).unwrap();
-    let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
-    assert!(files[0].completed, "ep1.mkv must stay completed");
-    assert!(!files[1].completed, "ep2.mkv must be reset to incomplete");
+        let sup_diff = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("ep1.mkv", "sup-ep1", 132, 1_750_000_000),
+                make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
+            ],
+            content_hash: "h_p301_sup_diff".into(),
+        };
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_diff).unwrap();
+        assert_eq!(added, 6, "both incompatible files must be replaced in place");
+        assert_eq!(
+            replaced,
+            vec!["ep1.mkv".to_string(), "ep2.mkv".to_string()]
+        );
 
-    let ep1_segs = store.get_file_segments(&job.nzo_id, 0).unwrap();
-    assert_eq!(ep1_segs.len(), 3);
-    assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Verified));
-    assert_eq!(ep1_segs[0].message_id, "orig-ep1-1@ex");
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
+        assert!(!files[0].completed, "ep1.mkv must be reset to incomplete");
+        assert!(!files[1].completed, "ep2.mkv must be reset to incomplete");
 
-    let ep2_segs = store.get_file_segments(&job.nzo_id, 1).unwrap();
-    assert_eq!(ep2_segs.len(), 3);
-    assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
-    assert_eq!(ep2_segs[0].message_id, "sup-ep2-1@ex");
-    assert_eq!(ep2_segs[1].message_id, "sup-ep2-2@ex");
-    assert_eq!(ep2_segs[2].message_id, "sup-ep2-3@ex");
+        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(ep1_segs.len(), 3);
+        assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Pending));
+        assert_eq!(ep1_segs[0].message_id, "sup-ep1-1@ex");
+        assert_eq!(ep1_segs[1].message_id, "sup-ep1-2@ex");
+        assert_eq!(ep1_segs[2].message_id, "sup-ep1-3@ex");
 
-    let updated = store.get_job(&job.nzo_id).unwrap().unwrap();
-    assert_eq!(updated.bytes_downloaded, 360);
+        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
+        assert_eq!(ep2_segs.len(), 3);
+        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
+        assert_eq!(ep2_segs[0].message_id, "sup-ep2-1@ex");
+        assert_eq!(ep2_segs[1].message_id, "sup-ep2-2@ex");
+        assert_eq!(ep2_segs[2].message_id, "sup-ep2-3@ex");
+
+        let updated = store.get_job(nzo_id).unwrap().unwrap();
+        assert_eq!(updated.bytes_downloaded, 0);
+    }
+
+    // Case B: Same-source `ep1.mkv` (shared `orig-ep1-*` Message-IDs) + different-source `ep2.mkv`
+    // reuses already-completed `ep1.mkv` and replaces only `ep2.mkv`.
+    {
+        let nzo_id = "nzo_p301_same_source";
+        setup_multifile_job(nzo_id, "work_p301_same");
+
+        let sup_same = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("ep1.mkv", "orig-ep1", 128, 1_750_000_000),
+                make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
+            ],
+            content_hash: "h_p301_sup_same".into(),
+        };
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_same).unwrap();
+        assert_eq!(added, 3, "only ep2.mkv's 3 segments should be queued");
+        assert_eq!(replaced, vec!["ep2.mkv".to_string()]);
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
+        assert!(files[0].completed, "ep1.mkv must stay completed");
+        assert!(!files[1].completed, "ep2.mkv must be reset to incomplete");
+
+        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(ep1_segs.len(), 3);
+        assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Verified));
+        assert_eq!(ep1_segs[0].message_id, "orig-ep1-1@ex");
+
+        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
+        assert_eq!(ep2_segs.len(), 3);
+        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
+        assert_eq!(ep2_segs[0].message_id, "sup-ep2-1@ex");
+        assert_eq!(ep2_segs[1].message_id, "sup-ep2-2@ex");
+        assert_eq!(ep2_segs[2].message_id, "sup-ep2-3@ex");
+
+        let updated = store.get_job(nzo_id).unwrap().unwrap();
+        assert_eq!(updated.bytes_downloaded, 360);
+    }
 }
 
 #[test]
@@ -1694,82 +1744,136 @@ fn merge_retry_nzb_allocates_replacement_when_all_files_already_verified() {
             .collect(),
     };
 
-    let orig = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
-            make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
-            make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
-        ],
-        content_hash: "h_pp_orig".into(),
-    };
-    let job = JobRecord {
-        nzo_id: "nzo_p301_postproc_fail".into(),
-        name: "PostProcFailRetry".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
-        fail_message: "PAR2 verification failed".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_pp_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_pp_fail"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
-        bytes_total: 512,
-        bytes_downloaded: 480,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
-    };
-    store.insert_job(&job, &orig).unwrap();
-
-    // ALL files are already completed and verified (simulating a post-processing failure).
-    for fidx in 0..2usize {
-        for n in 1..=2u32 {
+    let make_pp_job = |nzo_id: &str, work_name: &str, files: Vec<crate::nzb::NzbFile>| {
+        let orig = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files,
+            content_hash: format!("h_{nzo_id}_orig"),
+        };
+        let file_count = orig.files.len();
+        let job = JobRecord {
+            nzo_id: nzo_id.into(),
+            name: "PostProcFailRetry".into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: "orig.nzb".into(),
+                original_filename: Some("orig.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Unpack,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Failed,
+            paused: false,
+            fail_message: "PAR2 verification failed".into(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("h_{nzo_id}_orig"),
+            failure_url: None,
+            work_dir: dir.path().join(work_name),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_650_000_100,
+            completed_at: Some(1_650_000_200),
+            bytes_total: (file_count as u64) * 256,
+            bytes_downloaded: (file_count as u64) * 240,
+            post_date: Some(1_650_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &orig).unwrap();
+        for fidx in 0..file_count {
+            for n in 1..=2u32 {
+                store
+                    .mark_segment_verified(nzo_id, fidx, n, u64::from(n - 1) * 120, 120, n)
+                    .unwrap();
+            }
             store
-                .mark_segment_verified(&job.nzo_id, fidx, n, u64::from(n - 1) * 120, 120, n)
+                .update_job_file_meta(nzo_id, fidx, Some(240), None, true)
                 .unwrap();
         }
-        store
-            .update_job_file_meta(&job.nzo_id, fidx, Some(240), None, true)
-            .unwrap();
-    }
-
-    let sup = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![make_file("ep1.mkv", "clean-ep1", 128, 1_750_000_000)],
-        content_hash: "h_pp_sup".into(),
     };
 
-    let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
-    assert_eq!(added, 2);
-    assert!(replaced.is_empty());
+    // Case A: Incompatible non-PAR2 `ep1.mkv` on a postproc-failed job replaces `ep1.mkv` in place
+    // without duplicating `ep1.1.mkv`, while untouched `ep2.mkv` remains completed.
+    {
+        let nzo_id = "nzo_p301_postproc_fail";
+        make_pp_job(
+            nzo_id,
+            "work_pp_fail",
+            vec![
+                make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
+                make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
+            ],
+        );
 
-    let files = store.get_job_files(&job.nzo_id).unwrap();
-    let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(names, vec!["ep1.mkv", "ep2.mkv", "ep1.1.mkv"]);
-    assert!(files[0].completed);
-    assert!(files[1].completed);
-    assert!(!files[2].completed);
-    let alt_segs = store.get_file_segments(&job.nzo_id, 2).unwrap();
-    assert_eq!(alt_segs.len(), 2);
-    assert_eq!(alt_segs[0].message_id, "clean-ep1-1@ex");
-    assert!(alt_segs.iter().all(|s| s.state == SegmentState::Pending));
+        let sup = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file("ep1.mkv", "clean-ep1", 128, 1_750_000_000)],
+            content_hash: "h_pp_sup".into(),
+        };
+
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(replaced, vec!["ep1.mkv".to_string()]);
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
+        assert!(!files[0].completed, "ep1.mkv must be replaced in place");
+        assert!(files[1].completed, "untouched ep2.mkv must stay completed");
+        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(ep1_segs.len(), 2);
+        assert_eq!(ep1_segs[0].message_id, "clean-ep1-1@ex");
+        assert_eq!(ep1_segs[1].message_id, "clean-ep1-2@ex");
+        assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Pending));
+        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
+        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Verified));
+    }
+
+    // Case B: Incompatible already-verified PAR2 file (`extra.par2`, when no protected non-PAR2
+    // file was replaced) preserves `extra.par2` and allocates `extra.1.par2` (Case 1).
+    {
+        let nzo_id = "nzo_p301_postproc_par2";
+        make_pp_job(
+            nzo_id,
+            "work_pp_par2",
+            vec![
+                make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
+                make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
+                make_file("extra.par2", "orig-par", 128, 1_650_000_000),
+            ],
+        );
+
+        let sup_par2 = crate::nzb::NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file("extra.par2", "clean-par", 128, 1_750_000_000)],
+            content_hash: "h_pp_par2_sup".into(),
+        };
+
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_par2).unwrap();
+        assert_eq!(added, 2);
+        assert!(replaced.is_empty());
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv", "extra.par2", "extra.1.par2"]);
+        assert!(files[0].completed);
+        assert!(files[1].completed);
+        assert!(files[2].completed, "existing verified extra.par2 must not be clobbered");
+        assert!(!files[3].completed, "extra.1.par2 must be queued as pending");
+        let orig_par_segs = store.get_file_segments(nzo_id, 2).unwrap();
+        assert!(orig_par_segs.iter().all(|s| s.state == SegmentState::Verified));
+        assert_eq!(orig_par_segs[0].message_id, "orig-par-1@ex");
+        let alt_par_segs = store.get_file_segments(nzo_id, 3).unwrap();
+        assert_eq!(alt_par_segs.len(), 2);
+        assert_eq!(alt_par_segs[0].message_id, "clean-par-1@ex");
+        assert!(alt_par_segs.iter().all(|s| s.state == SegmentState::Pending));
+    }
 }

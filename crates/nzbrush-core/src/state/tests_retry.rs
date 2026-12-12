@@ -1563,3 +1563,199 @@ fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overw
         "incoming retry_password extra must append without overwriting existing retry_password"
     );
 }
+
+#[test]
+fn p2_direct_posted_multifile_within_10pct_replaces_completed_file_and_evicts_par2() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let make_sized_file = |filename: &str, prefix: &str, seg_bytes: &[u64], date: i64| NzbFile {
+        poster: "p@ex".into(),
+        date,
+        subject: format!("\"{filename}\" yEnc (1/{})", seg_bytes.len()),
+        filename: filename.into(),
+        groups: vec!["alt.binaries.test".into()],
+        segments: seg_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &bytes)| NzbSegment {
+                number: (i + 1) as u32,
+                bytes,
+                message_id: format!("{prefix}-{}@ex", i + 1),
+            })
+            .collect(),
+    };
+
+    // Subcase 1: Direct-posted multi-file without PAR2.
+    // V1 `movie.mkv` (65,536 B, completed) + `sample.mkv` (4,096 B, incomplete) retried with
+    // incompatible V2 `movie.mkv` (64,000 B, within 10%) + `sample.mkv` (4,096 B).
+    {
+        let nzo_id = "nzo_p2_direct_no_par2";
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v1-mkv", &[32_768, 32_768], 1_650_000_000),
+                make_sized_file("sample.mkv", "v1-smp", &[2_048, 2_048], 1_650_000_000),
+            ],
+            content_hash: "h_p2_1_orig".into(),
+        };
+        let job = make_job(nzo_id, dir.path().join("w_p2_1"), "h_p2_1_orig", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        mark_file_completed(&store, nzo_id, 0);
+        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v2-mkv", &[32_000, 32_000], 1_750_000_000),
+                make_sized_file("sample.mkv", "v2-smp", &[2_048, 2_048], 1_750_000_000),
+            ],
+            content_hash: "h_p2_1_sup".into(),
+        };
+        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, 4);
+        replaced.sort();
+        assert_eq!(replaced, vec!["movie.mkv", "sample.mkv"]);
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["movie.mkv", "sample.mkv"]);
+        assert!(files.iter().all(|f| !f.completed));
+        let mkv_segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(mkv_segs[0].message_id, "v2-mkv-1@ex");
+        assert_eq!(mkv_segs[1].message_id, "v2-mkv-2@ex");
+        assert!(mkv_segs.iter().all(|s| s.state == SegmentState::Pending));
+        let smp_segs = store.get_file_segments(nzo_id, 1).unwrap();
+        assert_eq!(smp_segs[0].message_id, "v2-smp-1@ex");
+        assert_eq!(smp_segs[1].message_id, "v2-smp-2@ex");
+        assert!(smp_segs.iter().all(|s| s.state == SegmentState::Pending));
+        assert_eq!(store.get_job(nzo_id).unwrap().unwrap().bytes_downloaded, 0);
+    }
+
+    // Subcase 2: Direct-posted multi-file with stem-matched V1 `movie.par2` retried WITHOUT PAR2.
+    {
+        let nzo_id = "nzo_p2_direct_movie_par2";
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v1m-mkv", &[32_768, 32_768], 1_650_000_000),
+                make_sized_file("sample.mkv", "v1m-smp", &[2_048, 2_048], 1_650_000_000),
+                make_file("movie.par2", "v1m-par", 1, 1_650_000_000),
+                make_file("movie.vol00+02.par2", "v1m-vol", 1, 1_650_000_000),
+            ],
+            content_hash: "h_p2_2_orig".into(),
+        };
+        let job = make_job(nzo_id, dir.path().join("w_p2_2"), "h_p2_2_orig", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        mark_file_completed(&store, nzo_id, 0);
+        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_file_completed(&store, nzo_id, 2);
+        mark_file_completed(&store, nzo_id, 3);
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v2m-mkv", &[32_000, 32_000], 1_750_000_000),
+                make_sized_file("sample.mkv", "v2m-smp", &[2_048, 2_048], 1_750_000_000),
+            ],
+            content_hash: "h_p2_2_sup".into(),
+        };
+        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, 4);
+        replaced.sort();
+        assert_eq!(
+            replaced,
+            vec!["movie.mkv", "movie.par2", "movie.vol00+02.par2", "sample.mkv"]
+        );
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["movie.mkv", "sample.mkv"]);
+        assert!(files.iter().all(|f| !f.completed));
+        assert_eq!(store.get_job(nzo_id).unwrap().unwrap().bytes_downloaded, 0);
+    }
+
+    // Subcase 3: Direct-posted multi-file with independently named on-disk `release.par2`
+    // protecting V1 `movie.mkv` (65,536 B, completed) + `sample.mkv` (4,096 B, incomplete),
+    // retried with V2 `movie.mkv` (64,000 B, within 10%) + `sample.mkv` + V2 `release.par2`.
+    {
+        let nzo_id = "nzo_p2_direct_release_par2";
+        let work_dir = dir.path().join("w_p2_3");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mkv_path = work_dir.join("movie.mkv");
+        let smp_path = work_dir.join("sample.mkv");
+        std::fs::write(&mkv_path, vec![0x31u8; 65_536]).unwrap();
+        std::fs::write(&smp_path, vec![0x41u8; 4_096]).unwrap();
+        let par2_paths = crate::par2::create_par2_set(
+            &[mkv_path, smp_path],
+            &work_dir,
+            "release",
+            1_024,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let idx_name = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
+        let vol_name = par2_paths[1].file_name().unwrap().to_string_lossy().to_string();
+
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v1r-mkv", &[32_768, 32_768], 1_650_000_000),
+                make_sized_file("sample.mkv", "v1r-smp", &[2_048, 2_048], 1_650_000_000),
+                make_file(&idx_name, "v1r-par", 1, 1_650_000_000),
+                make_file(&vol_name, "v1r-vol", 1, 1_650_000_000),
+            ],
+            content_hash: "h_p2_3_orig".into(),
+        };
+        let job = make_job(nzo_id, work_dir, "h_p2_3_orig", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        mark_file_completed(&store, nzo_id, 0);
+        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_file_completed(&store, nzo_id, 2);
+        mark_file_completed(&store, nzo_id, 3);
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_sized_file("movie.mkv", "v2r-mkv", &[32_000, 32_000], 1_750_000_000),
+                make_sized_file("sample.mkv", "v2r-smp", &[2_048, 2_048], 1_750_000_000),
+                make_file(&idx_name, "v2r-par", 1, 1_750_000_000),
+            ],
+            content_hash: "h_p2_3_sup".into(),
+        };
+        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, 5);
+        replaced.sort();
+        let mut expected_replaced = vec![
+            "movie.mkv".to_string(),
+            "sample.mkv".to_string(),
+            idx_name.clone(),
+            vol_name,
+        ];
+        expected_replaced.sort();
+        assert_eq!(replaced, expected_replaced);
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["movie.mkv", "sample.mkv", idx_name.as_str()]);
+        assert!(files.iter().all(|f| !f.completed));
+        for f in &files {
+            let segs = store.get_file_segments(nzo_id, f.file_index).unwrap();
+            assert!(
+                segs.iter()
+                    .all(|s| s.state == SegmentState::Pending && s.message_id.starts_with("v2r-")),
+                "file {} should contain only pending V2 segments: {segs:?}",
+                f.filename
+            );
+        }
+        assert_eq!(store.get_job(nzo_id).unwrap().unwrap().bytes_downloaded, 0);
+    }
+}

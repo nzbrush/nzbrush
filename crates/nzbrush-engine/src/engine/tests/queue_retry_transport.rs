@@ -1683,9 +1683,9 @@ pub(super) fn build_multipart_file_xml_fragment(
 async fn supplemental_retry_multifile_reuses_completed_file_without_redownloading_or_duplicating() {
     // Codex P3-01: original multi-file NZB has `ep1.mkv` (3 segs, succeeds) and `ep2.mkv`
     // (3 segs, seg 2 returns 430 -> job fails). Retrying with a full-pack supplemental NZB
-    // containing both `ep1.mkv` and `ep2.mkv` under different Message-IDs must reuse already-
-    // complete `ep1.mkv`, fetch ONLY the 3 segments of `ep2.mkv`, and publish ONLY 2 files
-    // (`ep1.mkv`, `ep2.mkv`, NO `ep1.1.mkv`).
+    // where `ep1.mkv` shares its Message-IDs (same Usenet source) and `ep2.mkv` has replacement
+    // Message-IDs must reuse already-complete `ep1.mkv`, fetch ONLY the 3 segments of `ep2.mkv`,
+    // and publish ONLY 2 files (`ep1.mkv`, `ep2.mkv`, NO `ep1.1.mkv`).
     let tmp = tempfile::tempdir().unwrap();
     let mut articles = HashMap::new();
     let now = jiff::Timestamp::now().as_second();
@@ -1727,9 +1727,9 @@ async fn supplemental_retry_multifile_reuses_completed_file_without_redownloadin
             "ep1.mkv",
             now - 120,
             &[
-                ("sup-ep1-1@p301.test", &ep1_chunks[0]),
-                ("sup-ep1-2@p301.test", &ep1_chunks[1]),
-                ("sup-ep1-3@p301.test", &ep1_chunks[2]),
+                ("orig-ep1-1@p301.test", &ep1_chunks[0]),
+                ("orig-ep1-2@p301.test", &ep1_chunks[1]),
+                ("orig-ep1-3@p301.test", &ep1_chunks[2]),
             ],
             &[],
             &mut articles,
@@ -1751,7 +1751,8 @@ async fn supplemental_retry_multifile_reuses_completed_file_without_redownloadin
     let (port, srv_handle) =
         spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
     let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    cfg.fail_hopeless_jobs = false;
+    cfg.servers = vec![make_sim_server("primary", port, 0, 1)];
     let engine = NzbEngine::new(cfg).unwrap();
 
     let nzo_id = engine

@@ -11,7 +11,7 @@ use super::sql::{
     normalized_filename_key, nzb_file_message_id_set, pending_segment_infos,
     persist_job_file_order, query_rows, refresh_file_metadata_in_tx, row_to_fetching_job,
     row_to_job, row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices,
-    should_skip_verified_retry_file, upsert_file_segments, ExistingSegmentInfo, JOB_SELECT_COLS,
+    upsert_file_segments, ExistingSegmentInfo, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
@@ -1172,13 +1172,6 @@ impl StateStore {
                 .or_default()
                 .push(seg_info);
         }
-        let job_has_incomplete_files = existing_files.iter().any(|f| {
-            !f.deleted
-                && (!f.completed
-                    || existing_segs_by_fidx.get(&f.file_index).is_none_or(|s| {
-                        s.is_empty() || s.iter().any(|seg| seg.state != SegmentState::Verified)
-                    }))
-        });
 
         let eviction_plan = plan_archive_group_evictions(
             disk_ctx,
@@ -1266,13 +1259,6 @@ impl StateStore {
                     .or_default()
                     .push(entry_idx);
             }
-        }
-        let mut new_nzb_name_counts: HashMap<String, usize> =
-            HashMap::with_capacity(kept_new_indices.len());
-        for &idx in &kept_new_indices {
-            *new_nzb_name_counts
-                .entry(normalized_filename_key(&new_nzb.files[idx].filename))
-                .or_insert(0) += 1;
         }
         let mut next_fidx = existing_files_by_fidx
             .keys()
@@ -1407,11 +1393,6 @@ impl StateStore {
                             .as_ref()
                             .is_some_and(|f| disk_ctx.is_par2(f));
                         let is_par2 = existing_was_par2 || file.is_par2();
-                        let is_archive_member = is_par2
-                            || is_archive_or_split_member_filename(&file.filename)
-                            || existing_file
-                                .as_ref()
-                                .is_some_and(|f| is_archive_or_split_member_filename(&f.filename));
                         let same_source_ok =
                             !is_deleted && is_same_source_compatible(existing_segs, file);
 
@@ -1462,26 +1443,16 @@ impl StateStore {
                                 }
                             }
                             continue;
-                        } else if is_deleted
-                            || (is_complete_verified
-                                && !(job_has_incomplete_files && is_archive_member && !is_par2))
-                        {
-                            // Case 1: Skip already-complete verified standalone non-archive file when
-                            // the job failed due to incomplete sibling files and size is plausible.
-                            if !is_deleted
-                                && all_existing_verified
-                                && job_has_incomplete_files
-                                && !is_archive_member
-                                && existing_file.as_ref().is_some_and(|ef| {
-                                    should_skip_verified_retry_file(ef, file, &new_nzb_name_counts)
-                                })
-                            {
-                                continue;
-                            }
-                            // Otherwise fall through to allocate a fresh file_index.
+                        } else if is_deleted || (is_complete_verified && is_par2) {
+                            // Case 1: Deleted file, or an already-complete verified PAR2 file
+                            // that survived Pass-1 stale-PAR2 eviction — preserve it and fall
+                            // through to allocate a fresh file_index.
                         } else {
-                            // Case 3: Incompatible replacement of an incomplete existing file, or of a
-                            // completed archive/split volume member during a download-failed retry.
+                            // Case 3: Incompatible replacement of any non-deleted non-PAR2 file
+                            // (incomplete or already completed) or incomplete PAR2 file — cleanly
+                            // replace segments and metadata in place, mark the stale file for
+                            // on-disk deletion, and record replaced non-PAR2 names/stems so
+                            // decoupled PAR2 eviction drops any stale PAR2 before Pass 2.
                             let fidx_i64 = existing_fidx as i64;
                             let old_fname = existing_file
                                 .as_ref()
@@ -1588,7 +1559,7 @@ impl StateStore {
                         }
                     }
 
-                    // New file (or Case 1 fresh allocation for deleted / already-verified file).
+                    // New file (or Case 1 fresh allocation for deleted / already-verified PAR2 file).
                     let final_name = deduplicate_job_filename(&candidate_name, &mut used_lower);
                     let new_fidx = next_fidx;
                     next_fidx += 1;
@@ -1712,14 +1683,15 @@ impl StateStore {
 
     /// Merge missing files/segments from a supplemental NZB into an existing retryable job.
     /// Already-verified segments from the same Usenet source are preserved untouched;
-    /// incompatible replacements cleanly replace incomplete files in place.
+    /// incompatible replacements cleanly replace non-deleted non-PAR2 files (incomplete or
+    /// already completed) and incomplete PAR2 files in place.
     pub fn merge_retry_nzb(&self, nzo_id: &str, new_nzb: &NzbDocument) -> Result<usize> {
         self.merge_retry_nzb_detailed(nzo_id, new_nzb)
             .map(|(added, _)| added)
     }
 
-    /// Like [`Self::merge_retry_nzb`], also returning the filenames of incomplete files whose
-    /// segments were incompatibly replaced in place so the caller can remove stale partial files.
+    /// Like [`Self::merge_retry_nzb`], also returning the filenames of files whose segments
+    /// were incompatibly replaced or evicted so the caller can remove stale on-disk files.
     pub fn merge_retry_nzb_detailed(
         &self,
         nzo_id: &str,

@@ -450,27 +450,6 @@ pub(super) fn is_archive_or_split_member_filename(filename: &str) -> bool {
         && bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
-pub(super) fn should_skip_verified_retry_file(
-    ef: &JobFileRecord,
-    file: &NzbFile,
-    new_nzb_name_counts: &HashMap<String, usize>,
-) -> bool {
-    let new_decl = file.declared_bytes();
-    let ref_bytes = ef.declared_bytes.max(ef.actual_total_size.unwrap_or(0));
-    ef.completed
-        && new_nzb_name_counts
-            .get(&normalized_filename_key(&file.filename))
-            .copied()
-            .unwrap_or(0)
-            == 1
-        && new_decl > 0
-        && ref_bytes > 0
-        && new_decl
-            .abs_diff(ref_bytes)
-            .checked_mul(10)
-            .is_some_and(|d| d <= ref_bytes.max(new_decl))
-}
-
 use crate::par2::split_dedup_stem_and_suffix;
 
 /// Deterministically deduplicate a job filename against `used_lower` (case-insensitive and
