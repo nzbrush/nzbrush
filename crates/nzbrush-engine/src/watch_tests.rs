@@ -804,21 +804,31 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         }
     }
 
-    // st_dev change with NOT_MOUNTED across repeated ticks + failed load recovery (P3-1):
+    // st_dev change to parent FS with NOT_MOUNTED and stray local .nzb across repeated ticks +
+    // failed load recovery (P3-1) + P2-1 remount on new st_dev != parent_dev:
+    let parent_dev = 100u64;
+    let mounted_dev = 200u64;
+    let remounted_dev = 300u64;
     let not_mounted = watch_dir.join("NOT_MOUNTED");
     std::fs::write(&not_mounted, b"unmounted").unwrap();
-    let cur_dev = WatchScanner::watch_dir_dev(&watch_dir).expect("unix st_dev");
-    let mounted_dev = cur_dev.wrapping_add(1);
     *direct.hydrated_dir.lock() = Some(HydratedWatchDir {
         dir: watch_dir.clone(),
         dev: Some(mounted_dev),
         loaded: true,
         failed: false,
     });
-    // P3-1: SQLite error on st_dev change must defer scan without overwriting dev or re-ingesting.
-    direct.ensure_hydrated(&watch_dir, || Err(nzbrush_core::error::NzbError::Database("busy".into())));
-    assert!(direct.discover_candidates(&watch_dir, false).unwrap().0.is_empty());
-    assert_eq!(direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(mounted_dev));
+    // Simulate unmount back onto parent filesystem (cur_dev == parent_dev != mounted_dev).
+    *direct.dev_override.lock() = Some((Some(parent_dev), Some(parent_dev)));
+    // P3-1: SQLite error on st_dev change must defer scan without overwriting dev or re-ingesting,
+    // and deduplicate consecutive error warnings.
+    for _ in 0..2 {
+        direct.ensure_hydrated(&watch_dir, || {
+            Err(nzbrush_core::error::NzbError::Database("busy".into()))
+        });
+        assert!(*direct.hydrate_error_warned.lock());
+        assert!(direct.discover_candidates(&watch_dir, false).unwrap().0.is_empty());
+        assert_eq!(direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(mounted_dev));
+    }
     for tick in 1..=2 {
         let mut loads = 0usize;
         direct.ensure_hydrated(&watch_dir, || {
@@ -826,21 +836,61 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
             Ok(persisted_before.clone())
         });
         assert_eq!(loads, 1, "tick {tick}: must reload after failed/unmounted tick");
+        assert!(!*direct.hydrate_error_warned.lock());
         let (r, s) = direct.discover_candidates(&watch_dir, true).unwrap();
         assert!(r.is_empty() && s.is_empty());
         assert!(direct.take_pruned_paths().is_empty(), "tick {tick}: NOT_MOUNTED must not prune");
+        assert_eq!(
+            direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+            Some(mounted_dev),
+            "tick {tick}: mounted st_dev baseline must stay intact while unmounted"
+        );
     }
+    // Stray .nzb written into bare unmounted mountpoint (cur_dev == parent_dev != mounted_dev):
+    // must STILL protect mounted-side persisted rows and not overwrite mounted_dev!
+    let stray_nzb = watch_dir.join("stray_local.nzb");
+    std::fs::write(&stray_nzb, b"<nzb/>").unwrap();
+    for tick in 1..=2 {
+        direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+        let (r_stray, s_stray) = direct.discover_candidates(&watch_dir, false).unwrap();
+        assert!(
+            r_stray.is_empty() && s_stray.is_empty(),
+            "tick {tick}: stray .nzb on unmounted parent FS must not bypass mountpoint guard"
+        );
+        assert!(
+            direct.take_pruned_paths().is_empty(),
+            "tick {tick}: stray .nzb on unmounted parent FS must not prune mounted persisted rows"
+        );
+        assert_eq!(
+            direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+            Some(mounted_dev),
+            "tick {tick}: mounted st_dev baseline must not be overwritten by parent FS"
+        );
+    }
+    std::fs::remove_file(&stray_nzb).unwrap();
     std::fs::remove_file(&not_mounted).unwrap();
 
-    // P2-1: Remounted on new st_dev where old files were deleted and new.nzb appears -> ingests!
+    // P2-1: Remounted onto a NEW filesystem (remounted_dev != parent_dev) where old files were
+    // deleted and fresh_after_remount.nzb appears -> ingests immediately, updates dev, and prunes
+    // stale records!
+    *direct.dev_override.lock() = Some((Some(remounted_dev), Some(parent_dev)));
     let new_nzb = watch_dir.join("fresh_after_remount.nzb");
     std::fs::write(&new_nzb, b"<nzb/>").unwrap();
     direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
     let (r_remount, _) = direct.discover_candidates(&watch_dir, false).unwrap();
     assert_eq!(r_remount.len(), 1, "remount with new.nzb must ingest immediately");
-    assert_eq!(direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(cur_dev));
-    let _ = direct.take_pruned_paths();
+    assert_eq!(
+        direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev),
+        Some(remounted_dev)
+    );
+    let pruned_after_remount = direct.take_pruned_paths();
+    assert_eq!(
+        pruned_after_remount.len(),
+        2,
+        "stale records from deleted files must be pruned after remount: {pruned_after_remount:?}"
+    );
     std::fs::remove_file(&new_nzb).unwrap();
+    *direct.dev_override.lock() = None;
 
     // P3-2: Unpersisted crash-orphan claim alone in dir with stale durable rows -> recovers!
     let orphan_scanner = WatchScanner::new();

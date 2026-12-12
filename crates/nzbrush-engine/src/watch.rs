@@ -75,6 +75,9 @@ struct HydratedWatchDir {
 pub struct WatchScanner {
     hydrated_dir: Mutex<Option<HydratedWatchDir>>,
     empty_mount_warned: Mutex<bool>,
+    hydrate_error_warned: Mutex<bool>,
+    #[cfg(test)]
+    dev_override: Mutex<Option<(Option<u64>, Option<u64>)>>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -198,6 +201,16 @@ impl WatchScanner {
         }
     }
 
+    fn current_watch_and_parent_devs(&self, watch_dir: &Path) -> (Option<u64>, Option<u64>) {
+        #[cfg(test)]
+        if let Some(pair) = *self.dev_override.lock() {
+            return pair;
+        }
+        let cur_dev = Self::watch_dir_dev(watch_dir);
+        let parent_dev = watch_dir.parent().and_then(Self::watch_dir_dev);
+        (cur_dev, parent_dev)
+    }
+
     fn is_watchable_or_claim_filename(fname: &str) -> bool {
         if fname.starts_with(".nzbrush_claim_") {
             return parse_orphaned_watch_claim_filename(fname).is_some();
@@ -226,7 +239,7 @@ impl WatchScanner {
         watch_dir: &Path,
         load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>,
     ) {
-        let cur_dev = Self::watch_dir_dev(watch_dir);
+        let (cur_dev, _parent_dev) = self.current_watch_and_parent_devs(watch_dir);
         let mut hydrated_dir = self.hydrated_dir.lock();
         let mut baseline_dev = cur_dev;
         if let Some(prev) = hydrated_dir.as_mut() {
@@ -243,6 +256,7 @@ impl WatchScanner {
             } else {
                 // Watch directory path itself changed in config; start a fresh baseline.
                 *self.empty_mount_warned.lock() = false;
+                *self.hydrate_error_warned.lock() = false;
                 self.clear_in_memory_state();
                 *hydrated_dir = None;
             }
@@ -255,6 +269,7 @@ impl WatchScanner {
                     .collect();
                 self.clear_in_memory_state();
                 self.hydrate_persisted_state(scoped);
+                *self.hydrate_error_warned.lock() = false;
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
@@ -263,12 +278,21 @@ impl WatchScanner {
                 });
             }
             Err(e) => {
-                tracing::warn!(
-                    component = "watch",
-                    dir = %watch_dir.display(),
-                    error = %e,
-                    "Failed to hydrate persisted watch state; deferring scan until retry"
-                );
+                if !std::mem::replace(&mut *self.hydrate_error_warned.lock(), true) {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        error = %e,
+                        "Failed to hydrate persisted watch state; deferring scan until retry"
+                    );
+                } else {
+                    tracing::debug!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        error = %e,
+                        "Persisted watch state hydration still failing; deferring scan"
+                    );
+                }
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
@@ -284,6 +308,7 @@ impl WatchScanner {
     pub fn reset_and_hydrate(&self, records: Vec<WatchFileStateRecord>) {
         let mut hydrated_dir = self.hydrated_dir.lock();
         *self.empty_mount_warned.lock() = false;
+        *self.hydrate_error_warned.lock() = false;
         self.clear_in_memory_state();
         self.hydrate_persisted_state(records);
         *hydrated_dir = None;
@@ -585,7 +610,18 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        let cur_dev = Self::watch_dir_dev(watch_dir);
+        let (cur_dev, parent_dev) = self.current_watch_and_parent_devs(watch_dir);
+        let baseline_dev = self
+            .hydrated_dir
+            .lock()
+            .as_ref()
+            .filter(|prev| prev.dir == watch_dir)
+            .and_then(|prev| prev.dev);
+        let unmounted_to_parent_fs = baseline_dev.is_some()
+            && cur_dev.is_some()
+            && parent_dev.is_some()
+            && baseline_dev != parent_dev
+            && cur_dev == parent_dev;
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {
@@ -662,15 +698,28 @@ impl WatchScanner {
             (has_durable, any_present)
         };
 
-        if has_durable_state && !any_durable_present && !has_watchable_content {
+        if has_durable_state
+            && !any_durable_present
+            && (unmounted_to_parent_fs || !has_watchable_content)
+        {
             let mut hydrated_dir = self.hydrated_dir.lock();
             if !std::mem::replace(&mut *self.empty_mount_warned.lock(), true) {
-                tracing::warn!(
-                    component = "watch",
-                    dir = %watch_dir.display(),
-                    cur_dev = ?cur_dev,
-                    "Watch directory contains no watchable or persisted entries while durable watch state exists; preserving persisted state against unmounted mountpoint"
-                );
+                if unmounted_to_parent_fs {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        baseline_dev = ?baseline_dev,
+                        cur_dev = ?cur_dev,
+                        "Watch mountpoint reverted to parent filesystem while durable watch state exists; preserving persisted state until remount"
+                    );
+                } else {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        cur_dev = ?cur_dev,
+                        "Watch directory contains no watchable or persisted entries while durable watch state exists; preserving persisted state against unmounted mountpoint"
+                    );
+                }
             }
             self.clear_in_memory_state();
             if let Some(prev) = hydrated_dir.as_mut() {
