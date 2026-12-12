@@ -82,10 +82,14 @@ pub struct ProviderRuntime {
 impl ProviderRuntime {
     pub(super) fn new(cfg: ServerConfig, initial_stats: Option<&ServerStatsRecord>) -> Self {
         let max_conns = cfg.connections.max(1);
+        let quota_bytes = cfg.quota_bytes;
+        let stats = ProviderStats::new(initial_stats);
+        let health = ProviderHealth::new(initial_stats.and_then(|s| s.last_error.clone()));
+        health.refresh_local_quota(quota_bytes, stats.quota_bytes_used());
         Self {
             config: Mutex::new(cfg),
-            health: ProviderHealth::new(initial_stats.and_then(|s| s.last_error.clone())),
-            stats: ProviderStats::new(initial_stats),
+            health,
+            stats,
             slots: Arc::new(ConnSlots::new(max_conns)),
             #[cfg(test)]
             hp_preempt_hook: Mutex::new(None),
@@ -108,11 +112,14 @@ impl ProviderRuntime {
 
     pub(super) fn replace_config_and_reset(&self, cfg: ServerConfig) {
         let new_max = cfg.connections.max(1);
+        let new_quota_bytes = cfg.quota_bytes;
         *self.config.lock() = cfg;
         self.slots.bump_generation();
         drop(self.slots.drain_idle());
         self.slots.set_max_conns(new_max);
         self.health.reset_all_failures();
+        self.health
+            .refresh_local_quota(new_quota_bytes, self.stats.quota_bytes_used());
     }
 
     pub(super) fn on_proxy_config_changed(&self) {
@@ -244,23 +251,34 @@ impl ProviderRuntime {
         post_date: Option<i64>,
         excluded_servers: &std::collections::HashSet<String>,
     ) -> bool {
-        let (name, enabled, retention_days) = {
+        let (name, enabled, retention_days, quota_bytes) = {
             let cfg = self.config.lock();
-            (cfg.name.clone(), cfg.enabled, cfg.retention_days)
+            (
+                cfg.name.clone(),
+                cfg.enabled,
+                cfg.retention_days,
+                cfg.quota_bytes,
+            )
         };
         enabled
             && name != exclude_name
             && !excluded_servers.contains(&name)
-            && self.health.is_eligible_without_backoff_check()
+            && self
+                .health
+                .is_eligible_without_backoff_check(quota_bytes, self.stats.quota_bytes_used())
             && Self::retention_matches(retention_days, post_date)
     }
 
     pub(super) fn is_healthy_enabled_other_than(&self, exclude_name: &str, now: Instant) -> bool {
-        let (name, enabled) = {
+        let (name, enabled, quota_bytes) = {
             let cfg = self.config.lock();
-            (cfg.name.clone(), cfg.enabled)
+            (cfg.name.clone(), cfg.enabled, cfg.quota_bytes)
         };
-        enabled && name != exclude_name && self.health.is_healthy_at(now)
+        enabled
+            && name != exclude_name
+            && self
+                .health
+                .is_healthy_at(quota_bytes, self.stats.quota_bytes_used(), now)
     }
 
     pub fn is_available(&self, post_date: Option<i64>) -> bool {
@@ -282,7 +300,9 @@ impl ProviderRuntime {
     }
 
     pub(super) fn active_limit_backoff_snapshot(&self, now: Instant) -> Option<ActiveLimitBackoff> {
-        self.health.active_limit_backoff_snapshot(now)
+        let quota_bytes = self.config.lock().quota_bytes;
+        self.health
+            .active_limit_backoff_snapshot(quota_bytes, self.stats.quota_bytes_used(), now)
     }
 
     pub(super) fn allow_backup_auth_probe_for_new_job(&self, now: Instant) {

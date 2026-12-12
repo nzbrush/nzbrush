@@ -9,6 +9,12 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+enum StatErrorAction {
+    Continue,
+    AbortTemporary(NntpError),
+    AbortRequired(RequiredServerFailure),
+}
+
 impl ProviderPool {
     #[allow(clippy::too_many_arguments)]
     fn classify_stat_provider_error(
@@ -21,45 +27,73 @@ impl ProviderPool {
         last_limit_err: &mut Option<NntpError>,
         last_primary_auth_err: &mut Option<NntpError>,
         last_transport_err: &mut Option<NntpError>,
-    ) -> Option<RequiredServerFailure> {
+    ) -> StatErrorAction {
         let srv_name = provider.name();
         if err.is_temporary_provider_backoff() {
             if apply_limit_backoff {
                 self.apply_connection_limit_backoff(provider, &err);
             }
-            if !is_required {
-                *last_limit_err = Some(err);
-                return None;
+            if is_required {
+                tracing::debug!(
+                    component = "nntp",
+                    server = %srv_name,
+                    reason = %safe_nntp_err(&err),
+                    "Required server returned temporary backoff error during STAT pre-check; deferring"
+                );
+                return StatErrorAction::AbortTemporary(err);
             }
-        } else if matches!(err, NntpError::AuthFailed(_)) {
+            *last_limit_err = Some(err);
+            return StatErrorAction::Continue;
+        }
+        if matches!(err, NntpError::AuthFailed(_)) {
             let is_global_backup = self.is_backup_priority_provider(provider);
             let is_date_backup = self.is_backup_priority_provider_for_date(provider, post_date);
             self.record_auth_failure(provider, &err, !is_required && is_global_backup);
-            if !is_required {
-                if !is_date_backup && last_primary_auth_err.is_none() {
-                    *last_primary_auth_err = Some(err);
-                }
-                return None;
+            if is_required {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %srv_name,
+                    reason = %safe_nntp_err(&err),
+                    "Required server failed authentication during STAT pre-check"
+                );
+                return StatErrorAction::AbortRequired(RequiredServerFailure {
+                    server_name: srv_name,
+                    reason: err.to_string(),
+                });
             }
-        } else {
-            if matches!(err, NntpError::QuotaExceeded(_)) {
-                provider.on_quota_exceeded(err.to_string());
+            if !is_date_backup && last_primary_auth_err.is_none() {
+                *last_primary_auth_err = Some(err);
             }
-            if !is_required {
-                *last_transport_err = Some(err);
-                return None;
-            }
+            return StatErrorAction::Continue;
         }
-        tracing::warn!(
-            component = "nntp",
-            server = %srv_name,
-            reason = %safe_nntp_err(&err),
-            "Required server failed during STAT pre-check"
-        );
-        Some(RequiredServerFailure {
-            server_name: srv_name,
-            reason: err.to_string(),
-        })
+        if matches!(err, NntpError::QuotaExceeded(_)) {
+            provider.on_quota_exceeded(err.to_string());
+            if is_required {
+                tracing::warn!(
+                    component = "nntp",
+                    server = %srv_name,
+                    reason = %safe_nntp_err(&err),
+                    "Required server exceeded quota during STAT pre-check"
+                );
+                return StatErrorAction::AbortRequired(RequiredServerFailure {
+                    server_name: srv_name,
+                    reason: err.to_string(),
+                });
+            }
+            *last_transport_err = Some(err);
+            return StatErrorAction::Continue;
+        }
+        if is_required {
+            tracing::debug!(
+                component = "nntp",
+                server = %srv_name,
+                reason = %safe_nntp_err(&err),
+                "Required server encountered transient error during STAT pre-check; deferring"
+            );
+            return StatErrorAction::AbortTemporary(err);
+        }
+        *last_transport_err = Some(err);
+        StatErrorAction::Continue
     }
 
     /// Check article availability using `STAT` across priority groups (pre-check), distinguishing
@@ -79,6 +113,32 @@ impl ProviderPool {
                 "STAT pre-check blocked: required server already unavailable"
             );
             return StatCheckResult::RequiredFailure(rf);
+        }
+
+        // If an enabled retention-matching `required` server is currently in active
+        // connection-limit backoff, defer immediately without querying backup/fill servers.
+        {
+            let now = std::time::Instant::now();
+            let guard = self.providers.lock();
+            for p in guard.iter() {
+                let cfg = p.config_snapshot();
+                if cfg.enabled
+                    && cfg.required
+                    && ProviderRuntime::retention_matches(cfg.retention_days, post_date)
+                {
+                    if let Some(snap) = p.active_limit_backoff_snapshot(now) {
+                        tracing::debug!(
+                            component = "nntp",
+                            server = %cfg.name,
+                            reason = %snap.reason,
+                            "STAT pre-check deferred: required server in active backoff"
+                        );
+                        return StatCheckResult::TemporaryError(NntpError::ConnectionLimit(
+                            snap.reason,
+                        ));
+                    }
+                }
+            }
         }
 
         let groups = self.priority_groups(post_date);
@@ -119,26 +179,20 @@ impl ProviderPool {
         };
         for prio_group in groups {
             for provider in prio_group {
-                let (srv_name, is_required, send_group) = {
+                let (is_required, send_group) = {
                     let c = provider.config_snapshot();
-                    (c.name, c.required, c.send_group)
+                    (c.required, c.send_group)
                 };
                 let _hp = provider.enter_high_priority();
                 let permit = provider.acquire_permit().await;
                 drop(_hp);
                 let Some(permit) = permit else {
-                    if is_required {
-                        return StatCheckResult::RequiredFailure(RequiredServerFailure {
-                            server_name: srv_name,
-                            reason: NntpError::ConnectionClosed.to_string(),
-                        });
-                    }
                     return StatCheckResult::TemporaryError(NntpError::ConnectionClosed);
                 };
                 let mut conn = match self.checkout_conn(&provider, &article_ctx).await {
                     Ok(c) => c,
                     Err(e) => {
-                        let req_fail = self.classify_stat_provider_error(
+                        let action = self.classify_stat_provider_error(
                             &provider,
                             post_date,
                             is_required,
@@ -149,17 +203,22 @@ impl ProviderPool {
                             &mut last_transport_err,
                         );
                         drop(permit);
-                        if let Some(rf) = req_fail {
-                            return StatCheckResult::RequiredFailure(rf);
+                        match action {
+                            StatErrorAction::AbortRequired(rf) => {
+                                return StatCheckResult::RequiredFailure(rf);
+                            }
+                            StatErrorAction::AbortTemporary(err) => {
+                                return StatCheckResult::TemporaryError(err);
+                            }
+                            StatErrorAction::Continue => continue,
                         }
-                        continue;
                     }
                 };
                 if let Some(g) = group {
                     if send_group {
                         if let Err(e) = conn.ensure_group(g).await {
                             if !e.is_no_such_group() {
-                                let req_fail = self.classify_stat_provider_error(
+                                let action = self.classify_stat_provider_error(
                                     &provider,
                                     post_date,
                                     is_required,
@@ -172,10 +231,15 @@ impl ProviderPool {
                                 drop(conn);
                                 provider.record_conn_closed();
                                 drop(permit);
-                                if let Some(rf) = req_fail {
-                                    return StatCheckResult::RequiredFailure(rf);
+                                match action {
+                                    StatErrorAction::AbortRequired(rf) => {
+                                        return StatCheckResult::RequiredFailure(rf);
+                                    }
+                                    StatErrorAction::AbortTemporary(err) => {
+                                        return StatCheckResult::TemporaryError(err);
+                                    }
+                                    StatErrorAction::Continue => continue,
                                 }
-                                continue;
                             }
                         }
                     }
@@ -194,7 +258,7 @@ impl ProviderPool {
                         drop(permit);
                     }
                     Err(e) => {
-                        let req_fail = self.classify_stat_provider_error(
+                        let action = self.classify_stat_provider_error(
                             &provider,
                             post_date,
                             is_required,
@@ -207,8 +271,14 @@ impl ProviderPool {
                         drop(conn);
                         provider.record_conn_closed();
                         drop(permit);
-                        if let Some(rf) = req_fail {
-                            return StatCheckResult::RequiredFailure(rf);
+                        match action {
+                            StatErrorAction::AbortRequired(rf) => {
+                                return StatCheckResult::RequiredFailure(rf);
+                            }
+                            StatErrorAction::AbortTemporary(err) => {
+                                return StatCheckResult::TemporaryError(err);
+                            }
+                            StatErrorAction::Continue => {}
                         }
                     }
                 }

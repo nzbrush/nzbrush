@@ -1127,6 +1127,99 @@ async fn pre_check_required_server_quota_502_pauses_globally_without_touching_ba
 }
 
 #[tokio::test]
+async fn pre_check_required_server_transient_stat_drop_defers_without_pause_or_backup() {
+    let payload = b"required-precheck-transient-drop-payload-9876543210".to_vec();
+    let (nzb_xml, bodies) = build_single_file_yenc_nzb("req_stat_drop", "req_drop.bin", &payload);
+
+    let (primary_port, primary_stat, primary_body, primary_srv) =
+        spawn_pipeline_mock_nntp(bodies.clone(), PreCheckStatMode::DropConnection).await;
+    let (backup_port, backup_stat, backup_body, backup_srv) =
+        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.pre_check = true;
+    cfg.servers = vec![
+        ServerConfig {
+            name: "req_primary".into(),
+            host: "127.0.0.1".into(),
+            port: primary_port,
+            priority: 0,
+            connections: 1,
+            required: true,
+            ..Default::default()
+        },
+        ServerConfig {
+            name: "backup_fill".into(),
+            host: "127.0.0.1".into(),
+            port: backup_port,
+            priority: 1,
+            connections: 1,
+            required: false,
+            ..Default::default()
+        },
+    ];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let add = engine
+        .add_nzb_bytes(
+            "req_stat_drop.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("ReqPreCheck_TransientDrop".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nzo_id = add.nzo_ids[0].clone();
+
+    engine.run_until_idle().await.unwrap();
+
+    assert!(
+        !engine.is_global_paused(),
+        "transient STAT connection drop on required primary must NOT trigger global pause"
+    );
+    assert_eq!(primary_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        primary_body.load(Ordering::SeqCst),
+        1,
+        "deferred pre-check must proceed to primary BODY download"
+    );
+    assert_eq!(
+        backup_stat.load(Ordering::SeqCst),
+        0,
+        "backup server must receive 0 STAT requests"
+    );
+    assert_eq!(
+        backup_body.load(Ordering::SeqCst),
+        0,
+        "backup server must receive 0 BODY requests"
+    );
+    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        job.status,
+        JobStatus::Completed,
+        "job must complete cleanly after transient STAT drop deferral (fail={})",
+        job.fail_message
+    );
+    assert!(
+        !job.pre_check_done,
+        "deferred pre-check must not mark pre_check_done=true"
+    );
+    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist.status, "Completed");
+    assert_eq!(
+        std::fs::read(PathBuf::from(&hist.path).join("req_drop.bin")).unwrap(),
+        payload
+    );
+
+    primary_srv.abort();
+    backup_srv.abort();
+}
+
+#[tokio::test]
 async fn provider_quota_reset_baseline_persists_and_manual_resume_recovers_remote_502() {
     use nzbrush_nntp::protocol::dot_stuff_body;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

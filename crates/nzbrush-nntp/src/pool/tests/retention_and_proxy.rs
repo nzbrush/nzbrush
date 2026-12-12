@@ -1366,3 +1366,249 @@ async fn test_local_quota_reset_baseline_and_manual_resume_remote_quota_separati
     srv.abort();
     r_srv.abort();
 }
+
+#[tokio::test]
+async fn test_stat_article_checked_required_transient_errors_defer_without_touching_backup() {
+    // 1. Required primary returning 482 ConnectionLimit + healthy backup:
+    //    - 1st STAT returns TemporaryError(ConnectionLimit) (NOT RequiredFailure) with 0 backup requests.
+    //    - 2nd STAT during active backoff also returns TemporaryError(ConnectionLimit) with 0 backup requests.
+    {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let primary_stat_calls = Arc::new(AtomicUsize::new(0));
+        let primary_stat_srv = Arc::clone(&primary_stat_calls);
+
+        let primary_srv = tokio::spawn(async move {
+            while let Ok((socket, _)) = primary_listener.accept().await {
+                let stats = Arc::clone(&primary_stat_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let _ = w.write_all(b"200 Primary Ready\r\n").await;
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim().to_string();
+                        line.clear();
+                        if cmd.starts_with("STAT ") {
+                            stats.fetch_add(1, Ordering::SeqCst);
+                            let _ = w.write_all(b"482 Too many connections\r\n").await;
+                            let _ = w.flush().await;
+                            break;
+                        } else if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut backup_bodies = HashMap::new();
+        backup_bodies.insert("<limit1@test>".to_string(), b"backup-body\r\n".to_vec());
+        let backup_state = MockServerState::new(backup_bodies);
+        let (backup_port, backup_srv) = spawn_mock_nntp(Arc::clone(&backup_state)).await;
+
+        let mut primary_cfg = make_server_cfg("req_primary_limit", primary_port, 0, 1, 1);
+        primary_cfg.required = true;
+        let backup_cfg = make_server_cfg("healthy_backup_limit", backup_port, 1, 1, 1);
+
+        let pool = ProviderPool::new(
+            vec![primary_cfg, backup_cfg],
+            ProxyConfig::default(),
+            1,
+            1,
+            0,
+            &[],
+        );
+        pool.set_connection_limit_backoff_base(Duration::from_secs(5));
+
+        match pool.stat_article_checked("<limit1@test>", None, None).await {
+            StatCheckResult::TemporaryError(NntpError::ConnectionLimit(_)) => {}
+            other => panic!(
+                "expected TemporaryError(ConnectionLimit) on 482 STAT, got {other:?}"
+            ),
+        }
+        assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "backup server must receive 0 requests when required primary returns 482"
+        );
+
+        // 2nd STAT while required primary is in active limit backoff must still defer without touching backup.
+        match pool.stat_article_checked("<limit1@test>", None, None).await {
+            StatCheckResult::TemporaryError(NntpError::ConnectionLimit(_)) => {}
+            other => panic!(
+                "expected TemporaryError(ConnectionLimit) during required backoff, got {other:?}"
+            ),
+        }
+        assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "backup server must still receive 0 requests while required primary is backed off"
+        );
+
+        primary_srv.abort();
+        backup_srv.abort();
+    }
+
+    // 2. Required primary dropping an idle connection (ConnectionClosed) during STAT + healthy backup:
+    //    - Warm up a pooled idle connection, then drop TCP on the next STAT.
+    //    - Returns TemporaryError(ConnectionClosed) (NOT RequiredFailure) with 0 backup requests.
+    {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let primary_conns = Arc::new(AtomicUsize::new(0));
+        let primary_conns_srv = Arc::clone(&primary_conns);
+        let primary_stat_calls = Arc::new(AtomicUsize::new(0));
+        let primary_stat_srv = Arc::clone(&primary_stat_calls);
+
+        let primary_srv = tokio::spawn(async move {
+            while let Ok((socket, _)) = primary_listener.accept().await {
+                primary_conns_srv.fetch_add(1, Ordering::SeqCst);
+                let stats = Arc::clone(&primary_stat_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let _ = w.write_all(b"200 Primary Ready\r\n").await;
+                    let _ = w.flush().await;
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim().to_string();
+                        line.clear();
+                        if let Some(mid) = cmd.strip_prefix("STAT ") {
+                            let call = stats.fetch_add(1, Ordering::SeqCst);
+                            if call == 0 {
+                                let resp = format!("223 0 {}\r\n", mid.trim());
+                                let _ = w.write_all(resp.as_bytes()).await;
+                                let _ = w.flush().await;
+                            } else {
+                                // Simulate idle connection dropped by peer before replying.
+                                break;
+                            }
+                        } else if cmd.starts_with("QUIT") {
+                            let _ = w.write_all(b"205 Bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut backup_bodies = HashMap::new();
+        backup_bodies.insert("<drop2@test>".to_string(), b"backup-body\r\n".to_vec());
+        let backup_state = MockServerState::new(backup_bodies);
+        let (backup_port, backup_srv) = spawn_mock_nntp(Arc::clone(&backup_state)).await;
+
+        let mut primary_cfg = make_server_cfg("req_primary_drop", primary_port, 0, 1, 1);
+        primary_cfg.required = true;
+        let backup_cfg = make_server_cfg("healthy_backup_drop", backup_port, 1, 1, 1);
+
+        let pool = ProviderPool::new(
+            vec![primary_cfg, backup_cfg],
+            ProxyConfig::default(),
+            1,
+            1,
+            0,
+            &[],
+        );
+
+        assert!(matches!(
+            pool.stat_article_checked("<warmup@test>", None, None).await,
+            StatCheckResult::Found
+        ));
+        match pool.stat_article_checked("<drop2@test>", None, None).await {
+            StatCheckResult::TemporaryError(NntpError::ConnectionClosed) => {}
+            other => panic!(
+                "expected TemporaryError(ConnectionClosed) on dropped idle STAT, got {other:?}"
+            ),
+        }
+        assert_eq!(primary_conns.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_stat_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backup_state.connections_accepted.load(Ordering::SeqCst),
+            0,
+            "backup server must receive 0 requests when required primary drops idle connection"
+        );
+
+        primary_srv.abort();
+        backup_srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_raising_or_removing_local_quota_at_runtime_restores_availability() {
+    let mut bodies = HashMap::new();
+    bodies.insert("<lq1@test>".to_string(), vec![b'A'; 1200]);
+    bodies.insert("<lq2@test>".to_string(), vec![b'B'; 1200]);
+    bodies.insert("<lq3@test>".to_string(), vec![b'C'; 1200]);
+    let (port, srv) = spawn_mock_nntp(MockServerState::new(bodies)).await;
+
+    let mut cfg = make_server_cfg("local_q_resize", port, 0, 1, 1);
+    cfg.quota_bytes = 1_000;
+    cfg.required = true;
+    let pool = ProviderPool::new(vec![cfg.clone()], ProxyConfig::default(), 1, 1, 0, &[]);
+
+    // 1. Download 1200 bytes -> exceeds 1000-byte local quota.
+    let b1 = pool
+        .fetch_batch(&["<lq1@test>".to_string()], None, None)
+        .await;
+    assert!(b1.results[0].is_ok());
+    assert!(
+        !pool.providers.lock()[0].is_available(None),
+        "provider must be unavailable after exceeding 1000-byte local quota"
+    );
+    assert!(
+        matches!(
+            pool.stat_article_checked("<lq2@test>", None, None).await,
+            StatCheckResult::RequiredFailure(_)
+        ),
+        "required provider over local quota must report RequiredFailure"
+    );
+
+    // 2. Raising quota_bytes to 100_000 via config update immediately restores availability
+    //    WITHOUT calling reset_quotas().
+    let mut raised = cfg.clone();
+    raised.quota_bytes = 100_000;
+    pool.upsert_server(raised.clone());
+    assert!(
+        pool.providers.lock()[0].is_available(None),
+        "raising quota_bytes above used bytes must immediately clear local_quota_exhausted"
+    );
+    let b2 = pool
+        .fetch_batch(&["<lq2@test>".to_string()], None, None)
+        .await;
+    assert!(
+        b2.results[0].is_ok(),
+        "download must succeed immediately after raising quota_bytes"
+    );
+
+    // 3. Lowering quota_bytes back below used bytes trips local quota again, and setting
+    //    quota_bytes = 0 (unlimited) immediately clears it again without reset_quotas().
+    let mut lowered = raised;
+    lowered.quota_bytes = 1_000;
+    pool.upsert_server(lowered.clone());
+    assert!(
+        !pool.providers.lock()[0].is_available(None),
+        "lowering quota_bytes below used bytes must mark local quota exhausted"
+    );
+
+    let mut unlimited = lowered;
+    unlimited.quota_bytes = 0;
+    pool.upsert_server(unlimited);
+    assert!(
+        pool.providers.lock()[0].is_available(None),
+        "setting quota_bytes = 0 (unlimited) must immediately clear local_quota_exhausted"
+    );
+    let b3 = pool
+        .fetch_batch(&["<lq3@test>".to_string()], None, None)
+        .await;
+    assert!(
+        b3.results[0].is_ok(),
+        "download must succeed immediately after removing local quota"
+    );
+
+    srv.abort();
+}

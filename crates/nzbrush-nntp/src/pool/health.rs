@@ -55,6 +55,7 @@ impl HealthInner {
         self.auth_failed = false;
         self.auth_backoff_until = None;
         self.auth_fail_rounds = 0;
+        // Intentionally clear remote_quota_exhausted on on_command_success / manual resume (a successful NNTP response proves the remote server is accepting commands again, while local_quota_exhausted remains strictly enforced).
         self.remote_quota_exhausted = false;
         self.remote_quota_reason = None;
         self.consecutive_failures = 0;
@@ -160,19 +161,24 @@ impl ProviderHealth {
         self.inner.lock().remote_quota_exhausted
     }
 
+    /// Recompute `local_quota_exhausted` against the current configured `quota_bytes` and
+    /// `quota_used_bytes` without disturbing `remote_quota_exhausted`.
+    pub(super) fn refresh_local_quota(&self, quota_bytes: u64, quota_used_bytes: u64) {
+        let mut inner = self.inner.lock();
+        inner.local_quota_exhausted = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
+    }
+
     /// Return the active quota exhaustion reason (local configured quota or remote NNTP 502 quota),
-    /// tripping `local_quota_exhausted` when `quota_bytes > 0 && quota_used_bytes >= quota_bytes`.
+    /// dynamically syncing `local_quota_exhausted` to `quota_bytes > 0 && quota_used_bytes >= quota_bytes`.
     pub(super) fn quota_exhaustion_reason(
         &self,
         quota_bytes: u64,
         quota_used_bytes: u64,
     ) -> Option<String> {
         let mut inner = self.inner.lock();
-        if quota_bytes > 0 && quota_used_bytes >= quota_bytes {
-            inner.local_quota_exhausted = true;
-            return Some("Local server quota exceeded".to_string());
-        }
-        if inner.local_quota_exhausted {
+        let local_exceeded = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
+        inner.local_quota_exhausted = local_exceeded;
+        if local_exceeded {
             return Some("Local server quota exceeded".to_string());
         }
         if inner.remote_quota_exhausted {
@@ -187,21 +193,32 @@ impl ProviderHealth {
         None
     }
 
-    pub(super) fn is_eligible_without_backoff_check(&self) -> bool {
+    pub(super) fn is_eligible_without_backoff_check(
+        &self,
+        quota_bytes: u64,
+        quota_used_bytes: u64,
+    ) -> bool {
         let now = Instant::now();
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        inner.local_quota_exhausted = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
         !inner.is_quota_exhausted() && !inner.is_auth_locked_at(now)
     }
 
-    pub(super) fn is_healthy_at(&self, now: Instant) -> bool {
-        let inner = self.inner.lock();
+    pub(super) fn is_healthy_at(
+        &self,
+        quota_bytes: u64,
+        quota_used_bytes: u64,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        inner.local_quota_exhausted = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
         if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) {
             return false;
         }
         !inner.backoff_until.is_some_and(|until| now < until)
     }
 
-    /// Check availability while also tripping `local_quota_exhausted` if
+    /// Check availability while dynamically syncing `local_quota_exhausted` to
     /// `quota_bytes > 0 && quota_used_bytes >= quota_bytes`.
     pub(super) fn check_available_with_quota(
         &self,
@@ -210,11 +227,9 @@ impl ProviderHealth {
         now: Instant,
     ) -> bool {
         let mut inner = self.inner.lock();
-        if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) {
-            return false;
-        }
-        if quota_bytes > 0 && quota_used_bytes >= quota_bytes {
-            inner.local_quota_exhausted = true;
+        let local_exceeded = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
+        inner.local_quota_exhausted = local_exceeded;
+        if local_exceeded || inner.remote_quota_exhausted || inner.is_auth_locked_at(now) {
             return false;
         }
         !inner.backoff_until.is_some_and(|until| now < until)
@@ -222,8 +237,14 @@ impl ProviderHealth {
 
     /// Atomically snapshot active connection-limit backoff metadata if the provider is currently
     /// in a future limit-backoff window (and neither quota-exhausted nor auth-locked).
-    pub(super) fn active_limit_backoff_snapshot(&self, now: Instant) -> Option<ActiveLimitBackoff> {
-        let inner = self.inner.lock();
+    pub(super) fn active_limit_backoff_snapshot(
+        &self,
+        quota_bytes: u64,
+        quota_used_bytes: u64,
+        now: Instant,
+    ) -> Option<ActiveLimitBackoff> {
+        let mut inner = self.inner.lock();
+        inner.local_quota_exhausted = quota_bytes > 0 && quota_used_bytes >= quota_bytes;
         if inner.is_quota_exhausted() || inner.is_auth_locked_at(now) || !inner.in_limit_backoff {
             return None;
         }
