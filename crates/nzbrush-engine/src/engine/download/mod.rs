@@ -1,4 +1,5 @@
 mod direct_unpack_worker;
+mod disk_write_coord;
 mod par2_finalize;
 mod prepare;
 mod stream_loop;
@@ -10,6 +11,12 @@ pub(in crate::engine) use direct_unpack_worker::{DirectUnpackFinalState, DirectU
 #[cfg(not(test))]
 use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
 use direct_unpack_worker::{DirectUnpackDrainOutcome, DirectUnpackDrainPoll};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(in crate::engine) use disk_write_coord::{
+    take_job_disk_io_test_snapshot, JobDiskIoTestSnapshot,
+};
+use disk_write_coord::{DiskEventStep, DiskWriteCoordinator, DownstreamBackpressureGuard};
 
 use super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
 use super::ingest::sanitize_log_filename;
@@ -323,6 +330,7 @@ struct DownloadTeardownState {
     dedup_sibling_indices: HashSet<usize>,
     ignorable_aux_indices: HashSet<usize>,
     telemetry: DownloadPipelineTelemetry,
+    disk_coord: DiskWriteCoordinator,
 }
 
 enum StreamingPar2Work {

@@ -31,11 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Optional sequential read-ahead hint for open source files.
-/// `nzbrush-core` intentionally carries no `libc` dependency, so this hook currently relies on
-/// contiguous read patterns (eliminating redundant `lseek` calls) to trigger kernel readahead.
+/// Optional sequential read-ahead hint for open source files (`POSIX_FADV_SEQUENTIAL` on Linux).
 #[inline]
-fn advise_sequential_read(_file: &File) {}
+fn advise_sequential_read(file: &File) {
+    let _ = crate::storage::advise_sequential(file);
+}
 
 /// Repair damaged or missing slices in a PAR2 set using GF(2^16) Reed-Solomon,
 /// writing repaired slices **in-place** to existing target files.
@@ -103,6 +103,7 @@ fn verify_prefix_md5_streaming(
     expected_md5: &[u8; 16],
 ) -> Result<(bool, u64)> {
     let mut file = File::open(path)?;
+    advise_sequential_read(&file);
     if file.metadata()?.len() < prefix_len {
         return Ok((false, 0));
     }
@@ -512,6 +513,7 @@ pub fn repair_par2_set_cancellable(
                     } else {
                         let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
                         let mut src = File::open(&target_path)?;
+                        advise_sequential_read(&src);
                         let mut dst = OpenOptions::new()
                             .create(true)
                             .truncate(true)
@@ -1418,6 +1420,7 @@ pub fn repair_par2_set_cancellable(
                         }
                         temp_guard.track(tmp_path.clone());
                         let mut src = File::open(&target_path)?;
+                        advise_sequential_read(&src);
                         let mut dst = OpenOptions::new()
                             .create(true)
                             .truncate(true)

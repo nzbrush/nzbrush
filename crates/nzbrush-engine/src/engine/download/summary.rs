@@ -49,6 +49,7 @@ impl NzbEngine {
             dedup_sibling_indices,
             ignorable_aux_indices,
             mut telemetry,
+            mut disk_coord,
         } = state;
         if !summary.quota_alerts.is_empty() {
             let msg = format!(
@@ -67,78 +68,103 @@ impl NzbEngine {
                 .await;
         }
 
-        // Flush batched SQLite updates for every remaining active file, flushing pending disk
-        // buffers first whenever `pending_db_verified` is non-empty so an I/O or disk-full error
-        // never marks unwritten segments as Verified in SQLite.
-        let disk_abort_active = matches!(
+        // Coordinate DiskWriter teardown before touching SQLite or clean-resume disk signatures:
+        // - On Cancel: abort unstarted queued batches immediately and await handle closure.
+        // - On DiskFull / I/O Error: abort subsequent queued batches, roll back unwritten RAM
+        //   bytes from `job.bytes_downloaded`, and commit only prior `BatchFlushed` segments.
+        // - On Pause / Shutdown / Provider backoff / Auth / Quota / Transport exit: drain all
+        //   remaining `FileAssembler` cached bytes through `DiskWriter` and await handle closure
+        //   so zero downloaded segments are lost and SQLite Verified rows match on-disk bytes 1:1.
+        let is_cancelled = matches!(early_outcome, Some(DownloadPhaseOutcome::Cancelled))
+            || self.cancelled_jobs.lock().contains(&job.nzo_id);
+        let mut disk_abort_active = matches!(
             early_outcome,
             Some(
                 DownloadPhaseOutcome::PausedByDiskFull(_)
                     | DownloadPhaseOutcome::InterruptedForRecovery(_)
             )
         );
-        for af in active_files.values_mut() {
-            if !af.pending_db_verified.is_empty() && af.assembler.cached_bytes() > 0 {
-                if disk_abort_active {
-                    job.bytes_downloaded =
-                        job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
-                    af.pending_delta_bytes = 0;
-                    af.pending_db_verified.clear();
-                    streaming_par2.clear_file_state(&af.file.filename);
-                } else {
-                    let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
-                    let flush_started = Instant::now();
-                    let flush_res = af.assembler.flush_all();
-                    let flush_elapsed = flush_started.elapsed();
-                    telemetry.record(TelemetryEvent::WriteSeg(flush_elapsed));
-                    if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
-                        telemetry.record(TelemetryEvent::DiskWriteOp(flush_elapsed));
-                    }
-                    match flush_res {
-                        Ok(()) => {}
-                        Err(NzbError::DiskFull(msg)) => {
-                            job.bytes_downloaded =
-                                job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
-                            af.pending_delta_bytes = 0;
-                            af.pending_db_verified.clear();
-                            streaming_par2.clear_file_state(&af.file.filename);
-                            if early_outcome.is_none() {
-                                early_outcome = Some(DownloadPhaseOutcome::PausedByDiskFull(msg));
-                            }
-                        }
-                        Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
-                            let fname = af.file.filename.clone();
-                            job.bytes_downloaded =
-                                job.bytes_downloaded.saturating_sub(af.pending_delta_bytes);
-                            af.pending_delta_bytes = 0;
-                            af.pending_db_verified.clear();
-                            streaming_par2.clear_file_state(&fname);
-                            if early_outcome.is_none() {
-                                early_outcome = Some(DownloadPhaseOutcome::InterruptedForRecovery(
-                                    format!("Storage I/O error writing '{fname}': {e}"),
-                                ));
-                            }
-                        }
-                        Err(_) => {}
-                    }
+        let has_unfinished_work_now = !summary.cancelled_items.is_empty()
+            || !pending_files.is_empty()
+            || !active_files.is_empty()
+            || !ready_to_send_empty;
+        let will_exit_before_finalize = early_outcome.is_some()
+            || summary.required_failure.is_some()
+            || summary.temporary_unavailable.is_some()
+            || deferred_job_only_fallback.is_some()
+            || summary.auth_failure.is_some()
+            || self.is_shutdown_requested()
+            || !summary.cancelled_items.is_empty()
+            || ((control.is_stop_sending() || self.should_pause_download(job))
+                && has_unfinished_work_now);
+
+        if is_cancelled {
+            disk_coord
+                .abort_and_join(&mut active_files, &mut telemetry)
+                .await;
+            for af in active_files.values_mut() {
+                job.bytes_downloaded = job
+                    .bytes_downloaded
+                    .saturating_sub(af.accepted_unflushed_bytes);
+                af.accepted_unflushed_bytes = 0;
+                af.assembler.close_open_file();
+            }
+            for df in &mut deferred_tentative {
+                df.assembler.close_open_file();
+            }
+        } else if disk_abort_active {
+            disk_coord
+                .abort_and_join(&mut active_files, &mut telemetry)
+                .await;
+        } else if will_exit_before_finalize {
+            if let Some(drain_err) = disk_coord
+                .drain_and_shutdown(&mut active_files, &mut deferred_tentative, &mut telemetry)
+                .await
+            {
+                disk_abort_active = true;
+                if !matches!(
+                    early_outcome,
+                    Some(
+                        DownloadPhaseOutcome::PausedByDiskFull(_)
+                            | DownloadPhaseOutcome::InterruptedForRecovery(_)
+                    )
+                ) {
+                    early_outcome = Some(drain_err);
                 }
             }
-            let db_flush_started = Instant::now();
-            let db_flush_res = NzbEngine::flush_segment_db_batches(
-                &self.store,
-                &job.nzo_id,
-                af.file.file_index,
-                &mut af.pending_db_verified,
-                &mut af.pending_delta_bytes,
-                &mut af.pending_db_states,
-                &mut af.file_meta_dirty,
-                af.last_total_size,
-                af.last_declared_crc32,
-                af.last_has_unverified_part_crc,
-                af.last_declared_file_crc_conflicted,
-            );
-            telemetry.record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
-            db_flush_res?;
+        } else {
+            disk_coord.drain_deferred_flushes(&mut active_files);
+        }
+
+        if !is_cancelled {
+            for af in active_files.values_mut() {
+                if disk_abort_active
+                    && (af.accepted_unflushed_bytes > 0 || af.assembler.cached_bytes() > 0)
+                {
+                    job.bytes_downloaded = job
+                        .bytes_downloaded
+                        .saturating_sub(af.accepted_unflushed_bytes);
+                    af.accepted_unflushed_bytes = 0;
+                    streaming_par2.clear_file_state(&af.file.filename);
+                    af.assembler.close_open_file();
+                }
+                let db_flush_started = Instant::now();
+                let db_flush_res = NzbEngine::flush_segment_db_batches(
+                    &self.store,
+                    &job.nzo_id,
+                    af.file.file_index,
+                    &mut af.pending_db_verified,
+                    &mut af.pending_delta_bytes,
+                    &mut af.pending_db_states,
+                    &mut af.file_meta_dirty,
+                    af.last_total_size,
+                    af.last_declared_crc32,
+                    af.last_has_unverified_part_crc,
+                    af.last_declared_file_crc_conflicted,
+                );
+                telemetry.record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
+                db_flush_res?;
+            }
         }
         if stats_dirty_segs > 0 {
             for st in self.pool.all_stats() {
@@ -314,10 +340,10 @@ impl NzbEngine {
                 _ => {
                     let _ = du_session.abort_and_shutdown().await;
                     for af in active_files.values_mut() {
-                        let _ = af.assembler.flush_available();
+                        af.assembler.close_open_file();
                     }
                     for df in &mut deferred_tentative {
-                        let _ = df.assembler.flush_available();
+                        df.assembler.close_open_file();
                     }
                     self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 }
@@ -465,10 +491,10 @@ impl NzbEngine {
             );
             let _ = du_session.abort_and_shutdown().await;
             for af in active_files.values_mut() {
-                let _ = af.assembler.flush_available();
+                af.assembler.close_open_file();
             }
             for df in &mut deferred_tentative {
-                let _ = df.assembler.flush_available();
+                df.assembler.close_open_file();
             }
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
             return Ok(DownloadPhaseOutcome::Cancelled);
@@ -546,10 +572,10 @@ impl NzbEngine {
             // failure directly rather than masking it behind 8 rounds of fake `'NNTP pool'` retries.
             if let Some(fail_reason) = transport_failure {
                 for af in active_files.values_mut() {
-                    let _ = af.assembler.flush_available();
+                    af.assembler.close_open_file();
                 }
                 for df in &mut deferred_tentative {
-                    let _ = df.assembler.flush_available();
+                    df.assembler.close_open_file();
                 }
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let du_final = du_session.abort_and_shutdown().await;
@@ -647,17 +673,19 @@ impl NzbEngine {
                     .declared_file_crc32()
                     .or(af.last_declared_crc32);
                 let missing_before = missing_data_segments;
-                let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
                 let finalize_started = Instant::now();
                 let fin_res = NzbEngine::finalize_or_defer_active_file(
                     &self.store,
                     job,
                     &cfg,
                     af,
+                    None,
                     &mut active_files,
                     &mut deferred_tentative,
                     &mut streaming_par2,
                     &mut du_session,
+                    &mut disk_coord,
+                    &mut telemetry,
                     &mut missing_data_segments,
                     &self.limiter.metrics,
                     &mut has_confirmed_recovery,
@@ -667,11 +695,7 @@ impl NzbEngine {
                     ignorable_aux_indices.contains(&af_idx),
                 )
                 .await;
-                let finalize_elapsed = finalize_started.elapsed();
-                telemetry.record(TelemetryEvent::FileFinalize(finalize_elapsed));
-                if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
-                    telemetry.record(TelemetryEvent::DiskWriteOp(finalize_elapsed));
-                }
+                telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
                 let fin_res = fin_res?;
                 let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
                 if missing_delta > 0 {
@@ -698,6 +722,23 @@ impl NzbEngine {
                         .unwrap_or(0),
                 );
                 if let Some(fail_out) = fin_res.map(explain_missing) {
+                    if matches!(
+                        fail_out,
+                        DownloadPhaseOutcome::PausedByDiskFull(_)
+                            | DownloadPhaseOutcome::InterruptedForRecovery(_)
+                    ) {
+                        disk_coord
+                            .abort_and_join(&mut active_files, &mut telemetry)
+                            .await;
+                    } else {
+                        let _ = disk_coord
+                            .drain_and_shutdown(
+                                &mut active_files,
+                                &mut deferred_tentative,
+                                &mut telemetry,
+                            )
+                            .await;
+                    }
                     let du_final = du_session.abort_and_shutdown().await;
                     if let DownloadPhaseOutcome::Failed(ref reason) = fail_out {
                         self.finalize_download_summary_and_stage(
@@ -727,6 +768,16 @@ impl NzbEngine {
                     return Ok(fail_out);
                 }
             }
+        }
+
+        if let Some(drain_err) = disk_coord
+            .drain_and_shutdown(&mut active_files, &mut deferred_tentative, &mut telemetry)
+            .await
+        {
+            let _ = du_session.abort_and_shutdown().await;
+            self.clear_clean_resume_cache_for_job(&job.nzo_id);
+            self.store.update_job_progress(job)?;
+            return Ok(drain_err);
         }
 
         // Final safety net: before failing due to missing segments or unmatched deferred files,
@@ -1055,7 +1106,6 @@ impl NzbEngine {
                 .or_else(|| df.assembler.overlap_conflict())
                 .unwrap_or("Conflicting yEnc segment layout without matching PAR2 descriptor")
                 .to_string();
-            let _ = df.assembler.flush_available();
             df.assembler.close_open_file();
             if df.overlap_reject_count > 0 {
                 *missing_data_segments += df.overlap_reject_count;

@@ -350,6 +350,7 @@ pub(super) fn verify_par2_set_phase1_inner(
         }
 
         let open_file = File::open(&fpath)?;
+        let _ = crate::storage::advise_sequential(&open_file);
         let file_len = open_file.metadata()?.len();
         let cached_ok_slices = cached_map
             .map(|m| {

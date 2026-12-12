@@ -1,0 +1,388 @@
+use super::*;
+use crate::error::NzbError;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn make_deterministic_bytes(len: usize, seed: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(i >> 5).wrapping_add(seed)) & 0xFF) as u8)
+        .collect()
+}
+
+#[test]
+fn prefix_16k_cache_never_touches_disk_while_batch_is_inflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let fpath = dir.path().join("obfuscated.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let payload = make_deterministic_bytes(64 * 1024, 7);
+    let file_crc = crc32fast::hash(&payload);
+    let mut asm = FileAssembler::new(fpath.clone(), true, 4 * 1024 * 1024, Arc::clone(&metrics));
+
+    // Feed out-of-order segments covering [0..64 KiB): second 8 KiB first, then first 8 KiB, then tail.
+    let s2 = payload[8192..16384].to_vec();
+    let s1 = payload[0..8192].to_vec();
+    let s3 = payload[16384..65536].to_vec();
+
+    assert!(asm
+        .accept_segment_staged(
+            2,
+            8192,
+            s2.clone(),
+            crc32fast::hash(&s2),
+            65536,
+            Some(file_crc)
+        )
+        .unwrap());
+    assert!(asm.read_verified_prefix(16384).unwrap().is_none());
+
+    assert!(asm
+        .accept_segment_staged(
+            1,
+            0,
+            s1.clone(),
+            crc32fast::hash(&s1),
+            65536,
+            Some(file_crc)
+        )
+        .unwrap());
+    assert!(asm
+        .accept_segment_staged(
+            3,
+            16384,
+            s3.clone(),
+            crc32fast::hash(&s3),
+            65536,
+            Some(file_crc)
+        )
+        .unwrap());
+
+    // Pop all segments out of `pending_cache` into an un-executed `DiskWriteBatch`.
+    // At this moment, `pending_cache` is EMPTY AND `fpath` does NOT exist on disk yet!
+    let batch = asm
+        .take_flush_batch(0, "obfuscated.bin", 32 * 1024, 64 * 1024)
+        .expect("expected 64 KiB sequential batch");
+    assert_eq!(asm.cached_bytes(), 0);
+    assert!(
+        !fpath.exists(),
+        "file must not exist on disk before DiskWriter runs"
+    );
+
+    // `read_verified_prefix(16384)` must still return the exact verified 16 KiB prefix from RAM
+    // with ZERO disk reads!
+    let prefix = asm
+        .read_verified_prefix(16384)
+        .unwrap()
+        .expect("16 KiB prefix must be served from RAM cache");
+    assert_eq!(prefix, &payload[..16384]);
+    assert_eq!(metrics.total_read_ops.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 0);
+
+    // Dropping the unexecuted batch returns its cache accounting cleanly to zero.
+    assert_eq!(
+        metrics.current_cache_bytes.load(Ordering::SeqCst),
+        64 * 1024
+    );
+    drop(batch);
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn disk_writer_staged_flush_fifo_metrics_pool_and_zero_reread_finalize() {
+    clear_article_buf_pool();
+    let dir = tempfile::tempdir().unwrap();
+    let fpath = dir.path().join("staged_movie.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let seg_len = 512 * 1024;
+    let num_segs = 8usize;
+    let total_len = seg_len * num_segs; // 4 MiB
+    let payload = make_deterministic_bytes(total_len, 19);
+    let file_crc = crc32fast::hash(&payload);
+
+    let mut asm = FileAssembler::new(fpath.clone(), true, 16 * 1024 * 1024, Arc::clone(&metrics));
+    for idx in 0..num_segs {
+        let start = idx * seg_len;
+        let end = start + seg_len;
+        let mut buf = acquire_article_buf(seg_len);
+        buf.extend_from_slice(&payload[start..end]);
+        let seg_crc = crc32fast::hash(&buf);
+        assert!(asm
+            .accept_segment_staged(
+                (idx + 1) as u32,
+                start as u64,
+                buf,
+                seg_crc,
+                total_len as u64,
+                Some(file_crc),
+            )
+            .unwrap());
+    }
+
+    // While buffered in RAM: `written_ranges` / `resume_checkpoint()` MUST be empty!
+    assert_eq!(asm.cached_bytes(), total_len);
+    assert_eq!(
+        metrics.current_cache_bytes.load(Ordering::SeqCst),
+        total_len
+    );
+    assert!(
+        asm.resume_checkpoint().is_none(),
+        "unflushed RAM segments must never appear in resume_checkpoint"
+    );
+    assert!(!asm.is_range_written(0, seg_len as u64));
+
+    let (mut writer, rx) = DiskWriter::spawn_channel(Arc::clone(&metrics), None).unwrap();
+
+    // Pop 4 MiB batch -> `asm.cached_bytes()` becomes 0, while `metrics.current_cache_bytes`
+    // stays `4 MiB` until `DiskWriter` physically writes and recycles the pooled buffers!
+    let batch = asm
+        .take_flush_batch(0, "staged_movie.bin", 4 * 1024 * 1024, 24 * 1024 * 1024)
+        .expect("expected 4 MiB flush batch");
+    assert_eq!(asm.cached_bytes(), 0);
+    assert_eq!(
+        metrics.current_cache_bytes.load(Ordering::SeqCst),
+        total_len
+    );
+    assert_eq!(
+        batch.runs.len(),
+        1,
+        "8 adjacent segments must coalesce into 1 vectored run"
+    );
+    assert_eq!(batch.verified_segs.len(), num_segs);
+
+    writer.send(DiskWriteCommand::WriteBatch(batch)).unwrap();
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::BatchFlushed {
+            file_index,
+            queued_bytes,
+            written_runs,
+            verified_segs,
+            write_ops,
+            ..
+        } => {
+            assert_eq!(file_index, 0);
+            assert_eq!(queued_bytes, total_len);
+            assert_eq!(written_runs, vec![(0, total_len as u64)]);
+            assert_eq!(verified_segs.len(), num_segs);
+            assert_eq!(write_ops, 1);
+            asm.confirm_batch_written(&written_runs);
+        }
+        other => panic!("expected BatchFlushed, got {other:?}"),
+    }
+
+    // Pooled buffers were returned and live cache bytes dropped to 0.
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+    assert!(
+        ARTICLE_BUF_POOL.lock().len() >= num_segs.min(ARTICLE_BUF_POOL_MAX_COUNT),
+        "written buffers must be recycled into ARTICLE_BUF_POOL"
+    );
+    assert!(asm.is_range_written(0, total_len as u64));
+    assert_eq!(
+        asm.resume_checkpoint().unwrap().ranges,
+        vec![(0, total_len as u64)]
+    );
+
+    // Staged finalize trims/closes handle on DiskWriter and combines CRC32 with 0 disk reads.
+    let plan = asm.prepare_staged_finalize().unwrap();
+    assert!(!plan.need_disk_crc32);
+    assert_eq!(plan.in_memory_crc32, Some(file_crc));
+
+    writer
+        .send(DiskWriteCommand::FinalizeFile {
+            op_id: 42,
+            file_index: 0,
+            filename: "staged_movie.bin".into(),
+            path: fpath.clone(),
+            total_size: plan.total_size,
+            prealloc_target: plan.prealloc_target,
+            need_disk_crc32: plan.need_disk_crc32,
+        })
+        .unwrap();
+
+    let disk_res = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 42,
+            outcome: DiskOpOutcome::Finalized(Ok(res)),
+            ..
+        } => res,
+        other => panic!("expected Finalized(Ok), got {other:?}"),
+    };
+    assert_eq!(
+        writer.open_handle_count(),
+        0,
+        "FinalizeFile must close open handle"
+    );
+
+    let fin = asm
+        .complete_staged_finalize(plan, disk_res.disk_crc32)
+        .unwrap();
+    assert_eq!(fin.total_size, total_len as u64);
+    assert_eq!(fin.computed_crc32, Some(file_crc));
+    assert_eq!(metrics.total_read_ops.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read(&fpath).unwrap(), payload);
+
+    writer.shutdown_and_join_blocking();
+}
+
+#[test]
+fn disk_writer_fifo_truncate_after_inflight_write_and_abort_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let fpath = dir.path().join("oversized.bin");
+    let metrics = Arc::new(StorageMetrics::default());
+
+    let seg_len = 256 * 1024;
+    let payload = make_deterministic_bytes(seg_len * 3, 91); // 768 KiB tentative
+    let auth_len = (seg_len * 2) as u64; // 512 KiB authoritative PAR2 length
+
+    let mut asm = FileAssembler::new(fpath.clone(), true, 8 * 1024 * 1024, Arc::clone(&metrics));
+    for idx in 0..3 {
+        let s = idx * seg_len;
+        let chunk = payload[s..s + seg_len].to_vec();
+        let crc = crc32fast::hash(&chunk);
+        asm.accept_segment_staged(
+            (idx + 1) as u32,
+            s as u64,
+            chunk,
+            crc,
+            (seg_len * 3) as u64,
+            None,
+        )
+        .unwrap();
+    }
+
+    let (mut writer, rx) = DiskWriter::spawn_channel(Arc::clone(&metrics), None).unwrap();
+    writer.set_write_delay_ms(20);
+
+    // Pop first 2+1 segments (all 3 segments) into an in-flight batch, and IMMEDIATELY enqueue
+    // `TruncateFile` to `auth_len` while the write batch is still delayed in the FIFO queue!
+    let batch = asm.take_all_flush_batch(7, "oversized.bin").unwrap();
+    writer.send(DiskWriteCommand::WriteBatch(batch)).unwrap();
+    writer
+        .send(DiskWriteCommand::TruncateFile {
+            op_id: 99,
+            file_index: 7,
+            path: fpath.clone(),
+            authoritative_len: auth_len,
+            prealloc_target: Some(auth_len),
+        })
+        .unwrap();
+
+    // Event 1 MUST be BatchFlushed, followed strictly by Event 2 Truncated(Ok(())).
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::BatchFlushed { written_runs, .. } => {
+            asm.confirm_batch_written(&written_runs);
+        }
+        other => panic!("expected BatchFlushed first in FIFO order, got {other:?}"),
+    }
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 99,
+            outcome: DiskOpOutcome::Truncated(Ok(())),
+            ..
+        } => {}
+        other => panic!("expected Truncated(Ok), got {other:?}"),
+    }
+
+    let rep = asm.apply_authoritative_size_in_memory(auth_len);
+    assert_eq!(rep.evicted_segments, vec![3]);
+    assert_eq!(rep.evicted_bytes, seg_len as u64);
+    assert_eq!(rep.evicted_unflushed_bytes, 0);
+
+    let plan = asm.prepare_staged_finalize().unwrap();
+    writer
+        .send(DiskWriteCommand::FinalizeFile {
+            op_id: 100,
+            file_index: 7,
+            filename: "oversized.bin".into(),
+            path: fpath.clone(),
+            total_size: plan.total_size,
+            prealloc_target: plan.prealloc_target,
+            need_disk_crc32: plan.need_disk_crc32,
+        })
+        .unwrap();
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 100,
+            outcome: DiskOpOutcome::Finalized(Ok(res)),
+            ..
+        } => {
+            asm.complete_staged_finalize(plan, res.disk_crc32).unwrap();
+        }
+        other => panic!("expected Finalized(Ok), got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&fpath).unwrap(),
+        &payload[..auth_len as usize]
+    );
+
+    // Now verify fault injection (`DiskFullTemp`) and rapid `abort_and_join_blocking` cleanup!
+    let fault_mode = Arc::new(AtomicU8::new(1));
+    let fault_mode_probe = Arc::clone(&fault_mode);
+    let probe: StorageFaultProbe =
+        Arc::new(move || match fault_mode_probe.load(Ordering::SeqCst) {
+            1 => Some(StorageFault::DiskFullTemp),
+            2 => Some(StorageFault::FailBeforeWrite),
+            _ => None,
+        });
+    let (mut fault_writer, fault_rx) =
+        DiskWriter::spawn_channel(Arc::clone(&metrics), Some(probe)).unwrap();
+
+    let mut asm2 = FileAssembler::new(
+        dir.path().join("diskfull.bin"),
+        true,
+        4 * 1024 * 1024,
+        Arc::clone(&metrics),
+    );
+    let chunk = make_deterministic_bytes(128 * 1024, 3);
+    asm2.accept_segment_staged(
+        1,
+        0,
+        chunk.clone(),
+        crc32fast::hash(&chunk),
+        128 * 1024,
+        None,
+    )
+    .unwrap();
+    let b_full = asm2.take_all_flush_batch(1, "diskfull.bin").unwrap();
+    fault_writer
+        .send(DiskWriteCommand::WriteBatch(b_full))
+        .unwrap();
+    match fault_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::BatchError {
+            err: NzbError::DiskFull(_),
+            ..
+        } => {}
+        other => panic!("expected DiskFull BatchError, got {other:?}"),
+    }
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(fault_writer.open_handle_count(), 0);
+
+    // Queue 5 slow batches (5 x 400ms = 2.0s if un-aborted) and verify abort returns quickly and drops buffers.
+    fault_mode.store(0, Ordering::SeqCst);
+    fault_writer.set_write_delay_ms(400);
+    for i in 0..5u32 {
+        let mut a = FileAssembler::new(
+            dir.path().join(format!("cancel_{i}.bin")),
+            true,
+            4 * 1024 * 1024,
+            Arc::clone(&metrics),
+        );
+        let c = make_deterministic_bytes(128 * 1024, i as usize);
+        a.accept_segment_staged(1, 0, c.clone(), crc32fast::hash(&c), 128 * 1024, None)
+            .unwrap();
+        let b = a
+            .take_all_flush_batch(10 + i as usize, "cancel.bin")
+            .unwrap();
+        fault_writer.send(DiskWriteCommand::WriteBatch(b)).unwrap();
+    }
+    let abort_started = Instant::now();
+    fault_writer.abort_and_join_blocking();
+    assert!(
+        abort_started.elapsed() < Duration::from_millis(500),
+        "abort_and_join_blocking must interrupt sleep and drop unstarted batches rapidly"
+    );
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(fault_writer.open_handle_count(), 0);
+    writer.shutdown_and_join_blocking();
+}

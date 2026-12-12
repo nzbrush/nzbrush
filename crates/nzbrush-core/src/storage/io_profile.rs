@@ -627,6 +627,12 @@ impl AdaptiveWriteLatencyMonitor {
     }
 
     /// Record a completed disk flush duration and return the updated [`StorageProfileParams`].
+    #[inline]
+    pub fn observe(&self, duration: Duration) -> StorageProfileParams {
+        self.record_flush_latency(duration)
+    }
+
+    /// Record a completed disk flush duration and return the updated [`StorageProfileParams`].
     pub fn record_flush_latency(&self, duration: Duration) -> StorageProfileParams {
         let sample_us = duration.as_micros().min(u64::MAX as u128) as u64;
         let mut ring = self.ring.lock();

@@ -816,6 +816,7 @@ impl NzbEngine {
         file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
         file_total_segs: &HashMap<usize, (String, u64)>,
         telemetry: &mut DownloadPipelineTelemetry,
+        disk_coord: &mut super::disk_write_coord::DiskWriteCoordinator,
         dispatch_meta: &mut super::SegmentDispatchSlab,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
@@ -1072,7 +1073,19 @@ impl NzbEngine {
 
             if let Some(ref spec) = matched_par2_spec {
                 let was_auth = assembler.authoritative_size() == Some(spec.length);
-                let resize_rep = assembler.apply_authoritative_size(spec.length)?;
+                let resize_rep = assembler.apply_authoritative_size_in_memory(spec.length);
+                if fpath.is_file() {
+                    disk_coord
+                        .truncate_file(
+                            file.file_index,
+                            fpath.clone(),
+                            spec.length,
+                            assembler.preallocation_target(),
+                            None,
+                            telemetry,
+                        )
+                        .await?;
+                }
                 if !resize_rep.evicted_segments.is_empty() {
                     invalidated_segs.extend(resize_rep.evicted_segments.iter().copied());
                     invalidated_bytes = invalidated_bytes.saturating_add(resize_rep.evicted_bytes);
@@ -1147,7 +1160,19 @@ impl NzbEngine {
 
         if let Some(ref spec) = matched_par2_spec {
             if assembler.authoritative_size() != Some(spec.length) {
-                let _ = assembler.apply_authoritative_size(spec.length)?;
+                let _ = assembler.apply_authoritative_size_in_memory(spec.length);
+                if fpath.is_file() {
+                    disk_coord
+                        .truncate_file(
+                            file.file_index,
+                            fpath.clone(),
+                            spec.length,
+                            assembler.preallocation_target(),
+                            None,
+                            telemetry,
+                        )
+                        .await?;
+                }
             }
             if file.actual_total_size != Some(spec.length) {
                 file.actual_total_size = Some(spec.length);
@@ -1185,8 +1210,11 @@ impl NzbEngine {
                 verified_segment_count,
                 total_segments,
                 pending_db_verified: Vec::new(),
+                pending_dup_verified: Vec::new(),
                 pending_db_states: Vec::new(),
                 pending_delta_bytes: 0,
+                accepted_unflushed_bytes: 0,
+                awaiting_finalize_op: None,
                 file_meta_dirty: false,
                 cached_prefix_16k_md5: None,
                 last_bind_attempt_key: None,
@@ -1208,17 +1236,19 @@ impl NzbEngine {
                 .declared_file_crc32()
                 .or(af.last_declared_crc32);
             let missing_before = *missing_data_segments;
-            let wops_before = self.limiter.metrics.total_write_ops.load(Ordering::Relaxed);
             let finalize_started = Instant::now();
             let fin_res = NzbEngine::finalize_or_defer_active_file(
                 &self.store,
                 job,
                 cfg,
                 af,
+                None,
                 active_files,
                 deferred_tentative,
                 streaming_par2,
                 du_session,
+                disk_coord,
+                telemetry,
                 missing_data_segments,
                 &self.limiter.metrics,
                 has_confirmed_recovery,
@@ -1228,11 +1258,7 @@ impl NzbEngine {
                 ignorable_aux_indices.contains(&af_idx),
             )
             .await;
-            let finalize_elapsed = finalize_started.elapsed();
-            telemetry.record(TelemetryEvent::FileFinalize(finalize_elapsed));
-            if self.limiter.metrics.total_write_ops.load(Ordering::Relaxed) > wops_before {
-                telemetry.record(TelemetryEvent::DiskWriteOp(finalize_elapsed));
-            }
+            telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
             let fin_res = fin_res?;
             let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
             if missing_delta > 0 {
@@ -1314,8 +1340,11 @@ impl NzbEngine {
                 verified_segment_count,
                 total_segments,
                 pending_db_verified: Vec::with_capacity(db_batch_size),
+                pending_dup_verified: Vec::new(),
                 pending_db_states: Vec::new(),
                 pending_delta_bytes: 0,
+                accepted_unflushed_bytes: 0,
+                awaiting_finalize_op: None,
                 last_total_size,
                 last_declared_crc32,
                 last_has_unverified_part_crc,
@@ -1328,6 +1357,7 @@ impl NzbEngine {
                 overlap_reject_count: 0,
             },
         );
+        disk_coord.observe_active_file_count(active_files.len());
         Ok(None)
     }
 }

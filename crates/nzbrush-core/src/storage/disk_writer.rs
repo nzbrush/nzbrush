@@ -1,0 +1,1086 @@
+use super::pool::release_article_buf;
+use super::prealloc::{set_len_and_trim_prealloc, try_preallocate_file};
+use super::{
+    compute_file_crc32, map_disk_err, write_all_vectored, StorageFault, StorageFaultProbe,
+    StorageMetrics, VerifiedSegmentRecord,
+};
+use crate::error::{NzbError, Result};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+static ACTIVE_PATH_DELAY_HOOKS: AtomicUsize = AtomicUsize::new(0);
+static PATH_WRITE_DELAYS: Mutex<Vec<(u64, PathBuf, Duration)>> = Mutex::new(Vec::new());
+static NEXT_PATH_DELAY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard for per-path write latency injection in deterministic slow-disk tests.
+/// Scoped to a directory prefix so parallel test cases never interfere with one another.
+pub struct PathWriteDelayGuard {
+    id: u64,
+}
+
+impl Drop for PathWriteDelayGuard {
+    fn drop(&mut self) {
+        let mut hooks = PATH_WRITE_DELAYS.lock();
+        let before = hooks.len();
+        hooks.retain(|(id, _, _)| *id != self.id);
+        let removed = before.saturating_sub(hooks.len());
+        if removed > 0 {
+            ACTIVE_PATH_DELAY_HOOKS.fetch_sub(removed, Ordering::Release);
+        }
+    }
+}
+
+/// Register an artificial per-batch write delay for files under `path_prefix`.
+pub fn register_path_write_delay(path_prefix: PathBuf, delay: Duration) -> PathWriteDelayGuard {
+    let id = NEXT_PATH_DELAY_ID.fetch_add(1, Ordering::Relaxed);
+    let mut hooks = PATH_WRITE_DELAYS.lock();
+    hooks.push((id, path_prefix, delay));
+    ACTIVE_PATH_DELAY_HOOKS.fetch_add(1, Ordering::Release);
+    PathWriteDelayGuard { id }
+}
+
+/// Compute lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, data))
+}
+
+#[inline]
+fn lookup_path_write_delay(path: &Path) -> Option<Duration> {
+    if ACTIVE_PATH_DELAY_HOOKS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let hooks = PATH_WRITE_DELAYS.lock();
+    hooks
+        .iter()
+        .rev()
+        .find(|(_, prefix, _)| path.starts_with(prefix))
+        .map(|(_, _, d)| *d)
+}
+
+/// Contiguous byte run `[start, end)` composed of one or more adjacent decoded segments.
+#[derive(Debug)]
+pub struct DiskWriteRun {
+    pub start: u64,
+    pub end: u64,
+    pub segs: Vec<(u64, Vec<u8>)>,
+}
+
+/// Self-releasing batch of decoded segment buffers extracted from [`super::FileAssembler`].
+///
+/// Any buffers still present when [`DiskWriteBatch`] is dropped (e.g., on cancellation or mid-batch
+/// write failure) are automatically returned to `ARTICLE_BUF_POOL` and deducted from
+/// [`StorageMetrics::current_cache_bytes`].
+pub struct DiskWriteBatch {
+    pub file_index: usize,
+    pub filename: String,
+    pub path: PathBuf,
+    pub prealloc_target: Option<u64>,
+    pub runs: Vec<DiskWriteRun>,
+    pub verified_segs: Vec<VerifiedSegmentRecord>,
+    pub total_bytes: usize,
+    pub(super) unaccounted_cache_bytes: usize,
+    pub(super) metrics: Arc<StorageMetrics>,
+}
+
+impl DiskWriteBatch {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        file_index: usize,
+        filename: String,
+        path: PathBuf,
+        prealloc_target: Option<u64>,
+        runs: Vec<DiskWriteRun>,
+        verified_segs: Vec<VerifiedSegmentRecord>,
+        total_bytes: usize,
+        metrics: Arc<StorageMetrics>,
+    ) -> Self {
+        Self {
+            file_index,
+            filename,
+            path,
+            prealloc_target,
+            runs,
+            verified_segs,
+            total_bytes,
+            unaccounted_cache_bytes: total_bytes,
+            metrics,
+        }
+    }
+}
+
+impl Drop for DiskWriteBatch {
+    fn drop(&mut self) {
+        for run in self.runs.drain(..) {
+            for (_, buf) in run.segs {
+                release_article_buf(buf);
+            }
+        }
+        if self.unaccounted_cache_bytes > 0 {
+            self.metrics.record_cache_sub(self.unaccounted_cache_bytes);
+            self.unaccounted_cache_bytes = 0;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DiskFinalizeResult {
+    pub disk_crc32: Option<u32>,
+    pub elapsed: Duration,
+    pub did_write_op: bool,
+}
+
+#[derive(Debug)]
+pub enum DiskOpOutcome {
+    Flushed {
+        file_len: Option<u64>,
+        elapsed: Duration,
+    },
+    Truncated(Result<()>),
+    SetLenAndClosed(Result<()>),
+    Finalized(Result<DiskFinalizeResult>),
+    Closed,
+}
+
+#[derive(Debug)]
+pub enum DiskWriteEvent {
+    BatchFlushed {
+        file_index: usize,
+        queued_bytes: usize,
+        written_runs: Vec<(u64, u64)>,
+        verified_segs: Vec<VerifiedSegmentRecord>,
+        write_ops: u64,
+        elapsed: Duration,
+    },
+    BatchError {
+        file_index: usize,
+        filename: String,
+        queued_bytes: usize,
+        err: NzbError,
+    },
+    OpCompleted {
+        op_id: u64,
+        file_index: usize,
+        outcome: DiskOpOutcome,
+    },
+}
+
+pub enum DiskWriteCommand {
+    WriteBatch(DiskWriteBatch),
+    FlushBarrier {
+        op_id: u64,
+        file_index: usize,
+        close_handle: bool,
+    },
+    TruncateFile {
+        op_id: u64,
+        file_index: usize,
+        path: PathBuf,
+        authoritative_len: u64,
+        prealloc_target: Option<u64>,
+    },
+    SetFileLenAndClose {
+        op_id: u64,
+        file_index: usize,
+        path: PathBuf,
+        target_len: u64,
+        only_if_shorter: bool,
+    },
+    FinalizeFile {
+        op_id: u64,
+        file_index: usize,
+        filename: String,
+        path: PathBuf,
+        total_size: u64,
+        prealloc_target: Option<u64>,
+        need_disk_crc32: bool,
+    },
+    CloseFile {
+        op_id: Option<u64>,
+        file_index: usize,
+    },
+    CloseAllAndShutdown,
+}
+
+struct OpenDiskFile {
+    file: File,
+    preallocated_size: u64,
+    cursor: Option<u64>,
+}
+
+/// Dedicated OS-thread worker owning open target file handles and executing all physical disk
+/// writes, preallocations, truncations, and finalizations off the async NNTP download coordinator.
+pub struct DiskWriter {
+    cmd_tx: Option<mpsc::Sender<DiskWriteCommand>>,
+    abort_flag: Arc<AtomicBool>,
+    write_delay_ms: Arc<AtomicU64>,
+    open_handle_count: Arc<AtomicUsize>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl DiskWriter {
+    pub fn spawn_with_sink<F>(
+        metrics: Arc<StorageMetrics>,
+        fault_probe: Option<StorageFaultProbe>,
+        event_sink: F,
+    ) -> Result<Self>
+    where
+        F: Fn(DiskWriteEvent) + Send + 'static,
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DiskWriteCommand>();
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let write_delay_ms = Arc::new(AtomicU64::new(0));
+        let open_handle_count = Arc::new(AtomicUsize::new(0));
+
+        let abort_worker = Arc::clone(&abort_flag);
+        let delay_worker = Arc::clone(&write_delay_ms);
+        let open_count_worker = Arc::clone(&open_handle_count);
+
+        let join_handle = std::thread::Builder::new()
+            .name("nzbrush-disk-writer".into())
+            .spawn(move || {
+                run_disk_writer_loop(
+                    cmd_rx,
+                    metrics,
+                    fault_probe,
+                    abort_worker,
+                    delay_worker,
+                    open_count_worker,
+                    event_sink,
+                );
+            })
+            .map_err(|e| NzbError::Storage(format!("Failed spawning disk writer thread: {e}")))?;
+
+        Ok(Self {
+            cmd_tx: Some(cmd_tx),
+            abort_flag,
+            write_delay_ms,
+            open_handle_count,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    pub fn spawn_channel(
+        metrics: Arc<StorageMetrics>,
+        fault_probe: Option<StorageFaultProbe>,
+    ) -> Result<(Self, mpsc::Receiver<DiskWriteEvent>)> {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let writer = Self::spawn_with_sink(metrics, fault_probe, move |ev| {
+            let _ = ev_tx.send(ev);
+        })?;
+        Ok((writer, ev_rx))
+    }
+
+    pub fn set_write_delay_ms(&self, delay_ms: u64) {
+        self.write_delay_ms.store(delay_ms, Ordering::Release);
+    }
+
+    /// Live count of file descriptors currently held open by the worker thread.
+    pub fn open_handle_count(&self) -> usize {
+        self.open_handle_count.load(Ordering::Acquire)
+    }
+
+    pub fn send(&self, cmd: DiskWriteCommand) -> Result<()> {
+        let Some(ref tx) = self.cmd_tx else {
+            return Err(NzbError::Storage(
+                "Disk writer channel already closed".into(),
+            ));
+        };
+        tx.send(cmd)
+            .map_err(|_| NzbError::Storage("Disk writer worker exited unexpectedly".into()))
+    }
+
+    pub fn request_abort(&self) {
+        self.abort_flag.store(true, Ordering::Release);
+    }
+
+    /// Initiate graceful drain of all previously queued commands followed by handle teardown,
+    /// returning the worker thread `JoinHandle` so async callers can join inside `spawn_blocking`.
+    pub fn begin_graceful_shutdown(&mut self) -> Option<JoinHandle<()>> {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(DiskWriteCommand::CloseAllAndShutdown);
+        }
+        self.join_handle.take()
+    }
+
+    /// Immediately flag abort (skipping unstarted queued batches and releasing pooled buffers),
+    /// drop the command sender, and return the worker `JoinHandle` to await handle closure.
+    pub fn begin_abort_shutdown(&mut self) -> Option<JoinHandle<()>> {
+        self.abort_flag.store(true, Ordering::Release);
+        self.cmd_tx.take();
+        self.join_handle.take()
+    }
+
+    pub fn shutdown_and_join_blocking(&mut self) {
+        if let Some(jh) = self.begin_graceful_shutdown() {
+            let _ = jh.join();
+        }
+    }
+
+    pub fn abort_and_join_blocking(&mut self) {
+        if let Some(jh) = self.begin_abort_shutdown() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for DiskWriter {
+    fn drop(&mut self) {
+        if self.join_handle.is_some() {
+            self.abort_and_join_blocking();
+        }
+    }
+}
+
+fn sleep_interruptible(total: Duration, abort_flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if abort_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(5));
+        std::thread::sleep(step);
+    }
+}
+
+fn ensure_open_disk_file<'a>(
+    open_files: &'a mut HashMap<usize, OpenDiskFile>,
+    open_handle_count: &AtomicUsize,
+    file_index: usize,
+    path: &Path,
+    prealloc_target: Option<u64>,
+) -> Result<&'a mut OpenDiskFile> {
+    let cur_len = open_files.len();
+    let entry = match open_files.entry(file_index) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(map_disk_err)?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(map_disk_err)?;
+            open_handle_count.store(cur_len + 1, Ordering::Release);
+            v.insert(OpenDiskFile {
+                file,
+                preallocated_size: 0,
+                cursor: None,
+            })
+        }
+    };
+    if let Some(target) = prealloc_target {
+        if target > entry.preallocated_size {
+            try_preallocate_file(&entry.file, target);
+            entry.preallocated_size = target;
+        }
+    }
+    Ok(entry)
+}
+
+fn close_disk_file(
+    open_files: &mut HashMap<usize, OpenDiskFile>,
+    open_handle_count: &AtomicUsize,
+    file_index: usize,
+) -> Option<OpenDiskFile> {
+    let removed = open_files.remove(&file_index);
+    if removed.is_some() {
+        open_handle_count.store(open_files.len(), Ordering::Release);
+    }
+    removed
+}
+
+fn run_disk_writer_loop<F>(
+    cmd_rx: mpsc::Receiver<DiskWriteCommand>,
+    metrics: Arc<StorageMetrics>,
+    fault_probe: Option<StorageFaultProbe>,
+    abort_flag: Arc<AtomicBool>,
+    write_delay_ms: Arc<AtomicU64>,
+    open_handle_count: Arc<AtomicUsize>,
+    event_sink: F,
+) where
+    F: Fn(DiskWriteEvent) + Send + 'static,
+{
+    let mut open_files: HashMap<usize, OpenDiskFile> = HashMap::new();
+    let current_fault = || -> Option<StorageFault> { fault_probe.as_ref().and_then(|p| p()) };
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            DiskWriteCommand::WriteBatch(mut batch) => {
+                if abort_flag.load(Ordering::Acquire) {
+                    // Dropping `batch` returns pooled buffers and updates StorageMetrics.
+                    drop(batch);
+                    continue;
+                }
+
+                let file_index = batch.file_index;
+                let queued_bytes = batch.total_bytes;
+
+                let local_delay = write_delay_ms.load(Ordering::Acquire);
+                let delay = if local_delay > 0 {
+                    Some(Duration::from_millis(local_delay))
+                } else {
+                    lookup_path_write_delay(&batch.path)
+                };
+                if let Some(d) = delay {
+                    if !sleep_interruptible(d, &abort_flag) {
+                        drop(batch);
+                        continue;
+                    }
+                }
+
+                let started = Instant::now();
+
+                if let Some(fault) = current_fault() {
+                    match fault {
+                        StorageFault::FailBeforeWrite => {
+                            let filename = std::mem::take(&mut batch.filename);
+                            drop(batch);
+                            let _ =
+                                close_disk_file(&mut open_files, &open_handle_count, file_index);
+                            event_sink(DiskWriteEvent::BatchError {
+                                file_index,
+                                filename,
+                                queued_bytes,
+                                err: NzbError::Storage("Injected fault: FailBeforeWrite".into()),
+                            });
+                            continue;
+                        }
+                        StorageFault::DiskFullTemp => {
+                            let filename = std::mem::take(&mut batch.filename);
+                            drop(batch);
+                            let _ =
+                                close_disk_file(&mut open_files, &open_handle_count, file_index);
+                            event_sink(DiskWriteEvent::BatchError {
+                                file_index,
+                                filename,
+                                queued_bytes,
+                                err: NzbError::DiskFull(
+                                    "Injected fault: temporary download disk full".into(),
+                                ),
+                            });
+                            continue;
+                        }
+                        StorageFault::FailAfterWriteBeforeSync => {}
+                    }
+                }
+
+                let entry = match ensure_open_disk_file(
+                    &mut open_files,
+                    &open_handle_count,
+                    file_index,
+                    &batch.path,
+                    batch.prealloc_target,
+                ) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let filename = std::mem::take(&mut batch.filename);
+                        drop(batch);
+                        event_sink(DiskWriteEvent::BatchError {
+                            file_index,
+                            filename,
+                            queued_bytes,
+                            err,
+                        });
+                        continue;
+                    }
+                };
+
+                let mut written_runs = Vec::with_capacity(batch.runs.len());
+                let mut write_ops = 0u64;
+                let mut write_err: Option<NzbError> = None;
+
+                while let Some(run) = batch.runs.first() {
+                    let run_start = run.start;
+                    let run_end = run.end;
+                    let run_bytes = (run_end - run_start) as usize;
+                    if run_bytes > 0 {
+                        let res = (|| -> std::io::Result<()> {
+                            if entry.cursor != Some(run_start) {
+                                entry.file.seek(SeekFrom::Start(run_start))?;
+                            }
+                            if run.segs.len() == 1 {
+                                entry.file.write_all(&run.segs[0].1)?;
+                            } else {
+                                write_all_vectored(&mut entry.file, &run.segs)?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            entry.cursor = None;
+                            write_err = Some(map_disk_err(e));
+                            break;
+                        }
+                        entry.cursor = Some(run_end);
+                        written_runs.push((run_start, run_end));
+                        write_ops += 1;
+                        metrics.record_write(run_bytes as u64);
+                    }
+                    let finished_run = batch.runs.remove(0);
+                    for (_, seg_buf) in finished_run.segs {
+                        release_article_buf(seg_buf);
+                    }
+                    if run_bytes > 0 {
+                        metrics.record_cache_sub(run_bytes);
+                        batch.unaccounted_cache_bytes =
+                            batch.unaccounted_cache_bytes.saturating_sub(run_bytes);
+                    }
+                }
+
+                if let Some(err) = write_err {
+                    let filename = std::mem::take(&mut batch.filename);
+                    drop(batch);
+                    let _ = close_disk_file(&mut open_files, &open_handle_count, file_index);
+                    event_sink(DiskWriteEvent::BatchError {
+                        file_index,
+                        filename,
+                        queued_bytes,
+                        err,
+                    });
+                    continue;
+                }
+
+                metrics.cache_flushes.fetch_add(1, Ordering::Relaxed);
+
+                if current_fault() == Some(StorageFault::FailAfterWriteBeforeSync) {
+                    let filename = std::mem::take(&mut batch.filename);
+                    drop(batch);
+                    let _ = close_disk_file(&mut open_files, &open_handle_count, file_index);
+                    event_sink(DiskWriteEvent::BatchError {
+                        file_index,
+                        filename,
+                        queued_bytes,
+                        err: NzbError::Storage("Injected fault: FailAfterWriteBeforeSync".into()),
+                    });
+                    continue;
+                }
+
+                if let Err(e) = entry.file.flush() {
+                    let filename = std::mem::take(&mut batch.filename);
+                    drop(batch);
+                    let _ = close_disk_file(&mut open_files, &open_handle_count, file_index);
+                    event_sink(DiskWriteEvent::BatchError {
+                        file_index,
+                        filename,
+                        queued_bytes,
+                        err: map_disk_err(e),
+                    });
+                    continue;
+                }
+
+                let verified_segs = std::mem::take(&mut batch.verified_segs);
+                let elapsed = started.elapsed();
+                drop(batch);
+
+                event_sink(DiskWriteEvent::BatchFlushed {
+                    file_index,
+                    queued_bytes,
+                    written_runs,
+                    verified_segs,
+                    write_ops,
+                    elapsed,
+                });
+            }
+
+            DiskWriteCommand::FlushBarrier {
+                op_id,
+                file_index,
+                close_handle,
+            } => {
+                let started = Instant::now();
+                let mut file_len = None;
+                if close_handle {
+                    if let Some(mut entry) =
+                        close_disk_file(&mut open_files, &open_handle_count, file_index)
+                    {
+                        let _ = entry.file.flush();
+                        file_len = entry.file.metadata().ok().map(|m| m.len());
+                    }
+                } else if let Some(entry) = open_files.get_mut(&file_index) {
+                    let _ = entry.file.flush();
+                    file_len = entry.file.metadata().ok().map(|m| m.len());
+                }
+                event_sink(DiskWriteEvent::OpCompleted {
+                    op_id,
+                    file_index,
+                    outcome: DiskOpOutcome::Flushed {
+                        file_len,
+                        elapsed: started.elapsed(),
+                    },
+                });
+            }
+
+            DiskWriteCommand::TruncateFile {
+                op_id,
+                file_index,
+                path,
+                authoritative_len,
+                prealloc_target,
+            } => {
+                if abort_flag.load(Ordering::Acquire) {
+                    event_sink(DiskWriteEvent::OpCompleted {
+                        op_id,
+                        file_index,
+                        outcome: DiskOpOutcome::Truncated(Err(NzbError::Cancelled)),
+                    });
+                    continue;
+                }
+                let res = (|| -> Result<()> {
+                    if open_files.contains_key(&file_index) || path.is_file() {
+                        let entry = ensure_open_disk_file(
+                            &mut open_files,
+                            &open_handle_count,
+                            file_index,
+                            &path,
+                            None,
+                        )?;
+                        let actual_len = entry.file.metadata().map_err(map_disk_err)?.len();
+                        if actual_len > authoritative_len
+                            || entry.preallocated_size > authoritative_len
+                        {
+                            let trim_to = actual_len.min(authoritative_len);
+                            set_len_and_trim_prealloc(
+                                &entry.file,
+                                actual_len,
+                                trim_to,
+                                entry.preallocated_size,
+                            )
+                            .map_err(map_disk_err)?;
+                            entry.file.flush().map_err(map_disk_err)?;
+                            entry.preallocated_size = trim_to;
+                            entry.cursor = None;
+                        }
+                        if let Some(target) = prealloc_target {
+                            if target > entry.preallocated_size {
+                                try_preallocate_file(&entry.file, target);
+                                entry.preallocated_size = target;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                event_sink(DiskWriteEvent::OpCompleted {
+                    op_id,
+                    file_index,
+                    outcome: DiskOpOutcome::Truncated(res),
+                });
+            }
+
+            DiskWriteCommand::SetFileLenAndClose {
+                op_id,
+                file_index,
+                path,
+                target_len,
+                only_if_shorter,
+            } => {
+                let res = (|| -> Result<()> {
+                    if let Some(mut entry) =
+                        close_disk_file(&mut open_files, &open_handle_count, file_index)
+                    {
+                        let cur_len = entry.file.metadata().map_err(map_disk_err)?.len();
+                        if !only_if_shorter || cur_len < target_len {
+                            let _ = entry.file.set_len(target_len);
+                        }
+                        let _ = entry.file.flush();
+                    } else if path.exists() {
+                        if let Ok(f) = OpenOptions::new().write(true).open(&path) {
+                            let should_set = if only_if_shorter {
+                                f.metadata().map(|m| m.len() < target_len).unwrap_or(false)
+                            } else {
+                                true
+                            };
+                            if should_set {
+                                let _ = f.set_len(target_len);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                event_sink(DiskWriteEvent::OpCompleted {
+                    op_id,
+                    file_index,
+                    outcome: DiskOpOutcome::SetLenAndClosed(res),
+                });
+            }
+
+            DiskWriteCommand::FinalizeFile {
+                op_id,
+                file_index,
+                filename: _,
+                path,
+                total_size,
+                prealloc_target,
+                need_disk_crc32,
+            } => {
+                if abort_flag.load(Ordering::Acquire) {
+                    let _ = close_disk_file(&mut open_files, &open_handle_count, file_index);
+                    event_sink(DiskWriteEvent::OpCompleted {
+                        op_id,
+                        file_index,
+                        outcome: DiskOpOutcome::Finalized(Err(NzbError::Cancelled)),
+                    });
+                    continue;
+                }
+
+                let started = Instant::now();
+                let res = (|| -> Result<DiskFinalizeResult> {
+                    if !open_files.contains_key(&file_index) && !path.is_file() {
+                        if let Some(fault) = current_fault() {
+                            match fault {
+                                StorageFault::FailBeforeWrite => {
+                                    return Err(NzbError::Storage(
+                                        "Injected fault: FailBeforeWrite".into(),
+                                    ));
+                                }
+                                StorageFault::DiskFullTemp => {
+                                    return Err(NzbError::DiskFull(
+                                        "Injected fault: temporary download disk full".into(),
+                                    ));
+                                }
+                                StorageFault::FailAfterWriteBeforeSync => {}
+                            }
+                        }
+                    }
+
+                    let mut did_write_op = false;
+                    {
+                        let _ = ensure_open_disk_file(
+                            &mut open_files,
+                            &open_handle_count,
+                            file_index,
+                            &path,
+                            prealloc_target,
+                        )?;
+                        let mut entry =
+                            close_disk_file(&mut open_files, &open_handle_count, file_index)
+                                .unwrap();
+                        let actual_len = entry.file.metadata().map_err(map_disk_err)?.len();
+                        let need_trim =
+                            actual_len != total_size || entry.preallocated_size > total_size;
+                        if need_trim {
+                            set_len_and_trim_prealloc(
+                                &entry.file,
+                                actual_len,
+                                total_size,
+                                entry.preallocated_size,
+                            )
+                            .map_err(map_disk_err)?;
+                            did_write_op = true;
+                        }
+                        entry.file.flush().map_err(map_disk_err)?;
+                    }
+
+                    let disk_crc32 = if need_disk_crc32 {
+                        Some(compute_file_crc32(&path, &metrics)?)
+                    } else {
+                        None
+                    };
+
+                    Ok(DiskFinalizeResult {
+                        disk_crc32,
+                        elapsed: started.elapsed(),
+                        did_write_op,
+                    })
+                })();
+
+                let _ = close_disk_file(&mut open_files, &open_handle_count, file_index);
+                event_sink(DiskWriteEvent::OpCompleted {
+                    op_id,
+                    file_index,
+                    outcome: DiskOpOutcome::Finalized(res),
+                });
+            }
+
+            DiskWriteCommand::CloseFile { op_id, file_index } => {
+                if let Some(mut entry) =
+                    close_disk_file(&mut open_files, &open_handle_count, file_index)
+                {
+                    let _ = entry.file.flush();
+                }
+                if let Some(op_id) = op_id {
+                    event_sink(DiskWriteEvent::OpCompleted {
+                        op_id,
+                        file_index,
+                        outcome: DiskOpOutcome::Closed,
+                    });
+                }
+            }
+
+            DiskWriteCommand::CloseAllAndShutdown => {
+                for (_, mut entry) in open_files.drain() {
+                    let _ = entry.file.flush();
+                }
+                open_handle_count.store(0, Ordering::Release);
+                break;
+            }
+        }
+    }
+
+    // Channel closed or aborted: flush (unless aborted) and drop every open handle before thread exit.
+    let aborted = abort_flag.load(Ordering::Acquire);
+    for (_, mut entry) in open_files.drain() {
+        if !aborted {
+            let _ = entry.file.flush();
+        }
+    }
+    open_handle_count.store(0, Ordering::Release);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StagedFinalizePlan {
+    pub total_size: u64,
+    pub prealloc_target: Option<u64>,
+    pub in_memory_crc32: Option<u32>,
+    pub need_disk_crc32: bool,
+}
+
+impl super::FileAssembler {
+    fn sequential_keys_from_dispatched(&self) -> (Vec<u64>, usize) {
+        let mut seq_keys = Vec::new();
+        let mut seq_bytes = 0usize;
+        let seq_start = self.dispatched_ranges.contiguous_prefix();
+        let mut cursor = self.dispatched_ranges.advance_over_covered(seq_start);
+        for (&off, seg) in &self.pending_cache {
+            let blen = seg.data.len();
+            if off < cursor {
+                seq_keys.push(off);
+                seq_bytes += blen;
+                let end = off + blen as u64;
+                if end > cursor {
+                    cursor = self.dispatched_ranges.advance_over_covered(end);
+                }
+            } else if off == cursor {
+                seq_keys.push(off);
+                seq_bytes += blen;
+                cursor = self
+                    .dispatched_ranges
+                    .advance_over_covered(off + blen as u64);
+            } else {
+                break;
+            }
+        }
+        (seq_keys, seq_bytes)
+    }
+
+    fn pop_keys_into_batch(
+        &mut self,
+        file_index: usize,
+        filename: &str,
+        keys_to_flush: Vec<u64>,
+    ) -> Option<DiskWriteBatch> {
+        if keys_to_flush.is_empty() {
+            return None;
+        }
+        let mut runs: Vec<DiskWriteRun> = Vec::new();
+        let mut verified_segs = Vec::with_capacity(keys_to_flush.len());
+        let mut total_bytes = 0usize;
+
+        for off in keys_to_flush {
+            if let Some(seg) = self.pending_cache.remove(&off) {
+                let blen = seg.data.len();
+                total_bytes += blen;
+                let end = off + blen as u64;
+                if end > off {
+                    self.dispatched_ranges.insert(off, end);
+                }
+                verified_segs.push(seg.record);
+                if let Some(last) = runs.last_mut() {
+                    if last.end == off {
+                        last.end = end;
+                        last.segs.push((off, seg.data));
+                        continue;
+                    }
+                }
+                runs.push(DiskWriteRun {
+                    start: off,
+                    end,
+                    segs: vec![(off, seg.data)],
+                });
+            }
+        }
+
+        if runs.is_empty() {
+            return None;
+        }
+        self.cached_bytes = self.cached_bytes.saturating_sub(total_bytes);
+        Some(DiskWriteBatch::new(
+            file_index,
+            filename.to_owned(),
+            self.path.clone(),
+            self.preallocation_target(),
+            runs,
+            verified_segs,
+            total_bytes,
+            Arc::clone(&self.metrics),
+        ))
+    }
+
+    /// Extract a sequential-preferred or spill-triggered [`DiskWriteBatch`] for [`DiskWriter`]
+    /// without blocking on disk syscalls.
+    pub fn take_flush_batch(
+        &mut self,
+        file_index: usize,
+        filename: &str,
+        min_seq_bytes: usize,
+        spill_bytes: usize,
+    ) -> Option<DiskWriteBatch> {
+        if self.pending_cache.is_empty() {
+            return None;
+        }
+        let (seq_keys, seq_bytes) = self.sequential_keys_from_dispatched();
+        let spill_limit = spill_bytes.min(self.cache_limit_bytes).max(4096);
+        let remaining_after_seq = self.cached_bytes.saturating_sub(seq_bytes);
+
+        if remaining_after_seq >= spill_limit {
+            let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
+            return self.pop_keys_into_batch(file_index, filename, all_keys);
+        }
+        if !seq_keys.is_empty() && (seq_bytes >= min_seq_bytes || self.cached_bytes >= spill_limit)
+        {
+            return self.pop_keys_into_batch(file_index, filename, seq_keys);
+        }
+        None
+    }
+
+    /// Extract all remaining segments in `pending_cache` into a [`DiskWriteBatch`] for [`DiskWriter`].
+    pub fn take_all_flush_batch(
+        &mut self,
+        file_index: usize,
+        filename: &str,
+    ) -> Option<DiskWriteBatch> {
+        if self.pending_cache.is_empty() {
+            return None;
+        }
+        let all_keys: Vec<u64> = self.pending_cache.keys().copied().collect();
+        self.pop_keys_into_batch(file_index, filename, all_keys)
+    }
+
+    /// Mark `written_runs` as durably written to disk once [`DiskWriter`] emits `BatchFlushed`.
+    pub fn confirm_batch_written(&mut self, written_runs: &[(u64, u64)]) {
+        for &(start, end) in written_runs {
+            if end > start {
+                self.written_ranges.insert(start, end);
+                self.dispatched_ranges.insert(start, end);
+            }
+        }
+        self.seq_cursor = self.written_ranges.contiguous_prefix();
+    }
+
+    /// Returns `true` if `[offset, offset + len)` is already durably written on disk.
+    #[inline]
+    pub fn is_range_written(&self, offset: u64, len: u64) -> bool {
+        len == 0
+            || self
+                .written_ranges
+                .contains_range(offset, offset.saturating_add(len))
+    }
+
+    /// Validate in-memory coverage and conflicts after all staged batches have been written to
+    /// disk by [`DiskWriter`], returning the parameters needed for `DiskWriteCommand::FinalizeFile`.
+    pub fn prepare_staged_finalize(&self) -> Result<StagedFinalizePlan> {
+        if !self.pending_cache.is_empty() {
+            return Err(NzbError::Storage(format!(
+                "Cannot finalize '{}' while {} cached bytes remain unflushed",
+                self.path.display(),
+                self.cached_bytes
+            )));
+        }
+        if let Some(ref conflict) = self.overlap_conflict {
+            return Err(NzbError::Integrity(conflict.clone()));
+        }
+        if self.authoritative_size.is_none() {
+            if let Some(ref conflict) = self.tentative_size_conflict {
+                return Err(NzbError::Integrity(conflict.clone()));
+            }
+        }
+        let total_size = self.total_size.ok_or_else(|| {
+            NzbError::Integrity("Cannot finalize file with unknown total size".into())
+        })?;
+        let max_written = self.written_ranges.max_end();
+        if max_written > total_size {
+            return Err(NzbError::Integrity(format!(
+                "Written byte range end ({max_written}) exceeds expected file size ({total_size}) on '{}'",
+                self.path.display()
+            )));
+        }
+        if !self.written_ranges.is_complete(total_size) {
+            let missing = self.written_ranges.missing_ranges(total_size);
+            return Err(NzbError::Integrity(format!(
+                "Incomplete file coverage on '{}': {} missing range(s)",
+                self.path.display(),
+                missing.len()
+            )));
+        }
+        let allow_whole_crc_reread = self.declared_file_crc32.is_some()
+            && !self.declared_file_crc_conflicted
+            && !(self.authoritative_size.is_some() && self.yenc_headers_conflicted);
+        let in_memory_crc32 = self.try_combine_segment_crc32(total_size);
+        let need_disk_crc32 = in_memory_crc32.is_none() && allow_whole_crc_reread;
+        Ok(StagedFinalizePlan {
+            total_size,
+            prealloc_target: self.preallocation_target(),
+            in_memory_crc32,
+            need_disk_crc32,
+        })
+    }
+
+    /// Complete in-memory whole-file CRC32 verification after `DiskWriteCommand::FinalizeFile`
+    /// has trimmed and closed the physical file on [`DiskWriter`].
+    pub fn complete_staged_finalize(
+        &mut self,
+        plan: StagedFinalizePlan,
+        disk_crc32: Option<u32>,
+    ) -> Result<super::FileFinalizeReport> {
+        self.open_file = None;
+        self.preallocated_size = plan.total_size;
+        let is_multipart = self.verified_segments.len() > 1;
+        let allow_whole_crc_reread = self.declared_file_crc32.is_some()
+            && !self.declared_file_crc_conflicted
+            && !(self.authoritative_size.is_some() && self.yenc_headers_conflicted);
+        let computed_crc32 = plan.in_memory_crc32.or(disk_crc32);
+        let enforce_whole_crc =
+            allow_whole_crc_reread && (!is_multipart || self.has_unverified_part_crc);
+        if let (Some(expected), Some(crc)) = (self.declared_file_crc32, computed_crc32) {
+            if crc != expected {
+                if enforce_whole_crc {
+                    return Err(NzbError::Integrity(format!(
+                        "Whole-file CRC32 mismatch on '{}': expected {expected:08x}, got {crc:08x}",
+                        self.path.display()
+                    )));
+                }
+                tracing::warn!(
+                    component = "storage",
+                    path = %self.path.display(),
+                    expected_crc32 = %format_args!("{expected:08x}"),
+                    computed_crc32 = %format_args!("{crc:08x}"),
+                    declared_file_crc_conflicted = self.declared_file_crc_conflicted,
+                    yenc_headers_conflicted = self.yenc_headers_conflicted,
+                    authoritative_size = ?self.authoritative_size,
+                    is_multipart,
+                    has_unverified_part_crc = self.has_unverified_part_crc,
+                    "Ignoring mismatched/conflicted yEnc whole-file crc32= trailer; every part pcrc32= verified cleanly and coverage is complete"
+                );
+            }
+        }
+        Ok(super::FileFinalizeReport {
+            path: self.path.clone(),
+            total_size: plan.total_size,
+            computed_crc32,
+            declared_crc32: self.declared_file_crc32,
+        })
+    }
+}

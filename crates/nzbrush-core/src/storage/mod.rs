@@ -1,9 +1,15 @@
+mod disk_writer;
 mod fadvise;
 mod io_profile;
 mod pool;
 mod prealloc;
 mod range_set;
 
+pub use disk_writer::{
+    register_path_write_delay, sha256_hex, DiskFinalizeResult, DiskOpOutcome, DiskWriteBatch,
+    DiskWriteCommand, DiskWriteEvent, DiskWriteRun, DiskWriter, PathWriteDelayGuard,
+    StagedFinalizePlan,
+};
 pub use fadvise::{advise_dontneed_safe, advise_sequential, advise_willneed};
 pub use io_profile::{
     detect_storage_io_profile, AdaptiveWriteLatencyMonitor, ResolvedStorageProfile,
@@ -95,6 +101,13 @@ impl StorageMetrics {
 /// Live callback queried before/after storage flushes for deterministic fault injection.
 pub type StorageFaultProbe = Arc<dyn Fn() -> Option<StorageFault> + Send + Sync>;
 
+const PREFIX_CACHE_BYTES: usize = 16 * 1024;
+
+struct CachedSegment {
+    data: Vec<u8>,
+    record: VerifiedSegmentRecord,
+}
+
 /// File assembly writer supporting Direct Write (sparse positional writes with vectored I/O)
 /// and Article Cache with memory cap & backpressure.
 pub struct FileAssembler {
@@ -127,12 +140,18 @@ pub struct FileAssembler {
     /// Optional upper bound on unverified tentative yEnc `=ybegin size=` preallocation derived
     /// from NZB declared segment wire bytes (`None` when constructed standalone without NZB metadata).
     max_tentative_prealloc_bytes: Option<u64>,
-    /// Buffered chunks awaiting flush: offset -> data bytes.
-    pending_cache: BTreeMap<u64, Vec<u8>>,
+    /// Buffered chunks awaiting flush: offset -> segment bytes + metadata.
+    pending_cache: BTreeMap<u64, CachedSegment>,
     cached_bytes: usize,
+    /// Leading `[0..min(16384, ...))` verified bytes retained in RAM so PAR2 `hash_16k` alias
+    /// binding never blocks on disk or waits for an in-flight async `DiskWriter` batch.
+    prefix_cache: Vec<u8>,
+    prefix_cached_ranges: RangeSet,
     /// Ranges verified and durably written to disk.
     written_ranges: RangeSet,
-    /// Ranges verified (either written to disk or currently in cache).
+    /// Ranges either durably written to disk or popped into an in-flight `DiskWriter` batch.
+    dispatched_ranges: RangeSet,
+    /// Ranges verified (either written to disk, queued to `DiskWriter`, or currently in cache).
     verified_ranges: RangeSet,
     /// Verified segments map: seg_number -> record.
     verified_segments: BTreeMap<u32, VerifiedSegmentRecord>,
@@ -175,7 +194,10 @@ impl FileAssembler {
             max_tentative_prealloc_bytes: None,
             pending_cache: BTreeMap::new(),
             cached_bytes: 0,
+            prefix_cache: Vec::new(),
+            prefix_cached_ranges: RangeSet::new(),
             written_ranges: RangeSet::new(),
+            dispatched_ranges: RangeSet::new(),
             verified_ranges: RangeSet::new(),
             verified_segments: BTreeMap::new(),
             seq_cursor: 0,
@@ -201,6 +223,7 @@ impl FileAssembler {
         }
         let end = offset.saturating_add(len);
         self.written_ranges.insert(offset, end);
+        self.dispatched_ranges.insert(offset, end);
         self.verified_ranges.insert(offset, end);
         self.seq_cursor = self.written_ranges.contiguous_prefix();
     }
@@ -240,6 +263,7 @@ impl FileAssembler {
                 continue;
             }
             self.written_ranges.insert(seg.offset, end);
+            self.dispatched_ranges.insert(seg.offset, end);
             self.verified_ranges.insert(seg.offset, end);
             self.verified_segments.insert(seg.seg_number, seg);
         }
@@ -293,12 +317,27 @@ impl FileAssembler {
         self.overlap_conflict.as_deref()
     }
 
-    /// Confirm or update the authoritative PAR2 file length, replacing any tentative yEnc size
-    /// hint and re-validating all cached and flushed ranges against `authoritative_len`.
-    pub fn apply_authoritative_size(
+    #[inline]
+    fn record_prefix_bytes(&mut self, offset: u64, data: &[u8]) {
+        if offset >= PREFIX_CACHE_BYTES as u64 || data.is_empty() {
+            return;
+        }
+        let start = offset as usize;
+        let end = start.saturating_add(data.len()).min(PREFIX_CACHE_BYTES);
+        let copy_len = end - start;
+        if self.prefix_cache.len() < end {
+            self.prefix_cache.resize(end, 0);
+        }
+        self.prefix_cache[start..end].copy_from_slice(&data[..copy_len]);
+        self.prefix_cached_ranges.insert(start as u64, end as u64);
+    }
+
+    /// Update the authoritative PAR2 file length and evict out-of-bounds cached/verified ranges
+    /// purely in memory without performing synchronous disk open/truncate syscalls.
+    pub fn apply_authoritative_size_in_memory(
         &mut self,
         authoritative_len: u64,
-    ) -> Result<AuthoritativeSizeReport> {
+    ) -> AuthoritativeSizeReport {
         if self
             .tentative_yenc_size
             .is_some_and(|hint| hint != authoritative_len)
@@ -309,22 +348,33 @@ impl FileAssembler {
         self.total_size = Some(authoritative_len);
         self.tentative_size_conflict = None;
 
+        if authoritative_len < PREFIX_CACHE_BYTES as u64 {
+            let cap = authoritative_len as usize;
+            if self.prefix_cache.len() > cap {
+                self.prefix_cache.truncate(cap);
+            }
+            self.prefix_cached_ranges
+                .remove_range(authoritative_len, u64::MAX);
+        }
+
         // 1. Evict any cached chunks extending past `authoritative_len`.
         let bad_cache_offsets: Vec<u64> = self
             .pending_cache
             .iter()
-            .filter(|&(&off, buf)| {
-                off.checked_add(buf.len() as u64)
+            .filter(|&(&off, seg)| {
+                off.checked_add(seg.data.len() as u64)
                     .is_none_or(|end| end > authoritative_len)
             })
             .map(|(&off, _)| off)
             .collect();
+        let mut evicted_unflushed_bytes = 0u64;
         for off in bad_cache_offsets {
-            if let Some(buf) = self.pending_cache.remove(&off) {
-                let blen = buf.len();
+            if let Some(seg) = self.pending_cache.remove(&off) {
+                let blen = seg.data.len();
+                evicted_unflushed_bytes = evicted_unflushed_bytes.saturating_add(blen as u64);
                 self.cached_bytes = self.cached_bytes.saturating_sub(blen);
                 self.metrics.record_cache_sub(blen);
-                release_article_buf(buf);
+                release_article_buf(seg.data);
             }
         }
 
@@ -340,12 +390,27 @@ impl FileAssembler {
             .map(|(&seg_num, _)| seg_num)
             .collect();
 
+        // Snapshot prior written/dispatched status of surviving segments before removing ranges.
+        let surviving_status: Vec<(VerifiedSegmentRecord, bool, bool)> = self
+            .verified_segments
+            .iter()
+            .filter(|(num, _)| !bad_seg_nums.contains(num))
+            .map(|(_, rec)| {
+                let end = rec.offset.saturating_add(rec.len);
+                let was_written = rec.len > 0 && self.written_ranges.contains_range(rec.offset, end);
+                let was_dispatched =
+                    rec.len > 0 && self.dispatched_ranges.contains_range(rec.offset, end);
+                (rec.clone(), was_written, was_dispatched)
+            })
+            .collect();
+
         let mut evicted_segments = Vec::with_capacity(bad_seg_nums.len());
         let mut evicted_bytes = 0u64;
         for seg_num in bad_seg_nums {
             if let Some(bad) = self.verified_segments.remove(&seg_num) {
                 let bad_end = bad.offset.saturating_add(bad.len);
                 self.written_ranges.remove_range(bad.offset, bad_end);
+                self.dispatched_ranges.remove_range(bad.offset, bad_end);
                 self.verified_ranges.remove_range(bad.offset, bad_end);
                 evicted_segments.push(seg_num);
                 evicted_bytes = evicted_bytes.saturating_add(bad.len);
@@ -354,24 +419,44 @@ impl FileAssembler {
         if authoritative_len < u64::MAX {
             self.written_ranges
                 .remove_range(authoritative_len, u64::MAX);
+            self.dispatched_ranges
+                .remove_range(authoritative_len, u64::MAX);
             self.verified_ranges
                 .remove_range(authoritative_len, u64::MAX);
         }
 
-        // Ensure surviving segments remain accurately represented in `verified_ranges` / `written_ranges`.
-        let surviving_segments: Vec<VerifiedSegmentRecord> =
-            self.verified_segments.values().cloned().collect();
-        for seg in &surviving_segments {
-            if seg.len == 0 {
-                continue;
+        // Ensure surviving segments remain accurately represented in range sets.
+        let mut surviving_segments = Vec::with_capacity(surviving_status.len());
+        for (seg, was_written, was_dispatched) in surviving_status {
+            if seg.len > 0 {
+                let end = seg.offset + seg.len;
+                self.verified_ranges.insert(seg.offset, end);
+                if was_dispatched || !self.pending_cache.contains_key(&seg.offset) {
+                    self.dispatched_ranges.insert(seg.offset, end);
+                }
+                if was_written {
+                    self.written_ranges.insert(seg.offset, end);
+                }
             }
-            let end = seg.offset + seg.len;
-            self.verified_ranges.insert(seg.offset, end);
-            if !self.pending_cache.contains_key(&seg.offset) {
-                self.written_ranges.insert(seg.offset, end);
-            }
+            surviving_segments.push(seg);
         }
         self.seq_cursor = self.written_ranges.contiguous_prefix();
+
+        AuthoritativeSizeReport {
+            evicted_segments,
+            evicted_bytes,
+            evicted_unflushed_bytes,
+            surviving_segments,
+        }
+    }
+
+    /// Confirm or update the authoritative PAR2 file length, replacing any tentative yEnc size
+    /// hint and re-validating all cached and flushed ranges against `authoritative_len`.
+    pub fn apply_authoritative_size(
+        &mut self,
+        authoritative_len: u64,
+    ) -> Result<AuthoritativeSizeReport> {
+        let rep = self.apply_authoritative_size_in_memory(authoritative_len);
 
         // 3. Truncate on-disk file if any previously flushed bytes extended past `authoritative_len`,
         //    reclaim any excess post-EOF `KEEP_SIZE` extents when `preallocated_size > authoritative_len`,
@@ -401,22 +486,27 @@ impl FileAssembler {
             self.flush_available()?;
         }
 
-        Ok(AuthoritativeSizeReport {
-            evicted_segments,
-            evicted_bytes,
-            surviving_segments,
-        })
+        Ok(rep)
     }
 
     /// Read up to `max_bytes` from the verified contiguous prefix `[0 .. min(contiguous_prefix, max_bytes))`,
-    /// sourcing bytes from in-memory `pending_cache` first and falling back to on-disk ranges.
+    /// sourcing bytes from the in-memory 16 KiB prefix cache / `pending_cache` first without disk I/O.
     pub fn read_verified_prefix(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         let avail = self.verified_ranges.contiguous_prefix();
         if avail == 0 || max_bytes == 0 {
             return Ok(None);
         }
         let want = (avail.min(max_bytes as u64)) as usize;
-        self.read_verified_range(0, want).map(Some)
+        if want <= PREFIX_CACHE_BYTES
+            && self.prefix_cached_ranges.contiguous_prefix() >= want as u64
+        {
+            return Ok(Some(self.prefix_cache[..want].to_vec()));
+        }
+        let bytes = self.read_verified_range(0, want)?;
+        if want <= PREFIX_CACHE_BYTES {
+            self.record_prefix_bytes(0, &bytes);
+        }
+        Ok(Some(bytes))
     }
 
     fn read_verified_range(&self, start: u64, len: usize) -> Result<Vec<u8>> {
@@ -424,12 +514,16 @@ impl FileAssembler {
             return Ok(Vec::new());
         }
         let end = start.saturating_add(len as u64);
+        if end <= PREFIX_CACHE_BYTES as u64 && self.prefix_cached_ranges.contains_range(start, end)
+        {
+            return Ok(self.prefix_cache[start as usize..end as usize].to_vec());
+        }
         // Fast path: entire range sits inside a single in-memory `pending_cache` chunk.
-        if let Some((&c_off, buf)) = self.pending_cache.range(..=start).next_back() {
-            let c_end = c_off.saturating_add(buf.len() as u64);
+        if let Some((&c_off, seg)) = self.pending_cache.range(..=start).next_back() {
+            let c_end = c_off.saturating_add(seg.data.len() as u64);
             if c_end >= end {
                 let rel = (start - c_off) as usize;
-                return Ok(buf[rel..rel + len].to_vec());
+                return Ok(seg.data[rel..rel + len].to_vec());
             }
         }
 
@@ -459,15 +553,15 @@ impl FileAssembler {
             .next_back()
             .map(|(&k, _)| k)
             .unwrap_or(start);
-        for (&c_off, buf) in self.pending_cache.range(first_key..end) {
-            let c_end = c_off.saturating_add(buf.len() as u64);
+        for (&c_off, seg) in self.pending_cache.range(first_key..end) {
+            let c_end = c_off.saturating_add(seg.data.len() as u64);
             let ov_s = start.max(c_off);
             let ov_e = end.min(c_end);
             if ov_e > ov_s {
                 let dst0 = (ov_s - start) as usize;
                 let src0 = (ov_s - c_off) as usize;
                 let n = (ov_e - ov_s) as usize;
-                out[dst0..dst0 + n].copy_from_slice(&buf[src0..src0 + n]);
+                out[dst0..dst0 + n].copy_from_slice(&seg.data[src0..src0 + n]);
             }
         }
         Ok(out)
@@ -504,13 +598,13 @@ impl FileAssembler {
                     continue;
                 }
                 let len = (s_end - s_start) as usize;
-                if let Some((&c_off, buf)) = self.pending_cache.range(..=s_start).next_back() {
-                    if c_off.saturating_add(buf.len() as u64) >= s_end {
+                if let Some((&c_off, seg)) = self.pending_cache.range(..=s_start).next_back() {
+                    if c_off.saturating_add(seg.data.len() as u64) >= s_end {
                         let rel = (s_start - c_off) as usize;
                         let hits = crate::par2::verify_par2_range_fast(
                             spec,
                             s_start,
-                            &buf[rel..rel + len],
+                            &seg.data[rel..rel + len],
                             spec.length,
                             None,
                             true,
@@ -535,12 +629,12 @@ impl FileAssembler {
             if len == 0 || off.checked_add(len).is_none_or(|e| e > spec.length) {
                 continue;
             }
-            if let Some(buf) = self.pending_cache.get(&off) {
-                if buf.len() as u64 == len {
+            if let Some(seg) = self.pending_cache.get(&off) {
+                if seg.data.len() as u64 == len {
                     let frags = crate::par2::compute_par2_range_crc_fragments(
                         spec,
                         off,
-                        buf,
+                        &seg.data,
                         spec.length,
                         Some(crc32),
                     );
@@ -624,7 +718,7 @@ impl FileAssembler {
         Ok(self.open_file.as_mut().unwrap())
     }
 
-    fn preallocation_target(&self) -> Option<u64> {
+    pub fn preallocation_target(&self) -> Option<u64> {
         if let Some(auth) = self.authoritative_size {
             return Some(auth);
         }
@@ -825,10 +919,11 @@ impl FileAssembler {
         }
     }
 
-    /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified
-    /// with identical bounds and CRC32.
-    /// Returns `true` if new bytes were accepted, `false` if exact idempotent duplicate.
-    pub fn write_segment(
+    /// Accept and validate a decoded segment purely in memory (populating `pending_cache` and
+    /// the 16 KiB RAM prefix cache) without performing synchronous disk flushes.
+    ///
+    /// Used by the async download loop together with [`DiskWriter`].
+    pub fn accept_segment_staged(
         &mut self,
         seg_number: u32,
         offset: u64,
@@ -971,26 +1066,54 @@ impl FileAssembler {
             crc32: seg_crc32,
         };
 
+        self.record_prefix_bytes(offset, &data);
+
         // Insert into article cache (defensively accounting for any replaced entry).
         let chunk_len = data.len();
-        if let Some(prev) = self.pending_cache.insert(offset, data) {
-            let prev_len = prev.len();
+        if let Some(prev) = self.pending_cache.insert(
+            offset,
+            CachedSegment {
+                data,
+                record: rec.clone(),
+            },
+        ) {
+            let prev_len = prev.data.len();
             self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
             self.metrics.record_cache_sub(prev_len);
-            release_article_buf(prev);
+            release_article_buf(prev.data);
         }
         self.cached_bytes += chunk_len;
         self.metrics.record_cache_add(chunk_len);
 
         self.verified_ranges.insert(offset, end);
         self.verified_segments.insert(seg_number, rec);
+        Ok(true)
+    }
 
-        // Flush under cache pressure or when contiguous in sequential mode
-        if self.cached_bytes >= self.cache_limit_bytes || !self.direct_write {
+    /// Accept a verified decoded segment. Idempotent if the same segment/range was already verified
+    /// with identical bounds and CRC32.
+    /// Returns `true` if new bytes were accepted, `false` if exact idempotent duplicate.
+    pub fn write_segment(
+        &mut self,
+        seg_number: u32,
+        offset: u64,
+        data: Vec<u8>,
+        seg_crc32: u32,
+        total_size: u64,
+        declared_file_crc32: Option<u32>,
+    ) -> Result<bool> {
+        let accepted = self.accept_segment_staged(
+            seg_number,
+            offset,
+            data,
+            seg_crc32,
+            total_size,
+            declared_file_crc32,
+        )?;
+        if accepted && (self.cached_bytes >= self.cache_limit_bytes || !self.direct_write) {
             self.flush_available()?;
         }
-
-        Ok(true)
+        Ok(accepted)
     }
 
     /// Flush cached ranges to disk using vectored writes for contiguous runs without
@@ -1009,20 +1132,21 @@ impl FileAssembler {
             let mut seq_keys = Vec::new();
             let mut seq_bytes = 0usize;
             let mut cursor = self.written_ranges.advance_over_covered(self.seq_cursor);
-            for (&off, buf) in &self.pending_cache {
+            for (&off, seg) in &self.pending_cache {
+                let blen = seg.data.len();
                 if off < cursor {
                     seq_keys.push(off);
-                    seq_bytes += buf.len();
-                    let end = off + buf.len() as u64;
+                    seq_bytes += blen;
+                    let end = off + blen as u64;
                     if end > cursor {
                         cursor = self.written_ranges.advance_over_covered(end);
                     }
                 } else if off == cursor {
                     seq_keys.push(off);
-                    seq_bytes += buf.len();
+                    seq_bytes += blen;
                     cursor = self
                         .written_ranges
-                        .advance_over_covered(off + buf.len() as u64);
+                        .advance_over_covered(off + blen as u64);
                 } else {
                     break;
                 }
@@ -1064,20 +1188,21 @@ impl FileAssembler {
         let mut seq_keys = Vec::new();
         let mut seq_bytes = 0usize;
         let mut cursor = self.written_ranges.advance_over_covered(self.seq_cursor);
-        for (&off, buf) in &self.pending_cache {
+        for (&off, seg) in &self.pending_cache {
+            let blen = seg.data.len();
             if off < cursor {
                 seq_keys.push(off);
-                seq_bytes += buf.len();
-                let end = off + buf.len() as u64;
+                seq_bytes += blen;
+                let end = off + blen as u64;
                 if end > cursor {
                     cursor = self.written_ranges.advance_over_covered(end);
                 }
             } else if off == cursor {
                 seq_keys.push(off);
-                seq_bytes += buf.len();
+                seq_bytes += blen;
                 cursor = self
                     .written_ranges
-                    .advance_over_covered(off + buf.len() as u64);
+                    .advance_over_covered(off + blen as u64);
             } else {
                 break;
             }
@@ -1137,22 +1262,25 @@ impl FileAssembler {
             start: u64,
             end: u64,
             segs: Vec<(u64, Vec<u8>)>,
+            records: Vec<VerifiedSegmentRecord>,
         }
         let mut runs: Vec<FlushRun> = Vec::new();
         for off in keys_to_flush {
-            if let Some(buf) = self.pending_cache.remove(&off) {
-                let end = off + buf.len() as u64;
+            if let Some(seg) = self.pending_cache.remove(&off) {
+                let end = off + seg.data.len() as u64;
                 if let Some(last) = runs.last_mut() {
                     if last.end == off {
                         last.end = end;
-                        last.segs.push((off, buf));
+                        last.segs.push((off, seg.data));
+                        last.records.push(seg.record);
                         continue;
                     }
                 }
                 runs.push(FlushRun {
                     start: off,
                     end,
-                    segs: vec![(off, buf)],
+                    segs: vec![(off, seg.data)],
+                    records: vec![seg.record],
                 });
             }
         }
@@ -1163,6 +1291,7 @@ impl FileAssembler {
             start: run_start,
             end: run_end,
             segs: run_segs,
+            records: run_records,
         }) = run_iter.next()
         {
             let run_bytes = (run_end - run_start) as usize;
@@ -1181,21 +1310,27 @@ impl FileAssembler {
 
             if let Err(e) = write_res {
                 // Restore this failed run and any remaining unattempted runs so callers can retry.
-                for (seg_off, buf) in run_segs {
-                    if let Some(prev) = self.pending_cache.insert(seg_off, buf) {
-                        let prev_len = prev.len();
+                for ((seg_off, buf), record) in run_segs.into_iter().zip(run_records) {
+                    if let Some(prev) = self
+                        .pending_cache
+                        .insert(seg_off, CachedSegment { data: buf, record })
+                    {
+                        let prev_len = prev.data.len();
                         self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
                         self.metrics.record_cache_sub(prev_len);
-                        release_article_buf(prev);
+                        release_article_buf(prev.data);
                     }
                 }
                 for rem in run_iter {
-                    for (seg_off, buf) in rem.segs {
-                        if let Some(prev) = self.pending_cache.insert(seg_off, buf) {
-                            let prev_len = prev.len();
+                    for ((seg_off, buf), record) in rem.segs.into_iter().zip(rem.records) {
+                        if let Some(prev) = self
+                            .pending_cache
+                            .insert(seg_off, CachedSegment { data: buf, record })
+                        {
+                            let prev_len = prev.data.len();
                             self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
                             self.metrics.record_cache_sub(prev_len);
-                            release_article_buf(prev);
+                            release_article_buf(prev.data);
                         }
                     }
                 }
@@ -1208,6 +1343,7 @@ impl FileAssembler {
             }
 
             self.written_ranges.insert(run_start, run_end);
+            self.dispatched_ranges.insert(run_start, run_end);
             self.metrics.record_write(run_bytes as u64);
             flushed_bytes += run_bytes;
             // Return each written segment buffer to the reusable article buffer pool.
@@ -1236,37 +1372,7 @@ impl FileAssembler {
     /// Flush everything and verify complete coverage and optional whole-file CRC32.
     pub fn finalize(&mut self) -> Result<FileFinalizeReport> {
         self.flush_all()?;
-
-        if let Some(ref conflict) = self.overlap_conflict {
-            return Err(NzbError::Integrity(conflict.clone()));
-        }
-
-        if self.authoritative_size.is_none() {
-            if let Some(ref conflict) = self.tentative_size_conflict {
-                return Err(NzbError::Integrity(conflict.clone()));
-            }
-        }
-
-        let total_size = self.total_size.ok_or_else(|| {
-            NzbError::Integrity("Cannot finalize file with unknown total size".into())
-        })?;
-
-        let max_written = self.written_ranges.max_end();
-        if max_written > total_size {
-            return Err(NzbError::Integrity(format!(
-                "Written byte range end ({max_written}) exceeds expected file size ({total_size}) on '{}'",
-                self.path.display()
-            )));
-        }
-
-        if !self.written_ranges.is_complete(total_size) {
-            let missing = self.written_ranges.missing_ranges(total_size);
-            return Err(NzbError::Integrity(format!(
-                "Incomplete file coverage on '{}': {} missing range(s)",
-                self.path.display(),
-                missing.len()
-            )));
-        }
+        let plan = self.prepare_staged_finalize()?;
 
         // Ensure exact file length on disk, reclaim any excess post-EOF KEEP_SIZE extents,
         // and release persistent file handle cleanly.
@@ -1275,66 +1381,25 @@ impl FileAssembler {
             let trimmed = {
                 let file = self.ensure_open_file()?;
                 let actual_len = file.metadata()?.len();
-                let need_trim = actual_len != total_size || prev_prealloc > total_size;
+                let need_trim = actual_len != plan.total_size || prev_prealloc > plan.total_size;
                 if need_trim {
-                    set_len_and_trim_prealloc(file, actual_len, total_size, prev_prealloc)?;
+                    set_len_and_trim_prealloc(file, actual_len, plan.total_size, prev_prealloc)?;
                 }
                 file.flush()?;
                 need_trim
             };
             if trimmed {
-                self.preallocated_size = total_size;
+                self.preallocated_size = plan.total_size;
             }
         }
         self.open_file = None;
 
-        // Verify whole-file CRC32 if declared in yEnc — combine per-segment CRC32s mathematically
-        // with ZERO disk re-read whenever verified segments partition [0, total_size) cleanly!
-        // Matches SABnzbd / NZBGet behavior for buggy multi-part posters that write per-part
-        // `crc32=` values or an incorrect whole-file `crc32=` trailer even though every part's
-        // `pcrc32=` verified cleanly and `[0, total_size)` is 100% covered.
-        // Whole-file `crc32=` remains strictly enforced for single-part files and for multi-part
-        // files where any segment lacked `pcrc32=` (unless conflicted or superseded by PAR2).
-        let is_multipart = self.verified_segments.len() > 1;
-        let allow_whole_crc_reread = self.declared_file_crc32.is_some()
-            && !self.declared_file_crc_conflicted
-            && !(self.authoritative_size.is_some() && self.yenc_headers_conflicted);
-        let computed_crc32 = match self.try_combine_segment_crc32(total_size) {
-            Some(combined) => Some(combined),
-            None if allow_whole_crc_reread => Some(compute_file_crc32(&self.path, &self.metrics)?),
-            None => None,
+        let disk_crc32 = if plan.need_disk_crc32 {
+            Some(compute_file_crc32(&self.path, &self.metrics)?)
+        } else {
+            None
         };
-        let enforce_whole_crc =
-            allow_whole_crc_reread && (!is_multipart || self.has_unverified_part_crc);
-        if let (Some(expected), Some(crc)) = (self.declared_file_crc32, computed_crc32) {
-            if crc != expected {
-                if enforce_whole_crc {
-                    return Err(NzbError::Integrity(format!(
-                        "Whole-file CRC32 mismatch on '{}': expected {expected:08x}, got {crc:08x}",
-                        self.path.display()
-                    )));
-                }
-                tracing::warn!(
-                    component = "storage",
-                    path = %self.path.display(),
-                    expected_crc32 = %format_args!("{expected:08x}"),
-                    computed_crc32 = %format_args!("{crc:08x}"),
-                    declared_file_crc_conflicted = self.declared_file_crc_conflicted,
-                    yenc_headers_conflicted = self.yenc_headers_conflicted,
-                    authoritative_size = ?self.authoritative_size,
-                    is_multipart,
-                    has_unverified_part_crc = self.has_unverified_part_crc,
-                    "Ignoring mismatched/conflicted yEnc whole-file crc32= trailer; every part pcrc32= verified cleanly and coverage is complete"
-                );
-            }
-        }
-
-        Ok(FileFinalizeReport {
-            path: self.path.clone(),
-            total_size,
-            computed_crc32,
-            declared_crc32: self.declared_file_crc32,
-        })
+        self.complete_staged_finalize(plan, disk_crc32)
     }
 
     /// Reconcile persisted segment records against actual bytes on disk after crash/restart.
@@ -1376,7 +1441,10 @@ impl FileAssembler {
             self.total_size = total_size;
         }
         self.declared_file_crc32 = declared_crc32;
+        self.prefix_cache.clear();
+        self.prefix_cached_ranges = RangeSet::new();
         self.written_ranges = RangeSet::new();
+        self.dispatched_ranges = RangeSet::new();
         self.verified_ranges = RangeSet::new();
         self.verified_segments.clear();
 
@@ -1455,7 +1523,9 @@ impl FileAssembler {
                 );
                 par2_fragments.extend(frags);
             }
+            self.record_prefix_bytes(seg.offset, &buf[..seg_len]);
             self.written_ranges.insert(seg.offset, end);
+            self.dispatched_ranges.insert(seg.offset, end);
             self.verified_ranges.insert(seg.offset, end);
             kept.push(seg.seg_number);
             self.verified_segments.insert(seg.seg_number, seg);
@@ -1559,8 +1629,8 @@ pub struct FileResumeCheckpoint {
 
 impl Drop for FileAssembler {
     fn drop(&mut self) {
-        for (_, seg_buf) in std::mem::take(&mut self.pending_cache) {
-            release_article_buf(seg_buf);
+        for (_, seg) in std::mem::take(&mut self.pending_cache) {
+            release_article_buf(seg.data);
         }
         if self.cached_bytes > 0 {
             self.metrics.record_cache_sub(self.cached_bytes);
@@ -1581,6 +1651,7 @@ pub struct FileFinalizeReport {
 pub struct AuthoritativeSizeReport {
     pub evicted_segments: Vec<u32>,
     pub evicted_bytes: u64,
+    pub evicted_unflushed_bytes: u64,
     pub surviving_segments: Vec<VerifiedSegmentRecord>,
 }
 
@@ -1607,7 +1678,7 @@ pub fn compute_file_crc32(path: &Path, metrics: &StorageMetrics) -> Result<u32> 
     Ok(hasher.finalize())
 }
 
-fn write_all_vectored(file: &mut File, segs: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
+pub(super) fn write_all_vectored(file: &mut File, segs: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
     const MAX_IOV: usize = 64;
     let mut idx = 0usize;
     let mut seg_off = 0usize;
@@ -1657,7 +1728,7 @@ fn write_all_vectored(file: &mut File, segs: &[(u64, Vec<u8>)]) -> std::io::Resu
     Ok(())
 }
 
-fn map_disk_err(e: std::io::Error) -> NzbError {
+pub(super) fn map_disk_err(e: std::io::Error) -> NzbError {
     // Check ENOSPC (28 on Linux/macOS) or StorageFull
     if e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(28) {
         NzbError::DiskFull(e.to_string())
@@ -1700,3 +1771,5 @@ impl ResourceLimiter {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_disk_writer;

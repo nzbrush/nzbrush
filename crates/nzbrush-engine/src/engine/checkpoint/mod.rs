@@ -25,8 +25,14 @@ pub(super) struct ActiveFileState {
     pub(super) verified_segment_count: usize,
     pub(super) total_segments: u64,
     pub(super) pending_db_verified: Vec<(u32, u64, u64, u32)>,
+    pub(super) pending_dup_verified: Vec<(u32, u64, u64, u32)>,
     pub(super) pending_db_states: Vec<(u32, SegmentState, u32)>,
     pub(super) pending_delta_bytes: u64,
+    /// Bytes accepted into `job.bytes_downloaded` in RAM that have not yet been confirmed
+    /// physically written to disk by `DiskWriter`.
+    pub(super) accepted_unflushed_bytes: u64,
+    /// `DiskWriter` barrier `op_id` once `remaining_segments == 0` and tail flushes are queued.
+    pub(super) awaiting_finalize_op: Option<u64>,
     pub(super) last_total_size: Option<u64>,
     pub(super) last_declared_crc32: Option<u32>,
     pub(super) last_has_unverified_part_crc: bool,
