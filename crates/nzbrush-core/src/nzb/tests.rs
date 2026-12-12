@@ -973,3 +973,47 @@ fn test_7z_and_rar_containers_skip_appledouble_and_enforce_rar_bounds() {
         "expected size-cap rejection on RAR bomb, got {huge_err:?}"
     );
 }
+
+#[test]
+fn test_strip_container_suffix_trims_leading_and_trailing_whitespace_on_fallbacks() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    assert_eq!(
+        container::strip_container_suffix("  {{movies}}Release{{pw}}.nzb  ", &[".gz", ".gzip"]),
+        "{{movies}}Release{{pw}}.nzb"
+    );
+    assert_eq!(
+        container::strip_container_suffix("  Release  ", &[".gz", ".gzip"]),
+        "Release.nzb"
+    );
+
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb><file poster="p" date="1700000000" subject='"ok.bin" yEnc (1/1)'>
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="512" number="1">ok1@test</segment></segments>
+</file></nzb>"#;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(xml).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    for (raw_name, expected) in [
+        (
+            "  {{movies}}Release{{pw}}.nzb  ",
+            "{{movies}}Release{{pw}}.nzb",
+        ),
+        ("  Release  ", "Release.nzb"),
+    ] {
+        let entries = extract_nzbs_from_container(raw_name, &gz_bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, expected);
+        assert_eq!(entries[0].bytes, xml);
+
+        let owned = extract_nzbs_from_container_owned(raw_name, gz_bytes.clone()).unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].name, expected);
+        assert_eq!(owned[0].bytes, xml);
+    }
+}

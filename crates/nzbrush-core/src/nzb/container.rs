@@ -120,7 +120,7 @@ pub(super) fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Op
     }
 }
 
-fn strip_container_suffix(filename: &str, suffixes: &[&str]) -> String {
+pub(super) fn strip_container_suffix(filename: &str, suffixes: &[&str]) -> String {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
         return "archive.nzb".to_string();
@@ -135,9 +135,9 @@ fn strip_container_suffix(filename: &str, suffixes: &[&str]) -> String {
         }
     }
     if strip_ascii_suffix_ignore_case(trimmed, ".nzb").is_some() {
-        return filename.to_string();
+        return trimmed.to_string();
     }
-    format!("{filename}.nzb")
+    format!("{trimmed}.nzb")
 }
 
 fn extract_plain_xml_slice(
