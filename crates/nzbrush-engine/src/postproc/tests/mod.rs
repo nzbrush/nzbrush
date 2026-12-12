@@ -10,6 +10,7 @@ mod completeness_gate;
 mod cross_fs_staging;
 mod direct_unpack_reuse;
 mod fs_publish;
+mod nested_par2_cache;
 mod orchestration_regressions;
 mod par2_detection;
 mod par2_verify_and_unpack;

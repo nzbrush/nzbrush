@@ -19,18 +19,19 @@ use crate::fault::FaultInjector;
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
     detect_archive_format, parse_7z_volume_path, parse_rar_volume_name,
-    resolve_password_candidates, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate,
+    prescan_archive_par2_indices, register_unpack_par2_cache, resolve_password_candidates,
+    ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+    ScopedUnpackPar2CacheGuard,
 };
 use nzbrush_core::config::{Config, EncryptedArchivePolicy, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
-use nzbrush_core::par2::{Par2RepairReport, Par2VerifyReport};
+use nzbrush_core::par2::{NestedPar2Cache, Par2RepairReport, Par2VerifyReport};
 use nzbrush_core::sorting::collect_files_recursive;
 use nzbrush_core::state::{JobRecord, JobStatus, StageLogEntry, StateStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[path = "parallel_unpack.rs"]
@@ -102,9 +103,7 @@ pub(crate) fn append_extra_nzb_meta_passwords(
             added_for_entry = true;
         }
         let trimmed = raw.trim();
-        if trimmed != raw
-            && !trimmed.is_empty()
-            && !already_higher(trimmed, candidates, &to_insert)
+        if trimmed != raw && !trimmed.is_empty() && !already_higher(trimmed, candidates, &to_insert)
         {
             to_insert.push(PasswordCandidate {
                 source: format!("nzb_meta:retry:{next_idx}:trimmed"),
@@ -551,15 +550,15 @@ async fn unpack_outer_archives_sequential(
                 ctx.job.status = JobStatus::Repairing;
                 let _ = ctx.store.update_job_progress(ctx.job);
             }
-            let rrep =
-                match run_rar_recovery_in_dir(&ctx.job.work_dir, rar_cands, ctx.cancel).await {
-                    Ok(r) => r,
-                    Err(NzbError::Cancelled) => {
-                        let _ = std::fs::remove_dir_all(ctx.unpack_staging);
-                        return Err(NzbError::Cancelled);
-                    }
-                    Err(e) => return Err(e),
-                };
+            let rrep = match run_rar_recovery_in_dir(&ctx.job.work_dir, rar_cands, ctx.cancel).await
+            {
+                Ok(r) => r,
+                Err(NzbError::Cancelled) => {
+                    let _ = std::fs::remove_dir_all(ctx.unpack_staging);
+                    return Err(NzbError::Cancelled);
+                }
+                Err(e) => return Err(e),
+            };
             if ctx.job.status != JobStatus::Unpacking {
                 ctx.job.status = JobStatus::Unpacking;
                 let _ = ctx.store.update_job_progress(ctx.job);
@@ -608,6 +607,58 @@ async fn unpack_outer_archives_sequential(
         }
     }
     Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prescan_archives_into_nested_par2_cache(
+    archives: &[PathBuf],
+    all_files: &[PathBuf],
+    default_dest_dir: &Path,
+    use_archive_parent_as_dest: bool,
+    flat: bool,
+    passwords: &[PasswordCandidate],
+    nested_par2_cache: &Arc<Mutex<NestedPar2Cache>>,
+    unpack_staging: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    let archives_c = archives.to_vec();
+    let all_files_c = all_files.to_vec();
+    let default_dest_c = default_dest_dir.to_path_buf();
+    let passwords_c = passwords.to_vec();
+    let cache_c = Arc::clone(nested_par2_cache);
+    let staging_c = unpack_staging.to_path_buf();
+    let cancel_c = Arc::clone(cancel);
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        let mut cache = cache_c.lock().unwrap_or_else(|e| e.into_inner());
+        cache.register_existing_par2_files_in_dir(&staging_c);
+        for arch in &archives_c {
+            if cancel_c.load(Ordering::Relaxed) {
+                return Err(NzbError::Cancelled);
+            }
+            let dest = if use_archive_parent_as_dest {
+                arch.parent().unwrap_or(&default_dest_c)
+            } else {
+                default_dest_c.as_path()
+            };
+            prescan_archive_par2_indices(
+                arch,
+                &all_files_c,
+                dest,
+                flat,
+                &passwords_c,
+                &mut cache,
+                Some(&cancel_c),
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|je| NzbError::Archive(format!("Nested PAR2 pre-scan worker panicked: {je}")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,6 +714,8 @@ pub(super) async fn run_unpack_stage(
             job.status = JobStatus::Unpacking;
             let _ = store.update_job_progress(job);
         }
+        let nested_par2_cache = Arc::new(Mutex::new(NestedPar2Cache::new()));
+        let mut _unpack_cache_guard: Option<ScopedUnpackPar2CacheGuard> = None;
         let mut unpack_actions = Vec::new();
         let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
             job.source
@@ -701,6 +754,14 @@ pub(super) async fn run_unpack_stage(
                 } => {
                     used_direct_unpack = true;
                     extracted_any = true;
+                    _unpack_cache_guard = Some(register_unpack_par2_cache(
+                        &unpack_staging,
+                        Arc::clone(&nested_par2_cache),
+                    ));
+                    nested_par2_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_existing_par2_files_in_dir(&unpack_staging);
                     expected_extracted_files.extend(du_rep.extracted_files.iter().cloned());
                     record_extract_password_meta(
                         &du_rep,
@@ -883,8 +944,23 @@ pub(super) async fn run_unpack_stage(
                     "Archive sets discovered for unpack"
                 );
                 std::fs::create_dir_all(&unpack_staging)?;
-                let concurrency =
-                    parallel_unpack::parallel_concurrency_for(first_archives.len());
+                _unpack_cache_guard = Some(register_unpack_par2_cache(
+                    &unpack_staging,
+                    Arc::clone(&nested_par2_cache),
+                ));
+                prescan_archives_into_nested_par2_cache(
+                    &first_archives,
+                    &work_files,
+                    &unpack_staging,
+                    false,
+                    cfg.flat_unpack,
+                    &passwords,
+                    &nested_par2_cache,
+                    &unpack_staging,
+                    cancel,
+                )
+                .await?;
+                let concurrency = parallel_unpack::parallel_concurrency_for(first_archives.len());
                 let mut fold_ctx = OuterUnpackFoldCtx {
                     cfg,
                     store,
@@ -937,6 +1013,7 @@ pub(super) async fn run_unpack_stage(
                 store,
                 job,
                 &unpack_staging,
+                &nested_par2_cache,
                 &mut processed_inner_par2_sets,
                 par2_verify_reports,
                 par2_repair_reports,
@@ -1050,6 +1127,24 @@ pub(super) async fn run_unpack_stage(
                 if nested.is_empty() {
                     break;
                 }
+                if _unpack_cache_guard.is_none() {
+                    _unpack_cache_guard = Some(register_unpack_par2_cache(
+                        &unpack_staging,
+                        Arc::clone(&nested_par2_cache),
+                    ));
+                }
+                prescan_archives_into_nested_par2_cache(
+                    &nested,
+                    &inner_files,
+                    &unpack_staging,
+                    true,
+                    cfg.flat_unpack,
+                    &passwords,
+                    &nested_par2_cache,
+                    &unpack_staging,
+                    cancel,
+                )
+                .await?;
                 let pw_sources = summarize_password_sources(&passwords);
                 tracing::info!(
                     component = "unpack",
@@ -1187,8 +1282,13 @@ pub(super) async fn run_unpack_stage(
                             }
                             expected_extracted_files
                                 .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
-                            for src in &rep.source_volumes {
-                                let _ = std::fs::remove_file(src);
+                            {
+                                let mut cache_guard =
+                                    nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
+                                for src in &rep.source_volumes {
+                                    let _ = std::fs::remove_file(src);
+                                    cache_guard.invalidate_path(src);
+                                }
                             }
                             expected_extracted_files.extend(rep.extracted_files.iter().cloned());
                             let extracted_bytes: u64 = rep
@@ -1247,8 +1347,13 @@ pub(super) async fn run_unpack_stage(
                             }
                             expected_extracted_files
                                 .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
-                            for src in &report.source_volumes {
-                                let _ = std::fs::remove_file(src);
+                            {
+                                let mut cache_guard =
+                                    nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
+                                for src in &report.source_volumes {
+                                    let _ = std::fs::remove_file(src);
+                                    cache_guard.invalidate_path(src);
+                                }
                             }
                             expected_extracted_files.extend(report.extracted_files.iter().cloned());
                             for cf in &report.corrupt_files {
@@ -1449,6 +1554,7 @@ pub(super) async fn run_unpack_stage(
                     store,
                     job,
                     &unpack_staging,
+                    &nested_par2_cache,
                     &mut processed_inner_par2_sets,
                     par2_verify_reports,
                     par2_repair_reports,

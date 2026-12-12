@@ -18,9 +18,11 @@ use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
     apply_quick_check_ext_ignore, load_par2_files, par2_report_owned_paths,
     repair_par2_set_cancellable, safe_par2_target_path,
-    verify_par2_set_phase1_with_threads_cancellable, verify_par2_set_phase2_cancellable,
+    verify_par2_set_phase1_with_threads_cancellable,
+    verify_par2_set_phase2_with_streaming_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
-    verify_par2_set_with_threads_cancellable, Par2RepairReport, Par2Set, Par2VerifyReport,
+    verify_par2_set_with_threads_cancellable, NestedPar2Cache, Par2RepairReport, Par2Set,
+    Par2VerifyReport,
 };
 use nzbrush_core::rar_recovery::{attempt_rar_recovery, is_rar_rev_file, RarRecoveryReport};
 use nzbrush_core::sorting::collect_files_recursive;
@@ -28,7 +30,7 @@ use nzbrush_core::state::{JobRecord, JobStatus, StageLogEntry, StateStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub(super) fn record_extract_password_meta(
@@ -75,6 +77,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
     store: &Arc<StateStore>,
     job: &mut JobRecord,
     unpack_staging: &Path,
+    nested_par2_cache: &Arc<Mutex<NestedPar2Cache>>,
     processed_sets: &mut HashSet<(PathBuf, [u8; 16])>,
     par2_verify_reports: &mut Vec<Par2VerifyReport>,
     par2_repair_reports: &mut Vec<Par2RepairReport>,
@@ -194,18 +197,27 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let set = sets.remove(&sid).unwrap();
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let cache_v = Arc::clone(nested_par2_cache);
                 let verify_start = Instant::now();
                 let span = tracing::Span::current();
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
                     let _enter = span.enter();
+                    let verifier = cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkout_verifier_for_set(&dir_v, &set);
                     let vrep = verify_par2_set_phase1_with_threads_cancellable(
                         &set,
                         &dir_v,
-                        None,
+                        Some(&verifier),
                         full_md5,
                         par2_verify_threads,
                         Some(&cancel_v),
                     )?;
+                    cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
                     Ok::<_, NzbError>((set, vrep))
                 })
                 .await
@@ -228,18 +240,27 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 let set = sets.remove(&sid).unwrap();
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let cache_v = Arc::clone(nested_par2_cache);
                 let verify_start = Instant::now();
                 let span = tracing::Span::current();
                 let (set, vrep) = tokio::task::spawn_blocking(move || {
                     let _enter = span.enter();
+                    let verifier = cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkout_verifier_for_set(&dir_v, &set);
                     let vrep = verify_par2_set_with_threads_cancellable(
                         &set,
                         &dir_v,
-                        None,
+                        Some(&verifier),
                         full_md5,
                         par2_verify_threads,
                         Some(&cancel_v),
                     )?;
+                    cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
                     Ok::<_, NzbError>((set, vrep))
                 })
                 .await
@@ -268,17 +289,27 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 }
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
+                let cache_v = Arc::clone(nested_par2_cache);
                 let phase2_start = Instant::now();
                 let span = tracing::Span::current();
                 let (s2, v2) = tokio::task::spawn_blocking(move || {
                     let _enter = span.enter();
-                    verify_par2_set_phase2_cancellable(
+                    let verifier = cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkout_verifier_for_set(&dir_v, &set);
+                    verify_par2_set_phase2_with_streaming_cancellable(
                         &set,
                         &dir_v,
                         &mut vrep,
+                        Some(&verifier),
                         &exclude_extra,
                         Some(&cancel_v),
                     )?;
+                    cache_v
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
                     Ok::<_, NzbError>((set, vrep))
                 })
                 .await
@@ -384,19 +415,28 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             }
                             let dir_v2 = dir.clone();
                             let cancel_v2 = Arc::clone(cancel);
+                            let cache_v2 = Arc::clone(nested_par2_cache);
                             let reverify_start = Instant::now();
                             let span = tracing::Span::current();
                             let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
                                 let _enter = span.enter();
+                                let verifier = cache_v2
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .checkout_verifier_for_set(&dir_v2, &set);
                                 let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
                                     &set,
                                     &dir_v2,
-                                    None,
+                                    Some(&verifier),
                                     full_md5,
                                     &exclude_extra,
                                     par2_verify_threads,
                                     Some(&cancel_v2),
                                 )?;
+                                cache_v2
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .checkin_verifier_after_verify(&dir_v2, &set, verifier, &rv);
                                 Ok::<_, NzbError>((set, rv))
                             })
                             .await
@@ -519,28 +559,30 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                         "Nested PAR2 repair started"
                     );
                     let span = tracing::Span::current();
-                    let (repaired_vrep, rrep) = tokio::task::spawn_blocking(move || {
-                        let _enter = span.enter();
-                        let rrep = repair_par2_set_cancellable(
-                            &set,
-                            &dir_rep,
-                            &vrep,
-                            par2_inplace,
-                            par2_threads,
-                            par2_memory_mb,
-                            Some(&cancel_rep),
-                        )?;
-                        Ok::<_, NzbError>((vrep, rrep))
-                    })
-                    .await
-                    .map_err(|je| {
-                        NzbError::Par2(format!("Nested PAR2 repair worker panicked: {je}"))
-                    })??;
+                    let (repaired_set, repaired_vrep, rrep) =
+                        tokio::task::spawn_blocking(move || {
+                            let _enter = span.enter();
+                            let rrep = repair_par2_set_cancellable(
+                                &set,
+                                &dir_rep,
+                                &vrep,
+                                par2_inplace,
+                                par2_threads,
+                                par2_memory_mb,
+                                Some(&cancel_rep),
+                            )?;
+                            Ok::<_, NzbError>((set, vrep, rrep))
+                        })
+                        .await
+                        .map_err(|je| {
+                            NzbError::Par2(format!("Nested PAR2 repair worker panicked: {je}"))
+                        })??;
                     let repair_elapsed_ms = repair_start.elapsed().as_millis() as u64;
                     if job.status != JobStatus::Unpacking {
                         job.status = JobStatus::Unpacking;
                         let _ = store.update_job_progress(job);
                     }
+                    set = repaired_set;
                     vrep = repaired_vrep;
                     tracing::info!(
                         component = "par2",
@@ -575,16 +617,33 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                             total_read_bytes
                         ));
                     }
-                    for (src, dst) in &rrep.zero_copy_renames {
-                        mutations.removed_paths.push(src.clone());
-                        mutations.added_paths.push(dst.clone());
-                    }
-                    for extra in &rrep.removed_extra_sources {
-                        mutations.removed_paths.push(extra.clone());
-                    }
-                    for fname in &rrep.repaired_files {
-                        if let Ok(target) = safe_par2_target_path(&dir, fname) {
-                            mutations.added_paths.push(target);
+                    {
+                        let mut cache_guard =
+                            nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut zero_copy_dsts: HashSet<PathBuf> =
+                            HashSet::with_capacity(rrep.zero_copy_renames.len());
+                        for (src, dst) in &rrep.zero_copy_renames {
+                            cache_guard.notify_zero_copy_rename(src, dst);
+                            zero_copy_dsts.insert(dst.clone());
+                            mutations.removed_paths.push(src.clone());
+                            mutations.added_paths.push(dst.clone());
+                        }
+                        for extra in &rrep.removed_extra_sources {
+                            cache_guard.invalidate_path(extra);
+                            mutations.removed_paths.push(extra.clone());
+                        }
+                        for fname in &rrep.repaired_files {
+                            if let Ok(target) = safe_par2_target_path(&dir, fname) {
+                                if !zero_copy_dsts.contains(&target) {
+                                    cache_guard.notify_repaired_file(
+                                        &dir,
+                                        &set,
+                                        fname,
+                                        rrep.verified_after_repair,
+                                    );
+                                }
+                                mutations.added_paths.push(target);
+                            }
                         }
                     }
                     par2_repair_reports.push(rrep);
@@ -596,8 +655,10 @@ pub(super) async fn run_nested_par2_verify_and_repair(
 
         // Remove verified/repaired nested `.par2` metadata files so they do not clutter published output.
         if all_dir_sets_ok && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
+            let mut cache_guard = nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
             for p in &par2_paths {
                 if std::fs::remove_file(p).is_ok() {
+                    cache_guard.invalidate_path(p);
                     mutations.removed_paths.push(p.clone());
                 }
             }

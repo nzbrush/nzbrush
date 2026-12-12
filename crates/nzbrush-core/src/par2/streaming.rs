@@ -454,7 +454,7 @@ pub(super) fn zero_16k_md5() -> [u8; 16] {
 
 /// Returns `true` when `digest` equals the MD5 of `min(len, 16384)` all-zero bytes (including
 /// the empty 0-byte digest when `len == 0`).
-fn is_all_zero_md5(len: u64, digest: [u8; 16]) -> bool {
+pub(super) fn is_all_zero_md5(len: u64, digest: [u8; 16]) -> bool {
     if len >= 16384 {
         return digest == zero_16k_md5();
     }
@@ -1295,6 +1295,13 @@ impl StreamingPar2Verifier {
                 partials.insert(sidx, PartialSliceCrc::Uncombinable);
             }
         }
+    }
+
+    /// Drop cached verified/partial slice state and any alias binding for `filename`.
+    pub fn invalidate_file(&mut self, filename: &str) {
+        self.alias_specs.remove(filename);
+        self.pending_aliases.remove(filename);
+        self.clear_file_state(filename);
     }
 
     /// Drop cached verified and partial slice state for a single file without discarding

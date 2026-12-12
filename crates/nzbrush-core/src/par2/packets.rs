@@ -75,7 +75,7 @@ pub struct Par2Set {
 }
 
 impl Par2Set {
-    fn new_empty(set_id: [u8; 16]) -> Self {
+    pub(super) fn new_empty(set_id: [u8; 16]) -> Self {
         Self {
             set_id,
             slice_size: 0,
@@ -108,7 +108,11 @@ impl Par2Set {
     }
 }
 
-fn apply_par2_metadata_packet(entry: &mut Par2Set, pkt_type: &[u8; 16], body: &[u8]) -> bool {
+pub(super) fn apply_par2_metadata_packet(
+    entry: &mut Par2Set,
+    pkt_type: &[u8; 16],
+    body: &[u8],
+) -> bool {
     if pkt_type == TYPE_MAIN && body.len() >= 12 {
         let slice_size = u64::from_le_bytes(body[0..8].try_into().unwrap());
         let rec_count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
@@ -827,7 +831,12 @@ pub fn load_recovery_slices_from_files(set: &mut Par2Set, paths: &[PathBuf]) -> 
     load_recovery_slices_and_metadata_from_files(set, paths, true).map(|(added, _)| added)
 }
 
-fn set_missing_metadata_packet(set: &Par2Set, pkt_type: &[u8; 16], hdr: &[u8], want: usize) -> bool {
+fn set_missing_metadata_packet(
+    set: &Par2Set,
+    pkt_type: &[u8; 16],
+    hdr: &[u8],
+    want: usize,
+) -> bool {
     if pkt_type == TYPE_MAIN {
         set.slice_size == 0 || set.recovery_file_ids.is_empty()
     } else if pkt_type == TYPE_FILEDESC {
