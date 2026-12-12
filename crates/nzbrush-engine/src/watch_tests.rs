@@ -1129,7 +1129,8 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
         assert_eq!(retarget_scanner.take_pruned_paths().len(), 1);
 
-        // Retargeting to an unmounted root-FS directory (cur_mount_root == None) stays protected!
+        // Retargeting to an unmounted root-FS directory while the previous mount is actually
+        // unmounted (`!is_mountpoint_active(nasB)` && `cur_mount_root == None`) stays protected!
         let unmounted_b_dir = tmp.path().join("unmounted_b");
         std::fs::create_dir_all(&unmounted_b_dir).unwrap();
         std::fs::write(unmounted_b_dir.join("stray.nzb"), b"<nzb/>").unwrap();
@@ -1140,9 +1141,43 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         retarget_scanner.ensure_hydrated(&retarget_link, || Ok(link_persisted.clone()));
         assert!(
             retarget_scanner.discover_candidates(&retarget_link, false).unwrap().0.is_empty(),
-            "symlink retargeted to unmounted root-FS dir must stay protected"
+            "symlink retargeted to root-FS dir after previous mount unmounted must stay protected"
         );
         assert!(retarget_scanner.take_pruned_paths().is_empty());
+
+        // Conversely, intentionally retargeting the symlink to a local root-FS directory while
+        // the previous volume (`nasB`) is STILL actively mounted (`is_mountpoint_active(nasB)`)
+        // is NOT an unmount: refreshes baseline to `mount_root=None` and ingests immediately.
+        {
+            let nb_r = canon_nas_b_root.clone();
+            let nb_w = canon_nas_b_watch.clone();
+            *retarget_scanner.path_dev_override.lock() =
+                Some(std::sync::Arc::new(move |p: &Path| {
+                    if p == nb_w || p == nb_r {
+                        Some(300)
+                    } else {
+                        Some(100)
+                    }
+                }));
+        }
+        retarget_scanner.ensure_hydrated(&retarget_link, || Ok(link_persisted.clone()));
+        let (r_local_retarget, _) = retarget_scanner
+            .discover_candidates(&retarget_link, false)
+            .unwrap();
+        assert_eq!(
+            r_local_retarget.len(),
+            1,
+            "retargeting symlink to local root-FS dir while old volume stays mounted must ingest"
+        );
+        assert_eq!(
+            retarget_scanner
+                .hydrated_dir
+                .lock()
+                .as_ref()
+                .map(|h| (h.dev, h.mount_root.clone())),
+            Some((Some(100), None))
+        );
+        assert_eq!(retarget_scanner.take_pruned_paths().len(), 1);
     }
 
     // 5) Non-vacuous symlink & single-segment relative path canonicalization checks:
@@ -1191,7 +1226,7 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
     }
 
-    // P3-2: Unpersisted crash-orphan claim alone in dir with stale durable rows -> recovers!
+    // Unpersisted crash-orphan claim alone in dir with stale durable rows -> recovers!
     let orphan_scanner = WatchScanner::new();
     let orphan_claim = watch_dir.join(".nzbrush_claim_0123456789abcdef0123456789abcdef_orphan.nzb");
     let orphan_orig = watch_dir.join("orphan.nzb");

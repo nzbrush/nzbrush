@@ -314,7 +314,7 @@ impl WatchScanner {
     /// `mount_root`), or was previously reset after disappearing/unmounting (e.g. NAS unmount),
     /// in-memory state is cleared and reloaded using only records belonging to `watch_dir`, while
     /// preserving the mounted device & `mount_root` baseline until `discover_candidates` confirms
-    /// the mountpoint is active.
+    /// `watch_dir` is in an active (non-unmounted) state.
     ///
     /// If `load` fails, `loaded` stays `false` and `failed` is set so `discover_candidates` skips
     /// this tick without updating the mount baseline or re-ingesting persisted files, and the
@@ -330,13 +330,8 @@ impl WatchScanner {
         let mut baseline_mount_root = cur_mount_root.clone();
         if let Some(prev) = hydrated_dir.as_mut() {
             if prev.dir == watch_dir {
-                let mount_unmounted = self.is_mount_boundary_unmounted(
-                    prev.mount_root.as_deref(),
-                    cur_mount_root.as_deref(),
-                );
                 let dev_changed = (prev.dev.is_some() && prev.dev != cur_dev)
-                    || prev.mount_root != cur_mount_root
-                    || mount_unmounted;
+                    || prev.mount_root != cur_mount_root;
                 if prev.loaded && !prev.failed && !dev_changed {
                     return;
                 }
@@ -828,7 +823,8 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        // Active mounted state (mount boundary is still mounted, and either durable files are
+        // Active state (not unmounted: either the baseline mount boundary is still mounted, or
+        // `watch_dir` moved to a deeper/different mounted volume; and either durable files are
         // present, watchable/claim files exist, or no durable state exists): update the device &
         // mount-root baseline and allow normal scanning/pruning.
         {
