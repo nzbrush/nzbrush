@@ -55,8 +55,10 @@ fn write_pkware_split_zip_volumes(
         .find(|&i| single[i..i + 4] == *b"PK\x05\x06")
         .expect("single zip must have EOCD");
     let total_entries = u16::from_le_bytes([single[eocd_pos + 10], single[eocd_pos + 11]]) as usize;
-    let cd_size = u32::from_le_bytes(single[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
-    let cd_off = u32::from_le_bytes(single[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let cd_size =
+        u32::from_le_bytes(single[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+    let cd_off =
+        u32::from_le_bytes(single[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
 
     let sig_pad = if prepend_split_sig { 4usize } else { 0usize };
     let mut data_stream = Vec::with_capacity(sig_pad + cd_off);
@@ -138,9 +140,15 @@ fn test_appledouble_split_7z_and_zip_continuations_ignored_in_detect_format() {
     std::fs::create_dir_all(&macosx).unwrap();
 
     let payload = gen_incompressible(0xA991_ED00_B1E5, 6000);
-    let sevenz_vols =
-        create_7z_volumes(&[("payload.bin", &payload)], dir.path(), "bundle", 2048, None, false)
-            .unwrap();
+    let sevenz_vols = create_7z_volumes(
+        &[("payload.bin", &payload)],
+        dir.path(),
+        "bundle",
+        2048,
+        None,
+        false,
+    )
+    .unwrap();
     assert!(sevenz_vols.len() >= 2);
 
     let zip_raw = build_zip_bytes(&[("doc.txt", &payload)], None);
@@ -150,7 +158,9 @@ fn test_appledouble_split_7z_and_zip_continuations_ignored_in_detect_format() {
     std::fs::write(&zip_v1, &zip_raw[..mid]).unwrap();
     std::fs::write(&zip_v2, &zip_raw[mid..]).unwrap();
 
-    let appledouble_bytes = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00, b'm', b'a', b'c'];
+    let appledouble_bytes = [
+        0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00, b'm', b'a', b'c',
+    ];
     let mut ad_paths = Vec::new();
     for ad_name in [
         "._bundle.7z.001",
@@ -299,10 +309,7 @@ fn test_split_zip_2digit_dedup_siblings_nonexistent_candidates_and_7z_dedup_fall
     std::fs::write(&zd1, &zip_bytes[..mid]).unwrap();
     std::fs::write(&zd2_good, &zip_bytes[mid..]).unwrap();
     assert_eq!(detect_archive_format(&zd2_good), Some(ArchiveFormat::Zip));
-    assert_eq!(
-        parse_zip_volume_path(&zd2_good),
-        Some(("archive.zip", 2))
-    );
+    assert_eq!(parse_zip_volume_path(&zd2_good), Some(("archive.zip", 2)));
 
     let zdedup_all = vec![zp1.clone(), zp2_bad.clone(), zd1.clone(), zd2_good.clone()];
     let out_zd = dir.path().join("out_zd");
@@ -321,9 +328,15 @@ fn test_split_zip_2digit_dedup_siblings_nonexistent_candidates_and_7z_dedup_fall
 
     // 4. Dedup-suffixed split 7z (`archive.7z.1.001`, `archive.7z.1.002`) grouping & fallback
     let s7_dir = dir.path().join("sevenz_dedup");
-    let s7_vols =
-        create_7z_volumes(&[("beta.bin", &payload)], &s7_dir, "archive", 3000, None, false)
-            .unwrap();
+    let s7_vols = create_7z_volumes(
+        &[("beta.bin", &payload)],
+        &s7_dir,
+        "archive",
+        3000,
+        None,
+        false,
+    )
+    .unwrap();
     assert!(s7_vols.len() >= 2);
     let s7_dup1 = s7_dir.join("archive.7z.1.001");
     let s7_dup2 = s7_dir.join("archive.7z.1.002");
@@ -374,7 +387,10 @@ fn test_pkware_multidisk_z01_z02_zip_extraction_and_missing_volumes() {
             3000,
             prepend_sig,
         );
-        assert!(vols.len() >= 3, "expected >=3 volumes (.z01, .z02, ..., .zip)");
+        assert!(
+            vols.len() >= 3,
+            "expected >=3 volumes (.z01, .z02, ..., .zip)"
+        );
         let zip_ep = vols.last().unwrap();
         for companion in &vols[..vols.len() - 1] {
             assert_eq!(
@@ -399,8 +415,14 @@ fn test_pkware_multidisk_z01_z02_zip_extraction_and_missing_volumes() {
         // Missing `.z01` -> Corrupt
         let no_z01 = vols[1..].to_vec();
         assert!(matches!(
-            extract_archive_set(zip_ep, &no_z01, &dir.path().join(format!("m1_{tag}")), false, &[])
-                .unwrap(),
+            extract_archive_set(
+                zip_ep,
+                &no_z01,
+                &dir.path().join(format!("m1_{tag}")),
+                false,
+                &[]
+            )
+            .unwrap(),
             ExtractOutcome::Corrupt(_)
         ));
 
@@ -683,27 +705,35 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
         }
     }
 
-    // 4. DirectUnpacker must abort when fed a volume belonging to a second distinct RAR set
+    // 4. DirectUnpacker must cleanly unpack multiple independent RAR sets in one session
     let multi_set_dir = dir.path().join("multi_set_du");
-    let (set_a, _) = build_file_boundary_rar_volumes(
+    let (set_a, files_a) = build_file_boundary_rar_volumes(
         &multi_set_dir,
         &["setA.part1.rar", "setA.part2.rar"],
         true,
         true,
     );
-    let (set_b, _) = build_file_boundary_rar_volumes(
+    let (set_b, files_b) = build_file_boundary_rar_volumes(
         &multi_set_dir,
         &["setB.part1.rar", "setB.part2.rar"],
         true,
         true,
     );
-    let mut du_two = DirectUnpacker::new(dir.path().join("du_two_sets"), false);
+    let du_two_out = dir.path().join("du_two_sets");
+    let mut du_two = DirectUnpacker::new(du_two_out.clone(), false);
     assert!(du_two.feed_volume(&set_a[0]).unwrap());
     assert!(du_two.feed_volume(&set_a[1]).unwrap());
-    assert!(!du_two.feed_volume(&set_b[0]).unwrap());
-    assert!(du_two
-        .abort_reason()
-        .is_some_and(|r| r.contains("Multiple RAR sets")));
+    assert!(du_two.feed_volume(&set_b[0]).unwrap());
+    assert!(du_two.feed_volume(&set_b[1]).unwrap());
+    let rep_two = du_two
+        .finish()
+        .expect("multi-set DirectUnpacker must finish cleanly");
+    assert_eq!(rep_two.source_volumes.len(), 4);
+    assert_eq!(rep_two.extracted_files.len(), files_a.len() + files_b.len());
+    assert_eq!(
+        std::fs::read(du_two_out.join(&files_a[0].0)).unwrap(),
+        files_a[0].1
+    );
 
     // 5. Obfuscated Pass 2 grouping: complete RAR5 Set A (`vn=0, 1`, `has_next_volume=false`)
     //    must NOT absorb an orphan file-boundary volume (`vn=2`) from incomplete Set B!
@@ -778,8 +808,7 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
         !parsed_mem.header_decrypted_ok && parsed_mem.chunks.is_empty(),
         "CRC16 collision with implausible RAR4 HEAD_FILE fields must be rejected in memory parser"
     );
-    let parsed_disk =
-        parse_rar_volume_headers_from_file(&fake_hp_path, Some(wrong_pw)).unwrap();
+    let parsed_disk = parse_rar_volume_headers_from_file(&fake_hp_path, Some(wrong_pw)).unwrap();
     assert!(
         !parsed_disk.header_decrypted_ok && parsed_disk.chunks.is_empty(),
         "CRC16 collision with implausible RAR4 HEAD_FILE fields must be rejected in disk parser"
@@ -1089,7 +1118,10 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
         false,
     );
     assert!(
-        matches!(eof_res, Err(crate::archive::rar::RarDecodeFailure::Corrupt(_))),
+        matches!(
+            eof_res,
+            Err(crate::archive::rar::RarDecodeFailure::Corrupt(_))
+        ),
         "premature disk EOF on RAR4 encrypted chunk must return Corrupt, got {eof_res:?}"
     );
 }

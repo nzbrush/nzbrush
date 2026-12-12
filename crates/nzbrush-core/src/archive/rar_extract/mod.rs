@@ -1,12 +1,13 @@
 //! RAR4 and RAR5 multi-volume discovery, extraction, and Direct Unpack streaming.
 
 mod direct_unpack;
+mod direct_unpack_multiset;
 mod discovery;
 mod extract;
 mod naming;
 mod obfuscated;
 
-pub use direct_unpack::DirectUnpacker;
+pub use direct_unpack_multiset::{effective_rar_set_key, DirectUnpacker};
 pub(super) use discovery::discover_rar_set_with_passwords;
 pub use discovery::{
     discover_rar_volumes, discover_rar_volumes_with_passwords,

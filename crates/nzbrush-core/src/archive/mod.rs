@@ -9,17 +9,20 @@ mod tests;
 mod zip_split;
 
 pub use io_helpers::{
-    detect_archive_format, parse_zip_volume_path, register_unpack_par2_cache,
-    resolve_password_candidates, safe_join_extract_path, strip_split_volume_dedup_suffix,
-    with_nested_par2_extract_observer, ArchiveFormat, ExtractOptions, ExtractOutcome,
-    ExtractReport, PasswordCandidate, ScopedUnpackPar2CacheGuard,
+    clear_direct_unpack_multiset_meta, detect_archive_format, parse_zip_volume_path,
+    peek_direct_unpack_multiset_meta, register_direct_unpack_multiset_meta,
+    register_unpack_par2_cache, resolve_password_candidates, safe_join_extract_path,
+    strip_split_volume_dedup_suffix, take_direct_unpack_multiset_meta,
+    with_nested_par2_extract_observer, ArchiveFormat, DirectUnpackCompletedSet,
+    DirectUnpackMultiSetMeta, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
+    ScopedUnpackPar2CacheGuard,
 };
 pub(crate) use io_helpers::{is_appledouble, parse_z_split_volume_path};
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
 pub use rar_extract::{
     create_rar4_volumes, discover_rar_volumes, discover_rar_volumes_with_passwords,
-    is_first_rar_volume, parse_rar_volume_name, rar_volume_order, read_rar_stored_entries,
-    select_rar_entrypoints_with_passwords, sort_rar_volumes_within_sets,
+    effective_rar_set_key, is_first_rar_volume, parse_rar_volume_name, rar_volume_order,
+    read_rar_stored_entries, select_rar_entrypoints_with_passwords, sort_rar_volumes_within_sets,
     strip_dedup_numeric_suffix, DirectUnpacker, ParsedRarVolume, RarVolumeScheme,
 };
 #[cfg(any(test, feature = "test-support"))]

@@ -1,8 +1,8 @@
-//! Streaming Direct Unpack coordinator for multi-volume RAR4 and RAR5 archives during download.
+//! Single-set streaming Direct Unpack state machine for RAR4 and RAR5 volumes.
 
 use super::super::io_helpers::{
-    create_unique_rar_extract_file, safe_join_extract_path, ArchiveFormat, ExtractReport,
-    PasswordCandidate,
+    create_unique_rar_extract_file, prune_empty_ancestors_up_to, safe_join_extract_path,
+    ArchiveFormat, DirectUnpackCompletedSet, PasswordCandidate,
 };
 use super::super::rar::lz::{Rar4StreamDecoder, Rar4StreamStatus};
 use super::super::rar::{
@@ -18,11 +18,10 @@ use super::naming::{
     strip_dedup_numeric_suffix, RarVolumeScheme,
 };
 use crate::error::{NzbError, Result};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 struct DirectUnpackActiveFile {
     is_rar5: bool,
@@ -57,28 +56,39 @@ struct DirectUnpackActiveFile {
     out_file: Option<BufWriter<File>>,
 }
 
-/// Streaming Direct Unpack coordinator for multi-volume RAR4 and RAR5 archives during download.
-/// Supports stored, compressed, and encrypted (including `-hp` encrypted header) multi-volume archives
-/// with O(1) bounded memory, writing decoded plaintext to `_UNPACK_<job>/` as soon as Volume 1 arrives.
-pub struct DirectUnpacker {
-    unpack_dir: PathBuf,
+pub(super) struct SharedDirectUnpackCrypto {
+    pub passwords: Vec<PasswordCandidate>,
+    pub preferred_password: Option<PasswordCandidate>,
+    pub confirmed_rar350_mode: Option<bool>,
+    pub key_cache: RarKeyCache,
+}
+
+impl SharedDirectUnpackCrypto {
+    pub fn new(passwords: Vec<PasswordCandidate>) -> Self {
+        Self {
+            passwords,
+            preferred_password: None,
+            confirmed_rar350_mode: None,
+            key_cache: RarKeyCache::default(),
+        }
+    }
+}
+
+/// Per-archive-set streaming Direct Unpack state machine writing into an isolated staging slot
+/// (`unpack_dir` for inline slot 0 or `unpack_dir/.du_set_<k>` for subsequent sets).
+pub(super) struct SingleSetDirectUnpacker {
+    slot_dir: PathBuf,
+    inline_root_mode: bool,
     flat: bool,
-    passwords: Vec<PasswordCandidate>,
     used_password: Option<PasswordCandidate>,
-    confirmed_rar350_mode: Option<bool>,
     any_encrypted: bool,
     started: bool,
     aborted: bool,
     format: ArchiveFormat,
     abort_reason: Option<String>,
     consumed_volumes: Vec<PathBuf>,
-    /// Confirmed dedup-suffixed duplicate volumes skipped during Direct Unpack so they are still
-    /// reported in `ExtractReport::source_volumes` for completeness-gate exemption and cleanup.
     duplicate_source_volumes: Vec<PathBuf>,
-    /// Volumes consumed by the live session, shared with progress readers; `0` when idle,
-    /// aborted or finished.
-    progress: Arc<AtomicUsize>,
-    active_files: std::collections::HashMap<String, DirectUnpackActiveFile>,
+    active_files: HashMap<String, DirectUnpackActiveFile>,
     open_splits: Vec<(String, usize)>,
     started_is_multivolume: bool,
     started_rar_set: Option<(RarVolumeScheme, String)>,
@@ -86,29 +96,18 @@ pub struct DirectUnpacker {
     last_parsed_order: Option<usize>,
     last_vol_has_next_volume: bool,
     finished_files: Vec<PathBuf>,
+    desired_targets: HashMap<PathBuf, PathBuf>,
     collision_renames: usize,
     expecting_more_volumes: bool,
-    committed: bool,
-    key_cache: RarKeyCache,
 }
 
-impl DirectUnpacker {
-    pub fn new(unpack_dir: PathBuf, flat: bool) -> Self {
-        Self::with_passwords(unpack_dir, flat, Vec::new())
-    }
-
-    /// Construct a `DirectUnpacker` with ordered password candidates for `-p` and `-hp` RAR archives.
-    pub fn with_passwords(
-        unpack_dir: PathBuf,
-        flat: bool,
-        passwords: Vec<PasswordCandidate>,
-    ) -> Self {
+impl SingleSetDirectUnpacker {
+    pub fn new_slot(slot_dir: PathBuf, inline_root_mode: bool, flat: bool) -> Self {
         Self {
-            unpack_dir,
+            slot_dir,
+            inline_root_mode,
             flat,
-            passwords,
             used_password: None,
-            confirmed_rar350_mode: None,
             any_encrypted: false,
             started: false,
             aborted: false,
@@ -116,8 +115,7 @@ impl DirectUnpacker {
             abort_reason: None,
             consumed_volumes: Vec::new(),
             duplicate_source_volumes: Vec::new(),
-            progress: Arc::new(AtomicUsize::new(0)),
-            active_files: std::collections::HashMap::new(),
+            active_files: HashMap::new(),
             open_splits: Vec::new(),
             started_is_multivolume: false,
             started_rar_set: None,
@@ -125,55 +123,10 @@ impl DirectUnpacker {
             last_parsed_order: None,
             last_vol_has_next_volume: false,
             finished_files: Vec::new(),
+            desired_targets: HashMap::new(),
             collision_renames: 0,
             expecting_more_volumes: false,
-            committed: false,
-            key_cache: RarKeyCache::default(),
         }
-    }
-
-    /// Convenience constructor accepting raw password strings.
-    pub fn with_password_strings(unpack_dir: PathBuf, flat: bool, passwords: Vec<String>) -> Self {
-        let candidates = passwords
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|value| PasswordCandidate {
-                source: "direct_unpack".to_string(),
-                value,
-            })
-            .collect();
-        Self::with_passwords(unpack_dir, flat, candidates)
-    }
-
-    /// Validate that a paused [`DirectUnpacker`] can resume with the current unpack directory and
-    /// `flat` setting, refreshing its candidate passwords in place when compatible.
-    pub fn prepare_for_resume(
-        &mut self,
-        unpack_dir: &Path,
-        flat: bool,
-        passwords: Vec<PasswordCandidate>,
-    ) -> bool {
-        if self.flat != flat
-            || self.unpack_dir != unpack_dir
-            || self.aborted
-            || (self.started && !unpack_dir.is_dir())
-        {
-            return false;
-        }
-        self.passwords = passwords;
-        true
-    }
-
-    /// Convenience setter accepting raw password strings.
-    pub fn set_password_strings(&mut self, passwords: Vec<String>) {
-        self.passwords = passwords
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|value| PasswordCandidate {
-                source: "direct_unpack".to_string(),
-                value,
-            })
-            .collect();
     }
 
     pub fn is_started(&self) -> bool {
@@ -184,27 +137,84 @@ impl DirectUnpacker {
         self.aborted
     }
 
+    pub fn is_complete(&self) -> bool {
+        self.started
+            && !self.aborted
+            && !self.expecting_more_volumes
+            && !self.last_vol_has_next_volume
+            && self.active_files.is_empty()
+    }
+
     pub fn abort_reason(&self) -> Option<&str> {
         self.abort_reason.as_deref()
     }
 
-    pub fn unpack_dir(&self) -> &Path {
-        &self.unpack_dir
-    }
-
-    /// Number of RAR volumes consumed into this Direct Unpack session so far.
     pub fn consumed_volume_count(&self) -> usize {
         self.consumed_volumes.len()
     }
 
-    /// Shared count of volumes this session has consumed, for progress display. It reads `0`
-    /// once the session aborts, finishes or is dropped.
-    pub fn progress_handle(&self) -> Arc<AtomicUsize> {
-        self.progress.clone()
+    pub fn find_consumed_basename(
+        &self,
+        parent: Option<&Path>,
+        base_name: &str,
+    ) -> Option<PathBuf> {
+        self.consumed_volumes
+            .iter()
+            .find(|prev| {
+                prev.parent() == parent
+                    && prev
+                        .file_name()
+                        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(base_name))
+            })
+            .cloned()
     }
 
-    /// Flush buffered output bytes of all active in-flight files to disk (used when pausing a job
-    /// so extracted progress is durable and visible while paused).
+    pub fn try_record_confirmed_duplicate(
+        &mut self,
+        prev: &Path,
+        volume_path: &Path,
+        base_name: &str,
+        crypto: &mut SharedDirectUnpackCrypto,
+    ) -> bool {
+        let base_is_multivol = parse_rar_volume_name(base_name)
+            .is_some_and(|p| p.scheme == RarVolumeScheme::NewPart || p.order > 0)
+            || self.started_is_multivolume
+            || self.consumed_volumes.len() > 1
+            || !self.open_splits.is_empty();
+        let mut pws = Vec::new();
+        if let Some(ref used) = self.used_password {
+            pws.push(used.clone());
+        } else if let Some(ref pref) = crypto.preferred_password {
+            pws.push(pref.clone());
+        }
+        pws.extend(crypto.passwords.iter().cloned());
+        if is_confirmed_rar_volume_duplicate(
+            prev,
+            volume_path,
+            base_is_multivol,
+            false,
+            &pws,
+            None,
+            &mut crypto.key_cache,
+        )
+        .unwrap_or(false)
+        {
+            let dup_buf = volume_path.to_path_buf();
+            if !self.duplicate_source_volumes.contains(&dup_buf) {
+                self.duplicate_source_volumes.push(dup_buf);
+            }
+            tracing::debug!(
+                component = "unpack",
+                vol_index = self.consumed_volumes.len(),
+                filename = %path_basename(volume_path),
+                base_volume = %path_basename(prev),
+                "DirectUnpack skipped confirmed duplicate RAR volume"
+            );
+            return true;
+        }
+        false
+    }
+
     pub fn flush_active_files(&mut self) {
         for active in self.active_files.values_mut() {
             if let Some(ref mut w) = active.out_file {
@@ -213,24 +223,35 @@ impl DirectUnpacker {
         }
     }
 
-    /// Atomically move `self.unpack_dir` to a unique sibling path before releasing an external
-    /// cache lock, so `Drop` can run `remove_dir_all` outside the lock without racing with a
-    /// concurrent resume creating a fresh `_UNPACK_<nzo_id>`.
-    pub fn detach_unpack_dir(&mut self) {
-        if self.committed || !self.started {
-            return;
-        }
+    pub fn clear_active_handles(&mut self) {
         self.active_files.clear();
         self.open_splits.clear();
-        if !self.unpack_dir.exists() {
-            return;
-        }
-        if let Some(parent) = self.unpack_dir.parent() {
-            let dead = parent.join(format!("_UNPACK_DEAD_{}", uuid::Uuid::new_v4().simple()));
-            if std::fs::rename(&self.unpack_dir, &dead).is_ok() {
-                self.unpack_dir = dead;
+    }
+
+    pub fn cleanup_set_files(&mut self) {
+        let active_targets: Vec<PathBuf> = self
+            .active_files
+            .values()
+            .map(|a| a.target.clone())
+            .collect();
+        self.active_files.clear();
+        self.open_splits.clear();
+        if !self.inline_root_mode {
+            if self.slot_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.slot_dir);
+            }
+        } else {
+            for p in active_targets
+                .into_iter()
+                .chain(self.finished_files.drain(..))
+            {
+                let _ = std::fs::remove_file(&p);
+                prune_empty_ancestors_up_to(p.parent(), &self.slot_dir);
             }
         }
+        self.finished_files.clear();
+        self.desired_targets.clear();
+        self.duplicate_source_volumes.clear();
     }
 
     fn active_member_snapshot(&self) -> (Option<String>, u64, u64) {
@@ -248,13 +269,8 @@ impl DirectUnpacker {
 
     fn abort_inner(&mut self, reason: &str) {
         self.aborted = true;
-        self.progress.store(0, Ordering::Relaxed);
         self.abort_reason = Some(reason.to_string());
-        self.active_files.clear();
-        self.open_splits.clear();
-        self.finished_files.clear();
-        self.duplicate_source_volumes.clear();
-        let _ = std::fs::remove_dir_all(&self.unpack_dir);
+        self.cleanup_set_files();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,7 +298,11 @@ impl DirectUnpacker {
         self.abort_inner(reason);
     }
 
-    fn scan_volume_headers(&mut self, volume_path: &Path) -> Option<RarVolumeHeaderInfo> {
+    fn scan_volume_headers(
+        &mut self,
+        volume_path: &Path,
+        crypto: &mut SharedDirectUnpackCrypto,
+    ) -> Option<RarVolumeHeaderInfo> {
         let vol_index = self.consumed_volumes.len();
         let vol_name = path_basename(volume_path).into_owned();
         let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
@@ -291,7 +311,7 @@ impl DirectUnpacker {
                 volume_path,
                 Some(&cached.value),
                 None,
-                Some(&mut self.key_cache),
+                Some(&mut crypto.key_cache),
             ) {
                 Ok(info) => {
                     if info.header_encrypted && !info.header_decrypted_ok && info.chunks.is_empty()
@@ -310,8 +330,8 @@ impl DirectUnpacker {
                     if info.header_encrypted {
                         self.any_encrypted = true;
                     }
-                    if self.confirmed_rar350_mode.is_none() {
-                        self.confirmed_rar350_mode = info.confirmed_rar350_mode;
+                    if crypto.confirmed_rar350_mode.is_none() {
+                        crypto.confirmed_rar350_mode = info.confirmed_rar350_mode;
                     }
                     return Some(info);
                 }
@@ -335,7 +355,7 @@ impl DirectUnpacker {
             volume_path,
             None,
             None,
-            Some(&mut self.key_cache),
+            Some(&mut crypto.key_cache),
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -358,7 +378,7 @@ impl DirectUnpacker {
         }
 
         self.any_encrypted = true;
-        if self.passwords.is_empty() {
+        if crypto.passwords.is_empty() && crypto.preferred_password.is_none() {
             self.abort_with_context(
                 vol_index,
                 &vol_name,
@@ -371,17 +391,37 @@ impl DirectUnpacker {
             return None;
         }
 
-        let cands = self.passwords.clone();
+        if let Some(pref) = crypto.preferred_password.clone() {
+            if let Ok(info) = parse_rar_volume_headers_from_file_cached(
+                volume_path,
+                Some(&pref.value),
+                None,
+                Some(&mut crypto.key_cache),
+            ) {
+                if info.header_decrypted_ok || !info.chunks.is_empty() {
+                    if crypto.confirmed_rar350_mode.is_none() {
+                        crypto.confirmed_rar350_mode = info.confirmed_rar350_mode;
+                    }
+                    self.used_password = Some(pref);
+                    return Some(info);
+                }
+            }
+        }
+
+        let cands = crypto.passwords.clone();
         for cand in cands {
             if let Ok(info) = parse_rar_volume_headers_from_file_cached(
                 volume_path,
                 Some(&cand.value),
                 None,
-                Some(&mut self.key_cache),
+                Some(&mut crypto.key_cache),
             ) {
                 if info.header_decrypted_ok || !info.chunks.is_empty() {
-                    self.confirmed_rar350_mode = info.confirmed_rar350_mode;
-                    self.used_password = Some(cand);
+                    if crypto.confirmed_rar350_mode.is_none() {
+                        crypto.confirmed_rar350_mode = info.confirmed_rar350_mode;
+                    }
+                    self.used_password = Some(cand.clone());
+                    crypto.preferred_password = Some(cand);
                     return Some(info);
                 }
             }
@@ -399,8 +439,14 @@ impl DirectUnpacker {
         None
     }
 
-    /// Feed the next completed RAR4 or RAR5 volume in order (streaming directly from disk).
-    pub fn feed_volume(&mut self, volume_path: &Path) -> Result<bool> {
+    /// Feed the next completed RAR4 or RAR5 volume for this archive set in order.
+    pub fn feed_volume(
+        &mut self,
+        volume_path: &Path,
+        unpack_root: &Path,
+        unpack_root_initialized: &mut bool,
+        crypto: &mut SharedDirectUnpackCrypto,
+    ) -> Result<bool> {
         if self.aborted {
             return Ok(false);
         }
@@ -408,61 +454,17 @@ impl DirectUnpacker {
         let vol_index = self.consumed_volumes.len();
         let vol_name = path_basename(volume_path).into_owned();
 
-        // Skip confirmed dedup-suffixed duplicate copies of a volume already consumed in this
-        // Direct Unpack session (e.g. `nr.part1.1.rar` after `nr.part1.rar`, or byte-identical
-        // `pack.1.rar` after `pack.rar`), recording them for `source_volumes` cleanup while
-        // preserving genuinely distinct archives (`pack.rar` with `a.txt` + `pack.1.rar` with `b.txt`).
         if self.started {
             if let Some((base_name, _)) = strip_dedup_numeric_suffix(&vol_name) {
-                let matched_prev = self
-                    .consumed_volumes
-                    .iter()
-                    .find(|prev| {
-                        prev.parent() == volume_path.parent()
-                            && prev.file_name().is_some_and(|s| {
-                                s.to_string_lossy().eq_ignore_ascii_case(&base_name)
-                            })
-                    })
-                    .cloned();
-                if let Some(prev) = matched_prev {
-                    let base_is_multivol = parse_rar_volume_name(&base_name)
-                        .is_some_and(|p| p.scheme == RarVolumeScheme::NewPart || p.order > 0)
-                        || self.consumed_volumes.len() > 1
-                        || !self.open_splits.is_empty();
-                    let mut pws = Vec::new();
-                    if let Some(ref used) = self.used_password {
-                        pws.push(used.clone());
-                    }
-                    pws.extend(self.passwords.iter().cloned());
-                    if is_confirmed_rar_volume_duplicate(
-                        &prev,
-                        volume_path,
-                        base_is_multivol,
-                        false,
-                        &pws,
-                        None,
-                        &mut self.key_cache,
-                    )
-                    .unwrap_or(false)
-                    {
-                        let dup_buf = volume_path.to_path_buf();
-                        if !self.duplicate_source_volumes.contains(&dup_buf) {
-                            self.duplicate_source_volumes.push(dup_buf);
-                        }
-                        tracing::debug!(
-                            component = "unpack",
-                            vol_index,
-                            filename = %vol_name,
-                            base_volume = %path_basename(&prev),
-                            "DirectUnpack skipped confirmed duplicate RAR volume"
-                        );
+                if let Some(prev) = self.find_consumed_basename(volume_path.parent(), &base_name) {
+                    if self.try_record_confirmed_duplicate(&prev, volume_path, &base_name, crypto) {
                         return Ok(true);
                     }
                 }
             }
         }
 
-        let Some(info) = self.scan_volume_headers(volume_path) else {
+        let Some(info) = self.scan_volume_headers(volume_path, crypto) else {
             return Ok(false);
         };
         let cur_parsed = parse_rar_volume_name_stripping_dedup(&vol_name);
@@ -486,11 +488,17 @@ impl DirectUnpacker {
                 );
                 return Ok(false);
             }
-            // Remove any stale partial staging directory left behind by a prior crashed run.
-            if self.unpack_dir.exists() {
-                let _ = std::fs::remove_dir_all(&self.unpack_dir);
+            if !*unpack_root_initialized {
+                if unpack_root.exists() {
+                    let _ = std::fs::remove_dir_all(unpack_root);
+                }
+                std::fs::create_dir_all(unpack_root)?;
+                *unpack_root_initialized = true;
             }
-            std::fs::create_dir_all(&self.unpack_dir)?;
+            if !self.inline_root_mode && self.slot_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.slot_dir);
+            }
+            std::fs::create_dir_all(&self.slot_dir)?;
             self.format = if info.is_rar5 {
                 ArchiveFormat::Rar5
             } else {
@@ -528,7 +536,7 @@ impl DirectUnpacker {
                     active_member.as_deref(),
                     written_bytes,
                     expected_bytes,
-                    "Multiple RAR sets require full post-processing unpack",
+                    "Interleaved or mismatched RAR set volume requires post-processing unpack",
                     None,
                 );
                 return Ok(false);
@@ -724,7 +732,7 @@ impl DirectUnpacker {
             };
 
             if !self.active_files.contains_key(&entry_key) {
-                let target = match safe_join_extract_path(&self.unpack_dir, &entry_key, self.flat) {
+                let target = match safe_join_extract_path(&self.slot_dir, &entry_key, self.flat) {
                     Ok(t) => t,
                     Err(e) => {
                         let msg = e.to_string();
@@ -771,45 +779,47 @@ impl DirectUnpacker {
                             );
                             return Ok(false);
                         };
-                        let resolved = if let Some(ref cached) = self.used_password {
+                        let mut resolved = None;
+                        if let Some(cached) = self
+                            .used_password
+                            .as_ref()
+                            .or(crypto.preferred_password.as_ref())
+                        {
                             let (ak, hk, chk, csum) = rar5_derive_keys_cached(
                                 &cached.value,
                                 &ci.salt,
                                 ci.lg2_count,
                                 None,
-                                Some(&mut self.key_cache),
+                                Some(&mut crypto.key_cache),
                             )?;
                             let ok = ci
                                 .pw_check
                                 .map(|(ec, es)| chk == ec && csum == es)
                                 .unwrap_or(true);
                             if ok {
-                                Some((cached.clone(), ak, hk))
-                            } else {
-                                None
+                                resolved = Some((cached.clone(), ak, hk));
                             }
-                        } else {
-                            let mut found = None;
-                            for cand in &self.passwords {
+                        }
+                        if resolved.is_none() && self.used_password.is_none() {
+                            for cand in &crypto.passwords {
                                 let (ak, hk, chk, csum) = rar5_derive_keys_cached(
                                     &cand.value,
                                     &ci.salt,
                                     ci.lg2_count,
                                     None,
-                                    Some(&mut self.key_cache),
+                                    Some(&mut crypto.key_cache),
                                 )?;
                                 if let Some((ec, es)) = ci.pw_check {
                                     if chk == ec && csum == es {
-                                        found = Some((cand.clone(), ak, hk));
+                                        resolved = Some((cand.clone(), ak, hk));
                                         break;
                                     }
-                                } else if self.passwords.len() == 1 {
-                                    found = Some((cand.clone(), ak, hk));
+                                } else if crypto.passwords.len() == 1 {
+                                    resolved = Some((cand.clone(), ak, hk));
                                     break;
                                 }
                             }
-                            found
-                        };
+                        }
                         let Some((pw_cand, aes_key, hash_key)) = resolved else {
                             self.abort_with_context(
                                 vol_index,
@@ -822,14 +832,19 @@ impl DirectUnpacker {
                             );
                             return Ok(false);
                         };
-                        self.used_password = Some(pw_cand);
+                        self.used_password = Some(pw_cand.clone());
+                        crypto.preferred_password = Some(pw_cand);
                         rar5_hash_key = Some(hash_key);
                         aes_stream = Some(AesCbcStreamDecryptor::new(&aes_key, &ci.iv));
                     } else {
                         let pw_cand = if let Some(ref cached) = self.used_password {
                             cached.clone()
-                        } else if let Some(first) = self.passwords.first() {
+                        } else if let Some(ref pref) = crypto.preferred_password {
+                            self.used_password = Some(pref.clone());
+                            pref.clone()
+                        } else if let Some(first) = crypto.passwords.first() {
                             self.used_password = Some(first.clone());
+                            crypto.preferred_password = Some(first.clone());
                             first.clone()
                         } else {
                             self.abort_with_context(
@@ -843,13 +858,13 @@ impl DirectUnpacker {
                             );
                             return Ok(false);
                         };
-                        let mode = self.confirmed_rar350_mode.unwrap_or(true);
+                        let mode = crypto.confirmed_rar350_mode.unwrap_or(true);
                         let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
                             &pw_cand.value,
                             ch.rar4_salt.as_ref(),
                             mode,
                             None,
-                            Some(&mut self.key_cache),
+                            Some(&mut crypto.key_cache),
                         )?;
                         aes_stream = Some(AesCbcStreamDecryptor::new(&aes_key, &iv));
                     }
@@ -875,6 +890,7 @@ impl DirectUnpacker {
                 };
                 if target != desired_target {
                     self.collision_renames += 1;
+                    self.desired_targets.insert(target.clone(), desired_target);
                 }
                 let ch_is_stored =
                     (ch.is_rar5 && ch.method == 0) || (!ch.is_rar5 && ch.method == 0x30);
@@ -1137,7 +1153,7 @@ impl DirectUnpacker {
                 });
                 if entry.rar4_stream.is_some() {
                     let rar4_ambiguous_key_mode = entry.encrypted
-                        && self.confirmed_rar350_mode.is_none()
+                        && crypto.confirmed_rar350_mode.is_none()
                         && self
                             .used_password
                             .as_ref()
@@ -1410,7 +1426,7 @@ impl DirectUnpacker {
                     }
                 } else if fin.rar4_stream.is_some() {
                     let rar4_ambiguous_key_mode = fin.encrypted
-                        && self.confirmed_rar350_mode.is_none()
+                        && crypto.confirmed_rar350_mode.is_none()
                         && self
                             .used_password
                             .as_ref()
@@ -1447,6 +1463,7 @@ impl DirectUnpacker {
                                 &entry_key,
                                 &ch.filename,
                                 &fin,
+                                crypto,
                             ) else {
                                 return Ok(false);
                             };
@@ -1469,6 +1486,7 @@ impl DirectUnpacker {
                                         &entry_key,
                                         &ch.filename,
                                         &fin,
+                                        crypto,
                                     ) else {
                                         return Ok(false);
                                     };
@@ -1495,9 +1513,9 @@ impl DirectUnpacker {
                             } else {
                                 if fin.encrypted
                                     && fin.unpacked_size > 0
-                                    && self.confirmed_rar350_mode.is_none()
+                                    && crypto.confirmed_rar350_mode.is_none()
                                 {
-                                    self.confirmed_rar350_mode = Some(true);
+                                    crypto.confirmed_rar350_mode = Some(true);
                                 }
                                 completed_bytes = fin.written;
                             }
@@ -1512,6 +1530,7 @@ impl DirectUnpacker {
                                     &entry_key,
                                     &ch.filename,
                                     &fin,
+                                    crypto,
                                 ) else {
                                     return Ok(false);
                                 };
@@ -1542,6 +1561,7 @@ impl DirectUnpacker {
                         &entry_key,
                         &ch.filename,
                         &fin,
+                        crypto,
                     ) else {
                         return Ok(false);
                     };
@@ -1590,8 +1610,6 @@ impl DirectUnpacker {
         self.last_vol_has_next_volume = info.is_multivolume && info.has_next_volume;
         self.expecting_more_volumes = !self.open_splits.is_empty() || self.last_vol_has_next_volume;
         self.consumed_volumes.push(volume_path.to_path_buf());
-        self.progress
-            .store(self.consumed_volumes.len(), Ordering::Relaxed);
         Ok(true)
     }
 
@@ -1602,9 +1620,10 @@ impl DirectUnpacker {
         entry_key: &str,
         ch_filename: &str,
         fin: &DirectUnpackActiveFile,
+        crypto: &mut SharedDirectUnpackCrypto,
     ) -> Option<u64> {
         let mut dec_state = RarArchiveDecoderState::new();
-        std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
+        std::mem::swap(&mut dec_state.key_cache, &mut crypto.key_cache);
         let spec = RarFileStreamSpec {
             is_rar5: fin.is_rar5,
             unpacked_size: fin.unpacked_size,
@@ -1620,7 +1639,7 @@ impl DirectUnpacker {
             encrypted: fin.encrypted,
             rar4_salt: fin.rar4_salt,
             rar5_crypt: fin.rar5_crypt.as_ref(),
-            confirmed_rar350_mode: self.confirmed_rar350_mode,
+            confirmed_rar350_mode: crypto.confirmed_rar350_mode,
         };
         let decode_res = decode_rar_file_to_file(
             &fin.rar4_disk_chunks,
@@ -1629,9 +1648,9 @@ impl DirectUnpacker {
             &fin.target,
             &mut dec_state,
         );
-        std::mem::swap(&mut dec_state.key_cache, &mut self.key_cache);
-        if self.confirmed_rar350_mode.is_none() {
-            self.confirmed_rar350_mode = dec_state.confirmed_rar350_mode;
+        std::mem::swap(&mut dec_state.key_cache, &mut crypto.key_cache);
+        if crypto.confirmed_rar350_mode.is_none() {
+            crypto.confirmed_rar350_mode = dec_state.confirmed_rar350_mode;
         }
         if let Err(e) = decode_res {
             let written = std::fs::metadata(&fin.target).map(|m| m.len()).unwrap_or(0);
@@ -1654,12 +1673,15 @@ impl DirectUnpacker {
         )
     }
 
-    pub fn abort(&mut self, reason: &str) {
+    pub fn abort_set(&mut self, trigger_filename: &str, reason: &str) {
+        if self.aborted {
+            return;
+        }
         let vol_index = self.consumed_volumes.len();
         let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
         self.abort_with_context(
             vol_index,
-            "<external>",
+            trigger_filename,
             active_member.as_deref(),
             written_bytes,
             expected_bytes,
@@ -1668,60 +1690,45 @@ impl DirectUnpacker {
         );
     }
 
-    pub fn finish(mut self) -> Option<ExtractReport> {
-        self.progress.store(0, Ordering::Relaxed);
-        if !self.started
-            || self.aborted
-            || self.expecting_more_volumes
-            || self.last_vol_has_next_volume
-            || !self.active_files.is_empty()
-        {
-            if self.started && !self.aborted {
-                let vol_index = self.consumed_volumes.len();
-                let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
-                tracing::warn!(
-                    component = "unpack",
-                    vol_index,
-                    filename = "<finish>",
-                    active_member = %active_member.unwrap_or_else(|| "<none>".to_string()),
-                    written_bytes,
-                    expected_bytes,
-                    expecting_more_volumes = self.expecting_more_volumes,
-                    reason = "incomplete_stream_at_finish",
-                    "DirectUnpack discarded incomplete output on finish"
-                );
-            }
-            self.active_files.clear();
-            if self.unpack_dir.exists() {
-                let _ = std::fs::remove_dir_all(&self.unpack_dir);
-            }
+    pub fn discard_incomplete_at_finish(&mut self) {
+        if self.started && !self.aborted && !self.is_complete() {
+            let vol_index = self.consumed_volumes.len();
+            let (active_member, written_bytes, expected_bytes) = self.active_member_snapshot();
+            tracing::warn!(
+                component = "unpack",
+                vol_index,
+                filename = "<finish>",
+                active_member = %active_member.unwrap_or_else(|| "<none>".to_string()),
+                written_bytes,
+                expected_bytes,
+                expecting_more_volumes = self.expecting_more_volumes,
+                reason = "incomplete_stream_at_finish",
+                "DirectUnpack discarded incomplete output on finish"
+            );
+        }
+        self.cleanup_set_files();
+    }
+
+    pub fn into_completed_set(mut self) -> Option<DirectUnpackCompletedSet> {
+        if !self.is_complete() {
+            self.discard_incomplete_at_finish();
             return None;
         }
-        self.committed = true;
         let mut source_volumes = std::mem::take(&mut self.consumed_volumes);
         for dup in std::mem::take(&mut self.duplicate_source_volumes) {
             if !source_volumes.contains(&dup) {
                 source_volumes.push(dup);
             }
         }
-        Some(ExtractReport {
+        Some(DirectUnpackCompletedSet {
+            slot_dir: self.slot_dir,
             format: self.format,
-            extracted_files: std::mem::take(&mut self.finished_files),
-            corrupt_files: Vec::new(),
-            collision_renames: self.collision_renames,
             source_volumes,
+            extracted_files: std::mem::take(&mut self.finished_files),
+            desired_targets: std::mem::take(&mut self.desired_targets),
+            collision_renames: self.collision_renames,
             used_password_source: self.used_password.take().map(|p| p.source),
             encrypted: self.any_encrypted,
         })
-    }
-}
-
-impl Drop for DirectUnpacker {
-    fn drop(&mut self) {
-        self.progress.store(0, Ordering::Relaxed);
-        if !self.committed && self.started {
-            self.active_files.clear();
-            let _ = std::fs::remove_dir_all(&self.unpack_dir);
-        }
     }
 }

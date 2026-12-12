@@ -8,15 +8,17 @@ use super::fs_ops::{
 };
 use crate::fault::FaultInjector;
 use nzbrush_core::archive::{
-    detect_archive_format, parse_7z_volume_name, parse_7z_volume_path, parse_rar_volume_name,
-    parse_zip_volume_path, strip_dedup_numeric_suffix, ExtractReport, PasswordCandidate,
+    detect_archive_format, discover_rar_volumes_with_passwords, effective_rar_set_key,
+    parse_7z_volume_name, parse_7z_volume_path, parse_rar_volume_name, parse_zip_volume_path,
+    strip_dedup_numeric_suffix, take_direct_unpack_multiset_meta, ArchiveFormat,
+    DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::config::Config;
 use nzbrush_core::error::Result;
 use nzbrush_core::par2::Par2RepairReport;
 use nzbrush_core::sorting::assert_within_allowed_roots;
 use nzbrush_core::state::JobRecord;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -121,7 +123,7 @@ pub(super) fn dir_is_case_insensitive(dir: &Path) -> bool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LogicalComp {
     Exact(std::ffi::OsString),
     Folded(String),
@@ -169,7 +171,7 @@ fn resolve_existing_ancestor_path(clean_p: &Path) -> Option<PathBuf> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LogicalPathKey {
     InWorkDir(Vec<LogicalComp>),
     External(Vec<LogicalComp>),
@@ -433,14 +435,645 @@ pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DirectUnpackReusableSet {
+    pub entrypoint: PathBuf,
+    pub slot_dir: PathBuf,
+    pub format: ArchiveFormat,
+    pub remapped_sources: Vec<PathBuf>,
+    pub extracted_files: Vec<PathBuf>,
+    pub desired_targets: HashMap<PathBuf, PathBuf>,
+    pub collision_renames: usize,
+    pub used_password_source: Option<String>,
+    pub encrypted: bool,
+    pub renamed_volumes: usize,
+}
+
+pub(super) struct PartialReuseSlotsGuard {
+    slot_dirs: Vec<PathBuf>,
+}
+
+impl PartialReuseSlotsGuard {
+    pub(super) fn new(sets: &[DirectUnpackReusableSet]) -> Self {
+        Self {
+            slot_dirs: sets.iter().map(|s| s.slot_dir.clone()).collect(),
+        }
+    }
+
+    pub(super) fn cleanup_now(&self) {
+        for dir in &self.slot_dirs {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
+impl Drop for PartialReuseSlotsGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+pub(super) fn invalidate_rar_repaired_reusable_sets(
+    reusable_sets: &mut Vec<DirectUnpackReusableSet>,
+    rar_repaired_paths: &HashSet<PathBuf>,
+) {
+    if rar_repaired_paths.is_empty() {
+        return;
+    }
+    reusable_sets.retain(|rs| {
+        let touched = rs
+            .remapped_sources
+            .iter()
+            .any(|src| path_matches_path_set(rar_repaired_paths, src));
+        if touched && rs.slot_dir.exists() {
+            let _ = std::fs::remove_dir_all(&rs.slot_dir);
+        }
+        !touched
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DirectUnpackReuseDecision {
     Reuse {
         remapped_sources: Vec<PathBuf>,
         renamed_volumes: usize,
     },
+    PartialReuse {
+        reusable_sets: Vec<DirectUnpackReusableSet>,
+        invalidated_sets: usize,
+    },
     Fallback {
         reason: &'static str,
     },
+}
+
+struct NormalizedRename<'a> {
+    src_key: LogicalPathKey,
+    dst_key: LogicalPathKey,
+    dst: &'a Path,
+}
+
+/// Evaluate per-set Direct Unpack reuse when `DirectUnpackMultiSetMeta` was committed for
+/// `unpack_staging` (`DirectUnpacker::finish_preserving_set_slots`), falling back to legacy
+/// single-report evaluation when no per-set slot metadata is registered.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
+    work_dir: &Path,
+    unpack_staging: &Path,
+    du_rep: &mut ExtractReport,
+    par2_repair_reports: &[Par2RepairReport],
+    had_rar_repair: bool,
+    rar_repaired_paths: &HashSet<PathBuf>,
+    partial_broken_pp_status: i32,
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
+) -> Result<DirectUnpackReuseDecision> {
+    let Some(meta) = take_direct_unpack_multiset_meta(unpack_staging) else {
+        return evaluate_direct_unpack_reuse_for_job(
+            work_dir,
+            unpack_staging,
+            du_rep,
+            par2_repair_reports,
+            had_rar_repair,
+            partial_broken_pp_status,
+            passwords,
+            job_name,
+        );
+    };
+
+    evaluate_multiset_direct_unpack_reuse(
+        work_dir,
+        unpack_staging,
+        du_rep,
+        meta,
+        par2_repair_reports,
+        had_rar_repair,
+        rar_repaired_paths,
+        partial_broken_pp_status,
+        passwords,
+        job_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_multiset_direct_unpack_reuse(
+    work_dir: &Path,
+    unpack_staging: &Path,
+    du_rep: &mut ExtractReport,
+    meta: DirectUnpackMultiSetMeta,
+    par2_repair_reports: &[Par2RepairReport],
+    had_rar_repair: bool,
+    rar_repaired_paths: &HashSet<PathBuf>,
+    partial_broken_pp_status: i32,
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
+) -> Result<DirectUnpackReuseDecision> {
+    if partial_broken_pp_status != 0 {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "par2_or_partial_failure",
+        });
+    }
+    if par2_repair_reports
+        .iter()
+        .any(|rrep| !rrep.verified_after_repair)
+    {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "par2_byte_repair_occurred",
+        });
+    }
+    if had_rar_repair && rar_repaired_paths.is_empty() {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "rar_repair_occurred",
+        });
+    }
+    if !unpack_staging.is_dir()
+        || meta.completed_sets.is_empty()
+        || !du_rep.corrupt_files.is_empty()
+    {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "direct_unpack_output_missing",
+        });
+    }
+
+    let norm = WorkDirPathNormalizer::new(work_dir);
+    let unpack_staging_key = norm.key(unpack_staging);
+    let mut ordered_renames: Vec<NormalizedRename<'_>> = Vec::new();
+    let mut byte_repaired_keys: HashSet<LogicalPathKey> = HashSet::new();
+    let mut removed_source_keys: HashSet<LogicalPathKey> = HashSet::new();
+    let mut had_any_par2_byte_repair = false;
+
+    for rrep in par2_repair_reports {
+        let mut zc_dst_keys: HashSet<LogicalPathKey> =
+            HashSet::with_capacity(rrep.zero_copy_renames.len());
+        for (src, dst) in &rrep.zero_copy_renames {
+            let src_key = norm.key(src);
+            let dst_key = norm.key(dst);
+            if dst.starts_with(unpack_staging)
+                || src.starts_with(unpack_staging)
+                || dst_key.starts_with(&unpack_staging_key)
+                || src_key.starts_with(&unpack_staging_key)
+            {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "rename_touched_unpack_staging",
+                });
+            }
+            zc_dst_keys.insert(dst_key.clone());
+            ordered_renames.push(NormalizedRename {
+                src_key,
+                dst_key,
+                dst: dst.as_path(),
+            });
+        }
+        if !rrep.all_zero_copy_renames || rrep.repaired_slices > 0 {
+            for fname in &rrep.repaired_files {
+                let target_path = work_dir.join(fname);
+                let tkey = norm.key(&target_path);
+                if !zc_dst_keys.contains(&tkey) {
+                    byte_repaired_keys.insert(tkey);
+                    had_any_par2_byte_repair = true;
+                }
+            }
+        }
+        for extra in &rrep.removed_extra_sources {
+            removed_source_keys.insert(norm.key(extra));
+        }
+    }
+
+    let mut rar_repair_keys: HashSet<LogicalPathKey> = HashSet::new();
+    if had_rar_repair {
+        for rp in rar_repaired_paths {
+            let k = norm.key(rp);
+            byte_repaired_keys.insert(k.clone());
+            rar_repair_keys.insert(k);
+        }
+    }
+
+    struct ValidatedCandidate {
+        set: DirectUnpackCompletedSet,
+        remapped_sources: Vec<PathBuf>,
+        remapped_set: HashSet<PathBuf>,
+        renamed_volumes: usize,
+    }
+
+    let mut valid_candidates: Vec<Option<ValidatedCandidate>> = Vec::new();
+    let mut global_remapped_entries: Vec<(LogicalPathKey, LogicalPathKey, PathBuf)> = Vec::new();
+    let mut invalidated_sets = 0usize;
+    let mut invalidated_by_par2 = false;
+    let mut invalidated_by_rar = false;
+    let mut last_invalid_reason: &'static str = "direct_unpack_output_missing";
+
+    for set in meta.completed_sets {
+        if set.source_volumes.is_empty() {
+            set.cleanup_on_disk(unpack_staging);
+            invalidated_sets += 1;
+            last_invalid_reason = "direct_unpack_sources_empty";
+            continue;
+        }
+        if !set.slot_dir.is_dir()
+            || set.extracted_files.is_empty()
+            || set.extracted_files.iter().any(|ef| !ef.is_file())
+        {
+            set.cleanup_on_disk(unpack_staging);
+            invalidated_sets += 1;
+            last_invalid_reason = "direct_unpack_output_missing";
+            continue;
+        }
+
+        let mut set_remapped_sources: Vec<PathBuf> = Vec::with_capacity(set.source_volumes.len());
+        let mut set_entries: Vec<(LogicalPathKey, LogicalPathKey, PathBuf)> =
+            Vec::with_capacity(set.source_volumes.len());
+        let mut set_renamed_volumes = 0usize;
+        let mut set_invalid: Option<&'static str> = None;
+
+        for orig_src in &set.source_volumes {
+            let orig_key = norm.key(orig_src);
+            if rar_repair_keys.contains(&orig_key) {
+                invalidated_by_rar = true;
+                set_invalid = Some("rar_repair_occurred");
+                break;
+            }
+            if byte_repaired_keys.contains(&orig_key) || removed_source_keys.contains(&orig_key) {
+                invalidated_by_par2 = true;
+                set_invalid = Some("par2_byte_repair_occurred");
+                break;
+            }
+
+            let mut cur_path = orig_src.clone();
+            let mut cur_key = orig_key.clone();
+            let mut was_renamed = false;
+
+            for ren in &ordered_renames {
+                if cur_key == ren.src_key {
+                    if ren.src_key != ren.dst_key {
+                        was_renamed = true;
+                    }
+                    cur_path = ren.dst.to_path_buf();
+                    cur_key = ren.dst_key.clone();
+                } else if cur_key == ren.dst_key && ren.src_key != ren.dst_key {
+                    set_invalid = Some("direct_unpack_source_overwritten");
+                    break;
+                }
+            }
+            if set_invalid.is_some() {
+                break;
+            }
+            if rar_repair_keys.contains(&cur_key) {
+                invalidated_by_rar = true;
+                set_invalid = Some("rar_repair_occurred");
+                break;
+            }
+            if byte_repaired_keys.contains(&cur_key) || removed_source_keys.contains(&cur_key) {
+                invalidated_by_par2 = true;
+                set_invalid = Some("par2_byte_repair_occurred");
+                break;
+            }
+            if !cur_path.is_file() {
+                set_invalid = Some("direct_unpack_source_missing");
+                break;
+            }
+
+            let mut duplicate_exact_orig = false;
+            for (prev_orig_key, prev_cur_key, prev_cur_path) in
+                global_remapped_entries.iter().chain(set_entries.iter())
+            {
+                let same_remapped =
+                    cur_key == *prev_cur_key || paths_refer_to_same_file(&cur_path, prev_cur_path);
+                if same_remapped {
+                    if orig_key != *prev_orig_key {
+                        set_invalid = Some("direct_unpack_source_collision");
+                    } else {
+                        duplicate_exact_orig = true;
+                    }
+                    break;
+                }
+            }
+            if set_invalid.is_some() {
+                break;
+            }
+            if duplicate_exact_orig {
+                continue;
+            }
+            if was_renamed {
+                set_renamed_volumes += 1;
+            }
+            set_entries.push((orig_key, cur_key, cur_path.clone()));
+            set_remapped_sources.push(cur_path);
+        }
+
+        if let Some(reason) = set_invalid {
+            set.cleanup_on_disk(unpack_staging);
+            invalidated_sets += 1;
+            last_invalid_reason = reason;
+            continue;
+        }
+
+        let mut remapped_set: HashSet<PathBuf> =
+            HashSet::with_capacity(set_remapped_sources.len() * 2);
+        for src in &set_remapped_sources {
+            insert_normalized_path(&mut remapped_set, src.clone());
+        }
+        global_remapped_entries.extend(set_entries);
+        valid_candidates.push(Some(ValidatedCandidate {
+            set,
+            remapped_sources: set_remapped_sources,
+            remapped_set,
+            renamed_volumes: set_renamed_volumes,
+        }));
+    }
+
+    let post_rename_work_files = list_non_meta_files(work_dir)?;
+    let post_rename_entrypoints =
+        find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
+
+    if post_rename_entrypoints.is_empty() {
+        for cand in valid_candidates.into_iter().flatten() {
+            cand.set.cleanup_on_disk(unpack_staging);
+        }
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: if invalidated_by_rar {
+                "rar_repair_occurred"
+            } else if invalidated_by_par2 || had_any_par2_byte_repair {
+                "par2_byte_repair_occurred"
+            } else {
+                last_invalid_reason
+            },
+        });
+    }
+
+    // Match each post-PAR2 archive entrypoint in deterministic extraction order to at most one
+    // validated Direct Unpack set, verifying that every post-PAR2 volume of that RAR set was
+    // part of the Direct Unpack set and untouched by repair.
+    let need_volume_completeness_probe =
+        !par2_repair_reports.is_empty() || had_rar_repair || meta.had_partial_set_abort;
+    let mut matched_by_ep_idx: Vec<Option<ValidatedCandidate>> =
+        (0..post_rename_entrypoints.len()).map(|_| None).collect();
+
+    for (ep_idx, ep) in post_rename_entrypoints.iter().enumerate() {
+        let found_idx = valid_candidates.iter().position(|opt| {
+            opt.as_ref()
+                .is_some_and(|c| path_matches_path_set(&c.remapped_set, ep))
+        });
+        let Some(c_idx) = found_idx else {
+            continue;
+        };
+        let cand = valid_candidates[c_idx].take().expect("checked Some");
+
+        let mut volume_set_intact = true;
+        if let Some(ep_name) = ep.file_name().and_then(|s| s.to_str()) {
+            if let Some((ep_scheme, ep_stem)) = effective_rar_set_key(ep_name) {
+                let ep_parent = ep.parent();
+                for wf in &post_rename_work_files {
+                    if wf.parent() != ep_parent || nzbrush_core::rar_recovery::is_rar_rev_file(wf) {
+                        continue;
+                    }
+                    let Some(wf_name) = wf.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if effective_rar_set_key(wf_name).as_ref()
+                        == Some(&(ep_scheme, ep_stem.clone()))
+                    {
+                        let wf_key = norm.key(wf);
+                        if byte_repaired_keys.contains(&wf_key)
+                            || !path_matches_path_set(&cand.remapped_set, wf)
+                        {
+                            volume_set_intact = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if volume_set_intact && need_volume_completeness_probe {
+            match discover_rar_volumes_with_passwords(ep, &post_rename_work_files, passwords, None)
+            {
+                Ok(discovered) => {
+                    if discovered.is_empty()
+                        || discovered.iter().any(|v| {
+                            let vk = norm.key(v);
+                            byte_repaired_keys.contains(&vk)
+                                || !path_matches_path_set(&cand.remapped_set, v)
+                        })
+                    {
+                        volume_set_intact = false;
+                    }
+                }
+                Err(_) => {
+                    volume_set_intact = false;
+                }
+            }
+        }
+
+        if !volume_set_intact {
+            cand.set.cleanup_on_disk(unpack_staging);
+            invalidated_sets += 1;
+            if had_any_par2_byte_repair {
+                invalidated_by_par2 = true;
+                last_invalid_reason = "par2_byte_repair_occurred";
+            }
+            continue;
+        }
+
+        matched_by_ep_idx[ep_idx] = Some(cand);
+    }
+
+    // Any validated candidate that did not match a post-PAR2 archive entrypoint must be discarded.
+    for unmatched in valid_candidates.into_iter().flatten() {
+        unmatched.set.cleanup_on_disk(unpack_staging);
+        invalidated_sets += 1;
+    }
+
+    let matched_count = matched_by_ep_idx.iter().filter(|m| m.is_some()).count();
+    if matched_count == 0 {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: if invalidated_by_rar {
+                "rar_repair_occurred"
+            } else if invalidated_by_par2 || had_any_par2_byte_repair {
+                "par2_byte_repair_occurred"
+            } else {
+                last_invalid_reason
+            },
+        });
+    }
+
+    let mut all_reusable_remapped_set: HashSet<PathBuf> = HashSet::new();
+    for cand in matched_by_ep_idx.iter().flatten() {
+        for src in &cand.remapped_sources {
+            insert_normalized_path(&mut all_reusable_remapped_set, src.clone());
+        }
+    }
+
+    let mut has_unmatched_renamed_archive = false;
+    for (idx, ren) in ordered_renames.iter().enumerate() {
+        if ordered_renames[idx + 1..]
+            .iter()
+            .any(|later| later.src_key == ren.dst_key)
+        {
+            continue;
+        }
+        if !path_matches_path_set(&all_reusable_remapped_set, ren.dst)
+            && is_archive_or_volume_path(ren.dst)
+        {
+            has_unmatched_renamed_archive = true;
+            break;
+        }
+    }
+
+    let needs_other_rar_recovery = needs_pre_unpack_rar_recovery_excluding(
+        &post_rename_work_files,
+        &post_rename_entrypoints,
+        &all_reusable_remapped_set,
+    );
+
+    // Case 1 (`FullReuse`): Every archive entrypoint in `work_dir` is covered by a valid,
+    // unmutated Direct Unpack set and no unextracted archive or recovery work remains.
+    if matched_count == post_rename_entrypoints.len()
+        && invalidated_sets == 0
+        && !has_unmatched_renamed_archive
+        && !needs_other_rar_recovery
+    {
+        // If inline Set 0 (`slot_dir == unpack_staging`) is NOT at `ep_idx == 0`, park it into
+        // `.du_set_0` first so deterministic `0..post_rename_entrypoints.len()` relocation order
+        // produces byte-for-byte identical cross-set collision suffixes to `DirectUnpack OFF`.
+        for (ep_idx, opt_cand) in matched_by_ep_idx.iter_mut().enumerate() {
+            if ep_idx > 0 {
+                if let Some(ref mut cand) = opt_cand {
+                    if cand.set.slot_dir == unpack_staging {
+                        cand.set.park_inline_root_to_slot(
+                            unpack_staging,
+                            &unpack_staging.join(".du_set_0"),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let mut merged_files: Vec<PathBuf> = Vec::new();
+        let mut merged_sources: Vec<PathBuf> = Vec::new();
+        let mut total_collisions = 0usize;
+        let mut total_renamed_vols = 0usize;
+        let mut first_format = du_rep.format;
+        let mut used_password_source: Option<String> = None;
+        let mut any_encrypted = false;
+
+        for (ep_idx, opt_cand) in matched_by_ep_idx.into_iter().enumerate() {
+            let cand = opt_cand.expect("all entrypoints matched");
+            if ep_idx == 0 {
+                first_format = cand.set.format;
+            }
+            if used_password_source.is_none() {
+                used_password_source = cand.set.used_password_source.clone();
+            }
+            any_encrypted |= cand.set.encrypted;
+            total_renamed_vols += cand.renamed_volumes;
+            for src in cand.remapped_sources {
+                if !merged_sources.contains(&src) {
+                    merged_sources.push(src);
+                }
+            }
+            if cand.set.slot_dir == unpack_staging {
+                total_collisions += cand.set.collision_renames;
+                merged_files.extend(cand.set.extracted_files);
+            } else {
+                let mut slot_rep = ExtractReport {
+                    format: cand.set.format,
+                    extracted_files: cand.set.extracted_files,
+                    corrupt_files: Vec::new(),
+                    collision_renames: cand.set.collision_renames,
+                    source_volumes: Vec::new(),
+                    used_password_source: None,
+                    encrypted: cand.set.encrypted,
+                };
+                slot_rep.relocate_from_slot_dir_with_desired(
+                    &cand.set.slot_dir,
+                    unpack_staging,
+                    &cand.set.desired_targets,
+                )?;
+                if cand.set.slot_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&cand.set.slot_dir);
+                }
+                total_collisions += slot_rep.collision_renames;
+                merged_files.extend(slot_rep.extracted_files);
+            }
+        }
+
+        sweep_empty_du_slot_dirs(unpack_staging);
+        du_rep.format = first_format;
+        du_rep.extracted_files = merged_files;
+        du_rep.collision_renames = total_collisions;
+        du_rep.source_volumes = merged_sources.clone();
+        du_rep.used_password_source = used_password_source;
+        du_rep.encrypted = any_encrypted;
+
+        return Ok(DirectUnpackReuseDecision::Reuse {
+            remapped_sources: merged_sources,
+            renamed_volumes: total_renamed_vols,
+        });
+    }
+
+    // Case 2 (`PartialReuse`): Park any inline root set into `.du_set_0` so `unpack_staging` root
+    // is completely clean for sequential interleaving of reused slots and fresh extractions.
+    let mut reusable_sets: Vec<DirectUnpackReusableSet> = Vec::with_capacity(matched_count);
+    let mut active_slot_dirs: HashSet<PathBuf> = HashSet::with_capacity(matched_count);
+
+    for (ep_idx, opt_cand) in matched_by_ep_idx.into_iter().enumerate() {
+        let Some(mut cand) = opt_cand else {
+            continue;
+        };
+        if cand.set.slot_dir == unpack_staging {
+            cand.set
+                .park_inline_root_to_slot(unpack_staging, &unpack_staging.join(".du_set_0"))?;
+        }
+        active_slot_dirs.insert(cand.set.slot_dir.clone());
+        reusable_sets.push(DirectUnpackReusableSet {
+            entrypoint: post_rename_entrypoints[ep_idx].clone(),
+            slot_dir: cand.set.slot_dir,
+            format: cand.set.format,
+            remapped_sources: cand.remapped_sources,
+            extracted_files: cand.set.extracted_files,
+            desired_targets: cand.set.desired_targets,
+            collision_renames: cand.set.collision_renames,
+            used_password_source: cand.set.used_password_source,
+            encrypted: cand.set.encrypted,
+            renamed_volumes: cand.renamed_volumes,
+        });
+    }
+
+    // Remove any stray root files or orphaned `.du_set_*` dirs outside `active_slot_dirs`.
+    if let Ok(entries) = std::fs::read_dir(unpack_staging) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if active_slot_dirs.contains(&p) {
+                continue;
+            }
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    Ok(DirectUnpackReuseDecision::PartialReuse {
+        reusable_sets,
+        invalidated_sets,
+    })
+}
+
+fn sweep_empty_du_slot_dirs(unpack_staging: &Path) {
+    let Ok(entries) = std::fs::read_dir(unpack_staging) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(".du_set_"))
+            && p.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
 }
 
 /// Determine whether a completed Direct Unpack report can be safely reused, including after pure
@@ -509,12 +1142,6 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
         return Ok(DirectUnpackReuseDecision::Fallback {
             reason: "direct_unpack_sources_empty",
         });
-    }
-
-    struct NormalizedRename<'a> {
-        src_key: LogicalPathKey,
-        dst_key: LogicalPathKey,
-        dst: &'a Path,
     }
 
     let norm = WorkDirPathNormalizer::new(work_dir);

@@ -1255,6 +1255,161 @@ impl ExtractReport {
     }
 }
 
+/// Completed per-set Direct Unpack staging slot metadata for selective post-processing reuse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectUnpackCompletedSet {
+    pub slot_dir: PathBuf,
+    pub format: ArchiveFormat,
+    pub source_volumes: Vec<PathBuf>,
+    pub extracted_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub desired_targets: std::collections::HashMap<PathBuf, PathBuf>,
+    #[serde(default)]
+    pub collision_renames: usize,
+    pub used_password_source: Option<String>,
+    pub encrypted: bool,
+}
+
+impl DirectUnpackCompletedSet {
+    /// Remove this set's extracted files from `root_dir` (either deleting its isolated `.du_set_<k>`
+    /// directory or unlinking its inline root files and pruning any empty ancestor subdirectories)
+    /// without touching sibling `.du_set_*` slots.
+    pub fn cleanup_on_disk(&self, root_dir: &Path) {
+        if self.slot_dir != root_dir {
+            if self.slot_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.slot_dir);
+            }
+            return;
+        }
+        for ef in &self.extracted_files {
+            let _ = std::fs::remove_file(ef);
+            prune_empty_ancestors_up_to(ef.parent(), root_dir);
+        }
+    }
+
+    /// Move an inline root set (`self.slot_dir == root_dir`) into an isolated `new_slot_dir`
+    /// (`root_dir.join(".du_set_0")`) via same-filesystem `std::fs::rename`, preserving relative
+    /// paths, `st_ino` inodes, and `desired_targets` so cross-set relocation can proceed in
+    /// arbitrary post-processing entrypoint order.
+    pub fn park_inline_root_to_slot(&mut self, root_dir: &Path, new_slot_dir: &Path) -> Result<()> {
+        if self.slot_dir != root_dir {
+            return Ok(());
+        }
+        if new_slot_dir.exists() {
+            let _ = std::fs::remove_dir_all(new_slot_dir);
+        }
+        std::fs::create_dir_all(new_slot_dir).map_err(map_write_io_error)?;
+
+        let mut new_extracted = Vec::with_capacity(self.extracted_files.len());
+        let mut new_desired = std::collections::HashMap::with_capacity(self.desired_targets.len());
+        let mut old_parents = Vec::new();
+
+        for old_ef in &self.extracted_files {
+            let rel_actual = old_ef.strip_prefix(root_dir).map_err(|_| {
+                NzbError::Archive(format!(
+                    "Inline Direct Unpack file '{}' is outside unpack root '{}'",
+                    old_ef.display(),
+                    root_dir.display()
+                ))
+            })?;
+            let new_ef = new_slot_dir.join(rel_actual);
+            if let Some(p) = new_ef.parent() {
+                std::fs::create_dir_all(p).map_err(map_write_io_error)?;
+            }
+            std::fs::rename(old_ef, &new_ef).map_err(map_write_io_error)?;
+            if let Some(old_p) = old_ef.parent() {
+                if old_p != root_dir {
+                    old_parents.push(old_p.to_path_buf());
+                }
+            }
+            if let Some(old_des) = self.desired_targets.get(old_ef) {
+                let rel_des = old_des.strip_prefix(root_dir).map_err(|_| {
+                    NzbError::Archive(format!(
+                        "Inline Direct Unpack desired target '{}' is outside unpack root '{}'",
+                        old_des.display(),
+                        root_dir.display()
+                    ))
+                })?;
+                new_desired.insert(new_ef.clone(), new_slot_dir.join(rel_des));
+            }
+            new_extracted.push(new_ef);
+        }
+
+        for old_p in old_parents {
+            prune_empty_ancestors_up_to(Some(old_p.as_path()), root_dir);
+        }
+
+        self.slot_dir = new_slot_dir.to_path_buf();
+        self.extracted_files = new_extracted;
+        self.desired_targets = new_desired;
+        Ok(())
+    }
+}
+
+pub(super) fn prune_empty_ancestors_up_to(start: Option<&Path>, stop_at: &Path) {
+    let mut cur = start;
+    while let Some(d) = cur {
+        if d == stop_at || !d.starts_with(stop_at) {
+            break;
+        }
+        if d.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(".du_set_"))
+        {
+            break;
+        }
+        let next = d.parent();
+        if std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        cur = next;
+    }
+}
+
+/// Multi-set Direct Unpack session outcome associated with an `_UNPACK_<nzo_id>` staging root.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DirectUnpackMultiSetMeta {
+    pub unpack_dir: PathBuf,
+    pub completed_sets: Vec<DirectUnpackCompletedSet>,
+    pub aborted_sets_count: usize,
+    pub had_partial_set_abort: bool,
+}
+
+type DirectUnpackMetaRegistry = std::collections::HashMap<PathBuf, DirectUnpackMultiSetMeta>;
+
+static DIRECT_UNPACK_MULTISET_REGISTRY: OnceLock<Mutex<DirectUnpackMetaRegistry>> = OnceLock::new();
+
+pub fn register_direct_unpack_multiset_meta(unpack_dir: &Path, meta: DirectUnpackMultiSetMeta) {
+    let key = normalize_lexical_path(unpack_dir);
+    let reg = DIRECT_UNPACK_MULTISET_REGISTRY
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    reg.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, meta);
+}
+
+pub fn take_direct_unpack_multiset_meta(unpack_dir: &Path) -> Option<DirectUnpackMultiSetMeta> {
+    let reg = DIRECT_UNPACK_MULTISET_REGISTRY.get()?;
+    let key = normalize_lexical_path(unpack_dir);
+    reg.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
+}
+
+pub fn peek_direct_unpack_multiset_meta(unpack_dir: &Path) -> Option<DirectUnpackMultiSetMeta> {
+    let reg = DIRECT_UNPACK_MULTISET_REGISTRY.get()?;
+    let key = normalize_lexical_path(unpack_dir);
+    reg.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+pub fn clear_direct_unpack_multiset_meta(unpack_dir: &Path) {
+    if let Some(reg) = DIRECT_UNPACK_MULTISET_REGISTRY.get() {
+        let key = normalize_lexical_path(unpack_dir);
+        reg.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ExtractOutcome {
     Success(ExtractReport),
