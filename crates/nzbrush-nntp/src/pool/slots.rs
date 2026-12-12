@@ -127,11 +127,16 @@ impl ConnSlots {
             let mut st = self.scale.lock();
             if st.shrink_debt > 0 {
                 st.shrink_debt -= 1;
-                std::mem::forget(permit);
+                permit.forget();
                 continue;
             }
             return Some(permit);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn semaphore_strong_count(&self) -> usize {
+        Arc::strong_count(&self.permits)
     }
 
     pub(super) fn pop_idle(&self) -> Option<NntpConnection> {

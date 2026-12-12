@@ -1008,3 +1008,75 @@ async fn test_post_connect_502_and_480_do_not_reset_backoff_and_failover_limit_e
         srv_b.abort();
     }
 }
+
+#[tokio::test]
+async fn test_conn_slots_shrink_debt_retires_permits_without_leaking_semaphore_arc() {
+    use super::super::slots::ConnSlots;
+
+    let slots = Arc::new(ConnSlots::new(4));
+    assert_eq!(slots.semaphore_strong_count(), 1);
+
+    // 1. Repeated shrink/grow cycles retiring checked-out permits under `shrink_debt` must never
+    //    leak `Arc<Semaphore>` strong references inside `OwnedSemaphorePermit`.
+    for _ in 0..32 {
+        slots.set_max_conns(4);
+        let p1 = slots.acquire_permit().await.unwrap();
+        let p2 = slots.acquire_permit().await.unwrap();
+        let p3 = slots.acquire_permit().await.unwrap();
+        let p4 = slots.acquire_permit().await.unwrap();
+        assert_eq!(slots.semaphore_strong_count(), 5);
+        assert!(!slots.has_idle_capacity());
+
+        // Shrink 4 -> 1 while all 4 permits are checked out (`shrink_debt = 3`).
+        slots.set_max_conns(1);
+        drop(p1);
+        drop(p2);
+        drop(p3);
+        drop(p4);
+        assert_eq!(slots.semaphore_strong_count(), 1);
+        assert!(slots.has_idle_capacity());
+
+        // Acquiring 1 permit retires all 3 debt permits and returns the sole active permit.
+        let active = slots.acquire_permit().await.unwrap();
+        assert!(!slots.has_idle_capacity());
+        assert_eq!(
+            slots.semaphore_strong_count(),
+            2,
+            "retiring shrink_debt permits must drop their Arc<Semaphore> handles"
+        );
+        drop(active);
+        assert_eq!(slots.semaphore_strong_count(), 1);
+    }
+
+    // 2. Async waiter woken one permit at a time retires `shrink_debt` without leaking `Arc` refs.
+    slots.set_max_conns(3);
+    let h1 = slots.acquire_permit().await.unwrap();
+    let h2 = slots.acquire_permit().await.unwrap();
+    let h3 = slots.acquire_permit().await.unwrap();
+    slots.set_max_conns(1); // shrink_debt = 2
+
+    let waiter = tokio::spawn({
+        let slots = Arc::clone(&slots);
+        async move { slots.acquire_permit().await.unwrap() }
+    });
+    tokio::task::yield_now().await;
+
+    // Dropping 2 of 3 held permits retires `shrink_debt` (2 -> 0), while `h3` still occupies cap=1.
+    drop(h1);
+    drop(h2);
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter must remain blocked while 1 permit is still held under cap=1"
+    );
+
+    drop(h3);
+    let acquired = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter must acquire permit once last held permit drops")
+        .unwrap();
+    assert_eq!(slots.semaphore_strong_count(), 2);
+    drop(acquired);
+    assert_eq!(slots.semaphore_strong_count(), 1);
+    assert!(slots.has_idle_capacity());
+}
