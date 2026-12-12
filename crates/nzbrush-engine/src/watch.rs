@@ -65,7 +65,7 @@ type WatchFileSig = (u64, Option<SystemTime>);
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
 pub struct WatchScanner {
-    hydrated: Mutex<bool>,
+    hydrated_dir: Mutex<Option<PathBuf>>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -165,22 +165,7 @@ impl WatchScanner {
         }
     }
 
-    /// Ensure persisted watch state has been hydrated from SQLite at most once before scanning.
-    pub fn ensure_hydrated(&self, load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>) {
-        let mut hydrated = self.hydrated.lock();
-        if *hydrated {
-            return;
-        }
-        if let Ok(records) = load() {
-            self.hydrate_persisted_state(records);
-            *hydrated = true;
-        }
-    }
-
-    /// Clear in-memory watch tracking and re-hydrate from a fresh set of persisted records
-    /// (for example after restoring a SQLite state backup).
-    pub fn reset_and_hydrate(&self, records: Vec<WatchFileStateRecord>) {
-        let mut hydrated = self.hydrated.lock();
+    fn clear_in_memory_state(&self) {
         self.seen_sizes.lock().clear();
         self.dispatched_meta.lock().clear();
         self.rejected_files.lock().clear();
@@ -189,8 +174,42 @@ impl WatchScanner {
         self.pruned_paths.lock().clear();
         self.relocated_records.lock().clear();
         self.claimed_retries.lock().clear();
+    }
+
+    /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
+    /// If `watch_dir` changed or was previously reset after disappearing (e.g. NAS unmount),
+    /// in-memory state is cleared and reloaded using only records belonging to `watch_dir`.
+    pub fn ensure_hydrated(
+        &self,
+        watch_dir: &Path,
+        load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>,
+    ) {
+        let mut hydrated_dir = self.hydrated_dir.lock();
+        if hydrated_dir.as_deref() == Some(watch_dir) {
+            return;
+        }
+        if hydrated_dir.is_some() {
+            self.clear_in_memory_state();
+            *hydrated_dir = None;
+        }
+        if let Ok(records) = load() {
+            let scoped: Vec<WatchFileStateRecord> = records
+                .into_iter()
+                .filter(|rec| Path::new(&rec.path).starts_with(watch_dir))
+                .collect();
+            self.clear_in_memory_state();
+            self.hydrate_persisted_state(scoped);
+            *hydrated_dir = Some(watch_dir.to_path_buf());
+        }
+    }
+
+    /// Clear in-memory watch tracking and re-hydrate from a fresh set of persisted records
+    /// (for example after restoring a SQLite state backup).
+    pub fn reset_and_hydrate(&self, records: Vec<WatchFileStateRecord>) {
+        let mut hydrated_dir = self.hydrated_dir.lock();
+        self.clear_in_memory_state();
         self.hydrate_persisted_state(records);
-        *hydrated = true;
+        *hydrated_dir = None;
     }
 
     /// Build a persistable `WatchFileStateRecord` for `path` using `meta_sig` (or current on-disk
@@ -307,6 +326,16 @@ impl WatchScanner {
 
     /// Atomically restore `claim_path` back to `original_path` without overwriting a newer file
     /// that may have appeared at `original_path` while processing the claimed copy.
+    ///
+    /// Atomic non-clobbering guarantees by filesystem capability:
+    /// 1. Tries `std::fs::hard_link(claim_path, original_path)` followed by removing `claim_path`,
+    ///    which atomically fails with `AlreadyExists` when `original_path` is occupied.
+    /// 2. On filesystems without hard-link support (e.g. SMB/exFAT NAS shares), tries an atomic
+    ///    non-overwriting rename via `renamex_np(..., RENAME_EXCL)` on macOS or
+    ///    `renameat2(..., RENAME_NOREPLACE)` on Linux.
+    /// 3. Only if the OS/filesystem reports `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`, or `EINVAL`
+    ///    (neither hard links nor atomic exclusive rename are supported), falls back to a
+    ///    best-effort non-atomic `symlink_metadata` absence check followed by `std::fs::rename`.
     pub fn restore_claim_if_unoccupied(claim_path: &Path, original_path: &Path) -> bool {
         match std::fs::hard_link(claim_path, original_path) {
             Ok(()) => {
@@ -320,14 +349,27 @@ impl WatchScanner {
                 }
                 true
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(_) => {
-                if original_path.exists() {
-                    false
-                } else {
-                    std::fs::rename(claim_path, original_path).is_ok()
-                }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                false
             }
+            Err(_) => match try_atomic_rename_noreplace(claim_path, original_path) {
+                Ok(restored) => restored,
+                Err(err) if is_unsupported_rename_noreplace_err(&err) => {
+                    match std::fs::symlink_metadata(original_path) {
+                        Ok(_) => false,
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                            std::fs::rename(claim_path, original_path).is_ok()
+                        }
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => false,
+            },
         }
     }
 
@@ -444,13 +486,10 @@ impl WatchScanner {
     ) -> Result<(Vec<WatchCandidate>, Vec<PathBuf>)> {
         let mut ready = Vec::new();
         let mut in_progress = Vec::new();
-        if !watch_dir.exists() {
-            self.seen_sizes.lock().clear();
-            self.dispatched_meta.lock().clear();
-            self.rejected_files.lock().clear();
-            self.ingested_files.lock().clear();
-            self.partial_containers.lock().clear();
-            self.claimed_retries.lock().clear();
+        if !watch_dir.is_dir() {
+            let mut hydrated_dir = self.hydrated_dir.lock();
+            self.clear_in_memory_state();
+            *hydrated_dir = None;
             return Ok((ready, in_progress));
         }
 
@@ -743,6 +782,148 @@ impl WatchScanner {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn try_atomic_rename_noreplace(
+    src: &Path,
+    dst: &Path,
+) -> std::result::Result<bool, std::io::Error> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    let src_cstr = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("source path contains interior NUL"))?;
+    let dst_cstr = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("destination path contains interior NUL"))?;
+
+    // SAFETY: Both CString pointers are valid, NUL-terminated byte strings that outlive the call.
+    let rc = unsafe { renamex_np(src_cstr.as_ptr(), dst_cstr.as_ptr(), RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_atomic_rename_noreplace(
+    src: &Path,
+    dst: &Path,
+) -> std::result::Result<bool, std::io::Error> {
+    use std::ffi::{c_long, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: Option<c_long> = Some(316);
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    ))]
+    const SYS_RENAMEAT2: Option<c_long> = Some(276);
+    #[cfg(target_arch = "x86")]
+    const SYS_RENAMEAT2: Option<c_long> = Some(353);
+    #[cfg(target_arch = "arm")]
+    const SYS_RENAMEAT2: Option<c_long> = Some(382);
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+    const SYS_RENAMEAT2: Option<c_long> = Some(357);
+    #[cfg(target_arch = "s390x")]
+    const SYS_RENAMEAT2: Option<c_long> = Some(347);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+    )))]
+    const SYS_RENAMEAT2: Option<c_long> = None;
+
+    const AT_FDCWD: c_long = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+
+    let Some(sys_nr) = SYS_RENAMEAT2 else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "renameat2 syscall number not configured for this architecture",
+        ));
+    };
+    let src_cstr = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("source path contains interior NUL"))?;
+    let dst_cstr = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("destination path contains interior NUL"))?;
+
+    // SAFETY: `syscall(SYS_renameat2, ...)` receives valid NUL-terminated CString pointers that
+    // outlive the call along with Linux AT_FDCWD and RENAME_NOREPLACE constants.
+    let rc = unsafe {
+        syscall(
+            sys_nr,
+            AT_FDCWD,
+            src_cstr.as_ptr(),
+            AT_FDCWD,
+            dst_cstr.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn try_atomic_rename_noreplace(
+    _src: &Path,
+    _dst: &Path,
+) -> std::result::Result<bool, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic noreplace rename is only implemented on macOS and Linux",
+    ))
+}
+
+fn is_unsupported_rename_noreplace_err(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // EINVAL (22), ENOTSUP (45), ENOSYS (78), EOPNOTSUPP (102)
+        matches!(err.raw_os_error(), Some(22 | 45 | 78 | 102))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // EINVAL (22), ENOSYS (38), EOPNOTSUPP/ENOTSUP (95)
+        matches!(err.raw_os_error(), Some(22 | 38 | 95))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 fn parse_orphaned_watch_claim_filename(claim_fname: &str) -> Option<String> {
     let rest = claim_fname.strip_prefix(".nzbrush_claim_")?;
     let (hex, orig_name) = rest.split_once('_')?;
@@ -987,5 +1168,469 @@ mod tests {
         assert!(!original.exists());
         assert!(scanner.take_claimed_retries().is_empty());
         assert_eq!(scanner.take_pruned_paths(), vec![claim]);
+    }
+
+    #[cfg(unix)]
+    struct RestoreDirModeOnDrop(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirModeOnDrop {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_watch_test_nzb(title: &str, seg_id: &str) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+               <head><meta type=\"title\">{title}</meta></head>\n\
+               <file poster=\"p@test\" date=\"1700000000\" subject='\"{title}.bin\" yEnc (1/1)'>\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments><segment bytes=\"512\" number=\"1\">{seg_id}@watch.test</segment></segments>\n\
+               </file>\n\
+             </nzb>"
+        )
+        .into_bytes()
+    }
+
+    #[cfg(unix)]
+    fn build_watch_test_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip_bytes = Vec::new();
+        let mut central_dir = Vec::new();
+
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32fast::hash(data);
+            let size = data.len() as u32;
+            let name_len = name_bytes.len() as u16;
+            let local_offset = zip_bytes.len() as u32;
+
+            zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+            zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+            zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+            zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+            zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+            zip_bytes.extend_from_slice(&crc.to_le_bytes());
+            zip_bytes.extend_from_slice(&size.to_le_bytes());
+            zip_bytes.extend_from_slice(&size.to_le_bytes());
+            zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+            zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+            zip_bytes.extend_from_slice(name_bytes);
+            zip_bytes.extend_from_slice(data);
+
+            central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&crc.to_le_bytes());
+            central_dir.extend_from_slice(&size.to_le_bytes());
+            central_dir.extend_from_slice(&size.to_le_bytes());
+            central_dir.extend_from_slice(&name_len.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&local_offset.to_le_bytes());
+            central_dir.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = zip_bytes.len() as u32;
+        let cd_size = central_dir.len() as u32;
+        let count = entries.len() as u16;
+        zip_bytes.extend_from_slice(&central_dir);
+
+        zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&count.to_le_bytes());
+        zip_bytes.extend_from_slice(&count.to_le_bytes());
+        zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+        zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_scan_rehydrates_persisted_state_after_unmount_and_dir_switch() {
+        use crate::engine::NzbEngine;
+        use nzbrush_core::config::Config;
+        use nzbrush_core::state::StateStore;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let watch_dir_a = tmp.path().join("watch_mount_a");
+        let watch_dir_b = tmp.path().join("watch_mount_b");
+        let unmounted_backup = tmp.path().join("watch_mount_a_unmounted");
+        let script_dir = tmp.path().join("scripts");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&watch_dir_a).unwrap();
+        std::fs::create_dir_all(&watch_dir_b).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let mut cfg = Config::with_base_dir(&data_dir);
+        let download_dir = cfg.download_dir.clone();
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
+        let _wa_guard = RestoreDirModeOnDrop(watch_dir_a.clone());
+        let _wb_guard = RestoreDirModeOnDrop(unmounted_backup.clone());
+
+        let step_file = tmp.path().join("pre_script_step");
+        let script_path = script_dir.join("unmount_test_pre.sh");
+        // Call 1 (done.nzb): chmod watch_dir_a 0555 so claim file cannot be removed after ingest.
+        // Call 2 (batch.zip -> a.nzb): succeed.
+        // Call 3 (batch.zip -> b.nzb): chmod download_dir 0555 to force transient error on entry 1.
+        // Call 4+ (remounted batch.zip -> b.nzb): succeed.
+        let script_body = format!(
+            "#!/bin/sh\n\
+             n=0\n\
+             if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
+             n=$((n + 1))\n\
+             echo \"$n\" > \"{step}\"\n\
+             if [ \"$n\" -eq 1 ]; then\n\
+               chmod 0555 \"{wa}\"\n\
+             elif [ \"$n\" -eq 3 ]; then\n\
+               chmod 0555 \"{dl}\"\n\
+             fi\n\
+             echo 1\n",
+            step = step_file.display(),
+            wa = watch_dir_a.display(),
+            dl = download_dir.display(),
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        cfg.watch_dir = Some(watch_dir_a.clone());
+        cfg.script_dir = Some(script_dir);
+        cfg.pre_script = Some("unmount_test_pre.sh".into());
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let store = StateStore::open(engine.state_db_path()).unwrap();
+
+        // Phase 1: ingest done.nzb with watch_dir_a turning read-only mid-ingest so a cleanup-only
+        // `.nzbrush_claim_*_done.nzb` file and `"ingested"` SQLite row persist.
+        let done_nzb = watch_dir_a.join("done.nzb");
+        std::fs::write(&done_nzb, make_watch_test_nzb("AlreadyDone", "done-seg-1")).unwrap();
+        let scan1 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan1.skipped_in_progress, vec![done_nzb.clone()]);
+        let scan2 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan2.enqueued_jobs.len(), 1, "scan2={scan2:?}");
+        assert!(scan2.removed_files.is_empty(), "scan2={scan2:?}");
+
+        let claim_after_done: PathBuf = std::fs::read_dir(&watch_dir_a)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".nzbrush_claim_") && n.ends_with("_done.nzb"))
+            })
+            .expect("cleanup-only ingested claim file must remain on disk");
+
+        // Phase 2: place batch.zip into watch_dir_a while keeping watch_dir_a read-only during scan
+        // so claim_after_done remains in cleanup-only state and batch.zip records partial progress.
+        std::fs::set_permissions(&watch_dir_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nzb_a = make_watch_test_nzb("UnmountAlpha", "unmount-seg-a");
+        let nzb_b = make_watch_test_nzb("UnmountBeta", "unmount-seg-b");
+        let batch_zip = watch_dir_a.join("batch.zip");
+        std::fs::write(
+            &batch_zip,
+            build_watch_test_stored_zip(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]),
+        )
+        .unwrap();
+        std::fs::set_permissions(&watch_dir_a, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let scan3 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan3.skipped_in_progress, vec![batch_zip.clone()]);
+        let scan4 = engine.scan_watch_dir(true).await.unwrap();
+        std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&watch_dir_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4={scan4:?}");
+        assert_eq!(scan4.failed_files.len(), 1, "scan4={scan4:?}");
+        assert!(batch_zip.exists());
+        assert!(claim_after_done.exists());
+
+        let persisted_before = store.list_watch_file_states().unwrap();
+        assert_eq!(
+            persisted_before.len(),
+            2,
+            "expected partial + ingested rows before unmount: {persisted_before:?}"
+        );
+        assert!(persisted_before
+            .iter()
+            .any(|r| r.path == batch_zip.to_string_lossy()
+                && r.status == "partial"
+                && r.completed_indices == vec![0]
+                && r.had_enqueued));
+        assert!(persisted_before
+            .iter()
+            .any(|r| r.path == claim_after_done.to_string_lossy() && r.status == "ingested"));
+
+        // Phase 3: simulate NAS unmount (watch_dir_a disappears) and scan while unmounted.
+        std::fs::rename(&watch_dir_a, &unmounted_backup).unwrap();
+        assert!(!watch_dir_a.exists());
+        let scan_unmounted = engine.scan_watch_dir(true).await.unwrap();
+        assert!(scan_unmounted.enqueued_jobs.is_empty());
+        assert!(scan_unmounted.failed_files.is_empty());
+        assert_eq!(
+            store.list_watch_file_states().unwrap().len(),
+            2,
+            "SQLite watch_file_state rows must survive temporary watch_dir unmount"
+        );
+
+        // Phase 4: switching config watch_dir to another directory must NOT prune watch_dir_a's
+        // persisted rows or leak stale entries into watch_dir_b.
+        engine.update_config(|c| c.watch_dir = Some(watch_dir_b.clone()));
+        let scan_other_dir = engine.scan_watch_dir(true).await.unwrap();
+        assert!(scan_other_dir.enqueued_jobs.is_empty());
+        assert!(scan_other_dir.failed_files.is_empty());
+        assert_eq!(
+            store.list_watch_file_states().unwrap().len(),
+            2,
+            "scanning watch_dir_b must not prune watch_dir_a's persisted rows"
+        );
+        engine.update_config(|c| c.watch_dir = Some(watch_dir_a.clone()));
+
+        // Phase 5: simulate NAS remount (same container + cleanup-only claim reappear).
+        std::fs::rename(&unmounted_backup, &watch_dir_a).unwrap();
+        let scan_remount1 = engine.scan_watch_dir(true).await.unwrap();
+        assert!(
+            scan_remount1.enqueued_jobs.is_empty(),
+            "cleanup-only claim must not re-import after remount: {scan_remount1:?}"
+        );
+        assert!(
+            !claim_after_done.exists(),
+            "cleanup-only ingested claim must be deleted after remount"
+        );
+        assert!(!done_nzb.exists(), "cleanup-only claim must not be restored");
+        assert_eq!(scan_remount1.skipped_in_progress, vec![batch_zip.clone()]);
+
+        let scan_remount2 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(
+            scan_remount2.enqueued_jobs.len(),
+            1,
+            "remount must preserve partial progress and enqueue only b.nzb: {scan_remount2:?}"
+        );
+        assert!(scan_remount2.failed_files.is_empty(), "{scan_remount2:?}");
+        assert_eq!(scan_remount2.removed_files, vec![batch_zip.clone()]);
+        assert!(!batch_zip.exists());
+
+        let mut names: Vec<String> = engine
+            .list_active_jobs()
+            .unwrap()
+            .into_iter()
+            .map(|j| j.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "AlreadyDone".to_string(),
+                "UnmountAlpha".to_string(),
+                "UnmountBeta".to_string(),
+            ],
+            "neither AlreadyDone nor UnmountAlpha may be duplicated after unmount/remount"
+        );
+        assert!(
+            store.list_watch_file_states().unwrap().is_empty(),
+            "watch_file_state must be empty after remount recovery completes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_scan_serializes_concurrent_scans_preserving_partial_progress() {
+        use crate::engine::NzbEngine;
+        use nzbrush_core::config::Config;
+        use nzbrush_core::state::StateStore;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let tmp = tempdir().unwrap();
+        let watch_dir = tmp.path().join("watch_concurrent");
+        let script_dir = tmp.path().join("scripts");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let mut cfg = Config::with_base_dir(&data_dir);
+        let download_dir = cfg.download_dir.clone();
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
+
+        let step_file = tmp.path().join("conc_step");
+        let script_path = script_dir.join("conc_pre.sh");
+        // Call 1 (a.nzb): succeed.
+        // Call 2 (b.nzb): chmod download_dir 0555 to create partial progress in SQLite.
+        // Call 3 (b.nzb during concurrent scans): brief sleep while holding watch_scan_lock.
+        let script_body = format!(
+            "#!/bin/sh\n\
+             n=0\n\
+             if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
+             n=$((n + 1))\n\
+             echo \"$n\" > \"{step}\"\n\
+             if [ \"$n\" -eq 2 ]; then\n\
+               chmod 0555 \"{dl}\"\n\
+             elif [ \"$n\" -eq 3 ]; then\n\
+               sleep 0.05\n\
+             fi\n\
+             echo 1\n",
+            step = step_file.display(),
+            dl = download_dir.display(),
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        cfg.watch_dir = Some(watch_dir.clone());
+        cfg.script_dir = Some(script_dir);
+        cfg.pre_script = Some("conc_pre.sh".into());
+
+        let engine = Arc::new(NzbEngine::new(cfg).unwrap());
+        let store = StateStore::open(engine.state_db_path()).unwrap();
+
+        let nzb_a = make_watch_test_nzb("ConcAlpha", "conc-seg-a");
+        let nzb_b = make_watch_test_nzb("ConcBeta", "conc-seg-b");
+        let batch_zip = watch_dir.join("batch.zip");
+        std::fs::write(
+            &batch_zip,
+            build_watch_test_stored_zip(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]),
+        )
+        .unwrap();
+
+        // Establish partial progress (entry 0 completed, entry 1 transiently failed).
+        let setup_scan = engine.scan_watch_dir(false).await.unwrap();
+        std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(setup_scan.enqueued_jobs.len(), 1, "setup={setup_scan:?}");
+        assert_eq!(setup_scan.failed_files.len(), 1, "setup={setup_scan:?}");
+        assert!(batch_zip.exists());
+
+        // Launch two concurrent scans against the same partially-ingested container.
+        let barrier = Arc::new(Barrier::new(2));
+        let e1 = Arc::clone(&engine);
+        let b1 = Arc::clone(&barrier);
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            e1.scan_watch_dir(false).await.unwrap()
+        });
+        let e2 = Arc::clone(&engine);
+        let b2 = Arc::clone(&barrier);
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            e2.scan_watch_dir(false).await.unwrap()
+        });
+        let (r1, r2) = tokio::join!(t1, t2);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+
+        let total_enqueued = r1.enqueued_jobs.len() + r2.enqueued_jobs.len();
+        assert_eq!(
+            total_enqueued, 1,
+            "serialized concurrent scans must enqueue only b.nzb once: r1={r1:?} r2={r2:?}"
+        );
+        assert!(r1.failed_files.is_empty() && r2.failed_files.is_empty());
+        assert!(!batch_zip.exists());
+
+        let mut names: Vec<String> = engine
+            .list_active_jobs()
+            .unwrap()
+            .into_iter()
+            .map(|j| j.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["ConcAlpha".to_string(), "ConcBeta".to_string()],
+            "each container entry must be enqueued at most once under concurrent scans"
+        );
+        assert!(store.list_watch_file_states().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watch_restore_claim_if_unoccupied_and_atomic_noreplace_helper() {
+        let dir = tempdir().unwrap();
+
+        // Direct test of the OS atomic non-overwriting rename helper (renamex_np / renameat2).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let src_free = dir.path().join("atomic_src_free.nzb");
+            let dst_free = dir.path().join("atomic_dst_free.nzb");
+            std::fs::write(&src_free, b"claimed-payload").unwrap();
+
+            let moved = try_atomic_rename_noreplace(&src_free, &dst_free).unwrap();
+            assert!(moved, "expected Ok(true) when dst does not exist");
+            assert!(!src_free.exists());
+            assert_eq!(std::fs::read(&dst_free).unwrap(), b"claimed-payload");
+
+            let src_busy = dir.path().join("atomic_src_busy.nzb");
+            let dst_busy = dir.path().join("atomic_dst_busy.nzb");
+            std::fs::write(&src_busy, b"older-claim").unwrap();
+            std::fs::write(&dst_busy, b"newer-external-file").unwrap();
+
+            let moved_busy = try_atomic_rename_noreplace(&src_busy, &dst_busy).unwrap();
+            assert!(!moved_busy, "expected Ok(false) when dst already exists");
+            assert_eq!(
+                std::fs::read(&dst_busy).unwrap(),
+                b"newer-external-file",
+                "existing dst must remain intact"
+            );
+            assert_eq!(
+                std::fs::read(&src_busy).unwrap(),
+                b"older-claim",
+                "src must remain untouched when dst exists"
+            );
+        }
+
+        // End-to-end test of restore_claim_if_unoccupied.
+        let claim_free = dir.path().join(".nzbrush_claim_free.nzb");
+        let orig_free = dir.path().join("orig_free.nzb");
+        std::fs::write(&claim_free, b"restored-body").unwrap();
+        assert!(WatchScanner::restore_claim_if_unoccupied(
+            &claim_free,
+            &orig_free
+        ));
+        assert!(!claim_free.exists());
+        assert_eq!(std::fs::read(&orig_free).unwrap(), b"restored-body");
+
+        let claim_busy = dir.path().join(".nzbrush_claim_busy.nzb");
+        let orig_busy = dir.path().join("orig_busy.nzb");
+        std::fs::write(&claim_busy, b"stale-claim-body").unwrap();
+        std::fs::write(&orig_busy, b"fresh-replacement").unwrap();
+        assert!(!WatchScanner::restore_claim_if_unoccupied(
+            &claim_busy,
+            &orig_busy
+        ));
+        assert_eq!(std::fs::read(&orig_busy).unwrap(), b"fresh-replacement");
+        assert_eq!(std::fs::read(&claim_busy).unwrap(), b"stale-claim-body");
+
+        // Error classification: only unsupported/invalid-arg errors allow last-resort fallback.
+        assert!(is_unsupported_rename_noreplace_err(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "enotsup"
+        )));
+        assert!(is_unsupported_rename_noreplace_err(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "einval"
+        )));
+        assert!(!is_unsupported_rename_noreplace_err(&std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "eexist"
+        )));
+        assert!(!is_unsupported_rename_noreplace_err(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eacces"
+        )));
+        assert!(!is_unsupported_rename_noreplace_err(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "enoent"
+        )));
     }
 }

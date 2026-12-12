@@ -378,6 +378,9 @@ pub struct NzbEngine {
     /// Serializes Retry so one failed attempt yields at most one new attempt; holds the
     /// IDs whose retry is still awaiting an asynchronous add.
     retry_gate: Mutex<HashSet<String>>,
+    /// Serializes watch-folder scans across periodic ticks and manual `watched_now` calls
+    /// so concurrent scanners never race on claim/clear_candidate/partial-container progress.
+    watch_scan_lock: tokio::sync::Mutex<()>,
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,

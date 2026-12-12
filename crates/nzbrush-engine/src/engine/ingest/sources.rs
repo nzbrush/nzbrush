@@ -91,12 +91,15 @@ impl NzbEngine {
         &self,
         require_two_pass_stability: bool,
     ) -> Result<WatchScanReport> {
+        let _watch_scan_guard = self.watch_scan_lock.lock().await;
         let mut report = WatchScanReport::default();
         let Some(watch_dir) = self.config.lock().watch_dir.clone() else {
             return Ok(report);
         };
-        self.watch_scanner
-            .ensure_hydrated(|| self.store.list_watch_file_states());
+        if watch_dir.is_dir() {
+            self.watch_scanner
+                .ensure_hydrated(&watch_dir, || self.store.list_watch_file_states());
+        }
         let (candidates, skipped) = self
             .watch_scanner
             .discover_candidates(&watch_dir, require_two_pass_stability)?;
