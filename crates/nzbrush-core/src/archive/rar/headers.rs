@@ -38,6 +38,7 @@ const RAR5_FHEXTRA_HASH: u64 = 0x02;
 const RAR5_HTYPE_BLAKE2: u64 = 0x00;
 pub(super) const RAR5_FHCRYPT_PSWCHECK: u64 = 0x0001;
 pub(super) const RAR5_FHCRYPT_CHKSUM: u64 = 0x0002;
+const MAX_RAR5_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Rar5EncryptionInfo {
@@ -139,28 +140,58 @@ pub fn parse_rar5_volume_with_password(
     let mut hdr_aes_key: Option<[u8; 32]> = None;
     let mut chunks = Vec::new();
 
-    while pos + 4 <= data.len() {
+    while pos.checked_add(4).is_some_and(|end| end <= data.len()) {
         let (hdr_slice, next_data_start): (Vec<u8>, usize) = if let Some(ref key) = hdr_aes_key {
             // Encrypted RAR5 block: 16-byte IV followed by AES-256-CBC encrypted header (multiple of 16B)
-            if pos + 32 > data.len() {
+            if pos.checked_add(32).is_none_or(|e| e > data.len()) {
                 break;
             }
             let iv: [u8; 16] = data[pos..pos + 16].try_into().unwrap();
             let first_pt = aes_cbc_decrypt(key, &iv, &data[pos + 16..pos + 32]);
             let mut probe = 4usize;
-            let head_size = read_vint(&first_pt, &mut probe)? as usize;
+            let head_size = match read_vint(&first_pt, &mut probe) {
+                Ok(v) if v <= MAX_RAR5_HEADER_BYTES as u64 => v as usize,
+                _ => {
+                    return Ok(UnifiedRarVolume {
+                        is_rar5: true,
+                        is_multivolume,
+                        is_first_volume,
+                        has_next_volume: false,
+                        volume_number,
+                        header_encrypted: true,
+                        header_decrypted_ok: false,
+                        chunks: Vec::new(),
+                    });
+                }
+            };
             let raw_hdr_len = probe + head_size;
             let enc_hdr_len = raw_hdr_len.div_ceil(16) * 16;
-            if pos + 16 + enc_hdr_len > data.len() {
-                return Err(NzbError::Archive(
-                    "Truncated or wrong-password encrypted RAR5 header".into(),
-                ));
-            }
-            let full_pt = aes_cbc_decrypt(key, &iv, &data[pos + 16..pos + 16 + enc_hdr_len]);
-            (full_pt[..raw_hdr_len].to_vec(), pos + 16 + enc_hdr_len)
+            let Some(enc_end) = pos
+                .checked_add(16)
+                .and_then(|p| p.checked_add(enc_hdr_len))
+                .filter(|&e| e <= data.len())
+            else {
+                return Ok(UnifiedRarVolume {
+                    is_rar5: true,
+                    is_multivolume,
+                    is_first_volume,
+                    has_next_volume: false,
+                    volume_number,
+                    header_encrypted: true,
+                    header_decrypted_ok: false,
+                    chunks: Vec::new(),
+                });
+            };
+            let full_pt = aes_cbc_decrypt(key, &iv, &data[pos + 16..enc_end]);
+            (full_pt[..raw_hdr_len].to_vec(), enc_end)
         } else {
             let mut cur = pos + 4;
-            let head_size = read_vint(data, &mut cur)? as usize;
+            let head_size_u64 = read_vint(data, &mut cur)?;
+            if head_size_u64 > MAX_RAR5_HEADER_BYTES as u64 {
+                return Err(NzbError::Archive("RAR5 header size exceeds limit".into()));
+            }
+            let head_size = usize::try_from(head_size_u64)
+                .map_err(|_| NzbError::Archive("RAR5 header size overflow".into()))?;
             let head_end = cur
                 .checked_add(head_size)
                 .ok_or_else(|| NzbError::Archive("RAR5 header size overflow".into()))?;
@@ -172,9 +203,14 @@ pub fn parse_rar5_volume_with_password(
 
         let head_crc = u32::from_le_bytes(hdr_slice[0..4].try_into().unwrap());
         let mut cur = 4usize;
-        let head_size = read_vint(&hdr_slice, &mut cur)? as usize;
-        let head_end = cur + head_size;
+        let head_size = usize::try_from(read_vint(&hdr_slice, &mut cur)?)
+            .map_err(|_| NzbError::Archive("RAR5 header size overflow".into()))?;
+        let head_end = cur
+            .checked_add(head_size)
+            .filter(|&e| e <= hdr_slice.len())
+            .ok_or_else(|| NzbError::Archive("Truncated RAR5 header".into()))?;
         let actual_crc = crc32fast::hash(&hdr_slice[4..head_end]);
+        let hdr_slice = &hdr_slice[..head_end];
         if actual_crc != head_crc {
             if hdr_aes_key.is_some() {
                 // Wrong password on header-encrypted archive
@@ -194,18 +230,23 @@ pub fn parse_rar5_volume_with_password(
             )));
         }
 
-        let head_type = read_vint(&hdr_slice, &mut cur)?;
-        let head_flags = read_vint(&hdr_slice, &mut cur)?;
+        let head_type = read_vint(hdr_slice, &mut cur)?;
+        let head_flags = read_vint(hdr_slice, &mut cur)?;
         let extra_size = if (head_flags & RAR5_HFL_EXTRA) != 0 {
-            read_vint(&hdr_slice, &mut cur)? as usize
+            usize::try_from(read_vint(hdr_slice, &mut cur)?)
+                .map_err(|_| NzbError::Archive("RAR5 extra size overflow".into()))?
         } else {
             0
         };
         let data_size = if (head_flags & RAR5_HFL_DATA) != 0 {
-            read_vint(&hdr_slice, &mut cur)? as usize
+            usize::try_from(read_vint(hdr_slice, &mut cur)?)
+                .map_err(|_| NzbError::Archive("RAR5 data size overflow".into()))?
         } else {
             0
         };
+        if extra_size > head_end.saturating_sub(cur) {
+            return Err(NzbError::Archive("RAR5 extra area exceeds header".into()));
+        }
 
         let data_end = next_data_start
             .checked_add(data_size)
@@ -217,16 +258,18 @@ pub fn parse_rar5_volume_with_password(
         match head_type {
             RAR5_HEAD_CRYPT => {
                 header_encrypted = true;
-                let _enc_ver = read_vint(&hdr_slice, &mut cur)?;
-                let enc_flags = read_vint(&hdr_slice, &mut cur)?;
-                if cur + 17 > head_end {
+                let _enc_ver = read_vint(hdr_slice, &mut cur)?;
+                let enc_flags = read_vint(hdr_slice, &mut cur)?;
+                if head_end.saturating_sub(cur) < 17 {
                     break;
                 }
                 let lg2_count = hdr_slice[cur];
                 cur += 1;
                 let salt: [u8; 16] = hdr_slice[cur..cur + 16].try_into().unwrap();
                 cur += 16;
-                let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0 && cur + 12 <= head_end {
+                let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0
+                    && head_end.saturating_sub(cur) >= 12
+                {
                     let chk: [u8; 8] = hdr_slice[cur..cur + 8].try_into().unwrap();
                     let csum: [u8; 4] = hdr_slice[cur + 8..cur + 12].try_into().unwrap();
                     Some((chk, csum))
@@ -257,10 +300,10 @@ pub fn parse_rar5_volume_with_password(
                 }
             }
             RAR5_HEAD_MAIN => {
-                let arch_flags = read_vint(&hdr_slice, &mut cur)?;
+                let arch_flags = read_vint(hdr_slice, &mut cur)?;
                 is_multivolume = (arch_flags & RAR5_MHFL_VOLUME) != 0;
                 if (arch_flags & RAR5_MHFL_VOLNUMBER) != 0 {
-                    let vn = read_vint(&hdr_slice, &mut cur)?;
+                    let vn = read_vint(hdr_slice, &mut cur)?;
                     volume_number = Some(vn);
                     is_first_volume = vn == 0;
                 } else {
@@ -269,16 +312,19 @@ pub fn parse_rar5_volume_with_password(
                 }
             }
             RAR5_HEAD_FILE => {
-                let file_flags = read_vint(&hdr_slice, &mut cur)?;
-                let unpacked_size = read_vint(&hdr_slice, &mut cur)?;
+                let file_flags = read_vint(hdr_slice, &mut cur)?;
+                let unpacked_size = read_vint(hdr_slice, &mut cur)?;
                 let unp_unknown = (file_flags & RAR5_FHFL_UNPUNKNOWN) != 0;
-                let _attrs = read_vint(&hdr_slice, &mut cur)?;
+                let _attrs = read_vint(hdr_slice, &mut cur)?;
                 if (file_flags & RAR5_FHFL_UTIME) != 0 {
+                    if head_end.saturating_sub(cur) < 4 {
+                        return Err(NzbError::Archive("Truncated RAR5 file mtime".into()));
+                    }
                     cur += 4;
                 }
                 let has_crc32 = (file_flags & RAR5_FHFL_CRC32) != 0;
                 let file_crc32 = if has_crc32 {
-                    if cur + 4 > head_end {
+                    if head_end.saturating_sub(cur) < 4 {
                         return Err(NzbError::Archive("Truncated RAR5 file CRC32".into()));
                     }
                     let c = u32::from_le_bytes(hdr_slice[cur..cur + 4].try_into().unwrap());
@@ -287,7 +333,7 @@ pub fn parse_rar5_volume_with_password(
                 } else {
                     0
                 };
-                let comp_info = read_vint(&hdr_slice, &mut cur)?;
+                let comp_info = read_vint(hdr_slice, &mut cur)?;
                 let unp_ver = (comp_info & 0x3F) as u8;
                 let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
@@ -295,41 +341,60 @@ pub fn parse_rar5_volume_with_password(
                 let dict_size = rar5_dict_size(comp_info);
                 // RAR 7.0 (unp_ver >= 1) uses DC=80 when dict > 4 GiB
                 let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
-                let _host_os = read_vint(&hdr_slice, &mut cur)?;
-                let name_len = read_vint(&hdr_slice, &mut cur)? as usize;
-                if cur + name_len > head_end {
-                    return Err(NzbError::Archive("RAR5 filename exceeds header".into()));
-                }
+                let _host_os = read_vint(hdr_slice, &mut cur)?;
+                let name_len = usize::try_from(read_vint(hdr_slice, &mut cur)?)
+                    .map_err(|_| NzbError::Archive("RAR5 filename exceeds header".into()))?;
+                let name_end = cur
+                    .checked_add(name_len)
+                    .filter(|&e| e <= head_end)
+                    .ok_or_else(|| NzbError::Archive("RAR5 filename exceeds header".into()))?;
                 let filename =
-                    String::from_utf8_lossy(&hdr_slice[cur..cur + name_len]).replace('\\', "/");
-                cur += name_len;
+                    String::from_utf8_lossy(&hdr_slice[cur..name_end]).replace('\\', "/");
+                cur = name_end;
 
                 // Parse Extra Area for Encryption Record (0x01) and Hash Record (0x02)
                 let mut crypt_info = None;
                 let mut blake2sp: Option<[u8; 32]> = None;
-                let extra_start = head_end.saturating_sub(extra_size);
-                if extra_size > 0 && extra_start >= cur {
+                if extra_size > 0 {
+                    let extra_start = head_end
+                        .checked_sub(extra_size)
+                        .filter(|&s| s >= cur)
+                        .ok_or_else(|| {
+                            NzbError::Archive("RAR5 extra area exceeds header".into())
+                        })?;
                     let mut ex = extra_start;
                     while ex < head_end {
-                        let rec_size = read_vint(&hdr_slice, &mut ex)? as usize;
-                        let rec_end = (ex + rec_size).min(head_end);
-                        let rec_type = read_vint(&hdr_slice, &mut ex)?;
+                        let rec_size = usize::try_from(read_vint(hdr_slice, &mut ex)?)
+                            .map_err(|_| {
+                                NzbError::Archive("RAR5 extra record size overflow".into())
+                            })?;
+                        if rec_size == 0 {
+                            return Err(NzbError::Archive("Empty RAR5 extra record".into()));
+                        }
+                        let rec_end = ex
+                            .checked_add(rec_size)
+                            .filter(|&e| e <= head_end)
+                            .ok_or_else(|| {
+                                NzbError::Archive("RAR5 extra record exceeds header".into())
+                            })?;
+                        let rec_slice = &hdr_slice[..rec_end];
+                        let rec_type = read_vint(rec_slice, &mut ex)?;
                         if rec_type == RAR5_FHEXTRA_CRYPT {
-                            let _enc_ver = read_vint(&hdr_slice, &mut ex)?;
-                            let enc_flags = read_vint(&hdr_slice, &mut ex)?;
-                            if ex + 1 + 16 + 16 <= rec_end {
-                                let lg2_count = hdr_slice[ex];
+                            let _enc_ver = read_vint(rec_slice, &mut ex)?;
+                            let enc_flags = read_vint(rec_slice, &mut ex)?;
+                            if rec_end.saturating_sub(ex) >= 33 {
+                                let lg2_count = rec_slice[ex];
                                 ex += 1;
-                                let salt: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
+                                let salt: [u8; 16] = rec_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
-                                let iv: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
+                                let iv: [u8; 16] = rec_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
                                 let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0
-                                    && ex + 12 <= rec_end
+                                    && rec_end.saturating_sub(ex) >= 12
                                 {
-                                    let chk: [u8; 8] = hdr_slice[ex..ex + 8].try_into().unwrap();
+                                    let chk: [u8; 8] = rec_slice[ex..ex + 8].try_into().unwrap();
                                     let csum: [u8; 4] =
-                                        hdr_slice[ex + 8..ex + 12].try_into().unwrap();
+                                        rec_slice[ex + 8..ex + 12].try_into().unwrap();
                                     Some((chk, csum))
                                 } else {
                                     None
@@ -343,9 +408,9 @@ pub fn parse_rar5_volume_with_password(
                                 });
                             }
                         } else if rec_type == RAR5_FHEXTRA_HASH {
-                            let hash_type = read_vint(&hdr_slice, &mut ex)?;
-                            if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
-                                let digest: [u8; 32] = hdr_slice[ex..ex + 32].try_into().unwrap();
+                            let hash_type = read_vint(rec_slice, &mut ex)?;
+                            if hash_type == RAR5_HTYPE_BLAKE2 && rec_end.saturating_sub(ex) >= 32 {
+                                let digest: [u8; 32] = rec_slice[ex..ex + 32].try_into().unwrap();
                                 blake2sp = Some(digest);
                             } else {
                                 return Err(NzbError::Archive(format!(
@@ -382,7 +447,7 @@ pub fn parse_rar5_volume_with_password(
             }
             RAR5_HEAD_ENDARC => {
                 if cur < head_end {
-                    if let Ok(endarc_flags) = read_vint(&hdr_slice, &mut cur) {
+                    if let Ok(endarc_flags) = read_vint(hdr_slice, &mut cur) {
                         has_next_volume = (endarc_flags & RAR5_EARC_NEXT_VOLUME) != 0;
                     }
                 }
@@ -437,13 +502,13 @@ pub(super) const RAR4_EARC_NEXT_VOLUME: u16 = 0x0001;
 pub(super) const RAR4_EARC_DATACRC: u16 = 0x0002;
 pub(super) const RAR4_EARC_REVSPACE: u16 = 0x0004;
 pub(super) const RAR4_EARC_VOLNUMBER: u16 = 0x0008;
-const RAR4_HEAD_SUB: u8 = 0x7A;
+pub(super) const RAR4_HEAD_SUB: u8 = 0x7A;
 pub(super) const RAR4_LHD_SPLIT_BEFORE: u16 = 0x0001;
 pub(super) const RAR4_LHD_SPLIT_AFTER: u16 = 0x0002;
 pub(super) const RAR4_LHD_PASSWORD: u16 = 0x0004;
 const RAR4_LHD_SOLID: u16 = 0x0010;
 const RAR4_LHD_DIRECTORY: u16 = 0x00E0;
-const RAR4_LHD_LARGE: u16 = 0x0100;
+pub(super) const RAR4_LHD_LARGE: u16 = 0x0100;
 const RAR4_LHD_UNICODE: u16 = 0x0200;
 pub(super) const RAR4_LHD_SALT: u16 = 0x0400;
 pub(super) const RAR4_LHD_LONG_BLOCK: u16 = 0x8000;
@@ -499,14 +564,16 @@ fn is_plausible_decrypted_rar4_header(
         } else {
             0usize
         };
-        if name_start
-            .saturating_add(name_size)
-            .saturating_add(salt_extra)
-            > head_size
+        let Some(name_end) = name_start.checked_add(name_size) else {
+            return false;
+        };
+        if name_end
+            .checked_add(salt_extra)
+            .is_none_or(|end| end > head_size)
         {
             return false;
         }
-        let raw_name = &candidate[name_start..name_start + name_size];
+        let raw_name = &candidate[name_start..name_end];
         let is_unicode = (head_flags & RAR4_LHD_UNICODE) != 0;
         if !is_unicode && raw_name.contains(&0) {
             return false;
@@ -576,13 +643,13 @@ pub fn parse_rar4_unified_with_password(
     let mut local_key_cache = RarKeyCache::default();
     let mut chunks = Vec::new();
 
-    while pos + 7 <= data.len() {
+    while pos.checked_add(7).is_some_and(|end| end <= data.len()) {
         let (hdr_buf, data_start_abs): (Vec<u8>, usize) = if decrypt_headers {
             let Some(pw) = password else {
                 break;
             };
             // RAR4 encrypted block: 8-byte salt followed by AES-128-CBC encrypted header (multiple of 16B)
-            if pos + 24 > data.len() {
+            if pos.checked_add(24).is_none_or(|e| e > data.len()) {
                 break;
             }
             let salt: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
@@ -615,14 +682,17 @@ pub fn parse_rar4_unified_with_password(
                     continue;
                 }
                 let enc_len = head_size.div_ceil(16) * 16;
-                if pos + 8 + enc_len > data.len() {
+                let Some(next_off) = pos
+                    .checked_add(8)
+                    .and_then(|p| p.checked_add(enc_len))
+                    .filter(|&e| e <= data.len())
+                else {
                     continue;
-                }
-                let full_pt = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..pos + 8 + enc_len]);
+                };
+                let full_pt = aes_cbc_decrypt(&aes_key, &iv, &data[pos + 8..next_off]);
                 let candidate = &full_pt[..head_size];
                 let head_crc = u16::from_le_bytes([candidate[0], candidate[1]]);
                 let calc_crc = (crc32fast::hash(&candidate[2..head_size]) & 0xFFFF) as u16;
-                let next_off = pos + 8 + enc_len;
                 if calc_crc == head_crc
                     && is_plausible_decrypted_rar4_header(
                         candidate,
@@ -661,10 +731,14 @@ pub fn parse_rar4_unified_with_password(
             }
         } else {
             let head_size = u16::from_le_bytes([data[pos + 5], data[pos + 6]]) as usize;
-            if head_size < 7 || pos + head_size > data.len() {
+            let Some(head_end) = (head_size >= 7)
+                .then(|| pos.checked_add(head_size))
+                .flatten()
+                .filter(|&e| e <= data.len())
+            else {
                 return Err(NzbError::Archive("Truncated RAR4 header".into()));
-            }
-            (data[pos..pos + head_size].to_vec(), pos + head_size)
+            };
+            (data[pos..head_end].to_vec(), head_end)
         };
 
         let head_crc = u16::from_le_bytes([hdr_buf[0], hdr_buf[1]]);
@@ -743,20 +817,27 @@ pub fn parse_rar4_unified_with_password(
                 let unp_hi = u32::from_le_bytes(hdr_buf[36..40].try_into().unwrap()) as u64;
                 let full_pack = (pack_hi << 32) | pack_low;
                 add_size = full_pack;
-                (full_pack as usize, (unp_hi << 32) | unp_low, 40usize)
+                let pack_usize = usize::try_from(full_pack)
+                    .map_err(|_| NzbError::Archive("RAR4 payload size overflow".into()))?;
+                (pack_usize, (unp_hi << 32) | unp_low, 40usize)
             } else {
-                (pack_low as usize, unp_low, 32usize)
+                let pack_usize = usize::try_from(pack_low)
+                    .map_err(|_| NzbError::Archive("RAR4 payload size overflow".into()))?;
+                (pack_usize, unp_low, 32usize)
             };
 
-            if name_start + name_size > head_size {
-                return Err(NzbError::Archive("RAR4 filename exceeds header".into()));
-            }
+            let name_end = name_start
+                .checked_add(name_size)
+                .filter(|&e| e <= head_size)
+                .ok_or_else(|| NzbError::Archive("RAR4 filename exceeds header".into()))?;
             let filename = decode_rar4_unicode_name(
-                &hdr_buf[name_start..name_start + name_size],
+                &hdr_buf[name_start..name_end],
                 (head_flags & RAR4_LHD_UNICODE) != 0,
             );
-            let salt_off = name_start + name_size;
-            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0 && salt_off + 8 <= head_size {
+            let salt_off = name_end;
+            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0
+                && salt_off.checked_add(8).is_some_and(|e| e <= head_size)
+            {
                 Some(hdr_buf[salt_off..salt_off + 8].try_into().unwrap())
             } else {
                 None
@@ -806,13 +887,23 @@ pub fn parse_rar4_unified_with_password(
             if (head_flags & RAR4_EARC_DATACRC) != 0 {
                 off += 4;
             }
-            if (head_flags & RAR4_EARC_VOLNUMBER) != 0 && off + 2 <= hdr_buf.len() {
+            if (head_flags & RAR4_EARC_VOLNUMBER) != 0
+                && off.checked_add(2).is_some_and(|e| e <= hdr_buf.len())
+            {
                 volume_number = Some(u16::from_le_bytes([hdr_buf[off], hdr_buf[off + 1]]) as u64);
             }
             break;
         }
 
-        pos = data_start_abs.saturating_add(add_size as usize);
+        let add_usize = usize::try_from(add_size)
+            .map_err(|_| NzbError::Archive("RAR4 block size overflow".into()))?;
+        let next_pos = data_start_abs
+            .checked_add(add_usize)
+            .ok_or_else(|| NzbError::Archive("RAR4 block size overflow".into()))?;
+        if next_pos > data.len() {
+            return Err(NzbError::Archive("Truncated RAR4 block payload".into()));
+        }
+        pos = next_pos;
     }
 
     if decrypt_headers && !saw_decrypted_file_or_endarc {
@@ -1024,7 +1115,6 @@ fn parse_rar5_headers_from_file(
     cancel: Option<&AtomicBool>,
     mut key_cache: Option<&mut RarKeyCache>,
 ) -> Result<RarVolumeHeaderInfo> {
-    const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
     let mut pos = 8u64;
     let mut is_multivolume = false;
     let mut is_first_volume = true;
@@ -1035,13 +1125,13 @@ fn parse_rar5_headers_from_file(
     let mut hdr_aes_key: Option<[u8; 32]> = None;
     let mut chunks = Vec::new();
 
-    while pos + 4 <= file_len {
+    while pos.checked_add(4).is_some_and(|end| end <= file_len) {
         if is_cancelled(cancel) {
             return Err(NzbError::Cancelled);
         }
         f.seek(SeekFrom::Start(pos))?;
         let (hdr_slice, next_data_start): (Vec<u8>, u64) = if let Some(ref key) = hdr_aes_key {
-            if pos + 32 > file_len {
+            if pos.checked_add(32).is_none_or(|e| e > file_len) {
                 break;
             }
             let mut iv_and_first = [0u8; 32];
@@ -1050,7 +1140,7 @@ fn parse_rar5_headers_from_file(
             let first_pt = aes_cbc_decrypt(key, &iv, &iv_and_first[16..32]);
             let mut probe = 4usize;
             let head_size = match read_vint(&first_pt, &mut probe) {
-                Ok(v) if v <= MAX_HEADER_BYTES as u64 => v as usize,
+                Ok(v) if v <= MAX_RAR5_HEADER_BYTES as u64 => v as usize,
                 _ => {
                     return Ok(RarVolumeHeaderInfo {
                         is_rar5: true,
@@ -1067,7 +1157,11 @@ fn parse_rar5_headers_from_file(
             };
             let raw_hdr_len = probe + head_size;
             let enc_hdr_len = raw_hdr_len.div_ceil(16) * 16;
-            if pos + 16 + enc_hdr_len as u64 > file_len {
+            let Some(enc_end) = pos
+                .checked_add(16)
+                .and_then(|p| p.checked_add(enc_hdr_len as u64))
+                .filter(|&e| e <= file_len)
+            else {
                 return Ok(RarVolumeHeaderInfo {
                     is_rar5: true,
                     is_multivolume,
@@ -1079,7 +1173,7 @@ fn parse_rar5_headers_from_file(
                     confirmed_rar350_mode: None,
                     chunks: Vec::new(),
                 });
-            }
+            };
             let full_pt = if enc_hdr_len == 16 {
                 first_pt
             } else {
@@ -1088,20 +1182,18 @@ fn parse_rar5_headers_from_file(
                 f.read_exact(&mut enc_buf[16..])?;
                 aes_cbc_decrypt(key, &iv, &enc_buf)
             };
-            (
-                full_pt[..raw_hdr_len].to_vec(),
-                pos + 16 + enc_hdr_len as u64,
-            )
+            (full_pt[..raw_hdr_len].to_vec(), enc_end)
         } else {
             let probe_len = (file_len - pos).min(16) as usize;
             let mut probe_buf = [0u8; 16];
             f.read_exact(&mut probe_buf[..probe_len])?;
             let mut cur = 4usize;
             let head_size_u64 = read_vint(&probe_buf[..probe_len], &mut cur)?;
-            if head_size_u64 > MAX_HEADER_BYTES as u64 {
+            if head_size_u64 > MAX_RAR5_HEADER_BYTES as u64 {
                 return Err(NzbError::Archive("RAR5 header size exceeds limit".into()));
             }
-            let head_size = head_size_u64 as usize;
+            let head_size = usize::try_from(head_size_u64)
+                .map_err(|_| NzbError::Archive("RAR5 header size overflow".into()))?;
             let head_end_rel = cur
                 .checked_add(head_size)
                 .ok_or_else(|| NzbError::Archive("RAR5 header size overflow".into()))?;
@@ -1122,9 +1214,14 @@ fn parse_rar5_headers_from_file(
 
         let head_crc = u32::from_le_bytes(hdr_slice[0..4].try_into().unwrap());
         let mut cur = 4usize;
-        let head_size = read_vint(&hdr_slice, &mut cur)? as usize;
-        let head_end = cur + head_size;
+        let head_size = usize::try_from(read_vint(&hdr_slice, &mut cur)?)
+            .map_err(|_| NzbError::Archive("RAR5 header size overflow".into()))?;
+        let head_end = cur
+            .checked_add(head_size)
+            .filter(|&e| e <= hdr_slice.len())
+            .ok_or_else(|| NzbError::Archive("Truncated RAR5 header".into()))?;
         let actual_crc = crc32fast::hash(&hdr_slice[4..head_end]);
+        let hdr_slice = &hdr_slice[..head_end];
         if actual_crc != head_crc {
             if hdr_aes_key.is_some() {
                 return Ok(RarVolumeHeaderInfo {
@@ -1144,18 +1241,22 @@ fn parse_rar5_headers_from_file(
             )));
         }
 
-        let head_type = read_vint(&hdr_slice, &mut cur)?;
-        let head_flags = read_vint(&hdr_slice, &mut cur)?;
+        let head_type = read_vint(hdr_slice, &mut cur)?;
+        let head_flags = read_vint(hdr_slice, &mut cur)?;
         let extra_size = if (head_flags & RAR5_HFL_EXTRA) != 0 {
-            read_vint(&hdr_slice, &mut cur)? as usize
+            usize::try_from(read_vint(hdr_slice, &mut cur)?)
+                .map_err(|_| NzbError::Archive("RAR5 extra size overflow".into()))?
         } else {
             0
         };
         let data_size = if (head_flags & RAR5_HFL_DATA) != 0 {
-            read_vint(&hdr_slice, &mut cur)?
+            read_vint(hdr_slice, &mut cur)?
         } else {
             0
         };
+        if extra_size > head_end.saturating_sub(cur) {
+            return Err(NzbError::Archive("RAR5 extra area exceeds header".into()));
+        }
 
         let data_end = next_data_start
             .checked_add(data_size)
@@ -1167,16 +1268,18 @@ fn parse_rar5_headers_from_file(
         match head_type {
             RAR5_HEAD_CRYPT => {
                 header_encrypted = true;
-                let _enc_ver = read_vint(&hdr_slice, &mut cur)?;
-                let enc_flags = read_vint(&hdr_slice, &mut cur)?;
-                if cur + 17 > head_end {
+                let _enc_ver = read_vint(hdr_slice, &mut cur)?;
+                let enc_flags = read_vint(hdr_slice, &mut cur)?;
+                if head_end.saturating_sub(cur) < 17 {
                     break;
                 }
                 let lg2_count = hdr_slice[cur];
                 cur += 1;
                 let salt: [u8; 16] = hdr_slice[cur..cur + 16].try_into().unwrap();
                 cur += 16;
-                let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0 && cur + 12 <= head_end {
+                let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0
+                    && head_end.saturating_sub(cur) >= 12
+                {
                     let chk: [u8; 8] = hdr_slice[cur..cur + 8].try_into().unwrap();
                     let csum: [u8; 4] = hdr_slice[cur + 8..cur + 12].try_into().unwrap();
                     Some((chk, csum))
@@ -1213,10 +1316,10 @@ fn parse_rar5_headers_from_file(
                 }
             }
             RAR5_HEAD_MAIN => {
-                let arch_flags = read_vint(&hdr_slice, &mut cur)?;
+                let arch_flags = read_vint(hdr_slice, &mut cur)?;
                 is_multivolume = (arch_flags & RAR5_MHFL_VOLUME) != 0;
                 if (arch_flags & RAR5_MHFL_VOLNUMBER) != 0 {
-                    let vn = read_vint(&hdr_slice, &mut cur)?;
+                    let vn = read_vint(hdr_slice, &mut cur)?;
                     volume_number = Some(vn);
                     is_first_volume = vn == 0;
                 } else {
@@ -1225,16 +1328,19 @@ fn parse_rar5_headers_from_file(
                 }
             }
             RAR5_HEAD_FILE => {
-                let file_flags = read_vint(&hdr_slice, &mut cur)?;
-                let unpacked_size = read_vint(&hdr_slice, &mut cur)?;
+                let file_flags = read_vint(hdr_slice, &mut cur)?;
+                let unpacked_size = read_vint(hdr_slice, &mut cur)?;
                 let unp_unknown = (file_flags & RAR5_FHFL_UNPUNKNOWN) != 0;
-                let _attrs = read_vint(&hdr_slice, &mut cur)?;
+                let _attrs = read_vint(hdr_slice, &mut cur)?;
                 if (file_flags & RAR5_FHFL_UTIME) != 0 {
+                    if head_end.saturating_sub(cur) < 4 {
+                        return Err(NzbError::Archive("Truncated RAR5 file mtime".into()));
+                    }
                     cur += 4;
                 }
                 let has_crc32 = (file_flags & RAR5_FHFL_CRC32) != 0;
                 let file_crc32 = if has_crc32 {
-                    if cur + 4 > head_end {
+                    if head_end.saturating_sub(cur) < 4 {
                         return Err(NzbError::Archive("Truncated RAR5 file CRC32".into()));
                     }
                     let c = u32::from_le_bytes(hdr_slice[cur..cur + 4].try_into().unwrap());
@@ -1243,47 +1349,66 @@ fn parse_rar5_headers_from_file(
                 } else {
                     0
                 };
-                let comp_info = read_vint(&hdr_slice, &mut cur)?;
+                let comp_info = read_vint(hdr_slice, &mut cur)?;
                 let unp_ver = (comp_info & 0x3F) as u8;
                 let is_solid = (comp_info & 0x0040) != 0;
                 let method = ((comp_info >> 7) & 0x07) as u8;
                 let dict_bits = ((comp_info >> 10) & 0x1F) as u32;
                 let dict_size = rar5_dict_size(comp_info);
                 let use_large_dc = unp_ver >= 1 && dict_bits >= 15;
-                let _host_os = read_vint(&hdr_slice, &mut cur)?;
-                let name_len = read_vint(&hdr_slice, &mut cur)? as usize;
-                if cur + name_len > head_end {
-                    return Err(NzbError::Archive("RAR5 filename exceeds header".into()));
-                }
+                let _host_os = read_vint(hdr_slice, &mut cur)?;
+                let name_len = usize::try_from(read_vint(hdr_slice, &mut cur)?)
+                    .map_err(|_| NzbError::Archive("RAR5 filename exceeds header".into()))?;
+                let name_end = cur
+                    .checked_add(name_len)
+                    .filter(|&e| e <= head_end)
+                    .ok_or_else(|| NzbError::Archive("RAR5 filename exceeds header".into()))?;
                 let filename =
-                    String::from_utf8_lossy(&hdr_slice[cur..cur + name_len]).replace('\\', "/");
-                cur += name_len;
+                    String::from_utf8_lossy(&hdr_slice[cur..name_end]).replace('\\', "/");
+                cur = name_end;
 
                 let mut crypt_info = None;
                 let mut blake2sp: Option<[u8; 32]> = None;
-                let extra_start = head_end.saturating_sub(extra_size);
-                if extra_size > 0 && extra_start >= cur {
+                if extra_size > 0 {
+                    let extra_start = head_end
+                        .checked_sub(extra_size)
+                        .filter(|&s| s >= cur)
+                        .ok_or_else(|| {
+                            NzbError::Archive("RAR5 extra area exceeds header".into())
+                        })?;
                     let mut ex = extra_start;
                     while ex < head_end {
-                        let rec_size = read_vint(&hdr_slice, &mut ex)? as usize;
-                        let rec_end = (ex + rec_size).min(head_end);
-                        let rec_type = read_vint(&hdr_slice, &mut ex)?;
+                        let rec_size = usize::try_from(read_vint(hdr_slice, &mut ex)?)
+                            .map_err(|_| {
+                                NzbError::Archive("RAR5 extra record size overflow".into())
+                            })?;
+                        if rec_size == 0 {
+                            return Err(NzbError::Archive("Empty RAR5 extra record".into()));
+                        }
+                        let rec_end = ex
+                            .checked_add(rec_size)
+                            .filter(|&e| e <= head_end)
+                            .ok_or_else(|| {
+                                NzbError::Archive("RAR5 extra record exceeds header".into())
+                            })?;
+                        let rec_slice = &hdr_slice[..rec_end];
+                        let rec_type = read_vint(rec_slice, &mut ex)?;
                         if rec_type == RAR5_FHEXTRA_CRYPT {
-                            let _enc_ver = read_vint(&hdr_slice, &mut ex)?;
-                            let enc_flags = read_vint(&hdr_slice, &mut ex)?;
-                            if ex + 1 + 16 + 16 <= rec_end {
-                                let lg2_count = hdr_slice[ex];
+                            let _enc_ver = read_vint(rec_slice, &mut ex)?;
+                            let enc_flags = read_vint(rec_slice, &mut ex)?;
+                            if rec_end.saturating_sub(ex) >= 33 {
+                                let lg2_count = rec_slice[ex];
                                 ex += 1;
-                                let salt: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
+                                let salt: [u8; 16] = rec_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
-                                let iv: [u8; 16] = hdr_slice[ex..ex + 16].try_into().unwrap();
+                                let iv: [u8; 16] = rec_slice[ex..ex + 16].try_into().unwrap();
                                 ex += 16;
                                 let pw_check = if (enc_flags & RAR5_FHCRYPT_PSWCHECK) != 0
-                                    && ex + 12 <= rec_end
+                                    && rec_end.saturating_sub(ex) >= 12
                                 {
-                                    let chk: [u8; 8] = hdr_slice[ex..ex + 8].try_into().unwrap();
+                                    let chk: [u8; 8] = rec_slice[ex..ex + 8].try_into().unwrap();
                                     let csum: [u8; 4] =
-                                        hdr_slice[ex + 8..ex + 12].try_into().unwrap();
+                                        rec_slice[ex + 8..ex + 12].try_into().unwrap();
                                     Some((chk, csum))
                                 } else {
                                     None
@@ -1297,9 +1422,9 @@ fn parse_rar5_headers_from_file(
                                 });
                             }
                         } else if rec_type == RAR5_FHEXTRA_HASH {
-                            let hash_type = read_vint(&hdr_slice, &mut ex)?;
-                            if hash_type == RAR5_HTYPE_BLAKE2 && ex + 32 <= rec_end {
-                                let digest: [u8; 32] = hdr_slice[ex..ex + 32].try_into().unwrap();
+                            let hash_type = read_vint(rec_slice, &mut ex)?;
+                            if hash_type == RAR5_HTYPE_BLAKE2 && rec_end.saturating_sub(ex) >= 32 {
+                                let digest: [u8; 32] = rec_slice[ex..ex + 32].try_into().unwrap();
                                 blake2sp = Some(digest);
                             } else {
                                 return Err(NzbError::Archive(format!(
@@ -1338,7 +1463,7 @@ fn parse_rar5_headers_from_file(
             }
             RAR5_HEAD_ENDARC => {
                 if cur < head_end {
-                    if let Ok(endarc_flags) = read_vint(&hdr_slice, &mut cur) {
+                    if let Ok(endarc_flags) = read_vint(hdr_slice, &mut cur) {
                         has_next_volume = (endarc_flags & RAR5_EARC_NEXT_VOLUME) != 0;
                     }
                 }
@@ -1390,7 +1515,7 @@ fn parse_rar4_headers_from_file(
     let mut confirmed_rar350_mode: Option<bool> = None;
     let mut chunks = Vec::new();
 
-    while pos + 7 <= file_len {
+    while pos.checked_add(7).is_some_and(|end| end <= file_len) {
         if is_cancelled(cancel) {
             return Err(NzbError::Cancelled);
         }
@@ -1399,7 +1524,7 @@ fn parse_rar4_headers_from_file(
             let Some(pw) = password else {
                 break;
             };
-            if pos + 24 > file_len {
+            if pos.checked_add(24).is_none_or(|e| e > file_len) {
                 break;
             }
             let mut salt_and_first = [0u8; 24];
@@ -1436,9 +1561,13 @@ fn parse_rar4_headers_from_file(
                     continue;
                 }
                 let enc_len = head_size.div_ceil(16) * 16;
-                if pos + 8 + enc_len as u64 > file_len {
+                let Some(next_off) = pos
+                    .checked_add(8)
+                    .and_then(|p| p.checked_add(enc_len as u64))
+                    .filter(|&e| e <= file_len)
+                else {
                     continue;
-                }
+                };
                 let full_pt = if enc_len == 16 {
                     first16
                 } else {
@@ -1451,7 +1580,6 @@ fn parse_rar4_headers_from_file(
                 let candidate = &full_pt[..head_size];
                 let head_crc = u16::from_le_bytes([candidate[0], candidate[1]]);
                 let calc_crc = (crc32fast::hash(&candidate[2..head_size]) & 0xFFFF) as u16;
-                let next_off = pos + 8 + enc_len as u64;
                 if calc_crc == head_crc
                     && is_plausible_decrypted_rar4_header(
                         candidate,
@@ -1492,15 +1620,19 @@ fn parse_rar4_headers_from_file(
             let mut base = [0u8; 7];
             f.read_exact(&mut base)?;
             let head_size = u16::from_le_bytes([base[5], base[6]]) as usize;
-            if head_size < 7 || pos + head_size as u64 > file_len {
+            let Some(head_end) = (head_size >= 7)
+                .then(|| pos.checked_add(head_size as u64))
+                .flatten()
+                .filter(|&e| e <= file_len)
+            else {
                 return Err(NzbError::Archive("Truncated RAR4 header".into()));
-            }
+            };
             let mut full = vec![0u8; head_size];
             full[..7].copy_from_slice(&base);
             if head_size > 7 {
                 f.read_exact(&mut full[7..])?;
             }
-            (full, pos + head_size as u64)
+            (full, head_end)
         };
 
         let head_crc = u16::from_le_bytes([hdr_buf[0], hdr_buf[1]]);
@@ -1585,15 +1717,18 @@ fn parse_rar4_headers_from_file(
                 (pack_low, unp_low, 32usize)
             };
 
-            if name_start + name_size > head_size {
-                return Err(NzbError::Archive("RAR4 filename exceeds header".into()));
-            }
+            let name_end = name_start
+                .checked_add(name_size)
+                .filter(|&e| e <= head_size)
+                .ok_or_else(|| NzbError::Archive("RAR4 filename exceeds header".into()))?;
             let filename = decode_rar4_unicode_name(
-                &hdr_buf[name_start..name_start + name_size],
+                &hdr_buf[name_start..name_end],
                 (head_flags & RAR4_LHD_UNICODE) != 0,
             );
-            let salt_off = name_start + name_size;
-            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0 && salt_off + 8 <= head_size {
+            let salt_off = name_end;
+            let rar4_salt = if (head_flags & RAR4_LHD_SALT) != 0
+                && salt_off.checked_add(8).is_some_and(|e| e <= head_size)
+            {
                 Some(hdr_buf[salt_off..salt_off + 8].try_into().unwrap())
             } else {
                 None
@@ -1645,13 +1780,21 @@ fn parse_rar4_headers_from_file(
             if (head_flags & RAR4_EARC_DATACRC) != 0 {
                 off += 4;
             }
-            if (head_flags & RAR4_EARC_VOLNUMBER) != 0 && off + 2 <= hdr_buf.len() {
+            if (head_flags & RAR4_EARC_VOLNUMBER) != 0
+                && off.checked_add(2).is_some_and(|e| e <= hdr_buf.len())
+            {
                 volume_number = Some(u16::from_le_bytes([hdr_buf[off], hdr_buf[off + 1]]) as u64);
             }
             break;
         }
 
-        pos = data_start_abs.saturating_add(add_size);
+        let next_pos = data_start_abs
+            .checked_add(add_size)
+            .ok_or_else(|| NzbError::Archive("RAR4 block size overflow".into()))?;
+        if next_pos > file_len {
+            return Err(NzbError::Archive("Truncated RAR4 block payload".into()));
+        }
+        pos = next_pos;
     }
 
     if decrypt_headers && !saw_decrypted_file_or_endarc {

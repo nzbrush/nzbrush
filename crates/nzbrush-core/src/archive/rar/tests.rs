@@ -428,3 +428,212 @@ fn test_rar5_output_callback_failure_is_sticky_until_next_file() {
     let recovered = dec.finish().unwrap();
     assert_eq!(recovered, payload);
 }
+
+fn wrap_rar5_test_block(body: &[u8]) -> Vec<u8> {
+    let mut size_vint = Vec::new();
+    super::headers::write_vint(body.len() as u64, &mut size_vint);
+    let mut to_crc = Vec::with_capacity(size_vint.len() + body.len());
+    to_crc.extend_from_slice(&size_vint);
+    to_crc.extend_from_slice(body);
+    let crc = crc32fast::hash(&to_crc);
+    let mut out = Vec::with_capacity(4 + to_crc.len());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&to_crc);
+    out
+}
+
+fn build_rar5_test_volume_with_file_body(fbody: &[u8]) -> Vec<u8> {
+    use super::headers::{write_vint, RAR5_HEAD_ENDARC, RAR5_HEAD_MAIN};
+    let mut buf = Vec::new();
+    buf.extend_from_slice(RAR5_SIGNATURE);
+
+    let mut main_body = Vec::new();
+    write_vint(RAR5_HEAD_MAIN, &mut main_body);
+    write_vint(0, &mut main_body); // head_flags
+    write_vint(0, &mut main_body); // arch_flags
+    buf.extend_from_slice(&wrap_rar5_test_block(&main_body));
+
+    buf.extend_from_slice(&wrap_rar5_test_block(fbody));
+
+    let mut end_body = Vec::new();
+    write_vint(RAR5_HEAD_ENDARC, &mut end_body);
+    write_vint(0, &mut end_body);
+    write_vint(0, &mut end_body);
+    buf.extend_from_slice(&wrap_rar5_test_block(&end_body));
+    buf
+}
+
+fn assert_rar5_malformed_volume_rejected(vol: &[u8], path: &std::path::Path, expected_substr: &str) {
+    use crate::error::NzbError;
+
+    std::fs::write(path, vol).unwrap();
+    for (label, res) in [
+        ("parse_rar5_volume", parse_rar5_volume(vol).map(|_| ())),
+        (
+            "parse_any_rar_volume",
+            parse_any_rar_volume(vol).map(|_| ()),
+        ),
+        (
+            "parse_rar_volume_headers_from_file",
+            parse_rar_volume_headers_from_file(path, None).map(|_| ()),
+        ),
+    ] {
+        match res {
+            Err(NzbError::Archive(msg)) => assert!(
+                msg.contains(expected_substr),
+                "{label}: expected error containing '{expected_substr}', got '{msg}'"
+            ),
+            other => panic!("{label}: expected Err(NzbError::Archive(_)), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_rar5_extra_record_rec_size_overflow_rejected_without_hang() {
+    use super::headers::{write_vint, RAR5_HEAD_FILE, RAR5_HFL_EXTRA};
+    let dir = tempdir().unwrap();
+
+    // 10-byte vint `rec_size = u64::MAX - 9` (`2^64 - 10`): after reading the 10-byte vint,
+    // unchecked `ex + rec_size` wrapped back to `extra_start` (`+ 10 + 2^64 - 10 == 0 mod 2^64`).
+    let mut extra_buf = Vec::new();
+    write_vint(u64::MAX - 9, &mut extra_buf);
+    extra_buf.push(0x01);
+
+    let mut fbody = Vec::new();
+    write_vint(RAR5_HEAD_FILE, &mut fbody);
+    write_vint(RAR5_HFL_EXTRA, &mut fbody);
+    write_vint(extra_buf.len() as u64, &mut fbody);
+    write_vint(0, &mut fbody); // file_flags
+    write_vint(0, &mut fbody); // unpacked_size
+    write_vint(0, &mut fbody); // attrs
+    write_vint(0, &mut fbody); // comp_info
+    write_vint(0, &mut fbody); // host_os
+    let name = b"overflow.bin";
+    write_vint(name.len() as u64, &mut fbody);
+    fbody.extend_from_slice(name);
+    fbody.extend_from_slice(&extra_buf);
+
+    let vol = build_rar5_test_volume_with_file_body(&fbody);
+    assert_rar5_malformed_volume_rejected(
+        &vol,
+        &dir.path().join("rec_overflow.rar"),
+        "extra record",
+    );
+}
+
+#[test]
+fn test_rar5_extra_record_zero_rec_size_rejected() {
+    use super::headers::{write_vint, RAR5_HEAD_FILE, RAR5_HFL_EXTRA};
+    let dir = tempdir().unwrap();
+
+    let mut extra_buf = Vec::new();
+    write_vint(0, &mut extra_buf); // rec_size = 0
+    extra_buf.extend_from_slice(&[0x01, 0x00]);
+
+    let mut fbody = Vec::new();
+    write_vint(RAR5_HEAD_FILE, &mut fbody);
+    write_vint(RAR5_HFL_EXTRA, &mut fbody);
+    write_vint(extra_buf.len() as u64, &mut fbody);
+    write_vint(0, &mut fbody); // file_flags
+    write_vint(0, &mut fbody); // unpacked_size
+    write_vint(0, &mut fbody); // attrs
+    write_vint(0, &mut fbody); // comp_info
+    write_vint(0, &mut fbody); // host_os
+    let name = b"empty_extra.bin";
+    write_vint(name.len() as u64, &mut fbody);
+    fbody.extend_from_slice(name);
+    fbody.extend_from_slice(&extra_buf);
+
+    let vol = build_rar5_test_volume_with_file_body(&fbody);
+    assert_rar5_malformed_volume_rejected(
+        &vol,
+        &dir.path().join("rec_zero.rar"),
+        "Empty RAR5 extra record",
+    );
+}
+
+#[test]
+fn test_rar5_name_len_u64_max_rejected_without_slice_panic() {
+    use super::headers::{write_vint, RAR5_HEAD_FILE};
+    let dir = tempdir().unwrap();
+
+    let mut fbody = Vec::new();
+    write_vint(RAR5_HEAD_FILE, &mut fbody);
+    write_vint(0, &mut fbody); // head_flags
+    write_vint(0, &mut fbody); // file_flags
+    write_vint(0, &mut fbody); // unpacked_size
+    write_vint(0, &mut fbody); // attrs
+    write_vint(0, &mut fbody); // comp_info
+    write_vint(0, &mut fbody); // host_os
+    write_vint(u64::MAX, &mut fbody); // name_len = u64::MAX
+    fbody.extend_from_slice(b"abc");
+
+    let vol = build_rar5_test_volume_with_file_body(&fbody);
+    assert_rar5_malformed_volume_rejected(
+        &vol,
+        &dir.path().join("name_overflow.rar"),
+        "RAR5 filename exceeds header",
+    );
+}
+
+#[test]
+fn test_rar4_subblock_large_add_size_u64_max_rejected_without_wrap() {
+    use super::headers::{
+        RAR4_HEAD_ENDARC, RAR4_HEAD_MAIN, RAR4_HEAD_SUB, RAR4_LHD_LARGE, RAR4_LHD_LONG_BLOCK,
+    };
+    use crate::error::NzbError;
+
+    let dir = tempdir().unwrap();
+    let mut vol = Vec::new();
+    vol.extend_from_slice(RAR4_SIGNATURE);
+
+    // Valid RAR4 MAIN header (13 bytes)
+    let mut main_hdr = vec![0u8, 0, RAR4_HEAD_MAIN];
+    main_hdr.extend_from_slice(&0u16.to_le_bytes());
+    main_hdr.extend_from_slice(&13u16.to_le_bytes());
+    main_hdr.extend_from_slice(&[0u8; 6]);
+    let mcrc = (crc32fast::hash(&main_hdr[2..]) & 0xFFFF) as u16;
+    main_hdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
+    vol.extend_from_slice(&main_hdr);
+
+    // Valid-CRC16 RAR4 SUB header (0x7A, 36 bytes) with LONG_BLOCK | LARGE and add_size = u64::MAX
+    let mut sub_hdr = vec![0u8; 36];
+    sub_hdr[2] = RAR4_HEAD_SUB;
+    let flags = RAR4_LHD_LONG_BLOCK | RAR4_LHD_LARGE;
+    sub_hdr[3..5].copy_from_slice(&flags.to_le_bytes());
+    sub_hdr[5..7].copy_from_slice(&36u16.to_le_bytes());
+    sub_hdr[7..11].copy_from_slice(&u32::MAX.to_le_bytes()); // lo = 0xFFFF_FFFF
+    sub_hdr[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // hi = 0xFFFF_FFFF
+    let scrc = (crc32fast::hash(&sub_hdr[2..36]) & 0xFFFF) as u16;
+    sub_hdr[0..2].copy_from_slice(&scrc.to_le_bytes());
+    vol.extend_from_slice(&sub_hdr);
+
+    // Trailing ENDARC header so total file length >= 63 bytes (would re-enter `pos + 7` on wrap)
+    let mut end_hdr = vec![0u8, 0, RAR4_HEAD_ENDARC, 0, 0, 7, 0];
+    let ecrc = (crc32fast::hash(&end_hdr[2..]) & 0xFFFF) as u16;
+    end_hdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
+    vol.extend_from_slice(&end_hdr);
+
+    let path = dir.path().join("sub_overflow.rar");
+    std::fs::write(&path, &vol).unwrap();
+
+    for (label, res) in [
+        ("parse_rar4_unified", parse_rar4_unified(&vol).map(|_| ())),
+        (
+            "parse_any_rar_volume",
+            parse_any_rar_volume(&vol).map(|_| ()),
+        ),
+        (
+            "parse_rar_volume_headers_from_file",
+            parse_rar_volume_headers_from_file(&path, None).map(|_| ()),
+        ),
+    ] {
+        match res {
+            Err(NzbError::Archive(msg)) => assert!(
+                msg.contains("RAR4 block size overflow"),
+                "{label}: expected 'RAR4 block size overflow', got '{msg}'"
+            ),
+            other => panic!("{label}: expected Err(NzbError::Archive(_)), got {other:?}"),
+        }
+    }
+}
