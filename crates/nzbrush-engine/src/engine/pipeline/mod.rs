@@ -35,6 +35,47 @@ impl Drop for ExpiryDispatchGuard {
 }
 
 impl NzbEngine {
+    fn load_propagation_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
+        #[cfg(test)]
+        if self.propagation_post_date_fail_query.load(Ordering::Acquire) {
+            return Err(NzbError::Storage(
+                "injected job_files query failure".to_string(),
+            ));
+        }
+        self.store.get_job_files(nzo_id)
+    }
+
+    fn clear_propagation_post_date_state(&self) {
+        let mut cache = self.propagation_post_date_cache.lock();
+        if !cache.is_empty() {
+            cache.clear();
+        }
+        drop(cache);
+        let mut warned = self.propagation_post_date_warned.lock();
+        if !warned.is_empty() {
+            warned.clear();
+        }
+    }
+
+    fn prune_propagation_post_date_state(&self, jobs: &[JobRecord]) {
+        let needs_cache = !self.propagation_post_date_cache.lock().is_empty();
+        let needs_warned = !self.propagation_post_date_warned.lock().is_empty();
+        if !needs_cache && !needs_warned {
+            return;
+        }
+        let active_ids: HashSet<&str> = jobs.iter().map(|j| j.nzo_id.as_str()).collect();
+        if needs_cache {
+            self.propagation_post_date_cache
+                .lock()
+                .retain(|id, _| active_ids.contains(id.as_str()));
+        }
+        if needs_warned {
+            self.propagation_post_date_warned
+                .lock()
+                .retain(|id| active_ids.contains(id.as_str()));
+        }
+    }
+
     pub(super) fn effective_propagation_post_date(&self, job: &JobRecord, now: i64) -> Option<i64> {
         let max_valid = now.saturating_add(FUTURE_CLOCK_SKEW_TOLERANCE_SECS);
         let cached_newest = {
@@ -56,32 +97,54 @@ impl NzbEngine {
 
         let newest_file_date = match cached_newest {
             Some(newest) => newest,
-            None => match self.store.get_job_files(&job.nzo_id) {
-                Ok(files) => {
-                    let mut dates: Vec<i64> = files
-                        .into_iter()
-                        .filter(|f| !f.deleted && f.post_date > 0)
-                        .map(|f| f.post_date)
-                        .collect();
-                    dates.sort_unstable();
-                    dates.dedup();
-                    let newest = dates.iter().copied().filter(|&d| d <= max_valid).max();
-                    self.propagation_post_date_cache.lock().insert(
-                        job.nzo_id.clone(),
-                        (job.retry_count, job.bytes_total, dates),
-                    );
-                    newest
+            None => {
+                let epoch = self.propagation_post_date_epoch.load(Ordering::Acquire);
+                let files_res = self.load_propagation_job_files(&job.nzo_id);
+                #[cfg(test)]
+                if let Some(hook) = self.propagation_post_date_post_query_hook.lock().clone() {
+                    hook(&job.nzo_id);
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        component = "pipeline",
-                        nzo_id = %job.nzo_id,
-                        error = %e,
-                        "Failed to query job_files for propagation delay; falling back to job post_date"
-                    );
-                    None
+                match files_res {
+                    Ok(files) => {
+                        let mut warned = self.propagation_post_date_warned.lock();
+                        if !warned.is_empty() {
+                            warned.remove(&job.nzo_id);
+                        }
+                        drop(warned);
+                        let mut dates: Vec<i64> = files
+                            .into_iter()
+                            .filter(|f| !f.deleted && f.post_date > 0)
+                            .map(|f| f.post_date)
+                            .collect();
+                        dates.sort_unstable();
+                        dates.dedup();
+                        let newest = dates.iter().copied().filter(|&d| d <= max_valid).max();
+                        let mut cache = self.propagation_post_date_cache.lock();
+                        if self.propagation_post_date_epoch.load(Ordering::Acquire) == epoch {
+                            cache.insert(
+                                job.nzo_id.clone(),
+                                (job.retry_count, job.bytes_total, dates),
+                            );
+                        }
+                        newest
+                    }
+                    Err(e) => {
+                        if self
+                            .propagation_post_date_warned
+                            .lock()
+                            .insert(job.nzo_id.clone())
+                        {
+                            tracing::warn!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                error = %e,
+                                "Failed to query job_files for propagation delay; falling back to job post_date"
+                            );
+                        }
+                        None
+                    }
                 }
-            },
+            }
         };
 
         newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid))
@@ -129,25 +192,15 @@ impl NzbEngine {
         }
         let jobs = self.store.list_active_jobs()?;
         if jobs.is_empty() {
-            let mut cache = self.propagation_post_date_cache.lock();
-            if !cache.is_empty() {
-                cache.clear();
-            }
+            self.clear_propagation_post_date_state();
             return Ok(None);
         }
 
         let cfg = self.config_snapshot();
         if cfg.propagation_delay_mins == 0 {
-            let mut cache = self.propagation_post_date_cache.lock();
-            if !cache.is_empty() {
-                cache.clear();
-            }
+            self.clear_propagation_post_date_state();
         } else {
-            let mut cache = self.propagation_post_date_cache.lock();
-            if !cache.is_empty() {
-                let active_ids: HashSet<&str> = jobs.iter().map(|j| j.nzo_id.as_str()).collect();
-                cache.retain(|id, _| active_ids.contains(id.as_str()));
-            }
+            self.prune_propagation_post_date_state(&jobs);
         }
         let global_paused = self.global_paused.load(Ordering::SeqCst);
         let paused_cats = self.paused_categories.lock().clone();

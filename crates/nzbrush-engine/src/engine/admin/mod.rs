@@ -735,7 +735,6 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
-        self.propagation_post_date_cache.lock().remove(nzo_id);
         let dropped_du = {
             let mut guard = self.paused_direct_unpack_cache.lock();
             guard.remove(nzo_id).map(|mut st| {
@@ -747,6 +746,9 @@ impl NzbEngine {
         let files = self.store.get_job_files(nzo_id)?;
         if let Some(f) = files.into_iter().find(|f| f.file_index == file_index) {
             self.store.mark_job_file_deleted(nzo_id, file_index)?;
+            self.propagation_post_date_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            self.propagation_post_date_cache.lock().remove(nzo_id);
             if let Some(job) = self.store.get_job(nzo_id)? {
                 let p = job.work_dir.join(&f.filename);
                 if p.exists() {

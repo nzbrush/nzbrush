@@ -1363,6 +1363,8 @@ impl NzbEngine {
             retry_gate: Mutex::new(HashSet::new()),
             watch_scan_lock: tokio::sync::Mutex::new(()),
             propagation_post_date_cache: Mutex::new(HashMap::new()),
+            propagation_post_date_epoch: AtomicU64::new(0),
+            propagation_post_date_warned: Mutex::new(HashSet::new()),
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
             processed_since_idle: AtomicUsize::new(0),
@@ -1378,6 +1380,10 @@ impl NzbEngine {
             next_stream_id: AtomicU64::new(1),
             #[cfg(test)]
             retry_pre_apply_hook: Mutex::new(None),
+            #[cfg(test)]
+            propagation_post_date_post_query_hook: Mutex::new(None),
+            #[cfg(test)]
+            propagation_post_date_fail_query: AtomicBool::new(false),
         });
 
         // Apply startup schedule recomputation

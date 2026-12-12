@@ -1873,3 +1873,102 @@ async fn pre_check_required_server_connection_limit_502_defers_and_recovers_with
     primary_srv.abort();
     backup_srv.abort();
 }
+
+#[tokio::test]
+async fn propagation_delay_cache_invalidation_epoch_restore_and_error_fallback() {
+    let now = Timestamp::now().as_second();
+    let (two_hours_ago, two_mins_ago) = (now - 2 * 3600, now - 120);
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+         \x20 <file poster=\"t\" date=\"{two_hours_ago}\" subject=\"pc [1/2] - &quot;old.bin&quot; yEnc (1/1)\">\n\
+         \x20   <groups><group>alt.binaries.test</group></groups>\n\
+         \x20   <segments><segment bytes=\"32\" number=\"1\">pc_f1@engine.test</segment></segments>\n\
+         \x20 </file>\n\
+         \x20 <file poster=\"t\" date=\"{two_mins_ago}\" subject=\"pc [2/2] - &quot;new.bin&quot; yEnc (1/1)\">\n\
+         \x20   <groups><group>alt.binaries.test</group></groups>\n\
+         \x20   <segments><segment bytes=\"32\" number=\"1\">pc_f2@engine.test</segment></segments>\n\
+         \x20 </file>\n\
+         </nzb>"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.propagation_delay_mins = 60;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let nzo_id = engine
+        .add_nzb_bytes(
+            "prop_cache.nzb",
+            nzb_xml.as_bytes(),
+            AddJobOptions {
+                name: Some("PropCache".into()),
+                pp: Some(PostProcessLevel::Download),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let has_cached = || engine.propagation_post_date_cache.lock().contains_key(&nzo_id);
+    let epoch = || engine.propagation_post_date_epoch.load(Ordering::Acquire);
+    let pick_id = || {
+        engine
+            .select_next_downloadable_job()
+            .unwrap()
+            .map(|j| j.nzo_id)
+    };
+    let backup_path = tmp.path().join("before_delete.db");
+    engine.backup_state_db(&backup_path).unwrap();
+
+    // 1. Newest file (2m ago) defers the job and populates propagation_post_date_cache.
+    assert!(pick_id().is_none() && has_cached());
+
+    // 2. delete_job_file bumps epoch, invalidates cache, and immediately allows scheduling.
+    let epoch0 = epoch();
+    assert!(engine.delete_job_file(&nzo_id, 1).unwrap());
+    assert!(epoch() > epoch0 && !has_cached());
+    assert_eq!(pick_id().as_deref(), Some(nzo_id.as_str()));
+
+    // 3. restore_state_db bumps epoch and clears both cache and warned set.
+    engine
+        .propagation_post_date_warned
+        .lock()
+        .insert("stale_warn".into());
+    let epoch1 = epoch();
+    engine.restore_state_db(&backup_path).unwrap();
+    assert!(epoch() > epoch1);
+    assert!(engine.propagation_post_date_cache.lock().is_empty());
+    assert!(engine.propagation_post_date_warned.lock().is_empty());
+    assert!(pick_id().is_none());
+
+    // 4. Epoch prevents concurrent stale backfill when delete_job_file races after get_job_files.
+    engine.propagation_post_date_cache.lock().clear();
+    let (eng_hook, fired) = (Arc::clone(&engine), Arc::new(AtomicBool::new(false)));
+    let fired_hook = Arc::clone(&fired);
+    *engine.propagation_post_date_post_query_hook.lock() = Some(Arc::new(move |id: &str| {
+        if !fired_hook.swap(true, Ordering::AcqRel) {
+            assert!(eng_hook.delete_job_file(id, 1).unwrap());
+        }
+    }));
+    assert!(pick_id().is_none() && fired.load(Ordering::Acquire) && !has_cached());
+    *engine.propagation_post_date_post_query_hook.lock() = None;
+    assert_eq!(pick_id().as_deref(), Some(nzo_id.as_str()));
+
+    // 5. Persistent get_job_files error falls back to job.post_date and throttles warnings.
+    engine.restore_state_db(&backup_path).unwrap();
+    engine
+        .propagation_post_date_fail_query
+        .store(true, Ordering::Release);
+    assert_eq!(pick_id().as_deref(), Some(nzo_id.as_str()));
+    assert!(engine.propagation_post_date_warned.lock().contains(&nzo_id) && !has_cached());
+    assert_eq!(pick_id().as_deref(), Some(nzo_id.as_str()));
+    assert_eq!(engine.propagation_post_date_warned.lock().len(), 1);
+
+    // Recovery clears warned entry so future failures warn once again and fresh dates apply.
+    engine
+        .propagation_post_date_fail_query
+        .store(false, Ordering::Release);
+    assert!(pick_id().is_none());
+    assert!(!engine.propagation_post_date_warned.lock().contains(&nzo_id));
+}

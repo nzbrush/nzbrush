@@ -303,6 +303,9 @@ pub(super) struct DeferredJobWait {
 
 type PropagationPostDateCache = HashMap<String, (u32, u64, Vec<i64>)>;
 
+#[cfg(test)]
+type PostQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -386,6 +389,12 @@ pub struct NzbEngine {
     /// Per-job cached distinct non-deleted file `post_date` values keyed by
     /// `(retry_count, bytes_total)` so propagation-delay scheduling avoids N+1 `job_files` queries.
     propagation_post_date_cache: Mutex<PropagationPostDateCache>,
+    /// Monotonic invalidation epoch bumped after DB mutations (`delete_job_file`, `restore_state_db`)
+    /// so in-flight `get_job_files` reads cannot backfill stale pre-mutation dates into the cache.
+    propagation_post_date_epoch: AtomicU64,
+    /// Tracks jobs that have already logged a `job_files` propagation-delay query error so
+    /// persistent DB failures warn once per job instead of spamming every scheduler tick.
+    propagation_post_date_warned: Mutex<HashSet<String>>,
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,
@@ -402,6 +411,10 @@ pub struct NzbEngine {
     next_stream_id: AtomicU64,
     #[cfg(test)]
     pub(super) retry_pre_apply_hook: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    pub(super) propagation_post_date_post_query_hook: Mutex<Option<PostQueryHook>>,
+    #[cfg(test)]
+    pub(super) propagation_post_date_fail_query: AtomicBool,
 }
 
 impl NzbEngine {
@@ -623,6 +636,10 @@ impl NzbEngine {
         self.paused_direct_unpack_cache.lock().clear();
         self.deferred_jobs.lock().clear();
         self.deferred_job_rounds.lock().clear();
+        self.propagation_post_date_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        self.propagation_post_date_cache.lock().clear();
+        self.propagation_post_date_warned.lock().clear();
         self.watch_scanner
             .reset_and_hydrate(self.store.list_watch_file_states().unwrap_or_default());
         Ok(())
