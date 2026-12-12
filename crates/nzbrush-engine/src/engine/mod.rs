@@ -301,6 +301,8 @@ pub(super) struct DeferredJobWait {
     server_success_epoch: u64,
 }
 
+type PropagationPostDateCache = HashMap<String, (u32, u64, Vec<i64>)>;
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -381,6 +383,9 @@ pub struct NzbEngine {
     /// Serializes watch-folder scans across periodic ticks and manual `watched_now` calls
     /// so concurrent scanners never race on claim/clear_candidate/partial-container progress.
     watch_scan_lock: tokio::sync::Mutex<()>,
+    /// Per-job cached distinct non-deleted file `post_date` values keyed by
+    /// `(retry_count, bytes_total)` so propagation-delay scheduling avoids N+1 `job_files` queries.
+    propagation_post_date_cache: Mutex<PropagationPostDateCache>,
     /// Tracks whether queue was previously non-empty to fire end-of-queue script/notification exactly once
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,

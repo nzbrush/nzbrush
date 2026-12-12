@@ -735,6 +735,7 @@ impl NzbEngine {
             .lock()
             .remove(&(nzo_id.to_string(), file_index));
         self.clean_par2_cache.lock().remove(nzo_id);
+        self.propagation_post_date_cache.lock().remove(nzo_id);
         let dropped_du = {
             let mut guard = self.paused_direct_unpack_cache.lock();
             guard.remove(nzo_id).map(|mut st| {

@@ -1362,6 +1362,7 @@ impl NzbEngine {
             indexer_passwords: Mutex::new(HashMap::new()),
             retry_gate: Mutex::new(HashSet::new()),
             watch_scan_lock: tokio::sync::Mutex::new(()),
+            propagation_post_date_cache: Mutex::new(HashMap::new()),
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
             processed_since_idle: AtomicUsize::new(0),

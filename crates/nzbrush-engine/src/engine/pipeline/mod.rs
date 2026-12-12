@@ -35,16 +35,56 @@ impl Drop for ExpiryDispatchGuard {
 }
 
 impl NzbEngine {
-    fn effective_propagation_post_date(&self, job: &JobRecord, now: i64) -> Result<Option<i64>> {
+    pub(super) fn effective_propagation_post_date(&self, job: &JobRecord, now: i64) -> Option<i64> {
         let max_valid = now.saturating_add(FUTURE_CLOCK_SKEW_TOLERANCE_SECS);
-        let newest_file_date = self
-            .store
-            .get_job_files(&job.nzo_id)?
-            .into_iter()
-            .filter(|f| !f.deleted && f.post_date > 0 && f.post_date <= max_valid)
-            .map(|f| f.post_date)
-            .max();
-        Ok(newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid)))
+        let cached_newest = {
+            let cache = self.propagation_post_date_cache.lock();
+            cache
+                .get(&job.nzo_id)
+                .and_then(|(retry_count, bytes_total, dates)| {
+                    (*retry_count == job.retry_count && *bytes_total == job.bytes_total).then(
+                        || {
+                            dates
+                                .iter()
+                                .copied()
+                                .filter(|&d| d > 0 && d <= max_valid)
+                                .max()
+                        },
+                    )
+                })
+        };
+
+        let newest_file_date = match cached_newest {
+            Some(newest) => newest,
+            None => match self.store.get_job_files(&job.nzo_id) {
+                Ok(files) => {
+                    let mut dates: Vec<i64> = files
+                        .into_iter()
+                        .filter(|f| !f.deleted && f.post_date > 0)
+                        .map(|f| f.post_date)
+                        .collect();
+                    dates.sort_unstable();
+                    dates.dedup();
+                    let newest = dates.iter().copied().filter(|&d| d <= max_valid).max();
+                    self.propagation_post_date_cache.lock().insert(
+                        job.nzo_id.clone(),
+                        (job.retry_count, job.bytes_total, dates),
+                    );
+                    newest
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        error = %e,
+                        "Failed to query job_files for propagation delay; falling back to job post_date"
+                    );
+                    None
+                }
+            },
+        };
+
+        newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid))
     }
 
     async fn pause_for_required_server_failure(
@@ -77,7 +117,7 @@ impl NzbEngine {
 
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
-    fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
+    pub(super) fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
         if self.is_shutdown_requested() {
             return Ok(None);
         }
@@ -89,10 +129,26 @@ impl NzbEngine {
         }
         let jobs = self.store.list_active_jobs()?;
         if jobs.is_empty() {
+            let mut cache = self.propagation_post_date_cache.lock();
+            if !cache.is_empty() {
+                cache.clear();
+            }
             return Ok(None);
         }
 
         let cfg = self.config_snapshot();
+        if cfg.propagation_delay_mins == 0 {
+            let mut cache = self.propagation_post_date_cache.lock();
+            if !cache.is_empty() {
+                cache.clear();
+            }
+        } else {
+            let mut cache = self.propagation_post_date_cache.lock();
+            if !cache.is_empty() {
+                let active_ids: HashSet<&str> = jobs.iter().map(|j| j.nzo_id.as_str()).collect();
+                cache.retain(|id, _| active_ids.contains(id.as_str()));
+            }
+        }
         let global_paused = self.global_paused.load(Ordering::SeqCst);
         let paused_cats = self.paused_categories.lock().clone();
         let active_dl = self.active_download_ids.lock().clone();
@@ -143,7 +199,7 @@ impl NzbEngine {
                 }
                 // Propagation delay check: Force skips propagation delay!
                 if cfg.propagation_delay_mins > 0 {
-                    if let Some(pdate) = self.effective_propagation_post_date(&job, now)? {
+                    if let Some(pdate) = self.effective_propagation_post_date(&job, now) {
                         let age_secs = now.saturating_sub(pdate);
                         if age_secs < (cfg.propagation_delay_mins as i64).saturating_mul(60) {
                             if cfg.top_only && is_top {

@@ -1829,3 +1829,134 @@ async fn supplemental_retry_multifile_reuses_completed_file_without_redownloadin
     );
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn propagation_delay_caches_post_dates_refreshes_on_retry_and_prunes_removed_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = jiff::Timestamp::now().as_second();
+    let make_nzb = |files: &[(&str, i64, &str, usize)]| {
+        let body: String = files
+            .iter()
+            .map(|(fname, date, mid, bytes)| {
+                format!(
+                    "  <file poster=\"test@nzb\" date=\"{date}\" subject=\"test &quot;{fname}&quot; yEnc (1/1)\">\n\
+                     \x20   <groups><group>alt.binaries.test</group></groups>\n\
+                     \x20   <segments><segment bytes=\"{bytes}\" number=\"1\">{mid}</segment></segments>\n\
+                     \x20 </file>\n"
+                )
+            })
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{body}</nzb>"
+        )
+    };
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.propagation_delay_mins = 60;
+    cfg.top_only = false;
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let delayed_xml = make_nzb(&[
+        ("part1.bin", now - 600, "p37-d1@test", 512),
+        ("part2.bin", now - 120, "p37-d2@test", 512),
+    ]);
+    let ready_xml = make_nzb(&[
+        ("ready.bin", now - 7200, "p37-r1@test", 256),
+        ("bogus-future.bin", now + 86_400, "p37-r2@test", 256),
+    ]);
+
+    let delayed_id = engine
+        .add_nzb_bytes(
+            "delayed.nzb",
+            delayed_xml.as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let ready_id = engine
+        .add_nzb_bytes("ready.nzb", ready_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    // 1. First tick populates the cache for both skipped and selected jobs, skipping delayed_id.
+    let picked = engine
+        .select_next_downloadable_job()
+        .unwrap()
+        .expect("ready job should be selected");
+    assert_eq!(picked.nzo_id, ready_id);
+    {
+        let cache = engine.propagation_post_date_cache.lock();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[&delayed_id].0, 0);
+        assert_eq!(cache[&delayed_id].2, vec![now - 600, now - 120]);
+        // Raw positive dates (including future skew) are retained so max_valid tracks live `now`.
+        assert_eq!(cache[&ready_id].2, vec![now - 7200, now + 86_400]);
+    }
+
+    // 2. Subsequent tick reuses cached dates without re-querying SQLite (mutating the in-memory
+    //    entry while keeping matching (retry_count, bytes_total) changes the scheduling decision).
+    {
+        let mut cache = engine.propagation_post_date_cache.lock();
+        cache.get_mut(&delayed_id).unwrap().2 = vec![now - 7200];
+    }
+    let picked_from_cache = engine
+        .select_next_downloadable_job()
+        .unwrap()
+        .expect("cached old post_date should allow delayed_id to be selected");
+    assert_eq!(picked_from_cache.nzo_id, delayed_id);
+
+    // 3. Supplemental retry increments retry_count and adds a newer file -> automatic cache miss
+    //    and refresh from SQLite, deferring delayed_id again.
+    let sup_xml = make_nzb(&[("part3.bin", now - 30, "p37-d3@test", 512)]);
+    assert_eq!(
+        engine
+            .retry_job(&delayed_id, Some(sup_xml.as_bytes()), None)
+            .unwrap()
+            .started(),
+        Some(delayed_id.as_str())
+    );
+    let picked_after_retry = engine
+        .select_next_downloadable_job()
+        .unwrap()
+        .expect("refreshed newer file date should defer delayed_id and select ready_id");
+    assert_eq!(picked_after_retry.nzo_id, ready_id);
+    {
+        let cache = engine.propagation_post_date_cache.lock();
+        assert_eq!(cache[&delayed_id].0, 1);
+        assert_eq!(cache[&delayed_id].2, vec![now - 600, now - 120, now - 30]);
+    }
+
+    // 4. Removing a job prunes its stale key on the next scheduling tick.
+    assert!(engine.delete_job(&delayed_id, false).unwrap());
+    let picked_after_delete = engine
+        .select_next_downloadable_job()
+        .unwrap()
+        .expect("ready_id should still be selected");
+    assert_eq!(picked_after_delete.nzo_id, ready_id);
+    {
+        let cache = engine.propagation_post_date_cache.lock();
+        assert!(!cache.contains_key(&delayed_id));
+        assert!(cache.contains_key(&ready_id));
+    }
+
+    // 5. Disabling propagation delay clears the cache completely.
+    engine.config.lock().propagation_delay_mins = 0;
+    let _ = engine.select_next_downloadable_job().unwrap();
+    assert!(engine.propagation_post_date_cache.lock().is_empty());
+
+    // 6. Emptying the queue while propagation delay is enabled also clears the cache.
+    engine.config.lock().propagation_delay_mins = 60;
+    let _ = engine.select_next_downloadable_job().unwrap();
+    assert!(engine
+        .propagation_post_date_cache
+        .lock()
+        .contains_key(&ready_id));
+    assert!(engine.delete_job(&ready_id, false).unwrap());
+    assert!(engine.select_next_downloadable_job().unwrap().is_none());
+    assert!(engine.propagation_post_date_cache.lock().is_empty());
+}
