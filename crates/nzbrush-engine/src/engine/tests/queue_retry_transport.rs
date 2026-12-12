@@ -63,7 +63,9 @@ async fn spawn_mock_nntp_server(
                     let trimmed = line.trim();
                     let upper = trimmed.to_ascii_uppercase();
                     if upper.starts_with("CAPABILITIES") {
-                        let _ = wr.write_all(b"101 Capability list:\r\nVERSION 2\r\n.\r\n").await;
+                        let _ = wr
+                            .write_all(b"101 Capability list:\r\nVERSION 2\r\n.\r\n")
+                            .await;
                     } else if upper.starts_with("MODE READER") {
                         let _ = wr.write_all(b"200 Reader mode\r\n").await;
                     } else if upper.starts_with("GROUP ") {
@@ -236,7 +238,11 @@ async fn terminal_transport_error_on_par2_multifile_job_fails_without_fake_pool_
 
     let engine = NzbEngine::new(cfg).unwrap();
     let add = engine
-        .add_nzb_bytes("par2_transport.nzb", xml.as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "par2_transport.nzb",
+            xml.as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap();
     let nzo_id = &add.nzo_ids[0];
@@ -270,9 +276,14 @@ async fn par2_finalize_io_flush_error_interrupts_without_zero_extending_corrupt_
     let payload = vec![0x5Au8; 4096];
     let data_path = src_dir.join("movie.mp4");
     std::fs::write(&data_path, &payload).unwrap();
-    let par2_paths =
-        create_par2_set(std::slice::from_ref(&data_path), &src_dir, "movie", 1024, &[(0, 2)])
-            .unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&data_path),
+        &src_dir,
+        "movie",
+        1024,
+        &[(0, 2)],
+    )
+    .unwrap();
 
     let mut articles = HashMap::new();
     let mut xml = String::from(
@@ -327,7 +338,11 @@ async fn par2_finalize_io_flush_error_interrupts_without_zero_extending_corrupt_
     assert!(paused_job.paused);
     // Unflushed segments must NOT have been committed as Verified in SQLite
     for f in engine.store.get_job_files(nzo_id).unwrap() {
-        for seg in engine.store.get_file_segments(nzo_id, f.file_index).unwrap() {
+        for seg in engine
+            .store
+            .get_file_segments(nzo_id, f.file_index)
+            .unwrap()
+        {
             assert_ne!(
                 seg.state,
                 SegmentState::Verified,
@@ -374,18 +389,28 @@ async fn par2_fetch_propagates_disk_full_and_counts_distinct_verified_exponents(
     let idx_par2 = par2_paths
         .iter()
         .find(|p| {
-            !nzbrush_core::par2::is_par2_recovery_filename(
-                p.file_name().unwrap().to_str().unwrap(),
-            )
+            !nzbrush_core::par2::is_par2_recovery_filename(p.file_name().unwrap().to_str().unwrap())
         })
         .unwrap();
     let vol_1: &PathBuf = par2_paths
         .iter()
-        .find(|p| p.file_name().unwrap().to_str().unwrap().contains("vol00+01"))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("vol00+01")
+        })
         .unwrap();
     let vol_2: &PathBuf = par2_paths
         .iter()
-        .find(|p| p.file_name().unwrap().to_str().unwrap().contains("vol01+02"))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("vol01+02")
+        })
         .unwrap();
 
     let mut articles = HashMap::new();
@@ -486,7 +511,11 @@ async fn par2_fetch_propagates_disk_full_and_counts_distinct_verified_exponents(
     engine.run_until_idle().await.unwrap();
 
     let hist = engine.get_history_item(nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed", "fail_message={}", hist.fail_message);
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
     let storage_path = Path::new(&hist.storage);
     let repaired_path = if storage_path.is_file() {
         storage_path.to_path_buf()
@@ -609,7 +638,9 @@ async fn retry_state_machine_live_edits_placeholder_recovery_and_rss_dup_ignore(
             },
         )
         .unwrap();
-    assert!(engine.change_job_priority(&nzo_id, Priority::Force).unwrap());
+    assert!(engine
+        .change_job_priority(&nzo_id, Priority::Force)
+        .unwrap());
     let forced_pp = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(forced_pp.status, JobStatus::Verifying);
     assert!(!forced_pp.paused);
@@ -1133,4 +1164,318 @@ async fn force_category_unpauses_sqlite_state_and_sync_retry_gate_does_not_block
     let async_out = async_retry_task.await.unwrap().unwrap();
     assert_eq!(async_out, RetryOutcome::Started(id_a.clone()));
     assert!(!engine.retry_gate.lock().contains(&id_a));
+}
+
+fn build_multipart_file_nzb(
+    filename: &str,
+    date: i64,
+    parts: &[(&str, &[u8])],
+    skip_articles: &[usize],
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    let total_size: u64 = parts.iter().map(|(_, p)| p.len() as u64).sum();
+    let mut full_data = Vec::with_capacity(total_size as usize);
+    for (_, p) in parts {
+        full_data.extend_from_slice(p);
+    }
+    let full_crc = crc32fast::hash(&full_data);
+    let total_parts = parts.len() as u32;
+
+    let mut seg_xml = String::new();
+    let mut begin = 1u64;
+    for (idx, (mid, chunk)) in parts.iter().enumerate() {
+        let part_num = (idx + 1) as u32;
+        let end = begin + chunk.len() as u64 - 1;
+        let file_crc = (part_num == total_parts).then_some(full_crc);
+        let yenc = encode_yenc(
+            chunk,
+            filename,
+            128,
+            Some((part_num, total_parts, begin, end, total_size, file_crc)),
+        );
+        seg_xml.push_str(&format!(
+            "      <segment bytes=\"{}\" number=\"{part_num}\">{mid}</segment>\n",
+            yenc.len()
+        ));
+        if !skip_articles.contains(&idx) {
+            articles.insert(format!("<{mid}>"), yenc);
+        }
+        begin = end + 1;
+    }
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+           <file poster=\"t@test\" date=\"{date}\" subject=\"&quot;{filename}&quot; yEnc (1/{total_parts})\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments>\n{seg_xml}    </segments>\n\
+           </file>\n\
+         </nzb>"
+    )
+}
+
+#[tokio::test]
+async fn supplemental_retry_replaces_incompatible_source_without_mixing_bytes() {
+    // P1-01 Scenario A: original NZB (3 segments of 0x44, seg 2 returns 430) fails;
+    // retry with supplemental NZB (same filename `payload.bin`, 3 segments of 0x33,
+    // different Message-IDs, no PAR2) -> completes and final bytes on disk are all 0x33
+    // (NOT mixed `[0x44, 0x33, 0x44]`).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+
+    let orig_a = vec![0x44u8; 128];
+    let orig_b = vec![0x44u8; 128];
+    let orig_c = vec![0x44u8; 128];
+    let orig_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 600,
+        &[
+            ("orig-1@p101a.test", &orig_a),
+            ("orig-2@p101a.test", &orig_b),
+            ("orig-3@p101a.test", &orig_c),
+        ],
+        &[1], // seg 2 returns 430
+        &mut articles,
+    );
+
+    let sup_a = vec![0x33u8; 128];
+    let sup_b = vec![0x33u8; 128];
+    let sup_c = vec![0x33u8; 128];
+    let sup_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 120,
+        &[
+            ("sup-1@p101a.test", &sup_a),
+            ("sup-2@p101a.test", &sup_b),
+            ("sup-3@p101a.test", &sup_c),
+        ],
+        &[],
+        &mut articles,
+    );
+
+    let (port, srv_handle) = spawn_mock_nntp_server(Arc::new(articles)).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes("p101a.nzb", orig_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("initial failing attempt should finish")
+        .unwrap();
+
+    let failed = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(failed.status, "Failed");
+
+    let new_id = engine
+        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+        .unwrap()
+        .started()
+        .expect("retry must start")
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("retried attempt should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
+    let storage_path = PathBuf::from(&hist.storage);
+    let final_path = if storage_path.is_file() {
+        storage_path
+    } else {
+        storage_path.join("payload.bin")
+    };
+    let got = std::fs::read(&final_path).unwrap();
+    assert_eq!(got, vec![0x33u8; 384]);
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn supplemental_retry_replaces_resegmented_file_without_overlap_conflict() {
+    // P1-01 Scenario B: original NZB (3x128, seg 2 returns 430) fails; retry with
+    // re-segmented supplemental NZB (2x192, different Message-IDs) -> completes cleanly
+    // with exact 384 bytes (no `Conflicting overlapping segment` error).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+
+    let orig_seg = vec![0x55u8; 128];
+    let orig_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 600,
+        &[
+            ("orig3-1@p101b.test", &orig_seg),
+            ("orig3-2@p101b.test", &orig_seg),
+            ("orig3-3@p101b.test", &orig_seg),
+        ],
+        &[1], // seg 2 returns 430
+        &mut articles,
+    );
+
+    let sup_p1: Vec<u8> = (0u8..192).collect();
+    let sup_p2: Vec<u8> = (0u8..192).map(|b| b.wrapping_add(192)).collect();
+    let mut expected = sup_p1.clone();
+    expected.extend_from_slice(&sup_p2);
+
+    let sup_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 120,
+        &[
+            ("sup2-1@p101b.test", &sup_p1),
+            ("sup2-2@p101b.test", &sup_p2),
+        ],
+        &[],
+        &mut articles,
+    );
+
+    let (port, srv_handle) = spawn_mock_nntp_server(Arc::new(articles)).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes("p101b.nzb", orig_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("initial failing attempt should finish")
+        .unwrap();
+
+    let failed = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(failed.status, "Failed");
+
+    let new_id = engine
+        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+        .unwrap()
+        .started()
+        .expect("retry must start")
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("retried re-segmented attempt should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
+    let storage_path = PathBuf::from(&hist.storage);
+    let final_path = if storage_path.is_file() {
+        storage_path
+    } else {
+        storage_path.join("payload.bin")
+    };
+    let got = std::fs::read(&final_path).unwrap();
+    assert_eq!(got, expected);
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn supplemental_retry_refreshes_post_date_for_retention_filter() {
+    // P2-04: primary provider has `retention_days = 180` and hosts the fresh supplemental
+    // article; backup provider has `retention_days = 3000` and has neither article (so the
+    // pool does NOT trigger the 0-matching-servers bogus-date fallback). Original NZB posted
+    // 400 days ago fails; retry with supplemental NZB posted 2 minutes ago (same filename,
+    // different Message-IDs) must refresh `post_date` so the 180-day primary is eligible and
+    // completes cleanly.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut short_ret_articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+    let fresh_date = now - 120;
+
+    let orig_data = vec![0x77u8; 128];
+    let orig_xml = build_multipart_file_nzb(
+        "payload.bin",
+        now - 400 * 86_400,
+        &[("old-1@p204.test", &orig_data)],
+        &[0], // missing on servers -> initial attempt fails
+        &mut short_ret_articles,
+    );
+
+    let fresh_data = vec![0x88u8; 256];
+    let sup_xml = build_multipart_file_nzb(
+        "payload.bin",
+        fresh_date,
+        &[("fresh-1@p204.test", &fresh_data)],
+        &[],
+        &mut short_ret_articles,
+    );
+
+    let (short_port, short_srv_handle) = spawn_mock_nntp_server(Arc::new(short_ret_articles)).await;
+    let (long_port, long_srv_handle) = spawn_mock_nntp_server(Arc::new(HashMap::new())).await;
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    let mut short_srv = make_sim_server("short_ret", short_port, 0, 2);
+    short_srv.retention_days = 180;
+    let mut long_srv = make_sim_server("long_ret", long_port, 1, 2);
+    long_srv.retention_days = 3000;
+    cfg.servers = vec![short_srv, long_srv];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes("p204.nzb", orig_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("initial old-post attempt should finish")
+        .unwrap();
+
+    let failed = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(failed.status, "Failed");
+
+    let new_id = engine
+        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+        .unwrap()
+        .started()
+        .expect("retry must start")
+        .to_string();
+
+    let updated_files = engine.store.get_job_files(&new_id).unwrap();
+    assert_eq!(updated_files[0].post_date, fresh_date);
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("retried fresh-post attempt should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "fail_message={}",
+        hist.fail_message
+    );
+    let storage_path = PathBuf::from(&hist.storage);
+    let final_path = if storage_path.is_file() {
+        storage_path
+    } else {
+        storage_path.join("payload.bin")
+    };
+    let got = std::fs::read(&final_path).unwrap();
+    assert_eq!(got, fresh_data);
+    short_srv_handle.abort();
+    long_srv_handle.abort();
 }

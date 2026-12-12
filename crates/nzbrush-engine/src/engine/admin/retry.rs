@@ -267,6 +267,41 @@ impl NzbEngine {
         Ok(false)
     }
 
+    fn cleanup_replaced_retry_files(
+        &self,
+        work_dir: &Path,
+        nzo_id: &str,
+        replaced_filenames: &[String],
+    ) {
+        if replaced_filenames.is_empty() {
+            return;
+        }
+        for fname in replaced_filenames {
+            let path = work_dir.join(fname);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        filename = %sanitize_log_filename(fname),
+                        error = %e,
+                        "Failed to remove replaced partial file during retry"
+                    );
+                }
+            }
+        }
+        // Clear any cached Direct Unpack session and remove stale `_UNPACK_<id>` staging
+        // so Direct Unpack never reuses data extracted from a replaced volume.
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(nzo_id);
+        drop(dropped_du);
+        let staging = work_dir.join(format!("_UNPACK_{nzo_id}"));
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+
     fn retry_failed_job(
         &self,
         job: &JobRecord,
@@ -334,7 +369,9 @@ impl NzbEngine {
         }
         match parsed {
             Some((doc, fallback_pw)) => {
-                self.store.merge_retry_nzb(&new_id, &doc)?;
+                let (_added, replaced_filenames) =
+                    self.store.merge_retry_nzb_detailed(&new_id, &doc)?;
+                self.cleanup_replaced_retry_files(&job.work_dir, &new_id, &replaced_filenames);
                 if let Some(pw) = new_password {
                     self.change_job_options(&new_id, None, None, None, Some(pw))?;
                 } else if let Some(fb) = fallback_pw {
@@ -441,19 +478,19 @@ impl NzbEngine {
 
         if let Some((sup_fname, raw)) = supplemental_nzb {
             let (doc, fallback_pw) = self.parse_supplemental_nzb(nzo_id, sup_fname, raw)?;
-            let existing_has_pw = self
-                .store
-                .get_job(nzo_id)?
-                .and_then(|j| j.password)
+            let existing_job = self.store.get_job(nzo_id)?;
+            let existing_has_pw = existing_job
+                .as_ref()
+                .and_then(|j| j.password.as_deref())
                 .is_some_and(|p| !p.is_empty());
             let effective_pw = new_password
                 .as_deref()
                 .or_else(|| (!existing_has_pw).then_some(fallback_pw.as_deref()).flatten());
-            match self
+            let replaced_filenames = match self
                 .store
-                .merge_retry_nzb_in_place_tx(nzo_id, &doc, effective_pw)?
+                .merge_retry_nzb_in_place_detailed_tx(nzo_id, &doc, effective_pw)?
             {
-                Ok(_) => {}
+                Ok((_added, replaced)) => replaced,
                 Err(reason) => {
                     tracing::warn!(
                         component = "admin",
@@ -463,6 +500,9 @@ impl NzbEngine {
                     );
                     return Ok(RetryOutcome::Refused(reason));
                 }
+            };
+            if let Some(work_dir) = existing_job.as_ref().map(|j| j.work_dir.as_path()) {
+                self.cleanup_replaced_retry_files(work_dir, nzo_id, &replaced_filenames);
             }
         } else {
             match self

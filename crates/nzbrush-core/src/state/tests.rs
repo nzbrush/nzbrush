@@ -880,7 +880,10 @@ fn queue_repair_resets_unpaused_postproc_job_when_work_dir_missing_or_empty() {
     std::fs::create_dir_all(&wd_internal_only).unwrap();
     std::fs::write(wd_internal_only.join("__nzbrush_job.nzb"), xml).unwrap();
     store
-        .insert_job(&make_job("internal_only", wd_internal_only), &parsed.document)
+        .insert_job(
+            &make_job("internal_only", wd_internal_only),
+            &parsed.document,
+        )
         .unwrap();
 
     // 3. Intact work_dir with payload file -> resumes in Verifying
@@ -1065,4 +1068,484 @@ fn state_store_priority_category_guards_resume_progress_and_checkpoint_clears() 
     let still_pp = store.get_job(&pp_job.nzo_id).unwrap().unwrap();
     assert_eq!(still_pp.status, JobStatus::Verifying);
     assert!(!still_pp.paused);
+}
+
+#[test]
+fn merge_retry_nzb_replaces_incompatible_incomplete_file_and_refreshes_metadata() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let orig_nzb = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![crate::nzb::NzbFile {
+            poster: "old@example.com".into(),
+            date: 1_600_000_000,
+            subject: "\"data.bin\" old yEnc (1/3)".into(),
+            filename: "data.bin".into(),
+            groups: vec!["alt.binaries.old".into()],
+            segments: vec![
+                crate::nzb::NzbSegment {
+                    number: 1,
+                    bytes: 128,
+                    message_id: "orig-1@ex".into(),
+                },
+                crate::nzb::NzbSegment {
+                    number: 2,
+                    bytes: 128,
+                    message_id: "orig-2@ex".into(),
+                },
+                crate::nzb::NzbSegment {
+                    number: 3,
+                    bytes: 128,
+                    message_id: "orig-3@ex".into(),
+                },
+            ],
+        }],
+        content_hash: "h_orig".into(),
+    };
+
+    let job = JobRecord {
+        nzo_id: "nzo_p1_01_replace".into(),
+        name: "ReplaceTest".into(),
+        source: JobSource {
+            kind: "upload".into(),
+            origin: "orig.nzb".into(),
+            original_filename: Some("orig.nzb".into()),
+        },
+        category: "*".into(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Unpack,
+        script: String::new(),
+        password: None,
+        status: JobStatus::Failed,
+        paused: false,
+        fail_message: "Missing segment 2".into(),
+        recovered_incomplete: false,
+        recovered_files: 0,
+        recovered_segments: 0,
+        warnings: Vec::new(),
+        content_hash: "h_orig".into(),
+        failure_url: None,
+        work_dir: dir.path().join("work_replace"),
+        final_dir: None,
+        queue_order: 1,
+        created_at: 1_600_000_100,
+        completed_at: Some(1_600_000_200),
+        bytes_total: 384,
+        bytes_downloaded: 240,
+        post_date: Some(1_600_000_000),
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    };
+    store.insert_job(&job, &orig_nzb).unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 1, 0, 120, 0x1111_1111)
+        .unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 3, 240, 120, 0x3333_3333)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 0, Some(360), Some(0xdead_beef), false)
+        .unwrap();
+    store
+        .update_job_file_crc_flags(&job.nzo_id, 0, true, true)
+        .unwrap();
+    store
+        .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+        .unwrap();
+    store
+        .save_clean_restart_state(
+            &job.nzo_id,
+            &[CleanRestartFileRecord {
+                file_index: 0,
+                filename: "data.bin".into(),
+                completed: false,
+                file_len: 360,
+                mtime_sec: Some(1),
+                mtime_nsec: Some(0),
+                ctime_sec: Some(1),
+                ctime_nsec: Some(0),
+                dev: Some(1),
+                ino: Some(1),
+                verified_segment_count: 2,
+                total_size: Some(360),
+                declared_crc32: Some(0xdead_beef),
+                ranges: vec![(0, 120), (240, 360)],
+            }],
+            None,
+        )
+        .unwrap();
+
+    // Supplemental NZB with same filename `data.bin`, 3 segments, ZERO overlapping Message-IDs.
+    let sup_nzb = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![crate::nzb::NzbFile {
+            poster: "new@example.com".into(),
+            date: 1_750_000_000,
+            subject: "\"data.bin\" new yEnc (1/3)".into(),
+            filename: "data.bin".into(),
+            groups: vec!["alt.binaries.new".into()],
+            segments: vec![
+                crate::nzb::NzbSegment {
+                    number: 1,
+                    bytes: 150,
+                    message_id: "rep-1@ex".into(),
+                },
+                crate::nzb::NzbSegment {
+                    number: 2,
+                    bytes: 150,
+                    message_id: "rep-2@ex".into(),
+                },
+                crate::nzb::NzbSegment {
+                    number: 3,
+                    bytes: 150,
+                    message_id: "rep-3@ex".into(),
+                },
+            ],
+        }],
+        content_hash: "h_sup".into(),
+    };
+
+    let (added, replaced) = store
+        .merge_retry_nzb_detailed(&job.nzo_id, &sup_nzb)
+        .unwrap();
+    assert_eq!(added, 3);
+    assert_eq!(replaced, vec!["data.bin".to_string()]);
+
+    let segs = store.get_file_segments(&job.nzo_id, 0).unwrap();
+    assert_eq!(segs.len(), 3);
+    let mids: Vec<&str> = segs.iter().map(|s| s.message_id.as_str()).collect();
+    assert_eq!(mids, vec!["rep-1@ex", "rep-2@ex", "rep-3@ex"]);
+    assert!(segs
+        .iter()
+        .all(|s| s.state == SegmentState::Pending && s.attempts == 0 && s.declared_bytes == 150));
+    assert!(segs
+        .iter()
+        .all(|s| s.offset.is_none() && s.decoded_len.is_none() && s.crc32.is_none()));
+
+    let files = store.get_job_files(&job.nzo_id).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "data.bin");
+    assert_eq!(files[0].post_date, 1_750_000_000);
+    assert_eq!(files[0].poster, "new@example.com");
+    assert_eq!(files[0].subject, "\"data.bin\" new yEnc (1/3)");
+    assert_eq!(files[0].groups, vec!["alt.binaries.new".to_string()]);
+    assert_eq!(files[0].declared_bytes, 450);
+    assert_eq!(files[0].actual_total_size, None);
+    assert_eq!(files[0].declared_crc32, None);
+    assert!(!files[0].completed);
+    assert!(store
+        .get_job_file_crc_flags(&job.nzo_id)
+        .unwrap()
+        .is_empty());
+
+    let updated_job = store.get_job(&job.nzo_id).unwrap().unwrap();
+    assert_eq!(updated_job.bytes_total, 450);
+    assert_eq!(updated_job.bytes_downloaded, 0);
+    assert_eq!(updated_job.post_date, Some(1_750_000_000));
+    assert!(store
+        .take_clean_restart_state(&job.nzo_id)
+        .unwrap()
+        .0
+        .is_empty());
+}
+
+#[test]
+fn merge_retry_nzb_replaces_resegmented_file_cleanly() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let make_doc = |filename: &str, segs: &[(&str, u32, u64)], date: i64| crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![crate::nzb::NzbFile {
+            poster: "p@ex".into(),
+            date,
+            subject: format!("\"{filename}\" yEnc (1/{})", segs.len()),
+            filename: filename.into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: segs
+                .iter()
+                .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
+                    number,
+                    bytes,
+                    message_id: mid.into(),
+                })
+                .collect(),
+        }],
+        content_hash: format!("h_{filename}_{}", segs.len()),
+    };
+
+    for (nzo_id, new_segs, expected_count) in [
+        (
+            "nzo_reseg_3_to_2",
+            vec![("two-1@ex", 1, 192), ("two-2@ex", 2, 192)],
+            2usize,
+        ),
+        (
+            "nzo_reseg_3_to_4",
+            vec![
+                ("four-1@ex", 1, 96),
+                ("four-2@ex", 2, 96),
+                ("four-3@ex", 3, 96),
+                ("four-4@ex", 4, 96),
+            ],
+            4usize,
+        ),
+    ] {
+        let orig = make_doc(
+            "data.bin",
+            &[
+                ("orig-1@ex", 1, 128),
+                ("orig-2@ex", 2, 128),
+                ("orig-3@ex", 3, 128),
+            ],
+            1_650_000_000,
+        );
+        let job = JobRecord {
+            nzo_id: nzo_id.into(),
+            name: nzo_id.into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: "orig.nzb".into(),
+                original_filename: Some("orig.nzb".into()),
+            },
+            category: "*".into(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::Unpack,
+            script: String::new(),
+            password: None,
+            status: JobStatus::Failed,
+            paused: false,
+            fail_message: "Missing segment".into(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: orig.content_hash.clone(),
+            failure_url: None,
+            work_dir: dir.path().join(nzo_id),
+            final_dir: None,
+            queue_order: 1,
+            created_at: 1_650_000_000,
+            completed_at: None,
+            bytes_total: 384,
+            bytes_downloaded: 256,
+            post_date: Some(1_650_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        store.insert_job(&job, &orig).unwrap();
+        store
+            .mark_segment_verified(nzo_id, 0, 1, 0, 128, 1)
+            .unwrap();
+        store
+            .mark_segment_verified(nzo_id, 0, 3, 256, 128, 3)
+            .unwrap();
+        store
+            .update_job_file_meta(nzo_id, 0, Some(384), None, false)
+            .unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+
+        let sup = make_doc("data.bin", &new_segs, 1_750_000_000);
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, expected_count);
+        assert_eq!(replaced, vec!["data.bin".to_string()]);
+
+        let segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(segs.len(), expected_count);
+        assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
+        let j = store.get_job(nzo_id).unwrap().unwrap();
+        assert_eq!(j.bytes_total, 384);
+        assert_eq!(j.bytes_downloaded, 0);
+    }
+}
+
+#[test]
+fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    let orig = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            crate::nzb::NzbFile {
+                poster: "p@ex".into(),
+                date: 1_600_000_000,
+                subject: "\"same.bin\" yEnc (1/3)".into(),
+                filename: "same.bin".into(),
+                groups: vec!["alt.binaries.a".into()],
+                segments: vec![
+                    crate::nzb::NzbSegment {
+                        number: 1,
+                        bytes: 128,
+                        message_id: "s1@ex".into(),
+                    },
+                    crate::nzb::NzbSegment {
+                        number: 2,
+                        bytes: 128,
+                        message_id: "s2@ex".into(),
+                    },
+                    crate::nzb::NzbSegment {
+                        number: 3,
+                        bytes: 128,
+                        message_id: "s3@ex".into(),
+                    },
+                ],
+            },
+            crate::nzb::NzbFile {
+                poster: "p@ex".into(),
+                date: 1_700_000_000,
+                subject: "\"done.bin\" yEnc (1/1)".into(),
+                filename: "done.bin".into(),
+                groups: vec!["alt.binaries.a".into()],
+                segments: vec![crate::nzb::NzbSegment {
+                    number: 1,
+                    bytes: 100,
+                    message_id: "d1@ex".into(),
+                }],
+            },
+        ],
+        content_hash: "h_same_orig".into(),
+    };
+
+    let job = JobRecord {
+        nzo_id: "nzo_same_src".into(),
+        name: "SameSource".into(),
+        source: JobSource {
+            kind: "upload".into(),
+            origin: "same.nzb".into(),
+            original_filename: Some("same.nzb".into()),
+        },
+        category: "*".into(),
+        priority: Priority::Normal,
+        pp_level: PostProcessLevel::Unpack,
+        script: String::new(),
+        password: None,
+        status: JobStatus::Failed,
+        paused: false,
+        fail_message: "Missing seg 2".into(),
+        recovered_incomplete: false,
+        recovered_files: 0,
+        recovered_segments: 0,
+        warnings: Vec::new(),
+        content_hash: "h_same_orig".into(),
+        failure_url: None,
+        work_dir: dir.path().join("work_same"),
+        final_dir: None,
+        queue_order: 1,
+        created_at: 1_600_000_000,
+        completed_at: None,
+        bytes_total: 484,
+        bytes_downloaded: 340,
+        post_date: Some(1_600_000_000),
+        retry_count: 0,
+        pre_check_done: false,
+        duplicate_of: None,
+        published: false,
+        stage_log: Vec::new(),
+    };
+    store.insert_job(&job, &orig).unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 1, 0, 120, 1)
+        .unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 0, 3, 240, 120, 3)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 0, Some(360), None, false)
+        .unwrap();
+    store
+        .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 2)])
+        .unwrap();
+    store
+        .mark_segment_verified(&job.nzo_id, 1, 1, 0, 100, 9)
+        .unwrap();
+    store
+        .update_job_file_meta(&job.nzo_id, 1, Some(100), None, true)
+        .unwrap();
+
+    // Supplemental NZB:
+    // - `same.bin`: shares verified `<s1@ex>` & `s3@ex`, replaces missing seg 2 with `s2-fill@ex`,
+    //   and provides a newer `post_date` + additional group.
+    // - `done.bin`: unrelated Message-ID against already-complete verified `done.bin` -> Case 1
+    //   allocates `done.1.bin` without touching `done.bin`.
+    let sup = crate::nzb::NzbDocument {
+        meta: Default::default(),
+        files: vec![
+            crate::nzb::NzbFile {
+                poster: "p@ex".into(),
+                date: 1_760_000_000,
+                subject: "\"same.bin\" yEnc (1/3)".into(),
+                filename: "same.bin".into(),
+                groups: vec!["alt.binaries.a".into(), "alt.binaries.b".into()],
+                segments: vec![
+                    crate::nzb::NzbSegment {
+                        number: 1,
+                        bytes: 128,
+                        message_id: "<s1@ex>".into(),
+                    },
+                    crate::nzb::NzbSegment {
+                        number: 2,
+                        bytes: 128,
+                        message_id: "s2-fill@ex".into(),
+                    },
+                    crate::nzb::NzbSegment {
+                        number: 3,
+                        bytes: 128,
+                        message_id: "s3@ex".into(),
+                    },
+                ],
+            },
+            crate::nzb::NzbFile {
+                poster: "p@ex".into(),
+                date: 1_760_000_000,
+                subject: "\"done.bin\" yEnc (1/1)".into(),
+                filename: "done.bin".into(),
+                groups: vec!["alt.binaries.a".into()],
+                segments: vec![crate::nzb::NzbSegment {
+                    number: 1,
+                    bytes: 200,
+                    message_id: "d-other@ex".into(),
+                }],
+            },
+        ],
+        content_hash: "h_same_sup".into(),
+    };
+
+    let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
+    assert_eq!(added, 2); // seg 2 of same.bin + seg 1 of done.1.bin
+    assert!(replaced.is_empty());
+
+    let same_segs = store.get_file_segments(&job.nzo_id, 0).unwrap();
+    assert_eq!(same_segs[0].state, SegmentState::Verified);
+    assert_eq!(same_segs[0].message_id, "s1@ex");
+    assert_eq!(same_segs[1].state, SegmentState::Pending);
+    assert_eq!(same_segs[1].message_id, "s2-fill@ex");
+    assert_eq!(same_segs[1].attempts, 0);
+    assert_eq!(same_segs[2].state, SegmentState::Verified);
+    assert_eq!(same_segs[2].message_id, "s3@ex");
+
+    let files = store.get_job_files(&job.nzo_id).unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].filename, "same.bin");
+    assert_eq!(files[0].post_date, 1_760_000_000);
+    assert_eq!(
+        files[0].groups,
+        vec!["alt.binaries.a".to_string(), "alt.binaries.b".to_string()]
+    );
+    assert_eq!(files[1].filename, "done.bin");
+    assert!(files[1].completed);
+    assert_eq!(files[2].filename, "done.1.bin");
+
+    let updated_job = store.get_job(&job.nzo_id).unwrap().unwrap();
+    assert_eq!(updated_job.bytes_downloaded, 340); // 120 + 120 + 100
+    assert_eq!(updated_job.post_date, Some(1_700_000_000)); // min(1_760_000_000, 1_700_000_000)
 }
