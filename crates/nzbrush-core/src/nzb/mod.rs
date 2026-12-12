@@ -781,13 +781,27 @@ fn normalize_meta_password(text: &str) -> Option<String> {
 /// Quickly extract `<meta type="password">` from an NZB XML document's `<head>`
 /// without parsing `<file>` or `<segment>` entries.
 pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
+    extract_nzb_meta_passwords(nzb_xml).into_iter().next()
+}
+
+/// Quickly extract `<meta type="password">` followed by any supplemental
+/// `<meta type="retry_password">` / `<meta type="retry_password_*">` values from an NZB XML
+/// document's `<head>`, preserving primary-first order and deduplicating exact matches.
+pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(nzb_xml);
     reader.config_mut().trim_text(false);
     reader.config_mut().check_end_names = false;
 
-    let mut in_password_meta = false;
+    enum MetaPwKind {
+        None,
+        Primary,
+        Retry,
+    }
+
+    let mut kind = MetaPwKind::None;
     let mut text_buf = String::new();
-    let mut found: Option<String> = None;
+    let mut primary: Option<String> = None;
+    let mut extras: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -797,11 +811,21 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
                     break;
                 }
                 if local.as_ref().eq_ignore_ascii_case(b"meta") {
-                    let is_pw = e.attributes().flatten().any(|attr| {
-                        attr.key.as_ref().eq_ignore_ascii_case(b"type")
-                            && decode_attr_value_tolerant(&attr).eq_ignore_ascii_case("password")
-                    });
-                    in_password_meta = is_pw;
+                    kind = MetaPwKind::None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
+                            let val = decode_attr_value_tolerant(&attr);
+                            if val.eq_ignore_ascii_case("password") {
+                                kind = MetaPwKind::Primary;
+                                break;
+                            } else if val.eq_ignore_ascii_case("retry_password")
+                                || val.to_ascii_lowercase().starts_with("retry_password_")
+                            {
+                                kind = MetaPwKind::Retry;
+                                break;
+                            }
+                        }
+                    }
                     text_buf.clear();
                 }
             }
@@ -810,25 +834,33 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
                     break;
                 }
             }
-            Ok(Event::Text(e)) if in_password_meta => {
+            Ok(Event::Text(e)) if !matches!(kind, MetaPwKind::None) => {
                 let s = e.unescape().map(|v| v.into_owned()).unwrap_or_else(|_| {
                     unescape_xml_entities_tolerant(&String::from_utf8_lossy(e.as_ref()))
                 });
                 text_buf.push_str(&s);
             }
-            Ok(Event::CData(e)) if in_password_meta => {
+            Ok(Event::CData(e)) if !matches!(kind, MetaPwKind::None) => {
                 text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 if local.as_ref().eq_ignore_ascii_case(b"meta") {
-                    if in_password_meta {
-                        if let Some(pw) = normalize_meta_password(&text_buf) {
-                            found = Some(pw);
+                    match kind {
+                        MetaPwKind::Primary => {
+                            if let Some(pw) = normalize_meta_password(&text_buf) {
+                                primary = Some(pw);
+                            }
                         }
-                        in_password_meta = false;
-                        text_buf.clear();
+                        MetaPwKind::Retry => {
+                            if let Some(pw) = normalize_meta_password(&text_buf) {
+                                extras.push(pw);
+                            }
+                        }
+                        MetaPwKind::None => {}
                     }
+                    kind = MetaPwKind::None;
+                    text_buf.clear();
                 } else if local.as_ref().eq_ignore_ascii_case(b"head") {
                     break;
                 }
@@ -838,7 +870,16 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
         }
     }
 
-    found
+    let mut out = Vec::new();
+    if let Some(pw) = primary {
+        out.push(pw);
+    }
+    for pw in extras {
+        if !out.contains(&pw) {
+            out.push(pw);
+        }
+    }
+    out
 }
 
 /// Extract password from `name{{password}}` syntax.

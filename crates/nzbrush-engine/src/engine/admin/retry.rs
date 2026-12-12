@@ -431,10 +431,10 @@ impl NzbEngine {
                         doc.meta.password = Some(fb.clone());
                     }
                 }
-                let (_added, replaced_filenames) =
+                let (added, replaced_filenames) =
                     self.store.merge_retry_nzb_detailed(&new_id, &doc)?;
                 self.cleanup_replaced_retry_files(&job.work_dir, &new_id, &replaced_filenames);
-                if !replaced_filenames.is_empty() {
+                if !replaced_filenames.is_empty() || added > 0 {
                     self.sync_retry_nzb_and_indexer_password(&job.work_dir, &new_id)?;
                 }
                 if let Some(pw) = new_password {
@@ -552,12 +552,12 @@ impl NzbEngine {
                 }
             }
             let existing_job = self.store.get_job(nzo_id)?;
-            let replaced_filenames = match self.store.merge_retry_nzb_in_place_detailed_tx(
+            let (added, replaced_filenames) = match self.store.merge_retry_nzb_in_place_detailed_tx(
                 nzo_id,
                 &doc,
                 new_password.as_deref(),
             )? {
-                Ok((_added, replaced)) => replaced,
+                Ok(outcome) => outcome,
                 Err(reason) => {
                     tracing::warn!(
                         component = "admin",
@@ -570,7 +570,7 @@ impl NzbEngine {
             };
             if let Some(work_dir) = existing_job.as_ref().map(|j| j.work_dir.as_path()) {
                 self.cleanup_replaced_retry_files(work_dir, nzo_id, &replaced_filenames);
-                if !replaced_filenames.is_empty() {
+                if !replaced_filenames.is_empty() || added > 0 {
                     self.sync_retry_nzb_and_indexer_password(work_dir, nzo_id)?;
                 }
             }

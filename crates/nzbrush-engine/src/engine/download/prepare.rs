@@ -227,14 +227,20 @@ impl NzbEngine {
                         .ok()
                         .flatten()
                 });
-            let nzb_meta_pw = crate::postproc::load_job_nzb_meta_password(&self.store, job);
-            let candidates = resolve_password_candidates(
+            let nzb_meta_pws = crate::postproc::load_job_nzb_meta_passwords(&self.store, job);
+            let mut candidates = resolve_password_candidates(
                 job.password.as_deref(),
                 name_pw.as_deref(),
-                nzb_meta_pw.as_deref(),
+                nzb_meta_pws.first().map(String::as_str),
                 idx_pw.as_deref(),
                 cfg.password_file.as_deref(),
             );
+            if nzb_meta_pws.len() > 1 {
+                crate::postproc::append_extra_nzb_meta_passwords(
+                    &mut candidates,
+                    &nzb_meta_pws[1..],
+                );
+            }
             let du_unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
             let reusable_du = cached_du.and_then(|mut st| {
                 let prior_volumes_intact = st.next_du_order <= ordered_files.len()

@@ -4,7 +4,205 @@ use crate::error::Result;
 use crate::nzb::{NzbDocument, NzbFile, NzbSegment};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+const DELIVERABLE_PACKAGE_EXTS: &[&str] = &[
+    "cbz", "cbr", "cb7", "cbt", "epub", "jar", "war", "ear", "apk", "ipa", "aab", "whl", "egg",
+    "xpi", "crx", "vsix", "nupkg", "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm",
+    "potx", "odt", "ods", "odp", "odg", "ott", "ots", "otp",
+];
+
+const KNOWN_NON_ARCHIVE_EXTS: &[&str] = &[
+    // Video
+    "mkv", "mp4", "m4v", "avi", "mov", "wmv", "webm", "ts", "m2ts", "mpg", "mpeg", "vob", "flv",
+    "ogv", "3gp",
+    // Audio
+    "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a", "wma", "alac", "aiff", "ape", "wv", "ac3",
+    "dts", "mka",
+    // Metadata / text / subtitles / checksums / parity
+    "nfo", "txt", "diz", "sfv", "md5", "sha1", "sha256", "crc", "srt", "sub", "idx", "ass", "ssa",
+    "vtt", "sup", "xml", "json", "yml", "yaml", "ini", "cfg", "log", "md", "csv", "html", "htm",
+    "pdf", "rtf", "doc", "xls", "ppt", "cue", "m3u", "m3u8", "pls", "nzb", "srr", "srs", "par",
+    "par2", "rev",
+    // Images
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "avif",
+    // Disk images / binaries / installers / ebooks
+    "iso", "img", "bin", "dmg", "vhd", "vhdx", "vmdk", "qcow2", "exe", "msi", "dll", "so", "dylib",
+    "deb", "rpm", "pkg", "appimage", "rom", "nsp", "xci", "cia", "3ds", "nds", "gba", "chd", "cso",
+    "pbp", "wad", "mobi", "azw", "azw3", "fb2", "djvu", "lit",
+];
+
+/// Returns `true` for deliverable archive-backed package formats (comics, ebooks, mobile/JVM/Office
+/// bundles) that are delivered as standalone files and must never be grouped as multi-volume archives.
+pub(super) fn is_deliverable_package_filename(filename: &str) -> bool {
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && DELIVERABLE_PACKAGE_EXTS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn is_obfuscated_archive_candidate_filename(filename: &str) -> bool {
+    if is_deliverable_package_filename(filename)
+        || archive_set_stem(filename).is_some()
+        || par2_set_stem(filename).is_some()
+    {
+        return false;
+    }
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    if leaf.is_empty() {
+        return false;
+    }
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return true;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return true;
+    }
+    !KNOWN_NON_ARCHIVE_EXTS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Canonical archive volume identity normalizing zero-padded volume numbers and case.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum ArchiveMemberKey {
+    PartRar { stem: String, num: u32 },
+    OldRarMain { stem: String },
+    OldRarVol { stem: String, letter: char, num: u32 },
+    SevenZSplit { stem: String, num: u32 },
+    SevenZMain { stem: String },
+    ZipSplit { stem: String, num: u32 },
+    ZipVol { stem: String, num: u32 },
+    ZipMain { stem: String },
+    NumericSplit { stem: String, num: u32 },
+    Exact(String),
+}
+
+impl ArchiveMemberKey {
+    pub(super) fn is_structured(&self) -> bool {
+        !matches!(self, Self::Exact(_))
+    }
+}
+
+/// Parse `filename` into a canonical [`ArchiveMemberKey`] so zero-padding changes such as
+/// `movie.part1.rar` vs `movie.part01.rar` or `pack.7z.001` vs `pack.7z.1` map to the same slot.
+pub(super) fn archive_member_key(filename: &str) -> ArchiveMemberKey {
+    let exact = || ArchiveMemberKey::Exact(normalized_filename_key(filename));
+    if is_deliverable_package_filename(filename) {
+        return exact();
+    }
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    if leaf.is_empty() {
+        return exact();
+    }
+    let lower = leaf.to_lowercase();
+
+    if let Some(before_rar) = lower.strip_suffix(".rar") {
+        if let Some((stem, part_digits)) = before_rar.rsplit_once(".part") {
+            if !stem.is_empty()
+                && !part_digits.is_empty()
+                && part_digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return match part_digits.parse::<u32>() {
+                    Ok(num) => ArchiveMemberKey::PartRar {
+                        stem: stem.to_string(),
+                        num,
+                    },
+                    Err(_) => exact(),
+                };
+            }
+        }
+        if !before_rar.is_empty() {
+            return ArchiveMemberKey::OldRarMain {
+                stem: before_rar.to_string(),
+            };
+        }
+        return exact();
+    }
+    if let Some(stem) = lower.strip_suffix(".7z") {
+        return if !stem.is_empty() {
+            ArchiveMemberKey::SevenZMain {
+                stem: stem.to_string(),
+            }
+        } else {
+            exact()
+        };
+    }
+    if let Some(stem) = lower.strip_suffix(".zip") {
+        return if !stem.is_empty() {
+            ArchiveMemberKey::ZipMain {
+                stem: stem.to_string(),
+            }
+        } else {
+            exact()
+        };
+    }
+
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return exact();
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return exact();
+    }
+    let ext_bytes = ext.as_bytes();
+    if ext_bytes.iter().all(u8::is_ascii_digit) {
+        if let Some(base) = stem.strip_suffix(".7z") {
+            if !base.is_empty() {
+                if let Ok(num) = ext.parse::<u32>() {
+                    return ArchiveMemberKey::SevenZSplit {
+                        stem: base.to_string(),
+                        num,
+                    };
+                }
+            }
+            return exact();
+        }
+        if let Some(base) = stem.strip_suffix(".zip") {
+            if !base.is_empty() {
+                if let Ok(num) = ext.parse::<u32>() {
+                    return ArchiveMemberKey::ZipSplit {
+                        stem: base.to_string(),
+                        num,
+                    };
+                }
+            }
+            return exact();
+        }
+        if (2..=4).contains(&ext_bytes.len()) {
+            if let Ok(num) = ext.parse::<u32>() {
+                return ArchiveMemberKey::NumericSplit {
+                    stem: stem.to_string(),
+                    num,
+                };
+            }
+        }
+        return exact();
+    }
+    if (3..=4).contains(&ext_bytes.len())
+        && matches!(ext_bytes[0], b'r' | b's' | b't' | b'z')
+        && ext_bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        if let Ok(num) = ext[1..].parse::<u32>() {
+            return if ext_bytes[0] == b'z' {
+                ArchiveMemberKey::ZipVol {
+                    stem: stem.to_string(),
+                    num,
+                }
+            } else {
+                ArchiveMemberKey::OldRarVol {
+                    stem: stem.to_string(),
+                    letter: ext_bytes[0] as char,
+                    num,
+                }
+            };
+        }
+    }
+    exact()
+}
 
 /// Extract the lowercase archive-set stem from a basename when the filename belongs to a
 /// recognized archive or split-volume naming family.
@@ -97,11 +295,6 @@ fn par2_matches_named_stem(par2_filename: &str, archive_stem: &str) -> bool {
     pstem == archive_stem || archive_set_stem(&pstem).as_deref() == Some(archive_stem)
 }
 
-fn is_extensionless_basename(filename: &str) -> bool {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
-    !leaf.is_empty() && !leaf.contains('.')
-}
-
 fn read_file_magic(path: &Path) -> ([u8; 8], usize) {
     let Ok(mut f) = std::fs::File::open(path) else {
         return ([0u8; 8], 0);
@@ -145,10 +338,129 @@ pub(super) fn file_has_archive_or_par2_magic(path: &Path) -> bool {
     is_archive_magic(&buf[..n]) || is_par2_magic(&buf[..n])
 }
 
+/// Pre-scanned on-disk magic-byte and PAR2 metadata context collected outside the SQLite lock.
+#[derive(Debug, Default)]
+pub(super) struct DiskRetryContext {
+    pub(super) work_dir: PathBuf,
+    pub(super) file_is_par2: HashMap<usize, bool>,
+    pub(super) file_has_archive_magic: HashMap<usize, bool>,
+    pub(super) par2_fidx_to_sets: HashMap<usize, Vec<[u8; 16]>>,
+    pub(super) set_id_to_protected: HashMap<[u8; 16], HashSet<String>>,
+}
+
+impl DiskRetryContext {
+    pub(super) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn is_par2(&self, ef: &JobFileRecord) -> bool {
+        self.file_is_par2
+            .get(&ef.file_index)
+            .copied()
+            .unwrap_or(ef.is_par2)
+    }
+
+    pub(super) fn has_archive_magic(&self, fidx: usize) -> bool {
+        self.file_has_archive_magic
+            .get(&fidx)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Read `(work_dir, existing_files)` for `nzo_id` under a brief SQLite lock before scanning disk.
+pub(super) fn load_retry_disk_inputs(
+    conn: &rusqlite::Connection,
+    nzo_id: &str,
+) -> Result<Option<(PathBuf, Vec<JobFileRecord>)>> {
+    let work_dir: Option<String> = conn
+        .query_row(
+            "SELECT work_dir FROM jobs WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let Some(work_dir) = work_dir else {
+        return Ok(None);
+    };
+    let files: Vec<JobFileRecord> = query_rows(
+        conn,
+        "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
+                actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
+                completed, deleted
+         FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
+        params![nzo_id],
+        row_to_job_file,
+    )?;
+    Ok(Some((PathBuf::from(work_dir), files)))
+}
+
+/// Inspect `work_dir` for archive/PAR2 magic headers and fast header-only PAR2 protected-file
+/// sets without holding any SQLite connection lock.
+pub(super) fn scan_retry_disk_context(
+    work_dir: &Path,
+    existing_files: &[JobFileRecord],
+) -> DiskRetryContext {
+    let active_count = existing_files.iter().filter(|f| !f.deleted).count();
+    let mut ctx = DiskRetryContext {
+        work_dir: work_dir.to_path_buf(),
+        file_is_par2: HashMap::with_capacity(active_count),
+        file_has_archive_magic: HashMap::with_capacity(active_count),
+        par2_fidx_to_sets: HashMap::new(),
+        set_id_to_protected: HashMap::new(),
+    };
+    let has_work_dir = !ctx.work_dir.as_os_str().is_empty();
+
+    for ef in existing_files {
+        if ef.deleted {
+            continue;
+        }
+        let (buf, n) = if has_work_dir {
+            read_file_magic(&ctx.work_dir.join(&ef.filename))
+        } else {
+            ([0u8; 8], 0)
+        };
+        let is_par2 = ef.is_par2 || is_par2_magic(&buf[..n]);
+        let has_arch_magic = !is_par2 && is_archive_magic(&buf[..n]);
+        ctx.file_is_par2.insert(ef.file_index, is_par2);
+        ctx.file_has_archive_magic
+            .insert(ef.file_index, has_arch_magic);
+
+        if is_par2 && has_work_dir {
+            let path = ctx.work_dir.join(&ef.filename);
+            if path.is_file() {
+                if let Ok(sets) =
+                    crate::par2::load_par2_metadata_fast(std::slice::from_ref(&path))
+                {
+                    for (set_id, par2_set) in sets {
+                        ctx.par2_fidx_to_sets
+                            .entry(ef.file_index)
+                            .or_default()
+                            .push(set_id);
+                        let prot = ctx.set_id_to_protected.entry(set_id).or_default();
+                        for fd in par2_set.files.values() {
+                            prot.insert(normalized_filename_key(&fd.filename));
+                            let leaf = fd
+                                .filename
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(&fd.filename);
+                            prot.insert(normalized_filename_key(leaf));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ArchiveGroupId {
     Named(String),
-    Obfuscated,
+    Par2Set([u8; 16]),
+    SingleArchive(String),
 }
 
 pub(super) struct RetryEvictionPlan {
@@ -167,14 +479,62 @@ impl RetryEvictionPlan {
     }
 }
 
+fn expand_par2_closure(
+    candidates: &[&JobFileRecord],
+    allowed: Option<&HashSet<usize>>,
+    disk_ctx: &DiskRetryContext,
+    selected: &mut HashSet<usize>,
+) {
+    if selected.is_empty() {
+        return;
+    }
+    loop {
+        let mut seed_set_ids: HashSet<[u8; 16]> = HashSet::new();
+        let mut seed_stems: HashSet<String> = HashSet::new();
+        for p in candidates {
+            if !selected.contains(&p.file_index) {
+                continue;
+            }
+            if let Some(ids) = disk_ctx.par2_fidx_to_sets.get(&p.file_index) {
+                seed_set_ids.extend(ids.iter().copied());
+            }
+            if let Some(stem) = par2_set_stem(&p.filename) {
+                seed_stems.insert(stem);
+            }
+        }
+        let mut added_any = false;
+        for p in candidates {
+            if selected.contains(&p.file_index)
+                || allowed.is_some_and(|a| !a.contains(&p.file_index))
+            {
+                continue;
+            }
+            let shares_set_id = disk_ctx
+                .par2_fidx_to_sets
+                .get(&p.file_index)
+                .is_some_and(|ids| ids.iter().any(|sid| seed_set_ids.contains(sid)));
+            let shares_stem =
+                par2_set_stem(&p.filename).is_some_and(|s| seed_stems.contains(&s));
+            if shares_set_id || shares_stem {
+                selected.insert(p.file_index);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+}
+
 /// Plan per-archive-set evictions for a supplemental/replacement retry NZB.
 ///
-/// Each existing archive group (named stem or obfuscated archive family) is evaluated
-/// independently: untouched groups are preserved, groups sharing any Message-ID within the
-/// group stay in additive Mode A, and incompatible archive replacements evict only that
-/// group's volumes and associated PAR2 files (including joint on-disk PAR2 sets).
+/// Each existing archive group (`Named`, `Par2Set`, or `SingleArchive`) is evaluated
+/// independently: deliverable packages and standalone files are never grouped, untouched groups
+/// are preserved, groups sharing any Message-ID within the group stay in additive Mode A, and
+/// incompatible archive replacements compare canonical [`ArchiveMemberKey`] slots (normalizing
+/// zero-padding) without letting PAR2 overlap alone evict completed archive volumes.
 pub(super) fn plan_archive_group_evictions(
-    work_dir: &Path,
+    disk_ctx: &DiskRetryContext,
     existing_files: &[JobFileRecord],
     existing_segs_by_fidx: &HashMap<usize, Vec<ExistingSegmentInfo>>,
     new_nzb: &NzbDocument,
@@ -189,87 +549,79 @@ pub(super) fn plan_archive_group_evictions(
         return RetryEvictionPlan::none();
     }
 
-    let has_work_dir = !work_dir.as_os_str().is_empty();
-    let mut existing_is_par2: HashMap<usize, bool> = HashMap::with_capacity(active_existing.len());
-    let mut existing_has_archive_magic: HashMap<usize, bool> =
-        HashMap::with_capacity(active_existing.len());
-    let mut par2_set_ids_by_fidx: HashMap<usize, Vec<[u8; 16]>> = HashMap::new();
-    let mut protected_files_by_set_id: HashMap<[u8; 16], HashSet<String>> = HashMap::new();
-
-    for ef in &active_existing {
-        let (buf, n) = if has_work_dir {
-            read_file_magic(&work_dir.join(&ef.filename))
-        } else {
-            ([0u8; 8], 0)
-        };
-        let is_par2 = ef.is_par2 || is_par2_magic(&buf[..n]);
-        let has_arch_magic = !is_par2 && is_archive_magic(&buf[..n]);
-        existing_is_par2.insert(ef.file_index, is_par2);
-        existing_has_archive_magic.insert(ef.file_index, has_arch_magic);
-
-        if is_par2 && has_work_dir {
-            let path = work_dir.join(&ef.filename);
-            if path.is_file() {
-                if let Ok(sets) = crate::par2::load_par2_metadata_files(std::slice::from_ref(&path))
-                {
-                    for (set_id, par2_set) in sets {
-                        par2_set_ids_by_fidx
-                            .entry(ef.file_index)
-                            .or_default()
-                            .push(set_id);
-                        let prot = protected_files_by_set_id.entry(set_id).or_default();
-                        for fd in par2_set.files.values() {
-                            prot.insert(normalized_filename_key(&fd.filename));
-                            let leaf = fd.filename.rsplit(['/', '\\']).next().unwrap_or(&fd.filename);
-                            prot.insert(normalized_filename_key(leaf));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let any_extensionless_archive_magic = active_existing.iter().any(|ef| {
-        !existing_is_par2[&ef.file_index]
-            && existing_has_archive_magic[&ef.file_index]
-            && is_extensionless_basename(&ef.filename)
-    });
-    let magic_file_keys: HashSet<String> = active_existing
+    // Identify on-disk PAR2 sets that protect at least one non-deliverable obfuscated archive
+    // candidate with archive magic bytes on disk.
+    let obfuscated_magic_keys: HashSet<String> = active_existing
         .iter()
-        .filter(|ef| existing_has_archive_magic[&ef.file_index])
+        .filter(|ef| {
+            !disk_ctx.is_par2(ef)
+                && disk_ctx.has_archive_magic(ef.file_index)
+                && is_obfuscated_archive_candidate_filename(&ef.filename)
+        })
         .flat_map(|ef| {
             let full = normalized_filename_key(&ef.filename);
             let leaf = normalized_filename_key(
-                ef.filename.rsplit(['/', '\\']).next().unwrap_or(&ef.filename),
+                ef.filename
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&ef.filename),
             );
             [full, leaf]
         })
         .collect();
-    let files_protected_by_archive_par2: HashSet<String> = protected_files_by_set_id
-        .values()
-        .filter(|prot| prot.iter().any(|k| magic_file_keys.contains(k)))
-        .flat_map(|prot| prot.iter().cloned())
+    let mut archive_par2_sets: Vec<[u8; 16]> = disk_ctx
+        .set_id_to_protected
+        .iter()
+        .filter(|(_, prot)| prot.iter().any(|k| obfuscated_magic_keys.contains(k)))
+        .map(|(&sid, _)| sid)
         .collect();
+    archive_par2_sets.sort_unstable();
 
     let mut existing_groups: HashMap<ArchiveGroupId, Vec<&JobFileRecord>> = HashMap::new();
-    let mut existing_obfuscated_keys: HashSet<String> = HashSet::new();
+    let mut existing_non_named_member_to_group: HashMap<String, ArchiveGroupId> = HashMap::new();
     let mut existing_par2_files: Vec<&JobFileRecord> = Vec::new();
 
     for ef in &active_existing {
-        if existing_is_par2[&ef.file_index] {
+        if disk_ctx.is_par2(ef) {
             existing_par2_files.push(ef);
             continue;
         }
+        if is_deliverable_package_filename(&ef.filename) {
+            continue;
+        }
         let norm_key = normalized_filename_key(&ef.filename);
+        let leaf_key = normalized_filename_key(
+            ef.filename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&ef.filename),
+        );
         let group_id = if let Some(stem) = archive_set_stem(&ef.filename) {
             Some(ArchiveGroupId::Named(stem))
-        } else if existing_has_archive_magic[&ef.file_index]
-            || (is_extensionless_basename(&ef.filename)
-                && (any_extensionless_archive_magic
-                    || files_protected_by_archive_par2.contains(&norm_key)))
-        {
-            existing_obfuscated_keys.insert(norm_key);
-            Some(ArchiveGroupId::Obfuscated)
+        } else if is_obfuscated_archive_candidate_filename(&ef.filename) {
+            if let Some(&sid) = archive_par2_sets.iter().find(|sid| {
+                disk_ctx
+                    .set_id_to_protected
+                    .get(*sid)
+                    .is_some_and(|prot| prot.contains(&norm_key) || prot.contains(&leaf_key))
+            }) {
+                let gid = ArchiveGroupId::Par2Set(sid);
+                existing_non_named_member_to_group.insert(norm_key, gid.clone());
+                existing_non_named_member_to_group.insert(leaf_key, gid.clone());
+                Some(gid)
+            } else if disk_ctx.has_archive_magic(ef.file_index) {
+                let gid = ArchiveGroupId::SingleArchive(norm_key.clone());
+                existing_non_named_member_to_group.insert(norm_key, gid.clone());
+                existing_non_named_member_to_group.insert(leaf_key, gid.clone());
+                Some(gid)
+            } else {
+                None
+            }
+        } else if disk_ctx.has_archive_magic(ef.file_index) {
+            let gid = ArchiveGroupId::SingleArchive(norm_key.clone());
+            existing_non_named_member_to_group.insert(norm_key, gid.clone());
+            existing_non_named_member_to_group.insert(leaf_key, gid.clone());
+            Some(gid)
         } else {
             None
         };
@@ -290,12 +642,14 @@ pub(super) fn plan_archive_group_evictions(
             incoming_par2_files.push(nf);
             continue;
         }
+        if is_deliverable_package_filename(&nf.filename) {
+            continue;
+        }
+        let norm_key = normalized_filename_key(&nf.filename);
         let group_id = if let Some(stem) = archive_set_stem(&nf.filename) {
             Some(ArchiveGroupId::Named(stem))
-        } else if existing_obfuscated_keys.contains(&normalized_filename_key(&nf.filename)) {
-            Some(ArchiveGroupId::Obfuscated)
         } else {
-            None
+            existing_non_named_member_to_group.get(&norm_key).cloned()
         };
         if let Some(gid) = group_id {
             incoming_groups.entry(gid).or_default().push(nf);
@@ -335,55 +689,32 @@ pub(super) fn plan_archive_group_evictions(
 
         let mut p_old_fidxs: HashSet<usize> = HashSet::new();
         for p in &existing_par2_files {
-            let protects_group = par2_set_ids_by_fidx.get(&p.file_index).is_some_and(|ids| {
-                ids.iter().any(|sid| {
-                    protected_files_by_set_id
-                        .get(sid)
-                        .is_some_and(|prot| prot.iter().any(|k| e_keys.contains(k)))
-                })
-            });
-            let matches_stem = match gid {
+            let protects_group = disk_ctx
+                .par2_fidx_to_sets
+                .get(&p.file_index)
+                .is_some_and(|ids| {
+                    ids.iter().any(|sid| {
+                        disk_ctx
+                            .set_id_to_protected
+                            .get(sid)
+                            .is_some_and(|prot| prot.iter().any(|k| e_keys.contains(k)))
+                    })
+                });
+            let matches_group = match gid {
                 ArchiveGroupId::Named(stem) => par2_matches_named_stem(&p.filename, stem),
-                ArchiveGroupId::Obfuscated => false,
+                ArchiveGroupId::Par2Set(sid) => disk_ctx
+                    .par2_fidx_to_sets
+                    .get(&p.file_index)
+                    .is_some_and(|ids| ids.contains(sid)),
+                ArchiveGroupId::SingleArchive(key) => {
+                    par2_set_stem(&p.filename).is_some_and(|s| s == *key)
+                }
             };
-            if protects_group || matches_stem {
+            if protects_group || matches_group {
                 p_old_fidxs.insert(p.file_index);
             }
         }
-
-        loop {
-            let mut seed_set_ids: HashSet<[u8; 16]> = HashSet::new();
-            let mut seed_stems: HashSet<String> = HashSet::new();
-            for p in &existing_par2_files {
-                if !p_old_fidxs.contains(&p.file_index) {
-                    continue;
-                }
-                if let Some(ids) = par2_set_ids_by_fidx.get(&p.file_index) {
-                    seed_set_ids.extend(ids.iter().copied());
-                }
-                if let Some(stem) = par2_set_stem(&p.filename) {
-                    seed_stems.insert(stem);
-                }
-            }
-            let mut added_any = false;
-            for p in &existing_par2_files {
-                if p_old_fidxs.contains(&p.file_index) {
-                    continue;
-                }
-                let shares_set_id = par2_set_ids_by_fidx
-                    .get(&p.file_index)
-                    .is_some_and(|ids| ids.iter().any(|sid| seed_set_ids.contains(sid)));
-                let shares_stem =
-                    par2_set_stem(&p.filename).is_some_and(|s| seed_stems.contains(&s));
-                if shares_set_id || shares_stem {
-                    p_old_fidxs.insert(p.file_index);
-                    added_any = true;
-                }
-            }
-            if !added_any {
-                break;
-            }
-        }
+        expand_par2_closure(&existing_par2_files, None, disk_ctx, &mut p_old_fidxs);
 
         let p_old: Vec<&JobFileRecord> = existing_par2_files
             .iter()
@@ -394,17 +725,26 @@ pub(super) fn plan_archive_group_evictions(
             .iter()
             .map(|p| normalized_filename_key(&p.filename))
             .collect();
+        let p_old_stems: HashSet<String> = p_old
+            .iter()
+            .filter_map(|p| par2_set_stem(&p.filename))
+            .collect();
 
         // Associate incoming PAR2 files P_new(G).
         let p_new: Vec<&NzbFile> = incoming_par2_files
             .iter()
             .copied()
             .filter(|p| {
-                let matches_stem = match gid {
+                let matches_group = match gid {
                     ArchiveGroupId::Named(stem) => par2_matches_named_stem(&p.filename, stem),
-                    ArchiveGroupId::Obfuscated => false,
+                    ArchiveGroupId::Par2Set(_) => false,
+                    ArchiveGroupId::SingleArchive(key) => {
+                        par2_set_stem(&p.filename).is_some_and(|s| s == *key)
+                    }
                 };
-                matches_stem || p_old_keys.contains(&normalized_filename_key(&p.filename))
+                matches_group
+                    || p_old_keys.contains(&normalized_filename_key(&p.filename))
+                    || par2_set_stem(&p.filename).is_some_and(|s| p_old_stems.contains(&s))
             })
             .collect();
 
@@ -430,37 +770,20 @@ pub(super) fn plan_archive_group_evictions(
             continue;
         }
 
-        let new_non_par2_keys: HashSet<String> = n_files
+        let new_member_keys: HashSet<ArchiveMemberKey> = n_files
             .iter()
-            .map(|nf| normalized_filename_key(&nf.filename))
-            .collect();
-        let new_par2_keys: HashSet<String> = p_new
-            .iter()
-            .map(|p| normalized_filename_key(&p.filename))
+            .map(|nf| archive_member_key(&nf.filename))
             .collect();
 
         let overlaps_completed = e_files.iter().any(|ef| {
             is_completed_or_verified(ef)
-                && new_non_par2_keys.contains(&normalized_filename_key(&ef.filename))
+                && new_member_keys.contains(&archive_member_key(&ef.filename))
         });
         let covers_all_existing = e_files
             .iter()
-            .all(|ef| new_non_par2_keys.contains(&normalized_filename_key(&ef.filename)));
-        let overlaps_par2 = p_old
-            .iter()
-            .any(|p| new_par2_keys.contains(&normalized_filename_key(&p.filename)));
-        let has_completed_outside_new = e_files.iter().any(|ef| {
-            is_completed_or_verified(ef)
-                && !new_non_par2_keys.contains(&normalized_filename_key(&ef.filename))
-        });
-        let replaces_incomplete_from_first = !has_completed_outside_new
-            && new_non_par2_keys.len() >= 2
-            && e_files
-                .first()
-                .is_some_and(|first| new_non_par2_keys.contains(&normalized_filename_key(&first.filename)));
+            .all(|ef| new_member_keys.contains(&archive_member_key(&ef.filename)));
 
-        if overlaps_completed || covers_all_existing || overlaps_par2 || replaces_incomplete_from_first
-        {
+        if overlaps_completed || covers_all_existing {
             replaced_group_count += 1;
             for ef in e_files {
                 evicted_fidxs.insert(ef.file_index);
@@ -483,6 +806,138 @@ pub(super) fn plan_archive_group_evictions(
         all_active_existing_replaced,
         all_archive_groups_replaced,
     }
+}
+
+/// Record normalized filenames and candidate PAR2 stems for an incompatibly replaced non-PAR2 file.
+pub(super) fn record_replaced_non_par2(
+    filename: &str,
+    names: &mut HashSet<String>,
+    stems: &mut HashSet<String>,
+) {
+    let full = normalized_filename_key(filename);
+    if !full.is_empty() {
+        names.insert(full);
+    }
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf_lower = leaf.to_lowercase();
+    if leaf_lower.is_empty() {
+        return;
+    }
+    names.insert(leaf_lower.clone());
+    stems.insert(leaf_lower.clone());
+    if let Some((stem, ext)) = leaf_lower.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() {
+            stems.insert(stem.to_string());
+        }
+    }
+    if let Some(astem) = archive_set_stem(leaf) {
+        stems.insert(astem);
+    }
+}
+
+/// Decoupled PAR2 invalidation run between Pass 1 (non-PAR2 files) and Pass 2 (PAR2 files).
+///
+/// Evicts any surviving pre-existing PAR2 files (and their transitive `set_id` / `par2_set_stem`
+/// siblings) that protect or match any incompatibly replaced non-PAR2 file, unless the PAR2 set
+/// shares a normalized Message-ID with an incoming PAR2 file (same-source guard).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evict_stale_par2_for_replaced_files_in_tx(
+    tx: &Transaction<'_>,
+    nzo_id: &str,
+    existing_files: &[JobFileRecord],
+    disk_ctx: &DiskRetryContext,
+    replaced_non_par2_names: &HashSet<String>,
+    replaced_non_par2_stems: &HashSet<String>,
+    incoming_par2_msg_ids: &HashSet<&str>,
+    existing_files_by_fidx: &mut HashMap<usize, JobFileRecord>,
+    existing_segs_by_fidx: &mut HashMap<usize, Vec<ExistingSegmentInfo>>,
+) -> Result<(HashSet<usize>, Vec<String>)> {
+    if replaced_non_par2_names.is_empty() && replaced_non_par2_stems.is_empty() {
+        return Ok((HashSet::new(), Vec::new()));
+    }
+
+    let surviving_par2: Vec<&JobFileRecord> = existing_files
+        .iter()
+        .filter(|ef| {
+            !ef.deleted
+                && existing_files_by_fidx.contains_key(&ef.file_index)
+                && disk_ctx.is_par2(ef)
+        })
+        .collect();
+    if surviving_par2.is_empty() {
+        return Ok((HashSet::new(), Vec::new()));
+    }
+
+    let mut stale_fidxs: HashSet<usize> = HashSet::new();
+    for p in &surviving_par2 {
+        let protects_replaced = disk_ctx
+            .par2_fidx_to_sets
+            .get(&p.file_index)
+            .is_some_and(|ids| {
+                ids.iter().any(|sid| {
+                    disk_ctx
+                        .set_id_to_protected
+                        .get(sid)
+                        .is_some_and(|prot| prot.iter().any(|k| replaced_non_par2_names.contains(k)))
+                })
+            });
+        let matches_stem = par2_set_stem(&p.filename).is_some_and(|pstem| {
+            replaced_non_par2_stems.contains(&pstem)
+                || archive_set_stem(&pstem)
+                    .is_some_and(|astem| replaced_non_par2_stems.contains(&astem))
+        });
+        if protects_replaced || matches_stem {
+            stale_fidxs.insert(p.file_index);
+        }
+    }
+    if stale_fidxs.is_empty() {
+        return Ok((HashSet::new(), Vec::new()));
+    }
+
+    expand_par2_closure(&surviving_par2, None, disk_ctx, &mut stale_fidxs);
+
+    if !incoming_par2_msg_ids.is_empty() {
+        let mut protected_fidxs: HashSet<usize> = HashSet::new();
+        for p in &surviving_par2 {
+            if !stale_fidxs.contains(&p.file_index) {
+                continue;
+            }
+            let shares = existing_segs_by_fidx
+                .get(&p.file_index)
+                .is_some_and(|segs| {
+                    segs.iter().any(|seg| {
+                        let norm = normalize_message_id(&seg.message_id);
+                        !norm.is_empty() && incoming_par2_msg_ids.contains(norm)
+                    })
+                });
+            if shares {
+                protected_fidxs.insert(p.file_index);
+            }
+        }
+        expand_par2_closure(
+            &surviving_par2,
+            Some(&stale_fidxs),
+            disk_ctx,
+            &mut protected_fidxs,
+        );
+        for pf in protected_fidxs {
+            stale_fidxs.remove(&pf);
+        }
+    }
+
+    if stale_fidxs.is_empty() {
+        return Ok((HashSet::new(), Vec::new()));
+    }
+
+    let evicted_names = evict_planned_files_in_tx(
+        tx,
+        nzo_id,
+        existing_files,
+        &stale_fidxs,
+        existing_files_by_fidx,
+        existing_segs_by_fidx,
+    )?;
+    Ok((stale_fidxs, evicted_names))
 }
 
 /// Evict planned file indices from SQLite (`job_segments`, `job_files`, `clean_restart_files`,
@@ -543,7 +998,6 @@ pub(super) fn evict_planned_files_in_tx(
 }
 
 pub(super) struct PreRetryJobMeta {
-    pub(super) work_dir: std::path::PathBuf,
     pub(super) old_password: Option<String>,
     pub(super) old_nzb_xml: Option<String>,
     pub(super) old_original_filename: Option<String>,
@@ -556,25 +1010,23 @@ pub(super) fn load_pre_retry_job_meta(
 ) -> Result<PreRetryJobMeta> {
     let row = tx
         .query_row(
-            "SELECT work_dir, password, nzb_xml, source_json, indexer_password
+            "SELECT password, nzb_xml, source_json, indexer_password
              FROM jobs WHERE nzo_id = ?1",
             params![nzo_id],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             },
         )
         .optional()
         .map_err(db_err)?;
 
-    let Some((work_dir, old_password, old_nzb_xml, source_json, old_indexer_password)) = row else {
+    let Some((old_password, old_nzb_xml, source_json, old_indexer_password)) = row else {
         return Ok(PreRetryJobMeta {
-            work_dir: std::path::PathBuf::new(),
             old_password: None,
             old_nzb_xml: None,
             old_original_filename: None,
@@ -585,7 +1037,6 @@ pub(super) fn load_pre_retry_job_meta(
         .ok()
         .and_then(|s| s.original_filename);
     Ok(PreRetryJobMeta {
-        work_dir: std::path::PathBuf::from(work_dir),
         old_password,
         old_nzb_xml,
         old_original_filename,
@@ -688,8 +1139,35 @@ fn rebuild_active_nzb_xml_in_tx(
     }
     if all_archive_groups_replaced {
         meta.password = new_auto_pw.map(str::to_string);
-    } else if let Some(pw) = new_auto_pw {
-        meta.password = Some(pw.to_string());
+        meta.extra.retain(|k, _| {
+            !k.eq_ignore_ascii_case("retry_password")
+                && !k.to_ascii_lowercase().starts_with("retry_password_")
+        });
+    } else if let Some(pw) = new_auto_pw.filter(|s| !s.is_empty()) {
+        if meta.password.as_deref().is_none_or(str::is_empty) {
+            meta.password = Some(pw.to_string());
+        } else if meta.password.as_deref() != Some(pw) {
+            let already_recorded = meta.extra.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("retry_password")
+                    || k.to_ascii_lowercase().starts_with("retry_password_"))
+                    && v == pw
+            });
+            if !already_recorded {
+                let key = if !meta.extra.contains_key("retry_password") {
+                    "retry_password".to_string()
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("retry_password_{n}");
+                        if !meta.extra.contains_key(&cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                };
+                meta.extra.insert(key, pw.to_string());
+            }
+        }
     }
     if new_nzb
         .meta
@@ -728,6 +1206,7 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
     new_nzb: &NzbDocument,
     explicit_password: Option<&str>,
     plan: &RetryEvictionPlan,
+    any_replaced_or_evicted: bool,
 ) -> Result<()> {
     let mut old_auto_passwords: Vec<String> = Vec::new();
     if let Some(pw) = pre_meta
@@ -828,7 +1307,7 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             params![nzo_id, xml],
         )
         .map_err(db_err)?;
-    } else if !plan.evicted_fidxs.is_empty() {
+    } else if !plan.evicted_fidxs.is_empty() || any_replaced_or_evicted {
         let rebuilt_xml = rebuild_active_nzb_xml_in_tx(
             tx,
             nzo_id,

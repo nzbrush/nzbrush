@@ -747,6 +747,16 @@ pub fn load_par2_metadata_files(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], P
     Ok(sets)
 }
 
+/// Fast header-only `.par2` metadata scan (`Main`, `FileDesc`, `IFSC`, `Creator`) that skips
+/// `RecvSlic` bodies without falling back to a full recovery-slice rescan.
+pub(crate) fn load_par2_metadata_fast(paths: &[PathBuf]) -> Result<HashMap<[u8; 16], Par2Set>> {
+    let mut sets = HashMap::new();
+    for p in paths {
+        let _ = load_par2_file_streaming(p, &mut sets, false);
+    }
+    Ok(sets)
+}
+
 pub fn count_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16]) -> usize {
     let mut exponents = std::collections::HashSet::new();
     for p in paths {

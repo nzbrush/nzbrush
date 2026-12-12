@@ -53,18 +53,46 @@ fn summarize_password_sources(passwords: &[PasswordCandidate]) -> String {
     out.join(",")
 }
 
-/// Load the NZB `<meta type="password">` value for `job`, checking the stored NZB XML in SQLite
-/// first and falling back to `__nzbrush_job.nzb` in `job.work_dir`.
-pub(crate) fn load_job_nzb_meta_password(store: &StateStore, job: &JobRecord) -> Option<String> {
+/// Load all NZB `<meta type="password">` and `<meta type="retry_password*">` values for `job`,
+/// checking the stored NZB XML in SQLite first and falling back to `__nzbrush_job.nzb` in
+/// `job.work_dir`.
+pub(crate) fn load_job_nzb_meta_passwords(store: &StateStore, job: &JobRecord) -> Vec<String> {
     if let Ok(Some(xml)) = store.get_job_nzb_xml(&job.nzo_id) {
-        if let Some(pw) = nzbrush_core::nzb::extract_nzb_meta_password(&xml) {
-            return Some(pw);
+        let pws = nzbrush_core::nzb::extract_nzb_meta_passwords(&xml);
+        if !pws.is_empty() {
+            return pws;
         }
     }
     if let Ok(xml) = std::fs::read_to_string(job.work_dir.join("__nzbrush_job.nzb")) {
-        return nzbrush_core::nzb::extract_nzb_meta_password(&xml);
+        return nzbrush_core::nzb::extract_nzb_meta_passwords(&xml);
     }
-    None
+    Vec::new()
+}
+
+/// Append supplemental retry NZB `<meta type="retry_password*">` candidates immediately after
+/// primary NZB/indexer candidates (deduplicating against existing candidate values).
+pub(crate) fn append_extra_nzb_meta_passwords(
+    candidates: &mut Vec<PasswordCandidate>,
+    extra_pws: &[String],
+) {
+    for raw in extra_pws {
+        if raw.is_empty() {
+            continue;
+        }
+        if !candidates.iter().any(|c| c.value == *raw) {
+            candidates.push(PasswordCandidate {
+                source: "nzb_meta:retry".to_string(),
+                value: raw.clone(),
+            });
+        }
+        let trimmed = raw.trim();
+        if trimmed != raw && !trimmed.is_empty() && !candidates.iter().any(|c| c.value == trimmed) {
+            candidates.push(PasswordCandidate {
+                source: "nzb_meta:retry:trimmed".to_string(),
+                value: trimmed.to_string(),
+            });
+        }
+    }
 }
 
 fn archive_format_label(fmt: Option<ArchiveFormat>) -> &'static str {
@@ -236,14 +264,17 @@ pub(super) async fn run_unpack_stage(
                 .as_deref()
                 .and_then(extract_braced_password_after_cat_prefix)
         });
-        let nzb_meta_pw = load_job_nzb_meta_password(store, job);
-        let passwords = resolve_password_candidates(
+        let nzb_meta_pws = load_job_nzb_meta_passwords(store, job);
+        let mut passwords = resolve_password_candidates(
             job.password.as_deref(),
             name_pw.as_deref(),
-            nzb_meta_pw.as_deref(),
+            nzb_meta_pws.first().map(String::as_str),
             indexer_header_pw,
             cfg.password_file.as_deref(),
         );
+        if nzb_meta_pws.len() > 1 {
+            append_extra_nzb_meta_passwords(&mut passwords, &nzb_meta_pws[1..]);
+        }
 
         // Reuse Direct Unpack results when no byte-level repair occurred (including pure zero-copy
         // PAR2 atomic renames where every archive volume is remapped and no new archive appeared).

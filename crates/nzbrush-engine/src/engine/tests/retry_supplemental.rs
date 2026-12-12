@@ -4,7 +4,7 @@ use super::queue_retry_transport::{
 use super::*;
 use nzbrush_core::par2::create_par2_set;
 
-fn read_published_single_file(storage: &str, expected_ext: &str) -> Vec<u8> {
+pub(super) fn read_published_single_file(storage: &str, expected_ext: &str) -> Vec<u8> {
     let storage_path = PathBuf::from(storage);
     let final_path = if storage_path.is_file() {
         assert_eq!(
@@ -38,7 +38,7 @@ fn read_published_single_file(storage: &str, expected_ext: &str) -> Vec<u8> {
     std::fs::read(&final_path).unwrap()
 }
 
-fn split_chunks(data: &[u8], parts: usize) -> Vec<&[u8]> {
+pub(super) fn split_chunks(data: &[u8], parts: usize) -> Vec<&[u8]> {
     let base = data.len() / parts;
     let rem = data.len() % parts;
     let mut out = Vec::with_capacity(parts);
@@ -920,7 +920,7 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
     }
 }
 
-fn read_published_files_map(storage: &str) -> HashMap<String, Vec<u8>> {
+pub(super) fn read_published_files_map(storage: &str) -> HashMap<String, Vec<u8>> {
     let storage_path = PathBuf::from(storage);
     let mut out = HashMap::new();
     if storage_path.is_file() {

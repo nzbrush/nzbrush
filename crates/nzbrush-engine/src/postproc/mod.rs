@@ -17,7 +17,7 @@ pub(crate) use fs_ops::{
     sweep_orphaned_target_fs_staging_dirs,
 };
 pub(crate) use par2_helpers::par2_set_has_complete_index;
-pub(crate) use unpack::load_job_nzb_meta_password;
+pub(crate) use unpack::{append_extra_nzb_meta_passwords, load_job_nzb_meta_passwords};
 
 use archive_ops::{collect_rar_candidates, run_rar_recovery_in_dir};
 #[cfg(test)]

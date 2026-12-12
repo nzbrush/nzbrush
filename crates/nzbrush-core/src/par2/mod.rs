@@ -14,6 +14,7 @@ mod verify_phase2;
 
 pub(crate) use gf16::gf_mul_add_slice;
 pub(crate) use naming::split_dedup_stem_and_suffix;
+pub(crate) use packets::load_par2_metadata_fast;
 pub use naming::{
     is_par2_filename, is_par2_recovery_filename, par2_base_stem, par2_volume_slice_count,
     parse_par2_volume_spec, Par2VolumeSpec,

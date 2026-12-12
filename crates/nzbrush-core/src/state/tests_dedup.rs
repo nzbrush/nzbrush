@@ -1749,8 +1749,9 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
         let files = store.get_job_files(nzo_id).unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|f| !f.completed));
+        let obf_a = files.iter().find(|f| f.filename == "obf_vol_a").unwrap();
         assert_eq!(
-            store.get_file_segments(nzo_id, 0).unwrap()[0].message_id,
+            store.get_file_segments(nzo_id, obf_a.file_index).unwrap()[0].message_id,
             "bo-1-1@ex"
         );
     }
@@ -1842,7 +1843,8 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
         );
     }
 
-    // 5c. Single-missing-first-volume repost stays in Mode A and preserves completed part2.rar + par2.
+    // 5c. Single-missing-first-volume repost stays in Mode A, preserves completed part2.rar,
+    //     and evicts stale rel.par2 (different Message-ID) so it cannot revert part1.rar.
     {
         let nzo_id = "nzo_modea_single_first_vol";
         let orig = crate::nzb::NzbDocument {
@@ -1879,13 +1881,20 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
             files: vec![make_file("rel.part1.rar", "bf-p1", 2, 1_750_000_000)],
             content_hash: "h_sup_5c".into(),
         };
-        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
-        assert_eq!(replaced, vec!["rel.part1.rar".to_string()]);
+        replaced.sort();
+        assert_eq!(
+            replaced,
+            vec!["rel.par2".to_string(), "rel.part1.rar".to_string()]
+        );
         let files = store.get_job_files(nzo_id).unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 2);
         assert!(!files[0].completed, "part1.rar must be replaced");
         assert!(files[1].completed, "part2.rar must stay completed in Mode A");
-        assert!(files[2].completed, "rel.par2 must stay completed in Mode A");
+        assert!(
+            !files.iter().any(|f| f.filename == "rel.par2"),
+            "stale rel.par2 must be evicted so it cannot revert replaced rel.part1.rar"
+        );
     }
 }
