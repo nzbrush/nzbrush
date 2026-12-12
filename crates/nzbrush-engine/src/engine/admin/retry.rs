@@ -340,6 +340,18 @@ impl NzbEngine {
         }
     }
 
+    fn sync_retry_nzb_and_indexer_password(&self, work_dir: &Path, nzo_id: &str) -> Result<()> {
+        if let Some(nzb_xml) = self.store.get_job_nzb_xml(nzo_id)? {
+            if work_dir.is_dir() {
+                let _ = std::fs::write(work_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes());
+            }
+        }
+        if self.store.get_job_indexer_password(nzo_id)?.is_none() {
+            self.indexer_passwords.lock().remove(nzo_id);
+        }
+        Ok(())
+    }
+
     fn retry_failed_job(
         &self,
         job: &JobRecord,
@@ -413,16 +425,20 @@ impl NzbEngine {
             let _ = std::fs::rename(&old_staging, job.work_dir.join(format!("_UNPACK_{new_id}")));
         }
         match parsed {
-            Some((doc, fallback_pw)) => {
+            Some((mut doc, fallback_pw)) => {
+                if doc.meta.password.as_deref().is_none_or(str::is_empty) {
+                    if let Some(ref fb) = fallback_pw {
+                        doc.meta.password = Some(fb.clone());
+                    }
+                }
                 let (_added, replaced_filenames) =
                     self.store.merge_retry_nzb_detailed(&new_id, &doc)?;
                 self.cleanup_replaced_retry_files(&job.work_dir, &new_id, &replaced_filenames);
+                if !replaced_filenames.is_empty() {
+                    self.sync_retry_nzb_and_indexer_password(&job.work_dir, &new_id)?;
+                }
                 if let Some(pw) = new_password {
                     self.change_job_options(&new_id, None, None, None, Some(pw))?;
-                } else if let Some(fb) = fallback_pw {
-                    if job.password.as_deref().map(str::is_empty).unwrap_or(true) {
-                        self.change_job_options(&new_id, None, None, None, Some(fb))?;
-                    }
                 }
             }
             None => {
@@ -529,19 +545,18 @@ impl NzbEngine {
         };
 
         if let Some((sup_fname, raw)) = supplemental_nzb {
-            let (doc, fallback_pw) = self.parse_supplemental_nzb(nzo_id, sup_fname, raw)?;
+            let (mut doc, fallback_pw) = self.parse_supplemental_nzb(nzo_id, sup_fname, raw)?;
+            if doc.meta.password.as_deref().is_none_or(str::is_empty) {
+                if let Some(ref fb) = fallback_pw {
+                    doc.meta.password = Some(fb.clone());
+                }
+            }
             let existing_job = self.store.get_job(nzo_id)?;
-            let existing_has_pw = existing_job
-                .as_ref()
-                .and_then(|j| j.password.as_deref())
-                .is_some_and(|p| !p.is_empty());
-            let effective_pw = new_password
-                .as_deref()
-                .or_else(|| (!existing_has_pw).then_some(fallback_pw.as_deref()).flatten());
-            let replaced_filenames = match self
-                .store
-                .merge_retry_nzb_in_place_detailed_tx(nzo_id, &doc, effective_pw)?
-            {
+            let replaced_filenames = match self.store.merge_retry_nzb_in_place_detailed_tx(
+                nzo_id,
+                &doc,
+                new_password.as_deref(),
+            )? {
                 Ok((_added, replaced)) => replaced,
                 Err(reason) => {
                     tracing::warn!(
@@ -555,6 +570,9 @@ impl NzbEngine {
             };
             if let Some(work_dir) = existing_job.as_ref().map(|j| j.work_dir.as_path()) {
                 self.cleanup_replaced_retry_files(work_dir, nzo_id, &replaced_filenames);
+                if !replaced_filenames.is_empty() {
+                    self.sync_retry_nzb_and_indexer_password(work_dir, nzo_id)?;
+                }
             }
         } else {
             match self

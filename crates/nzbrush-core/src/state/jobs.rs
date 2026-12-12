@@ -1,11 +1,14 @@
+use super::retry_merge::{
+    evict_planned_files_in_tx, load_pre_retry_job_meta, plan_archive_group_evictions,
+    reconcile_retry_password_and_nzb_in_tx,
+};
 use super::sql::{
     canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
     insert_job_row, insert_nzb_files_and_segments, is_archive_or_split_member_filename,
     is_same_source_compatible, is_sorted_subset, job_file_from_nzb, normalized_filename_key,
     nzb_file_message_id_set, pending_segment_infos, persist_job_file_order, query_rows,
-    refresh_file_metadata_in_tx, replace_job_files_for_retry_in_tx, row_to_fetching_job,
-    row_to_job, row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices,
-    should_full_replace_archive_release, should_skip_verified_retry_file, upsert_file_segments,
+    refresh_file_metadata_in_tx, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
+    select_non_redundant_nzb_file_indices, should_skip_verified_retry_file, upsert_file_segments,
     ExistingSegmentInfo, JOB_SELECT_COLS,
 };
 use super::*;
@@ -1119,14 +1122,7 @@ impl StateStore {
             params![nzo_id],
             row_to_job_file,
         )?;
-        let mut by_name: HashMap<String, usize> = existing_files
-            .iter()
-            .map(|f| (f.filename.clone(), f.file_index))
-            .collect();
-        let mut used_lower: HashSet<String> = existing_files
-            .iter()
-            .map(|f| normalized_filename_key(&f.filename))
-            .collect();
+        let pre_meta = load_pre_retry_job_meta(tx, nzo_id)?;
         let mut existing_files_by_fidx: HashMap<usize, JobFileRecord> = existing_files
             .iter()
             .cloned()
@@ -1162,10 +1158,58 @@ impl StateStore {
                 .or_default()
                 .push(seg_info);
         }
+        let job_has_incomplete_files = existing_files.iter().any(|f| {
+            !f.deleted
+                && (!f.completed
+                    || existing_segs_by_fidx.get(&f.file_index).is_none_or(|s| {
+                        s.is_empty() || s.iter().any(|seg| seg.state != SegmentState::Verified)
+                    }))
+        });
+
+        let eviction_plan = plan_archive_group_evictions(
+            &pre_meta.work_dir,
+            &existing_files,
+            &existing_segs_by_fidx,
+            new_nzb,
+            &kept_new_indices,
+        );
+        let mut replaced_filenames = evict_planned_files_in_tx(
+            tx,
+            nzo_id,
+            &existing_files,
+            &eviction_plan.evicted_fidxs,
+            &mut existing_files_by_fidx,
+            &mut existing_segs_by_fidx,
+        )?;
+        if eviction_plan.all_active_existing_replaced && !new_nzb.content_hash.is_empty() {
+            tx.execute(
+                "UPDATE jobs SET content_hash = ?2 WHERE nzo_id = ?1",
+                params![nzo_id, new_nzb.content_hash],
+            )
+            .map_err(db_err)?;
+        }
+
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(existing_files_by_fidx.len());
+        let mut by_name_lower: HashMap<String, usize> =
+            HashMap::with_capacity(existing_files_by_fidx.len());
+        let mut used_lower: HashSet<String> = HashSet::with_capacity(existing_files_by_fidx.len());
+        for f in &existing_files {
+            if eviction_plan.evicted_fidxs.contains(&f.file_index) {
+                continue;
+            }
+            let key = normalized_filename_key(&f.filename);
+            used_lower.insert(key.clone());
+            if !f.deleted || !by_name.contains_key(&f.filename) {
+                by_name.insert(f.filename.clone(), f.file_index);
+            }
+            if !f.deleted || !by_name_lower.contains_key(&key) {
+                by_name_lower.insert(key, f.file_index);
+            }
+        }
         let mut existing_msg_id_sets: Vec<(Vec<String>, usize, String)> =
             Vec::with_capacity(existing_segs_by_fidx.len());
         for f in &existing_files {
-            if f.deleted {
+            if f.deleted || eviction_plan.evicted_fidxs.contains(&f.file_index) {
                 continue;
             }
             if let Some(segs) = existing_segs_by_fidx.get(&f.file_index) {
@@ -1187,13 +1231,6 @@ impl StateStore {
                     .push(entry_idx);
             }
         }
-        let job_has_incomplete_files = existing_files.iter().any(|f| {
-            !f.deleted
-                && (!f.completed
-                    || existing_segs_by_fidx.get(&f.file_index).is_none_or(|s| {
-                        s.is_empty() || s.iter().any(|seg| seg.state != SegmentState::Verified)
-                    }))
-        });
         let mut new_nzb_name_counts: HashMap<String, usize> =
             HashMap::with_capacity(kept_new_indices.len());
         for &idx in &kept_new_indices {
@@ -1201,41 +1238,15 @@ impl StateStore {
                 .entry(normalized_filename_key(&new_nzb.files[idx].filename))
                 .or_insert(0) += 1;
         }
-        let mut next_fidx = existing_files
-            .iter()
-            .map(|f| f.file_index + 1)
+        let mut next_fidx = existing_files_by_fidx
+            .keys()
+            .copied()
+            .map(|i| i + 1)
             .max()
             .unwrap_or(0);
 
-        let work_dir: PathBuf = tx
-            .query_row(
-                "SELECT work_dir FROM jobs WHERE nzo_id = ?1",
-                params![nzo_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-            .map(PathBuf::from)
-            .unwrap_or_default();
-
-        let (added_segments, replaced_filenames) = if should_full_replace_archive_release(
-            &work_dir,
-            &existing_files,
-            &existing_segs_by_fidx,
-            &existing_by_msg_id,
-            new_nzb,
-            &kept_new_indices,
-        ) {
-            replace_job_files_for_retry_in_tx(
-                tx,
-                nzo_id,
-                &existing_files,
-                new_nzb,
-                &kept_new_indices,
-            )?
-        } else {
-            let mut added_segments = 0usize;
-            let mut replaced_filenames: Vec<String> = Vec::new();
+        let mut added_segments = 0usize;
+        {
             let mut upsert_seg_stmt = tx
                 .prepare_cached(
                     "INSERT INTO job_segments (
@@ -1277,8 +1288,14 @@ impl StateStore {
                 }
                 let candidate_name =
                     deduplicate_job_filename(&file.filename, &mut new_nzb_used_lower);
+                let candidate_key = normalized_filename_key(&candidate_name);
+                let matched_existing = by_name.get(&candidate_name).copied().or_else(|| {
+                    (file.is_par2() || is_archive_or_split_member_filename(&file.filename))
+                        .then(|| by_name_lower.get(&candidate_key).copied())
+                        .flatten()
+                });
 
-                if let Some(&existing_fidx) = by_name.get(&candidate_name) {
+                if let Some(existing_fidx) = matched_existing {
                     let existing_file = existing_files_by_fidx.get(&existing_fidx).cloned();
                     let existing_segs = existing_segs_by_fidx
                         .get(&existing_fidx)
@@ -1443,6 +1460,7 @@ impl StateStore {
                 let new_fidx = next_fidx;
                 next_fidx += 1;
                 by_name.insert(final_name.clone(), new_fidx);
+                by_name_lower.insert(normalized_filename_key(&final_name), new_fidx);
                 insert_job_file_row(tx, nzo_id, new_fidx, file, &final_name)?;
                 added_segments +=
                     upsert_file_segments(&mut upsert_seg_stmt, nzo_id, new_fidx, &file.segments)?;
@@ -1452,8 +1470,7 @@ impl StateStore {
                 );
                 existing_segs_by_fidx.insert(new_fidx, pending_segment_infos(file));
             }
-            (added_segments, replaced_filenames)
-        };
+        }
 
         if !replaced_filenames.is_empty() {
             tx.execute(
@@ -1513,32 +1530,14 @@ impl StateStore {
             )
             .map_err(db_err)?;
 
-        if let Some(pw) = new_password {
-            tx.execute(
-                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
-                params![nzo_id, pw],
-            )
-            .map_err(db_err)?;
-        } else if let Some(fallback_pw) = new_nzb
-            .meta
-            .password
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                new_nzb
-                    .meta
-                    .title
-                    .as_deref()
-                    .and_then(crate::nzb::extract_braced_password)
-            })
-        {
-            tx.execute(
-                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1 AND (password IS NULL OR password = '')",
-                params![nzo_id, fallback_pw],
-            )
-            .map_err(db_err)?;
-        }
+        reconcile_retry_password_and_nzb_in_tx(
+            tx,
+            nzo_id,
+            &pre_meta,
+            new_nzb,
+            new_password,
+            &eviction_plan,
+        )?;
 
         tx.execute(
             "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(?3, ?2),

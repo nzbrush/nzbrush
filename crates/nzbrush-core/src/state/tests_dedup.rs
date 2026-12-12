@@ -1491,12 +1491,12 @@ fn file_has_archive_or_par2_magic_detects_rar_7z_zip_par2_and_rejects_other() {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(
-            super::sql::file_has_archive_or_par2_magic(&path),
+            super::retry_merge::file_has_archive_or_par2_magic(&path),
             *expected,
             "magic check mismatch for {name}"
         );
     }
-    assert!(!super::sql::file_has_archive_or_par2_magic(
+    assert!(!super::retry_merge::file_has_archive_or_par2_magic(
         &dir.path().join("does_not_exist")
     ));
 }

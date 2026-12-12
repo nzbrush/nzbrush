@@ -1,5 +1,6 @@
 mod jobs;
 mod records;
+mod retry_merge;
 mod sql;
 
 use sql::{collect_par2_flag_updates, db_err};
@@ -831,3 +832,5 @@ pub struct QueueRepairReport {
 mod tests;
 #[cfg(test)]
 mod tests_dedup;
+#[cfg(test)]
+mod tests_retry;
