@@ -1,5 +1,13 @@
+mod fast_copy;
 mod par2_scan;
 mod sfv;
+
+pub(super) use fast_copy::{
+    copy_file_cancellable, prepare_direct_unpack_dir_for_rename, restore_work_dir_stash,
+    stage_ephemeral_unpack_file, stash_unretained_work_dir_entries,
+};
+#[cfg(test)]
+pub(super) use fast_copy::{copy_remaining_read_write, try_copy_via_range_fn, RangeCopyOutcome};
 
 pub(crate) use par2_scan::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
@@ -460,37 +468,6 @@ pub(super) fn move_dir_contents(
 
     published.sort();
     Ok(published)
-}
-
-pub(super) fn copy_file_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
-    use std::io::{Read, Write};
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(NzbError::Cancelled);
-    }
-    let mut reader = std::fs::File::open(src)?;
-    let src_meta = reader.metadata().ok();
-    let mut writer = std::fs::File::create(dst)?;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = std::fs::remove_file(dst);
-            return Err(NzbError::Cancelled);
-        }
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n])?;
-    }
-    if let Some(ref meta) = src_meta {
-        let _ = writer.set_permissions(meta.permissions());
-    }
-    if let Some(mtime) = src_meta.as_ref().and_then(|m| m.modified().ok()) {
-        let _ = writer.set_modified(mtime);
-    }
-    Ok(())
 }
 
 fn copy_dir_recursive_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {

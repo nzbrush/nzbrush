@@ -30,6 +30,9 @@ url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 nzbrush-core = { path = "../nzbrush-core", features = ["test-support"] }
 tempfile.workspace = true

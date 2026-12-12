@@ -1,10 +1,11 @@
 use super::archive_ops::{has_explicit_archive_or_volume_ext, infer_preserved_package_extension};
 use super::fs_ops::{
     self, append_broken_suffix, collect_intact_prefix_paths, list_non_meta_files,
-    move_dir_contents, normalize_lexical_path, paths_overlap, publish_directory,
-    resolve_job_target_dir, sanitize_error_paths_for_config, stage_file_for_publish,
-    stage_file_hardlink_or_copy, unique_dir_path, unique_file_path, PathMatchIndex,
-    StagingDirGuard,
+    move_dir_contents, normalize_lexical_path, paths_on_different_filesystems, paths_overlap,
+    prepare_direct_unpack_dir_for_rename, publish_directory, resolve_job_target_dir,
+    restore_work_dir_stash, sanitize_error_paths_for_config, stage_ephemeral_unpack_file,
+    stage_file_hardlink_or_copy, stash_unretained_work_dir_entries, unique_dir_path,
+    unique_file_path, PathMatchIndex, StagingDirGuard,
 };
 use super::par2_helpers::format_capped_list;
 use super::PostProcResult;
@@ -17,7 +18,7 @@ use nzbrush_core::rar_recovery::is_rar_rev_file;
 use nzbrush_core::sorting::{
     assert_within_allowed_roots, collect_files_recursive, contains_disc_structure,
     plan_file_sort_in_root, run_cleanup_and_checks, select_deobfuscation_target,
-    unwrap_single_wrapper_dir,
+    unwrap_single_wrapper_dir, CleanupReport,
 };
 use nzbrush_core::state::{
     JobRecord, JobStatus, PostProcCheckpoint, PostProcCheckpointFile, ScriptLogRecord,
@@ -76,10 +77,7 @@ fn is_unpack_staging_appledouble_junk(unpack_staging: &Path, path: &Path) -> boo
     is_in_macosx_tree(unpack_staging, path) || is_confirmed_appledouble_file(path)
 }
 
-pub(super) fn resolve_safe_publish_staging_dest(
-    publish_staging: &Path,
-    rel_out: &Path,
-) -> Result<PathBuf> {
+fn validate_safe_publish_rel_path(publish_staging: &Path, rel_out: &Path) -> Result<()> {
     use std::path::Component;
 
     if rel_out.as_os_str().is_empty() || rel_out.is_absolute() {
@@ -109,6 +107,34 @@ pub(super) fn resolve_safe_publish_staging_dest(
     }
 
     let joined = publish_staging.join(rel_out);
+    let norm_root = normalize_lexical_path(publish_staging);
+    let norm_dest = normalize_lexical_path(&joined);
+    let strictly_inside = norm_dest.strip_prefix(&norm_root).ok().is_some_and(|rel| {
+        !rel.as_os_str().is_empty()
+            && !rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+    });
+    if !strictly_inside {
+        return Err(NzbError::SecurityBoundary(format!(
+            "Refusing to stage output outside publish staging: {}",
+            rel_out.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_safe_publish_staging_dest(
+    publish_staging: &Path,
+    rel_out: &Path,
+) -> Result<PathBuf> {
+    use std::path::Component;
+
+    validate_safe_publish_rel_path(publish_staging, rel_out)?;
+    let joined = publish_staging.join(rel_out);
     let dest = unique_file_path(&joined);
     let norm_root = normalize_lexical_path(publish_staging);
     let norm_dest = normalize_lexical_path(&dest);
@@ -128,6 +154,254 @@ pub(super) fn resolve_safe_publish_staging_dest(
         )));
     }
     Ok(dest)
+}
+
+#[derive(Default)]
+struct UnpackStagingScan {
+    files: Vec<PathBuf>,
+    subdirs: Vec<PathBuf>,
+    has_non_regular_entries: bool,
+}
+
+fn scan_unpack_staging_tree(unpack_staging: &Path) -> Result<UnpackStagingScan> {
+    let mut scan = UnpackStagingScan::default();
+    if !unpack_staging.exists() {
+        return Ok(scan);
+    }
+    let mut stack = vec![unpack_staging.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                scan.has_non_regular_entries = true;
+                scan.files.push(path);
+            } else if ft.is_dir() {
+                scan.subdirs.push(path.clone());
+                stack.push(path);
+            } else if ft.is_file() {
+                scan.files.push(path);
+            } else {
+                scan.has_non_regular_entries = true;
+                scan.files.push(path);
+            }
+        }
+    }
+    scan.files.sort();
+    Ok(scan)
+}
+
+enum CompiledCleanupPattern {
+    RelPath {
+        exact: String,
+        glob: Option<globset::GlobMatcher>,
+    },
+    FilenameGlob(Option<globset::GlobMatcher>),
+    ExactOrExt {
+        raw: String,
+        no_dot: String,
+        has_dot: bool,
+        starts_with_dot: bool,
+    },
+}
+
+impl CompiledCleanupPattern {
+    fn compile_list(patterns: &[String]) -> Vec<Self> {
+        let mut out = Vec::with_capacity(patterns.len());
+        for raw in patterns {
+            let p = raw.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if p.contains('/') {
+                let glob = globset::Glob::new(&p).ok().map(|g| g.compile_matcher());
+                out.push(Self::RelPath { exact: p, glob });
+                continue;
+            }
+            if p.contains('*') || p.contains('?') {
+                let glob = globset::Glob::new(&p).ok().map(|g| g.compile_matcher());
+                out.push(Self::FilenameGlob(glob));
+                continue;
+            }
+            let starts_with_dot = p.starts_with('.');
+            let has_dot = p.contains('.');
+            let no_dot = p.trim_start_matches('.').to_string();
+            out.push(Self::ExactOrExt {
+                raw: p,
+                no_dot,
+                has_dot,
+                starts_with_dot,
+            });
+        }
+        out
+    }
+
+    fn matches(&self, rel_l: &str, fname_l: &str, ext_l: &str) -> bool {
+        match self {
+            Self::RelPath { exact, glob } => {
+                glob.as_ref().is_some_and(|g| g.is_match(rel_l)) || rel_l == exact
+            }
+            Self::FilenameGlob(glob) => glob.as_ref().is_some_and(|g| g.is_match(fname_l)),
+            Self::ExactOrExt {
+                raw,
+                no_dot,
+                has_dot,
+                starts_with_dot,
+            } => {
+                fname_l == raw
+                    || (!ext_l.is_empty() && ext_l == no_dot && !has_dot)
+                    || (!ext_l.is_empty() && *starts_with_dot && ext_l == no_dot)
+            }
+        }
+    }
+}
+
+struct PlannedPublishFile {
+    root_dir: PathBuf,
+    src: PathBuf,
+    rel_out: PathBuf,
+    from_unpack_staging: bool,
+}
+
+/// Evaluate `run_cleanup_and_checks` rules against planned `work_dir` candidates without mutating
+/// `work_dir` yet, returning `(CleanupReport, retained_relative_paths)`.
+pub(super) fn evaluate_cleanup_plan_non_mutating(
+    virtual_staging_root: &Path,
+    candidates: &[(PathBuf, PathBuf)],
+    cfg: &Config,
+) -> Result<(CleanupReport, Vec<PathBuf>)> {
+    let allowed = cfg.effective_root_dirs();
+    assert_within_allowed_roots(virtual_staging_root, &allowed)?;
+
+    let mut items: Vec<(PathBuf, PathBuf, PathBuf)> = candidates
+        .iter()
+        .map(|(src, rel)| (src.clone(), rel.clone(), virtual_staging_root.join(rel)))
+        .collect();
+    items.sort_by(|a, b| a.2.cmp(&b.2));
+
+    let mut existing_items: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(items.len());
+    for (src, rel, vpath) in items {
+        if std::fs::symlink_metadata(&src).is_ok() {
+            existing_items.push((src, rel, vpath));
+        }
+    }
+
+    let non_sample_count = existing_items
+        .iter()
+        .filter(|(_, _, vpath)| !is_sample_like_path(vpath))
+        .count();
+    let compiled_patterns = CompiledCleanupPattern::compile_list(&cfg.cleanup_list);
+
+    let mut report = CleanupReport::default();
+    let mut retained_rels = Vec::with_capacity(existing_items.len());
+
+    for (src, rel_out, vpath) in existing_items {
+        if src.is_symlink() && assert_within_allowed_roots(&src, &allowed).is_err() {
+            report.errors.push(format!(
+                "Skipped symlink escaping root boundary: {}",
+                vpath.display()
+            ));
+            continue;
+        }
+
+        let rel_l = rel_out
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let fname_l = rel_out
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ext_l = rel_out
+            .extension()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if cfg.unwanted_extensions_mode != UnwantedExtAction::Off
+            && !ext_l.is_empty()
+            && cfg
+                .unwanted_extensions
+                .iter()
+                .any(|u| u.trim_start_matches('.').eq_ignore_ascii_case(&ext_l))
+        {
+            report.unwanted_matches.push(vpath.clone());
+        }
+
+        let remove_sample = is_sample_like_path(&vpath)
+            && (cfg.ignore_samples == 2 || (cfg.ignore_samples == 1 && non_sample_count > 0));
+        let matches_cleanup = compiled_patterns
+            .iter()
+            .any(|pat| pat.matches(&rel_l, &fname_l, &ext_l));
+
+        if remove_sample || matches_cleanup {
+            assert_within_allowed_roots(&src, &allowed)?;
+            report.removed_files.push(vpath);
+        } else {
+            report.retained_files.push(vpath);
+            retained_rels.push(rel_out);
+        }
+    }
+
+    Ok((report, retained_rels))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_retained_from_work_dir_and_publish(
+    work_dir: &Path,
+    staging_dir: &Path,
+    dest_dir: &Path,
+    nzo_id: &str,
+    omit_subdir: bool,
+    retained_rel_paths: &[PathBuf],
+    force_cross_fs: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<PathBuf>>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(staging_dir);
+    }
+    std::fs::create_dir_all(staging_dir)?;
+
+    let mut created_dirs: HashSet<PathBuf> =
+        HashSet::with_capacity(retained_rel_paths.len().min(32) + 2);
+    created_dirs.insert(staging_dir.to_path_buf());
+
+    for rel in retained_rel_paths {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            return Err(NzbError::Cancelled);
+        }
+        let src = work_dir.join(rel);
+        let dst = staging_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            if !created_dirs.contains(parent) {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    let _ = std::fs::remove_dir_all(staging_dir);
+                    return Err(err.into());
+                }
+                created_dirs.insert(parent.to_path_buf());
+            }
+        }
+        if let Err(err) = stage_file_hardlink_or_copy(&src, &dst) {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            return Err(err.into());
+        }
+    }
+
+    if omit_subdir {
+        let res = move_dir_contents(staging_dir, dest_dir, nzo_id, force_cross_fs, cancel);
+        let _ = std::fs::remove_dir_all(staging_dir);
+        res.map(Some)
+    } else {
+        let res = publish_directory(staging_dir, dest_dir, force_cross_fs, cancel);
+        if res.is_err() {
+            let _ = std::fs::remove_dir_all(staging_dir);
+        }
+        res.map(|()| None)
+    }
 }
 
 fn normalize_preserved_package_plan(
@@ -406,35 +680,25 @@ pub(super) async fn stage_and_publish_output(
 ) -> Result<PostProcResult> {
     super::sync_live_user_edits_with_baseline(store, job, verifying_baseline);
 
-    // Step 3: Assemble staging output directory (respecting Level 2 keep archives vs Level 3 delete archives/par2)
+    // Step 3: Gather candidate files & evaluate sorting/deobfuscation plans BEFORE creating
+    // staging links so same-FS directory-level fast paths can avoid O(N) hardlink+unlink loops.
     let local_publish_staging = job.work_dir.join(format!("_PUBLISH_{}", job.nzo_id));
     if local_publish_staging.exists() {
         let _ = std::fs::remove_dir_all(&local_publish_staging);
     }
-    let mut publish_on_target_fs = false;
-    let publish_staging = if unpack_on_target_fs && extracted_any {
-        if let Some(remote_publish) = try_prepare_target_fs_publish_staging(cfg, job) {
-            remote_staging_guard.track(remote_publish.clone());
-            publish_on_target_fs = true;
-            remote_publish
-        } else {
-            std::fs::create_dir_all(&local_publish_staging)?;
-            local_publish_staging
-        }
-    } else {
-        std::fs::create_dir_all(&local_publish_staging)?;
-        local_publish_staging
-    };
 
     // Gather files to publish alongside their source root so relative subdirectory structure
     // is preserved whenever `flat_unpack == false`.
     let mut candidate_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut unpack_scan = UnpackStagingScan::default();
+    let mut skipped_unpack_files: Vec<PathBuf> = Vec::new();
     if extracted_any {
         if !unpack_staging.is_dir() {
             return Err(NzbError::Storage(
                 "Unpack staging directory disappeared before publish".into(),
             ));
         }
+        unpack_scan = scan_unpack_staging_tree(&unpack_staging)?;
         for ef in &expected_extracted_files {
             if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(ef) {
                 continue;
@@ -442,7 +706,9 @@ pub(super) async fn stage_and_publish_output(
             if is_unpack_staging_appledouble_junk(&unpack_staging, ef) {
                 continue;
             }
-            if !ef.is_file() {
+            let known_regular =
+                !unpack_scan.has_non_regular_entries && unpack_scan.files.binary_search(ef).is_ok();
+            if !known_regular && !ef.is_file() {
                 return Err(NzbError::Storage(format!(
                     "Extracted file disappeared from unpack staging before publish: {}",
                     ef.file_name()
@@ -451,16 +717,17 @@ pub(super) async fn stage_and_publish_output(
                 )));
             }
         }
-        for f in collect_files_recursive(&unpack_staging)? {
-            if job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(&f) {
+        for f in &unpack_scan.files {
+            if (job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() && is_rar_rev_file(f))
+                || is_unpack_staging_appledouble_junk(&unpack_staging, f)
+            {
+                skipped_unpack_files.push(f.clone());
                 continue;
             }
-            if is_unpack_staging_appledouble_junk(&unpack_staging, &f) {
-                continue;
-            }
-            candidate_files.push((unpack_staging.clone(), f));
+            candidate_files.push((unpack_staging.clone(), f.clone()));
         }
     }
+    let unpack_candidate_count = candidate_files.len();
 
     let intact_downloaded_paths =
         collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
@@ -488,6 +755,7 @@ pub(super) async fn stage_and_publish_output(
         }
         candidate_files.push((job.work_dir.clone(), f));
     }
+    let has_work_dir_candidates = candidate_files.len() > unpack_candidate_count;
 
     // Unwrap redundant single top-level wrapper directory (e.g. `Release.Name/ep.bin` -> `ep.bin`,
     // `Film/VIDEO_TS/...` -> `VIDEO_TS/...`) when `!cfg.flat_unpack`.
@@ -504,19 +772,22 @@ pub(super) async fn stage_and_publish_output(
     let deobf_target =
         select_deobfuscation_target(&job.name, &candidate_files, skip_deobfuscate, cfg);
 
-    // Apply Sorting, Deobfuscation & Magic-byte extension recovery
-    let mut staged_files = Vec::new();
+    // Apply Sorting, Deobfuscation & Magic-byte extension recovery (in memory first!)
+    let mut planned: Vec<PlannedPublishFile> = Vec::with_capacity(candidate_files.len());
     let mut deobf_renames: Vec<String> = Vec::new();
-    for (root_dir, src) in candidate_files {
-        if !src.is_file() {
-            return Err(NzbError::Storage(format!(
-                "Staged candidate file disappeared before publish: {}",
-                src.file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "unknown".into())
-            )));
-        }
-        let fsize = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    for (idx, (root_dir, src)) in candidate_files.into_iter().enumerate() {
+        let from_unpack_staging = idx < unpack_candidate_count;
+        let fsize = match std::fs::metadata(&src) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => {
+                return Err(NzbError::Storage(format!(
+                    "Staged candidate file disappeared before publish: {}",
+                    src.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown".into())
+                )));
+            }
+        };
         let allow_deobf = deobf_target.as_deref() == Some(src.as_path());
         let mut plan = plan_file_sort_in_root(
             &job.name,
@@ -549,16 +820,13 @@ pub(super) async fn stage_and_publish_output(
         } else {
             plan.relative_output_path
         };
-        let dest = resolve_safe_publish_staging_dest(&publish_staging, &rel_out)?;
-        if let Some(p) = dest.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        if unpack_on_target_fs && publish_on_target_fs && src.starts_with(&unpack_staging) {
-            stage_file_for_publish(&src, &dest, true)?;
-        } else {
-            stage_file_hardlink_or_copy(&src, &dest)?;
-        }
-        staged_files.push(dest);
+        validate_safe_publish_rel_path(&local_publish_staging, &rel_out)?;
+        planned.push(PlannedPublishFile {
+            root_dir,
+            src,
+            rel_out,
+            from_unpack_staging,
+        });
     }
     if !deobf_renames.is_empty() {
         tracing::info!(
@@ -570,13 +838,182 @@ pub(super) async fn stage_and_publish_output(
         );
     }
 
+    // Check Path B eligibility: direct multi-file download in `job.work_dir` with zero renames,
+    // zero `.broken` suffixes, zero `rel_out` collisions, `!omit_subdir`, and `!force_cross_device_copy`.
+    let (_, omit_subdir_preview) = resolve_job_target_dir(cfg, &job.category);
+    let use_non_mutating_work_dir_plan = !extracted_any
+        && !omit_subdir_preview
+        && !faults.force_cross_device_copy.load(Ordering::SeqCst)
+        && !faults.simulate_different_target_fs.load(Ordering::SeqCst)
+        && !planned.is_empty()
+        && {
+            let mut seen_rels: HashSet<&Path> = HashSet::with_capacity(planned.len());
+            planned.iter().all(|item| {
+                !item.from_unpack_staging
+                    && item.src.strip_prefix(&job.work_dir).ok() == Some(item.rel_out.as_path())
+                    && seen_rels.insert(item.rel_out.as_path())
+            })
+        };
+
+    let mut publish_on_target_fs = false;
+    let mut moved_from_unpack_staging = false;
+    let publish_staging: PathBuf;
+    let staged_count: usize;
+    let cleanup: CleanupReport;
+    let retained_rel_paths: Vec<PathBuf>;
+    let has_exact_retained_rels: bool;
+
+    if use_non_mutating_work_dir_plan {
+        publish_staging = local_publish_staging.clone();
+        staged_count = planned.len();
+        let src_and_rels: Vec<(PathBuf, PathBuf)> = planned
+            .iter()
+            .map(|item| (item.src.clone(), item.rel_out.clone()))
+            .collect();
+        let (rep, rels) =
+            evaluate_cleanup_plan_non_mutating(&local_publish_staging, &src_and_rels, cfg)?;
+        cleanup = rep;
+        retained_rel_paths = rels;
+        has_exact_retained_rels = true;
+    } else {
+        publish_staging = if unpack_on_target_fs && extracted_any {
+            if let Some(remote_publish) = try_prepare_target_fs_publish_staging(cfg, job) {
+                remote_staging_guard.track(remote_publish.clone());
+                publish_on_target_fs = true;
+                remote_publish
+            } else {
+                std::fs::create_dir_all(&local_publish_staging)?;
+                local_publish_staging.clone()
+            }
+        } else {
+            std::fs::create_dir_all(&local_publish_staging)?;
+            local_publish_staging.clone()
+        };
+
+        // Path A: When ALL candidate files originate from `unpack_staging` on the same staging FS
+        // (`unpack_on_target_fs == publish_on_target_fs`), share a single `direct_src_dir`
+        // (`unpack_staging` itself or `unpack_staging/<unwrapped_wrapper>`) with zero file renames
+        // and no extra uncollected files other than skipped `.rev` / AppleDouble junk, prune the
+        // skipped junk and `rename(&direct_src_dir, &publish_staging)` in O(1)!
+        let mut staged_files: Vec<PathBuf> = Vec::with_capacity(planned.len());
+        let can_direct_rename_unpack = extracted_any
+            && !has_work_dir_candidates
+            && !unpack_scan.has_non_regular_entries
+            && !planned.is_empty()
+            && unpack_on_target_fs == publish_on_target_fs
+            && {
+                let direct_src_dir = &planned[0].root_dir;
+                let valid_src_root = direct_src_dir == &unpack_staging
+                    || direct_src_dir.parent() == Some(unpack_staging.as_path());
+                if !valid_src_root {
+                    false
+                } else {
+                    let mut seen_rels: HashSet<&Path> = HashSet::with_capacity(planned.len());
+                    let all_identity = planned.iter().all(|item| {
+                        item.from_unpack_staging
+                            && &item.root_dir == direct_src_dir
+                            && item.src.strip_prefix(direct_src_dir).ok()
+                                == Some(item.rel_out.as_path())
+                            && seen_rels.insert(item.rel_out.as_path())
+                    });
+                    if !all_identity {
+                        false
+                    } else {
+                        let total_in_root = unpack_scan
+                            .files
+                            .iter()
+                            .filter(|p| p.starts_with(direct_src_dir))
+                            .count();
+                        let skipped_in_root = skipped_unpack_files
+                            .iter()
+                            .filter(|p| p.starts_with(direct_src_dir))
+                            .count();
+                        planned.len().saturating_add(skipped_in_root) == total_in_root
+                    }
+                }
+            };
+
+        let mut did_direct_rename_unpack = false;
+        if can_direct_rename_unpack {
+            let direct_src_dir = planned[0].root_dir.clone();
+            let retained_srcs: Vec<PathBuf> = planned.iter().map(|item| item.src.clone()).collect();
+            let rename_res = prepare_direct_unpack_dir_for_rename(
+                &direct_src_dir,
+                &skipped_unpack_files,
+                &unpack_scan.subdirs,
+                &retained_srcs,
+            )
+            .and_then(|()| {
+                std::fs::remove_dir(&publish_staging)?;
+                match std::fs::rename(&direct_src_dir, &publish_staging) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        let _ = std::fs::create_dir_all(&publish_staging);
+                        Err(err)
+                    }
+                }
+            });
+            if rename_res.is_ok() {
+                did_direct_rename_unpack = true;
+                moved_from_unpack_staging = true;
+                if direct_src_dir == unpack_staging
+                    || std::fs::remove_dir_all(&unpack_staging).is_ok()
+                {
+                    remote_staging_guard.disarm(&unpack_staging);
+                }
+                for item in &planned {
+                    staged_files.push(publish_staging.join(&item.rel_out));
+                }
+            }
+        }
+
+        if !did_direct_rename_unpack {
+            if !publish_staging.is_dir() {
+                std::fs::create_dir_all(&publish_staging)?;
+            }
+            let mut created_dirs: HashSet<PathBuf> =
+                HashSet::with_capacity(planned.len().min(32) + 2);
+            created_dirs.insert(publish_staging.clone());
+
+            for item in &planned {
+                let dest = resolve_safe_publish_staging_dest(&publish_staging, &item.rel_out)?;
+                if let Some(p) = dest.parent() {
+                    if !created_dirs.contains(p) {
+                        std::fs::create_dir_all(p)?;
+                        created_dirs.insert(p.to_path_buf());
+                    }
+                }
+                if item.from_unpack_staging
+                    && unpack_on_target_fs == publish_on_target_fs
+                    && item.src.starts_with(&unpack_staging)
+                {
+                    moved_from_unpack_staging = true;
+                    stage_ephemeral_unpack_file(&item.src, &dest)?;
+                } else {
+                    stage_file_hardlink_or_copy(&item.src, &dest)?;
+                }
+                staged_files.push(dest);
+            }
+        }
+
+        staged_count = staged_files.len();
+        cleanup = run_cleanup_and_checks(&publish_staging, cfg)?;
+        let rels: Vec<PathBuf> = cleanup
+            .retained_files
+            .iter()
+            .filter_map(|p| p.strip_prefix(&publish_staging).ok().map(Path::to_path_buf))
+            .collect();
+        has_exact_retained_rels = rels.len() == cleanup.retained_files.len();
+        retained_rel_paths = rels;
+    }
+
     // Step 4: Cleanup & Unwanted Extensions Check on Final Files
-    let cleanup = run_cleanup_and_checks(&publish_staging, cfg)?;
-    let expected_after_cleanup = staged_files
-        .len()
-        .saturating_sub(cleanup.removed_files.len());
+    let expected_after_cleanup = staged_count.saturating_sub(cleanup.removed_files.len());
     if cleanup.retained_files.len() + cleanup.errors.len() < expected_after_cleanup {
         let _ = std::fs::remove_dir_all(&publish_staging);
+        if unpack_on_target_fs || moved_from_unpack_staging {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+        }
         return Err(NzbError::Storage(format!(
             "Publish staging lost file(s) before cleanup ({} retained vs {} expected)",
             cleanup.retained_files.len(),
@@ -643,7 +1080,7 @@ pub(super) async fn stage_and_publish_output(
         match cfg.unwanted_extensions_mode {
             UnwantedExtAction::Pause => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
-                if unpack_on_target_fs {
+                if unpack_on_target_fs || moved_from_unpack_staging {
                     let _ = std::fs::remove_dir_all(&unpack_staging);
                 }
                 if let Ok(files) = list_non_meta_files(&job.work_dir) {
@@ -666,7 +1103,7 @@ pub(super) async fn stage_and_publish_output(
             }
             UnwantedExtAction::Fail => {
                 let _ = std::fs::remove_dir_all(&publish_staging);
-                if unpack_on_target_fs {
+                if unpack_on_target_fs || moved_from_unpack_staging {
                     let _ = std::fs::remove_dir_all(&unpack_staging);
                 }
                 script_ctx.unwanted_ext = true;
@@ -696,6 +1133,9 @@ pub(super) async fn stage_and_publish_output(
     // Step 5: Atomic / Cross-Volume Publish to Category Target Directory
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(&publish_staging);
+        if moved_from_unpack_staging {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+        }
         return Err(NzbError::Cancelled);
     }
     if job.status != JobStatus::Moving {
@@ -703,16 +1143,28 @@ pub(super) async fn stage_and_publish_output(
         let _ = store.update_job_progress(job);
     }
     let (target_base, omit_subdir) = resolve_job_target_dir(cfg, &job.category);
-    assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs())?;
+    if let Err(err) = assert_within_allowed_roots(&target_base, &cfg.effective_root_dirs()) {
+        let _ = std::fs::remove_dir_all(&publish_staging);
+        if moved_from_unpack_staging {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+        }
+        return Err(err);
+    }
 
     if faults.disk_full_complete.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&publish_staging);
+        if moved_from_unpack_staging {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+        }
         return Err(NzbError::DiskFull(
             "Injected fault: complete destination disk full".into(),
         ));
     }
     if faults.fail_at_publish_start.load(Ordering::SeqCst) {
         let _ = std::fs::remove_dir_all(&publish_staging);
+        if moved_from_unpack_staging {
+            let _ = std::fs::remove_dir_all(&unpack_staging);
+        }
         return Err(NzbError::Storage(
             "Injected fault: crash at publish start".into(),
         ));
@@ -734,6 +1186,14 @@ pub(super) async fn stage_and_publish_output(
         let desired = target_base.join(nzbrush_core::nzb::sanitize_dir_name(&job.name));
         unique_dir_path(&desired)
     };
+    let try_direct_work_dir_rename = use_non_mutating_work_dir_plan
+        && !omit_subdir
+        && !force_cross
+        && !faults.simulate_different_target_fs.load(Ordering::SeqCst)
+        && !retained_rel_paths.is_empty()
+        && job.work_dir.parent().is_some()
+        && !paths_overlap(&job.work_dir, &dest_for_publish)
+        && !paths_on_different_filesystems(&job.work_dir, &target_base);
 
     // Execute publish AND atomic `published = true` persistence synchronously inside the SAME
     // `spawn_blocking` closure so:
@@ -774,7 +1234,73 @@ pub(super) async fn stage_and_publish_output(
     let publish_res = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
         let mut remote_staging_guard = remote_staging_guard;
-        let published_files_opt: Result<Option<Vec<PathBuf>>> = if omit_subdir {
+        let mut used_direct_work_dir_rename = false;
+        let mut stash_dir = PathBuf::new();
+        let mut stashed_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        let published_files_opt: Result<Option<Vec<PathBuf>>> = if use_non_mutating_work_dir_plan {
+            if try_direct_work_dir_rename {
+                let work_parent = work_dir_c
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                stash_dir = work_parent.join(format!(
+                    ".nzbrush_pubstash_{}",
+                    nzbrush_core::nzb::sanitize_filename(&job_snap.nzo_id)
+                ));
+                match stash_unretained_work_dir_entries(&work_dir_c, &stash_dir, &retained_rel_paths)
+                {
+                    Ok(moves) => {
+                        if cancel_pub.load(Ordering::Relaxed) {
+                            restore_work_dir_stash(&moves, &stash_dir);
+                            Err(NzbError::Cancelled)
+                        } else if std::fs::rename(&work_dir_c, &dest_c).is_ok() {
+                            used_direct_work_dir_rename = true;
+                            stashed_moves = moves;
+                            Ok(None)
+                        } else {
+                            // Cross-mount `EXDEV` or directory rename failure: restore `work_dir_c`
+                            // completely, then stage retained files into `staging_c` and publish!
+                            restore_work_dir_stash(&moves, &stash_dir);
+                            stage_retained_from_work_dir_and_publish(
+                                &work_dir_c,
+                                &staging_c,
+                                &dest_c,
+                                &job_snap.nzo_id,
+                                omit_subdir,
+                                &retained_rel_paths,
+                                force_cross,
+                                &cancel_pub,
+                            )
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(NzbError::Storage(err.to_string()))
+                    }
+                    Err(_) => stage_retained_from_work_dir_and_publish(
+                        &work_dir_c,
+                        &staging_c,
+                        &dest_c,
+                        &job_snap.nzo_id,
+                        omit_subdir,
+                        &retained_rel_paths,
+                        force_cross,
+                        &cancel_pub,
+                    ),
+                }
+            } else {
+                stage_retained_from_work_dir_and_publish(
+                    &work_dir_c,
+                    &staging_c,
+                    &dest_c,
+                    &job_snap.nzo_id,
+                    omit_subdir,
+                    &retained_rel_paths,
+                    force_cross,
+                    &cancel_pub,
+                )
+            }
+        } else if omit_subdir {
             let r = move_dir_contents(
                 &staging_c,
                 &dest_c,
@@ -806,16 +1332,43 @@ pub(super) async fn stage_and_publish_output(
         };
 
         if fail_after_publish {
+            if used_direct_work_dir_rename && stash_dir.exists() {
+                let _ = std::fs::remove_dir_all(&stash_dir);
+            }
             // Preserve fault-injection point between publish and DB commit.
             return Ok((dest_c, Vec::new(), job_snap, true));
         }
 
         let final_files = match published_files_opt {
             Some(files) => files,
-            None => collect_files_recursive(&dest_c)?,
+            None => {
+                if !dest_c.is_dir() {
+                    if used_direct_work_dir_rename {
+                        restore_work_dir_stash(&stashed_moves, &stash_dir);
+                    }
+                    return Err(NzbError::Storage(
+                        "Published destination directory missing after publish".into(),
+                    ));
+                }
+                if has_exact_retained_rels {
+                    let mut files: Vec<PathBuf> =
+                        retained_rel_paths.iter().map(|r| dest_c.join(r)).collect();
+                    if publish_on_target_fs {
+                        files.retain(|f| f.is_file());
+                    }
+                    files.sort();
+                    files
+                } else {
+                    collect_files_recursive(&dest_c)?
+                }
+            }
         };
         if final_files.len() < expected_publish_count {
-            if omit_subdir {
+            if used_direct_work_dir_rename {
+                if std::fs::rename(&dest_c, &work_dir_c).is_ok() {
+                    restore_work_dir_stash(&stashed_moves, &stash_dir);
+                }
+            } else if omit_subdir {
                 for f in &final_files {
                     let _ = std::fs::remove_file(f);
                 }
@@ -844,9 +1397,17 @@ pub(super) async fn stage_and_publish_output(
         if has_script {
             job_snap.status = JobStatus::RunningScript;
         }
-        store_pub.update_job_progress(&job_snap)?;
+        if let Err(db_err) = store_pub.update_job_progress(&job_snap) {
+            if used_direct_work_dir_rename && std::fs::rename(&dest_c, &work_dir_c).is_ok() {
+                restore_work_dir_stash(&stashed_moves, &stash_dir);
+            }
+            return Err(db_err);
+        }
 
-        // Clean up temporary staging & work directory only AFTER `published = true` is durable.
+        // Clean up temporary staging, stash & work directory only AFTER `published = true` is durable.
+        if used_direct_work_dir_rename && stash_dir.exists() {
+            let _ = std::fs::remove_dir_all(&stash_dir);
+        }
         let _ = std::fs::remove_dir_all(&unpack_c);
         remote_staging_guard.disarm(&unpack_c);
         let _ = std::fs::remove_dir_all(&work_dir_c);
