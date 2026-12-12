@@ -68,9 +68,10 @@ struct HydratedWatchDir {
     dev: Option<u64>,
     /// Shallowest canonical ancestor path sharing `dev` whose immediate parent sits on a
     /// different filesystem (`dev(mount_root) != dev(mount_root.parent())`). `None` when `dir`
-    /// resides on the root filesystem. If `mount_root` later ceases to be a mountpoint
-    /// (`dev(mount_root) == dev(mount_root.parent())`), `dir` has been unmounted regardless of
-    /// whether outer mounts were remounted or `st_dev` numbers were reused/swapped.
+    /// resides on the root filesystem or when an ancestor `stat` fails. `dir` is considered
+    /// unmounted when `mount_root` ceases to be a mountpoint AND `dir`'s current mount boundary
+    /// moved strictly shallower (an ancestor of `mount_root`) or back to the root filesystem
+    /// (`None`), allowing deeper remounts and symlink retargeting to a different mounted volume.
     mount_root: Option<PathBuf>,
     loaded: bool,
     failed: bool,
@@ -277,6 +278,22 @@ impl WatchScanner {
         Self::is_mountpoint_with(mount_root, |p| self.path_dev(p))
     }
 
+    /// Returns `true` when the recorded `baseline_mount_root` is no longer a mountpoint AND
+    /// `watch_dir`'s current mount boundary is either `None` (back on the root filesystem) or a
+    /// strictly shallower ancestor of `baseline_mount_root` (e.g. an inner nested mount unmounted
+    /// onto its outer mount). Moving the mount boundary deeper (e.g. `/nas` -> `/nas/usenet`) or
+    /// retargeting a symlink onto another mounted volume (`nasA` -> `nasB`) returns `false`.
+    fn is_mount_boundary_unmounted(
+        &self,
+        baseline_mount_root: Option<&Path>,
+        cur_mount_root: Option<&Path>,
+    ) -> bool {
+        baseline_mount_root.is_some_and(|mr| {
+            !self.is_mountpoint_active(mr)
+                && cur_mount_root.is_none_or(|cur| cur != mr && mr.starts_with(cur))
+        })
+    }
+
     fn is_watchable_or_claim_filename(fname: &str) -> bool {
         if fname.starts_with(".nzbrush_claim_") {
             return parse_orphaned_watch_claim_filename(fname).is_some();
@@ -313,10 +330,10 @@ impl WatchScanner {
         let mut baseline_mount_root = cur_mount_root.clone();
         if let Some(prev) = hydrated_dir.as_mut() {
             if prev.dir == watch_dir {
-                let mount_unmounted = prev
-                    .mount_root
-                    .as_deref()
-                    .is_some_and(|mr| !self.is_mountpoint_active(mr));
+                let mount_unmounted = self.is_mount_boundary_unmounted(
+                    prev.mount_root.as_deref(),
+                    cur_mount_root.as_deref(),
+                );
                 let dev_changed = (prev.dev.is_some() && prev.dev != cur_dev)
                     || prev.mount_root != cur_mount_root
                     || mount_unmounted;
@@ -697,9 +714,10 @@ impl WatchScanner {
                 .map(|prev| (prev.dev, prev.mount_root.clone()))
                 .unwrap_or((None, None))
         };
-        let mount_boundary_unmounted = baseline_mount_root
-            .as_deref()
-            .is_some_and(|mr| !self.is_mountpoint_active(mr));
+        let mount_boundary_unmounted = self.is_mount_boundary_unmounted(
+            baseline_mount_root.as_deref(),
+            cur_mount_root.as_deref(),
+        );
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {

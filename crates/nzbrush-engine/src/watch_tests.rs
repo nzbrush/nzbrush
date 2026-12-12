@@ -783,9 +783,8 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
     assert!(watch_dir.is_dir());
     assert!(std::fs::read_dir(&watch_dir).unwrap().next().is_none());
 
-    // Direct unit verification covering empty dir, .DS_Store-only, NOT_MOUNTED (both cold
-    // start and st_dev change), remount with new.nzb after old files deleted (P2-1), SQLite
-    // hydration error recovery (P3-1), and unpersisted crash-orphan claim recovery (P3-2).
+    // Direct unit verification covering empty dir, .DS_Store-only, NOT_MOUNTED cold start,
+    // mount-boundary transitions, SQLite hydration error recovery, and unpersisted orphan claims.
     let direct = WatchScanner::new();
     for (label, setup_file) in [
         ("empty", None),
@@ -861,6 +860,11 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
             Some(mounted_dev),
             "tick {tick}: mounted st_dev baseline must stay intact while unmounted"
         );
+        assert_eq!(
+            direct.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+            Some(canon_watch.clone()),
+            "tick {tick}: mount_root baseline must stay intact while unmounted"
+        );
     }
     // Stray .nzb AND same-named durable collision written into bare unmounted mountpoint:
     let stray_nzb = watch_dir.join("stray_local.nzb");
@@ -876,6 +880,10 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
         assert!(direct.take_pruned_paths().is_empty());
         assert_eq!(direct.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(mounted_dev));
+        assert_eq!(
+            direct.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+            Some(canon_watch.clone())
+        );
     }
     std::fs::remove_file(&stray_nzb).unwrap();
     std::fs::remove_file(&colliding_stray).unwrap();
@@ -957,8 +965,8 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
     // 3) Nested mount (`/outer/inner/watch`, outer=236, inner=238, root=100):
     //    - inner unmounted (236) -> protected
     //    - inner + outer unmounted (100) -> protected
-    //    - P3-2: inner stays unmounted while outer remounts with new dev 237 -> STILL protected!
-    //    - P3-1: both remount & SWAP dev numbers (outer 236->238, inner 238->236) -> ALLOWED!
+    //    - inner stays unmounted while outer remounts with new dev 237 -> STILL protected!
+    //    - both remount & SWAP dev numbers (outer 236->238, inner 238->236) -> ALLOWED!
     let outer_dir = tmp.path().join("outer_mnt");
     let inner_dir = outer_dir.join("inner_mnt");
     let nested_watch = inner_dir.join("watch");
@@ -1000,7 +1008,7 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
     for (label, inner_d, outer_d) in [
         ("inner unmounted to outer", 236, 236),
         ("inner and outer unmounted to root", 100, 100),
-        ("P3-2: inner unmounted while outer remounted to new dev 237", 237, 237),
+        ("inner unmounted while outer remounted to new dev 237", 237, 237),
     ] {
         set_nested_devs(&nested_scanner, inner_d, outer_d, 100);
         nested_scanner.ensure_hydrated(&nested_watch, || Ok(nested_persisted.clone()));
@@ -1010,20 +1018,134 @@ async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_
         );
         assert!(nested_scanner.take_pruned_paths().is_empty(), "{label}");
         assert_eq!(nested_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(238));
+        assert_eq!(
+            nested_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+            Some(canon_inner.clone()),
+            "{label}: mount_root baseline must stay intact"
+        );
     }
-    // P3-1: both remount AND swap dev numbers (outer 236->238, inner 238->236) -> must ingest!
+    // Both remount AND swap dev numbers (outer 236->238, inner 238->236) -> must ingest!
     set_nested_devs(&nested_scanner, 236, 238, 100);
     nested_scanner.ensure_hydrated(&nested_watch, || Ok(nested_persisted.clone()));
     let (r_swapped, _) = nested_scanner.discover_candidates(&nested_watch, false).unwrap();
     assert_eq!(
         r_swapped.len(),
         1,
-        "P3-1: nested mount with swapped outer/inner st_dev must NOT stall"
+        "nested mount with swapped outer/inner st_dev must NOT stall"
     );
     assert_eq!(nested_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.dev), Some(236));
     assert_eq!(nested_scanner.take_pruned_paths().len(), 1);
 
-    // 4) Non-vacuous symlink & single-segment relative path canonicalization tests (P3-A):
+    // 4) Deeper mount boundary (`/nas` unmounted, new volume mounted at `/nas/usenet` with dev 300)
+    //    and symlink retargeting (`watch_link` changed from unmounted `nasA/watch` to mounted
+    //    `nasB/watch` with dev 300) must refresh baseline and ingest immediately; retargeting to
+    //    an unmounted root-FS dir must stay protected.
+    let deeper_scanner = WatchScanner::new();
+    set_nas_devs(&deeper_scanner, 200, 100);
+    deeper_scanner.ensure_hydrated(&nas_watch, || Ok(nas_persisted.clone()));
+    assert_eq!(
+        deeper_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+        Some(canon_nas_root.clone())
+    );
+    {
+        let nu = canon_nas_usenet.clone();
+        let nw = canon_nas_watch.clone();
+        *deeper_scanner.path_dev_override.lock() = Some(std::sync::Arc::new(move |p: &Path| {
+            if p == nw || p == nu {
+                Some(300)
+            } else {
+                Some(100)
+            }
+        }));
+    }
+    deeper_scanner.ensure_hydrated(&nas_watch, || Ok(nas_persisted.clone()));
+    let (r_deeper, _) = deeper_scanner.discover_candidates(&nas_watch, false).unwrap();
+    assert_eq!(
+        r_deeper.len(),
+        1,
+        "moving mount boundary deeper (/nas -> /nas/usenet) must refresh baseline and ingest"
+    );
+    assert_eq!(
+        deeper_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+        Some(canon_nas_usenet.clone())
+    );
+    assert_eq!(deeper_scanner.take_pruned_paths().len(), 1);
+
+    #[cfg(unix)]
+    {
+        let nas_b_root = tmp.path().join("nas_b_mount");
+        let nas_b_watch = nas_b_root.join("watch");
+        std::fs::create_dir_all(&nas_b_watch).unwrap();
+        std::fs::write(nas_b_watch.join("nas_b_new.nzb"), b"<nzb/>").unwrap();
+        let canon_nas_b_root = std::fs::canonicalize(&nas_b_root).unwrap();
+        let canon_nas_b_watch = std::fs::canonicalize(&nas_b_watch).unwrap();
+
+        let retarget_holder = tmp.path().join("retarget_holder");
+        std::fs::create_dir_all(&retarget_holder).unwrap();
+        let retarget_link = retarget_holder.join("watch_link");
+        std::os::unix::fs::symlink(&nas_watch, &retarget_link).unwrap();
+        let link_persisted = vec![WatchFileStateRecord {
+            path: retarget_link.join("old_a.nzb").to_string_lossy().into_owned(),
+            status: "ingested".into(),
+            file_len: 10,
+            mtime_sec: Some(1_700_000_000),
+            mtime_nsec: Some(0),
+            completed_indices: Vec::new(),
+            had_enqueued: false,
+        }];
+        let retarget_scanner = WatchScanner::new();
+        set_nas_devs(&retarget_scanner, 200, 100);
+        retarget_scanner.ensure_hydrated(&retarget_link, || Ok(link_persisted.clone()));
+        assert_eq!(
+            retarget_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+            Some(canon_nas_root.clone())
+        );
+
+        // Retarget symlink from unmounted nasA (dev=100) to mounted nasB (dev=300): must ingest!
+        std::fs::remove_file(&retarget_link).unwrap();
+        std::os::unix::fs::symlink(&nas_b_watch, &retarget_link).unwrap();
+        {
+            let nb_r = canon_nas_b_root.clone();
+            let nb_w = canon_nas_b_watch.clone();
+            *retarget_scanner.path_dev_override.lock() =
+                Some(std::sync::Arc::new(move |p: &Path| {
+                    if p == nb_w || p == nb_r {
+                        Some(300)
+                    } else {
+                        Some(100)
+                    }
+                }));
+        }
+        retarget_scanner.ensure_hydrated(&retarget_link, || Ok(link_persisted.clone()));
+        let (r_retarget, _) = retarget_scanner.discover_candidates(&retarget_link, false).unwrap();
+        assert_eq!(
+            r_retarget.len(),
+            1,
+            "symlink retargeted to a mounted volume must refresh baseline and ingest"
+        );
+        assert_eq!(
+            retarget_scanner.hydrated_dir.lock().as_ref().and_then(|h| h.mount_root.clone()),
+            Some(canon_nas_b_root.clone())
+        );
+        assert_eq!(retarget_scanner.take_pruned_paths().len(), 1);
+
+        // Retargeting to an unmounted root-FS directory (cur_mount_root == None) stays protected!
+        let unmounted_b_dir = tmp.path().join("unmounted_b");
+        std::fs::create_dir_all(&unmounted_b_dir).unwrap();
+        std::fs::write(unmounted_b_dir.join("stray.nzb"), b"<nzb/>").unwrap();
+        std::fs::remove_file(&retarget_link).unwrap();
+        std::os::unix::fs::symlink(&unmounted_b_dir, &retarget_link).unwrap();
+        *retarget_scanner.path_dev_override.lock() =
+            Some(std::sync::Arc::new(|_p: &Path| Some(100)));
+        retarget_scanner.ensure_hydrated(&retarget_link, || Ok(link_persisted.clone()));
+        assert!(
+            retarget_scanner.discover_candidates(&retarget_link, false).unwrap().0.is_empty(),
+            "symlink retargeted to unmounted root-FS dir must stay protected"
+        );
+        assert!(retarget_scanner.take_pruned_paths().is_empty());
+    }
+
+    // 5) Non-vacuous symlink & single-segment relative path canonicalization checks:
     //    Removing `std::fs::canonicalize` inside `find_mount_root_with` fails BOTH checks.
     #[cfg(unix)]
     {
