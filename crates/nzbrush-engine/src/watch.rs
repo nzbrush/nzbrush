@@ -65,7 +65,7 @@ type WatchFileSig = (u64, Option<SystemTime>);
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
 pub struct WatchScanner {
-    hydrated_dir: Mutex<Option<PathBuf>>,
+    hydrated_dir: Mutex<Option<(PathBuf, Option<u64>)>>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -176,19 +176,34 @@ impl WatchScanner {
         self.claimed_retries.lock().clear();
     }
 
+    fn watch_dir_dev(path: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).ok().map(|m| m.dev())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
-    /// If `watch_dir` changed or was previously reset after disappearing (e.g. NAS unmount),
-    /// in-memory state is cleared and reloaded using only records belonging to `watch_dir`.
+    /// If `watch_dir` changed, switched filesystem devices (`st_dev`), or was previously reset
+    /// after disappearing/unmounting (e.g. NAS unmount), in-memory state is cleared and reloaded
+    /// using only records belonging to `watch_dir`.
     pub fn ensure_hydrated(
         &self,
         watch_dir: &Path,
         load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>,
     ) {
+        let cur_dev = Self::watch_dir_dev(watch_dir);
         let mut hydrated_dir = self.hydrated_dir.lock();
-        if hydrated_dir.as_deref() == Some(watch_dir) {
-            return;
-        }
-        if hydrated_dir.is_some() {
+        if let Some((prev_dir, prev_dev)) = hydrated_dir.as_ref() {
+            if prev_dir == watch_dir && *prev_dev == cur_dev {
+                return;
+            }
             self.clear_in_memory_state();
             *hydrated_dir = None;
         }
@@ -199,7 +214,7 @@ impl WatchScanner {
                 .collect();
             self.clear_in_memory_state();
             self.hydrate_persisted_state(scoped);
-            *hydrated_dir = Some(watch_dir.to_path_buf());
+            *hydrated_dir = Some((watch_dir.to_path_buf(), cur_dev));
         }
     }
 
@@ -493,10 +508,33 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
+        let cur_dev = Self::watch_dir_dev(watch_dir);
+        {
+            let mut hydrated_dir = self.hydrated_dir.lock();
+            if let Some((prev_dir, prev_dev)) = hydrated_dir.as_ref() {
+                if prev_dir == watch_dir && prev_dev.is_some() && *prev_dev != cur_dev {
+                    tracing::warn!(
+                        component = "watch",
+                        dir = %watch_dir.display(),
+                        prev_dev = ?prev_dev,
+                        cur_dev = ?cur_dev,
+                        "Watch directory filesystem device changed; preserving persisted watch state across mount boundary"
+                    );
+                    self.clear_in_memory_state();
+                    *hydrated_dir = None;
+                    return Ok((ready, in_progress));
+                }
+            }
+        }
+
+        let mut watch_dir_has_entries = false;
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {
-                Ok(e) => e,
+                Ok(e) => {
+                    watch_dir_has_entries = true;
+                    e
+                }
                 Err(e) => {
                     tracing::warn!(
                         component = "watch",
@@ -550,6 +588,23 @@ impl WatchScanner {
             }
         }
         raw_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if !watch_dir_has_entries {
+            let mut hydrated_dir = self.hydrated_dir.lock();
+            let has_durable_state = !self.rejected_files.lock().is_empty()
+                || !self.ingested_files.lock().is_empty()
+                || !self.partial_containers.lock().is_empty();
+            if has_durable_state {
+                tracing::warn!(
+                    component = "watch",
+                    dir = %watch_dir.display(),
+                    "Watch directory is completely empty while durable watch state exists; preserving persisted state against unmounted mountpoint"
+                );
+                self.clear_in_memory_state();
+                *hydrated_dir = None;
+                return Ok((ready, in_progress));
+            }
+        }
 
         let present_paths: HashSet<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
         let mut seen = self.seen_sizes.lock();
@@ -1632,5 +1687,195 @@ mod tests {
             std::io::ErrorKind::NotFound,
             "enoent"
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_and_remounts() {
+        use crate::engine::NzbEngine;
+        use nzbrush_core::config::Config;
+        use nzbrush_core::state::StateStore;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let watch_dir = tmp.path().join("watch_mountpoint");
+        let unmounted_staging = tmp.path().join("unmounted_staging");
+        let script_dir = tmp.path().join("scripts");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        std::fs::create_dir_all(&unmounted_staging).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let mut cfg = Config::with_base_dir(&data_dir);
+        let download_dir = cfg.download_dir.clone();
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
+        let _wd_guard = RestoreDirModeOnDrop(watch_dir.clone());
+
+        let step_file = tmp.path().join("empty_mount_step");
+        let script_path = script_dir.join("empty_mount_pre.sh");
+        let script_body = format!(
+            "#!/bin/sh\n\
+             n=0\n\
+             if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
+             n=$((n + 1))\n\
+             echo \"$n\" > \"{step}\"\n\
+             if [ \"$n\" -eq 1 ]; then\n\
+               chmod 0555 \"{wd}\"\n\
+             elif [ \"$n\" -eq 3 ]; then\n\
+               chmod 0555 \"{dl}\"\n\
+             fi\n\
+             echo 1\n",
+            step = step_file.display(),
+            wd = watch_dir.display(),
+            dl = download_dir.display(),
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        cfg.watch_dir = Some(watch_dir.clone());
+        cfg.script_dir = Some(script_dir);
+        cfg.pre_script = Some("empty_mount_pre.sh".into());
+
+        let engine = NzbEngine::new(cfg).unwrap();
+        let store = StateStore::open(engine.state_db_path()).unwrap();
+
+        // Phase 1: ingest done.nzb while watch_dir turns 0555 -> cleanup-only claim + "ingested" row.
+        let done_nzb = watch_dir.join("done.nzb");
+        std::fs::write(&done_nzb, make_watch_test_nzb("AlreadyDone", "empty-done-1")).unwrap();
+        let scan1 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan1.skipped_in_progress, vec![done_nzb.clone()]);
+        let scan2 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan2.enqueued_jobs.len(), 1, "scan2={scan2:?}");
+        assert!(scan2.removed_files.is_empty(), "scan2={scan2:?}");
+
+        let claim_after_done: PathBuf = std::fs::read_dir(&watch_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".nzbrush_claim_") && n.ends_with("_done.nzb"))
+            })
+            .expect("cleanup-only ingested claim must remain on disk");
+        let claim_name = claim_after_done.file_name().unwrap().to_os_string();
+
+        // Phase 2: add batch.zip and hit transient failure on entry 1 -> "partial" row persists.
+        std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nzb_a = make_watch_test_nzb("EmptyMountAlpha", "empty-seg-a");
+        let nzb_b = make_watch_test_nzb("EmptyMountBeta", "empty-seg-b");
+        let batch_zip = watch_dir.join("batch.zip");
+        std::fs::write(
+            &batch_zip,
+            build_watch_test_stored_zip(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]),
+        )
+        .unwrap();
+        std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let scan3 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan3.skipped_in_progress, vec![batch_zip.clone()]);
+        let scan4 = engine.scan_watch_dir(true).await.unwrap();
+        std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4={scan4:?}");
+        assert_eq!(scan4.failed_files.len(), 1, "scan4={scan4:?}");
+
+        let persisted_before = store.list_watch_file_states().unwrap();
+        assert_eq!(persisted_before.len(), 2, "before={persisted_before:?}");
+
+        // Phase 3: simulate NFS/SMB/Docker unmount where watch_dir STILL EXISTS as an empty dir.
+        let staged_zip = unmounted_staging.join("batch.zip");
+        let staged_claim = unmounted_staging.join(&claim_name);
+        std::fs::rename(&batch_zip, &staged_zip).unwrap();
+        std::fs::rename(&claim_after_done, &staged_claim).unwrap();
+        assert!(watch_dir.is_dir());
+        assert!(std::fs::read_dir(&watch_dir).unwrap().next().is_none());
+
+        // Direct unit verification: empty-dir guard and st_dev mismatch guard must not emit pruned paths.
+        let direct = WatchScanner::new();
+        direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+        let (d_ready, d_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
+        assert!(d_ready.is_empty() && d_skip.is_empty());
+        assert!(
+            direct.take_pruned_paths().is_empty(),
+            "empty mountpoint dir must not prune persisted rows"
+        );
+        direct.ensure_hydrated(&watch_dir, || Ok(persisted_before.clone()));
+        let cur_dev = WatchScanner::watch_dir_dev(&watch_dir).expect("unix st_dev");
+        *direct.hydrated_dir.lock() = Some((watch_dir.clone(), Some(cur_dev.wrapping_add(1))));
+        let (dev_ready, dev_skip) = direct.discover_candidates(&watch_dir, true).unwrap();
+        assert!(dev_ready.is_empty() && dev_skip.is_empty());
+        assert!(
+            direct.take_pruned_paths().is_empty(),
+            "st_dev change must not prune persisted rows"
+        );
+        let mut rehydrated_calls = 0usize;
+        *direct.hydrated_dir.lock() = Some((watch_dir.clone(), Some(cur_dev.wrapping_add(1))));
+        direct.ensure_hydrated(&watch_dir, || {
+            rehydrated_calls += 1;
+            Ok(persisted_before.clone())
+        });
+        assert_eq!(rehydrated_calls, 1, "st_dev mismatch must trigger re-hydration");
+
+        // Engine scans while unmounted (empty dir) must preserve both SQLite rows across scans.
+        for _ in 0..2 {
+            let scan_empty = engine.scan_watch_dir(true).await.unwrap();
+            assert!(scan_empty.enqueued_jobs.is_empty(), "{scan_empty:?}");
+            assert!(scan_empty.failed_files.is_empty(), "{scan_empty:?}");
+            assert!(scan_empty.skipped_in_progress.is_empty(), "{scan_empty:?}");
+            let persisted_empty = store.list_watch_file_states().unwrap();
+            assert_eq!(
+                persisted_empty.len(),
+                2,
+                "SQLite watch_file_state rows must survive empty-dir unmount: {persisted_empty:?}"
+            );
+        }
+
+        // Phase 4: simulate remount (files reappear in watch_dir).
+        std::fs::rename(&staged_zip, &batch_zip).unwrap();
+        std::fs::rename(&staged_claim, &claim_after_done).unwrap();
+
+        let scan_remount1 = engine.scan_watch_dir(true).await.unwrap();
+        assert!(
+            scan_remount1.enqueued_jobs.is_empty(),
+            "cleanup-only claim must not re-import after remount: {scan_remount1:?}"
+        );
+        assert!(
+            !claim_after_done.exists(),
+            "cleanup-only claim must be deleted after remount"
+        );
+        assert!(!done_nzb.exists(), "cleanup-only claim must not be restored");
+        assert_eq!(scan_remount1.skipped_in_progress, vec![batch_zip.clone()]);
+
+        let scan_remount2 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(
+            scan_remount2.enqueued_jobs.len(),
+            1,
+            "remount must preserve partial progress and enqueue only b.nzb: {scan_remount2:?}"
+        );
+        assert!(scan_remount2.failed_files.is_empty(), "{scan_remount2:?}");
+        assert_eq!(scan_remount2.removed_files, vec![batch_zip.clone()]);
+        assert!(!batch_zip.exists());
+
+        let mut names: Vec<String> = engine
+            .list_active_jobs()
+            .unwrap()
+            .into_iter()
+            .map(|j| j.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "AlreadyDone".to_string(),
+                "EmptyMountAlpha".to_string(),
+                "EmptyMountBeta".to_string(),
+            ],
+            "neither AlreadyDone nor EmptyMountAlpha may be duplicated after empty-dir unmount/remount"
+        );
+        assert!(
+            store.list_watch_file_states().unwrap().is_empty(),
+            "watch_file_state must be empty after remount recovery completes"
+        );
     }
 }
