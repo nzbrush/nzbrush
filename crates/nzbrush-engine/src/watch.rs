@@ -66,17 +66,18 @@ type WatchFileSig = (u64, Option<SystemTime>);
 struct HydratedWatchDir {
     dir: PathBuf,
     dev: Option<u64>,
-    /// Distinct ancestor filesystem `st_dev` values strictly different from `dev` along the
-    /// canonical path from `dir`'s parent up to the filesystem root. If `dir` later resolves to
-    /// any `st_dev` in this set (direct mountpoint unmount, subdirectory-under-mount unmount, or
-    /// nested mount unmount), it has reverted to an underlying ancestor filesystem.
-    ancestor_devs: HashSet<u64>,
+    /// Shallowest canonical ancestor path sharing `dev` whose immediate parent sits on a
+    /// different filesystem (`dev(mount_root) != dev(mount_root.parent())`). `None` when `dir`
+    /// resides on the root filesystem. If `mount_root` later ceases to be a mountpoint
+    /// (`dev(mount_root) == dev(mount_root.parent())`), `dir` has been unmounted regardless of
+    /// whether outer mounts were remounted or `st_dev` numbers were reused/swapped.
+    mount_root: Option<PathBuf>,
     loaded: bool,
     failed: bool,
 }
 
 #[cfg(test)]
-type DevOverride = (Option<u64>, HashSet<u64>);
+type PathDevLookup = std::sync::Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
@@ -85,7 +86,7 @@ pub struct WatchScanner {
     empty_mount_warned: Mutex<bool>,
     hydrate_error_warned: Mutex<bool>,
     #[cfg(test)]
-    dev_override: Mutex<Option<DevOverride>>,
+    path_dev_override: Mutex<Option<PathDevLookup>>,
     seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
     dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
     rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
@@ -209,36 +210,71 @@ impl WatchScanner {
         }
     }
 
-    fn collect_dev_and_ancestors_with(
+    fn find_mount_root_with(
         watch_dir: &Path,
         mut dev_of: impl FnMut(&Path) -> Option<u64>,
-    ) -> (Option<u64>, HashSet<u64>) {
+    ) -> (Option<u64>, Option<PathBuf>) {
         // Canonicalize before walking ancestors so symlinked watch_dirs (e.g.
         // `~/nzbwatch -> /mnt/nas/watch`) and single-segment relative paths resolve their
-        // ancestors along the real mountpoint's filesystem tree.
+        // mount boundary along the real filesystem tree.
         let resolved = std::fs::canonicalize(watch_dir).unwrap_or_else(|_| watch_dir.to_path_buf());
         let cur_dev = dev_of(&resolved);
-        let mut ancestors = HashSet::new();
-        if let Some(cur) = cur_dev {
-            let mut next = resolved.parent();
-            while let Some(anc) = next {
-                if let Some(d) = dev_of(anc) {
-                    if d != cur {
-                        ancestors.insert(d);
-                    }
+        let Some(cur) = cur_dev else {
+            return (None, None);
+        };
+        let mut boundary = resolved;
+        while let Some(parent) = boundary.parent() {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            match dev_of(parent) {
+                Some(p_dev) if p_dev == cur => {
+                    boundary = parent.to_path_buf();
                 }
-                next = anc.parent();
+                Some(_) => {
+                    return (Some(cur), Some(boundary));
+                }
+                None => {
+                    return (Some(cur), None);
+                }
             }
         }
-        (cur_dev, ancestors)
+        (Some(cur), None)
     }
 
-    fn current_watch_dev_and_ancestors(&self, watch_dir: &Path) -> (Option<u64>, HashSet<u64>) {
+    fn is_mountpoint_with(
+        mount_root: &Path,
+        mut dev_of: impl FnMut(&Path) -> Option<u64>,
+    ) -> bool {
+        let Some(mr_dev) = dev_of(mount_root) else {
+            return false;
+        };
+        let Some(parent) = mount_root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return false;
+        };
+        let Some(parent_dev) = dev_of(parent) else {
+            return false;
+        };
+        mr_dev != parent_dev
+    }
+
+    fn path_dev(&self, path: &Path) -> Option<u64> {
         #[cfg(test)]
-        if let Some(pair) = self.dev_override.lock().clone() {
-            return pair;
+        if let Some(lookup) = self.path_dev_override.lock().clone() {
+            return lookup(path);
         }
-        Self::collect_dev_and_ancestors_with(watch_dir, Self::watch_dir_dev)
+        Self::watch_dir_dev(path)
+    }
+
+    fn current_watch_dev_and_mount_root(&self, watch_dir: &Path) -> (Option<u64>, Option<PathBuf>) {
+        Self::find_mount_root_with(watch_dir, |p| self.path_dev(p))
+    }
+
+    fn is_mountpoint_active(&self, mount_root: &Path) -> bool {
+        Self::is_mountpoint_with(mount_root, |p| self.path_dev(p))
     }
 
     fn is_watchable_or_claim_filename(fname: &str) -> bool {
@@ -257,34 +293,39 @@ impl WatchScanner {
     }
 
     /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
-    /// If `watch_dir` changed, switched filesystem devices (`st_dev` or ancestor filesystem set),
-    /// or was previously reset after disappearing/unmounting (e.g. NAS unmount), in-memory state
-    /// is cleared and reloaded using only records belonging to `watch_dir`, while preserving the
-    /// mounted device & ancestor-filesystem baseline until `discover_candidates` confirms an
-    /// active/remounted state.
+    /// If `watch_dir` changed, switched filesystem devices/mount boundary (`st_dev` or
+    /// `mount_root`), or was previously reset after disappearing/unmounting (e.g. NAS unmount),
+    /// in-memory state is cleared and reloaded using only records belonging to `watch_dir`, while
+    /// preserving the mounted device & `mount_root` baseline until `discover_candidates` confirms
+    /// the mountpoint is active.
     ///
     /// If `load` fails, `loaded` stays `false` and `failed` is set so `discover_candidates` skips
-    /// this tick without updating the device baseline or re-ingesting persisted files, and the
+    /// this tick without updating the mount baseline or re-ingesting persisted files, and the
     /// next scan retries hydration.
     pub fn ensure_hydrated(
         &self,
         watch_dir: &Path,
         load: impl FnOnce() -> Result<Vec<WatchFileStateRecord>>,
     ) {
-        let (cur_dev, cur_ancestors) = self.current_watch_dev_and_ancestors(watch_dir);
+        let (cur_dev, cur_mount_root) = self.current_watch_dev_and_mount_root(watch_dir);
         let mut hydrated_dir = self.hydrated_dir.lock();
         let mut baseline_dev = cur_dev;
-        let mut baseline_ancestors = cur_ancestors.clone();
+        let mut baseline_mount_root = cur_mount_root.clone();
         if let Some(prev) = hydrated_dir.as_mut() {
             if prev.dir == watch_dir {
+                let mount_unmounted = prev
+                    .mount_root
+                    .as_deref()
+                    .is_some_and(|mr| !self.is_mountpoint_active(mr));
                 let dev_changed = (prev.dev.is_some() && prev.dev != cur_dev)
-                    || prev.ancestor_devs != cur_ancestors;
+                    || prev.mount_root != cur_mount_root
+                    || mount_unmounted;
                 if prev.loaded && !prev.failed && !dev_changed {
                     return;
                 }
                 if prev.dev.is_some() {
                     baseline_dev = prev.dev;
-                    baseline_ancestors = prev.ancestor_devs.clone();
+                    baseline_mount_root = prev.mount_root.clone();
                 }
                 prev.loaded = false;
                 self.clear_in_memory_state();
@@ -308,7 +349,7 @@ impl WatchScanner {
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
-                    ancestor_devs: baseline_ancestors,
+                    mount_root: baseline_mount_root,
                     loaded: true,
                     failed: false,
                 });
@@ -332,7 +373,7 @@ impl WatchScanner {
                 *hydrated_dir = Some(HydratedWatchDir {
                     dir: watch_dir.to_path_buf(),
                     dev: baseline_dev,
-                    ancestor_devs: baseline_ancestors,
+                    mount_root: baseline_mount_root,
                     loaded: false,
                     failed: true,
                 });
@@ -647,17 +688,18 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        let (cur_dev, cur_ancestors) = self.current_watch_dev_and_ancestors(watch_dir);
-        let (baseline_dev, unmounted_to_ancestor_fs) = {
+        let (cur_dev, cur_mount_root) = self.current_watch_dev_and_mount_root(watch_dir);
+        let (baseline_dev, baseline_mount_root) = {
             let guard = self.hydrated_dir.lock();
-            match guard.as_ref().filter(|prev| prev.dir == watch_dir) {
-                Some(prev) => (
-                    prev.dev,
-                    cur_dev.is_some_and(|cur| prev.ancestor_devs.contains(&cur)),
-                ),
-                None => (None, false),
-            }
+            guard
+                .as_ref()
+                .filter(|prev| prev.dir == watch_dir)
+                .map(|prev| (prev.dev, prev.mount_root.clone()))
+                .unwrap_or((None, None))
         };
+        let mount_boundary_unmounted = baseline_mount_root
+            .as_deref()
+            .is_some_and(|mr| !self.is_mountpoint_active(mr));
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {
@@ -735,17 +777,18 @@ impl WatchScanner {
         };
 
         if has_durable_state
-            && (unmounted_to_ancestor_fs || (!any_durable_present && !has_watchable_content))
+            && (mount_boundary_unmounted || (!any_durable_present && !has_watchable_content))
         {
             let mut hydrated_dir = self.hydrated_dir.lock();
             if !std::mem::replace(&mut *self.empty_mount_warned.lock(), true) {
-                if unmounted_to_ancestor_fs {
+                if mount_boundary_unmounted {
                     tracing::warn!(
                         component = "watch",
                         dir = %watch_dir.display(),
+                        mount_root = ?baseline_mount_root,
                         baseline_dev = ?baseline_dev,
                         cur_dev = ?cur_dev,
-                        "Watch directory reverted to an underlying ancestor filesystem while durable watch state exists; preserving persisted state until remount"
+                        "Watch mount boundary is no longer mounted while durable watch state exists; preserving persisted state until remount"
                     );
                 } else {
                     tracing::warn!(
@@ -767,15 +810,15 @@ impl WatchScanner {
             return Ok((ready, in_progress));
         }
 
-        // Active mounted state (not reverted to an underlying ancestor filesystem, and either
-        // durable files are present, watchable/claim files exist, or no durable state exists):
-        // update the device & ancestor-filesystem baseline and allow normal scanning/pruning.
+        // Active mounted state (mount boundary is still mounted, and either durable files are
+        // present, watchable/claim files exist, or no durable state exists): update the device &
+        // mount-root baseline and allow normal scanning/pruning.
         {
             let mut hydrated_dir = self.hydrated_dir.lock();
             if let Some(prev) = hydrated_dir.as_mut() {
                 if prev.dir == watch_dir && prev.loaded {
                     prev.dev = cur_dev;
-                    prev.ancestor_devs = cur_ancestors;
+                    prev.mount_root = cur_mount_root;
                 }
             }
         }
