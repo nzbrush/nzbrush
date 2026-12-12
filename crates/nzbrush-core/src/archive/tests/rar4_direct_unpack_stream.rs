@@ -1510,3 +1510,300 @@ fn test_rar4_compressed_corrupt_middle_volume_and_solid_deferral_cleanup() {
     assert!(!unpack_solid.exists());
     assert!(du_solid.finish().is_none());
 }
+
+#[test]
+fn test_late_par2_backfill_buffer_o1_caps_overwrite_and_fifo_backfill() {
+    use super::rar_extract::{
+        LatePar2BackfillBuffer, RetainedDirectUnpackFile, MAX_DU_LATE_PAR2_RETENTION_BYTES,
+        MAX_DU_LATE_PAR2_RETENTION_ENTRIES,
+    };
+    use crate::par2::{
+        create_par2_set, load_par2_files, normalize_lexical_path, verify_par2_set_with_mode,
+        NestedPar2Cache, VerifiedDiskFileGuard,
+    };
+    use md5::{Digest, Md5};
+
+    let dir = tempdir().unwrap();
+    let dummy_file = dir.path().join("guard_seed.bin");
+    std::fs::write(&dummy_file, b"guard-seed-bytes").unwrap();
+    let seed_guard = VerifiedDiskFileGuard::capture_from_disk(&dummy_file).unwrap();
+
+    let make_retained = |p: PathBuf, bytes: Vec<u8>, guard: VerifiedDiskFileGuard| {
+        let prefix_len = bytes.len().min(16_384);
+        let prefix_16k_md5: [u8; 16] = Md5::digest(&bytes[..prefix_len]).into();
+        let norm = normalize_lexical_path(&p);
+        (
+            norm.clone(),
+            RetainedDirectUnpackFile {
+                actual_path: p,
+                logical_path: norm,
+                prefix_16k_md5,
+                guard,
+                bytes,
+            },
+        )
+    };
+
+    // 1. Entry cap (MAX_DU_LATE_PAR2_RETENTION_ENTRIES = 256) when total bytes << 8 MiB.
+    let mut buf = LatePar2BackfillBuffer::default();
+    for i in 0..300usize {
+        let p = dir.path().join(format!("entry_{i:04}.bin"));
+        let (norm, item) = make_retained(p, vec![(i & 0xFF) as u8; 128], seed_guard);
+        buf.retain_file(norm, item);
+    }
+    assert_eq!(buf.len(), MAX_DU_LATE_PAR2_RETENTION_ENTRIES);
+    assert_eq!(buf.total_bytes(), MAX_DU_LATE_PAR2_RETENTION_ENTRIES * 128);
+    for evicted_idx in 0..44usize {
+        assert!(
+            !buf.contains_actual_path(&dir.path().join(format!("entry_{evicted_idx:04}.bin"))),
+            "entry {evicted_idx} should have been FIFO-evicted by 256-entry cap"
+        );
+    }
+    for live_idx in 44..300usize {
+        assert!(
+            buf.contains_actual_path(&dir.path().join(format!("entry_{live_idx:04}.bin"))),
+            "entry {live_idx} must remain live"
+        );
+    }
+
+    // 2. Duplicate-path overwrite updates generation, refreshes FIFO position, maintains exact
+    //    O(1) total_bytes without evicting neighbors, and triggers periodic fifo compaction.
+    let promoted_path = dir.path().join("entry_0044.bin");
+    for round in 0..400usize {
+        let len = 200 + (round % 57);
+        let (norm, item) = make_retained(promoted_path.clone(), vec![0xA5; len], seed_guard);
+        buf.retain_file(norm, item);
+        assert_eq!(buf.len(), MAX_DU_LATE_PAR2_RETENTION_ENTRIES);
+        assert_eq!(
+            buf.total_bytes(),
+            (MAX_DU_LATE_PAR2_RETENTION_ENTRIES - 1) * 128 + len
+        );
+        assert!(
+            buf.fifo_len() <= buf.len() * 2 + 64,
+            "stale fifo generations must compact dynamically, got fifo_len={}",
+            buf.fifo_len()
+        );
+    }
+    // Inserting 1 brand-new file must evict entry_0045 (now oldest), NOT promoted entry_0044!
+    {
+        let p300 = dir.path().join("entry_0300.bin");
+        let (norm, item) = make_retained(p300.clone(), vec![0x77; 128], seed_guard);
+        buf.retain_file(norm, item);
+        assert!(
+            buf.contains_actual_path(&promoted_path),
+            "overwritten entry_0044 must have newest generation and survive FIFO eviction"
+        );
+        assert!(
+            !buf.contains_actual_path(&dir.path().join("entry_0045.bin")),
+            "entry_0045 must be evicted as oldest live entry"
+        );
+        assert!(buf.contains_actual_path(&p300));
+    }
+
+    // 3. O(1) remove_actual_path normalizes `./` lexically and updates total_bytes accurately.
+    let before_remove_bytes = buf.total_bytes();
+    let dotted_46 = dir.path().join(".").join("entry_0046.bin");
+    buf.remove_actual_path(&dotted_46);
+    assert_eq!(buf.len(), MAX_DU_LATE_PAR2_RETENTION_ENTRIES - 1);
+    assert_eq!(buf.total_bytes(), before_remove_bytes - 128);
+    assert!(!buf.contains_actual_path(&dir.path().join("entry_0046.bin")));
+
+    // 4. Byte cap (MAX_DU_LATE_PAR2_RETENTION_BYTES = 8 MiB) evicts oldest live entries, and
+    //    oversized (> 8 MiB) single file drops any stale prior entry at that path without retaining.
+    let three_mib = 3 * 1024 * 1024;
+    for bidx in 0..4usize {
+        let p = dir.path().join(format!("big_{bidx}.bin"));
+        let (norm, item) = make_retained(p, vec![bidx as u8; three_mib], seed_guard);
+        buf.retain_file(norm, item);
+    }
+    assert_eq!(buf.len(), 2);
+    assert_eq!(buf.total_bytes(), 2 * three_mib);
+    assert!(!buf.contains_actual_path(&dir.path().join("big_0.bin")));
+    assert!(!buf.contains_actual_path(&dir.path().join("big_1.bin")));
+    assert!(buf.contains_actual_path(&dir.path().join("big_2.bin")));
+    assert!(buf.contains_actual_path(&dir.path().join("big_3.bin")));
+
+    {
+        let p_over = dir.path().join("big_2.bin");
+        let (norm, item) = make_retained(
+            p_over.clone(),
+            vec![0xEE; MAX_DU_LATE_PAR2_RETENTION_BYTES + 1],
+            seed_guard,
+        );
+        buf.retain_file(norm, item);
+        assert!(!buf.contains_actual_path(&p_over));
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.total_bytes(), three_mib);
+    }
+
+    // 5. FIFO backfill_against_cache commits matched files (using latest overwritten generation)
+    //    and preserves unmatched files in FIFO order.
+    buf.clear();
+    assert_eq!(buf.len(), 0);
+    assert_eq!(buf.total_bytes(), 0);
+
+    let bf_dir = dir.path().join("backfill");
+    std::fs::create_dir_all(&bf_dir).unwrap();
+    let fa = bf_dir.join("a.bin");
+    let fb = bf_dir.join("b.bin");
+    let fc = bf_dir.join("c_unmatched.bin");
+
+    let a_v1 = b"stale-version-of-a-before-overwrite".to_vec();
+    std::fs::write(&fa, &a_v1).unwrap();
+    let ga_v1 = VerifiedDiskFileGuard::capture_from_disk(&fa).unwrap();
+    let (na1, ia1) = make_retained(fa.clone(), a_v1, ga_v1);
+    buf.retain_file(na1, ia1);
+
+    let b_bytes: Vec<u8> = (0..2048u32).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    std::fs::write(&fb, &b_bytes).unwrap();
+    let gb = VerifiedDiskFileGuard::capture_from_disk(&fb).unwrap();
+    let (nb, ib) = make_retained(fb.clone(), b_bytes, gb);
+    buf.retain_file(nb, ib);
+
+    let c_bytes = b"unmatched-extra-notes-stays-retained".to_vec();
+    std::fs::write(&fc, &c_bytes).unwrap();
+    let gc = VerifiedDiskFileGuard::capture_from_disk(&fc).unwrap();
+    let (nc, ic) = make_retained(fc.clone(), c_bytes.clone(), gc);
+    buf.retain_file(nc, ic);
+
+    // Overwrite `a.bin` on disk and re-retain v2 so stale gen 0 in fifo is skipped during backfill!
+    let a_v2: Vec<u8> = (0..4096u32).map(|i| ((i * 13 + 9) & 0xFF) as u8).collect();
+    std::fs::write(&fa, &a_v2).unwrap();
+    let ga_v2 = VerifiedDiskFileGuard::capture_from_disk(&fa).unwrap();
+    let (na2, ia2) = make_retained(fa.clone(), a_v2, ga_v2);
+    buf.retain_file(na2, ia2);
+    assert_eq!(buf.len(), 3);
+
+    let par2_paths = create_par2_set(&[fa.clone(), fb.clone()], &bf_dir, "set", 512, &[]).unwrap();
+    let par2_index_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let mut cache = NestedPar2Cache::new();
+    assert_eq!(
+        cache.register_par2_index_bytes(&bf_dir, &par2_index_bytes),
+        1
+    );
+    buf.backfill_against_cache(&mut cache);
+
+    // `a.bin` (v2) and `b.bin` matched & committed; `c_unmatched.bin` stays retained!
+    assert_eq!(buf.len(), 1);
+    assert_eq!(buf.total_bytes(), c_bytes.len());
+    assert!(buf.contains_actual_path(&fc));
+    assert!(cache.guard_for_path(&fa).is_some());
+    assert!(cache.guard_for_path(&fb).is_some());
+
+    let sets = load_par2_files(&par2_paths).unwrap();
+    let set = sets.values().next().unwrap();
+    let verifier = cache.checkout_verifier_for_set(&bf_dir, set);
+    let vrep = verify_par2_set_with_mode(set, &bf_dir, Some(&verifier), true).unwrap();
+    assert!(!vrep.needs_repair && vrep.missing_or_damaged_slices == 0);
+    assert_eq!(vrep.disk_reread_bytes, 0);
+    assert!(
+        vrep.files.iter().all(|f| f.verified_without_reread),
+        "backfilled files must verify with 0 disk rereads: {:?}",
+        vrep.files
+    );
+}
+
+#[test]
+fn test_direct_unpack_4096_small_1kib_files_rar4_and_rar5_linear_scaling() {
+    use std::time::{Duration, Instant};
+
+    const FILE_LEN: usize = 1024;
+    const COUNTS: [usize; 4] = [512, 1024, 2048, 4096];
+
+    let max_n = *COUNTS.last().unwrap();
+    let names: Vec<String> = (0..max_n)
+        .map(|i| format!("batch_{:02}/item_{i:04}.dat", i / 64))
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..max_n)
+        .map(|i| {
+            let mut v = vec![0u8; FILE_LEN];
+            v[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            for (j, b) in v[4..].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37).wrapping_add(j * 13).wrapping_add(5)) & 0xFF) as u8;
+            }
+            v
+        })
+        .collect();
+
+    let measure_format = |is_rar5: bool| -> Vec<(usize, Duration)> {
+        let label = if is_rar5 { "RAR5" } else { "RAR4" };
+        // Pre-build the 512..4096 single-volume stored archives once so timing isolates DirectUnpacker.
+        let build_tmp = tempdir().unwrap();
+        let mut built_vols: Vec<(usize, PathBuf)> = Vec::with_capacity(COUNTS.len());
+        for &n in &COUNTS {
+            let entries: Vec<(&str, &[u8])> = (0..n)
+                .map(|i| (names[i].as_str(), payloads[i].as_slice()))
+                .collect();
+            let vdir = build_tmp.path().join(format!("{label}_{n}"));
+            let vnames = vec![format!("pack_{n}.rar")];
+            let vols = if is_rar5 {
+                create_rar5_volumes(&entries, &vdir, &vnames, false, None).unwrap()
+            } else {
+                create_rar4_volumes_real(&entries, &vdir, &vnames, false, None).unwrap()
+            };
+            built_vols.push((n, vols.into_iter().next().unwrap()));
+        }
+
+        // Brief warm-up on 512 files to fault in allocator / filesystem caches.
+        {
+            let warm_tmp = tempdir().unwrap();
+            let mut warm_du = DirectUnpacker::new(warm_tmp.path().join("warm"), false);
+            assert!(warm_du.feed_volume(&built_vols[0].1).unwrap());
+            assert_eq!(warm_du.finish().unwrap().extracted_files.len(), COUNTS[0]);
+        }
+
+        let mut best_timings = Vec::new();
+        for attempt in 0..2 {
+            let run_tmp = tempdir().unwrap();
+            let mut timings = Vec::with_capacity(COUNTS.len());
+            for &(n, ref vol_path) in &built_vols {
+                let unpack_dir = run_tmp.path().join(format!("unpack_{n}"));
+                let t0 = Instant::now();
+                let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
+                assert!(du.feed_volume(vol_path).unwrap());
+                let rep = du.finish().expect("DirectUnpacker must finish cleanly");
+                let elapsed = t0.elapsed();
+                assert_eq!(rep.extracted_files.len(), n);
+
+                if n == max_n && attempt == 0 {
+                    // Verify all 4,096 extracted files match their exact 1 KiB payloads.
+                    for check_idx in 0..max_n {
+                        let out_p = unpack_dir.join(&names[check_idx]);
+                        assert_eq!(
+                            std::fs::read(&out_p).unwrap(),
+                            payloads[check_idx],
+                            "{label} mismatch at file {check_idx}"
+                        );
+                    }
+                }
+                timings.push((n, elapsed));
+            }
+            let ratio = timings[3].1.as_secs_f64() / timings[0].1.as_secs_f64().max(1e-6);
+            best_timings = timings;
+            if ratio < 14.0 {
+                break;
+            }
+        }
+        let summary: Vec<String> = best_timings
+            .iter()
+            .map(|(n, d)| format!("{n}={:.2}ms", d.as_secs_f64() * 1000.0))
+            .collect();
+        let ratio_4096_512 =
+            best_timings[3].1.as_secs_f64() / best_timings[0].1.as_secs_f64().max(1e-6);
+        eprintln!(
+            "[P2-03 DirectUnpacker {label} 1KiB scaling] {} (4096/512 = {:.2}x)",
+            summary.join(", "),
+            ratio_4096_512
+        );
+        assert!(
+            ratio_4096_512 < 14.0,
+            "{label} DirectUnpacker 4096 vs 512 1KiB scaling regressed quadratically: {} (ratio {:.2}x >= 14.0x)",
+            summary.join(", "),
+            ratio_4096_512
+        );
+        best_timings
+    };
+
+    let _rar4_timings = measure_format(false);
+    let _rar5_timings = measure_format(true);
+}

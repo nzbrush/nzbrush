@@ -7,7 +7,7 @@ use crate::par2::{
     VerifiedDiskFileGuard,
 };
 use md5::{Digest, Md5};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -17,70 +17,128 @@ pub(super) const MAX_DU_AUTO_PAR2_BYTES: usize = 32 * 1024 * 1024;
 
 /// Strict session-wide RAM cap (`8 MiB`) across all retained non-`.par2` files extracted before
 /// their inner `.par2` index arrives in the `DirectUnpacker` stream (`DU ON + PAR2 后`).
-pub(super) const MAX_DU_LATE_PAR2_RETENTION_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::archive) const MAX_DU_LATE_PAR2_RETENTION_BYTES: usize = 8 * 1024 * 1024;
 
-struct RetainedDirectUnpackFile {
-    actual_path: PathBuf,
-    logical_path: PathBuf,
-    prefix_16k_md5: [u8; 16],
-    guard: VerifiedDiskFileGuard,
-    bytes: Vec<u8>,
+/// Strict session-wide live entry cap (`256` files) on [`LatePar2BackfillBuffer`] so multi-thousand
+/// small-file archives bound retained file count and metadata overhead in O(1) amortized time.
+pub(in crate::archive) const MAX_DU_LATE_PAR2_RETENTION_ENTRIES: usize = 256;
+
+pub(in crate::archive) struct RetainedDirectUnpackFile {
+    pub(in crate::archive) actual_path: PathBuf,
+    pub(in crate::archive) logical_path: PathBuf,
+    pub(in crate::archive) prefix_16k_md5: [u8; 16],
+    pub(in crate::archive) guard: VerifiedDiskFileGuard,
+    pub(in crate::archive) bytes: Vec<u8>,
 }
 
-/// Bounded FIFO retention buffer (`<= 8 MiB` total across all retained files) enabling zero-disk-
-/// reread nested PAR2 verification when an archive packs `movie.mkv` (`<= 8 MiB`) before
-/// `movie.par2` during streaming Direct Unpack.
+/// Bounded O(1)-amortized FIFO retention buffer (`<= 8 MiB` and `<= 256` entries across all
+/// retained files) enabling zero-disk-reread nested PAR2 verification when an archive packs
+/// payload members (`<= 8 MiB`) before `*.par2` during streaming Direct Unpack.
 #[derive(Default)]
-pub(super) struct LatePar2BackfillBuffer {
-    entries: VecDeque<RetainedDirectUnpackFile>,
+pub(in crate::archive) struct LatePar2BackfillBuffer {
+    by_path: HashMap<PathBuf, (u64, RetainedDirectUnpackFile)>,
+    fifo: VecDeque<(u64, PathBuf)>,
+    next_gen: u64,
     total_bytes: usize,
 }
 
 impl LatePar2BackfillBuffer {
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to_fit();
+    pub(in crate::archive) fn clear(&mut self) {
+        self.by_path.clear();
+        self.by_path.shrink_to_fit();
+        self.fifo.clear();
+        self.fifo.shrink_to_fit();
         self.total_bytes = 0;
     }
 
-    pub(super) fn remove_actual_path(&mut self, actual_path: &Path) {
-        let norm = normalize_lexical_path(actual_path);
-        let mut new_total = 0usize;
-        self.entries.retain(|item| {
-            let keep = normalize_lexical_path(&item.actual_path) != norm;
-            if keep {
-                new_total += item.bytes.len();
+    fn maybe_compact_fifo(&mut self) {
+        if self.fifo.len() > self.by_path.len().saturating_mul(2).saturating_add(64) {
+            let by_path = &self.by_path;
+            self.fifo.retain(|(gen_id, key)| {
+                by_path
+                    .get(key)
+                    .is_some_and(|(live_gen, _)| *live_gen == *gen_id)
+            });
+        }
+    }
+
+    fn pop_oldest_live(&mut self) -> Option<RetainedDirectUnpackFile> {
+        while let Some((gen_id, key)) = self.fifo.pop_front() {
+            let is_live = self
+                .by_path
+                .get(&key)
+                .is_some_and(|(live_gen, _)| *live_gen == gen_id);
+            if is_live {
+                if let Some((_, evicted)) = self.by_path.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+                    return Some(evicted);
+                }
             }
-            keep
-        });
-        self.total_bytes = new_total;
-    }
-
-    fn retain_file(&mut self, file: RetainedDirectUnpackFile) {
-        let len = file.bytes.len();
-        if len > MAX_DU_LATE_PAR2_RETENTION_BYTES {
-            return;
         }
-        self.remove_actual_path(&file.actual_path);
-        while self.total_bytes.saturating_add(len) > MAX_DU_LATE_PAR2_RETENTION_BYTES {
-            let Some(evicted) = self.entries.pop_front() else {
-                self.total_bytes = 0;
-                break;
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
-        }
-        self.total_bytes += len;
-        self.entries.push_back(file);
-        debug_assert!(self.total_bytes <= MAX_DU_LATE_PAR2_RETENTION_BYTES);
-    }
-
-    fn backfill_against_cache(&mut self, cache: &mut NestedPar2Cache) {
-        if self.entries.is_empty() {
-            return;
-        }
-        let old_entries = std::mem::take(&mut self.entries);
+        debug_assert!(self.by_path.is_empty());
         self.total_bytes = 0;
-        for item in old_entries {
+        None
+    }
+
+    pub(in crate::archive) fn remove_norm_path(&mut self, norm_actual_path: &Path) {
+        if let Some((_, removed)) = self.by_path.remove(norm_actual_path) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            self.maybe_compact_fifo();
+        }
+    }
+
+    pub(in crate::archive) fn remove_actual_path(&mut self, actual_path: &Path) {
+        if self.by_path.is_empty() {
+            return;
+        }
+        let norm = normalize_lexical_path(actual_path);
+        self.remove_norm_path(&norm);
+    }
+
+    pub(in crate::archive) fn retain_file(
+        &mut self,
+        norm_actual_path: PathBuf,
+        file: RetainedDirectUnpackFile,
+    ) {
+        let len = file.bytes.len();
+        self.remove_norm_path(&norm_actual_path);
+        if len > MAX_DU_LATE_PAR2_RETENTION_BYTES || MAX_DU_LATE_PAR2_RETENTION_ENTRIES == 0 {
+            return;
+        }
+        while self.by_path.len() >= MAX_DU_LATE_PAR2_RETENTION_ENTRIES
+            || self.total_bytes.saturating_add(len) > MAX_DU_LATE_PAR2_RETENTION_BYTES
+        {
+            if self.pop_oldest_live().is_none() {
+                break;
+            }
+        }
+        let gen_id = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.total_bytes += len;
+        self.fifo.push_back((gen_id, norm_actual_path.clone()));
+        self.by_path.insert(norm_actual_path, (gen_id, file));
+        self.maybe_compact_fifo();
+        debug_assert!(self.total_bytes <= MAX_DU_LATE_PAR2_RETENTION_BYTES);
+        debug_assert!(self.by_path.len() <= MAX_DU_LATE_PAR2_RETENTION_ENTRIES);
+    }
+
+    pub(in crate::archive) fn backfill_against_cache(&mut self, cache: &mut NestedPar2Cache) {
+        if self.by_path.is_empty() {
+            return;
+        }
+        let old_fifo = std::mem::take(&mut self.fifo);
+        let mut old_by_path = std::mem::take(&mut self.by_path);
+        self.total_bytes = 0;
+        for (gen_id, norm_key) in old_fifo {
+            let is_live = old_by_path
+                .get(&norm_key)
+                .is_some_and(|(live_gen, _)| *live_gen == gen_id);
+            if !is_live {
+                continue;
+            }
+            let Some((_, item)) = old_by_path.remove(&norm_key) else {
+                continue;
+            };
             let file_len = item.bytes.len();
             let prefix_len = file_len.min(16_384);
             let exact_short = (file_len < 16_384).then_some(file_len as u64);
@@ -92,11 +150,12 @@ impl LatePar2BackfillBuffer {
             );
             if matchers.is_empty() {
                 self.total_bytes += file_len;
-                self.entries.push_back(item);
+                self.fifo.push_back((gen_id, norm_key.clone()));
+                self.by_path.insert(norm_key, (gen_id, item));
                 continue;
             }
             if !item.guard.validate_on_disk(&item.actual_path) {
-                cache.invalidate_path(&item.actual_path);
+                cache.invalidate_norm_path(&norm_key);
                 continue;
             }
             for m in &mut matchers {
@@ -117,12 +176,35 @@ impl LatePar2BackfillBuffer {
             );
             // `item` drops here, immediately freeing its retained plaintext bytes.
         }
+        debug_assert!(old_by_path.is_empty());
+    }
+
+    #[cfg(test)]
+    pub(in crate::archive) fn len(&self) -> usize {
+        self.by_path.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::archive) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(in crate::archive) fn fifo_len(&self) -> usize {
+        self.fifo.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::archive) fn contains_actual_path(&self, actual_path: &Path) -> bool {
+        self.by_path
+            .contains_key(&normalize_lexical_path(actual_path))
     }
 }
 
 /// Per-active-member streaming PAR2 observer for `DirectUnpacker`.
 pub(super) struct DirectUnpackMemberPar2Observer {
     actual_path: PathBuf,
+    norm_actual_path: PathBuf,
     logical_path: PathBuf,
     is_par2_ext: bool,
     par2_too_large: bool,
@@ -168,15 +250,19 @@ impl DirectUnpackMemberPar2Observer {
         } else {
             0
         };
+        let init_prefix_cap = expected_size_hint
+            .map(|sz| (sz as usize).min(16_384))
+            .unwrap_or(16_384);
         Self {
             actual_path: actual_path.to_path_buf(),
+            norm_actual_path: norm_actual,
             logical_path,
             is_par2_ext,
             par2_too_large: false,
             par2_buf: Vec::new(),
             retain_eligible,
             retain_buf: Vec::with_capacity(init_retain_cap),
-            prefix_scratch: Vec::with_capacity(16_384),
+            prefix_scratch: Vec::with_capacity(init_prefix_cap),
             prefix_16k_md5: None,
             bound: false,
             total_bytes: 0,
@@ -201,11 +287,11 @@ impl DirectUnpackMemberPar2Observer {
         late_buf
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove_actual_path(&self.actual_path);
+            .remove_norm_path(&self.norm_actual_path);
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .invalidate_path(&self.actual_path);
+            .invalidate_norm_path(&self.norm_actual_path);
     }
 
     pub(super) fn on_chunk(&mut self, chunk: &[u8], cache: &Mutex<NestedPar2Cache>) {
@@ -275,13 +361,16 @@ impl DirectUnpackMemberPar2Observer {
     }
 
     /// Commit verified member verdicts, `.par2` metadata registration (+ late-PAR2 backfill), or
-    /// bounded (`<= 8 MiB`) late-PAR2 retention strictly AFTER output flush and RAR integrity
-    /// checks (`unpacked_size`, `CRC32`, `BLAKE2sp`) have all succeeded.
+    /// bounded (`<= 8 MiB`, `<= 256` entries) late-PAR2 retention strictly AFTER output flush and
+    /// RAR integrity checks (`unpacked_size`, `CRC32`, `BLAKE2sp`) have all succeeded.
     pub(super) fn finalize_verified(
         &mut self,
         cache: &Mutex<NestedPar2Cache>,
         late_buf: &Mutex<LatePar2BackfillBuffer>,
     ) {
+        if self.bound && !self.is_par2_ext && self.matchers.is_empty() && !self.retain_eligible {
+            return;
+        }
         let Ok(meta) = std::fs::metadata(&self.actual_path) else {
             return;
         };
@@ -289,18 +378,23 @@ impl DirectUnpackMemberPar2Observer {
             return;
         }
 
+        let was_bound_before_finalize = self.bound;
         if !self.bound {
             let digest: [u8; 16] = Md5::digest(&self.prefix_scratch).into();
             self.prefix_16k_md5 = Some(digest);
-            let matchers = cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .match_stream_targets(
-                    &self.logical_path,
-                    &self.prefix_scratch,
-                    digest,
-                    Some(self.total_bytes),
-                );
+            let matchers = {
+                let cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if cache_guard.is_empty() {
+                    Vec::new()
+                } else {
+                    cache_guard.match_stream_targets(
+                        &self.logical_path,
+                        &self.prefix_scratch,
+                        digest,
+                        Some(self.total_bytes),
+                    )
+                }
+            };
             self.matchers = matchers;
             if !self.matchers.is_empty() {
                 self.retain_eligible = false;
@@ -360,48 +454,57 @@ impl DirectUnpackMemberPar2Observer {
 
         if self.retain_eligible && self.retain_buf.len() as u64 == self.total_bytes {
             let bytes = std::mem::take(&mut self.retain_buf);
-            let exact_short = (self.total_bytes < 16_384).then_some(self.total_bytes);
-            let mut late_matchers = cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .match_stream_targets(
-                    &self.logical_path,
-                    &self.prefix_scratch,
-                    prefix_md5,
-                    exact_short,
-                );
-            if !late_matchers.is_empty() {
-                for m in &mut late_matchers {
-                    m.feed(&bytes);
+            if was_bound_before_finalize {
+                let exact_short = (self.total_bytes < 16_384).then_some(self.total_bytes);
+                let mut late_matchers = {
+                    let cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache_guard.is_empty() {
+                        Vec::new()
+                    } else {
+                        cache_guard.match_stream_targets(
+                            &self.logical_path,
+                            &self.prefix_scratch,
+                            prefix_md5,
+                            exact_short,
+                        )
+                    }
+                };
+                if !late_matchers.is_empty() {
+                    for m in &mut late_matchers {
+                        m.feed(&bytes);
+                    }
+                    let completed: Vec<_> = late_matchers
+                        .into_iter()
+                        .map(SequentialPar2SliceVerifier::into_completed)
+                        .collect();
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .commit_streamed_file(
+                            &self.actual_path,
+                            &self.logical_path,
+                            &self.prefix_scratch,
+                            prefix_md5,
+                            self.total_bytes,
+                            guard,
+                            completed,
+                        );
+                    return;
                 }
-                let completed: Vec<_> = late_matchers
-                    .into_iter()
-                    .map(SequentialPar2SliceVerifier::into_completed)
-                    .collect();
-                cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .commit_streamed_file(
-                        &self.actual_path,
-                        &self.logical_path,
-                        &self.prefix_scratch,
-                        prefix_md5,
-                        self.total_bytes,
-                        guard,
-                        completed,
-                    );
-                return;
             }
             late_buf
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain_file(RetainedDirectUnpackFile {
-                    actual_path: self.actual_path.clone(),
-                    logical_path: self.logical_path.clone(),
-                    prefix_16k_md5: prefix_md5,
-                    guard,
-                    bytes,
-                });
+                .retain_file(
+                    self.norm_actual_path.clone(),
+                    RetainedDirectUnpackFile {
+                        actual_path: self.actual_path.clone(),
+                        logical_path: self.logical_path.clone(),
+                        prefix_16k_md5: prefix_md5,
+                        guard,
+                        bytes,
+                    },
+                );
         }
     }
 }

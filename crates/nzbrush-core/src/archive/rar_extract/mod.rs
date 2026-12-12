@@ -9,6 +9,11 @@ mod naming;
 mod obfuscated;
 
 pub use direct_unpack_multiset::{effective_rar_set_key, DirectUnpacker};
+#[cfg(test)]
+pub(super) use direct_unpack_par2::{
+    LatePar2BackfillBuffer, RetainedDirectUnpackFile, MAX_DU_LATE_PAR2_RETENTION_BYTES,
+    MAX_DU_LATE_PAR2_RETENTION_ENTRIES,
+};
 pub(super) use discovery::discover_rar_set_with_passwords;
 pub use discovery::{
     discover_rar_volumes, discover_rar_volumes_with_passwords,

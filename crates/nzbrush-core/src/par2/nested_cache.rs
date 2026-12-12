@@ -282,6 +282,56 @@ struct SetVerifierEntry {
     specs_by_fid: HashMap<[u8; 16], Arc<Par2FileSpec>>,
     /// Maps each active `verifier_key` stored in `verifier` to its actual on-disk `PathBuf`.
     key_to_disk_path: HashMap<String, PathBuf>,
+    /// Inverse index mapping each active on-disk `PathBuf` to its `verifier_key`(s) in
+    /// `key_to_disk_path` for O(1) path invalidation.
+    disk_path_to_keys: HashMap<PathBuf, Vec<String>>,
+}
+
+impl SetVerifierEntry {
+    fn bind_key_to_disk_path(&mut self, key: String, disk_path: PathBuf) {
+        if let Some(prev_path) = self.key_to_disk_path.insert(key.clone(), disk_path.clone()) {
+            if prev_path == disk_path {
+                return;
+            }
+            if let Some(prev_keys) = self.disk_path_to_keys.get_mut(&prev_path) {
+                prev_keys.retain(|k| k != &key);
+                if prev_keys.is_empty() {
+                    self.disk_path_to_keys.remove(&prev_path);
+                }
+            }
+        }
+        let keys = self.disk_path_to_keys.entry(disk_path).or_default();
+        if !keys.iter().any(|k| k == &key) {
+            keys.push(key);
+        }
+    }
+
+    fn remove_key_mapping(&mut self, key: &str) {
+        if let Some(prev_path) = self.key_to_disk_path.remove(key) {
+            if let Some(keys) = self.disk_path_to_keys.get_mut(&prev_path) {
+                keys.retain(|k| k != key);
+                if keys.is_empty() {
+                    self.disk_path_to_keys.remove(&prev_path);
+                }
+            }
+        }
+    }
+
+    fn invalidate_disk_path(&mut self, norm_path: &Path) {
+        let Some(stale_keys) = self.disk_path_to_keys.remove(norm_path) else {
+            return;
+        };
+        for k in stale_keys {
+            if self
+                .key_to_disk_path
+                .get(&k)
+                .is_some_and(|p| p.as_path() == norm_path)
+            {
+                self.key_to_disk_path.remove(&k);
+                self.verifier.invalidate_file(&k);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +423,11 @@ fn parse_par2_metadata_bytes(data: &[u8], sets: &mut HashMap<[u8; 16], Par2Set>)
 impl NestedPar2Cache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fast O(1) check returning `true` when zero inner PAR2 directory sets have been registered.
+    pub fn is_empty(&self) -> bool {
+        self.dir_sets.is_empty()
     }
 
     pub fn guard_for_path(&self, path: &Path) -> Option<&VerifiedDiskFileGuard> {
@@ -552,6 +607,9 @@ impl NestedPar2Cache {
         prefix_md5: [u8; 16],
         exact_len_if_short: Option<u64>,
     ) -> Vec<SequentialPar2SliceVerifier> {
+        if self.dir_sets.is_empty() {
+            return Vec::new();
+        }
         let norm_logical = normalize_lexical_path(logical_path);
         let mut out = Vec::new();
         for (dir, sets_map) in &self.dir_sets {
@@ -698,7 +756,7 @@ impl NestedPar2Cache {
             Vec::new()
         };
         let saved_completed = completed.clone();
-        self.invalidate_path(norm_disk_path);
+        self.invalidate_norm_path(norm_disk_path);
         self.guards_by_path
             .insert(norm_disk_path.to_path_buf(), guard);
 
@@ -720,6 +778,7 @@ impl NestedPar2Cache {
                 if rel_name.is_empty() {
                     continue;
                 }
+                entry.remove_key_mapping(&rel_name);
                 entry.verifier.invalidate_file(&rel_name);
                 let Some(bound_spec) =
                     entry
@@ -744,9 +803,7 @@ impl NestedPar2Cache {
             entry
                 .verifier
                 .record_file_disk_signature(&verifier_key, norm_disk_path);
-            entry
-                .key_to_disk_path
-                .insert(verifier_key, norm_disk_path.to_path_buf());
+            entry.bind_key_to_disk_path(verifier_key, norm_disk_path.to_path_buf());
 
             if item.spec.slice_size > 0 && total_bytes == item.spec.length {
                 let num_slices = item.spec.length.div_ceil(item.spec.slice_size) as usize;
@@ -792,7 +849,7 @@ impl NestedPar2Cache {
             .pending_slot_commits
             .remove(&norm_slot)
             .or_else(|| self.committed_streams_by_path.remove(&norm_slot));
-        self.invalidate_path(&norm_slot);
+        self.invalidate_norm_path(&norm_slot);
         let Some(pending) = pending else {
             return;
         };
@@ -820,7 +877,7 @@ impl NestedPar2Cache {
             return;
         };
         if is_staging_slot_path(&norm_dst) {
-            self.invalidate_path(&norm_dst);
+            self.invalidate_norm_path(&norm_dst);
             self.guards_by_path.insert(norm_dst.clone(), guard);
             self.pending_slot_commits.insert(norm_dst, pending);
             return;
@@ -840,22 +897,26 @@ impl NestedPar2Cache {
 
     /// Remove all cached guards and slice verdicts associated with `path`.
     pub fn invalidate_path(&mut self, path: &Path) {
+        if self.guards_by_path.is_empty()
+            && self.verified_files_by_path.is_empty()
+            && self.pending_slot_commits.is_empty()
+            && self.committed_streams_by_path.is_empty()
+            && self.verifiers.is_empty()
+        {
+            return;
+        }
         let norm = normalize_lexical_path(path);
-        self.guards_by_path.remove(&norm);
-        self.verified_files_by_path.remove(&norm);
-        self.pending_slot_commits.remove(&norm);
-        self.committed_streams_by_path.remove(&norm);
+        self.invalidate_norm_path(&norm);
+    }
+
+    /// Remove all cached guards and slice verdicts associated with pre-normalized `norm`.
+    pub(crate) fn invalidate_norm_path(&mut self, norm: &Path) {
+        self.guards_by_path.remove(norm);
+        self.verified_files_by_path.remove(norm);
+        self.pending_slot_commits.remove(norm);
+        self.committed_streams_by_path.remove(norm);
         for entry in self.verifiers.values_mut() {
-            let stale_keys: Vec<String> = entry
-                .key_to_disk_path
-                .iter()
-                .filter(|(_, p)| p.as_path() == norm.as_path())
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in stale_keys {
-                entry.key_to_disk_path.remove(&k);
-                entry.verifier.invalidate_file(&k);
-            }
+            entry.invalidate_disk_path(norm);
         }
     }
 
@@ -905,9 +966,7 @@ impl NestedPar2Cache {
                             entry
                                 .verifier
                                 .record_file_disk_signature(&desc.filename, &norm_canon);
-                            entry
-                                .key_to_disk_path
-                                .insert(desc.filename.clone(), norm_canon);
+                            entry.bind_key_to_disk_path(desc.filename.clone(), norm_canon);
                             continue;
                         }
                     }
@@ -958,7 +1017,7 @@ impl NestedPar2Cache {
                         .verifier
                         .record_verified_slices_with_mode(&rel_name, &verdicts, *full_md5);
                     entry.verifier.record_file_disk_signature(&rel_name, vpath);
-                    entry.key_to_disk_path.insert(rel_name, vpath.clone());
+                    entry.bind_key_to_disk_path(rel_name, vpath.clone());
                 }
             }
         }
@@ -998,14 +1057,14 @@ impl NestedPar2Cache {
                 if valid {
                     entry.verifier.record_file_disk_signature(&vkey, &dpath);
                 } else {
-                    entry.key_to_disk_path.remove(&vkey);
+                    entry.remove_key_mapping(&vkey);
                     entry.verifier.invalidate_file(&vkey);
                     invalid_paths.push(dpath);
                 }
             }
         }
         for p in invalid_paths {
-            self.invalidate_path(&p);
+            self.invalidate_norm_path(&p);
         }
 
         self.verifiers
@@ -1129,7 +1188,7 @@ impl NestedPar2Cache {
         entry.verifier = verifier;
         Self::sync_set_verifier_entry(&norm_dir, set, entry);
         for (vkey, dpath, guard, rec) in newly_guarded {
-            entry.key_to_disk_path.insert(vkey, dpath.clone());
+            entry.bind_key_to_disk_path(vkey, dpath.clone());
             self.guards_by_path.insert(dpath.clone(), guard);
             self.verified_files_by_path.insert(dpath, rec);
         }
@@ -1146,8 +1205,8 @@ impl NestedPar2Cache {
         }
         let prev_guard = self.guards_by_path.remove(&norm_src);
         let prev_rec = self.verified_files_by_path.remove(&norm_src);
-        self.invalidate_path(&norm_src);
-        self.invalidate_path(&norm_dst);
+        self.invalidate_norm_path(&norm_src);
+        self.invalidate_norm_path(&norm_dst);
 
         let next_guard = prev_guard
             .and_then(|pg| {
@@ -1194,7 +1253,7 @@ impl NestedPar2Cache {
                                 entry
                                     .verifier
                                     .record_file_disk_signature(&desc_name, &norm_dst);
-                                entry.key_to_disk_path.insert(desc_name, norm_dst.clone());
+                                entry.bind_key_to_disk_path(desc_name, norm_dst.clone());
                             }
                         }
                     }
@@ -1217,7 +1276,7 @@ impl NestedPar2Cache {
             return;
         };
         let norm_target = normalize_lexical_path(&target);
-        self.invalidate_path(&norm_target);
+        self.invalidate_norm_path(&norm_target);
 
         if !verified_after_repair || set.slice_size == 0 {
             return;
@@ -1266,8 +1325,129 @@ impl NestedPar2Cache {
         entry
             .verifier
             .record_file_disk_signature(&desc.filename, &norm_target);
-        entry
-            .key_to_disk_path
-            .insert(desc.filename.clone(), norm_target);
+        entry.bind_key_to_disk_path(desc.filename.clone(), norm_target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::par2::create_par2_set;
+    use tempfile::tempdir;
+
+    fn assert_inverse_index_consistent(cache: &NestedPar2Cache) {
+        for entry in cache.verifiers.values() {
+            let mut total_inverse_keys = 0usize;
+            for (dpath, keys) in &entry.disk_path_to_keys {
+                assert!(!keys.is_empty(), "empty Vec leaked in disk_path_to_keys");
+                for k in keys {
+                    assert_eq!(
+                        entry.key_to_disk_path.get(k),
+                        Some(dpath),
+                        "disk_path_to_keys[{dpath:?}] -> {k} missing from key_to_disk_path"
+                    );
+                    total_inverse_keys += 1;
+                }
+            }
+            assert_eq!(
+                total_inverse_keys,
+                entry.key_to_disk_path.len(),
+                "inverse index key count mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_nested_par2_cache_invalidate_path_inverse_index_o1_consistency() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let count = 1024usize;
+        let mut paths = Vec::with_capacity(count);
+        let mut payloads = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = dir.join(format!("small_{i:04}.bin"));
+            let mut data = vec![0u8; 256];
+            for (j, b) in data.iter_mut().enumerate() {
+                *b = ((i * 31 + j * 17 + 7) & 0xFF) as u8;
+            }
+            data[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            std::fs::write(&p, &data).unwrap();
+            paths.push(p);
+            payloads.push(data);
+        }
+
+        let par2_files = create_par2_set(&paths, dir, "many", 256, &[]).unwrap();
+        let mut cache = NestedPar2Cache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.register_par2_index_path(dir, &par2_files[0]), 1);
+        assert!(!cache.is_empty());
+
+        for (p, data) in paths.iter().zip(payloads.iter()) {
+            let md5_16k: [u8; 16] = Md5::digest(data).into();
+            let meta = std::fs::metadata(p).unwrap();
+            let guard = VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, md5_16k).unwrap();
+            let mut matchers =
+                cache.match_stream_targets(p, data, md5_16k, Some(data.len() as u64));
+            assert_eq!(matchers.len(), 1);
+            matchers[0].feed(data);
+            let completed = vec![matchers.pop().unwrap().into_completed()];
+            cache.commit_streamed_file(p, p, data, md5_16k, data.len() as u64, guard, completed);
+        }
+        assert_inverse_index_consistent(&cache);
+        assert_eq!(
+            cache
+                .verifiers
+                .values()
+                .next()
+                .unwrap()
+                .key_to_disk_path
+                .len(),
+            count
+        );
+
+        // Overwrite path 0 commit and relocate path 1 through a staging slot and back.
+        {
+            let p0 = &paths[0];
+            let d0 = &payloads[0];
+            let md5_0: [u8; 16] = Md5::digest(d0).into();
+            let g0 = VerifiedDiskFileGuard::capture_from_disk(p0).unwrap();
+            let mut m0 = cache.match_stream_targets(p0, d0, md5_0, Some(d0.len() as u64));
+            m0[0].feed(d0);
+            cache.commit_streamed_file(
+                p0,
+                p0,
+                d0,
+                md5_0,
+                d0.len() as u64,
+                g0,
+                vec![m0.pop().unwrap().into_completed()],
+            );
+            assert_inverse_index_consistent(&cache);
+
+            let slot_dir = dir.join(".du_set_0");
+            std::fs::create_dir_all(&slot_dir).unwrap();
+            let slot_p1 = slot_dir.join("small_0001.bin");
+            std::fs::rename(&paths[1], &slot_p1).unwrap();
+            cache.notify_slot_relocate(&paths[1], &slot_p1);
+            assert_inverse_index_consistent(&cache);
+            std::fs::rename(&slot_p1, &paths[1]).unwrap();
+            cache.notify_slot_relocate(&slot_p1, &paths[1]);
+            assert_inverse_index_consistent(&cache);
+        }
+
+        // Invalidate every path (including non-normalized `./` variant) and verify 0 leaked keys.
+        for (idx, p) in paths.iter().enumerate() {
+            if idx % 2 == 0 {
+                let dotted = dir.join(".").join(p.file_name().unwrap());
+                cache.invalidate_path(&dotted);
+            } else {
+                cache.invalidate_path(p);
+            }
+        }
+        assert_inverse_index_consistent(&cache);
+        for entry in cache.verifiers.values() {
+            assert!(entry.key_to_disk_path.is_empty());
+            assert!(entry.disk_path_to_keys.is_empty());
+        }
     }
 }

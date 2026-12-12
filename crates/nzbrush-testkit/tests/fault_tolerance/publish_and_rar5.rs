@@ -995,6 +995,26 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
     }
 }
 
+fn ensure_owner_writable(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if perms.mode() & 0o200 == 0 {
+            perms.set_mode(perms.mode() | 0o200);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+}
+
 #[test]
 fn test_real_rar5_fixtures_end_to_end() {
     use nzbrush_core::archive::{
@@ -1029,6 +1049,7 @@ fn test_real_rar5_fixtures_end_to_end() {
             let ent = ent.unwrap();
             let dst = dest.join(ent.file_name());
             std::fs::copy(ent.path(), &dst).unwrap();
+            ensure_owner_writable(&dst);
             files.push(dst);
         }
         files.sort();
@@ -1307,6 +1328,7 @@ fn rar5_dictionary_larger_than_4mib_real_fixture() {
         let ent = ent.unwrap();
         let dst = tmp.path().join(ent.file_name());
         std::fs::copy(ent.path(), &dst).unwrap();
+        ensure_owner_writable(&dst);
         vols.push(dst);
     }
     vols.sort();
