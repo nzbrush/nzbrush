@@ -32,6 +32,25 @@ const KNOWN_NON_ARCHIVE_EXTS: &[&str] = &[
     "pbp", "wad", "mobi", "azw", "azw3", "fb2", "djvu", "lit",
 ];
 
+const SIDECAR_EXTS: &[&str] = &[
+    "nfo", "sfv", "txt", "srr", "srs", "nzb", "diz", "url", "jpg", "jpeg", "png", "gif", "webp",
+    "bmp", "srt", "sub", "idx", "ass", "ssa", "sup", "vtt", "cue", "log", "m3u", "m3u8", "md5",
+    "sha1", "sha256", "sha512",
+];
+
+/// Returns `true` for common non-payload sidecar files (NFO, SFV, subtitles, artwork, checksums)
+/// whose bare stem (e.g. `movie` from `movie.nfo`) must not evict `movie.par2` via stem matching.
+pub(super) fn is_sidecar_filename(filename: &str) -> bool {
+    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && SIDECAR_EXTS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 /// Returns `true` for deliverable archive-backed package formats (comics, ebooks, mobile/JVM/Office
 /// bundles) that are delivered as standalone files and must never be grouped as multi-volume archives.
 pub(super) fn is_deliverable_package_filename(filename: &str) -> bool {
@@ -85,6 +104,21 @@ pub(super) enum ArchiveMemberKey {
 impl ArchiveMemberKey {
     pub(super) fn is_structured(&self) -> bool {
         !matches!(self, Self::Exact(_))
+    }
+
+    fn into_stem(self) -> Option<String> {
+        match self {
+            Self::PartRar { stem, .. }
+            | Self::OldRarMain { stem }
+            | Self::OldRarVol { stem, .. }
+            | Self::SevenZSplit { stem, .. }
+            | Self::SevenZMain { stem }
+            | Self::ZipSplit { stem, .. }
+            | Self::ZipVol { stem, .. }
+            | Self::ZipMain { stem }
+            | Self::NumericSplit { stem, .. } => Some(stem),
+            Self::Exact(_) => None,
+        }
     }
 }
 
@@ -172,7 +206,7 @@ pub(super) fn archive_member_key(filename: &str) -> ArchiveMemberKey {
             }
             return exact();
         }
-        if (2..=4).contains(&ext_bytes.len()) {
+        if ext_bytes.len() == 3 {
             if let Ok(num) = ext.parse::<u32>() {
                 return ArchiveMemberKey::NumericSplit {
                     stem: stem.to_string(),
@@ -207,54 +241,7 @@ pub(super) fn archive_member_key(filename: &str) -> ArchiveMemberKey {
 /// Extract the lowercase archive-set stem from a basename when the filename belongs to a
 /// recognized archive or split-volume naming family.
 pub(super) fn archive_set_stem(filename: &str) -> Option<String> {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
-    if leaf.is_empty() {
-        return None;
-    }
-    let lower = leaf.to_lowercase();
-
-    if let Some(before_rar) = lower.strip_suffix(".rar") {
-        if let Some((stem, part_digits)) = before_rar.rsplit_once(".part") {
-            if !stem.is_empty()
-                && !part_digits.is_empty()
-                && part_digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Some(stem.to_string());
-            }
-        }
-        return (!before_rar.is_empty()).then(|| before_rar.to_string());
-    }
-    if let Some(stem) = lower.strip_suffix(".7z") {
-        return (!stem.is_empty()).then(|| stem.to_string());
-    }
-    if let Some(stem) = lower.strip_suffix(".zip") {
-        return (!stem.is_empty()).then(|| stem.to_string());
-    }
-
-    let (stem, ext) = lower.rsplit_once('.')?;
-    if stem.is_empty() || ext.is_empty() {
-        return None;
-    }
-    let ext_bytes = ext.as_bytes();
-    if ext_bytes.iter().all(u8::is_ascii_digit) {
-        if let Some(base) = stem.strip_suffix(".7z") {
-            return (!base.is_empty()).then(|| base.to_string());
-        }
-        if let Some(base) = stem.strip_suffix(".zip") {
-            return (!base.is_empty()).then(|| base.to_string());
-        }
-        if ext_bytes.len() == 3 {
-            return Some(stem.to_string());
-        }
-        return None;
-    }
-    if (3..=4).contains(&ext_bytes.len())
-        && matches!(ext_bytes[0], b'r' | b's' | b't' | b'z')
-        && ext_bytes[1..].iter().all(u8::is_ascii_digit)
-    {
-        return Some(stem.to_string());
-    }
-    None
+    archive_member_key(filename).into_stem()
 }
 
 /// Extract the lowercase PAR2 set stem from a basename, stripping `.par2` and any
@@ -825,13 +812,15 @@ pub(super) fn record_replaced_non_par2(
     }
     names.insert(leaf_lower.clone());
     stems.insert(leaf_lower.clone());
-    if let Some((stem, ext)) = leaf_lower.rsplit_once('.') {
-        if !stem.is_empty() && !ext.is_empty() {
-            stems.insert(stem.to_string());
+    if !is_sidecar_filename(leaf) {
+        if let Some((stem, ext)) = leaf_lower.rsplit_once('.') {
+            if !stem.is_empty() && !ext.is_empty() {
+                stems.insert(stem.to_string());
+            }
         }
-    }
-    if let Some(astem) = archive_set_stem(leaf) {
-        stems.insert(astem);
+        if let Some(astem) = archive_set_stem(leaf) {
+            stems.insert(astem);
+        }
     }
 }
 
@@ -1075,6 +1064,43 @@ fn extract_braced_password_after_cat_prefix(raw: &str) -> Option<String> {
     crate::nzb::extract_braced_password(trimmed)
 }
 
+fn record_retry_password_meta(meta: &mut crate::nzb::NzbMeta, pw: &str) {
+    if pw.is_empty() {
+        return;
+    }
+    if meta.password.as_deref().is_none_or(str::is_empty) {
+        meta.password = Some(pw.to_string());
+        return;
+    }
+    if meta.password.as_deref() == Some(pw) {
+        return;
+    }
+    let already_recorded = meta
+        .extra
+        .iter()
+        .any(|(k, v)| crate::nzb::is_retry_password_meta_key(k) && v == pw);
+    if already_recorded {
+        return;
+    }
+    let key = if !meta
+        .extra
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("retry_password"))
+    {
+        "retry_password".to_string()
+    } else {
+        let mut n = 2usize;
+        loop {
+            let cand = format!("retry_password_{n}");
+            if !meta.extra.keys().any(|k| k.eq_ignore_ascii_case(&cand)) {
+                break cand;
+            }
+            n += 1;
+        }
+    };
+    meta.extra.insert(key, pw.to_string());
+}
+
 fn rebuild_active_nzb_xml_in_tx(
     tx: &Transaction<'_>,
     nzo_id: &str,
@@ -1139,35 +1165,10 @@ fn rebuild_active_nzb_xml_in_tx(
     }
     if all_archive_groups_replaced {
         meta.password = new_auto_pw.map(str::to_string);
-        meta.extra.retain(|k, _| {
-            !k.eq_ignore_ascii_case("retry_password")
-                && !k.to_ascii_lowercase().starts_with("retry_password_")
-        });
-    } else if let Some(pw) = new_auto_pw.filter(|s| !s.is_empty()) {
-        if meta.password.as_deref().is_none_or(str::is_empty) {
-            meta.password = Some(pw.to_string());
-        } else if meta.password.as_deref() != Some(pw) {
-            let already_recorded = meta.extra.iter().any(|(k, v)| {
-                (k.eq_ignore_ascii_case("retry_password")
-                    || k.to_ascii_lowercase().starts_with("retry_password_"))
-                    && v == pw
-            });
-            if !already_recorded {
-                let key = if !meta.extra.contains_key("retry_password") {
-                    "retry_password".to_string()
-                } else {
-                    let mut n = 2usize;
-                    loop {
-                        let cand = format!("retry_password_{n}");
-                        if !meta.extra.contains_key(&cand) {
-                            break cand;
-                        }
-                        n += 1;
-                    }
-                };
-                meta.extra.insert(key, pw.to_string());
-            }
-        }
+        meta.extra
+            .retain(|k, _| !crate::nzb::is_retry_password_meta_key(k));
+    } else if let Some(pw) = new_auto_pw {
+        record_retry_password_meta(&mut meta, pw);
     }
     if new_nzb
         .meta
@@ -1183,10 +1184,20 @@ fn rebuild_active_nzb_xml_in_tx(
     if !new_nzb.meta.tags.is_empty() {
         meta.tags = new_nzb.meta.tags.clone();
     }
+    let mut incoming_retry_pws: Vec<(usize, &str, &str)> = Vec::new();
     for (k, v) in &new_nzb.meta.extra {
-        if !v.is_empty() {
+        if v.is_empty() {
+            continue;
+        }
+        if let Some(idx) = crate::nzb::retry_password_meta_index(k) {
+            incoming_retry_pws.push((idx, k.as_str(), v.as_str()));
+        } else {
             meta.extra.insert(k.clone(), v.clone());
         }
+    }
+    incoming_retry_pws.sort_by_key(|(idx, k, _)| (*idx, *k));
+    for (_, _, pw) in incoming_retry_pws {
+        record_retry_password_meta(&mut meta, pw);
     }
 
     let content_hash = NzbDocument::compute_content_hash(&files);
@@ -1300,6 +1311,25 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
         .map_err(db_err)?;
     }
 
+    let mut existing_meta_passwords = pre_meta
+        .old_nzb_xml
+        .as_deref()
+        .map(crate::nzb::extract_nzb_meta_passwords)
+        .unwrap_or_default();
+    if let Some(old_pw) = pre_meta.old_password.as_deref().filter(|s| !s.is_empty()) {
+        if !existing_meta_passwords.iter().any(|p| p == old_pw) {
+            existing_meta_passwords.push(old_pw.to_string());
+        }
+    }
+    let has_new_distinct_password = new_auto_pw
+        .as_deref()
+        .is_some_and(|npw| !existing_meta_passwords.iter().any(|p| p == npw))
+        || new_nzb.meta.extra.iter().any(|(k, v)| {
+            crate::nzb::is_retry_password_meta_key(k)
+                && !v.is_empty()
+                && !existing_meta_passwords.iter().any(|p| p == v)
+        });
+
     if plan.all_active_existing_replaced {
         let xml = new_nzb.to_xml();
         tx.execute(
@@ -1307,7 +1337,10 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             params![nzo_id, xml],
         )
         .map_err(db_err)?;
-    } else if !plan.evicted_fidxs.is_empty() || any_replaced_or_evicted {
+    } else if !plan.evicted_fidxs.is_empty()
+        || any_replaced_or_evicted
+        || has_new_distinct_password
+    {
         let rebuilt_xml = rebuild_active_nzb_xml_in_tx(
             tx,
             nzo_id,

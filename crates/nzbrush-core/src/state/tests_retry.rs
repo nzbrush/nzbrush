@@ -1,6 +1,6 @@
 use super::retry_merge::{
-    archive_member_key, archive_set_stem, is_deliverable_package_filename, par2_set_stem,
-    ArchiveMemberKey,
+    archive_member_key, archive_set_stem, is_deliverable_package_filename, is_sidecar_filename,
+    par2_set_stem, ArchiveMemberKey,
 };
 use super::*;
 use crate::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
@@ -781,8 +781,24 @@ fn archive_member_key_normalizes_zero_padding_and_excludes_deliverables() {
     );
     assert_eq!(
         archive_member_key("archive.001"),
-        archive_member_key("archive.01")
+        archive_member_key("ARCHIVE.001")
     );
+    assert!(matches!(
+        archive_member_key("archive.001"),
+        ArchiveMemberKey::NumericSplit { num: 1, .. }
+    ));
+    assert!(matches!(
+        archive_member_key("file.01"),
+        ArchiveMemberKey::Exact(_)
+    ));
+    assert!(matches!(
+        archive_member_key("file.0001"),
+        ArchiveMemberKey::Exact(_)
+    ));
+    assert!(matches!(
+        archive_member_key("Movie.2026"),
+        ArchiveMemberKey::Exact(_)
+    ));
 
     for deliverable in ["comic.cbz", "comic.cbr", "book.epub", "app.apk", "sheet.xlsx"] {
         assert!(is_deliverable_package_filename(deliverable));
@@ -1255,4 +1271,295 @@ fn round6_p2_02_zero_padding_change_evicts_old_volumes_cleanly() {
         assert!(files[0].completed, "movie.part1.rar must stay completed");
         assert!(!files[1].completed, "movie.part02.rar must be pending");
     }
+}
+
+#[test]
+fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
+    assert!(is_sidecar_filename("movie.nfo"));
+    assert!(is_sidecar_filename("SUB/MOVIE.SRT"));
+    assert!(is_sidecar_filename("release.sha256"));
+    assert!(!is_sidecar_filename("movie.mkv"));
+    assert!(!is_sidecar_filename("movie.part01.rar"));
+
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+    // Case A: Replacing incomplete `movie.nfo` must NOT evict `movie.par2` / `movie.vol00+01.par2`.
+    {
+        let nzo_id = "nzo_p3_1_sidecar_keeps_par2";
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("movie.part01.rar", "p31-a1", 2, 1_650_000_000),
+                make_file("movie.part02.rar", "p31-a2", 2, 1_650_000_000),
+                make_file("movie.nfo", "p31-anfo", 2, 1_650_000_000),
+                make_file("movie.par2", "p31-apar", 1, 1_650_000_000),
+                make_file("movie.vol00+01.par2", "p31-avol", 1, 1_650_000_000),
+            ],
+            content_hash: "h_p31_a".into(),
+        };
+        let job = make_job(nzo_id, dir.path().join("w_p31_a"), "h_p31_a", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        mark_file_completed(&store, nzo_id, 0);
+        store
+            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 2, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_file_completed(&store, nzo_id, 3);
+        mark_file_completed(&store, nzo_id, 4);
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file("movie.nfo", "p31-bnfo", 2, 1_750_000_000)],
+            content_hash: "h_p31_a_sup".into(),
+        };
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(
+            replaced,
+            vec!["movie.nfo"],
+            "replacing movie.nfo must NOT evict movie.par2 or movie.vol00+01.par2"
+        );
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "movie.part01.rar",
+                "movie.part02.rar",
+                "movie.nfo",
+                "movie.par2",
+                "movie.vol00+01.par2",
+            ]
+        );
+        assert!(files[3].completed && files[4].completed);
+    }
+
+    // Case B: If a PAR2 is literally named `movie.nfo.par2` (exact filename match), it IS evicted.
+    {
+        let nzo_id = "nzo_p3_1_exact_sidecar_par2";
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("movie.nfo", "p31b-anfo", 2, 1_650_000_000),
+                make_file("movie.nfo.par2", "p31b-apar", 1, 1_650_000_000),
+            ],
+            content_hash: "h_p31_b".into(),
+        };
+        let job = make_job(nzo_id, dir.path().join("w_p31_b"), "h_p31_b", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_file_completed(&store, nzo_id, 1);
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file("movie.nfo", "p31b-bnfo", 2, 1_750_000_000)],
+            content_hash: "h_p31_b_sup".into(),
+        };
+        let (_added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        replaced.sort();
+        assert_eq!(replaced, vec!["movie.nfo", "movie.nfo.par2"]);
+    }
+
+    // Case C: If on-disk PAR2 FileDesc literally protects `movie.nfo`, it IS evicted.
+    {
+        let nzo_id = "nzo_p3_1_disk_par2_protects_nfo";
+        let work_dir = dir.path().join("w_p31_c");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let nfo_path = work_dir.join("movie.nfo");
+        std::fs::write(&nfo_path, vec![b'A'; 512]).unwrap();
+        let par2_paths = crate::par2::create_par2_set(
+            std::slice::from_ref(&nfo_path),
+            &work_dir,
+            "movie",
+            256,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let idx_name = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
+        let orig = NzbDocument {
+            meta: Default::default(),
+            files: vec![
+                make_file("movie.nfo", "p31c-anfo", 2, 1_650_000_000),
+                make_file(&idx_name, "p31c-apar", 1, 1_650_000_000),
+            ],
+            content_hash: "h_p31_c".into(),
+        };
+        let job = make_job(nzo_id, work_dir, "h_p31_c", None, None);
+        store.insert_job(&job, &orig).unwrap();
+        store
+            .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            .unwrap();
+        mark_file_completed(&store, nzo_id, 1);
+
+        let sup = NzbDocument {
+            meta: Default::default(),
+            files: vec![make_file("movie.nfo", "p31c-bnfo", 2, 1_750_000_000)],
+            content_hash: "h_p31_c_sup".into(),
+        };
+        let (_added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        replaced.sort();
+        assert_eq!(replaced, vec!["movie.nfo", "movie.par2"]);
+    }
+}
+
+#[test]
+fn p3_2_password_only_supplemental_retry_rebuilds_nzb_xml() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let nzo_id = "nzo_p3_2_pw_only";
+
+    let orig = NzbDocument {
+        meta: NzbMeta {
+            password: Some("OLDPW".into()),
+            ..Default::default()
+        },
+        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+        content_hash: "h_p32".into(),
+    };
+    let job = make_job(
+        nzo_id,
+        dir.path().join("w_p32"),
+        "h_p32",
+        Some("OLDPW".into()),
+        Some("secret.nzb".into()),
+    );
+    store.insert_job(&job, &orig).unwrap();
+    mark_file_completed(&store, nzo_id, 0);
+
+    // Supplemental NZB has identical Message-IDs, differing ONLY in `<meta type="password">`.
+    let sup1 = NzbDocument {
+        meta: NzbMeta {
+            password: Some("NEWPW".into()),
+            ..Default::default()
+        },
+        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+        content_hash: "h_p32".into(),
+    };
+    let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup1).unwrap();
+    assert_eq!(added, 0);
+    assert!(replaced.is_empty());
+    let xml1 = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
+    assert_eq!(
+        crate::nzb::extract_nzb_meta_passwords(&xml1),
+        vec!["OLDPW".to_string(), "NEWPW".to_string()],
+        "password-only retry must rebuild jobs.nzb_xml and record NEWPW"
+    );
+
+    // A second password-only retry appends NEWPW2 without losing OLDPW or NEWPW.
+    let sup2 = NzbDocument {
+        meta: NzbMeta {
+            password: Some("NEWPW2".into()),
+            ..Default::default()
+        },
+        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+        content_hash: "h_p32".into(),
+    };
+    let (added2, replaced2) = store.merge_retry_nzb_detailed(nzo_id, &sup2).unwrap();
+    assert_eq!(added2, 0);
+    assert!(replaced2.is_empty());
+    let xml2 = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
+    assert_eq!(
+        crate::nzb::extract_nzb_meta_passwords(&xml2),
+        vec![
+            "OLDPW".to_string(),
+            "NEWPW".to_string(),
+            "NEWPW2".to_string()
+        ]
+    );
+}
+
+#[test]
+fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overwrite() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let nzo_id = "nzo_p3_4_ws_order";
+
+    let orig = NzbDocument {
+        meta: NzbMeta {
+            password: Some(" pass 0 ".into()),
+            ..Default::default()
+        },
+        files: vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
+        content_hash: "h_p34".into(),
+    };
+    let job = make_job(
+        nzo_id,
+        dir.path().join("w_p34"),
+        "h_p34",
+        Some(" pass 0 ".into()),
+        Some("pack.nzb".into()),
+    );
+    store.insert_job(&job, &orig).unwrap();
+    mark_file_completed(&store, nzo_id, 0);
+
+    // Add 10 distinct retry passwords with leading/trailing spaces across successive rebuilds.
+    let mut expected = vec![" pass 0 ".to_string()];
+    for i in 1..=10usize {
+        let pw = format!(" pass {i} ");
+        expected.push(pw.clone());
+        let sup = NzbDocument {
+            meta: NzbMeta {
+                password: Some(pw),
+                ..Default::default()
+            },
+            files: vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
+            content_hash: "h_p34".into(),
+        };
+        store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+    }
+
+    let xml = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
+    assert_eq!(crate::nzb::extract_nzb_meta_passwords(&xml), expected);
+
+    // Round-trip via parse_nzb -> to_xml must preserve whitespace AND deterministic natural order.
+    let reparsed = crate::nzb::parse_nzb(xml.as_bytes(), true).unwrap().document;
+    assert_eq!(
+        reparsed.meta.extra.get("retry_password").map(String::as_str),
+        Some(" pass 1 ")
+    );
+    assert_eq!(
+        reparsed
+            .meta
+            .extra
+            .get("retry_password_10")
+            .map(String::as_str),
+        Some(" pass 10 ")
+    );
+    let xml_roundtrip = reparsed.to_xml();
+    assert_eq!(xml_roundtrip, xml, "to_xml() must be deterministic across round-trips");
+    let pos_2 = xml_roundtrip.find("type=\"retry_password_2\"").unwrap();
+    let pos_10 = xml_roundtrip.find("type=\"retry_password_10\"").unwrap();
+    assert!(
+        pos_2 < pos_10,
+        "retry_password_2 must be emitted before retry_password_10"
+    );
+
+    // Incoming supplemental NZB with its own `extra["retry_password"]` must NOT overwrite
+    // existing `retry_password` (`" pass 1 "`); instead it appends distinct values.
+    let mut sup_extra = std::collections::HashMap::new();
+    sup_extra.insert("retry_password".to_string(), " incoming A ".to_string());
+    sup_extra.insert("retry_password_2".to_string(), " pass 1 ".to_string()); // duplicate
+    let sup_with_extra = NzbDocument {
+        meta: NzbMeta {
+            extra: sup_extra,
+            ..Default::default()
+        },
+        files: vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
+        content_hash: "h_p34".into(),
+    };
+    store
+        .merge_retry_nzb_detailed(nzo_id, &sup_with_extra)
+        .unwrap();
+    expected.push(" incoming A ".to_string());
+    let xml_after = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
+    assert_eq!(
+        crate::nzb::extract_nzb_meta_passwords(&xml_after),
+        expected,
+        "incoming retry_password extra must append without overwriting existing retry_password"
+    );
 }

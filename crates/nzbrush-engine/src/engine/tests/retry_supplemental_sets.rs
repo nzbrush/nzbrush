@@ -1030,3 +1030,110 @@ async fn supplemental_retry_zero_padding_change_evicts_old_volumes_without_stale
     assert_eq!(read_published_single_file(&hist.storage, "mkv"), payload_b);
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn supplemental_retry_password_only_same_msgids_syncs_nzb_and_completes() {
+    // P3-2 E2E: Encrypted RAR4 job fails with wrong OLDPW from original NZB; retrying with
+    // an identical-segment NZB carrying NEWPW must sync work_dir/__nzbrush_job.nzb and unpack
+    // to Completed with zero extra NNTP fetches.
+    let tmp = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 29 + 11) & 0xFF) as u8)
+        .collect();
+    let vol_names = vec!["secret.part01.rar".to_string(), "secret.part02.rar".to_string()];
+    let vols = nzbrush_core::archive::create_rar4_volumes_real(
+        &[("movie.mkv", payload.as_slice())],
+        &tmp.path().join("enc"),
+        &vol_names,
+        false,
+        Some("NEWPW"),
+    )
+    .unwrap();
+    let v1 = std::fs::read(&vols[0]).unwrap();
+    let v2 = std::fs::read(&vols[1]).unwrap();
+    let v1_c = split_chunks(&v1, 2);
+    let v2_c = split_chunks(&v2, 2);
+
+    let mut articles = HashMap::new();
+    let now = jiff::Timestamp::now().as_second();
+    let file_frags = format!(
+        "{}{}",
+        build_multipart_file_xml_fragment(
+            "secret.part01.rar",
+            now - 300,
+            &[("p32-1-1@pwonly.test", v1_c[0]), ("p32-1-2@pwonly.test", v1_c[1])],
+            &[],
+            &mut articles,
+        ),
+        build_multipart_file_xml_fragment(
+            "secret.part02.rar",
+            now - 300,
+            &[("p32-2-1@pwonly.test", v2_c[0]), ("p32-2-2@pwonly.test", v2_c[1])],
+            &[],
+            &mut articles,
+        ),
+    );
+    let orig_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n  <head><meta type=\"password\">OLDPW</meta></head>\n{file_frags}</nzb>"
+    );
+    let sup_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n  <head><meta type=\"password\">NEWPW</meta></head>\n{file_frags}</nzb>"
+    );
+
+    let fetched_mids = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let (port, srv_handle) =
+        spawn_mock_nntp_server_with_log(Arc::new(articles), Some(Arc::clone(&fetched_mids))).await;
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.fail_hopeless_jobs = false;
+    cfg.servers = vec![make_sim_server("primary", port, 0, 2)];
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzo_id = engine
+        .add_nzb_bytes("p32_pwonly.nzb", orig_xml.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("initial wrong-password attempt should finish")
+        .unwrap();
+    let hist_fail = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    assert_eq!(hist_fail.status, "Failed");
+    let work_dir = engine.store.get_job(&nzo_id).unwrap().unwrap().work_dir;
+
+    fetched_mids.lock().clear();
+
+    let new_id = engine
+        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
+        .unwrap()
+        .started()
+        .expect("password-only retry must start")
+        .to_string();
+
+    let saved_nzb = std::fs::read_to_string(work_dir.join("__nzbrush_job.nzb")).unwrap();
+    assert_eq!(
+        nzbrush_core::nzb::extract_nzb_meta_passwords(&saved_nzb),
+        vec!["OLDPW".to_string(), "NEWPW".to_string()],
+        "work_dir/__nzbrush_job.nzb must be synced with NEWPW on password-only retry"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), engine.run_until_idle())
+        .await
+        .expect("password-only retry should finish")
+        .unwrap();
+
+    let hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        hist.status, "Completed",
+        "password-only supplemental retry must unpack and complete; fail_message={}",
+        hist.fail_message
+    );
+    assert!(
+        fetched_mids.lock().is_empty(),
+        "password-only retry with identical Message-IDs should make zero NNTP fetches"
+    );
+    assert_eq!(read_published_single_file(&hist.storage, "mkv"), payload);
+    srv_handle.abort();
+}

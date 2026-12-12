@@ -180,7 +180,9 @@ impl NzbDocument {
                     xml_escape(tag)
                 ));
             }
-            for (k, v) in &self.meta.extra {
+            let mut extra_entries: Vec<(&String, &String)> = self.meta.extra.iter().collect();
+            extra_entries.sort_by_key(|(k, _)| extra_meta_sort_key(k));
+            for (k, v) in extra_entries {
                 out.push_str(&format!(
                     "    <meta type=\"{}\">{}</meta>\n",
                     xml_escape(k),
@@ -626,6 +628,11 @@ pub fn parse_nzb(raw: &[u8], allow_incomplete: bool) -> Result<NzbParseReport> {
                                     }
                                 }
                                 "tag" => meta.tags.push(val),
+                                other if is_retry_password_meta_key(other) => {
+                                    if let Some(pw) = normalize_meta_password(&text_buf) {
+                                        meta.extra.insert(other.to_string(), pw);
+                                    }
+                                }
                                 other => {
                                     meta.extra.insert(other.to_string(), val);
                                 }
@@ -778,6 +785,35 @@ fn normalize_meta_password(text: &str) -> Option<String> {
     }
 }
 
+/// Parse the 1-based retry password index from a `<meta type="retry_password*">` key
+/// (`"retry_password"` -> `Some(1)`, `"retry_password_2"` -> `Some(2)`, case-insensitive).
+pub(crate) fn retry_password_meta_index(key: &str) -> Option<usize> {
+    let lower = key.to_ascii_lowercase();
+    if lower == "retry_password" {
+        return Some(1);
+    }
+    let suffix = lower.strip_prefix("retry_password_")?;
+    if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        suffix.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+/// Returns `true` for canonical retry-password `<meta type="...">` keys
+/// (`"retry_password"` or `"retry_password_<digits>"`, case-insensitive).
+pub fn is_retry_password_meta_key(key: &str) -> bool {
+    retry_password_meta_index(key).is_some()
+}
+
+fn extra_meta_sort_key(k: &str) -> (&str, Option<usize>, &str) {
+    if let Some(idx) = retry_password_meta_index(k) {
+        ("retry_password", Some(idx), k)
+    } else {
+        (k, None, k)
+    }
+}
+
 /// Quickly extract `<meta type="password">` from an NZB XML document's `<head>`
 /// without parsing `<file>` or `<segment>` entries.
 pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
@@ -785,8 +821,9 @@ pub fn extract_nzb_meta_password(nzb_xml: &str) -> Option<String> {
 }
 
 /// Quickly extract `<meta type="password">` followed by any supplemental
-/// `<meta type="retry_password">` / `<meta type="retry_password_*">` values from an NZB XML
-/// document's `<head>`, preserving primary-first order and deduplicating exact matches.
+/// `<meta type="retry_password">` / `<meta type="retry_password_<digits>">` values from an NZB XML
+/// document's `<head>`, preserving primary-first and natural retry-index order while deduplicating
+/// exact raw matches.
 pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(nzb_xml);
     reader.config_mut().trim_text(false);
@@ -795,13 +832,14 @@ pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
     enum MetaPwKind {
         None,
         Primary,
-        Retry,
+        Retry { index: usize, key_lower: String },
     }
 
     let mut kind = MetaPwKind::None;
     let mut text_buf = String::new();
     let mut primary: Option<String> = None;
-    let mut extras: Vec<String> = Vec::new();
+    let mut extras: Vec<(usize, String, usize, String)> = Vec::new();
+    let mut appearance = 0usize;
 
     loop {
         match reader.read_event() {
@@ -818,10 +856,11 @@ pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
                             if val.eq_ignore_ascii_case("password") {
                                 kind = MetaPwKind::Primary;
                                 break;
-                            } else if val.eq_ignore_ascii_case("retry_password")
-                                || val.to_ascii_lowercase().starts_with("retry_password_")
-                            {
-                                kind = MetaPwKind::Retry;
+                            } else if let Some(index) = retry_password_meta_index(&val) {
+                                kind = MetaPwKind::Retry {
+                                    index,
+                                    key_lower: val.to_ascii_lowercase(),
+                                };
                                 break;
                             }
                         }
@@ -846,20 +885,20 @@ pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 if local.as_ref().eq_ignore_ascii_case(b"meta") {
-                    match kind {
+                    match std::mem::replace(&mut kind, MetaPwKind::None) {
                         MetaPwKind::Primary => {
                             if let Some(pw) = normalize_meta_password(&text_buf) {
                                 primary = Some(pw);
                             }
                         }
-                        MetaPwKind::Retry => {
+                        MetaPwKind::Retry { index, key_lower } => {
                             if let Some(pw) = normalize_meta_password(&text_buf) {
-                                extras.push(pw);
+                                extras.push((index, key_lower, appearance, pw));
+                                appearance += 1;
                             }
                         }
                         MetaPwKind::None => {}
                     }
-                    kind = MetaPwKind::None;
                     text_buf.clear();
                 } else if local.as_ref().eq_ignore_ascii_case(b"head") {
                     break;
@@ -870,11 +909,13 @@ pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
         }
     }
 
+    extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
     let mut out = Vec::new();
     if let Some(pw) = primary {
         out.push(pw);
     }
-    for pw in extras {
+    for (_, _, _, pw) in extras {
         if !out.contains(&pw) {
             out.push(pw);
         }

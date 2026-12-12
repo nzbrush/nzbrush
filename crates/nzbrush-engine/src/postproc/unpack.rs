@@ -69,30 +69,62 @@ pub(crate) fn load_job_nzb_meta_passwords(store: &StateStore, job: &JobRecord) -
     Vec::new()
 }
 
-/// Append supplemental retry NZB `<meta type="retry_password*">` candidates immediately after
-/// primary NZB/indexer candidates (deduplicating against existing candidate values).
+/// Insert supplemental retry NZB `<meta type="retry_password*">` candidates immediately before
+/// any `password_file:*` candidates (or at the end if none exist), assigning unique 1-based
+/// `nzb_meta:retry:<idx>` tags and deduplicating against higher-priority candidates.
 pub(crate) fn append_extra_nzb_meta_passwords(
     candidates: &mut Vec<PasswordCandidate>,
     extra_pws: &[String],
 ) {
+    let insert_at = candidates
+        .iter()
+        .position(|c| c.source.starts_with("password_file:"))
+        .unwrap_or(candidates.len());
+    let mut to_insert: Vec<PasswordCandidate> = Vec::new();
+    let mut retry_idx = 0usize;
     for raw in extra_pws {
         if raw.is_empty() {
             continue;
         }
-        if !candidates.iter().any(|c| c.value == *raw) {
-            candidates.push(PasswordCandidate {
-                source: "nzb_meta:retry".to_string(),
+        let next_idx = retry_idx + 1;
+        let mut added_for_entry = false;
+        let already_higher = |val: &str, cands: &[PasswordCandidate], ins: &[PasswordCandidate]| {
+            cands[..insert_at].iter().any(|c| c.value == val) || ins.iter().any(|c| c.value == val)
+        };
+        if !already_higher(raw, candidates, &to_insert) {
+            to_insert.push(PasswordCandidate {
+                source: format!("nzb_meta:retry:{next_idx}"),
                 value: raw.clone(),
             });
+            added_for_entry = true;
         }
         let trimmed = raw.trim();
-        if trimmed != raw && !trimmed.is_empty() && !candidates.iter().any(|c| c.value == trimmed) {
-            candidates.push(PasswordCandidate {
-                source: "nzb_meta:retry:trimmed".to_string(),
+        if trimmed != raw
+            && !trimmed.is_empty()
+            && !already_higher(trimmed, candidates, &to_insert)
+        {
+            to_insert.push(PasswordCandidate {
+                source: format!("nzb_meta:retry:{next_idx}:trimmed"),
                 value: trimmed.to_string(),
             });
+            added_for_entry = true;
+        }
+        if added_for_entry {
+            retry_idx = next_idx;
         }
     }
+    if to_insert.is_empty() {
+        return;
+    }
+    let mut idx = insert_at;
+    while idx < candidates.len() {
+        if to_insert.iter().any(|n| n.value == candidates[idx].value) {
+            candidates.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+    candidates.splice(insert_at..insert_at, to_insert);
 }
 
 fn archive_format_label(fmt: Option<ArchiveFormat>) -> &'static str {
@@ -1398,4 +1430,53 @@ pub(super) async fn run_unpack_stage(
         expected_extracted_files,
         extracted_any,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_extra_nzb_meta_passwords, summarize_password_sources};
+    use nzbrush_core::archive::resolve_password_candidates;
+
+    #[test]
+    fn p3_3_extra_retry_passwords_get_unique_tags_before_password_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pw_file = tmp.path().join("passwords.txt");
+        std::fs::write(&pw_file, "file_pw_1\nretry_two\nfile_pw_3\n").unwrap();
+
+        let mut candidates = resolve_password_candidates(
+            Some("primary_pw"),
+            None,
+            Some("primary_pw"),
+            None,
+            Some(&pw_file),
+        );
+        append_extra_nzb_meta_passwords(
+            &mut candidates,
+            &[
+                "primary_pw".to_string(), // already higher-priority -> deduped
+                " retry_one ".to_string(),
+                "retry_two".to_string(), // supersedes password_file:2
+            ],
+        );
+
+        let pairs: Vec<(&str, &str)> = candidates
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("manual", "primary_pw"),
+                ("nzb_meta:retry:1", " retry_one "),
+                ("nzb_meta:retry:1:trimmed", "retry_one"),
+                ("nzb_meta:retry:2", "retry_two"),
+                ("password_file:1", "file_pw_1"),
+                ("password_file:3", "file_pw_3"),
+            ]
+        );
+        assert_eq!(
+            summarize_password_sources(&candidates),
+            "manual,nzb_meta:retry:1,nzb_meta:retry:1:trimmed,nzb_meta:retry:2,password_file(2)"
+        );
+    }
 }
