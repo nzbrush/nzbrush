@@ -32,6 +32,7 @@ pub use decode::{
     decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options, RarDecodeFailure,
     RarFileStreamSpec,
 };
+pub(in crate::archive) use decode::{decode_rar_file_to_file_observed, RarDecodeWriteObserver};
 pub(crate) use headers::{
     is_plausible_rar4_file_chunk_fields, parse_rar_volume_headers_from_file_cached,
 };

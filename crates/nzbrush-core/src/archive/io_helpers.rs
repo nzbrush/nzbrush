@@ -319,6 +319,64 @@ impl ThreadExtractObserver {
         }
     }
 
+    fn reset_rar_attempt(&mut self, actual_path: &Path) {
+        let same_path = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.actual_path == actual_path);
+        if !same_path {
+            self.finalize_active_file();
+        } else {
+            self.active = None;
+        }
+        self.prefix_scratch.clear();
+        let logical_path = self.map_to_logical(actual_path);
+        let is_par2_ext = logical_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_par2_filename);
+        self.active = Some(ActiveObservedFile {
+            actual_path: actual_path.to_path_buf(),
+            logical_path,
+            is_par2_ext,
+            par2_too_large: false,
+            par2_buf: Vec::new(),
+            bound: false,
+            copy_started: true,
+            copy_completed_ok: false,
+            copy_aborted: false,
+            total_bytes: 0,
+            prefix_16k_md5: None,
+            matchers: Vec::new(),
+        });
+    }
+
+    fn complete_rar_attempt(&mut self, actual_path: &Path) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.actual_path == actual_path)
+        {
+            self.on_copy_eof();
+            self.finalize_active_file();
+        }
+    }
+
+    fn abort_and_invalidate(&mut self, actual_path: &Path) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.actual_path == actual_path)
+        {
+            self.active = None;
+            self.prefix_scratch.clear();
+        }
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_path(actual_path);
+    }
+
     fn finalize_active_file(&mut self) {
         let Some(act) = self.active.take() else {
             return;
@@ -342,10 +400,18 @@ impl ThreadExtractObserver {
             } else {
                 None
             };
+            let fallback_par2_dir = if act.is_par2_ext && act.par2_too_large {
+                act.logical_path.parent().map(Path::to_path_buf)
+            } else {
+                None
+            };
             let guard_opt = act
                 .prefix_16k_md5
                 .and_then(|md5| VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, md5));
-            if auto_par2_dir.is_none() && (act.matchers.is_empty() || guard_opt.is_none()) {
+            if auto_par2_dir.is_none()
+                && fallback_par2_dir.is_none()
+                && (act.matchers.is_empty() || guard_opt.is_none())
+            {
                 return;
             }
             let completed: Vec<_> = act
@@ -356,6 +422,8 @@ impl ThreadExtractObserver {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(dir) = auto_par2_dir {
                 cache.register_par2_index_bytes(&dir, &act.par2_buf);
+            } else if let Some(dir) = fallback_par2_dir {
+                cache.register_par2_index_path(&dir, &act.actual_path);
             }
             if !completed.is_empty() {
                 if let (Some(guard), Some(prefix_md5)) = (guard_opt, act.prefix_16k_md5) {
@@ -447,6 +515,47 @@ fn notify_extract_file_created(actual: &Path) {
     EXTRACT_WRITE_OBSERVER.with(|cell| {
         if let Some(ref mut obs) = *cell.borrow_mut() {
             obs.start_file(actual);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn is_extract_write_observer_active() -> bool {
+    EXTRACT_WRITE_OBSERVER.with(|cell| cell.borrow().is_some())
+}
+
+#[inline]
+pub(super) fn notify_rar_attempt_start(actual: &Path) {
+    EXTRACT_WRITE_OBSERVER.with(|cell| {
+        if let Some(ref mut obs) = *cell.borrow_mut() {
+            obs.reset_rar_attempt(actual);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn notify_rar_write_chunk(chunk: &[u8]) {
+    EXTRACT_WRITE_OBSERVER.with(|cell| {
+        if let Some(ref mut obs) = *cell.borrow_mut() {
+            obs.on_copy_chunk(chunk);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn notify_rar_verified_complete(actual: &Path) {
+    EXTRACT_WRITE_OBSERVER.with(|cell| {
+        if let Some(ref mut obs) = *cell.borrow_mut() {
+            obs.complete_rar_attempt(actual);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn invalidate_extract_observer_path(actual: &Path) {
+    EXTRACT_WRITE_OBSERVER.with(|cell| {
+        if let Some(ref mut obs) = *cell.borrow_mut() {
+            obs.abort_and_invalidate(actual);
         }
     });
 }
@@ -1180,6 +1289,10 @@ pub struct ExtractReport {
     pub source_volumes: Vec<PathBuf>,
     pub used_password_source: Option<String>,
     pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_unpack_multiset: Option<DirectUnpackMultiSetMeta>,
+    #[serde(skip)]
+    pub nested_par2_cache: Option<Arc<Mutex<NestedPar2Cache>>>,
 }
 
 impl ExtractReport {
@@ -1196,7 +1309,10 @@ impl ExtractReport {
         desired_targets: &std::collections::HashMap<PathBuf, PathBuf>,
     ) -> Result<()> {
         let style = self.format.collision_style();
-        let active_cache = lookup_unpack_par2_cache(dest_dir).map(|(_, c)| c);
+        let active_cache = self
+            .nested_par2_cache
+            .clone()
+            .or_else(|| lookup_unpack_par2_cache(dest_dir).map(|(_, c)| c));
         let mut remapped: std::collections::HashMap<PathBuf, PathBuf> =
             std::collections::HashMap::with_capacity(self.extracted_files.len());
         let mut final_collisions = 0usize;
@@ -1273,28 +1389,58 @@ pub struct DirectUnpackCompletedSet {
 impl DirectUnpackCompletedSet {
     /// Remove this set's extracted files from `root_dir` (either deleting its isolated `.du_set_<k>`
     /// directory or unlinking its inline root files and pruning any empty ancestor subdirectories)
-    /// without touching sibling `.du_set_*` slots.
+    /// without touching sibling `.du_set_*` slots, invalidating removed paths in any active
+    /// [`NestedPar2Cache`].
     pub fn cleanup_on_disk(&self, root_dir: &Path) {
+        self.cleanup_on_disk_with_cache(root_dir, None);
+    }
+
+    pub fn cleanup_on_disk_with_cache(
+        &self,
+        root_dir: &Path,
+        cache: Option<&Arc<Mutex<NestedPar2Cache>>>,
+    ) {
+        let active_cache = cache
+            .cloned()
+            .or_else(|| lookup_unpack_par2_cache(root_dir).map(|(_, c)| c));
         if self.slot_dir != root_dir {
             if self.slot_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.slot_dir);
             }
-            return;
+        } else {
+            for ef in &self.extracted_files {
+                let _ = std::fs::remove_file(ef);
+                prune_empty_ancestors_up_to(ef.parent(), root_dir);
+            }
         }
-        for ef in &self.extracted_files {
-            let _ = std::fs::remove_file(ef);
-            prune_empty_ancestors_up_to(ef.parent(), root_dir);
+        if let Some(c) = active_cache {
+            let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+            for ef in &self.extracted_files {
+                guard.invalidate_path(ef);
+            }
         }
     }
 
     /// Move an inline root set (`self.slot_dir == root_dir`) into an isolated `new_slot_dir`
     /// (`root_dir.join(".du_set_0")`) via same-filesystem `std::fs::rename`, preserving relative
-    /// paths, `st_ino` inodes, and `desired_targets` so cross-set relocation can proceed in
-    /// arbitrary post-processing entrypoint order.
+    /// paths, `st_ino` inodes, `desired_targets`, and [`NestedPar2Cache`] stream verdicts so
+    /// cross-set relocation can proceed in arbitrary post-processing entrypoint order.
     pub fn park_inline_root_to_slot(&mut self, root_dir: &Path, new_slot_dir: &Path) -> Result<()> {
+        self.park_inline_root_to_slot_with_cache(root_dir, new_slot_dir, None)
+    }
+
+    pub fn park_inline_root_to_slot_with_cache(
+        &mut self,
+        root_dir: &Path,
+        new_slot_dir: &Path,
+        cache: Option<&Arc<Mutex<NestedPar2Cache>>>,
+    ) -> Result<()> {
         if self.slot_dir != root_dir {
             return Ok(());
         }
+        let active_cache = cache
+            .cloned()
+            .or_else(|| lookup_unpack_par2_cache(root_dir).map(|(_, c)| c));
         if new_slot_dir.exists() {
             let _ = std::fs::remove_dir_all(new_slot_dir);
         }
@@ -1317,6 +1463,11 @@ impl DirectUnpackCompletedSet {
                 std::fs::create_dir_all(p).map_err(map_write_io_error)?;
             }
             std::fs::rename(old_ef, &new_ef).map_err(map_write_io_error)?;
+            if let Some(ref c) = active_cache {
+                c.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .notify_slot_relocate(old_ef, &new_ef);
+            }
             if let Some(old_p) = old_ef.parent() {
                 if old_p != root_dir {
                     old_parents.push(old_p.to_path_buf());
@@ -1366,48 +1517,13 @@ pub(super) fn prune_empty_ancestors_up_to(start: Option<&Path>, stop_at: &Path) 
     }
 }
 
-/// Multi-set Direct Unpack session outcome associated with an `_UNPACK_<nzo_id>` staging root.
+/// Multi-set Direct Unpack session outcome owned directly by [`ExtractReport`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DirectUnpackMultiSetMeta {
     pub unpack_dir: PathBuf,
     pub completed_sets: Vec<DirectUnpackCompletedSet>,
     pub aborted_sets_count: usize,
     pub had_partial_set_abort: bool,
-}
-
-type DirectUnpackMetaRegistry = std::collections::HashMap<PathBuf, DirectUnpackMultiSetMeta>;
-
-static DIRECT_UNPACK_MULTISET_REGISTRY: OnceLock<Mutex<DirectUnpackMetaRegistry>> = OnceLock::new();
-
-pub fn register_direct_unpack_multiset_meta(unpack_dir: &Path, meta: DirectUnpackMultiSetMeta) {
-    let key = normalize_lexical_path(unpack_dir);
-    let reg = DIRECT_UNPACK_MULTISET_REGISTRY
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    reg.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, meta);
-}
-
-pub fn take_direct_unpack_multiset_meta(unpack_dir: &Path) -> Option<DirectUnpackMultiSetMeta> {
-    let reg = DIRECT_UNPACK_MULTISET_REGISTRY.get()?;
-    let key = normalize_lexical_path(unpack_dir);
-    reg.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
-}
-
-pub fn peek_direct_unpack_multiset_meta(unpack_dir: &Path) -> Option<DirectUnpackMultiSetMeta> {
-    let reg = DIRECT_UNPACK_MULTISET_REGISTRY.get()?;
-    let key = normalize_lexical_path(unpack_dir);
-    reg.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-}
-
-pub fn clear_direct_unpack_multiset_meta(unpack_dir: &Path) {
-    if let Some(reg) = DIRECT_UNPACK_MULTISET_REGISTRY.get() {
-        let key = normalize_lexical_path(unpack_dir);
-        reg.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    }
 }
 
 #[derive(Debug, Clone)]

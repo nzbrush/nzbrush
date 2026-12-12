@@ -938,3 +938,785 @@ async fn nested_par2_recursive_two_level_obfuscated_unpack_avoids_reread_across_
         other => panic!("expected Completed, got {other:?}"),
     }
 }
+
+fn build_e2e_nzb_and_articles(
+    tag: &str,
+    files: &[(String, PathBuf)],
+    max_seg_bytes: usize,
+) -> (String, HashMap<String, Vec<u8>>) {
+    use nzbrush_core::yenc::encode_yenc;
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut nzb = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+    );
+    for (fidx, (fname, fpath)) in files.iter().enumerate() {
+        let data = std::fs::read(fpath).unwrap();
+        let total_len = data.len().max(1);
+        let seg_size = max_seg_bytes.max(1024);
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(seg_size).collect()
+        };
+        let total_parts = chunks.len() as u32;
+        nzb.push_str(&format!(
+            "  <file poster=\"test@nzbrush\" date=\"1700000000\" subject=\"{tag} - &quot;{fname}&quot; yEnc (1/{total_parts})\">\n    <groups><group>alt.binaries.test</group></groups>\n    <segments>\n"
+        ));
+        let mut offset = 0usize;
+        for (pidx, chunk) in chunks.iter().enumerate() {
+            let part_no = (pidx + 1) as u32;
+            let mid = format!("{tag}-f{fidx}-p{part_no}@nestedpar2.test");
+            let bracket_mid = format!("<{mid}>");
+            let begin_1 = (offset + 1) as u64;
+            let end_1 = (offset + chunk.len()) as u64;
+            let encoded = encode_yenc(
+                chunk,
+                fname,
+                128,
+                Some((
+                    part_no,
+                    total_parts,
+                    begin_1,
+                    end_1,
+                    total_len as u64,
+                    Some(crc32fast::hash(chunk)),
+                )),
+            );
+            bodies.insert(bracket_mid, encoded);
+            nzb.push_str(&format!(
+                "      <segment bytes=\"{}\" number=\"{part_no}\">{mid}</segment>\n",
+                chunk.len().max(1)
+            ));
+            offset += chunk.len();
+        }
+        nzb.push_str("    </segments>\n  </file>\n");
+    }
+    nzb.push_str("</nzb>\n");
+    (nzb, bodies)
+}
+
+async fn spawn_e2e_nntp_server(
+    bodies: Arc<HashMap<String, Vec<u8>>>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use nzbrush_nntp::protocol::dot_stuff_body;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let bmap = Arc::clone(&bodies);
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut reader = BufReader::new(r);
+                let _ = w.write_all(b"200 mock nntp ready\r\n").await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let cmd = line.trim();
+                    if cmd.eq_ignore_ascii_case("QUIT") {
+                        let _ = w.write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                    if cmd.eq_ignore_ascii_case("CAPABILITIES") {
+                        let _ = w
+                            .write_all(b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n")
+                            .await;
+                        let _ = w.flush().await;
+                        continue;
+                    }
+                    if let Some(rest) = cmd
+                        .strip_prefix("GROUP ")
+                        .or_else(|| cmd.strip_prefix("group "))
+                    {
+                        let grp = rest.trim();
+                        let _ = w.write_all(format!("211 1 1 1 {grp}\r\n").as_bytes()).await;
+                        let _ = w.flush().await;
+                        continue;
+                    }
+                    if let Some(mid_raw) = cmd
+                        .strip_prefix("BODY ")
+                        .or_else(|| cmd.strip_prefix("body "))
+                        .or_else(|| {
+                            cmd.strip_prefix("ARTICLE ")
+                                .or_else(|| cmd.strip_prefix("article "))
+                        })
+                    {
+                        let mid = mid_raw.trim();
+                        if let Some(raw) = bmap.get(mid) {
+                            let code = if cmd.len() >= 7
+                                && cmd.as_bytes()[..7].eq_ignore_ascii_case(b"ARTICLE")
+                            {
+                                "220"
+                            } else {
+                                "222"
+                            };
+                            let mut resp = format!("{code} 0 {mid}\r\n").into_bytes();
+                            if code == "220" {
+                                resp.extend_from_slice(
+                                    format!("Message-ID: {mid}\r\n\r\n").as_bytes(),
+                                );
+                            }
+                            resp.extend_from_slice(&dot_stuff_body(raw));
+                            let _ = w.write_all(&resp).await;
+                            let _ = w.flush().await;
+                        } else {
+                            let _ = w.write_all(b"430 No such article\r\n").await;
+                            let _ = w.flush().await;
+                        }
+                    } else {
+                        let _ = w.write_all(b"500 Unknown command\r\n").await;
+                        let _ = w.flush().await;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+async fn await_e2e_history(
+    eng: &crate::engine::NzbEngine,
+    nzo_id: &str,
+    timeout_secs: u64,
+) -> nzbrush_core::state::HistoryRecord {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        let hist = eng.list_history(false, false, None, None).unwrap();
+        if let Some(h) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
+            return h;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let job_state = eng.get_job(nzo_id).ok().flatten();
+    panic!("timed out waiting for job {nzo_id} in history; active state: {job_state:?}");
+}
+
+fn read_published_single_file(storage: &str, expected_filename: &str) -> Vec<u8> {
+    let storage_path = PathBuf::from(storage);
+    if storage_path.is_file() {
+        assert_eq!(
+            storage_path.file_name().and_then(|s| s.to_str()),
+            Some(expected_filename)
+        );
+        if let Some(parent) = storage_path.parent() {
+            assert!(!parent.join("movie.par2").exists());
+        }
+        std::fs::read(&storage_path).unwrap()
+    } else {
+        assert!(!storage_path.join("movie.par2").exists());
+        std::fs::read(storage_path.join(expected_filename)).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_reread() {
+    use crate::engine::{AddJobOptions, NzbEngine};
+    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
+    use nzbrush_core::config::ServerConfig;
+
+    // Exact Codex P2-02 reproducer: 512 KiB `movie.mkv` + 8-slice `movie.par2` across
+    // {ZIP, RAR4 compressed, RAR5 compressed} × {DirectUnpack OFF, ON} × {PAR2 before, after}.
+    let movie_len = 512 * 1024usize;
+    let slice_size = 64 * 1024u64;
+    let movie_bytes = generate_deterministic_payload(0x5032_0002_C0DE_CAFE, movie_len);
+    let expected_sha = sha256_digest(&movie_bytes);
+
+    let par2_tmp = tempfile::tempdir().unwrap();
+    let movie_src = par2_tmp.path().join("movie.mkv");
+    std::fs::write(&movie_src, &movie_bytes).unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&movie_src),
+        par2_tmp.path(),
+        "movie",
+        slice_size,
+        &[],
+    )
+    .unwrap();
+    let par2_bytes = std::fs::read(&par2_paths[0]).unwrap();
+
+    for fmt in ["zip", "rar4", "rar5"] {
+        for par2_before in [true, false] {
+            let build_tmp = tempfile::tempdir().unwrap();
+            let entries: Vec<(&str, &[u8])> = if par2_before {
+                vec![
+                    ("movie.par2", par2_bytes.as_slice()),
+                    ("movie.mkv", movie_bytes.as_slice()),
+                ]
+            } else {
+                vec![
+                    ("movie.mkv", movie_bytes.as_slice()),
+                    ("movie.par2", par2_bytes.as_slice()),
+                ]
+            };
+
+            let archive_files: Vec<(String, PathBuf)> = match fmt {
+                "zip" => {
+                    let zp = build_tmp.path().join("outer.zip");
+                    std::fs::write(&zp, build_test_stored_zip_archive(&entries)).unwrap();
+                    vec![("outer.zip".to_string(), zp)]
+                }
+                "rar4" => create_rar4_volumes_real(
+                    &entries,
+                    build_tmp.path(),
+                    &["outer.part1.rar".to_string(), "outer.part2.rar".to_string()],
+                    true,
+                    None,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+                .collect(),
+                "rar5" => create_rar5_volumes(
+                    &entries,
+                    build_tmp.path(),
+                    &["outer.part1.rar".to_string(), "outer.part2.rar".to_string()],
+                    true,
+                    None,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+                .collect(),
+                _ => unreachable!(),
+            };
+
+            let tag = format!("p202_{fmt}_pbefore_{par2_before}");
+            let (nzb, bodies) = build_e2e_nzb_and_articles(&tag, &archive_files, 32 * 1024);
+            let bodies_arc = Arc::new(bodies);
+
+            for direct_unpack in [false, true] {
+                let case_label =
+                    format!("fmt={fmt}, direct_unpack={direct_unpack}, par2_before={par2_before}");
+                let run_tmp = tempfile::tempdir().unwrap();
+                let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
+
+                let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
+                cfg.direct_unpack = direct_unpack;
+                cfg.direct_write = true;
+                cfg.deobfuscate_final_filenames = false;
+                cfg.servers = vec![ServerConfig {
+                    name: "sim".into(),
+                    display_name: "sim".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    connections: 2,
+                    priority: 0,
+                    enabled: true,
+                    timeout_secs: 10,
+                    ..Default::default()
+                }];
+
+                let eng = NzbEngine::new(cfg).unwrap();
+                let loops = eng.spawn_background_loops();
+                let add = eng
+                    .add_nzb_bytes(
+                        "Movie.nzb",
+                        nzb.as_bytes(),
+                        AddJobOptions {
+                            name: Some(format!("Movie_{tag}_du_{direct_unpack}")),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
+                loops.abort_all();
+                srv.abort();
+
+                assert_eq!(
+                    hist.status, "Completed",
+                    "{case_label}: fail_message={}",
+                    hist.fail_message
+                );
+                let actual_movie = read_published_single_file(&hist.storage, "movie.mkv");
+                assert_eq!(actual_movie.len(), movie_len, "{case_label}");
+                assert_eq!(sha256_digest(&actual_movie), expected_sha, "{case_label}");
+
+                let perf = hist.perf_telemetry.as_ref().expect("perf_telemetry");
+                assert_eq!(
+                    perf.par2_reread_bytes, 0,
+                    "{case_label}: expected par2_reread_bytes == 0, got {} (stage_log={:?})",
+                    perf.par2_reread_bytes, hist.stage_log
+                );
+
+                let repair_stage = hist
+                    .stage_log
+                    .iter()
+                    .find(|s| s.name == "Repair")
+                    .unwrap_or_else(|| {
+                        panic!("{case_label}: missing Repair stage in {:?}", hist.stage_log)
+                    });
+                assert!(
+                    repair_stage
+                        .actions
+                        .iter()
+                        .any(|a| a.contains("8/8 slices valid (reread=0B)")),
+                    "{case_label}: expected 8/8 slices valid (reread=0B), got {:?}",
+                    repair_stage.actions
+                );
+
+                if direct_unpack && fmt != "zip" {
+                    let unpack_stage = hist
+                        .stage_log
+                        .iter()
+                        .find(|s| s.name == "Unpack")
+                        .expect("Unpack stage");
+                    assert!(
+                        unpack_stage
+                            .actions
+                            .iter()
+                            .any(|a| a.contains("Direct Unpack completed")),
+                        "{case_label}: expected Direct Unpack reuse, got {:?}",
+                        unpack_stage.actions
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poison_nested_par2_cache(
+) {
+    use crate::engine::{AddJobOptions, NzbEngine};
+    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
+    use nzbrush_core::config::ServerConfig;
+
+    let movie_len = 512 * 1024usize;
+    let slice_size = 64 * 1024u64;
+    let clean_movie = generate_deterministic_payload(0x77AA_BBCC_DDEE_0011, movie_len);
+    let expected_sha = sha256_digest(&clean_movie);
+
+    let par2_tmp = tempfile::tempdir().unwrap();
+    let movie_src = par2_tmp.path().join("movie.mkv");
+    std::fs::write(&movie_src, &clean_movie).unwrap();
+    let par2_paths = create_par2_set(
+        std::slice::from_ref(&movie_src),
+        par2_tmp.path(),
+        "movie",
+        slice_size,
+        &[(0, 2)],
+    )
+    .unwrap();
+    assert_eq!(par2_paths.len(), 2);
+    let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
+    let rec_name = par2_paths[1]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
+
+    // 1. Wrong-password retry across RAR4 & RAR5 (`DU OFF` & `DU ON`, `PAR2 after`):
+    //    `password_file` lists 2 wrong candidate passwords BEFORE the real password!
+    for fmt in ["rar4", "rar5"] {
+        let build_tmp = tempfile::tempdir().unwrap();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("movie.mkv", clean_movie.as_slice()),
+            ("movie.par2", idx_bytes.as_slice()),
+        ];
+        let vols = if fmt == "rar4" {
+            create_rar4_volumes_real(
+                &entries,
+                build_tmp.path(),
+                &["enc.part1.rar".to_string(), "enc.part2.rar".to_string()],
+                true,
+                Some("real-nested-pw-99"),
+            )
+            .unwrap()
+        } else {
+            create_rar5_volumes(
+                &entries,
+                build_tmp.path(),
+                &["enc.part1.rar".to_string(), "enc.part2.rar".to_string()],
+                true,
+                Some("real-nested-pw-99"),
+            )
+            .unwrap()
+        };
+        let archive_files: Vec<(String, PathBuf)> = vols
+            .into_iter()
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+            .collect();
+        let (nzb, bodies) =
+            build_e2e_nzb_and_articles(&format!("pw_retry_{fmt}"), &archive_files, 32 * 1024);
+        let bodies_arc = Arc::new(bodies);
+
+        for direct_unpack in [false, true] {
+            let label = format!("pw_retry fmt={fmt} du={direct_unpack}");
+            let run_tmp = tempfile::tempdir().unwrap();
+            let pw_file = run_tmp.path().join("passwords.txt");
+            std::fs::write(
+                &pw_file,
+                "wrong-candidate-1\nwrong-candidate-2\nreal-nested-pw-99\n",
+            )
+            .unwrap();
+            let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
+
+            let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
+            cfg.direct_unpack = direct_unpack;
+            cfg.direct_write = true;
+            cfg.deobfuscate_final_filenames = false;
+            cfg.password_file = Some(pw_file);
+            cfg.servers = vec![ServerConfig {
+                name: "sim".into(),
+                display_name: "sim".into(),
+                host: "127.0.0.1".into(),
+                port,
+                connections: 2,
+                priority: 0,
+                enabled: true,
+                timeout_secs: 10,
+                ..Default::default()
+            }];
+
+            let eng = NzbEngine::new(cfg).unwrap();
+            let loops = eng.spawn_background_loops();
+            let add = eng
+                .add_nzb_bytes("EncMovie.nzb", nzb.as_bytes(), AddJobOptions::default())
+                .await
+                .unwrap();
+            let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
+            loops.abort_all();
+            srv.abort();
+
+            assert_eq!(
+                hist.status, "Completed",
+                "{label}: fail={}",
+                hist.fail_message
+            );
+            let actual = read_published_single_file(&hist.storage, "movie.mkv");
+            assert_eq!(sha256_digest(&actual), expected_sha, "{label}");
+            let perf = hist.perf_telemetry.as_ref().expect("perf_telemetry");
+            assert_eq!(
+                perf.par2_reread_bytes, 0,
+                "{label}: wrong-password retries must never poison cache or force reread (got {})",
+                perf.par2_reread_bytes
+            );
+        }
+    }
+
+    // 2. Corrupt-inner-slice detection & repair across RAR4 & RAR5 (`DU OFF` & `DU ON`,
+    //    `PAR2 before` & `PAR2 after`): damage 2 inner slices inside `movie.mkv` before packing.
+    let mut damaged_movie = clean_movie.clone();
+    let s2_off = (2 * slice_size) as usize + 256;
+    for b in &mut damaged_movie[s2_off..s2_off + 128] {
+        *b ^= 0xCC;
+    }
+    let s5_off = (5 * slice_size) as usize + 512;
+    for b in &mut damaged_movie[s5_off..s5_off + 128] {
+        *b ^= 0x33;
+    }
+    assert_ne!(sha256_digest(&damaged_movie), expected_sha);
+
+    for fmt in ["rar4", "rar5"] {
+        for par2_before in [true, false] {
+            let build_tmp = tempfile::tempdir().unwrap();
+            let entries: Vec<(&str, &[u8])> = if par2_before {
+                vec![
+                    ("movie.par2", idx_bytes.as_slice()),
+                    (rec_name.as_str(), rec_bytes.as_slice()),
+                    ("movie.mkv", damaged_movie.as_slice()),
+                ]
+            } else {
+                vec![
+                    ("movie.mkv", damaged_movie.as_slice()),
+                    ("movie.par2", idx_bytes.as_slice()),
+                    (rec_name.as_str(), rec_bytes.as_slice()),
+                ]
+            };
+            let vols = if fmt == "rar4" {
+                create_rar4_volumes_real(
+                    &entries,
+                    build_tmp.path(),
+                    &["dmg.part1.rar".to_string(), "dmg.part2.rar".to_string()],
+                    true,
+                    None,
+                )
+                .unwrap()
+            } else {
+                create_rar5_volumes(
+                    &entries,
+                    build_tmp.path(),
+                    &["dmg.part1.rar".to_string(), "dmg.part2.rar".to_string()],
+                    true,
+                    None,
+                )
+                .unwrap()
+            };
+            let archive_files: Vec<(String, PathBuf)> = vols
+                .into_iter()
+                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+                .collect();
+            let (nzb, bodies) = build_e2e_nzb_and_articles(
+                &format!("dmg_{fmt}_{par2_before}"),
+                &archive_files,
+                32 * 1024,
+            );
+            let bodies_arc = Arc::new(bodies);
+
+            for direct_unpack in [false, true] {
+                let label =
+                    format!("inner_repair fmt={fmt} du={direct_unpack} par2_before={par2_before}");
+                let run_tmp = tempfile::tempdir().unwrap();
+                let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
+
+                let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
+                cfg.direct_unpack = direct_unpack;
+                cfg.direct_write = true;
+                cfg.deobfuscate_final_filenames = false;
+                cfg.servers = vec![ServerConfig {
+                    name: "sim".into(),
+                    display_name: "sim".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    connections: 2,
+                    priority: 0,
+                    enabled: true,
+                    timeout_secs: 10,
+                    ..Default::default()
+                }];
+
+                let eng = NzbEngine::new(cfg).unwrap();
+                let loops = eng.spawn_background_loops();
+                let add = eng
+                    .add_nzb_bytes("DamagedInner.nzb", nzb.as_bytes(), AddJobOptions::default())
+                    .await
+                    .unwrap();
+                let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
+                loops.abort_all();
+                srv.abort();
+
+                assert_eq!(
+                    hist.status, "Completed",
+                    "{label}: fail={}",
+                    hist.fail_message
+                );
+                let repaired = read_published_single_file(&hist.storage, "movie.mkv");
+                assert_eq!(sha256_digest(&repaired), expected_sha, "{label}");
+
+                let perf = hist.perf_telemetry.as_ref().expect("perf_telemetry");
+                // Only the 2 damaged slices (`<= 2 * 64 KiB`) may be scanned in Phase 2 — the 6
+                // intact slices must be served from the streaming NestedPar2Cache!
+                assert!(
+                    perf.par2_reread_bytes <= 2 * slice_size,
+                    "{label}: expected par2_reread_bytes <= {}, got {}",
+                    2 * slice_size,
+                    perf.par2_reread_bytes
+                );
+                let repair_stage = hist
+                    .stage_log
+                    .iter()
+                    .find(|s| s.name == "Repair")
+                    .expect("Repair stage");
+                assert!(
+                    repair_stage
+                        .actions
+                        .iter()
+                        .any(|a| a.contains("6/8 slices valid")),
+                    "{label}: expected 6/8 slices valid before repair, got {:?}",
+                    repair_stage.actions
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_multiset_slot_parking(
+) {
+    use crate::engine::{AddJobOptions, NzbEngine};
+    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
+    use nzbrush_core::config::ServerConfig;
+
+    // 1. 9 MiB payload (> 8 MiB late-PAR2 retention cap!) with `movie.par2` BEFORE `movie.mkv`
+    //    on both compressed RAR4 and compressed RAR5 with `DirectUnpack ON` -> pure O(1)-RAM
+    //    streaming verification (`par2_reread_bytes == 0`).
+    let large_len = 9 * 1024 * 1024usize;
+    let large_slice = 512 * 1024u64;
+    let large_movie = generate_deterministic_payload(0x9988_7766_5544_3322, large_len);
+    let large_sha = sha256_digest(&large_movie);
+
+    let par2_tmp = tempfile::tempdir().unwrap();
+    let large_src = par2_tmp.path().join("movie.mkv");
+    std::fs::write(&large_src, &large_movie).unwrap();
+    let large_par2_paths = create_par2_set(
+        std::slice::from_ref(&large_src),
+        par2_tmp.path(),
+        "movie",
+        large_slice,
+        &[],
+    )
+    .unwrap();
+    let large_par2_bytes = std::fs::read(&large_par2_paths[0]).unwrap();
+
+    for fmt in ["rar4", "rar5"] {
+        let build_tmp = tempfile::tempdir().unwrap();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("movie.par2", large_par2_bytes.as_slice()),
+            ("movie.mkv", large_movie.as_slice()),
+        ];
+        let vols = if fmt == "rar4" {
+            // Single volume so `movie.par2` completes sequentially before 9 MiB `movie.mkv` begins.
+            create_rar4_volumes_real(
+                &entries,
+                build_tmp.path(),
+                &["large.rar".to_string()],
+                true,
+                None,
+            )
+            .unwrap()
+        } else {
+            create_rar5_volumes(
+                &entries,
+                build_tmp.path(),
+                &["large.rar".to_string()],
+                true,
+                None,
+            )
+            .unwrap()
+        };
+        let archive_files: Vec<(String, PathBuf)> = vols
+            .into_iter()
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+            .collect();
+        let (nzb, bodies) =
+            build_e2e_nzb_and_articles(&format!("large9m_{fmt}"), &archive_files, 256 * 1024);
+        let (port, srv) = spawn_e2e_nntp_server(Arc::new(bodies)).await;
+
+        let run_tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
+        cfg.direct_unpack = true;
+        cfg.direct_write = true;
+        cfg.deobfuscate_final_filenames = false;
+        cfg.servers = vec![ServerConfig {
+            name: "sim".into(),
+            display_name: "sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+
+        let eng = NzbEngine::new(cfg).unwrap();
+        let loops = eng.spawn_background_loops();
+        let add = eng
+            .add_nzb_bytes("Large9M.nzb", nzb.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let hist = await_e2e_history(&eng, &add.nzo_ids[0], 25).await;
+        loops.abort_all();
+        srv.abort();
+
+        assert_eq!(hist.status, "Completed");
+        let actual = read_published_single_file(&hist.storage, "movie.mkv");
+        assert_eq!(sha256_digest(&actual), large_sha);
+        assert_eq!(
+            hist.perf_telemetry.as_ref().unwrap().par2_reread_bytes,
+            0,
+            "9 MiB PAR2-first {fmt} DirectUnpack must stream-verify with 0 disk reread"
+        );
+    }
+
+    // 2. Multi-set `DirectUnpacker` where Set 0 (`Z_Set.rar`, inline root) downloads BEFORE Set 1
+    //    (`A_Set.rar`, `.du_set_1`), forcing `du_reuse.rs` to park inline root Set 0 into
+    //    `.du_set_0` and relocate Set 1 -> root then Set 0 -> root, while Set 0 holds `ep2.mkv`
+    //    and Set 1 holds `ep1.mkv` + `season.par2` (`DU ON + cross-set PAR2 after`!).
+    let ep1 = generate_deterministic_payload(0x1111_2222_3333_4444, 256 * 1024);
+    let ep2 = generate_deterministic_payload(0x5555_6666_7777_8888, 256 * 1024);
+    let ms_tmp = tempfile::tempdir().unwrap();
+    let ep1_src = ms_tmp.path().join("ep1.mkv");
+    let ep2_src = ms_tmp.path().join("ep2.mkv");
+    std::fs::write(&ep1_src, &ep1).unwrap();
+    std::fs::write(&ep2_src, &ep2).unwrap();
+    let season_par2 =
+        create_par2_set(&[ep1_src, ep2_src], ms_tmp.path(), "season", 64 * 1024, &[]).unwrap();
+    let season_par2_bytes = std::fs::read(&season_par2[0]).unwrap();
+
+    let build_ms = tempfile::tempdir().unwrap();
+    let z_vols = create_rar5_volumes(
+        &[("ep2.mkv", ep2.as_slice())],
+        build_ms.path(),
+        &["Z_Set.rar".to_string()],
+        true,
+        None,
+    )
+    .unwrap();
+    let a_vols = create_rar5_volumes(
+        &[
+            ("ep1.mkv", ep1.as_slice()),
+            ("season.par2", season_par2_bytes.as_slice()),
+        ],
+        build_ms.path(),
+        &["A_Set.rar".to_string()],
+        true,
+        None,
+    )
+    .unwrap();
+    let ms_files = vec![
+        ("Z_Set.rar".to_string(), z_vols[0].clone()),
+        ("A_Set.rar".to_string(), a_vols[0].clone()),
+    ];
+    let (nzb, bodies) = build_e2e_nzb_and_articles("multiset_park_par2", &ms_files, 32 * 1024);
+    let (port, srv) = spawn_e2e_nntp_server(Arc::new(bodies)).await;
+
+    let run_ms = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(run_ms.path().join("data"));
+    cfg.direct_unpack = true;
+    cfg.direct_write = true;
+    cfg.deobfuscate_final_filenames = false;
+    cfg.servers = vec![ServerConfig {
+        name: "sim".into(),
+        display_name: "sim".into(),
+        host: "127.0.0.1".into(),
+        port,
+        connections: 1,
+        priority: 0,
+        enabled: true,
+        timeout_secs: 10,
+        ..Default::default()
+    }];
+
+    let eng = NzbEngine::new(cfg).unwrap();
+    let loops = eng.spawn_background_loops();
+    let add = eng
+        .add_nzb_bytes("SeasonNested.nzb", nzb.as_bytes(), AddJobOptions::default())
+        .await
+        .unwrap();
+    let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
+    loops.abort_all();
+    srv.abort();
+
+    assert_eq!(hist.status, "Completed");
+    let final_dir = PathBuf::from(&hist.storage);
+    assert_eq!(
+        sha256_digest(&std::fs::read(final_dir.join("ep1.mkv")).unwrap()),
+        sha256_digest(&ep1)
+    );
+    assert_eq!(
+        sha256_digest(&std::fs::read(final_dir.join("ep2.mkv")).unwrap()),
+        sha256_digest(&ep2)
+    );
+    assert_eq!(
+        hist.perf_telemetry.as_ref().unwrap().par2_reread_bytes,
+        0,
+        "cross-set DirectUnpack inline-root parking (.du_set_0) + .du_set_1 merge must verify with 0 reread"
+    );
+}

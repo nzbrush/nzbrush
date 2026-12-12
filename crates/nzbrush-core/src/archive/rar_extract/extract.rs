@@ -1,9 +1,9 @@
 //! RAR4 and RAR5 archive set extraction, alternate-volume fallback, and single-volume helpers.
 
 use super::super::io_helpers::{
-    check_cancelled, create_unique_rar_extract_file, is_cancelled, map_write_io_error,
-    safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate,
+    check_cancelled, create_unique_rar_extract_file, invalidate_extract_observer_path,
+    is_cancelled, map_write_io_error, safe_join_extract_path, ArchiveFormat, ExtractOptions,
+    ExtractOutcome, ExtractReport, PasswordCandidate,
 };
 use super::super::rar::{
     create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file_confirmed,
@@ -709,7 +709,8 @@ fn extract_rar_volumes(
                             ch,
                         ) {
                             open_splits.retain(|(k, _)| k != &ch.filename);
-                            let written_bytes: u64 = active.slices.iter().map(|s| s.pack_size).sum();
+                            let written_bytes: u64 =
+                                active.slices.iter().map(|s| s.pack_size).sum();
                             let expected_bytes = active.unpacked_size;
                             let active_method = active.method;
                             let msg = format!(
@@ -1028,6 +1029,7 @@ fn extract_rar_volumes(
             if is_cancelled(cancel) {
                 std::mem::swap(&mut dec_state.key_cache, &mut key_cache);
                 for p in extracted.drain(..) {
+                    invalidate_extract_observer_path(&p);
                     let _ = std::fs::remove_file(p);
                 }
                 return Err(NzbError::Cancelled);
@@ -1097,8 +1099,10 @@ fn extract_rar_volumes(
                     solid_chain_broken = false;
                 }
                 Err(RarDecodeFailure::Cancelled) => {
+                    invalidate_extract_observer_path(&target);
                     let _ = std::fs::remove_file(&target);
                     for p in extracted.drain(..) {
+                        invalidate_extract_observer_path(&p);
                         let _ = std::fs::remove_file(p);
                     }
                     return Err(NzbError::Cancelled);
@@ -1114,8 +1118,10 @@ fn extract_rar_volumes(
                         reason = "wrong_password",
                         "RAR member password candidate rejected"
                     );
+                    invalidate_extract_observer_path(&target);
                     let _ = std::fs::remove_file(&target);
                     for p in extracted.drain(..) {
+                        invalidate_extract_observer_path(&p);
                         let _ = std::fs::remove_file(p);
                     }
                     all_ok = false;
@@ -1155,6 +1161,7 @@ fn extract_rar_volumes(
                         reason = %msg,
                         "RAR member extraction failed"
                     );
+                    invalidate_extract_observer_path(&target);
                     let _ = std::fs::remove_file(&target);
                     if options.keep_broken {
                         first_error.get_or_insert(msg);
@@ -1162,6 +1169,7 @@ fn extract_rar_volumes(
                         continue;
                     }
                     for p in extracted.drain(..) {
+                        invalidate_extract_observer_path(&p);
                         let _ = std::fs::remove_file(p);
                     }
                     return Ok(ExtractOutcome::Corrupt(msg));
@@ -1182,6 +1190,8 @@ fn extract_rar_volumes(
                             source_volumes: volumes.to_vec(),
                             used_password_source: pw_opt.map(|p| p.source.clone()),
                             encrypted: any_encrypted,
+                            direct_unpack_multiset: None,
+                            nested_par2_cache: None,
                         },
                         reason,
                     });
@@ -1196,6 +1206,8 @@ fn extract_rar_volumes(
                 source_volumes: volumes.to_vec(),
                 used_password_source: pw_opt.map(|p| p.source.clone()),
                 encrypted: any_encrypted,
+                direct_unpack_multiset: None,
+                nested_par2_cache: None,
             }));
         }
     }

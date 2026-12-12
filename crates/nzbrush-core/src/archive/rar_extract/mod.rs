@@ -2,6 +2,7 @@
 
 mod direct_unpack;
 mod direct_unpack_multiset;
+mod direct_unpack_par2;
 mod discovery;
 mod extract;
 mod naming;

@@ -640,6 +640,8 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
             source_volumes,
             used_password_source: None,
             encrypted: false,
+            direct_unpack_multiset: None,
+            nested_par2_cache: None,
         };
 
         let res = run_post_processing(

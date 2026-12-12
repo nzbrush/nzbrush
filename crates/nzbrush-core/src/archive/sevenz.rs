@@ -725,7 +725,10 @@ impl<W: Write> Write for Crc32Writer<W> {
     }
 }
 
-pub(super) fn build_alternate_volume_plans(slots: &[Vec<PathBuf>], cap: usize) -> Vec<Vec<PathBuf>> {
+pub(super) fn build_alternate_volume_plans(
+    slots: &[Vec<PathBuf>],
+    cap: usize,
+) -> Vec<Vec<PathBuf>> {
     let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
     let best: Vec<PathBuf> = slots
         .iter()
@@ -1077,6 +1080,8 @@ fn extract_7z_plan(
                 source_volumes: all_source_volumes.to_vec(),
                 used_password_source: None,
                 encrypted: false,
+                direct_unpack_multiset: None,
+                nested_par2_cache: None,
             }));
         }
         Err(fail) => fail,
@@ -1122,6 +1127,8 @@ fn extract_7z_plan(
                         source_volumes: all_source_volumes.to_vec(),
                         used_password_source: None,
                         encrypted: false,
+                        direct_unpack_multiset: None,
+                        nested_par2_cache: None,
                     },
                     reason,
                 });
@@ -1158,6 +1165,8 @@ fn extract_7z_plan(
                     source_volumes: all_source_volumes.to_vec(),
                     used_password_source: Some(cand.source.clone()),
                     encrypted: true,
+                    direct_unpack_multiset: None,
+                    nested_par2_cache: None,
                 }));
             }
             Err(fail) => {
@@ -1198,6 +1207,8 @@ fn extract_7z_plan(
                                         source_volumes: all_source_volumes.to_vec(),
                                         used_password_source: Some(cand.source.clone()),
                                         encrypted: true,
+                                        direct_unpack_multiset: None,
+                                        nested_par2_cache: None,
                                     },
                                     reason: msg,
                                 });
@@ -1226,6 +1237,8 @@ fn extract_7z_plan(
                                     source_volumes: all_source_volumes.to_vec(),
                                     used_password_source: Some(cand.source.clone()),
                                     encrypted: true,
+                                    direct_unpack_multiset: None,
+                                    nested_par2_cache: None,
                                 },
                                 reason,
                             });

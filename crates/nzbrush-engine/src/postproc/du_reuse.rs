@@ -10,17 +10,18 @@ use crate::fault::FaultInjector;
 use nzbrush_core::archive::{
     detect_archive_format, discover_rar_volumes_with_passwords, effective_rar_set_key,
     parse_7z_volume_name, parse_7z_volume_path, parse_rar_volume_name, parse_zip_volume_path,
-    strip_dedup_numeric_suffix, take_direct_unpack_multiset_meta, ArchiveFormat,
-    DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractReport, PasswordCandidate,
+    strip_dedup_numeric_suffix, ArchiveFormat, DirectUnpackCompletedSet, DirectUnpackMultiSetMeta,
+    ExtractReport, PasswordCandidate,
 };
 use nzbrush_core::config::Config;
 use nzbrush_core::error::Result;
-use nzbrush_core::par2::Par2RepairReport;
+use nzbrush_core::par2::{NestedPar2Cache, Par2RepairReport};
 use nzbrush_core::sorting::assert_within_allowed_roots;
 use nzbrush_core::state::JobRecord;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn swap_first_ascii_case(s: &str) -> Option<String> {
@@ -477,6 +478,7 @@ impl Drop for PartialReuseSlotsGuard {
 pub(super) fn invalidate_rar_repaired_reusable_sets(
     reusable_sets: &mut Vec<DirectUnpackReusableSet>,
     rar_repaired_paths: &HashSet<PathBuf>,
+    nested_par2_cache: Option<&Arc<Mutex<NestedPar2Cache>>>,
 ) {
     if rar_repaired_paths.is_empty() {
         return;
@@ -486,8 +488,16 @@ pub(super) fn invalidate_rar_repaired_reusable_sets(
             .remapped_sources
             .iter()
             .any(|src| path_matches_path_set(rar_repaired_paths, src));
-        if touched && rs.slot_dir.exists() {
-            let _ = std::fs::remove_dir_all(&rs.slot_dir);
+        if touched {
+            if rs.slot_dir.exists() {
+                let _ = std::fs::remove_dir_all(&rs.slot_dir);
+            }
+            if let Some(c) = nested_par2_cache {
+                let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                for ef in &rs.extracted_files {
+                    guard.invalidate_path(ef);
+                }
+            }
         }
         !touched
     });
@@ -514,9 +524,9 @@ struct NormalizedRename<'a> {
     dst: &'a Path,
 }
 
-/// Evaluate per-set Direct Unpack reuse when `DirectUnpackMultiSetMeta` was committed for
-/// `unpack_staging` (`DirectUnpacker::finish_preserving_set_slots`), falling back to legacy
-/// single-report evaluation when no per-set slot metadata is registered.
+/// Evaluate per-set Direct Unpack reuse when `DirectUnpackMultiSetMeta` was attached to `du_rep`
+/// (`DirectUnpacker::finish_preserving_set_slots`), falling back to legacy single-report
+/// evaluation when no per-set slot metadata is present.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
     work_dir: &Path,
@@ -529,7 +539,7 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
     passwords: &[PasswordCandidate],
     job_name: Option<&str>,
 ) -> Result<DirectUnpackReuseDecision> {
-    let Some(meta) = take_direct_unpack_multiset_meta(unpack_staging) else {
+    let Some(meta) = du_rep.direct_unpack_multiset.take() else {
         return evaluate_direct_unpack_reuse_for_job(
             work_dir,
             unpack_staging,
@@ -663,9 +673,11 @@ fn evaluate_multiset_direct_unpack_reuse(
     let mut invalidated_by_rar = false;
     let mut last_invalid_reason: &'static str = "direct_unpack_output_missing";
 
+    let du_cache = du_rep.nested_par2_cache.as_ref();
+
     for set in meta.completed_sets {
         if set.source_volumes.is_empty() {
-            set.cleanup_on_disk(unpack_staging);
+            set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = "direct_unpack_sources_empty";
             continue;
@@ -674,7 +686,7 @@ fn evaluate_multiset_direct_unpack_reuse(
             || set.extracted_files.is_empty()
             || set.extracted_files.iter().any(|ef| !ef.is_file())
         {
-            set.cleanup_on_disk(unpack_staging);
+            set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = "direct_unpack_output_missing";
             continue;
@@ -762,7 +774,7 @@ fn evaluate_multiset_direct_unpack_reuse(
         }
 
         if let Some(reason) = set_invalid {
-            set.cleanup_on_disk(unpack_staging);
+            set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = reason;
             continue;
@@ -788,7 +800,8 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     if post_rename_entrypoints.is_empty() {
         for cand in valid_candidates.into_iter().flatten() {
-            cand.set.cleanup_on_disk(unpack_staging);
+            cand.set
+                .cleanup_on_disk_with_cache(unpack_staging, du_cache);
         }
         return Ok(DirectUnpackReuseDecision::Fallback {
             reason: if invalidated_by_rar {
@@ -865,7 +878,8 @@ fn evaluate_multiset_direct_unpack_reuse(
         }
 
         if !volume_set_intact {
-            cand.set.cleanup_on_disk(unpack_staging);
+            cand.set
+                .cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             if had_any_par2_byte_repair {
                 invalidated_by_par2 = true;
@@ -879,7 +893,9 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     // Any validated candidate that did not match a post-PAR2 archive entrypoint must be discarded.
     for unmatched in valid_candidates.into_iter().flatten() {
-        unmatched.set.cleanup_on_disk(unpack_staging);
+        unmatched
+            .set
+            .cleanup_on_disk_with_cache(unpack_staging, du_cache);
         invalidated_sets += 1;
     }
 
@@ -939,9 +955,10 @@ fn evaluate_multiset_direct_unpack_reuse(
             if ep_idx > 0 {
                 if let Some(ref mut cand) = opt_cand {
                     if cand.set.slot_dir == unpack_staging {
-                        cand.set.park_inline_root_to_slot(
+                        cand.set.park_inline_root_to_slot_with_cache(
                             unpack_staging,
                             &unpack_staging.join(".du_set_0"),
+                            du_cache,
                         )?;
                     }
                 }
@@ -983,6 +1000,8 @@ fn evaluate_multiset_direct_unpack_reuse(
                     source_volumes: Vec::new(),
                     used_password_source: None,
                     encrypted: cand.set.encrypted,
+                    direct_unpack_multiset: None,
+                    nested_par2_cache: du_rep.nested_par2_cache.clone(),
                 };
                 slot_rep.relocate_from_slot_dir_with_desired(
                     &cand.set.slot_dir,
@@ -1021,8 +1040,11 @@ fn evaluate_multiset_direct_unpack_reuse(
             continue;
         };
         if cand.set.slot_dir == unpack_staging {
-            cand.set
-                .park_inline_root_to_slot(unpack_staging, &unpack_staging.join(".du_set_0"))?;
+            cand.set.park_inline_root_to_slot_with_cache(
+                unpack_staging,
+                &unpack_staging.join(".du_set_0"),
+                du_cache,
+            )?;
         }
         active_slot_dirs.insert(cand.set.slot_dir.clone());
         reusable_sets.push(DirectUnpackReusableSet {
@@ -1050,6 +1072,11 @@ fn evaluate_multiset_direct_unpack_reuse(
                 let _ = std::fs::remove_dir_all(&p);
             } else {
                 let _ = std::fs::remove_file(&p);
+                if let Some(c) = du_cache {
+                    c.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate_path(&p);
+                }
             }
         }
     }

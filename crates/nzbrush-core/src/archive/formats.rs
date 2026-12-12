@@ -79,6 +79,8 @@ where
                             source_volumes: vec![source.to_path_buf()],
                             used_password_source: None,
                             encrypted: false,
+                            direct_unpack_multiset: None,
+                            nested_par2_cache: None,
                         },
                         reason,
                     });
@@ -144,6 +146,8 @@ where
                                     source_volumes: vec![source.to_path_buf()],
                                     used_password_source: None,
                                     encrypted: false,
+                                    direct_unpack_multiset: None,
+                                    nested_par2_cache: None,
                                 },
                                 reason,
                             });
@@ -200,6 +204,8 @@ where
                                 source_volumes: vec![source.to_path_buf()],
                                 used_password_source: None,
                                 encrypted: false,
+                                direct_unpack_multiset: None,
+                                nested_par2_cache: None,
                             },
                             reason,
                         });
@@ -223,6 +229,8 @@ where
         source_volumes: vec![source.to_path_buf()],
         used_password_source: None,
         encrypted: false,
+        direct_unpack_multiset: None,
+        nested_par2_cache: None,
     }))
 }
 
@@ -335,7 +343,11 @@ fn extract_zip_plan(
             if is_cancelled(cancel) {
                 return Err(NzbError::Cancelled);
             }
-            match fault_handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            match fault_handle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
                 Some(f @ VolumeReadFault::Io { .. }) => return Err(NzbError::Io(f.to_io_error())),
                 Some(VolumeReadFault::PrematureEof(msg)) => {
                     return Ok(ExtractOutcome::Corrupt(msg));
@@ -391,6 +403,8 @@ fn extract_zip_plan(
                     source_volumes: all_source_volumes.to_vec(),
                     used_password_source: pw_opt.map(|p| p.source.clone()),
                     encrypted: is_encrypted,
+                    direct_unpack_multiset: None,
+                    nested_par2_cache: None,
                 },
                 reason,
             });
@@ -404,7 +418,10 @@ fn extract_zip_plan(
     let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
     for pw_opt in try_list {
         check_cancelled(cancel)?;
-        let _ = fault_handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let _ = fault_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let mut extracted = Vec::new();
         let mut corrupt_files = Vec::new();
         let mut collision_renames = 0usize;
@@ -436,7 +453,11 @@ fn extract_zip_plan(
                     return Err(NzbError::Cancelled);
                 }
                 Err(e) => {
-                    match fault_handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    match fault_handle
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
                         Some(f @ VolumeReadFault::Io { .. }) => {
                             for p in extracted {
                                 let _ = std::fs::remove_file(p);
@@ -566,7 +587,11 @@ fn extract_zip_plan(
                     return Err(map_write_io_error(e));
                 }
                 Err(CopySideError::Read { written, err }) => {
-                    match fault_handle.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    match fault_handle
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
                         Some(f @ VolumeReadFault::Io { .. }) => {
                             drop(out);
                             let _ = std::fs::remove_file(&target);
@@ -669,6 +694,8 @@ fn extract_zip_plan(
                             source_volumes: all_source_volumes.to_vec(),
                             used_password_source: pw_opt.map(|p| p.source.clone()),
                             encrypted: is_encrypted,
+                            direct_unpack_multiset: None,
+                            nested_par2_cache: None,
                         },
                         reason,
                     });
@@ -683,6 +710,8 @@ fn extract_zip_plan(
                 source_volumes: all_source_volumes.to_vec(),
                 used_password_source: pw_opt.map(|p| p.source.clone()),
                 encrypted: is_encrypted,
+                direct_unpack_multiset: None,
+                nested_par2_cache: None,
             }));
         }
         // Clean up any partial files written before a later entry failed password check

@@ -33,16 +33,89 @@ pub struct RarFileStreamSpec<'a> {
     pub confirmed_rar350_mode: Option<bool>,
 }
 
-struct CrcCountingWriter<'a, W: Write> {
+pub(in crate::archive) trait RarDecodeWriteObserver {
+    fn on_attempt_start(&mut self, target: &Path);
+    fn on_write_chunk(&mut self, chunk: &[u8]);
+    fn on_verified_complete(&mut self, target: &Path);
+    fn on_abort(&mut self, target: &Path);
+}
+
+struct TlsRarDecodeObserver;
+
+impl RarDecodeWriteObserver for TlsRarDecodeObserver {
+    fn on_attempt_start(&mut self, target: &Path) {
+        crate::archive::io_helpers::notify_rar_attempt_start(target);
+    }
+
+    fn on_write_chunk(&mut self, chunk: &[u8]) {
+        crate::archive::io_helpers::notify_rar_write_chunk(chunk);
+    }
+
+    fn on_verified_complete(&mut self, target: &Path) {
+        crate::archive::io_helpers::notify_rar_verified_complete(target);
+    }
+
+    fn on_abort(&mut self, target: &Path) {
+        crate::archive::io_helpers::invalidate_extract_observer_path(target);
+    }
+}
+
+struct RarDecodeAttemptGuard<'t, 'r, 'o> {
+    target: &'t Path,
+    observer: Option<&'r mut (dyn RarDecodeWriteObserver + 'o)>,
+    committed: bool,
+}
+
+impl<'t, 'r, 'o> RarDecodeAttemptGuard<'t, 'r, 'o> {
+    fn new(target: &'t Path, observer: Option<&'r mut (dyn RarDecodeWriteObserver + 'o)>) -> Self {
+        Self {
+            target,
+            observer,
+            committed: false,
+        }
+    }
+
+    fn as_observer_mut(&mut self) -> Option<&mut (dyn RarDecodeWriteObserver + 'o)> {
+        match self.observer {
+            Some(ref mut obs) => Some(&mut **obs),
+            None => None,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        if let Some(obs) = self.observer.take() {
+            obs.on_verified_complete(self.target);
+        }
+    }
+}
+
+impl Drop for RarDecodeAttemptGuard<'_, '_, '_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(obs) = self.observer.take() {
+                obs.on_abort(self.target);
+            }
+        }
+    }
+}
+
+struct CrcCountingWriter<'a, 'o, W: Write> {
     inner: W,
     hasher: crc32fast::Hasher,
     blake2sp: Option<Blake2spHasher>,
     written: u64,
     cancel: Option<&'a AtomicBool>,
+    observer: Option<&'a mut (dyn RarDecodeWriteObserver + 'o)>,
 }
 
-impl<'a, W: Write> CrcCountingWriter<'a, W> {
-    fn new(inner: W, enable_blake2sp: bool, cancel: Option<&'a AtomicBool>) -> Self {
+impl<'a, 'o, W: Write> CrcCountingWriter<'a, 'o, W> {
+    fn new(
+        inner: W,
+        enable_blake2sp: bool,
+        cancel: Option<&'a AtomicBool>,
+        observer: Option<&'a mut (dyn RarDecodeWriteObserver + 'o)>,
+    ) -> Self {
         Self {
             inner,
             hasher: crc32fast::Hasher::new(),
@@ -53,6 +126,7 @@ impl<'a, W: Write> CrcCountingWriter<'a, W> {
             },
             written: 0,
             cancel,
+            observer,
         }
     }
 
@@ -69,17 +143,22 @@ impl<'a, W: Write> CrcCountingWriter<'a, W> {
     }
 }
 
-impl<W: Write> Write for CrcCountingWriter<'_, W> {
+impl<W: Write> Write for CrcCountingWriter<'_, '_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if is_cancelled(self.cancel) {
             return Err(io::Error::other("cancelled"));
         }
         let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        if let Some(ref mut b2) = self.blake2sp {
-            b2.update(&buf[..n]);
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            if let Some(ref mut b2) = self.blake2sp {
+                b2.update(&buf[..n]);
+            }
+            if let Some(ref mut obs) = self.observer {
+                obs.on_write_chunk(&buf[..n]);
+            }
+            self.written += n as u64;
         }
-        self.written += n as u64;
         Ok(n)
     }
 
@@ -89,6 +168,29 @@ impl<W: Write> Write for CrcCountingWriter<'_, W> {
         }
         self.inner.flush()
     }
+}
+
+fn open_rar_output_writer<'a, 'o>(
+    target: &Path,
+    spec: &RarFileStreamSpec<'_>,
+    enable_blake2sp: bool,
+    cancel: Option<&'a AtomicBool>,
+    mut observer: Option<&'a mut (dyn RarDecodeWriteObserver + 'o)>,
+) -> std::result::Result<CrcCountingWriter<'a, 'o, BufWriter<File>>, RarDecodeFailure> {
+    if let Some(ref mut obs) = observer {
+        obs.on_attempt_start(target);
+    }
+    let f = File::create(target)
+        .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
+    if !spec.unp_unknown {
+        crate::storage::try_preallocate_file(&f, spec.unpacked_size);
+    }
+    Ok(CrcCountingWriter::new(
+        BufWriter::with_capacity(64 * 1024, f),
+        enable_blake2sp,
+        cancel,
+        observer,
+    ))
 }
 
 fn stream_copy_stored<R: Read, W: Write>(
@@ -302,6 +404,39 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
     keep_broken: bool,
     password_confirmed: bool,
 ) -> std::result::Result<(), RarDecodeFailure> {
+    let mut tls_obs = TlsRarDecodeObserver;
+    let obs_opt: Option<&mut dyn RarDecodeWriteObserver> =
+        if crate::archive::io_helpers::is_extract_write_observer_active() {
+            Some(&mut tls_obs)
+        } else {
+            None
+        };
+    decode_rar_file_to_file_observed(
+        slices,
+        spec,
+        password,
+        target,
+        state,
+        cancel,
+        keep_broken,
+        password_confirmed,
+        obs_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::archive) fn decode_rar_file_to_file_observed(
+    slices: &[RarChunkDiskSlice],
+    spec: &RarFileStreamSpec<'_>,
+    password: Option<&str>,
+    target: &Path,
+    state: &mut RarArchiveDecoderState,
+    cancel: Option<&AtomicBool>,
+    keep_broken: bool,
+    password_confirmed: bool,
+    observer: Option<&mut dyn RarDecodeWriteObserver>,
+) -> std::result::Result<(), RarDecodeFailure> {
+    let mut obs_guard = RarDecodeAttemptGuard::new(target, observer);
     if is_cancelled(cancel) {
         return Err(RarDecodeFailure::Cancelled);
     }
@@ -311,19 +446,6 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
     }
 
     let enable_blake2sp = spec.expected_blake2sp.is_some();
-    let make_writer =
-        || -> std::result::Result<CrcCountingWriter<'_, BufWriter<File>>, RarDecodeFailure> {
-            let f = File::create(target)
-                .map_err(|e| RarDecodeFailure::Corrupt(format!("Create output file error: {e}")))?;
-            if !spec.unp_unknown {
-                crate::storage::try_preallocate_file(&f, spec.unpacked_size);
-            }
-            Ok(CrcCountingWriter::new(
-                BufWriter::with_capacity(64 * 1024, f),
-                enable_blake2sp,
-                cancel,
-            ))
-        };
 
     if !spec.is_rar5 && spec.encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
@@ -363,7 +485,13 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
                 &aes_key,
                 &iv,
             );
-            let mut writer = make_writer()?;
+            let mut writer = open_rar_output_writer(
+                target,
+                spec,
+                enable_blake2sp,
+                cancel,
+                obs_guard.as_observer_mut(),
+            )?;
             let decode_res = if spec.method == 0x30 {
                 stream_copy_stored(
                     &mut reader,
@@ -458,6 +586,7 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
                     if spec.unpacked_size > 0 {
                         state.confirmed_rar350_mode = Some(mode);
                     }
+                    obs_guard.commit();
                     return Ok(());
                 }
                 Err(RarDecodeFailure::Cancelled) => {
@@ -527,7 +656,13 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
         None
     };
 
-    let mut writer = make_writer()?;
+    let mut writer = open_rar_output_writer(
+        target,
+        spec,
+        enable_blake2sp,
+        cancel,
+        obs_guard.as_observer_mut(),
+    )?;
     let treat_rar5_err_as_wrong_pw = spec.encrypted && !rar5_pw_verified;
     let chunk_reader = MultiVolumeChunkReader::new(slices.to_vec());
     let disk_fault = chunk_reader.disk_fault_handle();
@@ -711,6 +846,7 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
         }
     }
 
+    obs_guard.commit();
     Ok(())
 }
 

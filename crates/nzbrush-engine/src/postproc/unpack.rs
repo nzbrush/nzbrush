@@ -495,7 +495,10 @@ async fn extract_single_outer_archive_with_rar_retry(
     work_files: &mut Vec<PathBuf>,
     extract_opts: ExtractOptions,
     ctx: &mut OuterUnpackFoldCtx<'_>,
-    mut pending_reusable_sets: Option<&mut Vec<DirectUnpackReusableSet>>,
+    mut pending_reusable_sets: Option<(
+        &mut Vec<DirectUnpackReusableSet>,
+        &Arc<Mutex<NestedPar2Cache>>,
+    )>,
 ) -> Result<Option<PostProcResult>> {
     if ctx.cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(ctx.unpack_staging);
@@ -561,8 +564,12 @@ async fn extract_single_outer_archive_with_rar_retry(
         }
         if rrep.did_repair() {
             record_rar_repaired_paths(&ctx.job.work_dir, &rrep, ctx.rar_repaired_paths);
-            if let Some(ref mut reusable) = pending_reusable_sets {
-                invalidate_rar_repaired_reusable_sets(reusable, ctx.rar_repaired_paths);
+            if let Some((ref mut reusable, cache)) = pending_reusable_sets {
+                invalidate_rar_repaired_reusable_sets(
+                    reusable,
+                    ctx.rar_repaired_paths,
+                    Some(cache),
+                );
             }
             if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
                 for f in &report.extracted_files {
@@ -655,6 +662,8 @@ async fn unpack_outer_archives_with_partial_reuse(
                 source_volumes: rs.remapped_sources,
                 used_password_source: rs.used_password_source,
                 encrypted: rs.encrypted,
+                direct_unpack_multiset: None,
+                nested_par2_cache: Some(Arc::clone(nested_par2_cache)),
             };
             rep.relocate_from_slot_dir_with_desired(
                 &rs.slot_dir,
@@ -730,7 +739,7 @@ async fn unpack_outer_archives_with_partial_reuse(
             work_files,
             extract_opts,
             ctx,
-            Some(reusable_sets),
+            Some((reusable_sets, nested_par2_cache)),
         )
         .await?
         {
@@ -845,7 +854,14 @@ pub(super) async fn run_unpack_stage(
             job.status = JobStatus::Unpacking;
             let _ = store.update_job_progress(job);
         }
-        let nested_par2_cache = Arc::new(Mutex::new(NestedPar2Cache::new()));
+        let had_du_par2_cache = direct_unpack_report
+            .as_ref()
+            .and_then(|r| r.nested_par2_cache.as_ref())
+            .is_some();
+        let mut nested_par2_cache = direct_unpack_report
+            .as_ref()
+            .and_then(|r| r.nested_par2_cache.clone())
+            .unwrap_or_else(|| Arc::new(Mutex::new(NestedPar2Cache::new())));
         let mut _unpack_cache_guard: Option<ScopedUnpackPar2CacheGuard> = None;
         let mut unpack_actions = Vec::new();
         let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
@@ -870,6 +886,10 @@ pub(super) async fn run_unpack_stage(
         // zero-copy PAR2 atomic renames and selective per-set PartialReuse across multi-set jobs).
         let mut partial_reuse_sets: Vec<DirectUnpackReusableSet> = Vec::new();
         if let Some(mut du_rep) = direct_unpack_report {
+            _unpack_cache_guard = Some(register_unpack_par2_cache(
+                &unpack_staging,
+                Arc::clone(&nested_par2_cache),
+            ));
             match evaluate_direct_unpack_reuse_for_job_with_sets(
                 &job.work_dir,
                 &unpack_staging,
@@ -887,14 +907,12 @@ pub(super) async fn run_unpack_stage(
                 } => {
                     used_direct_unpack = true;
                     extracted_any = true;
-                    _unpack_cache_guard = Some(register_unpack_par2_cache(
-                        &unpack_staging,
-                        Arc::clone(&nested_par2_cache),
-                    ));
-                    nested_par2_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .register_existing_par2_files_in_dir(&unpack_staging);
+                    if !had_du_par2_cache {
+                        nested_par2_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .register_existing_par2_files_in_dir(&unpack_staging);
+                    }
                     expected_extracted_files.extend(du_rep.extracted_files.iter().cloned());
                     record_extract_password_meta(
                         &du_rep,
@@ -969,6 +987,8 @@ pub(super) async fn run_unpack_stage(
                     partial_reuse_sets = reusable_sets;
                 }
                 DirectUnpackReuseDecision::Fallback { reason } => {
+                    _unpack_cache_guard = None;
+                    nested_par2_cache = Arc::new(Mutex::new(NestedPar2Cache::new()));
                     tracing::info!(
                         component = "unpack",
                         nzo_id = %job.nzo_id,
@@ -1052,6 +1072,7 @@ pub(super) async fn run_unpack_stage(
                     invalidate_rar_repaired_reusable_sets(
                         &mut partial_reuse_sets,
                         rar_repaired_paths,
+                        Some(&nested_par2_cache),
                     );
                     let sanitized: Vec<String> = rrep
                         .actions

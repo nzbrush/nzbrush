@@ -6,10 +6,13 @@ use super::super::io_helpers::{
 };
 use super::super::rar::lz::{Rar4StreamDecoder, Rar4StreamStatus};
 use super::super::rar::{
-    decode_rar_file_to_file, parse_rar_volume_headers_from_file_cached,
+    decode_rar_file_to_file_observed, parse_rar_volume_headers_from_file_cached,
     rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, rar5_mac_blake2, rar5_mac_crc32,
     AesCbcStreamDecryptor, Blake2spHasher, Rar5EncryptionInfo, Rar5StreamDecoder,
     RarArchiveDecoderState, RarChunkDiskSlice, RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
+};
+use super::direct_unpack_par2::{
+    DirectUnpackFallbackObserver, DirectUnpackMemberPar2Observer, LatePar2BackfillBuffer,
 };
 use super::discovery::is_confirmed_rar_volume_duplicate;
 use super::naming::{
@@ -18,10 +21,12 @@ use super::naming::{
     strip_dedup_numeric_suffix, RarVolumeScheme,
 };
 use crate::error::{NzbError, Result};
+use crate::par2::NestedPar2Cache;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 struct DirectUnpackActiveFile {
     is_rar5: bool,
@@ -54,6 +59,8 @@ struct DirectUnpackActiveFile {
     rar4_disk_chunks: Vec<RarChunkDiskSlice>,
     /// Buffered output writer kept open across chunks and flushed after each volume
     out_file: Option<BufWriter<File>>,
+    /// Live nested PAR2 slice verifier / `.par2` registrar / bounded late-PAR2 retention state
+    par2_obs: DirectUnpackMemberPar2Observer,
 }
 
 pub(super) struct SharedDirectUnpackCrypto {
@@ -61,6 +68,8 @@ pub(super) struct SharedDirectUnpackCrypto {
     pub preferred_password: Option<PasswordCandidate>,
     pub confirmed_rar350_mode: Option<bool>,
     pub key_cache: RarKeyCache,
+    pub nested_par2_cache: Arc<Mutex<NestedPar2Cache>>,
+    pub late_par2_buffer: Arc<Mutex<LatePar2BackfillBuffer>>,
 }
 
 impl SharedDirectUnpackCrypto {
@@ -70,6 +79,8 @@ impl SharedDirectUnpackCrypto {
             preferred_password: None,
             confirmed_rar350_mode: None,
             key_cache: RarKeyCache::default(),
+            nested_par2_cache: Arc::new(Mutex::new(NestedPar2Cache::new())),
+            late_par2_buffer: Arc::new(Mutex::new(LatePar2BackfillBuffer::default())),
         }
     }
 }
@@ -78,8 +89,11 @@ impl SharedDirectUnpackCrypto {
 /// (`unpack_dir` for inline slot 0 or `unpack_dir/.du_set_<k>` for subsequent sets).
 pub(super) struct SingleSetDirectUnpacker {
     slot_dir: PathBuf,
+    unpack_root: PathBuf,
     inline_root_mode: bool,
     flat: bool,
+    nested_par2_cache: Arc<Mutex<NestedPar2Cache>>,
+    late_par2_buffer: Arc<Mutex<LatePar2BackfillBuffer>>,
     used_password: Option<PasswordCandidate>,
     any_encrypted: bool,
     started: bool,
@@ -102,11 +116,21 @@ pub(super) struct SingleSetDirectUnpacker {
 }
 
 impl SingleSetDirectUnpacker {
-    pub fn new_slot(slot_dir: PathBuf, inline_root_mode: bool, flat: bool) -> Self {
+    pub fn new_slot(
+        slot_dir: PathBuf,
+        unpack_root: PathBuf,
+        inline_root_mode: bool,
+        flat: bool,
+        nested_par2_cache: Arc<Mutex<NestedPar2Cache>>,
+        late_par2_buffer: Arc<Mutex<LatePar2BackfillBuffer>>,
+    ) -> Self {
         Self {
             slot_dir,
+            unpack_root,
             inline_root_mode,
             flat,
+            nested_par2_cache,
+            late_par2_buffer,
             used_password: None,
             any_encrypted: false,
             started: false,
@@ -229,10 +253,11 @@ impl SingleSetDirectUnpacker {
     }
 
     pub fn cleanup_set_files(&mut self) {
-        let active_targets: Vec<PathBuf> = self
+        let all_targets: Vec<PathBuf> = self
             .active_files
             .values()
             .map(|a| a.target.clone())
+            .chain(self.finished_files.drain(..))
             .collect();
         self.active_files.clear();
         self.open_splits.clear();
@@ -241,12 +266,23 @@ impl SingleSetDirectUnpacker {
                 let _ = std::fs::remove_dir_all(&self.slot_dir);
             }
         } else {
-            for p in active_targets
-                .into_iter()
-                .chain(self.finished_files.drain(..))
-            {
-                let _ = std::fs::remove_file(&p);
+            for p in &all_targets {
+                let _ = std::fs::remove_file(p);
                 prune_empty_ancestors_up_to(p.parent(), &self.slot_dir);
+            }
+        }
+        if !all_targets.is_empty() {
+            let mut late = self
+                .late_par2_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = self
+                .nested_par2_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in &all_targets {
+                late.remove_actual_path(p);
+                cache.invalidate_path(p);
             }
         }
         self.finished_files.clear();
@@ -924,6 +960,13 @@ impl SingleSetDirectUnpacker {
                     drop(reserved_file);
                     None
                 };
+                let par2_obs = DirectUnpackMemberPar2Observer::new(
+                    &target,
+                    &self.slot_dir,
+                    &self.unpack_root,
+                    self.inline_root_mode,
+                    (!ch.unp_unknown).then_some(ch.unpacked_size),
+                );
                 self.active_files.insert(
                     entry_key.clone(),
                     DirectUnpackActiveFile {
@@ -955,6 +998,7 @@ impl SingleSetDirectUnpacker {
                         rar4_stream,
                         rar4_disk_chunks: Vec::new(),
                         out_file,
+                        par2_obs,
                     },
                 );
             }
@@ -1051,6 +1095,9 @@ impl SingleSetDirectUnpacker {
                             if let Some(ref mut b2) = entry.blake2sp_hasher {
                                 b2.update(&slice[..write_len]);
                             }
+                            entry
+                                .par2_obs
+                                .on_chunk(&slice[..write_len], &crypto.nested_par2_cache);
                             entry.written += write_len as u64;
                         }
                     }
@@ -1113,6 +1160,9 @@ impl SingleSetDirectUnpacker {
                             if let Some(ref mut b2) = entry.blake2sp_hasher {
                                 b2.update(plain_chunk);
                             }
+                            entry
+                                .par2_obs
+                                .on_chunk(plain_chunk, &crypto.nested_par2_cache);
                             entry.written += plain_chunk.len() as u64;
                             Ok(())
                         });
@@ -1214,6 +1264,9 @@ impl SingleSetDirectUnpacker {
                                     ));
                                 }
                                 entry.hasher.update(plain_chunk);
+                                entry
+                                    .par2_obs
+                                    .on_chunk(plain_chunk, &crypto.nested_par2_cache);
                                 entry.written += plain_chunk.len() as u64;
                                 Ok(())
                             });
@@ -1249,6 +1302,10 @@ impl SingleSetDirectUnpacker {
                             entry.aes_stream = None;
                             entry.written = 0;
                             entry.hasher = crc32fast::Hasher::new();
+                            entry.par2_obs.reset_and_invalidate(
+                                &crypto.nested_par2_cache,
+                                &crypto.late_par2_buffer,
+                            );
                         } else if decode_err.is_none() {
                             out_w.flush()?;
                         }
@@ -1335,24 +1392,33 @@ impl SingleSetDirectUnpacker {
                         );
                         return Ok(false);
                     }
+                    fin.par2_obs
+                        .finalize_verified(&crypto.nested_par2_cache, &crypto.late_par2_buffer);
                     completed_bytes = fin.written;
-                } else if let Some(ref mut dec) = fin.rar5_stream {
+                } else if fin.rar5_stream.is_some() {
                     let mut out_file = fin.out_file.take();
                     let mut io_err: Option<std::io::Error> = None;
-                    let fin_res = dec.finish_with(None, |tail| {
-                        if let Some(ref mut w) = out_file {
-                            if let Err(e) = w.write_all(tail) {
-                                io_err = Some(e);
-                                return Err(NzbError::Archive("Direct Unpack write failed".into()));
+                    let fin_res = fin
+                        .rar5_stream
+                        .as_mut()
+                        .expect("rar5_stream checked is_some")
+                        .finish_with(None, |tail| {
+                            if let Some(ref mut w) = out_file {
+                                if let Err(e) = w.write_all(tail) {
+                                    io_err = Some(e);
+                                    return Err(NzbError::Archive(
+                                        "Direct Unpack write failed".into(),
+                                    ));
+                                }
+                                fin.hasher.update(tail);
+                                if let Some(ref mut b2) = fin.blake2sp_hasher {
+                                    b2.update(tail);
+                                }
+                                fin.par2_obs.on_chunk(tail, &crypto.nested_par2_cache);
+                                fin.written += tail.len() as u64;
                             }
-                            fin.hasher.update(tail);
-                            if let Some(ref mut b2) = fin.blake2sp_hasher {
-                                b2.update(tail);
-                            }
-                            fin.written += tail.len() as u64;
-                        }
-                        Ok(())
-                    });
+                            Ok(())
+                        });
                     if let Some(e) = io_err {
                         return Err(e.into());
                     }
@@ -1405,6 +1471,10 @@ impl SingleSetDirectUnpacker {
                                 );
                                 return Ok(false);
                             }
+                            fin.par2_obs.finalize_verified(
+                                &crypto.nested_par2_cache,
+                                &crypto.late_par2_buffer,
+                            );
                             completed_bytes = fin.written;
                         }
                         Err(e) => {
@@ -1446,6 +1516,7 @@ impl SingleSetDirectUnpacker {
                                     ));
                                 }
                                 fin.hasher.update(tail);
+                                fin.par2_obs.on_chunk(tail, &crypto.nested_par2_cache);
                                 fin.written += tail.len() as u64;
                             }
                             Ok(())
@@ -1462,7 +1533,7 @@ impl SingleSetDirectUnpacker {
                                 &vol_name,
                                 &entry_key,
                                 &ch.filename,
-                                &fin,
+                                &mut fin,
                                 crypto,
                             ) else {
                                 return Ok(false);
@@ -1485,7 +1556,7 @@ impl SingleSetDirectUnpacker {
                                         &vol_name,
                                         &entry_key,
                                         &ch.filename,
-                                        &fin,
+                                        &mut fin,
                                         crypto,
                                     ) else {
                                         return Ok(false);
@@ -1517,6 +1588,10 @@ impl SingleSetDirectUnpacker {
                                 {
                                     crypto.confirmed_rar350_mode = Some(true);
                                 }
+                                fin.par2_obs.finalize_verified(
+                                    &crypto.nested_par2_cache,
+                                    &crypto.late_par2_buffer,
+                                );
                                 completed_bytes = fin.written;
                             }
                         }
@@ -1529,7 +1604,7 @@ impl SingleSetDirectUnpacker {
                                     &vol_name,
                                     &entry_key,
                                     &ch.filename,
-                                    &fin,
+                                    &mut fin,
                                     crypto,
                                 ) else {
                                     return Ok(false);
@@ -1560,7 +1635,7 @@ impl SingleSetDirectUnpacker {
                         &vol_name,
                         &entry_key,
                         &ch.filename,
-                        &fin,
+                        &mut fin,
                         crypto,
                     ) else {
                         return Ok(false);
@@ -1619,7 +1694,7 @@ impl SingleSetDirectUnpacker {
         vol_name: &str,
         entry_key: &str,
         ch_filename: &str,
-        fin: &DirectUnpackActiveFile,
+        fin: &mut DirectUnpackActiveFile,
         crypto: &mut SharedDirectUnpackCrypto,
     ) -> Option<u64> {
         let mut dec_state = RarArchiveDecoderState::new();
@@ -1641,12 +1716,21 @@ impl SingleSetDirectUnpacker {
             rar5_crypt: fin.rar5_crypt.as_ref(),
             confirmed_rar350_mode: crypto.confirmed_rar350_mode,
         };
-        let decode_res = decode_rar_file_to_file(
+        let mut fallback_obs = DirectUnpackFallbackObserver {
+            obs: &mut fin.par2_obs,
+            cache: &crypto.nested_par2_cache,
+            late_buf: &crypto.late_par2_buffer,
+        };
+        let decode_res = decode_rar_file_to_file_observed(
             &fin.rar4_disk_chunks,
             &spec,
             self.used_password.as_ref().map(|p| p.value.as_str()),
             &fin.target,
             &mut dec_state,
+            None,
+            false,
+            false,
+            Some(&mut fallback_obs),
         );
         std::mem::swap(&mut dec_state.key_cache, &mut crypto.key_cache);
         if crypto.confirmed_rar350_mode.is_none() {

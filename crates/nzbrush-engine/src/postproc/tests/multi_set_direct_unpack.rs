@@ -1012,12 +1012,16 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     let wait_paused = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_paused {
         if let Ok(Some(j)) = eng.get_job(&nzo_id) {
-            if j.status == JobStatus::Paused && eng.direct_unpack_progress(&nzo_id).is_none() {
+            if j.status == JobStatus::Paused
+                && j.recovered_segments >= 3
+                && eng.direct_unpack_progress(&nzo_id).is_none()
+            {
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
         staged_ep1.is_file() && staged_ep2_slot.is_file(),
         "paused multi-set DirectUnpacker must retain completed Set A and partial Set B (.du_set_1) on disk"
@@ -1271,5 +1275,256 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
         assert!(snaps[0].contains_key("track(1).bin"));
         assert!(snaps[0].contains_key("track(2).bin"));
         assert!(!snaps[0].contains_key("track(1)(1).bin"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and_sfv_failure() {
+    use super::du_reuse::{
+        evaluate_direct_unpack_reuse_for_job_with_sets, DirectUnpackReuseDecision,
+    };
+    use nzbrush_core::archive::{ArchiveFormat, ExtractReport};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let build_dir = tmp.path().join("build");
+    std::fs::create_dir_all(&build_dir).unwrap();
+
+    let ep1 = make_deterministic_payload(64 * 1024, 501);
+    let ep2 = make_deterministic_payload(64 * 1024, 502);
+    let ep3 = make_deterministic_payload(64 * 1024, 503);
+
+    let set1 = create_rar5_volumes(
+        &[("Show.S01E01.mkv", ep1.as_slice())],
+        &build_dir,
+        &["S01E01.part1.rar".into(), "S01E01.part2.rar".into()],
+        true,
+        None,
+    )
+    .unwrap();
+    let set2 = create_rar5_volumes(
+        &[("Show.S01E02.mkv", ep2.as_slice())],
+        &build_dir,
+        &["S01E02.part1.rar".into(), "S01E02.part2.rar".into()],
+        true,
+        None,
+    )
+    .unwrap();
+    let set3 = create_rar5_volumes(
+        &[("Show.S01E03.mkv", ep3.as_slice())],
+        &build_dir,
+        &["S01E03.part1.rar".into(), "S01E03.part2.rar".into()],
+        true,
+        None,
+    )
+    .unwrap();
+
+    let mut base_files: Vec<(String, PathBuf)> = Vec::new();
+    for p in set1.iter().chain(&set2).chain(&set3) {
+        base_files.push((
+            p.file_name().unwrap().to_string_lossy().into_owned(),
+            p.clone(),
+        ));
+    }
+
+    // Direct ownership check: `DirectUnpacker::finish_preserving_set_slots()` attaches
+    // `DirectUnpackMultiSetMeta` and `NestedPar2Cache` directly to `ExtractReport`; dropping
+    // `ExtractReport` frees both immediately with zero global static retention.
+    {
+        let du_dir = tmp.path().join("_UNPACK_direct_ownership_check");
+        let mut du = DirectUnpacker::new(du_dir.clone(), false);
+        for (_, vp) in &base_files {
+            assert!(du.feed_volume(vp).unwrap());
+        }
+        let report = du
+            .finish_preserving_set_slots()
+            .expect("3-set DirectUnpacker report");
+        let meta = report
+            .direct_unpack_multiset
+            .as_ref()
+            .expect("DirectUnpackMultiSetMeta owned directly by ExtractReport");
+        assert_eq!(meta.completed_sets.len(), 3);
+        assert_eq!(meta.unpack_dir, du_dir);
+        let weak_cache = Arc::downgrade(
+            report
+                .nested_par2_cache
+                .as_ref()
+                .expect("NestedPar2Cache owned by ExtractReport"),
+        );
+        assert!(weak_cache.upgrade().is_some());
+        drop(report);
+        assert!(
+            weak_cache.upgrade().is_none(),
+            "dropping ExtractReport must free NestedPar2Cache and multi-set state immediately"
+        );
+        std::fs::remove_dir_all(&du_dir).unwrap();
+    }
+
+    // Case 1: 3-set RAR DirectUnpack job finishes download while postproc is paused, then is
+    // deleted via `delete_job(..., true)` BEFORE postproc ever runs.
+    {
+        let (nzb, bodies) =
+            build_nzb_and_yenc_articles("p303_del", &base_files, 32 * 1024, &HashSet::new());
+        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data_del"));
+        cfg.direct_unpack = true;
+        cfg.direct_write = true;
+        cfg.servers = vec![ServerConfig {
+            name: "sim".into(),
+            display_name: "sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+
+        let eng = NzbEngine::new(cfg).unwrap();
+        eng.pause_pp();
+        let add = eng
+            .add_nzb_bytes("SeasonDel.nzb", nzb.as_bytes(), AddJobOptions::default())
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        assert!(eng.download_next_job().await.unwrap());
+
+        let fed_orders: Vec<usize> = eng
+            .direct_unpack_fed_log
+            .lock()
+            .iter()
+            .filter(|(id, _)| id == &nzo_id)
+            .map(|(_, ord)| *ord)
+            .collect();
+        assert_eq!(fed_orders, vec![0, 1, 2, 3, 4, 5]);
+
+        let job = eng.get_job(&nzo_id).unwrap().expect("queued for postproc");
+        let work_dir = job.work_dir.clone();
+        let unpack_dir = work_dir.join(format!("_UNPACK_{nzo_id}"));
+        assert!(unpack_dir.is_dir());
+        assert!(unpack_dir.join(".du_set_1").is_dir());
+        assert!(unpack_dir.join(".du_set_2").is_dir());
+
+        // Delete job while queued for postproc: cleans up work_dir + _UNPACK_ slot dirs and drops
+        // PendingPostProcData -> ExtractReport -> DirectUnpackMultiSetMeta with zero global leak.
+        assert!(eng.delete_job(&nzo_id, true).unwrap());
+        assert!(eng.get_job(&nzo_id).unwrap().is_none());
+        assert!(
+            !unpack_dir.exists() && !work_dir.exists(),
+            "delete_job(del_files=true) must clean up work_dir and _UNPACK_ slot dirs"
+        );
+
+        // Regression guard against the eliminated global `DIRECT_UNPACK_MULTISET_REGISTRY`: a bare
+        // `ExtractReport` (`direct_unpack_multiset: None`) evaluated at the exact same `unpack_dir`
+        // must NOT observe any leaked multi-set metadata from the deleted job!
+        std::fs::create_dir_all(&unpack_dir).unwrap();
+        let dummy_ef = unpack_dir.join("only.bin");
+        std::fs::write(&dummy_ef, b"x").unwrap();
+        let dummy_src = work_dir.join("S01E01.part1.rar");
+        std::fs::write(&dummy_src, std::fs::read(&set1[0]).unwrap()).unwrap();
+        std::fs::write(
+            work_dir.join("S01E01.part2.rar"),
+            std::fs::read(&set1[1]).unwrap(),
+        )
+        .unwrap();
+        let mut bare_rep = ExtractReport {
+            format: ArchiveFormat::Rar5,
+            extracted_files: vec![dummy_ef],
+            corrupt_files: Vec::new(),
+            collision_renames: 0,
+            source_volumes: vec![dummy_src, work_dir.join("S01E01.part2.rar")],
+            used_password_source: None,
+            encrypted: false,
+            direct_unpack_multiset: None,
+            nested_par2_cache: None,
+        };
+        let dec = evaluate_direct_unpack_reuse_for_job_with_sets(
+            &work_dir,
+            &unpack_dir,
+            &mut bare_rep,
+            &[],
+            false,
+            &HashSet::new(),
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(dec, DirectUnpackReuseDecision::Reuse { .. }),
+            "must evaluate bare single-report path without leaked 3-set global metadata, got {dec:?}"
+        );
+        std::fs::remove_dir_all(&work_dir).unwrap();
+        srv.abort();
+    }
+
+    // Case 2: 3-set RAR DirectUnpack job fails Step 1 SFV verification before reaching
+    // `run_unpack_stage` / `du_reuse.rs`.
+    {
+        let bad_sfv_path = build_dir.join("release.sfv");
+        std::fs::write(&bad_sfv_path, b"S01E01.part1.rar deadbeef\r\n").unwrap();
+        let mut sfv_files = base_files.clone();
+        sfv_files.push(("release.sfv".to_string(), bad_sfv_path));
+
+        let (nzb, bodies) =
+            build_nzb_and_yenc_articles("p303_sfv", &sfv_files, 32 * 1024, &HashSet::new());
+        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
+
+        let mut cfg = Config::with_base_dir(tmp.path().join("data_sfv"));
+        cfg.direct_unpack = true;
+        cfg.direct_write = true;
+        cfg.sfv_check = true;
+        cfg.servers = vec![ServerConfig {
+            name: "sim".into(),
+            display_name: "sim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            connections: 2,
+            priority: 0,
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        }];
+
+        let eng = NzbEngine::new(cfg).unwrap();
+        eng.pause_pp();
+        let add = eng
+            .add_nzb_bytes(
+                "SeasonSfvFail.nzb",
+                nzb.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap();
+        let nzo_id = add.nzo_ids[0].clone();
+        assert!(eng.download_next_job().await.unwrap());
+
+        let work_dir = eng.get_job(&nzo_id).unwrap().unwrap().work_dir;
+        let unpack_dir = work_dir.join(format!("_UNPACK_{nzo_id}"));
+        assert!(unpack_dir.join(".du_set_1").is_dir());
+        assert!(unpack_dir.join(".du_set_2").is_dir());
+
+        // Resume postproc: Step 1 SFV check fails before reaching `run_unpack_stage`.
+        eng.resume_pp();
+        let loops = eng.spawn_background_loops();
+        let hist = await_job_history(&eng, &nzo_id, 20).await;
+        loops.abort_all();
+        srv.abort();
+
+        assert_eq!(hist.status, "Failed");
+        assert!(
+            hist.fail_message.to_ascii_lowercase().contains("sfv"),
+            "expected SFV failure message, got: {}",
+            hist.fail_message
+        );
+
+        let del_rep = eng.delete_history_item_detailed(&nzo_id, true).unwrap();
+        assert!(del_rep.record_removed);
+        assert!(del_rep.files_deleted);
+        assert!(
+            !unpack_dir.exists() && !work_dir.exists(),
+            "delete_history_item_detailed(del_files=true) must remove failed work_dir and _UNPACK_ slot dirs"
+        );
     }
 }

@@ -6,8 +6,8 @@
 //! and preserves completed set slots for selective post-processing reuse.
 
 use super::super::io_helpers::{
-    clear_direct_unpack_multiset_meta, register_direct_unpack_multiset_meta, ArchiveFormat,
-    DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractReport, PasswordCandidate,
+    ArchiveFormat, DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractReport,
+    PasswordCandidate,
 };
 use super::direct_unpack::{SharedDirectUnpackCrypto, SingleSetDirectUnpacker};
 use super::naming::{
@@ -75,7 +75,6 @@ impl DirectUnpacker {
         flat: bool,
         passwords: Vec<PasswordCandidate>,
     ) -> Self {
-        clear_direct_unpack_multiset_meta(&unpack_dir);
         Self {
             unpack_dir,
             unpack_dir_initialized: false,
@@ -287,7 +286,11 @@ impl DirectUnpacker {
     /// cache lock, so `Drop` can run `remove_dir_all` outside the lock without racing with a
     /// concurrent resume creating a fresh `_UNPACK_<nzo_id>`.
     pub fn detach_unpack_dir(&mut self) {
-        clear_direct_unpack_multiset_meta(&self.unpack_dir);
+        self.crypto
+            .late_par2_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.committed || (!self.any_started && !self.unpack_dir_initialized) {
             return;
         }
@@ -322,7 +325,14 @@ impl DirectUnpacker {
         };
         self.sets.push(ManagedSetSlot {
             named_key,
-            unpacker: SingleSetDirectUnpacker::new_slot(slot_dir, inline_root_mode, self.flat),
+            unpacker: SingleSetDirectUnpacker::new_slot(
+                slot_dir,
+                self.unpack_dir.clone(),
+                inline_root_mode,
+                self.flat,
+                Arc::clone(&self.crypto.nested_par2_cache),
+                Arc::clone(&self.crypto.late_par2_buffer),
+            ),
         });
         slot_idx
     }
@@ -574,7 +584,11 @@ impl DirectUnpacker {
         self.globally_aborted = true;
         self.last_abort_reason = Some(reason.to_string());
         self.progress.store(0, Ordering::Relaxed);
-        clear_direct_unpack_multiset_meta(&self.unpack_dir);
+        self.crypto
+            .late_par2_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for set in &mut self.sets {
             if !set.unpacker.is_aborted() {
                 set.unpacker.abort_set("<external>", reason);
@@ -590,18 +604,23 @@ impl DirectUnpacker {
     }
 
     /// Finalize the session while keeping each completed RAR set isolated in its per-set staging
-    /// slot (`unpack_dir` for slot 0, `unpack_dir/.du_set_<k>` for `k >= 1`) and registering
-    /// [`DirectUnpackMultiSetMeta`] for post-processing `FullReuse` / `PartialReuse` evaluation.
+    /// slot (`unpack_dir` for slot 0, `unpack_dir/.du_set_<k>` for `k >= 1`) and attaching
+    /// [`DirectUnpackMultiSetMeta`] and [`NestedPar2Cache`] directly to the returned
+    /// [`ExtractReport`] for post-processing `FullReuse` / `PartialReuse` evaluation.
     ///
     /// Discards and deletes any incomplete or aborted set slots; returns `Some(ExtractReport)`
     /// whenever at least one RAR set completed cleanly.
     pub fn finish_preserving_set_slots(mut self) -> Option<ExtractReport> {
         self.progress.store(0, Ordering::Relaxed);
+        self.crypto
+            .late_par2_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.globally_aborted || !self.any_started {
             for set in &mut self.sets {
                 set.unpacker.clear_active_handles();
             }
-            clear_direct_unpack_multiset_meta(&self.unpack_dir);
             if self.unpack_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.unpack_dir);
             }
@@ -622,7 +641,6 @@ impl DirectUnpacker {
         }
 
         if completed_sets.is_empty() {
-            clear_direct_unpack_multiset_meta(&self.unpack_dir);
             if self.unpack_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.unpack_dir);
             }
@@ -630,19 +648,17 @@ impl DirectUnpacker {
         }
 
         self.committed = true;
-        let summary = build_summary_report(&completed_sets);
+        let mut summary = build_summary_report(&completed_sets);
         let had_partial_set_abort = self.aborted_sets_count > 0
             || !self.poisoned_named_sets.is_empty()
             || self.unnamed_poisoned;
-        register_direct_unpack_multiset_meta(
-            &self.unpack_dir,
-            DirectUnpackMultiSetMeta {
-                unpack_dir: self.unpack_dir.clone(),
-                completed_sets,
-                aborted_sets_count: self.aborted_sets_count,
-                had_partial_set_abort,
-            },
-        );
+        summary.direct_unpack_multiset = Some(DirectUnpackMultiSetMeta {
+            unpack_dir: self.unpack_dir.clone(),
+            completed_sets,
+            aborted_sets_count: self.aborted_sets_count,
+            had_partial_set_abort,
+        });
+        summary.nested_par2_cache = Some(Arc::clone(&self.crypto.nested_par2_cache));
         Some(summary)
     }
 
@@ -651,7 +667,11 @@ impl DirectUnpacker {
     /// with deterministic RAR collision naming.
     pub fn finish(mut self) -> Option<ExtractReport> {
         self.progress.store(0, Ordering::Relaxed);
-        clear_direct_unpack_multiset_meta(&self.unpack_dir);
+        self.crypto
+            .late_par2_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let has_incomplete_or_aborted = !self.any_started
             || self.globally_aborted
             || self.aborted_sets_count > 0
@@ -713,6 +733,8 @@ impl DirectUnpacker {
                     source_volumes: Vec::new(),
                     used_password_source: None,
                     encrypted: done.encrypted,
+                    direct_unpack_multiset: None,
+                    nested_par2_cache: Some(Arc::clone(&self.crypto.nested_par2_cache)),
                 };
                 if slot_rep
                     .relocate_from_slot_dir_with_desired(
@@ -742,6 +764,8 @@ impl DirectUnpacker {
             source_volumes: merged_sources,
             used_password_source,
             encrypted: any_encrypted,
+            direct_unpack_multiset: None,
+            nested_par2_cache: Some(Arc::clone(&self.crypto.nested_par2_cache)),
         })
     }
 }
@@ -777,20 +801,24 @@ fn build_summary_report(completed_sets: &[DirectUnpackCompletedSet]) -> ExtractR
         source_volumes,
         used_password_source,
         encrypted,
+        direct_unpack_multiset: None,
+        nested_par2_cache: None,
     }
 }
 
 impl Drop for DirectUnpacker {
     fn drop(&mut self) {
         self.progress.store(0, Ordering::Relaxed);
-        if !self.committed {
-            clear_direct_unpack_multiset_meta(&self.unpack_dir);
-            if self.any_started || self.unpack_dir_initialized {
-                for set in &mut self.sets {
-                    set.unpacker.clear_active_handles();
-                }
-                let _ = std::fs::remove_dir_all(&self.unpack_dir);
+        self.crypto
+            .late_par2_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if !self.committed && (self.any_started || self.unpack_dir_initialized) {
+            for set in &mut self.sets {
+                set.unpacker.clear_active_handles();
             }
+            let _ = std::fs::remove_dir_all(&self.unpack_dir);
         }
     }
 }

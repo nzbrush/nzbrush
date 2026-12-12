@@ -9,10 +9,8 @@ mod tests;
 mod zip_split;
 
 pub use io_helpers::{
-    clear_direct_unpack_multiset_meta, detect_archive_format, parse_zip_volume_path,
-    peek_direct_unpack_multiset_meta, register_direct_unpack_multiset_meta,
-    register_unpack_par2_cache, resolve_password_candidates, safe_join_extract_path,
-    strip_split_volume_dedup_suffix, take_direct_unpack_multiset_meta,
+    detect_archive_format, parse_zip_volume_path, register_unpack_par2_cache,
+    resolve_password_candidates, safe_join_extract_path, strip_split_volume_dedup_suffix,
     with_nested_par2_extract_observer, ArchiveFormat, DirectUnpackCompletedSet,
     DirectUnpackMultiSetMeta, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
     ScopedUnpackPar2CacheGuard,
@@ -583,8 +581,13 @@ fn prescan_rar_par2(
         return 0;
     }
 
-    let Ok(probe) = rar::parse_rar_volume_headers_from_file_cancellable(&volumes[0], None, cancel)
-    else {
+    let mut dec_state = rar::RarArchiveDecoderState::new();
+    let Ok(probe) = rar::parse_rar_volume_headers_from_file_cached(
+        &volumes[0],
+        None,
+        cancel,
+        Some(&mut dec_state.key_cache),
+    ) else {
         return 0;
     };
     let mut header_pw: Option<&str> = None;
@@ -594,31 +597,57 @@ fn prescan_rar_par2(
             if is_cancelled(cancel) {
                 return 0;
             }
-            if let Ok(info) = rar::parse_rar_volume_headers_from_file_cancellable(
+            let Ok(first_info) = rar::parse_rar_volume_headers_from_file_cached(
                 &volumes[0],
                 Some(&cand.value),
                 cancel,
-            ) {
-                if info.header_decrypted_ok || !info.chunks.is_empty() || !info.header_encrypted {
-                    header_pw = Some(cand.value.as_str());
-                    parsed_vols.push(info);
-                    break;
+                Some(&mut dec_state.key_cache),
+            ) else {
+                continue;
+            };
+            if !(first_info.header_decrypted_ok
+                || !first_info.chunks.is_empty()
+                || !first_info.header_encrypted)
+            {
+                continue;
+            }
+            let mut attempt_vols = Vec::with_capacity(volumes.len());
+            attempt_vols.push(first_info);
+            let mut all_unlocked = true;
+            for v in &volumes[1..] {
+                if is_cancelled(cancel) {
+                    return 0;
                 }
+                match rar::parse_rar_volume_headers_from_file_cached(
+                    v,
+                    Some(&cand.value),
+                    cancel,
+                    Some(&mut dec_state.key_cache),
+                ) {
+                    Ok(info)
+                        if info.header_decrypted_ok
+                            || !info.chunks.is_empty()
+                            || !info.header_encrypted =>
+                    {
+                        attempt_vols.push(info);
+                    }
+                    _ => {
+                        all_unlocked = false;
+                        break;
+                    }
+                }
+            }
+            if all_unlocked {
+                header_pw = Some(cand.value.as_str());
+                parsed_vols = attempt_vols;
+                break;
+            } else if parsed_vols.is_empty() {
+                header_pw = Some(cand.value.as_str());
+                parsed_vols = attempt_vols;
             }
         }
         if parsed_vols.is_empty() {
             return 0;
-        }
-        for v in &volumes[1..] {
-            if is_cancelled(cancel) {
-                return 0;
-            }
-            let Ok(info) =
-                rar::parse_rar_volume_headers_from_file_cancellable(v, header_pw, cancel)
-            else {
-                break;
-            };
-            parsed_vols.push(info);
         }
     } else {
         parsed_vols.push(probe);
@@ -626,8 +655,12 @@ fn prescan_rar_par2(
             if is_cancelled(cancel) {
                 return 0;
             }
-            let Ok(info) = rar::parse_rar_volume_headers_from_file_cancellable(v, None, cancel)
-            else {
+            let Ok(info) = rar::parse_rar_volume_headers_from_file_cached(
+                v,
+                None,
+                cancel,
+                Some(&mut dec_state.key_cache),
+            ) else {
                 break;
             };
             parsed_vols.push(info);
@@ -699,9 +732,14 @@ fn prescan_rar_par2(
                         data_offset: ch.data_offset,
                         pack_size: ch.pack_size,
                     });
-                    if ch.has_crc32 || !ch.split_after {
+                    if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
                         existing.file_crc32 = ch.file_crc32;
                         existing.has_crc32 = ch.has_crc32;
+                        if let (Some(ref mut dst_ci), Some(ref src_ci)) =
+                            (&mut existing.rar5_crypt, &ch.rar5_crypt)
+                        {
+                            dst_ci.use_hash_key = src_ci.use_hash_key;
+                        }
                     }
                     if ch.unpacked_size > existing.unpacked_size {
                         existing.unpacked_size = ch.unpacked_size;
@@ -725,7 +763,6 @@ fn prescan_rar_par2(
             .then_with(|| a.unpacked_size.cmp(&b.unpacked_size))
     });
 
-    let mut dec_state = rar::RarArchiveDecoderState::new();
     let mut budget_used = 0u64;
     let mut registered = 0usize;
     let mut dirs_with_index: HashSet<PathBuf> = HashSet::new();

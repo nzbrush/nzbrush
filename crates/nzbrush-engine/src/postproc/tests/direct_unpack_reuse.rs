@@ -107,6 +107,8 @@ fn direct_unpack_reuse_guard_unit_invariants() {
         source_volumes: vec![src1.clone()],
         used_password_source: None,
         encrypted: false,
+        direct_unpack_multiset: None,
+        nested_par2_cache: None,
     };
     let make_zc_report = |renames: Vec<(PathBuf, PathBuf)>| Par2RepairReport {
         set_id: "0123456789abcdef0123456789abcdef".into(),

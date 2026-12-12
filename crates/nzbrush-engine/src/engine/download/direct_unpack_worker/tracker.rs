@@ -501,7 +501,6 @@ mod tests {
     use super::super::tests::{make_named_rar_volumes, make_rar_volumes};
     use super::super::DirectUnpackSession;
     use super::*;
-    use nzbrush_core::archive::peek_direct_unpack_multiset_meta;
     use std::sync::{Barrier, Condvar, Mutex as StdMutex};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -588,8 +587,10 @@ mod tests {
         assert_eq!(report.extracted_files.len(), 1);
         assert_eq!(std::fs::read(&report.extracted_files[0]).unwrap(), exp_b);
 
-        let meta = peek_direct_unpack_multiset_meta(&unpack_dir)
-            .expect("multi-set metadata must be registered");
+        let meta = report
+            .direct_unpack_multiset
+            .as_ref()
+            .expect("multi-set metadata must be attached to ExtractReport");
         assert_eq!(meta.completed_sets.len(), 1);
         assert!(meta.had_partial_set_abort);
         assert_eq!(meta.aborted_sets_count, 1);

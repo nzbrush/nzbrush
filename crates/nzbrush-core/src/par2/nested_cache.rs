@@ -312,6 +312,17 @@ pub struct NestedPar2Cache {
     guards_by_path: HashMap<PathBuf, VerifiedDiskFileGuard>,
     verified_files_by_path: HashMap<PathBuf, DiskVerifiedFileRecord>,
     pending_slot_commits: HashMap<PathBuf, PendingSlotCommit>,
+    committed_streams_by_path: HashMap<PathBuf, PendingSlotCommit>,
+}
+
+fn is_staging_slot_path(path: &Path) -> bool {
+    path.components().any(|comp| {
+        let Component::Normal(os) = comp else {
+            return false;
+        };
+        os.to_str()
+            .is_some_and(|s| s.starts_with(".du_set_") || s.starts_with(".unpack_slot_"))
+    })
 }
 
 fn find_par2_magic(haystack: &[u8]) -> Option<usize> {
@@ -659,6 +670,7 @@ impl NestedPar2Cache {
         }
         self.apply_completed_stream_matches(
             &norm_actual,
+            &norm_logical,
             prefix,
             prefix_16k_md5,
             total_bytes,
@@ -672,6 +684,7 @@ impl NestedPar2Cache {
     fn apply_completed_stream_matches(
         &mut self,
         norm_disk_path: &Path,
+        norm_logical_path: &Path,
         prefix: &[u8],
         prefix_16k_md5: [u8; 16],
         total_bytes: u64,
@@ -679,6 +692,12 @@ impl NestedPar2Cache {
         completed: Vec<CompletedStreamMatch>,
         allow_canonical_matches: bool,
     ) {
+        let saved_prefix = if completed.iter().any(|c| !c.is_canonical) {
+            prefix.to_vec()
+        } else {
+            Vec::new()
+        };
+        let saved_completed = completed.clone();
         self.invalidate_path(norm_disk_path);
         self.guards_by_path
             .insert(norm_disk_path.to_path_buf(), guard);
@@ -745,15 +764,36 @@ impl NestedPar2Cache {
                 }
             }
         }
+        if !saved_completed.is_empty() {
+            self.committed_streams_by_path.insert(
+                norm_disk_path.to_path_buf(),
+                PendingSlotCommit {
+                    logical_path: norm_logical_path.to_path_buf(),
+                    prefix_bytes: saved_prefix,
+                    prefix_16k_md5,
+                    total_bytes,
+                    completed: saved_completed,
+                },
+            );
+        }
     }
 
-    /// Translate a stream-verified file moved from an isolated parallel unpack slot directory
-    /// (`slot_path`) to its final destination path (`actual_dst`) inside `unpack_staging`.
+    /// Translate a stream-verified file moved between an isolated unpack/DirectUnpack staging slot
+    /// directory (`slot_path`) and `unpack_staging` (`actual_dst`), including two-step parking of
+    /// inline DirectUnpack root files into `.du_set_0` and back into `unpack_staging`.
     pub fn notify_slot_relocate(&mut self, slot_path: &Path, actual_dst: &Path) {
         let norm_slot = normalize_lexical_path(slot_path);
         let norm_dst = normalize_lexical_path(actual_dst);
+        if norm_slot == norm_dst {
+            return;
+        }
         let prev_guard = self.guards_by_path.remove(&norm_slot);
-        let Some(pending) = self.pending_slot_commits.remove(&norm_slot) else {
+        let pending = self
+            .pending_slot_commits
+            .remove(&norm_slot)
+            .or_else(|| self.committed_streams_by_path.remove(&norm_slot));
+        self.invalidate_path(&norm_slot);
+        let Some(pending) = pending else {
             return;
         };
         let Ok(meta) = std::fs::metadata(&norm_dst) else {
@@ -779,9 +819,16 @@ impl NestedPar2Cache {
         else {
             return;
         };
+        if is_staging_slot_path(&norm_dst) {
+            self.invalidate_path(&norm_dst);
+            self.guards_by_path.insert(norm_dst.clone(), guard);
+            self.pending_slot_commits.insert(norm_dst, pending);
+            return;
+        }
         let landed_at_logical = norm_dst == pending.logical_path;
         self.apply_completed_stream_matches(
             &norm_dst,
+            &pending.logical_path,
             &pending.prefix_bytes,
             pending.prefix_16k_md5,
             pending.total_bytes,
@@ -797,6 +844,7 @@ impl NestedPar2Cache {
         self.guards_by_path.remove(&norm);
         self.verified_files_by_path.remove(&norm);
         self.pending_slot_commits.remove(&norm);
+        self.committed_streams_by_path.remove(&norm);
         for entry in self.verifiers.values_mut() {
             let stale_keys: Vec<String> = entry
                 .key_to_disk_path
