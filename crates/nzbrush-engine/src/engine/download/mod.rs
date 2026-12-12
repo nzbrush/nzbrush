@@ -831,7 +831,7 @@ impl DirectUnpackTracker {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
 struct SegmentDispatchMeta {
     post_date: Option<i64>,
     file_index: usize,
@@ -839,10 +839,76 @@ struct SegmentDispatchMeta {
     message_id: String,
     declared_bytes: u64,
     attempts: u32,
-    group: Option<String>,
+    group: Option<Arc<str>>,
     budget_bytes: usize,
     excluded_servers: Vec<String>,
     last_corrupt_err: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct SegmentDispatchSlab {
+    slots: Vec<Option<SegmentDispatchMeta>>,
+    free_ids: Vec<usize>,
+    live_len: usize,
+}
+
+impl SegmentDispatchSlab {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn insert(&mut self, meta: SegmentDispatchMeta) -> usize {
+        self.live_len += 1;
+        if let Some(id) = self.free_ids.pop() {
+            debug_assert!(
+                self.slots[id].is_none(),
+                "recycled dispatch_meta slot must be vacant"
+            );
+            self.slots[id] = Some(meta);
+            id
+        } else {
+            let id = self.slots.len();
+            self.slots.push(Some(meta));
+            id
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> &SegmentDispatchMeta {
+        self.slots[id]
+            .as_ref()
+            .expect("valid live dispatch_meta slot")
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: usize) -> &mut SegmentDispatchMeta {
+        self.slots[id]
+            .as_mut()
+            .expect("valid live dispatch_meta slot")
+    }
+
+    #[inline]
+    fn remove(&mut self, id: usize) -> SegmentDispatchMeta {
+        let meta = self.slots[id]
+            .take()
+            .expect("valid live dispatch_meta slot");
+        self.live_len -= 1;
+        self.free_ids.push(id);
+        meta
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn len(&self) -> usize {
+        self.live_len
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn slot_capacity(&self) -> usize {
+        self.slots.len()
+    }
 }
 
 struct CorruptWarnTracker {
@@ -1024,5 +1090,162 @@ mod tests {
                 .map(String::as_str),
             Some("9")
         );
+    }
+
+    fn make_test_dispatch_meta(
+        file_index: usize,
+        seg_number: u32,
+        group: Option<&Arc<str>>,
+    ) -> SegmentDispatchMeta {
+        SegmentDispatchMeta {
+            post_date: Some(1_700_000_000),
+            file_index,
+            seg_number,
+            message_id: format!("seg-{file_index}-{seg_number}@example.test"),
+            declared_bytes: 768 * 1024,
+            attempts: 0,
+            group: group.cloned(),
+            budget_bytes: 768 * 1024,
+            excluded_servers: Vec::new(),
+            last_corrupt_err: None,
+        }
+    }
+
+    #[test]
+    fn segment_dispatch_slab_bounds_capacity_across_100k_windowed_segments() {
+        const TOTAL_SEGMENTS: u32 = 100_000;
+        const MAX_CONCURRENCY: usize = 64;
+
+        let mut slab = SegmentDispatchSlab::new();
+        let shared_group: Option<Arc<str>> = Some(Arc::from("alt.binaries.nzbrush"));
+        let mut active_window: VecDeque<(usize, u32)> = VecDeque::with_capacity(MAX_CONCURRENCY);
+        let mut completed = 0u32;
+
+        for seg_no in 1..=TOTAL_SEGMENTS {
+            if active_window.len() == MAX_CONCURRENCY {
+                // Alternate front/back completions to exercise out-of-order NNTP arrivals.
+                let (done_id, expected_seg) = if seg_no % 3 == 0 {
+                    active_window.pop_back().unwrap()
+                } else {
+                    active_window.pop_front().unwrap()
+                };
+                let removed = slab.remove(done_id);
+                assert_eq!(removed.seg_number, expected_seg);
+                assert_eq!(removed.file_index, (expected_seg as usize) / 256);
+                assert_eq!(removed.group.as_deref(), Some("alt.binaries.nzbrush"));
+                completed += 1;
+            }
+
+            let id = slab.insert(make_test_dispatch_meta(
+                (seg_no as usize) / 256,
+                seg_no,
+                shared_group.as_ref(),
+            ));
+            assert!(
+                id < MAX_CONCURRENCY,
+                "recycled slot index {id} exceeded concurrency cap {MAX_CONCURRENCY}"
+            );
+            assert_eq!(slab.get(id).seg_number, seg_no);
+            active_window.push_back((id, seg_no));
+            assert_eq!(slab.len(), active_window.len());
+            assert!(slab.slot_capacity() <= MAX_CONCURRENCY);
+        }
+
+        while let Some((done_id, expected_seg)) = active_window.pop_front() {
+            let removed = slab.remove(done_id);
+            assert_eq!(removed.seg_number, expected_seg);
+            completed += 1;
+        }
+
+        assert_eq!(completed, TOTAL_SEGMENTS);
+        assert_eq!(slab.len(), 0);
+        assert!(slab.slot_capacity() <= MAX_CONCURRENCY);
+        assert_eq!(slab.slot_capacity(), MAX_CONCURRENCY);
+    }
+
+    #[test]
+    fn segment_dispatch_slab_preserves_slot_across_corrupt_frame_failover() {
+        let mut slab = SegmentDispatchSlab::new();
+        let group: Option<Arc<str>> = Some(Arc::from("alt.binaries.failover"));
+
+        // Scenario A: corrupt frame fails over to backup provider, then succeeds.
+        let sibling_a = slab.insert(make_test_dispatch_meta(0, 1, group.as_ref()));
+        let failover_id = slab.insert(make_test_dispatch_meta(0, 2, group.as_ref()));
+        let sibling_b = slab.insert(make_test_dispatch_meta(0, 3, group.as_ref()));
+        assert_eq!(slab.len(), 3);
+
+        // Sibling A finishes normally and its slot is recycled for segment 4 while
+        // `failover_id` stays live across provider failover.
+        let _ = slab.remove(sibling_a);
+        {
+            let meta_mut = slab.get_mut(failover_id);
+            meta_mut.excluded_servers.push("primary-eu".to_string());
+            meta_mut.last_corrupt_err = Some("yEnc CRC32 mismatch".to_string());
+        }
+
+        let recycled_for_seg4 = slab.insert(make_test_dispatch_meta(0, 4, group.as_ref()));
+        assert_eq!(recycled_for_seg4, sibling_a);
+        assert_ne!(recycled_for_seg4, failover_id);
+        assert_eq!(slab.slot_capacity(), 3);
+
+        // Re-queued failover segment still holds intact exclusions and metadata.
+        {
+            let live_meta = slab.get(failover_id);
+            assert_eq!(live_meta.seg_number, 2);
+            assert_eq!(live_meta.excluded_servers, vec!["primary-eu".to_string()]);
+            assert_eq!(
+                live_meta.last_corrupt_err.as_deref(),
+                Some("yEnc CRC32 mismatch")
+            );
+            assert_eq!(live_meta.group.as_deref(), Some("alt.binaries.failover"));
+        }
+
+        // Backup provider returns valid payload -> terminal removal by value.
+        slab.get_mut(failover_id)
+            .excluded_servers
+            .push("backup-us".to_string());
+        let final_ok = slab.remove(failover_id);
+        assert_eq!(final_ok.seg_number, 2);
+        assert_eq!(
+            final_ok.excluded_servers,
+            vec!["primary-eu".to_string(), "backup-us".to_string()]
+        );
+
+        // Next insert LIFO-recycles `failover_id`.
+        let exhausted_id = slab.insert(make_test_dispatch_meta(1, 9, group.as_ref()));
+        assert_eq!(exhausted_id, failover_id);
+
+        // Scenario B: failover exhausts all providers -> recycled only upon exhaustion.
+        {
+            let meta_mut = slab.get_mut(exhausted_id);
+            meta_mut.excluded_servers.push("primary-eu".to_string());
+            meta_mut.last_corrupt_err = Some("corrupt part 1".to_string());
+        }
+        assert_eq!(slab.len(), 3);
+        {
+            let meta_mut = slab.get_mut(exhausted_id);
+            meta_mut.excluded_servers.push("backup-us".to_string());
+            meta_mut.last_corrupt_err = Some("corrupt part 2".to_string());
+        }
+        let exhausted_meta = slab.remove(exhausted_id);
+        assert_eq!(exhausted_meta.seg_number, 9);
+        assert_eq!(
+            exhausted_meta.last_corrupt_err.as_deref(),
+            Some("corrupt part 2")
+        );
+
+        let _ = slab.remove(sibling_b);
+        let _ = slab.remove(recycled_for_seg4);
+        assert_eq!(slab.len(), 0);
+        assert_eq!(slab.slot_capacity(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "valid live dispatch_meta slot")]
+    fn segment_dispatch_slab_panics_on_double_remove() {
+        let mut slab = SegmentDispatchSlab::new();
+        let id = slab.insert(make_test_dispatch_meta(0, 1, None));
+        let _ = slab.remove(id);
+        let _ = slab.remove(id);
     }
 }

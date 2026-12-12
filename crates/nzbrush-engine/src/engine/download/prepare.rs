@@ -707,7 +707,7 @@ impl NzbEngine {
         file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
         file_total_segs: &HashMap<usize, (String, u64)>,
         telemetry: &mut DownloadPipelineTelemetry,
-        dispatch_meta: &mut Vec<SegmentDispatchMeta>,
+        dispatch_meta: &mut super::SegmentDispatchSlab,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
         let handle_permit = match self.open_handles_sem.clone().try_acquire_owned() {
@@ -1117,23 +1117,23 @@ impl NzbEngine {
             return Ok(fin_res);
         }
 
-        let group = file.groups.first().cloned();
+        let group = file.groups.first();
+        let group_arc: Option<Arc<str>> = group.map(|g| Arc::from(g.as_str()));
         let remaining_segments = pending.len();
         for seg in pending {
-            let work_id = dispatch_meta.len();
             let budget_bytes = (seg.declared_bytes as usize).clamp(64 * 1024, 4 * 1024 * 1024);
             let bid = format!(
                 "<{}>",
                 seg.message_id.trim_matches(|c| c == '<' || c == '>')
             );
-            dispatch_meta.push(SegmentDispatchMeta {
+            let work_id = dispatch_meta.insert(SegmentDispatchMeta {
                 post_date: file.article_date(),
                 file_index: file.file_index,
                 seg_number: seg.seg_number,
                 message_id: seg.message_id,
                 declared_bytes: seg.declared_bytes,
                 attempts: seg.attempts,
-                group: group.clone(),
+                group: group_arc.clone(),
                 budget_bytes,
                 excluded_servers: Vec::new(),
                 last_corrupt_err: None,
@@ -1145,7 +1145,7 @@ impl NzbEngine {
                         message_id: bid,
                         expected_bytes: seg.declared_bytes.min(4 * 1024 * 1024) as usize,
                     },
-                    group: group.clone(),
+                    group: group.cloned(),
                     excluded_servers: Vec::new(),
                 },
                 budget_bytes,

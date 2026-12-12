@@ -6,7 +6,7 @@ use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
     CorruptWarnTracker, DownloadPrepOutcome, DownloadTeardownState, PreparedDownload,
-    SegmentDispatchMeta, StreamingPar2Work, TelemetryEvent,
+    SegmentDispatchSlab, StreamingPar2Work, TelemetryEvent,
 };
 
 impl NzbEngine {
@@ -260,7 +260,7 @@ impl NzbEngine {
 
         let mut active_files: HashMap<usize, ActiveFileState> = HashMap::new();
         let mut deferred_tentative: Vec<DeferredTentativeFile> = Vec::new();
-        let mut dispatch_meta: Vec<SegmentDispatchMeta> = Vec::new();
+        let mut dispatch_meta = SegmentDispatchSlab::new();
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
@@ -285,7 +285,9 @@ impl NzbEngine {
             if self.cancelled_jobs.lock().contains(&job.nzo_id) {
                 control.request_abort();
                 work_tx.take();
-                ready_to_send.clear();
+                for (work, _) in ready_to_send.drain(..) {
+                    dispatch_meta.remove(work.item.id);
+                }
                 early_outcome = Some(DownloadPhaseOutcome::Cancelled);
                 break;
             }
@@ -296,7 +298,9 @@ impl NzbEngine {
             }
             if control.is_stop_sending() {
                 work_tx.take();
-                ready_to_send.clear();
+                for (work, _) in ready_to_send.drain(..) {
+                    dispatch_meta.remove(work.item.id);
+                }
             } else {
                 // 2. Admit next files lazily while keeping `active_files` bounded by `max_active_files`
                 //    and never blocking on a permit while `active_files` already has in-flight work.
@@ -367,7 +371,7 @@ impl NzbEngine {
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
-                        let date = dispatch_meta[work.item.id].post_date;
+                        let date = dispatch_meta.get(work.item.id).post_date;
                         match tx.try_send((work, date)) {
                             Ok(()) => {
                                 in_flight_budget_bytes =
@@ -383,7 +387,8 @@ impl NzbEngine {
                                 ready_to_send.push_front((work, budget));
                                 break;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(mpsc::error::TrySendError::Closed((work, _))) => {
+                                dispatch_meta.remove(work.item.id);
                                 work_tx.take();
                                 break;
                             }
@@ -515,8 +520,8 @@ impl NzbEngine {
                 StepEvent::Received(Some(work_res)) => {
                     last_progress_at = Instant::now();
                     last_stall_warn_at = None;
-                    {
-                        let meta_mut = &mut dispatch_meta[work_res.id];
+                    let (declared_bytes, file_index) = {
+                        let meta_mut = dispatch_meta.get_mut(work_res.id);
                         for srv in &work_res.tried_providers {
                             if !srv.is_empty()
                                 && !meta_mut.excluded_servers.iter().any(|s| s == srv)
@@ -532,10 +537,10 @@ impl NzbEngine {
                         {
                             meta_mut.excluded_servers.push(work_res.provider_id.clone());
                         }
-                    }
-                    let meta = &dispatch_meta[work_res.id];
-                    total_bytes_tried = total_bytes_tried
-                        .saturating_add(work_res.wire_bytes.max(meta.declared_bytes));
+                        (meta_mut.declared_bytes, meta_mut.file_index)
+                    };
+                    total_bytes_tried =
+                        total_bytes_tried.saturating_add(work_res.wire_bytes.max(declared_bytes));
                     let srv_stat_key = if work_res.provider_id.is_empty() {
                         "pool".to_string()
                     } else {
@@ -555,7 +560,7 @@ impl NzbEngine {
                             let pre_decoded = work_res.decoded;
                             let par2_spec = if cfg.par2_streaming_verify {
                                 active_files
-                                    .get(&meta.file_index)
+                                    .get(&file_index)
                                     .filter(|af| !af.file.is_par2)
                                     .and_then(|af| streaming_par2.file_spec(&af.file.filename))
                             } else {
@@ -594,6 +599,7 @@ impl NzbEngine {
                             }
                         }
                         Err(err) => {
+                            let meta = dispatch_meta.remove(work_res.id);
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
@@ -949,12 +955,20 @@ impl NzbEngine {
             }
 
             if let Some((work_id, first_srv, decoded_res, mut par2_work)) = ready_decoded {
-                let meta = dispatch_meta[work_id].clone();
-                in_flight_budget_bytes = in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
+                let (budget_bytes, file_index, post_date, seg_number) = {
+                    let meta_ref = dispatch_meta.get(work_id);
+                    (
+                        meta_ref.budget_bytes,
+                        meta_ref.file_index,
+                        meta_ref.post_date,
+                        meta_ref.seg_number,
+                    )
+                };
+                in_flight_budget_bytes = in_flight_budget_bytes.saturating_sub(budget_bytes);
                 in_flight_segments = in_flight_segments.saturating_sub(1);
 
                 let current_spec = active_files
-                    .get(&meta.file_index)
+                    .get(&file_index)
                     .filter(|af| !af.file.is_par2)
                     .and_then(|af| streaming_par2.file_spec(&af.file.filename));
                 let checked_decoded =
@@ -963,31 +977,28 @@ impl NzbEngine {
                 // On corrupt yEnc / CRC mismatch / PAR2 boundary violation, re-inject ONLY this
                 // segment into the live dynamic stream with failed providers excluded rather than
                 // blocking the consumer loop on a separate `fetch_batch_excluding` call.
-                let final_decoded = match checked_decoded {
-                    Ok(frame) => Ok(frame),
+                let (final_decoded, meta) = match checked_decoded {
+                    Ok(frame) => (Ok(frame), dispatch_meta.remove(work_id)),
                     Err(first_err) => {
                         let failover_fname = active_files
-                            .get(&meta.file_index)
+                            .get(&file_index)
                             .map(|af| sanitize_log_filename(&af.file.filename))
                             .unwrap_or_else(|| "unknown".to_string());
-                        if !first_srv.is_empty() {
-                            let entry = per_server.entry(first_srv.clone()).or_default();
-                            entry.ok = entry.ok.saturating_sub(1);
-                            entry.err = entry.err.saturating_add(1);
-                            if !dispatch_meta[work_id]
-                                .excluded_servers
-                                .iter()
-                                .any(|s| s == &first_srv)
-                            {
-                                dispatch_meta[work_id]
-                                    .excluded_servers
-                                    .push(first_srv.clone());
+                        {
+                            let meta_mut = dispatch_meta.get_mut(work_id);
+                            if !first_srv.is_empty() {
+                                let entry = per_server.entry(first_srv.clone()).or_default();
+                                entry.ok = entry.ok.saturating_sub(1);
+                                entry.err = entry.err.saturating_add(1);
+                                if !meta_mut.excluded_servers.iter().any(|s| s == &first_srv) {
+                                    meta_mut.excluded_servers.push(first_srv.clone());
+                                }
                             }
+                            meta_mut.last_corrupt_err = Some(first_err.to_string());
                         }
-                        dispatch_meta[work_id].last_corrupt_err = Some(first_err.to_string());
                         let has_remaining_provider = self.pool.has_configured_provider_excluding(
-                            meta.post_date,
-                            &dispatch_meta[work_id].excluded_servers,
+                            post_date,
+                            &dispatch_meta.get(work_id).excluded_servers,
                         );
                         if corrupt_warns.allow_warn() {
                             tracing::warn!(
@@ -995,10 +1006,10 @@ impl NzbEngine {
                                 nzo_id = %job.nzo_id,
                                 server = %first_srv,
                                 file = %failover_fname,
-                                segment = meta.seg_number,
+                                segment = seg_number,
                                 reason = %first_err,
                                 has_remaining_provider,
-                                excluded_servers = ?dispatch_meta[work_id].excluded_servers,
+                                excluded_servers = ?dispatch_meta.get(work_id).excluded_servers,
                                 "yEnc decode/CRC/boundary check failed; evaluating provider failover"
                             );
                         } else {
@@ -1007,39 +1018,39 @@ impl NzbEngine {
                                 nzo_id = %job.nzo_id,
                                 server = %first_srv,
                                 file = %failover_fname,
-                                segment = meta.seg_number,
+                                segment = seg_number,
                                 reason = %first_err,
                                 has_remaining_provider,
-                                excluded_servers = ?dispatch_meta[work_id].excluded_servers,
+                                excluded_servers = ?dispatch_meta.get(work_id).excluded_servers,
                                 "yEnc decode/CRC/boundary check failed; evaluating provider failover"
                             );
                         }
                         if has_remaining_provider {
                             if control.is_stop_sending() || work_tx.is_none() {
+                                dispatch_meta.remove(work_id);
                                 continue;
                             }
-                            let bid = format!(
-                                "<{}>",
-                                meta.message_id.trim_matches(|c| c == '<' || c == '>')
-                            );
-                            ready_to_send.push_front((
+                            let work_item = {
+                                let meta_ref = dispatch_meta.get(work_id);
+                                let bid = format!(
+                                    "<{}>",
+                                    meta_ref.message_id.trim_matches(|c| c == '<' || c == '>')
+                                );
                                 DynamicWorkItem {
                                     item: FetchWorkItem {
                                         id: work_id,
                                         message_id: bid,
-                                        expected_bytes: meta.declared_bytes.min(4 * 1024 * 1024)
+                                        expected_bytes: meta_ref.declared_bytes.min(4 * 1024 * 1024)
                                             as usize,
                                     },
-                                    group: meta.group.clone(),
-                                    excluded_servers: dispatch_meta[work_id]
-                                        .excluded_servers
-                                        .clone(),
-                                },
-                                meta.budget_bytes,
-                            ));
+                                    group: meta_ref.group.as_deref().map(str::to_owned),
+                                    excluded_servers: meta_ref.excluded_servers.clone(),
+                                }
+                            };
+                            ready_to_send.push_front((work_item, budget_bytes));
                             continue;
                         }
-                        Err(first_err)
+                        (Err(first_err), dispatch_meta.remove(work_id))
                     }
                 };
 
