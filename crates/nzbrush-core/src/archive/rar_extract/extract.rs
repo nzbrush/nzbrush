@@ -13,9 +13,9 @@ use super::super::rar::{
 };
 use super::discovery::{compare_file_overlap, DiscoveredRarSet};
 use super::naming::{
-    is_compatible_renamed_split_continuation, is_header_unlocked,
-    parse_rar_volume_name_stripping_dedup, parse_rar_volume_with_candidates, path_basename,
-    rar_format_label,
+    is_compatible_exact_split_continuation, is_compatible_renamed_split_continuation,
+    is_header_unlocked, parse_rar_volume_name_stripping_dedup, parse_rar_volume_with_candidates,
+    path_basename, rar_format_label,
 };
 use crate::error::{NzbError, Result};
 use std::path::{Path, PathBuf};
@@ -700,7 +700,45 @@ fn extract_rar_volumes(
             check_cancelled(cancel)?;
             let entry_key = if ch.split_before {
                 let matched_active = if open_splits.iter().any(|(k, _)| k == &ch.filename) {
-                    Some((ch.filename.clone(), false, 0u64))
+                    if let Some(active) = file_entries.get(&ch.filename) {
+                        if !is_compatible_exact_split_continuation(
+                            active.is_rar5,
+                            active.method,
+                            active.encrypted,
+                            active.is_solid,
+                            ch,
+                        ) {
+                            open_splits.retain(|(k, _)| k != &ch.filename);
+                            let written_bytes: u64 = active.slices.iter().map(|s| s.pack_size).sum();
+                            let expected_bytes = active.unpacked_size;
+                            let active_method = active.method;
+                            let msg = format!(
+                                "Incompatible RAR split continuation header for '{}'",
+                                ch.filename
+                            );
+                            tracing::warn!(
+                                component = "unpack",
+                                volume = %path_basename(&ch.volume_path),
+                                vol_index,
+                                member_name = %ch.filename,
+                                method = ch.method,
+                                active_method,
+                                written_bytes,
+                                expected_bytes,
+                                reason = %msg,
+                                "RAR split continuation header incompatible with active member"
+                            );
+                            if options.keep_broken {
+                                initial_error.get_or_insert(msg);
+                                continue;
+                            }
+                            return Ok(ExtractOutcome::Corrupt(msg));
+                        }
+                        Some((ch.filename.clone(), false, 0u64))
+                    } else {
+                        open_splits.retain(|(k, _)| k != &ch.filename);
+                        None
+                    }
                 } else if open_splits.len() == 1 {
                     let active_key = &open_splits[0].0;
                     file_entries.get(active_key).and_then(|active| {

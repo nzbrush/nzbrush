@@ -1165,3 +1165,161 @@ fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
     assert!(du_mid.is_aborted());
     assert!(du_mid.finish().is_none());
 }
+
+#[test]
+fn test_rar4_split_continuation_method_mismatch_does_not_panic() {
+    use crate::archive::rar::{parse_rar_volume_headers_from_file, RAR4_SIGNATURE};
+
+    /// Mutate the compression method byte (`offset 25`) inside the first `RAR4_HEAD_FILE` (`0x74`)
+    /// block of `vol_path` and recompute its 16-bit header CRC (plus any `RAR4_HEAD_ENDARC`
+    /// archive-data CRC + 16-bit header CRC) so the mutated volume passes header CRC checks.
+    fn mutate_rar4_file_header_method(vol_path: &Path, new_method: u8) {
+        let mut bytes = std::fs::read(vol_path).unwrap();
+        assert!(bytes.starts_with(RAR4_SIGNATURE));
+        let mut pos = RAR4_SIGNATURE.len();
+        let mut mutated_file = false;
+        while pos + 7 <= bytes.len() {
+            let head_type = bytes[pos + 2];
+            let head_flags = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]);
+            let head_size = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]) as usize;
+            assert!(pos + head_size <= bytes.len());
+
+            if head_type == 0x74 && !mutated_file {
+                assert!(head_size >= 32);
+                assert_eq!(bytes[pos + 25], 0x30, "expected initial stored method 0x30");
+                bytes[pos + 25] = new_method;
+                let crc16 = (crc32fast::hash(&bytes[pos + 2..pos + head_size]) & 0xFFFF) as u16;
+                bytes[pos..pos + 2].copy_from_slice(&crc16.to_le_bytes());
+                mutated_file = true;
+            } else if head_type == 0x7B {
+                if (head_flags & 0x0002) != 0 && head_size >= 11 {
+                    let arc_crc = crc32fast::hash(&bytes[..pos]);
+                    bytes[pos + 7..pos + 11].copy_from_slice(&arc_crc.to_le_bytes());
+                }
+                let ecrc16 = (crc32fast::hash(&bytes[pos + 2..pos + head_size]) & 0xFFFF) as u16;
+                bytes[pos..pos + 2].copy_from_slice(&ecrc16.to_le_bytes());
+                break;
+            }
+
+            let add_size = if (head_flags & 0x8000) != 0 || head_type == 0x74 {
+                u32::from_le_bytes(bytes[pos + 7..pos + 11].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            pos += head_size + add_size;
+        }
+        assert!(mutated_file, "RAR4_HEAD_FILE block not found in volume");
+        std::fs::write(vol_path, &bytes).unwrap();
+
+        let parsed = parse_rar_volume_headers_from_file(vol_path, None).unwrap();
+        assert_eq!(parsed.chunks.len(), 1);
+        assert_eq!(parsed.chunks[0].method, new_method);
+    }
+
+    let dir = tempdir().unwrap();
+    let payload: Vec<u8> = (0..4_096usize)
+        .map(|i| ((i.wrapping_mul(73).wrapping_add(19) ^ (i >> 3)) & 0xFF) as u8)
+        .collect();
+
+    // 1. Forward mismatch (P2-2 panic reproducer):
+    //    Volume 1 claims compressed `0x33` (`split_after = true`, so DirectUnpacker leaves
+    //    `entry.out_file = None`), while Volume 2 claims stored `0x30` (`split_before = true`).
+    let fwd_dir = dir.path().join("fwd_mismatch");
+    let fwd_vols = create_rar4_volumes(
+        &[("episode.mkv", &payload)],
+        &fwd_dir,
+        &["show.part1.rar".into(), "show.part2.rar".into()],
+        None,
+    )
+    .unwrap();
+    mutate_rar4_file_header_method(&fwd_vols[0], 0x33);
+
+    let mut du_fwd = DirectUnpacker::new(dir.path().join("out_du_fwd"), false);
+    assert!(
+        du_fwd.feed_volume(&fwd_vols[0]).unwrap(),
+        "volume 1 must be accepted cleanly into DirectUnpacker"
+    );
+    assert!(
+        !du_fwd.feed_volume(&fwd_vols[1]).unwrap(),
+        "mismatched continuation volume 2 must abort cleanly without panicking"
+    );
+    assert!(du_fwd.is_aborted());
+    assert!(
+        du_fwd
+            .abort_reason()
+            .unwrap_or_default()
+            .contains("Incompatible RAR split continuation header"),
+        "unexpected DirectUnpacker abort reason: {:?}",
+        du_fwd.abort_reason()
+    );
+    assert!(du_fwd.finish().is_none());
+
+    match extract_archive_set(
+        &fwd_vols[0],
+        &fwd_vols,
+        &dir.path().join("out_pp_fwd"),
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("Incompatible RAR split continuation header"),
+                "unexpected Corrupt message: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for 0x33 -> 0x30 split mismatch, got {other:?}"),
+    }
+
+    // 2. Reverse mismatch:
+    //    Volume 1 is stored `0x30` (`split_after = true`), while Volume 2 claims compressed `0x33`
+    //    (`split_before = true`) with a valid 16-bit header CRC.
+    let rev_dir = dir.path().join("rev_mismatch");
+    let rev_vols = create_rar4_volumes(
+        &[("episode.mkv", &payload)],
+        &rev_dir,
+        &["show.part1.rar".into(), "show.part2.rar".into()],
+        None,
+    )
+    .unwrap();
+    mutate_rar4_file_header_method(&rev_vols[1], 0x33);
+
+    let mut du_rev = DirectUnpacker::new(dir.path().join("out_du_rev"), false);
+    assert!(
+        du_rev.feed_volume(&rev_vols[0]).unwrap(),
+        "volume 1 must be accepted cleanly into DirectUnpacker"
+    );
+    assert!(
+        !du_rev.feed_volume(&rev_vols[1]).unwrap(),
+        "reverse mismatched continuation volume 2 must abort cleanly without panicking"
+    );
+    assert!(du_rev.is_aborted());
+    assert!(
+        du_rev
+            .abort_reason()
+            .unwrap_or_default()
+            .contains("Incompatible RAR split continuation header"),
+        "unexpected DirectUnpacker abort reason: {:?}",
+        du_rev.abort_reason()
+    );
+    assert!(du_rev.finish().is_none());
+
+    match extract_archive_set(
+        &rev_vols[0],
+        &rev_vols,
+        &dir.path().join("out_pp_rev"),
+        false,
+        &[],
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("Incompatible RAR split continuation header"),
+                "unexpected Corrupt message: {msg}"
+            );
+        }
+        other => panic!("expected Corrupt for 0x30 -> 0x33 split mismatch, got {other:?}"),
+    }
+}

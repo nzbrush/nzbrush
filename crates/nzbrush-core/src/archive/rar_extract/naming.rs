@@ -24,6 +24,21 @@ pub(super) fn path_basename(path: &Path) -> std::borrow::Cow<'_, str> {
         .unwrap_or_else(|| path.to_string_lossy())
 }
 
+/// Returns true when an exact-filename `split_before` continuation chunk matches the format,
+/// compression method, encryption flag, and solid flag of the active in-flight split entry.
+pub(super) fn is_compatible_exact_split_continuation(
+    entry_is_rar5: bool,
+    entry_method: u8,
+    entry_encrypted: bool,
+    entry_is_solid: bool,
+    ch: &RarChunkHeaderRef,
+) -> bool {
+    entry_is_rar5 == ch.is_rar5
+        && entry_method == ch.method
+        && entry_encrypted == ch.encrypted
+        && entry_is_solid == ch.is_solid
+}
+
 /// Returns true when a `split_before` continuation chunk whose header filename differs from the
 /// active in-flight split entry (for example, when a release tool renames the entry only in
 /// `part01.rar` while `part02..partN` retain the pre-rename name) is structurally compatible with
@@ -41,11 +56,13 @@ pub(super) fn is_compatible_renamed_split_continuation(
     entry_rar5_crypt: Option<&Rar5EncryptionInfo>,
     ch: &RarChunkHeaderRef,
 ) -> bool {
-    if entry_is_rar5 != ch.is_rar5
-        || entry_method != ch.method
-        || entry_encrypted != ch.encrypted
-        || entry_is_solid != ch.is_solid
-    {
+    if !is_compatible_exact_split_continuation(
+        entry_is_rar5,
+        entry_method,
+        entry_encrypted,
+        entry_is_solid,
+        ch,
+    ) {
         return false;
     }
     if !entry_unp_unknown

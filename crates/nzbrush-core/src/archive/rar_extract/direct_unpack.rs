@@ -12,8 +12,8 @@ use super::super::rar::{
 };
 use super::discovery::is_confirmed_rar_volume_duplicate;
 use super::naming::{
-    is_compatible_renamed_split_continuation, parse_rar_volume_name,
-    parse_rar_volume_name_stripping_dedup, path_basename, rar_format_label,
+    is_compatible_exact_split_continuation, is_compatible_renamed_split_continuation,
+    parse_rar_volume_name, parse_rar_volume_name_stripping_dedup, path_basename, rar_format_label,
     strip_dedup_numeric_suffix, RarVolumeScheme,
 };
 use crate::error::{NzbError, Result};
@@ -619,16 +619,37 @@ impl DirectUnpacker {
         let mut plain_buf = Vec::with_capacity(64 * 1024 + 16);
 
         for ch in info.chunks {
-            let is_stored = (ch.is_rar5 && ch.method == 0) || (!ch.is_rar5 && ch.method == 0x30);
             if ch.encrypted {
                 self.any_encrypted = true;
             }
 
             let entry_key = if ch.split_before {
                 let matched_active = if self.open_splits.iter().any(|(k, _)| k == &ch.filename) {
-                    self.active_files
-                        .get(&ch.filename)
-                        .map(|active| (ch.filename.clone(), false, active.written))
+                    if let Some(active) = self.active_files.get(&ch.filename) {
+                        if !is_compatible_exact_split_continuation(
+                            active.is_rar5,
+                            active.method,
+                            active.encrypted,
+                            active.is_solid,
+                            &ch,
+                        ) {
+                            let written = active.written;
+                            let expected = active.unpacked_size;
+                            self.abort_with_context(
+                                vol_index,
+                                &vol_name,
+                                Some(&ch.filename),
+                                written,
+                                expected,
+                                "Incompatible RAR split continuation header in Direct Unpack stream",
+                                None,
+                            );
+                            return Ok(false);
+                        }
+                        Some((ch.filename.clone(), false, active.written))
+                    } else {
+                        None
+                    }
                 } else if self.open_splits.len() == 1 {
                     let active_key = &self.open_splits[0].0;
                     self.active_files.get(active_key).and_then(|active| {
@@ -852,13 +873,15 @@ impl DirectUnpacker {
                 if target != desired_target {
                     self.collision_renames += 1;
                 }
-                let out_file = if is_stored || ch.is_rar5 {
+                let ch_is_stored =
+                    (ch.is_rar5 && ch.method == 0) || (!ch.is_rar5 && ch.method == 0x30);
+                let out_file = if ch_is_stored || ch.is_rar5 {
                     Some(BufWriter::with_capacity(64 * 1024, reserved_file))
                 } else {
                     drop(reserved_file);
                     None
                 };
-                let rar5_stream = if ch.is_rar5 && !is_stored {
+                let rar5_stream = if ch.is_rar5 && !ch_is_stored {
                     let exp = if ch.unp_unknown {
                         None
                     } else {
@@ -902,7 +925,18 @@ impl DirectUnpacker {
                 );
             }
 
-            let entry = self.active_files.get_mut(&entry_key).unwrap();
+            let Some(entry) = self.active_files.get_mut(&entry_key) else {
+                self.abort_with_context(
+                    vol_index,
+                    &vol_name,
+                    Some(&entry_key),
+                    0,
+                    ch.unpacked_size,
+                    "Missing active entry in Direct Unpack stream",
+                    None,
+                );
+                return Ok(false);
+            };
             // Update authoritative CRC32, BLAKE2sp, MAC flag & size from final/continuation chunk header
             if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
                 entry.expected_crc32 = ch.file_crc32;
@@ -919,11 +953,26 @@ impl DirectUnpacker {
                 entry.unp_unknown = false;
             }
 
-            if is_stored {
+            let entry_is_stored =
+                (entry.is_rar5 && entry.method == 0) || (!entry.is_rar5 && entry.method == 0x30);
+            if entry_is_stored {
                 let mut vf = File::open(&ch.volume_path)?;
                 vf.seek(SeekFrom::Start(ch.data_offset))?;
                 let mut remaining = ch.pack_size;
-                let out_w = entry.out_file.as_mut().unwrap();
+                let Some(out_w) = entry.out_file.as_mut() else {
+                    let written = entry.written;
+                    let expected = entry.unpacked_size;
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        Some(&entry_key),
+                        written,
+                        expected,
+                        "Missing output handle for stored entry in Direct Unpack stream",
+                        None,
+                    );
+                    return Ok(false);
+                };
                 while remaining > 0 {
                     let to_read = (read_buf.len() as u64).min(remaining) as usize;
                     let n = vf.read(&mut read_buf[..to_read])?;
@@ -978,8 +1027,22 @@ impl DirectUnpacker {
                 let written_at_err;
                 let expected_at_err;
                 {
-                    let dec = entry.rar5_stream.as_mut().unwrap();
-                    let out_w = entry.out_file.as_mut().unwrap();
+                    let (Some(dec), Some(out_w)) =
+                        (entry.rar5_stream.as_mut(), entry.out_file.as_mut())
+                    else {
+                        let written = entry.written;
+                        let expected = entry.unpacked_size;
+                        self.abort_with_context(
+                            vol_index,
+                            &vol_name,
+                            Some(&entry_key),
+                            written,
+                            expected,
+                            "Missing RAR5 stream or output handle in Direct Unpack stream",
+                            None,
+                        );
+                        return Ok(false);
+                    };
                     while remaining > 0 {
                         let to_read = (read_buf.len() as u64).min(remaining) as usize;
                         let n = vf.read(&mut read_buf[..to_read])?;
@@ -1059,9 +1122,22 @@ impl DirectUnpacker {
                 self.expecting_more_volumes = true;
             } else {
                 self.expecting_more_volumes = !self.open_splits.is_empty();
-                let mut fin = self.active_files.remove(&entry_key).unwrap();
+                let Some(mut fin) = self.active_files.remove(&entry_key) else {
+                    self.abort_with_context(
+                        vol_index,
+                        &vol_name,
+                        Some(&entry_key),
+                        0,
+                        ch.unpacked_size,
+                        "Missing finalized entry in Direct Unpack stream",
+                        None,
+                    );
+                    return Ok(false);
+                };
+                let fin_is_stored =
+                    (fin.is_rar5 && fin.method == 0) || (!fin.is_rar5 && fin.method == 0x30);
                 let completed_bytes;
-                if is_stored {
+                if fin_is_stored {
                     if let Some(mut w) = fin.out_file.take() {
                         w.flush()?;
                     }
