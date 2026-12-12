@@ -3,6 +3,14 @@ mod url_fetch;
 
 use super::*;
 
+struct WatchContainerIngestOutcome {
+    enqueued_ids: Vec<String>,
+    completed_entry_indices: HashSet<usize>,
+    transient_errors: Vec<(String, NzbError)>,
+    permanent_errors: Vec<(String, String)>,
+    last_rejection: Option<String>,
+}
+
 impl NzbEngine {
     /// Add one or more NZBs from raw bytes (raw `.nzb` or compressed container `.gz/.bz2/.zip/.rar/.7z`).
     pub async fn add_nzb_bytes(
@@ -38,6 +46,92 @@ impl NzbEngine {
             );
         }
         self.ingest_extracted_nzb_entries(entries, opts).await
+    }
+
+    /// Watch-folder variant of [`Self::add_nzb_bytes`] that tracks per-entry outcomes so partial
+    /// transient failures inside multi-NZB containers retain the container and skip already-handled
+    /// entries on retry instead of deleting the container or duplicating sibling jobs.
+    async fn add_nzb_bytes_for_watch(
+        &self,
+        filename: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+        skip_entry_indices: &HashSet<usize>,
+    ) -> Result<WatchContainerIngestOutcome> {
+        let raw_len = raw.len();
+        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
+            tracing::warn!(
+                component = "ingest",
+                filename = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                error = %sanitize_log_filename(&e.to_string()),
+                "Failed extracting NZB from input/container"
+            );
+        })?;
+        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
+            let extracted_names: Vec<String> = entries
+                .iter()
+                .take(20)
+                .map(|e| sanitize_log_filename(&e.name))
+                .collect();
+            tracing::debug!(
+                component = "ingest",
+                container = %sanitize_log_filename(filename),
+                raw_bytes = raw_len,
+                extracted_count = entries.len(),
+                extracted_names = ?extracted_names,
+                "Extracted NZB entries from container"
+            );
+        }
+
+        let mut outcome = WatchContainerIngestOutcome {
+            enqueued_ids: Vec::new(),
+            completed_entry_indices: skip_entry_indices.clone(),
+            transient_errors: Vec::new(),
+            permanent_errors: Vec::new(),
+            last_rejection: None,
+        };
+
+        for (entry_idx, entry) in entries.into_iter().enumerate() {
+            if skip_entry_indices.contains(&entry_idx) {
+                continue;
+            }
+            let mut single_opts = opts.clone();
+            if single_opts.original_filename.is_none() {
+                single_opts.original_filename = Some(entry.name.clone());
+            }
+            match self
+                .ingest_single_nzb(&entry.name, &entry.bytes, single_opts)
+                .await
+            {
+                Ok(out) => {
+                    outcome.enqueued_ids.extend(out.nzo_ids);
+                    outcome.completed_entry_indices.insert(entry_idx);
+                    if let Some(rej) = out.rejected_reason {
+                        outcome.last_rejection = Some(rej);
+                    }
+                }
+                Err(e) => {
+                    let safe_entry = sanitize_log_filename(&entry.name);
+                    let safe_err = sanitize_log_filename(&e.to_string());
+                    tracing::warn!(
+                        component = "ingest",
+                        entry = %safe_entry,
+                        error = %safe_err,
+                        "Failed ingesting NZB entry from watch container"
+                    );
+                    if sources::is_permanent_watch_ingest_error(&e) {
+                        outcome.completed_entry_indices.insert(entry_idx);
+                        outcome.permanent_errors.push((entry.name, e.to_string()));
+                    } else {
+                        outcome.transient_errors.push((entry.name, e));
+                    }
+                }
+            }
+        }
+
+        Ok(outcome)
     }
 
     /// Owned variant of [`Self::add_nzb_bytes`] avoiding an extra full-buffer copy on plain `.nzb` uploads.

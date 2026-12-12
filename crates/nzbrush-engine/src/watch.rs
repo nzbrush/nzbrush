@@ -13,6 +13,24 @@ pub struct WatchCandidate {
     pub subdir_category: Option<String>,
 }
 
+/// Claimed watch file that encountered a transient failure and could not be restored to its
+/// original path (for example because a newer external file already replaced `original_path`).
+#[derive(Debug, Clone)]
+pub struct WatchClaimedRetry {
+    pub claim_path: PathBuf,
+    pub original_path: PathBuf,
+    pub filename: String,
+    pub subdir_category: Option<String>,
+}
+
+/// Progress saved across retries when a multi-NZB container partially succeeds before hitting a
+/// transient error on a sibling entry.
+#[derive(Debug, Clone, Default)]
+pub struct PartialContainerProgress {
+    pub completed_indices: HashSet<usize>,
+    pub had_enqueued: bool,
+}
+
 /// Summary of one watch-directory scan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WatchScanReport {
@@ -22,12 +40,17 @@ pub struct WatchScanReport {
     pub removed_files: Vec<PathBuf>,
 }
 
+type WatchFileSig = (u64, Option<SystemTime>);
+
 /// Watch-folder state tracking file size/mtime stability across scans to skip half-written files.
 #[derive(Default)]
 pub struct WatchScanner {
-    seen_sizes: Mutex<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
-    dispatched_meta: Mutex<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
-    rejected_files: Mutex<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
+    seen_sizes: Mutex<HashMap<PathBuf, WatchFileSig>>,
+    dispatched_meta: Mutex<HashMap<PathBuf, WatchFileSig>>,
+    rejected_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
+    ingested_files: Mutex<HashMap<PathBuf, WatchFileSig>>,
+    partial_containers: Mutex<HashMap<PathBuf, (WatchFileSig, PartialContainerProgress)>>,
+    claimed_retries: Mutex<Vec<WatchClaimedRetry>>,
 }
 
 impl WatchScanner {
@@ -51,12 +74,106 @@ impl WatchScanner {
         if let Some(sig) = meta_sig {
             self.rejected_files.lock().insert(path.to_path_buf(), sig);
         }
+        self.ingested_files.lock().remove(path);
+        self.partial_containers.lock().remove(path);
     }
 
-    /// Clear temporary tracking for an accepted/removed candidate.
+    /// Cache `(path, len, mtime)` for a successfully ingested watch file that could not be removed
+    /// (e.g. read-only watch directory) so subsequent scans skip it until modified or replaced.
+    pub fn record_ingested(&self, path: &Path, meta_sig: Option<(u64, Option<SystemTime>)>) {
+        let dispatched = self.dispatched_meta.lock().remove(path);
+        let sig = meta_sig.or(dispatched).or_else(|| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        });
+        if let Some(sig) = sig {
+            self.ingested_files.lock().insert(path.to_path_buf(), sig);
+        }
+        self.rejected_files.lock().remove(path);
+        self.partial_containers.lock().remove(path);
+    }
+
+    /// Clear temporary tracking for an accepted/removed or transiently retried candidate.
     pub fn clear_candidate(&self, path: &Path) {
         self.dispatched_meta.lock().remove(path);
         self.rejected_files.lock().remove(path);
+        self.ingested_files.lock().remove(path);
+        self.partial_containers.lock().remove(path);
+    }
+
+    /// Retrieve saved partial progress for a container file if its `(len, mtime)` still matches.
+    pub fn get_partial_container_progress(
+        &self,
+        path: &Path,
+        meta_sig: Option<(u64, Option<SystemTime>)>,
+    ) -> PartialContainerProgress {
+        let mut map = self.partial_containers.lock();
+        let Some((saved_sig, progress)) = map.get(path) else {
+            return PartialContainerProgress::default();
+        };
+        if let Some(sig) = meta_sig {
+            if *saved_sig != sig {
+                map.remove(path);
+                return PartialContainerProgress::default();
+            }
+        }
+        progress.clone()
+    }
+
+    /// Record completed entry indices for a multi-NZB container that hit a partial transient error.
+    pub fn record_partial_container_progress(
+        &self,
+        path: &Path,
+        meta_sig: Option<(u64, Option<SystemTime>)>,
+        completed_indices: HashSet<usize>,
+        had_enqueued: bool,
+    ) {
+        if completed_indices.is_empty() && !had_enqueued {
+            return;
+        }
+        let sig = meta_sig.or_else(|| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        });
+        if let Some(sig) = sig {
+            let mut map = self.partial_containers.lock();
+            match map.get_mut(path) {
+                Some((saved_sig, progress)) if *saved_sig == sig => {
+                    progress.completed_indices.extend(completed_indices);
+                    progress.had_enqueued |= had_enqueued;
+                }
+                _ => {
+                    map.insert(
+                        path.to_path_buf(),
+                        (
+                            sig,
+                            PartialContainerProgress {
+                                completed_indices,
+                                had_enqueued,
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Clear any partial container retry progress recorded for `path`.
+    pub fn clear_partial_container_progress(&self, path: &Path) {
+        self.partial_containers.lock().remove(path);
+    }
+
+    /// Retain a claimed file for retry on the next watch scan without clobbering a newer file
+    /// that already replaced `original_path`.
+    pub fn record_claimed_retry(&self, retry: WatchClaimedRetry) {
+        self.claimed_retries.lock().push(retry);
+    }
+
+    /// Drain pending claimed retries for the current watch scan.
+    pub fn take_claimed_retries(&self) -> Vec<WatchClaimedRetry> {
+        std::mem::take(&mut *self.claimed_retries.lock())
     }
 
     /// Discover ready files in `watch_dir` and immediate category subdirectories.
@@ -72,6 +189,9 @@ impl WatchScanner {
             self.seen_sizes.lock().clear();
             self.dispatched_meta.lock().clear();
             self.rejected_files.lock().clear();
+            self.ingested_files.lock().clear();
+            self.partial_containers.lock().clear();
+            self.claimed_retries.lock().clear();
             return Ok((ready, in_progress));
         }
 
@@ -136,9 +256,13 @@ impl WatchScanner {
         let present_paths: HashSet<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
         let mut seen = self.seen_sizes.lock();
         let mut rejected = self.rejected_files.lock();
+        let mut ingested = self.ingested_files.lock();
+        let mut partial = self.partial_containers.lock();
         let mut dispatched = self.dispatched_meta.lock();
         seen.retain(|p, _| present_paths.contains(p));
         rejected.retain(|p, _| present_paths.contains(p));
+        ingested.retain(|p, _| present_paths.contains(p));
+        partial.retain(|p, _| present_paths.contains(p));
         dispatched.retain(|p, _| present_paths.contains(p));
 
         for (path, subdir_category) in raw_files {
@@ -147,6 +271,10 @@ impl WatchScanner {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let lower = fname.to_ascii_lowercase();
+            // Internal atomic claim files are managed directly by `scan_watch_dir`.
+            if fname.starts_with(".nzbrush_claim_") {
+                continue;
+            }
             // Skip dotfiles, temp/in-progress writes, and ignored .nfo files
             if fname.starts_with('.')
                 || lower.ends_with(".part")
@@ -180,6 +308,19 @@ impl WatchScanner {
                     continue;
                 }
                 rejected.remove(&path);
+            }
+
+            if let Some(&(ing_len, ing_mtime)) = ingested.get(&path) {
+                if ing_len == len && ing_mtime == mtime {
+                    continue;
+                }
+                ingested.remove(&path);
+            }
+
+            if let Some(&((part_len, part_mtime), _)) = partial.get(&path) {
+                if part_len != len || part_mtime != mtime {
+                    partial.remove(&path);
+                }
             }
 
             if require_two_pass_stability {

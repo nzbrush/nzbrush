@@ -1398,3 +1398,471 @@ async fn add_nzb_url_redacts_secrets_from_persisted_job_source_origin() {
 
     srv.abort();
 }
+
+fn make_watch_test_nzb(title: &str, seg_id: &str) -> Vec<u8> {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+           <head><meta type=\"title\">{title}</meta></head>\n\
+           <file poster=\"p@test\" date=\"1700000000\" subject='\"{title}.bin\" yEnc (1/1)'>\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"512\" number=\"1\">{seg_id}@watch.test</segment></segments>\n\
+           </file>\n\
+         </nzb>"
+    )
+    .into_bytes()
+}
+
+fn build_stored_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip_bytes = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32fast::hash(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        let local_offset = zip_bytes.len() as u32;
+
+        // Local file header (stored / method 0)
+        zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&crc.to_le_bytes());
+        zip_bytes.extend_from_slice(&size.to_le_bytes());
+        zip_bytes.extend_from_slice(&size.to_le_bytes());
+        zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(name_bytes);
+        zip_bytes.extend_from_slice(data);
+
+        // Central directory header
+        central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = zip_bytes.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    let count = entries.len() as u16;
+    zip_bytes.extend_from_slice(&central_dir);
+
+    // End of central directory
+    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&count.to_le_bytes());
+    zip_bytes.extend_from_slice(&count.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes
+}
+
+#[cfg(unix)]
+struct RestoreDirMode(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_readonly_dir_ingests_file_once_without_duplicates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch_ro");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    let nzb_path = watch_dir.join("readonly.nzb");
+    std::fs::write(&nzb_path, make_watch_test_nzb("ReadOnlyJob", "ro-seg-1")).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.watch_dir = Some(watch_dir.clone());
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _guard = RestoreDirMode(watch_dir.clone());
+
+    let mut total_enqueued = 0usize;
+    let mut scan_reports = Vec::new();
+    for _ in 0..5 {
+        let rep = engine.scan_watch_dir(true).await.unwrap();
+        total_enqueued += rep.enqueued_jobs.len();
+        scan_reports.push(rep);
+    }
+
+    assert_eq!(
+        total_enqueued, 1,
+        "read-only watch file must be enqueued exactly once across 5 scans: {scan_reports:?}"
+    );
+    assert_eq!(scan_reports[0].skipped_in_progress, vec![nzb_path.clone()]);
+    assert_eq!(scan_reports[1].enqueued_jobs.len(), 1);
+    assert!(scan_reports[1].removed_files.is_empty());
+    for (idx, rep) in scan_reports.iter().enumerate().skip(2) {
+        assert!(
+            rep.enqueued_jobs.is_empty()
+                && rep.skipped_in_progress.is_empty()
+                && rep.failed_files.is_empty(),
+            "scan {} must skip already-ingested unremovable file: {rep:?}",
+            idx + 1
+        );
+    }
+    assert_eq!(engine.store.list_active_jobs().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_atomic_claim_preserves_same_name_replacement_during_pre_script() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch");
+    let script_dir = tmp.path().join("scripts");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&script_dir).unwrap();
+
+    let staged_b = tmp.path().join("staged_job_b.nzb");
+    let flag_file = tmp.path().join("replaced_once.flag");
+    std::fs::write(&staged_b, make_watch_test_nzb("JobB", "replace-seg-b")).unwrap();
+
+    let script_path = script_dir.join("replace_watch.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         if [ ! -f \"{flag}\" ]; then\n\
+           touch \"{flag}\"\n\
+           cp \"{staged}\" \"{watch}/.incoming_b.tmp\"\n\
+           mv \"{watch}/.incoming_b.tmp\" \"{watch}/download.nzb\"\n\
+         fi\n\
+         echo 1\n",
+        flag = flag_file.display(),
+        staged = staged_b.display(),
+        watch = watch_dir.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.script_dir = Some(script_dir);
+    cfg.pre_script = Some("replace_watch.sh".into());
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzb_path = watch_dir.join("download.nzb");
+    std::fs::write(&nzb_path, make_watch_test_nzb("JobA", "replace-seg-a")).unwrap();
+
+    let scan1 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![nzb_path.clone()]);
+
+    let scan2 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan2.enqueued_jobs.len(), 1, "scan2 report: {scan2:?}");
+    assert!(
+        nzb_path.exists(),
+        "concurrently replaced download.nzb (JobB) must NOT be deleted when JobA completes"
+    );
+
+    let scan3 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan3.skipped_in_progress, vec![nzb_path.clone()]);
+
+    let scan4 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4 report: {scan4:?}");
+    assert!(!nzb_path.exists(), "JobB file should be removed after ingest");
+
+    let mut names: Vec<String> = engine
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["JobA".to_string(), "JobB".to_string()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_retains_multi_nzb_container_on_partial_transient_failure_and_retries_only_failed(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let watch_dir = tmp.path().join("watch");
+    let script_dir = tmp.path().join("scripts");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::create_dir_all(&script_dir).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    let download_dir = cfg.download_dir.clone();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let _dl_guard = RestoreDirMode(download_dir.clone());
+
+    let seen_first = tmp.path().join("seen_first.flag");
+    let locked_once = tmp.path().join("locked_once.flag");
+    let script_path = script_dir.join("flip_dl_ro.sh");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         if [ ! -f \"{first}\" ]; then\n\
+           touch \"{first}\"\n\
+         elif [ ! -f \"{locked}\" ]; then\n\
+           touch \"{locked}\"\n\
+           chmod 0555 \"{dl}\"\n\
+         fi\n\
+         echo 1\n",
+        first = seen_first.display(),
+        locked = locked_once.display(),
+        dl = download_dir.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cfg.watch_dir = Some(watch_dir.clone());
+    cfg.script_dir = Some(script_dir);
+    cfg.pre_script = Some("flip_dl_ro.sh".into());
+    let engine = NzbEngine::new(cfg).unwrap();
+
+    let nzb_a = make_watch_test_nzb("BatchAlpha", "batch-seg-a");
+    let nzb_b = make_watch_test_nzb("BatchBeta", "batch-seg-b");
+    let zip_bytes = build_stored_zip_bytes(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]);
+    let batch_zip = watch_dir.join("batch.zip");
+    std::fs::write(&batch_zip, zip_bytes).unwrap();
+
+    let scan1 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan1.skipped_in_progress, vec![batch_zip.clone()]);
+
+    let scan2 = engine.scan_watch_dir(true).await.unwrap();
+    // Restore write permission immediately before asserting so subsequent scans and cleanup work.
+    std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        scan2.enqueued_jobs.len(),
+        1,
+        "a.nzb should enqueue before b.nzb fails transiently: {scan2:?}"
+    );
+    assert_eq!(scan2.failed_files.len(), 1, "scan2 report: {scan2:?}");
+    assert!(
+        scan2.removed_files.is_empty(),
+        "batch.zip must NOT be removed when b.nzb hit a transient error: {scan2:?}"
+    );
+    assert!(
+        batch_zip.exists(),
+        "batch.zip must remain on disk for retry after partial transient failure"
+    );
+
+    // After transient condition clears, two-pass retry ingests only b.nzb and removes batch.zip.
+    let scan3 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan3.skipped_in_progress, vec![batch_zip.clone()]);
+
+    let scan4 = engine.scan_watch_dir(true).await.unwrap();
+    assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4 report: {scan4:?}");
+    assert!(scan4.failed_files.is_empty(), "scan4 report: {scan4:?}");
+    assert_eq!(scan4.removed_files, vec![batch_zip.clone()]);
+    assert!(!batch_zip.exists(), "batch.zip must be removed once complete");
+
+    let mut names: Vec<String> = engine
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["BatchAlpha".to_string(), "BatchBeta".to_string()],
+        "a.nzb must not be duplicated when retrying b.nzb"
+    );
+}
+
+#[tokio::test]
+async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_seeds() {
+    use nzbrush_core::config::{RssFilterAction, RssFilterRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let empty_feed_state = Arc::new(parking_lot::Mutex::new((
+        200u16,
+        r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>"#.to_string(),
+    )));
+    let failed_feed_state = Arc::new(parking_lot::Mutex::new((
+        500u16,
+        "Internal Server Error".to_string(),
+    )));
+
+    let empty_srv = Arc::clone(&empty_feed_state);
+    let failed_srv = Arc::clone(&failed_feed_state);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let empty_srv = Arc::clone(&empty_srv);
+            let failed_srv = Arc::clone(&failed_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/empty.xml" => {
+                        let (st, xml) = empty_srv.lock().clone();
+                        (st, "application/rss+xml", xml.into_bytes())
+                    }
+                    "/failed.xml" => {
+                        let (st, xml) = failed_srv.lock().clone();
+                        (st, "application/rss+xml", xml.into_bytes())
+                    }
+                    p if p.starts_with("/nzb/") => {
+                        let id = p.trim_start_matches("/nzb/").trim_end_matches(".nzb");
+                        (200, "application/x-nzb", make_watch_test_nzb(id, id))
+                    }
+                    _ => (404, "text/plain", b"not found".to_vec()),
+                };
+                let status_text = match status {
+                    200 => "200 OK",
+                    500 => "500 Internal Server Error",
+                    _ => "404 Not Found",
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    let make_rss_xml = |items: &[(&str, &str)]| {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed</title>"#,
+        );
+        for (guid, title) in items {
+            xml.push_str(&format!(
+                "<item><title>{title}</title><guid>{guid}</guid><link>http://127.0.0.1:{port}/nzb/{guid}.nzb</link></item>"
+            ));
+        }
+        xml.push_str("</channel></rss>");
+        xml
+    };
+
+    let accept_all = vec![RssFilterRule {
+        action: RssFilterAction::Accept,
+        pattern: "*".into(),
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        enabled: true,
+    }];
+
+    // Case 1: valid empty first poll marks the feed initialized so Poll 2 enqueues E01 immediately.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data1"));
+    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+    cfg.rss_feeds = vec![RssFeedConfig {
+        name: "empty_first".into(),
+        uri: format!("http://127.0.0.1:{port}/empty.xml"),
+        uris: vec![],
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: accept_all.clone(),
+        is_cart: false,
+        allow_duplicates: false,
+    }];
+    let engine1 = NzbEngine::new(cfg).unwrap();
+
+    let p1 = engine1.poll_rss(false).await.unwrap();
+    assert!(p1.items_enqueued.is_empty() && p1.feeds_failed.is_empty());
+
+    *empty_feed_state.lock() = (200, make_rss_xml(&[("e01", "Episode E01")]));
+    let p2 = engine1.poll_rss(false).await.unwrap();
+    assert_eq!(
+        p2.items_enqueued.len(),
+        1,
+        "E01 on poll 2 after empty first poll must be enqueued, not skipped as seen: {p2:?}"
+    );
+    assert_eq!(p2.items_enqueued[0].1, "Episode E01");
+
+    let p3 = engine1.poll_rss(false).await.unwrap();
+    assert!(p3.items_enqueued.is_empty(), "E01 must not re-enqueue on poll 3: {p3:?}");
+
+    *empty_feed_state.lock() = (
+        200,
+        make_rss_xml(&[("e01", "Episode E01"), ("e02", "Episode E02")]),
+    );
+    let p4 = engine1.poll_rss(false).await.unwrap();
+    assert_eq!(p4.items_enqueued.len(), 1, "E02 must enqueue on poll 4: {p4:?}");
+    assert_eq!(p4.items_enqueued[0].1, "Episode E02");
+
+    // Case 2: HTTP 500 on first poll must NOT mark feed initialized; Poll 2 still safely seeds E00.
+    let mut cfg2 = Config::with_base_dir(tmp.path().join("data2"));
+    cfg2.proxy.no_proxy = vec!["127.0.0.1".into()];
+    cfg2.rss_feeds = vec![RssFeedConfig {
+        name: "failed_first".into(),
+        uri: format!("http://127.0.0.1:{port}/failed.xml"),
+        uris: vec![],
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: accept_all,
+        is_cart: false,
+        allow_duplicates: false,
+    }];
+    let engine2 = NzbEngine::new(cfg2).unwrap();
+
+    let f1 = engine2.poll_rss(false).await.unwrap();
+    assert_eq!(f1.feeds_failed.len(), 1, "poll 1 should fail with HTTP 500: {f1:?}");
+    assert!(f1.items_enqueued.is_empty());
+
+    *failed_feed_state.lock() = (200, make_rss_xml(&[("f00", "Backlog E00")]));
+    let f2 = engine2.poll_rss(false).await.unwrap();
+    assert!(
+        f2.items_enqueued.is_empty() && f2.feeds_failed.is_empty(),
+        "poll 2 after failed poll 1 must still seed E00 as seen without downloading: {f2:?}"
+    );
+
+    *failed_feed_state.lock() = (
+        200,
+        make_rss_xml(&[("f00", "Backlog E00"), ("f01", "New E01")]),
+    );
+    let f3 = engine2.poll_rss(false).await.unwrap();
+    assert_eq!(f3.items_enqueued.len(), 1, "poll 3 must enqueue New E01: {f3:?}");
+    assert_eq!(f3.items_enqueued[0].1, "New E01");
+
+    srv.abort();
+}
