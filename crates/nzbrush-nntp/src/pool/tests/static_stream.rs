@@ -3,112 +3,20 @@ use super::*;
 #[tokio::test]
 async fn test_static_stream_transient_disconnect_after_provider_death_fails_over_cleanly() {
     let total_items = 8usize;
-    let mut bodies = HashMap::new();
-    for i in 0..total_items {
-        bodies.insert(
-            format!("<static-trans-dead-{i}@test>"),
-            format!("backup-static-trans-dead-{i}\r\n").into_bytes(),
-        );
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        total_items,
+        |i| format!("<static-trans-dead-{i}@test>"),
+        |i| format!("backup-static-trans-dead-{i}\r\n"),
+    );
 
-    // prio0 (2 conns, auth enabled):
-    // - Conn #0 authenticates, receives BODY (holding `local_in_flight`), waits until Conn #1
-    //   kills prio0 via `502 Authentication failed`, then abruptly disconnects mid-body (transient
-    //   reconnectable error) while `st.alive_providers[0]` is already `false`.
-    // - Conn #1 waits until Conn #0 has an in-flight BODY, then rejects auth with 502.
-    let listener0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port0 = listener0.local_addr().unwrap().port();
-    let conn_seq = Arc::new(AtomicUsize::new(0));
-    let body_arrived = Arc::new(Notify::new());
-    let body_arrived_flag = Arc::new(AtomicBool::new(false));
-    let auth_failed = Arc::new(Notify::new());
-    let auth_failed_flag = Arc::new(AtomicBool::new(false));
-
-    let srv0 = tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener0.accept().await else {
-                break;
-            };
-            let _ = socket.set_nodelay(true);
-            let idx = conn_seq.fetch_add(1, Ordering::SeqCst);
-            let body_arrived = Arc::clone(&body_arrived);
-            let body_arrived_flag = Arc::clone(&body_arrived_flag);
-            let auth_failed = Arc::clone(&auth_failed);
-            let auth_failed_flag = Arc::clone(&auth_failed_flag);
-            tokio::spawn(async move {
-                let (r, mut w) = socket.into_split();
-                if w.write_all(b"200 Mock prio0 ready\r\n").await.is_err() {
-                    return;
-                }
-                let _ = w.flush().await;
-                let mut br = BufReader::new(r);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match br.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("AUTHINFO USER ") {
-                        let _ = w.write_all(b"381 Password required\r\n").await;
-                        let _ = w.flush().await;
-                    } else if trimmed.starts_with("AUTHINFO PASS ") {
-                        if idx == 0 {
-                            let _ = w.write_all(b"281 Ok\r\n").await;
-                            let _ = w.flush().await;
-                        } else if idx == 1 {
-                            loop {
-                                let notified = body_arrived.notified();
-                                tokio::pin!(notified);
-                                notified.as_mut().enable();
-                                if body_arrived_flag.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                notified.await;
-                            }
-                            let _ = w.write_all(b"502 Authentication failed\r\n").await;
-                            let _ = w.flush().await;
-                            auth_failed_flag.store(true, Ordering::Release);
-                            auth_failed.notify_waiters();
-                            break;
-                        } else {
-                            let _ = w.write_all(b"502 Authentication failed\r\n").await;
-                            let _ = w.flush().await;
-                            break;
-                        }
-                    } else if trimmed.starts_with("BODY ") {
-                        body_arrived_flag.store(true, Ordering::Release);
-                        body_arrived.notify_waiters();
-                        loop {
-                            let notified = auth_failed.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
-                            if auth_failed_flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            notified.await;
-                        }
-                        // Allow Worker #1 to mark `alive_providers[0] = false` and sweep
-                        // `st.queue`, then abruptly drop Conn #0 mid-body.
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        break;
-                    }
-                }
-            });
-        }
-    });
-
-    let st_backup = MockServerState::new(bodies.clone());
-    let (port_backup, srv_backup) = spawn_mock_nntp(st_backup).await;
-
-    let mut cfg_prio0 = make_server_cfg("prio0", port0, 0, 2, 2);
-    cfg_prio0.username = "u".into();
-    cfg_prio0.password = "p".into();
-    let cfg_backup = make_server_cfg("backup", port_backup, 1, 2, 4);
+    let (port0, _srv0) = spawn_auth_kill_then_mid_body_drop_mock().await;
+    let (port_backup, _srv_backup) = spawn_mock_nntp(MockServerState::new(bodies.clone())).await;
 
     let pool = Arc::new(ProviderPool::new(
-        vec![cfg_prio0, cfg_backup],
+        vec![
+            make_auth_server_cfg("prio0", port0, 0, 2, 2, "u", "p"),
+            make_server_cfg("backup", port_backup, 1, 2, 4),
+        ],
         ProxyConfig::default(),
         4,
         3,
@@ -116,57 +24,35 @@ async fn test_static_stream_transient_disconnect_after_provider_death_fails_over
         &[],
     ));
 
-    let items: Vec<FetchWorkItem> = (0..total_items)
-        .map(|i| FetchWorkItem {
-            id: i,
-            message_id: format!("<static-trans-dead-{i}@test>"),
-            expected_bytes: 0,
-        })
-        .collect();
-    let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    let stream_task = tokio::spawn(async move {
-        pool.fetch_stream(items, FetchStreamOptions::default(), res_tx, cancel)
-            .await
-    });
+    let (results, summary) = collect_static_stream(
+        &pool,
+        make_work_items(&ids, 0),
+        FetchStreamOptions::default(),
+    )
+    .await;
 
     let mut got = HashMap::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(res) = res_rx.recv().await {
-            assert_eq!(res.provider_id, "backup");
-            assert_eq!(
-                res.outcome.as_ref().expect("backup delivery must succeed"),
-                &bodies[&res.message_id]
-            );
-            got.insert(res.id, res);
-        }
-    })
-    .await
-    .expect("fetch_stream must deliver all articles promptly via backup");
-
+    for res in results {
+        assert_eq!(res.provider_id, "backup");
+        assert_eq!(
+            res.outcome.as_ref().expect("backup delivery must succeed"),
+            &bodies[&res.message_id]
+        );
+        got.insert(res.id, res);
+    }
     assert_eq!(
         got.len(),
         total_items,
         "fetch_stream must not silently drop articles on transient disconnect after provider death"
     );
-
-    let summary = tokio::time::timeout(Duration::from_secs(5), stream_task)
-        .await
-        .expect("fetch_stream task must finish promptly")
-        .unwrap();
     assert!(summary.cancelled_items.is_empty());
     assert!(summary.auth_failure.is_none());
     assert!(summary.temporary_unavailable.is_none());
-
-    srv0.abort();
-    srv_backup.abort();
 }
 
 #[tokio::test]
 async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
-    use super::super::dynamic_stream::{DynamicGroupState, NextDynamicGroup};
-    use std::collections::VecDeque;
+    use super::super::dynamic_stream::NextDynamicGroup;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("prov_a", 1, 0, 2, 2)],
@@ -179,26 +65,10 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     let prov_a = pool.providers.lock()[0].clone();
 
     let make_group = |live_workers: usize, in_flight_total: usize| {
-        Arc::new(Mutex::new(DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total,
-            input_closed: true,
-            provider_names: vec!["prov_a".to_string()],
-            alive_providers: vec![true],
-            live_workers_by_provider: vec![live_workers],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: None,
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        }))
+        let mut st = make_test_group_state(&["prov_a"], &[true], &[live_workers]);
+        st.in_flight_total = in_flight_total;
+        st.input_closed = true;
+        Arc::new(Mutex::new(st))
     };
 
     // Subcase A: last live worker exits with empty queue and in_flight_total == 0 -> provider
@@ -324,9 +194,7 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
 #[tokio::test]
 async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_preserves_limit() {
     use super::super::dynamic_error::DynamicWorkerCtx;
-    use super::super::dynamic_stream::{
-        DynamicGroupState, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
-    };
+    use super::super::dynamic_stream::{NextDynamicGroup, TerminalErrorEntry};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -348,8 +216,6 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         .expect("prov_a must exist")
         .clone();
 
-    // Mark an active sibling connection so `prov_a.has_active_or_connecting() == true`
-    // (ensures dead-provider branch runs before excess-worker park branch).
     prov_a.on_connect_success();
     assert!(prov_a.has_active_or_connecting());
 
@@ -366,73 +232,25 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
     };
 
     let make_downstream = || {
-        let backup = Arc::new(Mutex::new(DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total: 0,
-            input_closed: false,
-            provider_names: vec!["backup".to_string()],
-            alive_providers: vec![true],
-            live_workers_by_provider: vec![1],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: None,
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        }));
-        let notify = Arc::new(Notify::new());
-        let groups: Vec<NextDynamicGroup> = vec![(Arc::clone(&backup), notify, 1usize)];
+        let backup = Arc::new(Mutex::new(make_test_group_state(
+            &["backup"],
+            &[true],
+            &[1],
+        )));
+        let groups: Vec<NextDynamicGroup> =
+            vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1usize)];
         (backup, groups)
     };
 
     {
-        let shared = Mutex::new(DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total: 1,
-            input_closed: false,
-            provider_names: vec!["prov_a".to_string()],
-            alive_providers: vec![false],
-            live_workers_by_provider: vec![2],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: Some(group_tu.clone()),
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        });
+        let mut st = make_test_group_state(&["prov_a"], &[false], &[2]);
+        st.in_flight_total = 1;
+        st.group_limit_hit = Some(group_tu.clone());
+        let shared = Mutex::new(st);
         let (backup, downstream_groups) = make_downstream();
 
-        let item = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 11,
-                message_id: "<s3-s4-dead-limit@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![1],
-            done_providers: vec![false],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
+        let mut item = make_test_queued_item(11, "<s3-s4-dead-limit@test>", 1);
+        item.attempts_by_provider = vec![1];
 
         let mut local_in_flight = VecDeque::new();
         let mut to_send = Vec::new();
@@ -487,66 +305,18 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
     // Also verify the alive-provider excess-worker park branch routes already-done items via
     // `requeue_or_route_dynamic_item` (rather than blindly pushing back onto `st.queue`).
     {
-        let shared = Mutex::new(DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total: 2,
-            input_closed: false,
-            provider_names: vec!["prov_a".to_string()],
-            alive_providers: vec![true],
-            live_workers_by_provider: vec![2],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: Some(group_tu),
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        });
+        let mut st = make_test_group_state(&["prov_a"], &[true], &[2]);
+        st.in_flight_total = 2;
+        st.group_limit_hit = Some(group_tu);
+        let shared = Mutex::new(st);
         let (backup, downstream_groups) = make_downstream();
 
-        let head_item = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 12,
-                message_id: "<s4-excess-head@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![1],
-            done_providers: vec![true],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
-        let collateral_item = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 13,
-                message_id: "<s4-excess-collateral@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![1],
-            done_providers: vec![true],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
+        let mut head_item = make_test_queued_item(12, "<s4-excess-head@test>", 1);
+        head_item.attempts_by_provider = vec![1];
+        head_item.done_providers = vec![true];
+        let mut collateral_item = make_test_queued_item(13, "<s4-excess-collateral@test>", 1);
+        collateral_item.attempts_by_provider = vec![1];
+        collateral_item.done_providers = vec![true];
 
         let mut local_in_flight = VecDeque::from([collateral_item]);
         let mut to_send = Vec::new();
@@ -596,10 +366,8 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
 #[test]
 fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead() {
     use super::super::dynamic_stream::{
-        requeue_or_route_dynamic_item, DynamicGroupState, DynamicQueuedItem, NextDynamicGroup,
-        TerminalErrorEntry,
+        requeue_or_route_dynamic_item, NextDynamicGroup, TerminalErrorEntry,
     };
-    use std::collections::VecDeque;
 
     let group_tu = TemporaryProviderUnavailable {
         server_name: "prov_a".to_string(),
@@ -614,72 +382,21 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
     };
 
     let make_backup = || {
-        let backup = Arc::new(Mutex::new(DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total: 0,
-            input_closed: false,
-            provider_names: vec!["backup".to_string()],
-            alive_providers: vec![true],
-            live_workers_by_provider: vec![1],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: None,
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        }));
+        let backup = Arc::new(Mutex::new(make_test_group_state(
+            &["backup"],
+            &[true],
+            &[1],
+        )));
         let groups: Vec<NextDynamicGroup> = vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
         (backup, groups)
     };
 
     // Dead provider: item must route to downstream backup and inherit `group_limit_hit`.
     {
-        let mut st = DynamicGroupState {
-            queue: VecDeque::new(),
-            in_flight_total: 0,
-            input_closed: false,
-            provider_names: vec!["prov_a".to_string()],
-            alive_providers: vec![false],
-            live_workers_by_provider: vec![0],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: Some(group_tu),
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        };
+        let mut st = make_test_group_state(&["prov_a"], &[false], &[0]);
+        st.group_limit_hit = Some(group_tu);
         let (backup, downstream_groups) = make_backup();
-        let item = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 21,
-                message_id: "<s5-dead-requeue@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![0],
-            done_providers: vec![false],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
+        let item = make_test_queued_item(21, "<s5-dead-requeue@test>", 1);
         let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
@@ -709,65 +426,12 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
 
     // Alive untried provider: item must be pushed to the front of `st.queue`, leaving downstream empty.
     {
-        let existing = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 99,
-                message_id: "<s5-existing@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![0],
-            done_providers: vec![false],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
-        let mut st = DynamicGroupState {
-            queue: VecDeque::from([existing]),
-            in_flight_total: 0,
-            input_closed: false,
-            provider_names: vec!["prov_a".to_string()],
-            alive_providers: vec![true],
-            live_workers_by_provider: vec![1],
-            excess_parked_by_provider: vec![0],
-            ramp_permit_tokens: vec![0],
-            ramp_success_counter: vec![0],
-            ramp_success_threshold: vec![16],
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            auth_failure: None,
-            group_limit_hit: None,
-            group_auth_hit: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        };
+        let mut st = make_test_group_state(&["prov_a"], &[true], &[1]);
+        st.queue
+            .push_back(make_test_queued_item(99, "<s5-existing@test>", 1));
         let (backup, downstream_groups) = make_backup();
-        let item = DynamicQueuedItem {
-            item: FetchWorkItem {
-                id: 22,
-                message_id: "<s5-alive-requeue@test>".to_string(),
-                expected_bytes: 0,
-            },
-            group: None,
-            post_date: None,
-            retention_excluded: Vec::new(),
-            attempts_by_provider: vec![1],
-            done_providers: vec![false],
-            tried_providers: Vec::new(),
-            last_error: None,
-            corrupt_payload_err: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-            from_corrupt_failover: false,
-        };
+        let mut item = make_test_queued_item(22, "<s5-alive-requeue@test>", 1);
+        item.attempts_by_provider = vec![1];
         let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
@@ -792,9 +456,7 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
 #[tokio::test]
 async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
     use super::super::dynamic_error::DynamicWorkerCtx;
-    use super::super::dynamic_stream::{
-        DynamicGroupState, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
-    };
+    use super::super::dynamic_stream::{NextDynamicGroup, TerminalErrorEntry};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -816,68 +478,19 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
         .expect("prov_a must exist")
         .clone();
 
-    let shared = Mutex::new(DynamicGroupState {
-        queue: VecDeque::new(),
-        in_flight_total: 1,
-        input_closed: false,
-        provider_names: vec!["prov_a".to_string()],
-        alive_providers: vec![false],
-        live_workers_by_provider: vec![2],
-        excess_parked_by_provider: vec![0],
-        ramp_permit_tokens: vec![0],
-        ramp_success_counter: vec![0],
-        ramp_success_threshold: vec![16],
-        cancelled_out: Vec::new(),
-        required_failure: None,
-        temporary_unavailable: None,
-        auth_failure: None,
-        group_limit_hit: None,
-        group_auth_hit: None,
-        provider_warnings: Vec::new(),
-        quota_alerts: Vec::new(),
-    });
-    let backup = Arc::new(Mutex::new(DynamicGroupState {
-        queue: VecDeque::new(),
-        in_flight_total: 0,
-        input_closed: false,
-        provider_names: vec!["backup".to_string()],
-        alive_providers: vec![true],
-        live_workers_by_provider: vec![1],
-        excess_parked_by_provider: vec![0],
-        ramp_permit_tokens: vec![0],
-        ramp_success_counter: vec![0],
-        ramp_success_threshold: vec![16],
-        cancelled_out: Vec::new(),
-        required_failure: None,
-        temporary_unavailable: None,
-        auth_failure: None,
-        group_limit_hit: None,
-        group_auth_hit: None,
-        provider_warnings: Vec::new(),
-        quota_alerts: Vec::new(),
-    }));
+    let mut st = make_test_group_state(&["prov_a"], &[false], &[2]);
+    st.in_flight_total = 1;
+    let shared = Mutex::new(st);
+    let backup = Arc::new(Mutex::new(make_test_group_state(
+        &["backup"],
+        &[true],
+        &[1],
+    )));
     let downstream_groups: Vec<NextDynamicGroup> =
         vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
 
-    let item_with_attempts_1 = DynamicQueuedItem {
-        item: FetchWorkItem {
-            id: 31,
-            message_id: "<s6-transient-dead@test>".to_string(),
-            expected_bytes: 0,
-        },
-        group: None,
-        post_date: None,
-        retention_excluded: Vec::new(),
-        attempts_by_provider: vec![1],
-        done_providers: vec![false],
-        tried_providers: Vec::new(),
-        last_error: None,
-        corrupt_payload_err: None,
-        connection_limit_hit: None,
-        primary_auth_hit: None,
-        saw_healthy_430: false,
-        from_corrupt_failover: false,
-    };
+    let mut item_with_attempts_1 = make_test_queued_item(31, "<s6-transient-dead@test>", 1);
+    item_with_attempts_1.attempts_by_provider = vec![1];
 
     let mut local_in_flight = VecDeque::new();
     let mut to_send = Vec::new();

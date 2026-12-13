@@ -834,9 +834,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn provider_pool_tls13_reuses_client_config_and_resumes_sessions() {
-        let (ca_pem, srv_cert, srv_key) = generate_test_certs();
+    struct AbortServer(tokio::task::JoinHandle<()>);
+    impl Drop for AbortServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn spawn_tls13_nntp_mock(
+        srv_cert: CertificateDer<'static>,
+        srv_key: PrivateKeyDer<'static>,
+        hold_concurrent: Arc<AtomicBool>,
+        concurrent_body_in_flight: Arc<AtomicUsize>,
+        server_handshakes: Arc<Mutex<Vec<Option<rustls::HandshakeKind>>>>,
+    ) -> (u16, AbortServer) {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let rustls_srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -845,36 +856,24 @@ mod tests {
             .with_single_cert(vec![srv_cert], srv_key)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(rustls_srv_cfg));
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let both_arrived = Arc::new(Notify::new());
 
-        let server_handshakes: Arc<Mutex<Vec<Option<rustls::HandshakeKind>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let concurrent_body_in_flight = Arc::new(AtomicUsize::new(0));
-        let both_concurrent_arrived = Arc::new(Notify::new());
-        let hold_concurrent = Arc::new(AtomicBool::new(false));
-
-        let hs_clone = Arc::clone(&server_handshakes);
-        let in_flight_clone = Arc::clone(&concurrent_body_in_flight);
-        let arrived_clone = Arc::clone(&both_concurrent_arrived);
-        let hold_clone = Arc::clone(&hold_concurrent);
-
-        let srv_task = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let _ = tcp.set_nodelay(true);
                 let acc = acceptor.clone();
-                let hs_log = Arc::clone(&hs_clone);
-                let in_flight = Arc::clone(&in_flight_clone);
-                let arrived = Arc::clone(&arrived_clone);
-                let hold = Arc::clone(&hold_clone);
+                let hs_log = Arc::clone(&server_handshakes);
+                let in_flight = Arc::clone(&concurrent_body_in_flight);
+                let arrived = Arc::clone(&both_arrived);
+                let hold = Arc::clone(&hold_concurrent);
 
                 tokio::spawn(async move {
                     let Ok(mut tls_stream) = acc.accept(tcp).await else {
                         return;
                     };
                     hs_log.lock().push(tls_stream.get_ref().1.handshake_kind());
-
                     if tls_stream
                         .write_all(b"200 Mock TLS NNTP Ready\r\n")
                         .await
@@ -886,51 +885,59 @@ mod tests {
 
                     let mut reader = BufReader::new(tls_stream);
                     let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let cmd = line.trim_end_matches(['\r', '\n']);
-                                if cmd == "QUIT" {
-                                    let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
-                                    let _ = reader.get_mut().flush().await;
-                                    break;
-                                } else if let Some(mid) = cmd.strip_prefix("STAT ") {
-                                    let resp = format!("223 0 {}\r\n", mid.trim());
-                                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = reader.get_mut().flush().await;
-                                } else if let Some(mid) = cmd.strip_prefix("BODY ") {
-                                    if hold.load(Ordering::Acquire) {
-                                        let notified = arrived.notified();
-                                        tokio::pin!(notified);
-                                        notified.as_mut().enable();
-                                        if in_flight.fetch_add(1, Ordering::AcqRel) + 1 >= 2 {
-                                            arrived.notify_waiters();
-                                        } else {
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_secs(3),
-                                                notified,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    let mid = mid.trim();
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(b"hello-tls13-body"));
-                                    if reader.get_mut().write_all(&resp).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = reader.get_mut().flush().await;
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let cmd = line.trim_end_matches(['\r', '\n']);
+                        if cmd == "QUIT" {
+                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
+                            let _ = reader.get_mut().flush().await;
+                            break;
+                        } else if let Some(mid) = cmd.strip_prefix("STAT ") {
+                            let resp = format!("223 0 {}\r\n", mid.trim());
+                            if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = reader.get_mut().flush().await;
+                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
+                            if hold.load(Ordering::Acquire) {
+                                let notified = arrived.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if in_flight.fetch_add(1, Ordering::AcqRel) + 1 >= 2 {
+                                    arrived.notify_waiters();
+                                } else {
+                                    let _ = tokio::time::timeout(Duration::from_secs(3), notified)
+                                        .await;
                                 }
                             }
+                            let mut resp = format!("222 0 {}\r\n", mid.trim()).into_bytes();
+                            resp.extend_from_slice(&dot_stuff_body(b"hello-tls13-body"));
+                            if reader.get_mut().write_all(&resp).await.is_err() {
+                                break;
+                            }
+                            let _ = reader.get_mut().flush().await;
                         }
+                        line.clear();
                     }
                 });
             }
         });
+        (port, AbortServer(task))
+    }
+
+    #[tokio::test]
+    async fn provider_pool_tls13_reuses_client_config_and_resumes_sessions() {
+        let (ca_pem, srv_cert, srv_key) = generate_test_certs();
+        let server_handshakes = Arc::new(Mutex::new(Vec::new()));
+        let concurrent_body_in_flight = Arc::new(AtomicUsize::new(0));
+        let hold_concurrent = Arc::new(AtomicBool::new(false));
+        let (port, _srv) = spawn_tls13_nntp_mock(
+            srv_cert,
+            srv_key,
+            Arc::clone(&hold_concurrent),
+            Arc::clone(&concurrent_body_in_flight),
+            Arc::clone(&server_handshakes),
+        )
+        .await;
 
         let srv_cfg = make_tls_server_config(port, &ca_pem, 2);
         let pool = Arc::new(ProviderPool::new(
@@ -1054,6 +1061,5 @@ mod tests {
         assert!(!Arc::ptr_eq(&cached_cfg_1, &cached_after_upsert));
 
         pool.disconnect_idle().await;
-        srv_task.abort();
     }
 }

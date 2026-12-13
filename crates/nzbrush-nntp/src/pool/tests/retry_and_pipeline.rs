@@ -2,31 +2,25 @@ use super::*;
 
 #[tokio::test]
 async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
-    let mut bodies = HashMap::new();
-    let mut ids = Vec::new();
-    for i in 0..12 {
-        let mid = format!("<art{i}@test>");
-        let body =
-            format!("=ybegin line=128 size=16 name=f.bin\r\n.body_{i}\r\n=yend\r\n").into_bytes();
-        bodies.insert(mid.clone(), body);
-        ids.push(mid);
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        12,
+        |i| format!("<art{i}@test>"),
+        |i| format!("=ybegin line=128 size=16 name=f.bin\r\n.body_{i}\r\n=yend\r\n"),
+    );
 
     // 1) Verify `fetch_batch` recovers cleanly from mid-pipeline 503
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.actions.insert(
-            ids[5].clone(),
-            MockAction::StatusOnce {
-                code: 503,
-                msg: "Server busy".into(),
-                remaining: Arc::new(AtomicUsize::new(1)),
-            },
-        );
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+        let st = MockServerState::raw(bodies.clone())
+            .with_action(
+                ids[5].clone(),
+                MockAction::StatusOnce {
+                    code: 503,
+                    msg: "Server busy".into(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let pool = ProviderPool::new(
             vec![make_server_cfg("primary", port, 0, 1, 4)],
             ProxyConfig::default(),
@@ -52,24 +46,21 @@ async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
         assert_eq!(reqs[&ids[0]], 1);
         assert_eq!(reqs[&ids[4]], 1);
         assert_eq!(reqs[&ids[5]], 2);
-        srv.abort();
     }
 
     // 2) Verify `fetch_stream` recovers cleanly from mid-pipeline 503
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.actions.insert(
-            ids[5].clone(),
-            MockAction::StatusOnce {
-                code: 503,
-                msg: "Server busy".into(),
-                remaining: Arc::new(AtomicUsize::new(1)),
-            },
-        );
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+        let st = MockServerState::raw(bodies.clone())
+            .with_action(
+                ids[5].clone(),
+                MockAction::StatusOnce {
+                    code: 503,
+                    msg: "Server busy".into(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let pool = Arc::new(ProviderPool::new(
             vec![make_server_cfg("primary", port, 0, 1, 4)],
             ProxyConfig::default(),
@@ -82,22 +73,15 @@ async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
         let items: Vec<FetchWorkItem> = ids
             .iter()
             .enumerate()
-            .map(|(i, mid)| FetchWorkItem {
-                id: i,
-                message_id: mid.clone(),
-                expected_bytes: bodies[mid].len(),
-            })
+            .map(|(i, mid)| make_work_item(i, mid.clone(), bodies[mid].len()))
             .collect();
-        let (tx, mut rx) = mpsc::channel(32);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summary = pool
-            .fetch_stream(items, FetchStreamOptions::default(), tx, cancel)
-            .await;
+        let (results, summary) =
+            collect_static_stream(&pool, items, FetchStreamOptions::default()).await;
         assert!(summary.required_failure.is_none());
         assert!(summary.cancelled_items.is_empty());
 
         let mut received = HashMap::new();
-        while let Some(r) = rx.recv().await {
+        for r in results {
             let body = r.outcome.expect("stream article should succeed");
             assert!(r.wire_bytes > 0);
             received.insert(r.id, body);
@@ -110,33 +94,30 @@ async fn test_503_mid_pipeline_reconnects_and_retries_batch_and_stream() {
         let reqs = st.requests_per_id.lock();
         assert_eq!(reqs[&ids[0]], 1);
         assert_eq!(reqs[&ids[5]], 2);
-        srv.abort();
     }
 }
 
 #[tokio::test]
 async fn test_transient_502_retries_while_auth_quota_451_do_not() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..4).map(|i| format!("<m{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("payload-{i}\r\n").into_bytes());
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        4,
+        |i| format!("<m{i}@test>"),
+        |i| format!("payload-{i}\r\n"),
+    );
 
     // A. Transient 502 ("Service temporarily unavailable" & "Server busy") retries and succeeds
     for msg in ["Service temporarily unavailable", "Server busy"] {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.actions.insert(
-            ids[2].clone(),
-            MockAction::StatusOnce {
-                code: 502,
-                msg: msg.to_string(),
-                remaining: Arc::new(AtomicUsize::new(1)),
-            },
-        );
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+        let st = MockServerState::raw(bodies.clone())
+            .with_action(
+                ids[2].clone(),
+                MockAction::StatusOnce {
+                    code: 502,
+                    msg: msg.to_string(),
+                    remaining: Arc::new(AtomicUsize::new(1)),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let pool = Arc::new(ProviderPool::new(
             vec![make_server_cfg("p", port, 0, 1, 4)],
             ProxyConfig::default(),
@@ -145,88 +126,59 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
             0,
             &[],
         ));
-        let items: Vec<FetchWorkItem> = ids
-            .iter()
-            .enumerate()
-            .map(|(i, mid)| FetchWorkItem {
-                id: i,
-                message_id: mid.clone(),
-                expected_bytes: 0,
-            })
-            .collect();
-        let (tx, mut rx) = mpsc::channel(16);
-        let summary = pool
-            .fetch_stream(
-                items,
-                FetchStreamOptions::default(),
-                tx,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await;
+        let (results, summary) = collect_static_stream(
+            &pool,
+            make_work_items(&ids, 0),
+            FetchStreamOptions::default(),
+        )
+        .await;
         assert!(summary.quota_alerts.is_empty());
-        let mut ok_count = 0;
-        while let Some(r) = rx.recv().await {
+        assert_eq!(results.len(), 4);
+        for r in results {
             assert!(r.outcome.is_ok(), "502 {msg} should retry and succeed");
-            ok_count += 1;
         }
-        assert_eq!(ok_count, 4);
         assert!(st.connections_accepted.load(Ordering::SeqCst) >= 2);
-        srv.abort();
     }
 
     // B. Auth 502 during AUTHINFO fails with AuthFailed (not retried)
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.auth_fail_502 = true;
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
-        let mut cfg = make_server_cfg("auth_srv", port, 0, 1, 2);
-        cfg.username = "alice".into();
-        cfg.password = "wrong".into();
+        let st = MockServerState::raw(bodies.clone())
+            .with_auth_fail_502(true)
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let pool = Arc::new(ProviderPool::new(
-            vec![cfg],
+            vec![make_auth_server_cfg(
+                "auth_srv", port, 0, 1, 2, "alice", "wrong",
+            )],
             ProxyConfig::default(),
             2,
             3,
             0,
             &[],
         ));
-        let items = vec![FetchWorkItem {
-            id: 0,
-            message_id: ids[0].clone(),
-            expected_bytes: 0,
-        }];
-        let (tx, mut rx) = mpsc::channel(4);
-        let _ = pool
-            .fetch_stream(
-                items,
-                FetchStreamOptions::default(),
-                tx,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await;
-        let res = rx.recv().await.unwrap();
-        assert!(matches!(res.outcome, Err(NntpError::AuthFailed(_))));
+        let (results, _) = collect_static_stream(
+            &pool,
+            vec![make_work_item(0, ids[0].clone(), 0)],
+            FetchStreamOptions::default(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0].outcome, Err(NntpError::AuthFailed(_))));
         assert_eq!(st.connections_accepted.load(Ordering::SeqCst), 1);
-        srv.abort();
     }
 
     // C. Quota 502 fails with QuotaExceeded and records quota alert
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.actions.insert(
-            ids[1].clone(),
-            MockAction::StatusAlways {
-                code: 502,
-                msg: "Download quota limit exceeded".into(),
-            },
-        );
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+        let st = MockServerState::raw(bodies.clone())
+            .with_action(
+                ids[1].clone(),
+                MockAction::StatusAlways {
+                    code: 502,
+                    msg: "Download quota limit exceeded".into(),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(st).await;
         let pool = Arc::new(ProviderPool::new(
             vec![make_server_cfg("quota_srv", port, 0, 1, 4)],
             ProxyConfig::default(),
@@ -235,50 +187,30 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
             0,
             &[],
         ));
-        let items: Vec<FetchWorkItem> = ids
-            .iter()
-            .enumerate()
-            .map(|(i, mid)| FetchWorkItem {
-                id: i,
-                message_id: mid.clone(),
-                expected_bytes: 0,
-            })
-            .collect();
-        let (tx, mut rx) = mpsc::channel(16);
-        let summary = pool
-            .fetch_stream(
-                items,
-                FetchStreamOptions::default(),
-                tx,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await;
+        let (results, summary) = collect_static_stream(
+            &pool,
+            make_work_items(&ids, 0),
+            FetchStreamOptions::default(),
+        )
+        .await;
         assert_eq!(summary.quota_alerts, vec!["quota_srv".to_string()]);
-        let mut saw_quota = false;
-        while let Some(r) = rx.recv().await {
-            if r.id == 1 {
-                assert!(matches!(r.outcome, Err(NntpError::QuotaExceeded(_))));
-                saw_quota = true;
-            }
-        }
-        assert!(saw_quota);
-        srv.abort();
+        assert!(results
+            .iter()
+            .any(|r| r.id == 1 && matches!(r.outcome, Err(NntpError::QuotaExceeded(_)))));
     }
 
-    // D. 451 returns non-retryable Protocol error while closing the dirty connection and reconnecting for remaining pipelined items
+    // D. 451 returns non-retryable Protocol error while closing dirty connection and reconnecting
     {
-        let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-            .ok()
-            .unwrap();
-        st.actions.insert(
-            ids[2].clone(),
-            MockAction::StatusAlways {
-                code: 451,
-                msg: "Internal server error".into(),
-            },
-        );
-        let st = Arc::new(st);
-        let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+        let st = MockServerState::raw(bodies)
+            .with_action(
+                ids[2].clone(),
+                MockAction::StatusAlways {
+                    code: 451,
+                    msg: "Internal server error".into(),
+                },
+            )
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
         let pool = Arc::new(ProviderPool::new(
             vec![make_server_cfg("p451", port, 0, 1, 4)],
             ProxyConfig::default(),
@@ -287,28 +219,13 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
             0,
             &[],
         ));
-        let items: Vec<FetchWorkItem> = ids
-            .iter()
-            .enumerate()
-            .map(|(i, mid)| FetchWorkItem {
-                id: i,
-                message_id: mid.clone(),
-                expected_bytes: 0,
-            })
-            .collect();
-        let (tx, mut rx) = mpsc::channel(16);
-        let _ = pool
-            .fetch_stream(
-                items,
-                FetchStreamOptions::default(),
-                tx,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await;
-        let mut outcomes = HashMap::new();
-        while let Some(r) = rx.recv().await {
-            outcomes.insert(r.id, r.outcome);
-        }
+        let (results, _) = collect_static_stream(
+            &pool,
+            make_work_items(&ids, 0),
+            FetchStreamOptions::default(),
+        )
+        .await;
+        let outcomes: HashMap<usize, _> = results.into_iter().map(|r| (r.id, r.outcome)).collect();
         assert!(outcomes[&0].is_ok());
         assert!(outcomes[&1].is_ok());
         assert!(matches!(outcomes[&2], Err(NntpError::Protocol(_))));
@@ -319,33 +236,30 @@ async fn test_transient_502_retries_while_auth_quota_451_do_not() {
             2,
             "451 must close dirty connection and reconnect for remaining pipelined items"
         );
-        srv.abort();
     }
 }
 
 #[tokio::test]
 async fn test_503_exhausted_retries_falls_over_to_backup_provider() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..6).map(|i| format!("<fb{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("backup-data-{i}\r\n").into_bytes());
-    }
-
-    let mut primary_st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    primary_st.actions.insert(
-        ids[3].clone(),
-        MockAction::StatusAlways {
-            code: 503,
-            msg: "Server busy".into(),
-        },
+    let (ids, bodies) = make_numbered_bodies(
+        6,
+        |i| format!("<fb{i}@test>"),
+        |i| format!("backup-data-{i}\r\n"),
     );
-    let primary_st = Arc::new(primary_st);
+
+    let primary_st = MockServerState::raw(bodies.clone())
+        .with_action(
+            ids[3].clone(),
+            MockAction::StatusAlways {
+                code: 503,
+                msg: "Server busy".into(),
+            },
+        )
+        .into_arc();
     let backup_st = MockServerState::new(bodies.clone());
 
-    let (p_port, p_srv) = spawn_mock_nntp(Arc::clone(&primary_st)).await;
-    let (b_port, b_srv) = spawn_mock_nntp(Arc::clone(&backup_st)).await;
+    let (p_port, _p_srv) = spawn_mock_nntp(Arc::clone(&primary_st)).await;
+    let (b_port, _b_srv) = spawn_mock_nntp(Arc::clone(&backup_st)).await;
 
     let pool = Arc::new(ProviderPool::new(
         vec![
@@ -359,27 +273,15 @@ async fn test_503_exhausted_retries_falls_over_to_backup_provider() {
         &[],
     ));
 
-    let items: Vec<FetchWorkItem> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, mid)| FetchWorkItem {
-            id: i,
-            message_id: mid.clone(),
-            expected_bytes: 0,
-        })
-        .collect();
-    let (tx, mut rx) = mpsc::channel(16);
-    let _ = pool
-        .fetch_stream(
-            items,
-            FetchStreamOptions::default(),
-            tx,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
+    let (results, _) = collect_static_stream(
+        &pool,
+        make_work_items(&ids, 0),
+        FetchStreamOptions::default(),
+    )
+    .await;
 
     let mut providers = HashMap::new();
-    while let Some(r) = rx.recv().await {
+    for r in results {
         let body = r.outcome.expect("article should succeed via failover");
         assert_eq!(body, bodies[&ids[r.id]]);
         providers.insert(r.id, r.provider_id);
@@ -391,28 +293,20 @@ async fn test_503_exhausted_retries_falls_over_to_backup_provider() {
     for i in [0, 1, 2, 4, 5] {
         assert_eq!(providers[&i], "primary");
     }
-
-    p_srv.abort();
-    b_srv.abort();
 }
 
 #[tokio::test]
 async fn test_sliding_window_keeps_depth_in_flight_continuously() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..24).map(|i| format!("<win{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(
-            mid.clone(),
-            format!("line1\r\n.dotline-{i}\r\n..twodot\r\n").into_bytes(),
-        );
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        24,
+        |i| format!("<win{i}@test>"),
+        |i| format!("line1\r\n.dotline-{i}\r\n..twodot\r\n"),
+    );
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    st.proc_delay = Duration::from_millis(12);
-    let st = Arc::new(st);
-    let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(12))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
     let depth = 4;
     let mut win_cfg = make_server_cfg("win_srv", port, 0, 1, depth);
@@ -429,25 +323,14 @@ async fn test_sliding_window_keeps_depth_in_flight_continuously() {
     let items: Vec<FetchWorkItem> = ids
         .iter()
         .enumerate()
-        .map(|(i, mid)| FetchWorkItem {
-            id: i,
-            message_id: mid.clone(),
-            expected_bytes: bodies[mid].len(),
-        })
+        .map(|(i, mid)| make_work_item(i, mid.clone(), bodies[mid].len()))
         .collect();
-    let (tx, mut rx) = mpsc::channel(32);
-    let summary = pool
-        .fetch_stream(
-            items,
-            FetchStreamOptions::default(),
-            tx,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
+    let (results, summary) =
+        collect_static_stream(&pool, items, FetchStreamOptions::default()).await;
     assert!(summary.required_failure.is_none());
 
     let mut received = HashMap::new();
-    while let Some(r) = rx.recv().await {
+    for r in results {
         let body = r.outcome.unwrap();
         assert!(r.wire_bytes >= body.len() as u64);
         received.insert(r.id, body);
@@ -469,23 +352,20 @@ async fn test_sliding_window_keeps_depth_in_flight_continuously() {
         full_window >= 18,
         "expected at least 18 commands arriving with full window (depth-1=3), got {full_window}; arrivals={arrivals:?}"
     );
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..20).map(|i| format!("<can{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("cancel-body-{i}\r\n").into_bytes());
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        20,
+        |i| format!("<can{i}@test>"),
+        |i| format!("cancel-body-{i}\r\n"),
+    );
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    st.actions.insert(ids[2].clone(), MockAction::HoldForever);
-    let st = Arc::new(st);
-    let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+    let st = MockServerState::raw(bodies)
+        .with_action(ids[2].clone(), MockAction::HoldForever)
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("cancel_srv", port, 0, 1, 2)],
@@ -496,15 +376,7 @@ async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
         &[],
     ));
 
-    let items: Vec<FetchWorkItem> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, mid)| FetchWorkItem {
-            id: i,
-            message_id: mid.clone(),
-            expected_bytes: 0,
-        })
-        .collect();
+    let items = make_work_items(&ids, 0);
     let (tx, mut rx) = mpsc::channel(32);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_trigger = Arc::clone(&cancel);
@@ -538,7 +410,6 @@ async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
         started.elapsed()
     );
 
-    // Drain any remaining buffered results
     while let Ok(r) = rx.try_recv() {
         if r.outcome.is_ok() {
             received_ids.insert(r.id);
@@ -553,40 +424,34 @@ async fn test_fetch_stream_cancellation_stops_new_commands_immediately() {
         20,
         "no work items may be lost on cancellation"
     );
-    // Server must NOT have received requests for articles far beyond the depth=2 window
-    let total_sent: usize = st.requests_per_id.lock().values().sum();
+    let total_sent = st.total_body_requests();
     assert!(
         total_sent <= 4,
         "cancellation must stop issuing new BODY commands immediately; total_sent={total_sent}"
     );
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_commands() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..12).map(|i| format!("<pause{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("pause-body-{i}\r\n").into_bytes());
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        12,
+        |i| format!("<pause{i}@test>"),
+        |i| format!("pause-body-{i}\r\n"),
+    );
 
     let arrived = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
+    let st = MockServerState::raw(bodies.clone())
+        .with_action(
+            ids[0].clone(),
+            MockAction::HoldUntil {
+                arrived: Arc::clone(&arrived),
+                release: Arc::clone(&release),
+            },
+        )
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    st.actions.insert(
-        ids[0].clone(),
-        MockAction::HoldUntil {
-            arrived: Arc::clone(&arrived),
-            release: Arc::clone(&release),
-        },
-    );
-    let st = Arc::new(st);
-    let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
-
-    // 1 connection, pipeline depth 1 -> only ids[0] is in flight when held.
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("pause_srv", port, 0, 1, 1)],
         ProxyConfig::default(),
@@ -596,87 +461,45 @@ async fn test_fetch_stream_dynamic_stop_sending_drains_inflight_with_zero_new_co
         &[],
     ));
 
-    let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(16);
-    let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(16);
-    let control = StreamControl::new();
+    let mut harness = DynamicStreamHarness::spawn(&pool, FetchStreamOptions::default(), 16);
+    harness.send_all(make_dyn_items(&ids, 0)).await;
+    harness.close_input();
 
-    for (i, mid) in ids.iter().enumerate() {
-        work_tx
-            .send(DynamicWorkItem {
-                item: FetchWorkItem {
-                    id: i,
-                    message_id: mid.clone(),
-                    expected_bytes: 0,
-                },
-                group: None,
-                excluded_servers: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(work_tx);
-
-    let stream_task = tokio::spawn({
-        let pool = Arc::clone(&pool);
-        let control = control.clone();
-        async move {
-            pool.fetch_stream_dynamic(work_rx, FetchStreamOptions::default(), res_tx, control)
-                .await
-        }
-    });
-
-    // Wait until BODY <pause0@test> has arrived at server and is held in flight.
     tokio::time::timeout(Duration::from_secs(2), arrived.notified())
         .await
         .expect("first BODY command must arrive");
 
-    // Trigger stop_sending (simulating pause_global / pause_job).
-    let sent_before_pause: usize = st.requests_per_id.lock().values().sum();
+    let sent_before_pause = st.total_body_requests();
     assert_eq!(sent_before_pause, 1);
-    control.request_stop_sending();
+    harness.control.request_stop_sending();
 
-    // Release the held reply AFTER stop_sending is active.
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.notify_waiters();
 
-    let mut received = Vec::new();
-    while let Some(r) = res_rx.recv().await {
-        received.push((r.id, r.outcome.unwrap()));
-    }
-
-    let summary = tokio::time::timeout(Duration::from_secs(2), stream_task)
-        .await
-        .expect("stream must finish cleanly after draining in-flight reply")
-        .unwrap();
-
-    // ZERO new BODY commands issued during pause!
-    let sent_after_pause: usize = st.requests_per_id.lock().values().sum();
+    let (results, summary) = harness.collect_all_and_finish(Duration::from_secs(2)).await;
+    let sent_after_pause = st.total_body_requests();
     assert_eq!(
         sent_after_pause, sent_before_pause,
         "zero new BODY commands may be sent after request_stop_sending()"
     );
-    // The already-in-flight reply must have drained cleanly (0 lost replies).
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].0, 0);
-    assert_eq!(received[0].1, bodies[&ids[0]]);
-    assert_eq!(received.len() + summary.cancelled_items.len(), 12);
-    srv.abort();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, 0);
+    assert_eq!(results[0].outcome.as_ref().unwrap(), &bodies[&ids[0]]);
+    assert_eq!(results.len() + summary.cancelled_items.len(), 12);
 }
 
 #[tokio::test]
 async fn test_fetch_stream_dynamic_multifile_saturates_multiple_connections() {
-    let mut bodies = HashMap::new();
-    let ids: Vec<String> = (0..16).map(|i| format!("<mf{i}@test>")).collect();
-    for (i, mid) in ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("mf-body-{i}\r\n").into_bytes());
-    }
+    let (ids, bodies) = make_numbered_bodies(
+        16,
+        |i| format!("<mf{i}@test>"),
+        |i| format!("mf-body-{i}\r\n"),
+    );
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    st.proc_delay = Duration::from_millis(25);
-    let st = Arc::new(st);
-    let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(25))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
     let pool = Arc::new(ProviderPool::new(
         vec![make_server_cfg("mf_srv", port, 0, 4, 2)],
@@ -687,69 +510,44 @@ async fn test_fetch_stream_dynamic_multifile_saturates_multiple_connections() {
         &[],
     ));
 
-    let (work_tx, work_rx) = mpsc::channel::<DynamicWorkItem>(32);
-    let (res_tx, mut res_rx) = mpsc::channel::<FetchWorkResult>(32);
-    let control = StreamControl::new();
-
-    let stream_task = tokio::spawn({
-        let pool = Arc::clone(&pool);
-        async move {
-            pool.fetch_stream_dynamic(work_rx, FetchStreamOptions::default(), res_tx, control)
-                .await
-        }
-    });
-
-    for (i, mid) in ids.iter().enumerate() {
-        work_tx
-            .send(DynamicWorkItem {
-                item: FetchWorkItem {
-                    id: i,
-                    message_id: mid.clone(),
-                    expected_bytes: 128,
-                },
-                group: None,
-                excluded_servers: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(work_tx);
-
+    let (results, summary) = collect_dynamic_stream(
+        &pool,
+        make_dyn_items(&ids, 128),
+        FetchStreamOptions::default(),
+    )
+    .await;
+    assert!(summary.cancelled_items.is_empty());
     let mut got = HashSet::new();
-    while let Some(r) = res_rx.recv().await {
+    for r in results {
         assert_eq!(r.outcome.unwrap(), bodies[&ids[r.id]]);
         got.insert(r.id);
     }
-
-    let summary = stream_task.await.unwrap();
-    assert!(summary.cancelled_items.is_empty());
     assert_eq!(got.len(), 16);
     assert!(
         st.connections_accepted.load(Ordering::SeqCst) >= 2,
         "job-level dynamic stream must open multiple concurrent connections across small files, got {}",
         st.connections_accepted.load(Ordering::SeqCst)
     );
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connection_cap() {
-    let mut bodies = HashMap::new();
-    let bg_ids: Vec<String> = (0..64).map(|i| format!("<bg{i}@test>")).collect();
-    let hp_ids: Vec<String> = (0..8).map(|i| format!("<hp{i}@test>")).collect();
-    for (i, mid) in bg_ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("bg-body-{i}\r\n").into_bytes());
-    }
-    for (i, mid) in hp_ids.iter().enumerate() {
-        bodies.insert(mid.clone(), format!("hp-body-{i}\r\n").into_bytes());
-    }
+    let (bg_ids, mut bodies) = make_numbered_bodies(
+        64,
+        |i| format!("<bg{i}@test>"),
+        |i| format!("bg-body-{i}\r\n"),
+    );
+    let (hp_ids, hp_bodies) = make_numbered_bodies(
+        8,
+        |i| format!("<hp{i}@test>"),
+        |i| format!("hp-body-{i}\r\n"),
+    );
+    bodies.extend(hp_bodies);
 
-    let mut st = Arc::try_unwrap(MockServerState::new(bodies.clone()))
-        .ok()
-        .unwrap();
-    st.proc_delay = Duration::from_millis(30);
-    let st = Arc::new(st);
-    let (port, srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(30))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
 
     let max_conns = 4usize;
     let pool = Arc::new(ProviderPool::new(
@@ -761,35 +559,13 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
         &[],
     ));
 
-    let (bg_tx, bg_rx) = mpsc::channel::<DynamicWorkItem>(128);
-    let (bg_res_tx, mut bg_res_rx) = mpsc::channel::<FetchWorkResult>(128);
-    let bg_control = StreamControl::new();
+    let mut bg_harness = DynamicStreamHarness::spawn(&pool, FetchStreamOptions::default(), 128);
+    bg_harness.send_all(make_dyn_items(&bg_ids, 128)).await;
+    bg_harness.close_input();
 
-    for (i, mid) in bg_ids.iter().enumerate() {
-        bg_tx
-            .send(DynamicWorkItem {
-                item: FetchWorkItem {
-                    id: i,
-                    message_id: mid.clone(),
-                    expected_bytes: 128,
-                },
-                group: None,
-                excluded_servers: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(bg_tx);
-
+    let mut bg_res_rx = std::mem::replace(&mut bg_harness.res_rx, mpsc::channel(1).1);
     let bg_done_count = Arc::new(AtomicUsize::new(0));
     let bg_done_counter = Arc::clone(&bg_done_count);
-    let bg_stream = tokio::spawn({
-        let pool = Arc::clone(&pool);
-        async move {
-            pool.fetch_stream_dynamic(bg_rx, FetchStreamOptions::default(), bg_res_tx, bg_control)
-                .await
-        }
-    });
     let bg_consumer = tokio::spawn(async move {
         let mut got = HashSet::new();
         while let Some(r) = bg_res_rx.recv().await {
@@ -800,7 +576,6 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
         got.len()
     });
 
-    // Wait until background stream has saturated the provider and delivered a few articles.
     let wait_start = Instant::now();
     while bg_done_count.load(Ordering::SeqCst) < 4 {
         assert!(
@@ -809,54 +584,27 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let bg_before_hp = bg_done_count.load(Ordering::SeqCst);
     assert!(
-        bg_before_hp < bg_ids.len() / 2,
+        bg_done_count.load(Ordering::SeqCst) < bg_ids.len() / 2,
         "background stream should still be early in its download"
     );
 
-    // Launch high-priority stream (e.g. on-demand PAR2 recovery volumes) on the SAME pool.
-    let (hp_tx, hp_rx) = mpsc::channel::<DynamicWorkItem>(16);
-    let (hp_res_tx, mut hp_res_rx) = mpsc::channel::<FetchWorkResult>(16);
-    for (i, mid) in hp_ids.iter().enumerate() {
-        hp_tx
-            .send(DynamicWorkItem {
-                item: FetchWorkItem {
-                    id: i,
-                    message_id: mid.clone(),
-                    expected_bytes: 128,
-                },
-                group: None,
-                excluded_servers: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(hp_tx);
-
-    let hp_opts = FetchStreamOptions {
-        high_priority: true,
-        max_connections: hp_ids.len(),
-        ..FetchStreamOptions::default()
-    };
-    let hp_stream = tokio::spawn({
-        let pool = Arc::clone(&pool);
-        async move {
-            pool.fetch_stream_dynamic(hp_rx, hp_opts, hp_res_tx, StreamControl::new())
-                .await
-        }
-    });
-
-    let mut hp_got = HashSet::new();
-    while let Some(r) = hp_res_rx.recv().await {
-        assert_eq!(r.outcome.unwrap(), bodies[&hp_ids[r.id]]);
-        hp_got.insert(r.id);
-    }
-    let hp_summary = hp_stream.await.unwrap();
+    let (hp_results, hp_summary) = collect_dynamic_stream(
+        &pool,
+        make_dyn_items(&hp_ids, 128),
+        FetchStreamOptions {
+            high_priority: true,
+            max_connections: hp_ids.len(),
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(hp_summary.cancelled_items.is_empty());
-    assert_eq!(hp_got.len(), hp_ids.len());
+    assert_eq!(hp_results.len(), hp_ids.len());
+    for r in hp_results {
+        assert_eq!(r.outcome.unwrap(), bodies[&hp_ids[r.id]]);
+    }
 
-    // High-priority stream MUST complete well before the large background stream finishes!
     let bg_at_hp_done = bg_done_count.load(Ordering::SeqCst);
     assert!(
         bg_at_hp_done < bg_ids.len(),
@@ -864,165 +612,101 @@ async fn test_fetch_stream_dynamic_high_priority_preempts_normal_within_connecti
         bg_ids.len()
     );
 
-    // Background stream must resume and finish all remaining articles cleanly.
     let bg_total = bg_consumer.await.unwrap();
-    let bg_summary = bg_stream.await.unwrap();
+    let bg_summary = bg_harness.stream_task.await.unwrap();
     assert!(bg_summary.cancelled_items.is_empty());
     assert_eq!(bg_total, bg_ids.len());
-    // Warm connections should be reused without exceeding the provider's connection cap.
     assert!(
         st.connections_accepted.load(Ordering::SeqCst) <= max_conns,
         "connection count {} exceeded provider cap {max_conns}",
         st.connections_accepted.load(Ordering::SeqCst)
     );
-    srv.abort();
-}
-
-#[derive(Clone, Copy)]
-enum StatMockMode {
-    CloseBeforeGreeting,
-    CloseOnStat,
-    ReplyOnStat(&'static str),
-}
-
-async fn spawn_stat_mock_nntp(mode: StatMockMode) -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                if matches!(mode, StatMockMode::CloseBeforeGreeting) {
-                    drop(socket);
-                    return;
-                }
-                let (read_half, mut write_half) = socket.into_split();
-                if write_half
-                    .write_all(b"200 Mock NNTP Ready\r\n")
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let _ = write_half.flush().await;
-                let mut br = BufReader::new(read_half);
-                let mut line = String::new();
-                if br.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    return;
-                }
-                if let StatMockMode::ReplyOnStat(resp) = mode {
-                    let _ = write_half.write_all(resp.as_bytes()).await;
-                    let _ = write_half.flush().await;
-                }
-            });
-        }
-    });
-    (port, handle)
 }
 
 #[tokio::test]
 async fn test_stat_article_returns_err_on_single_provider_disconnect_and_protocol_error() {
+    let single_pool = |port: u16| {
+        ProviderPool::new(
+            vec![make_server_cfg("primary", port, 0, 1, 2)],
+            ProxyConfig::default(),
+            2,
+            1,
+            0,
+            &[],
+        )
+    };
+
     // 1) Clean 430 still returns Ok(false).
-    let (miss_port, miss_srv) = spawn_mock_nntp(MockServerState::new(HashMap::new())).await;
-    let miss_pool = ProviderPool::new(
-        vec![make_server_cfg("primary", miss_port, 0, 1, 2)],
-        ProxyConfig::default(),
-        2,
-        1,
-        0,
-        &[],
-    );
-    assert!(!miss_pool
+    let (miss_port, _miss_srv) = spawn_mock_nntp(MockServerState::empty().into_arc()).await;
+    assert!(!single_pool(miss_port)
         .stat_article("<missing@test>", None, None)
         .await
         .expect("clean 430 must return Ok(false)"));
-    miss_srv.abort();
 
     // 2) Provider disconnecting on STAT returns Err(ConnectionClosed), not Ok(false).
-    let (drop_port, drop_srv) = spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
-    let drop_pool = ProviderPool::new(
-        vec![make_server_cfg("primary", drop_port, 0, 1, 2)],
-        ProxyConfig::default(),
-        2,
-        1,
-        0,
-        &[],
-    );
-    let err = drop_pool
+    let (drop_port, _drop_srv) = spawn_mock_nntp(
+        MockServerState::empty()
+            .with_stat_action(MockStatAction::Close)
+            .into_arc(),
+    )
+    .await;
+    let err = single_pool(drop_port)
         .stat_article("<drop@test>", None, None)
         .await
         .expect_err("disconnect on STAT must return Err, not Ok(false)");
-    assert!(
-        matches!(err, NntpError::ConnectionClosed),
-        "expected ConnectionClosed, got {err:?}"
-    );
-    drop_srv.abort();
+    assert!(matches!(err, NntpError::ConnectionClosed));
 
     // 3) Provider dropping during connect/greeting (checkout_conn error) returns Err.
-    let (greet_port, greet_srv) = spawn_stat_mock_nntp(StatMockMode::CloseBeforeGreeting).await;
-    let greet_pool = ProviderPool::new(
-        vec![make_server_cfg("primary", greet_port, 0, 1, 2)],
-        ProxyConfig::default(),
-        2,
-        1,
-        0,
-        &[],
-    );
-    let err = greet_pool
+    let (greet_port, _greet_srv) = spawn_mock_nntp(
+        MockServerState::empty()
+            .with_close_before_greeting()
+            .into_arc(),
+    )
+    .await;
+    let err = single_pool(greet_port)
         .stat_article("<greet-drop@test>", None, None)
         .await
         .expect_err("disconnect during checkout_conn must return Err, not Ok(false)");
-    assert!(
-        matches!(err, NntpError::ConnectionClosed),
-        "expected ConnectionClosed, got {err:?}"
-    );
-    greet_srv.abort();
+    assert!(matches!(err, NntpError::ConnectionClosed));
 
     // 4) Transient 503 response on STAT returns Err(ServiceUnavailable), not Ok(false).
-    let (busy_port, busy_srv) =
-        spawn_stat_mock_nntp(StatMockMode::ReplyOnStat("503 Server busy\r\n")).await;
-    let busy_pool = ProviderPool::new(
-        vec![make_server_cfg("primary", busy_port, 0, 1, 2)],
-        ProxyConfig::default(),
-        2,
-        1,
-        0,
-        &[],
-    );
-    let err = busy_pool
+    let (busy_port, _busy_srv) = spawn_mock_nntp(
+        MockServerState::empty()
+            .with_stat_action(MockStatAction::Reply("503 Server busy".into()))
+            .into_arc(),
+    )
+    .await;
+    let err = single_pool(busy_port)
         .stat_article("<busy@test>", None, None)
         .await
         .expect_err("503 on STAT must return Err, not Ok(false)");
-    assert!(
-        matches!(err, NntpError::ServiceUnavailable(_)),
-        "expected ServiceUnavailable, got {err:?}"
-    );
-    busy_srv.abort();
+    assert!(matches!(err, NntpError::ServiceUnavailable(_)));
 }
 
 #[tokio::test]
 async fn test_stat_article_auth_failure_only_invalidates_primary_misses() {
     for failing_priority in [Some(0), Some(1), None] {
         let mut servers = Vec::new();
-        let mut tasks = Vec::new();
+        let mut handles = Vec::new();
         for (priority, name) in [(0, "primary"), (1, "backup")] {
             let mut bodies = HashMap::new();
             if priority == 1 {
                 bodies.insert("<hit@test>".to_owned(), b"ok\r\n".to_vec());
             }
-            let mut state = MockServerState::new(bodies);
             let fails = failing_priority == Some(priority);
-            Arc::get_mut(&mut state).unwrap().auth_fail_502 = fails;
-            let (port, task) = spawn_mock_nntp(state).await;
-            tasks.push(task);
-            let mut cfg = make_server_cfg(name, port, priority, 1, 2);
-            if fails {
-                cfg.username = "alice".into();
-                cfg.password = "wrong".into();
-            }
+            let state = MockServerState::raw(bodies)
+                .with_auth_fail_502(fails)
+                .into_arc();
+            let (port, handle) = spawn_mock_nntp(state).await;
+            handles.push(handle);
+            let cfg = if fails {
+                make_auth_server_cfg(name, port, priority, 1, 2, "alice", "wrong")
+            } else {
+                make_server_cfg(name, port, priority, 1, 2)
+            };
             servers.push(cfg);
         }
         let pool = ProviderPool::new(servers, ProxyConfig::default(), 2, 1, 0, &[]);
-        // The second request sees the auth lock left by the first.
         for id in ["<missing@test>", "<also-missing@test>"] {
             let result = pool.stat_article(id, None, None).await;
             if failing_priority == Some(0) {
@@ -1037,17 +721,19 @@ async fn test_stat_article_auth_failure_only_invalidates_primary_misses() {
         if failing_priority == Some(0) {
             assert!(pool.stat_article("<hit@test>", None, None).await.unwrap());
         }
-        for task in tasks {
-            task.abort();
-        }
     }
 }
 
 #[tokio::test]
 async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects() {
-    // 1) Primary returns 430 while backup disconnects on STAT -> must return Err (backup might have it).
-    let (primary_port, primary_srv) = spawn_mock_nntp(MockServerState::new(HashMap::new())).await;
-    let (backup_port, backup_srv) = spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
+    // 1) Primary returns 430 while backup disconnects on STAT -> must return Err.
+    let (primary_port, _primary_srv) = spawn_mock_nntp(MockServerState::empty().into_arc()).await;
+    let (backup_port, _backup_srv) = spawn_mock_nntp(
+        MockServerState::empty()
+            .with_stat_action(MockStatAction::Close)
+            .into_arc(),
+    )
+    .await;
     let pool = ProviderPool::new(
         vec![
             make_server_cfg("primary", primary_port, 0, 1, 2),
@@ -1063,20 +749,19 @@ async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects()
         .stat_article("<maybe-on-backup@test>", None, None)
         .await
         .expect_err("primary 430 + backup disconnect must return Err, not Ok(false)");
-    assert!(
-        matches!(err, NntpError::ConnectionClosed),
-        "expected ConnectionClosed, got {err:?}"
-    );
-    primary_srv.abort();
-    backup_srv.abort();
+    assert!(matches!(err, NntpError::ConnectionClosed));
 
     // 2) Primary disconnects on STAT while backup confirms 223 -> still returns Ok(true).
-    let (drop_primary_port, drop_primary_srv) =
-        spawn_stat_mock_nntp(StatMockMode::CloseOnStat).await;
-    let mut backup_bodies = HashMap::new();
-    backup_bodies.insert("<on-backup@test>".to_string(), b"ok\r\n".to_vec());
-    let (hit_backup_port, hit_backup_srv) =
-        spawn_mock_nntp(MockServerState::new(backup_bodies)).await;
+    let (drop_primary_port, _drop_primary_srv) = spawn_mock_nntp(
+        MockServerState::empty()
+            .with_stat_action(MockStatAction::Close)
+            .into_arc(),
+    )
+    .await;
+    let (hit_backup_port, _hit_backup_srv) = spawn_mock_nntp(MockServerState::new(HashMap::from(
+        [("<on-backup@test>".to_string(), b"ok\r\n".to_vec())],
+    )))
+    .await;
     let failover_pool = ProviderPool::new(
         vec![
             make_server_cfg("primary", drop_primary_port, 0, 1, 2),
@@ -1092,16 +777,19 @@ async fn test_stat_article_returns_err_when_primary_430_and_backup_disconnects()
         .stat_article("<on-backup@test>", None, None)
         .await
         .expect("backup 223 must succeed despite primary disconnect"));
-    drop_primary_srv.abort();
-    hit_backup_srv.abort();
 }
 
 #[tokio::test]
 async fn refused_tcp_connection_uses_bounded_setup_retries() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cfg = make_server_cfg("refused", listener.local_addr().unwrap().port(), 0, 1, 1);
-    drop(listener);
-    let pool = ProviderPool::new(vec![cfg], ProxyConfig::default(), 1, 3, 0, &[]);
+    let port = unused_local_port().await;
+    let pool = ProviderPool::new(
+        vec![make_server_cfg("refused", port, 0, 1, 1)],
+        ProxyConfig::default(),
+        1,
+        3,
+        0,
+        &[],
+    );
     let result = pool.stat_article("<article@test>", None, None).await;
     assert!(matches!(result, Err(NntpError::ConnectFailed(_))));
     assert_eq!(pool.total_retries.load(Ordering::Relaxed), 2);
@@ -1110,19 +798,14 @@ async fn refused_tcp_connection_uses_bounded_setup_retries() {
 #[tokio::test]
 async fn tunnel_retries_transient_errors_only_within_budget() {
     for (statuses, success) in [
-        (&[503, 200][..], true),
+        (&[503u16, 200][..], true),
         (&[502, 504, 503][..], false),
         (&[407][..], false),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = ProxyConfig {
-            http_proxy: Some(format!("http://{}", listener.local_addr().unwrap())),
-            nntp_over_http_connect: true,
-            ..Default::default()
-        };
-        let tunnel = tokio::spawn(async move {
-            for code in statuses {
-                let (socket, _) = listener.accept().await.unwrap();
+        let statuses_vec: Vec<u16> = statuses.to_vec();
+        let (proxy_addr, _tunnel) = spawn_raw_tcp_mock(move |socket, idx| {
+            let code = statuses_vec[idx];
+            async move {
                 let mut reader = BufReader::new(socket);
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap() > 0 {
@@ -1136,7 +819,7 @@ async fn tunnel_retries_transient_errors_only_within_budget() {
                     .write_all(format!("HTTP/1.1 {code} proxy\r\n\r\n").as_bytes())
                     .await
                     .unwrap();
-                if *code == 200 {
+                if code == 200 {
                     reader
                         .get_mut()
                         .write_all(b"200 NNTP ready\r\n")
@@ -1152,9 +835,22 @@ async fn tunnel_retries_transient_errors_only_within_budget() {
                         .unwrap();
                 }
             }
-        });
-        let cfg = make_server_cfg("tunneled", 119, 0, 1, 1);
-        let pool = ProviderPool::new(vec![cfg], proxy, 1, 3, 0, &[]);
+        })
+        .await;
+
+        let proxy = ProxyConfig {
+            http_proxy: Some(format!("http://{proxy_addr}")),
+            nntp_over_http_connect: true,
+            ..Default::default()
+        };
+        let pool = ProviderPool::new(
+            vec![make_server_cfg("tunneled", 119, 0, 1, 1)],
+            proxy,
+            1,
+            3,
+            0,
+            &[],
+        );
         let batch = pool
             .fetch_batch(&["<article@test>".into()], None, None)
             .await;
@@ -1163,9 +859,5 @@ async fn tunnel_retries_transient_errors_only_within_budget() {
             pool.total_retries.load(Ordering::Relaxed),
             statuses.len() as u64 - 1
         );
-        tokio::time::timeout(Duration::from_secs(2), tunnel)
-            .await
-            .unwrap()
-            .unwrap();
     }
 }

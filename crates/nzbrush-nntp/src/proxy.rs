@@ -627,18 +627,32 @@ mod tests {
         );
     }
 
+    async fn spawn_one_shot_proxy<F, Fut>(
+        handler: F,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            handler(sock).await;
+        });
+        (addr, srv)
+    }
+
     #[tokio::test]
     async fn socks5_auth_rejection_and_0xff_classify_as_auth_failed() {
         // 1. Proxy requires auth and rejects offered no-auth method with 0xFF
         {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
+            let (proxy_addr, srv) = spawn_one_shot_proxy(|mut sock| async move {
                 let mut greet = [0u8; 3];
                 sock.read_exact(&mut greet).await.unwrap();
                 sock.write_all(&[0x05, 0xFF]).await.unwrap();
-            });
+            })
+            .await;
             let cfg = ProxyConfig {
                 socks5_url: Some(format!("socks5://{proxy_addr}")),
                 ..Default::default()
@@ -661,17 +675,15 @@ mod tests {
 
         // 2. Proxy accepts RFC 1929 (0x02) and rejects credentials with status 0x01
         {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
+            let (proxy_addr, srv) = spawn_one_shot_proxy(|mut sock| async move {
                 let mut greet = [0u8; 4];
                 sock.read_exact(&mut greet).await.unwrap();
                 sock.write_all(&[0x05, 0x02]).await.unwrap();
                 let mut buf = [0u8; 64];
                 let _ = sock.read(&mut buf).await.unwrap();
                 sock.write_all(&[0x01, 0x01]).await.unwrap();
-            });
+            })
+            .await;
             let cfg = ProxyConfig {
                 socks5_url: Some(format!("socks5://alice:wrongpass@{proxy_addr}")),
                 ..Default::default()
@@ -697,16 +709,16 @@ mod tests {
     async fn http_connect_accepts_lf_headers_and_rejects_16kib_overflow() {
         // 1. Bare `\n\n` end-of-headers works without consuming tunnel payload
         {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
+            let (proxy_addr, srv) = spawn_one_shot_proxy(|mut sock| async move {
                 let mut req = [0u8; 256];
                 let _ = sock.read(&mut req).await.unwrap();
-                sock.write_all(b"HTTP/1.1 200 Connection Established\nProxy-Agent: mock\n\n200 Ready\r\n")
-                    .await
-                    .unwrap();
-            });
+                sock.write_all(
+                    b"HTTP/1.1 200 Connection Established\nProxy-Agent: mock\n\n200 Ready\r\n",
+                )
+                .await
+                .unwrap();
+            })
+            .await;
             let cfg = ProxyConfig {
                 http_proxy: Some(format!("http://{proxy_addr}")),
                 nntp_over_http_connect: true,
@@ -729,16 +741,14 @@ mod tests {
 
         // 2. >16 KiB headers without terminator fail with NntpError::Proxy
         {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
+            let (proxy_addr, srv) = spawn_one_shot_proxy(|mut sock| async move {
                 let mut req = [0u8; 256];
                 let _ = sock.read(&mut req).await.unwrap();
                 let mut huge = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
                 huge.resize(17000, b'A');
                 let _ = sock.write_all(&huge).await;
-            });
+            })
+            .await;
             let cfg = ProxyConfig {
                 http_proxy: Some(format!("http://{proxy_addr}")),
                 nntp_over_http_connect: true,
