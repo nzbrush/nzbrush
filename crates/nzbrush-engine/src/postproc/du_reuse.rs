@@ -1,5 +1,6 @@
 use super::archive_ops::{
-    find_archive_entrypoints_for_job, needs_pre_unpack_rar_recovery_excluding, NestedPar2Mutations,
+    find_archive_entrypoints_for_job, has_explicit_archive_or_volume_ext,
+    needs_pre_unpack_rar_recovery_excluding, NestedPar2Mutations,
 };
 use super::fs_ops::{
     insert_normalized_path, list_non_meta_files, nearest_existing_ancestor, normalize_lexical_path,
@@ -9,9 +10,8 @@ use super::fs_ops::{
 use crate::fault::FaultInjector;
 use nzbrush_core::archive::{
     detect_archive_format, discover_rar_volumes_with_passwords, effective_rar_set_key,
-    parse_7z_volume_name, parse_7z_volume_path, parse_rar_volume_name, parse_zip_volume_path,
-    strip_dedup_numeric_suffix, ArchiveFormat, DirectUnpackCompletedSet, DirectUnpackMultiSetMeta,
-    ExtractReport, PasswordCandidate,
+    ArchiveFormat, DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractReport,
+    PasswordCandidate,
 };
 use nzbrush_core::config::Config;
 use nzbrush_core::error::Result;
@@ -380,59 +380,7 @@ pub(super) fn logical_path_eq(work_dir: &Path, a: &Path, b: &Path) -> bool {
 /// filename extension (including `.rar`, `.partN.rar`, `.r00`..`.z99`, `.zip`, `.zip.NNN`, `.7z`,
 /// `.7z.NNN`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`, and `.001`..`.999`).
 pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
-    if detect_archive_format(path).is_some()
-        || parse_7z_volume_path(path).is_some()
-        || parse_zip_volume_path(path).is_some()
-    {
-        return true;
-    }
-    let Some(leaf) = path.file_name().map(|s| s.to_string_lossy()) else {
-        return false;
-    };
-    let lower = leaf.to_ascii_lowercase();
-    let check_name = |name: &str| -> bool {
-        if parse_rar_volume_name(name).is_some()
-            || parse_7z_volume_name(name).is_some()
-            || parse_zip_volume_path(Path::new(name)).is_some()
-        {
-            return true;
-        }
-        let Some((_, ext)) = name.rsplit_once('.') else {
-            return false;
-        };
-        if matches!(
-            ext,
-            "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz"
-        ) {
-            return true;
-        }
-        let ext_bytes = ext.as_bytes();
-        // Split archive volumes `.r00`..`.z99` (covers `.r00`..`.r99`, `.s00`..`.s99`, `.z01`..`.z99`).
-        if ext_bytes.len() == 3
-            && (b'r'..=b'z').contains(&ext_bytes[0])
-            && ext_bytes[1].is_ascii_digit()
-            && ext_bytes[2].is_ascii_digit()
-        {
-            return true;
-        }
-        // Numeric split volumes `.001`..`.999`.
-        if ext_bytes.len() == 3
-            && ext_bytes.iter().all(|b| b.is_ascii_digit())
-            && ext.parse::<u32>().is_ok_and(|n| n >= 1)
-        {
-            return true;
-        }
-        false
-    };
-    if check_name(&lower) {
-        return true;
-    }
-    if let Some((base, _)) = strip_dedup_numeric_suffix(&lower) {
-        if check_name(&base) {
-            return true;
-        }
-    }
-    false
+    detect_archive_format(path).is_some() || has_explicit_archive_or_volume_ext(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +470,71 @@ struct NormalizedRename<'a> {
     src_key: LogicalPathKey,
     dst_key: LogicalPathKey,
     dst: &'a Path,
+}
+
+fn push_checked_zero_copy_rename<'a>(
+    norm: &WorkDirPathNormalizer,
+    unpack_staging: &Path,
+    unpack_staging_key: &LogicalPathKey,
+    src: &'a Path,
+    dst: &'a Path,
+    ordered_renames: &mut Vec<NormalizedRename<'a>>,
+) -> std::result::Result<LogicalPathKey, &'static str> {
+    let src_key = norm.key(src);
+    let dst_key = norm.key(dst);
+    if dst.starts_with(unpack_staging)
+        || src.starts_with(unpack_staging)
+        || dst_key.starts_with(unpack_staging_key)
+        || src_key.starts_with(unpack_staging_key)
+    {
+        return Err("rename_touched_unpack_staging");
+    }
+    ordered_renames.push(NormalizedRename {
+        src_key,
+        dst_key: dst_key.clone(),
+        dst,
+    });
+    Ok(dst_key)
+}
+
+fn apply_ordered_renames_to_source(
+    orig_src: &Path,
+    orig_key: &LogicalPathKey,
+    ordered_renames: &[NormalizedRename<'_>],
+) -> std::result::Result<(PathBuf, LogicalPathKey, bool), &'static str> {
+    let mut cur_path = orig_src.to_path_buf();
+    let mut cur_key = orig_key.clone();
+    let mut was_renamed = false;
+    for ren in ordered_renames {
+        if cur_key == ren.src_key {
+            if ren.src_key != ren.dst_key {
+                was_renamed = true;
+            }
+            cur_path = ren.dst.to_path_buf();
+            cur_key = ren.dst_key.clone();
+        } else if cur_key == ren.dst_key && ren.src_key != ren.dst_key {
+            return Err("direct_unpack_source_overwritten");
+        }
+    }
+    Ok((cur_path, cur_key, was_renamed))
+}
+
+fn has_unmatched_renamed_archive_dest(
+    ordered_renames: &[NormalizedRename<'_>],
+    reusable_set: &HashSet<PathBuf>,
+) -> bool {
+    for (idx, ren) in ordered_renames.iter().enumerate() {
+        if ordered_renames[idx + 1..]
+            .iter()
+            .any(|later| later.src_key == ren.dst_key)
+        {
+            continue;
+        }
+        if !path_matches_path_set(reusable_set, ren.dst) && is_archive_or_volume_path(ren.dst) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Evaluate per-set Direct Unpack reuse when `DirectUnpackMultiSetMeta` was attached to `du_rep`
@@ -617,23 +630,19 @@ fn evaluate_multiset_direct_unpack_reuse(
         let mut zc_dst_keys: HashSet<LogicalPathKey> =
             HashSet::with_capacity(rrep.zero_copy_renames.len());
         for (src, dst) in &rrep.zero_copy_renames {
-            let src_key = norm.key(src);
-            let dst_key = norm.key(dst);
-            if dst.starts_with(unpack_staging)
-                || src.starts_with(unpack_staging)
-                || dst_key.starts_with(&unpack_staging_key)
-                || src_key.starts_with(&unpack_staging_key)
-            {
-                return Ok(DirectUnpackReuseDecision::Fallback {
-                    reason: "rename_touched_unpack_staging",
-                });
+            match push_checked_zero_copy_rename(
+                &norm,
+                unpack_staging,
+                &unpack_staging_key,
+                src,
+                dst,
+                &mut ordered_renames,
+            ) {
+                Ok(dst_key) => {
+                    zc_dst_keys.insert(dst_key);
+                }
+                Err(reason) => return Ok(DirectUnpackReuseDecision::Fallback { reason }),
             }
-            zc_dst_keys.insert(dst_key.clone());
-            ordered_renames.push(NormalizedRename {
-                src_key,
-                dst_key,
-                dst: dst.as_path(),
-            });
         }
         if !rrep.all_zero_copy_renames || rrep.repaired_slices > 0 {
             for fname in &rrep.repaired_files {
@@ -711,25 +720,14 @@ fn evaluate_multiset_direct_unpack_reuse(
                 break;
             }
 
-            let mut cur_path = orig_src.clone();
-            let mut cur_key = orig_key.clone();
-            let mut was_renamed = false;
-
-            for ren in &ordered_renames {
-                if cur_key == ren.src_key {
-                    if ren.src_key != ren.dst_key {
-                        was_renamed = true;
+            let (cur_path, cur_key, was_renamed) =
+                match apply_ordered_renames_to_source(orig_src, &orig_key, &ordered_renames) {
+                    Ok(res) => res,
+                    Err(reason) => {
+                        set_invalid = Some(reason);
+                        break;
                     }
-                    cur_path = ren.dst.to_path_buf();
-                    cur_key = ren.dst_key.clone();
-                } else if cur_key == ren.dst_key && ren.src_key != ren.dst_key {
-                    set_invalid = Some("direct_unpack_source_overwritten");
-                    break;
-                }
-            }
-            if set_invalid.is_some() {
-                break;
-            }
+                };
             if rar_repair_keys.contains(&cur_key) {
                 invalidated_by_rar = true;
                 set_invalid = Some("rar_repair_occurred");
@@ -919,21 +917,8 @@ fn evaluate_multiset_direct_unpack_reuse(
         }
     }
 
-    let mut has_unmatched_renamed_archive = false;
-    for (idx, ren) in ordered_renames.iter().enumerate() {
-        if ordered_renames[idx + 1..]
-            .iter()
-            .any(|later| later.src_key == ren.dst_key)
-        {
-            continue;
-        }
-        if !path_matches_path_set(&all_reusable_remapped_set, ren.dst)
-            && is_archive_or_volume_path(ren.dst)
-        {
-            has_unmatched_renamed_archive = true;
-            break;
-        }
-    }
+    let has_unmatched_renamed_archive =
+        has_unmatched_renamed_archive_dest(&ordered_renames, &all_reusable_remapped_set);
 
     let needs_other_rar_recovery = needs_pre_unpack_rar_recovery_excluding(
         &post_rename_work_files,
@@ -1176,22 +1161,16 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
     let mut ordered_renames: Vec<NormalizedRename<'_>> = Vec::new();
     for rrep in par2_repair_reports {
         for (src, dst) in &rrep.zero_copy_renames {
-            let src_key = norm.key(src);
-            let dst_key = norm.key(dst);
-            if dst.starts_with(unpack_staging)
-                || src.starts_with(unpack_staging)
-                || dst_key.starts_with(&unpack_staging_key)
-                || src_key.starts_with(&unpack_staging_key)
-            {
-                return Ok(DirectUnpackReuseDecision::Fallback {
-                    reason: "rename_touched_unpack_staging",
-                });
+            if let Err(reason) = push_checked_zero_copy_rename(
+                &norm,
+                unpack_staging,
+                &unpack_staging_key,
+                src,
+                dst,
+                &mut ordered_renames,
+            ) {
+                return Ok(DirectUnpackReuseDecision::Fallback { reason });
             }
-            ordered_renames.push(NormalizedRename {
-                src_key,
-                dst_key,
-                dst: dst.as_path(),
-            });
         }
     }
 
@@ -1202,23 +1181,11 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
 
     for orig_src in &du_rep.source_volumes {
         let orig_key = norm.key(orig_src);
-        let mut cur_path = orig_src.clone();
-        let mut cur_key = orig_key.clone();
-        let mut was_renamed = false;
-
-        for ren in &ordered_renames {
-            if cur_key == ren.src_key {
-                if ren.src_key != ren.dst_key {
-                    was_renamed = true;
-                }
-                cur_path = ren.dst.to_path_buf();
-                cur_key = ren.dst_key.clone();
-            } else if cur_key == ren.dst_key && ren.src_key != ren.dst_key {
-                return Ok(DirectUnpackReuseDecision::Fallback {
-                    reason: "direct_unpack_source_overwritten",
-                });
-            }
-        }
+        let (cur_path, cur_key, was_renamed) =
+            match apply_ordered_renames_to_source(orig_src, &orig_key, &ordered_renames) {
+                Ok(res) => res,
+                Err(reason) => return Ok(DirectUnpackReuseDecision::Fallback { reason }),
+            };
 
         if !cur_path.is_file() {
             return Ok(DirectUnpackReuseDecision::Fallback {
@@ -1267,18 +1234,10 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job(
         }
     }
 
-    for (idx, ren) in ordered_renames.iter().enumerate() {
-        if ordered_renames[idx + 1..]
-            .iter()
-            .any(|later| later.src_key == ren.dst_key)
-        {
-            continue;
-        }
-        if !path_matches_path_set(&remapped_set, ren.dst) && is_archive_or_volume_path(ren.dst) {
-            return Ok(DirectUnpackReuseDecision::Fallback {
-                reason: "renamed_archive_not_in_direct_unpack",
-            });
-        }
+    if has_unmatched_renamed_archive_dest(&ordered_renames, &remapped_set) {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "renamed_archive_not_in_direct_unpack",
+        });
     }
 
     if needs_pre_unpack_rar_recovery_excluding(

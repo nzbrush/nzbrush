@@ -1,12 +1,13 @@
 use super::fs_ops::{
-    insert_normalized_path, is_primary_par2_file_path, path_rel_forward_slash,
-    paths_refer_to_same_file,
+    collect_damaged_par2_paths, insert_normalized_path, is_primary_par2_file_path,
+    path_rel_forward_slash, paths_refer_to_same_file,
 };
+use nzbrush_core::config::Config;
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
-    disambiguate_par2_target_filenames, is_quick_check_ignored_file, load_par2_files,
-    par2_report_owned_paths, safe_par2_target_path, Par2RecoverySliceData, Par2RepairReport,
-    Par2Set, Par2VerifyReport,
+    apply_quick_check_ext_ignore, disambiguate_par2_target_filenames, is_quick_check_ignored_file,
+    load_par2_files, par2_report_owned_paths, safe_par2_target_path, Par2RecoverySliceData,
+    Par2RepairReport, Par2Set, Par2VerifyReport,
 };
 use nzbrush_core::rar_recovery::RarRecoveryReport;
 use nzbrush_core::state::{StageLogEntry, StateStore};
@@ -844,5 +845,180 @@ pub(super) fn sync_par2_renamed_job_files(
             renames = %format_capped_list(&synced_renames, 15),
             "Synced PAR2 renamed job files"
         );
+    }
+}
+
+pub(super) fn collect_other_set_exclusions(
+    sid: [u8; 16],
+    base_exclusions: Option<&HashSet<PathBuf>>,
+    owned_by_set: &HashMap<[u8; 16], Vec<PathBuf>>,
+) -> HashSet<PathBuf> {
+    let mut exclude_extra = base_exclusions.cloned().unwrap_or_default();
+    for (other_sid, paths) in owned_by_set {
+        if *other_sid != sid {
+            exclude_extra.extend(paths.iter().cloned());
+        }
+    }
+    exclude_extra
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_and_record_quick_check_ext_ignore(
+    nzo_id: &str,
+    scope: &str,
+    set_label: &str,
+    index_file: &str,
+    vrep: &mut Par2VerifyReport,
+    ignore_exts: &[String],
+    log_not_applied: bool,
+    actions: &mut Vec<String>,
+) {
+    if let Some(ignored_res) = apply_quick_check_ext_ignore(vrep, ignore_exts) {
+        let decision = if ignored_res.non_ignored_needs_reconstruction {
+            "realign_only"
+        } else {
+            "skip_repair"
+        };
+        tracing::info!(
+            component = "par2",
+            nzo_id = %nzo_id,
+            scope,
+            set_id = %&vrep.set_id[..8],
+            index_file = %index_file,
+            skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
+            decision,
+            "PAR2 quick_check_ext_ignore skipped missing/damaged ignored extensions"
+        );
+        let suffix = if ignored_res.non_ignored_needs_reconstruction {
+            "renaming/realigning intact non-ignored files"
+        } else {
+            "all non-ignored files intact, skipping repair"
+        };
+        actions.push(format!(
+            "{set_label} {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {suffix}",
+            &vrep.set_id[..8],
+            ignored_res.skipped_files.len(),
+            ignored_res.skipped_files.join(", "),
+        ));
+    } else if log_not_applied {
+        log_quick_check_ext_ignore_not_applied(nzo_id, scope, vrep, ignore_exts);
+    }
+}
+
+pub(super) enum UnrepairablePar2Decision {
+    ContinueKeepBroken,
+    Abort(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_unrepairable_par2_set(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    nzo_id: &str,
+    scope: &str,
+    dir_rel: Option<&str>,
+    base_dir: &Path,
+    index_file: &str,
+    vrep: &Par2VerifyReport,
+    check_unsafe_paths: bool,
+    set_label: &str,
+    actions: &mut Vec<String>,
+    stages: &mut Vec<StageLogEntry>,
+    partial_broken_reasons: &mut Vec<String>,
+    partial_broken_pp_status: &mut i32,
+    broken_output_files: &mut HashSet<PathBuf>,
+) -> UnrepairablePar2Decision {
+    let unsafe_names: Vec<&str> = if check_unsafe_paths {
+        vrep.files
+            .iter()
+            .filter(|f| f.unsafe_path)
+            .map(|f| f.filename.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shortfall_slices = vrep
+        .missing_or_damaged_slices
+        .saturating_sub(vrep.available_recovery_slices);
+    let dir_field = dir_rel.unwrap_or(".");
+    if cfg.keep_broken_archives {
+        tracing::warn!(
+            component = "par2",
+            nzo_id = %nzo_id,
+            scope,
+            dir = %dir_field,
+            set_id = %&vrep.set_id[..8],
+            index_file = %index_file,
+            needed_slices = vrep.missing_or_damaged_slices,
+            available_slices = vrep.available_recovery_slices,
+            shortfall_slices,
+            unsafe_paths = !unsafe_names.is_empty(),
+            keep_broken_archives = cfg.keep_broken_archives,
+            "PAR2 set unrepairable; continuing due to keep_broken_archives"
+        );
+    } else {
+        tracing::error!(
+            component = "par2",
+            nzo_id = %nzo_id,
+            scope,
+            dir = %dir_field,
+            set_id = %&vrep.set_id[..8],
+            index_file = %index_file,
+            needed_slices = vrep.missing_or_damaged_slices,
+            available_slices = vrep.available_recovery_slices,
+            shortfall_slices,
+            unsafe_paths = !unsafe_names.is_empty(),
+            keep_broken_archives = cfg.keep_broken_archives,
+            "PAR2 set unrepairable"
+        );
+    }
+    let msg = if !unsafe_names.is_empty() {
+        format!(
+            "{set_label} verification failed for set {}: unrepresentable filename(s): {:?}",
+            &vrep.set_id[..8],
+            unsafe_names
+        )
+    } else {
+        format!(
+            "{set_label} repair failed for set {}: need {} blocks, only {} available",
+            &vrep.set_id[..8],
+            vrep.missing_or_damaged_slices,
+            vrep.available_recovery_slices
+        )
+    };
+    if cfg.keep_broken_archives {
+        let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
+        actions.push(warn_msg.clone());
+        let _ = store.record_warning("WARNING", &warn_msg);
+        partial_broken_reasons.push(msg);
+        *partial_broken_pp_status |= 1;
+        collect_damaged_par2_paths(base_dir, vrep, broken_output_files);
+        return UnrepairablePar2Decision::ContinueKeepBroken;
+    }
+    actions.push(msg.clone());
+    stages.push(StageLogEntry {
+        name: "Repair".into(),
+        actions: std::mem::take(actions),
+    });
+    UnrepairablePar2Decision::Abort(msg)
+}
+
+pub(super) fn format_par2_repair_action(
+    reconstruct_prefix: &str,
+    repair_prefix: &str,
+    vrep: &Par2VerifyReport,
+    rrep: &Par2RepairReport,
+) -> String {
+    let total_read_bytes = vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
+    if rrep.repaired_slices == 0 && !rrep.repaired_files.is_empty() {
+        format!(
+            "{reconstruct_prefix} {:?} (0 recovery slices needed, repair_read={}B, total_reread={}B)",
+            rrep.repaired_files, rrep.disk_read_bytes, total_read_bytes
+        )
+    } else {
+        format!(
+            "{repair_prefix} {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
+            rrep.repaired_slices, rrep.in_place, rrep.repaired_files, rrep.disk_read_bytes, total_read_bytes
+        )
     }
 }

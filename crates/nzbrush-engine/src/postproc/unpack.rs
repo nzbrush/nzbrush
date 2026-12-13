@@ -15,7 +15,7 @@ use super::fs_ops::{
     StagingDirGuard,
 };
 use super::par2_helpers::{append_repair_stage_actions, record_rar_repaired_paths};
-use super::publish::{maybe_run_pp_script, persist_postproc_checkpoint};
+use super::publish::{fail_postproc_with_script, persist_postproc_checkpoint};
 use super::PostProcResult;
 use crate::fault::FaultInjector;
 use crate::scripts::PostProcScriptContext;
@@ -144,6 +144,31 @@ fn archive_format_label(fmt: Option<ArchiveFormat>) -> &'static str {
     }
 }
 
+fn file_len_or_zero(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn count_matching_volume_bytes(
+    ep: &Path,
+    all_files: &[PathBuf],
+    matches_set: impl Fn(&Path) -> bool,
+) -> (usize, u64) {
+    let parent = ep.parent();
+    let mut count = 0usize;
+    let mut total_b = 0u64;
+    for f in all_files {
+        if f.parent() == parent && matches_set(f) {
+            count += 1;
+            total_b = total_b.saturating_add(file_len_or_zero(f));
+        }
+    }
+    if count > 0 {
+        (count, total_b)
+    } else {
+        (1, file_len_or_zero(ep))
+    }
+}
+
 fn summarize_archive_sets(entrypoints: &[PathBuf], all_files: &[PathBuf]) -> String {
     const LIMIT: usize = 15;
     let mut parts: Vec<String> = Vec::with_capacity(entrypoints.len().min(LIMIT) + 1);
@@ -157,65 +182,31 @@ fn summarize_archive_sets(entrypoints: &[PathBuf], all_files: &[PathBuf]) -> Str
         let (vols, bytes) = match fmt {
             Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5) => {
                 if let Some(first) = parse_rar_volume_name(&fname) {
-                    let parent = ep.parent();
-                    let mut count = 0usize;
-                    let mut total_b = 0u64;
-                    for f in all_files {
-                        if f.parent() != parent {
-                            continue;
-                        }
+                    count_matching_volume_bytes(ep, all_files, |f| {
                         let cname = f
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        if let Some(cand) = parse_rar_volume_name(&cname) {
-                            if cand.scheme == first.scheme
+                        parse_rar_volume_name(&cname).is_some_and(|cand| {
+                            cand.scheme == first.scheme
                                 && cand.stem.eq_ignore_ascii_case(first.stem)
-                            {
-                                count += 1;
-                                total_b = total_b.saturating_add(
-                                    std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
-                                );
-                            }
-                        }
-                    }
-                    if count > 0 {
-                        (count, total_b)
-                    } else {
-                        (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
-                    }
+                        })
+                    })
                 } else {
-                    (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                    (1, file_len_or_zero(ep))
                 }
             }
             Some(ArchiveFormat::SevenZ) => {
                 if let Some(first) = parse_7z_volume_path(ep) {
-                    let parent = ep.parent();
-                    let mut count = 0usize;
-                    let mut total_b = 0u64;
-                    for f in all_files {
-                        if f.parent() != parent {
-                            continue;
-                        }
-                        if let Some(cand) = parse_7z_volume_path(f) {
-                            if cand.stem.eq_ignore_ascii_case(first.stem) {
-                                count += 1;
-                                total_b = total_b.saturating_add(
-                                    std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
-                                );
-                            }
-                        }
-                    }
-                    if count > 0 {
-                        (count, total_b)
-                    } else {
-                        (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
-                    }
+                    count_matching_volume_bytes(ep, all_files, |f| {
+                        parse_7z_volume_path(f)
+                            .is_some_and(|cand| cand.stem.eq_ignore_ascii_case(first.stem))
+                    })
                 } else {
-                    (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0))
+                    (1, file_len_or_zero(ep))
                 }
             }
-            _ => (1, std::fs::metadata(ep).map(|m| m.len()).unwrap_or(0)),
+            _ => (1, file_len_or_zero(ep)),
         };
         parts.push(format!("{fmt_label}:{fname}(vols={vols},bytes={bytes})"));
     }
@@ -263,48 +254,218 @@ struct OuterUnpackFoldCtx<'a> {
     pub archive_source_files: &'a mut HashSet<PathBuf>,
 }
 
-async fn apply_outer_extract_outcome(
+fn verify_extracted_files_present(files: &[PathBuf], err_context: &str) -> Result<()> {
+    for ef in files {
+        if !ef.is_file() {
+            return Err(NzbError::Storage(format!(
+                "{err_context}: {}",
+                ef.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unknown".into())
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn compute_extract_report_metrics(
+    rep: &ExtractReport,
+    passwords: &[PasswordCandidate],
+) -> (u64, usize) {
+    let extracted_bytes: u64 = rep.extracted_files.iter().map(|p| file_len_or_zero(p)).sum();
+    let nested_archives =
+        find_archive_entrypoints_with_passwords(&rep.extracted_files, passwords).len();
+    (extracted_bytes, nested_archives)
+}
+
+fn push_unpack_action_with_collisions(
+    unpack_actions: &mut Vec<String>,
+    action: String,
+    collision_renames: usize,
+) {
+    unpack_actions.push(action);
+    if collision_renames > 0 {
+        unpack_actions.push(format!(
+            "Renamed {collision_renames} colliding archive member(s)"
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_outer_extract_files(
+    rep: &ExtractReport,
+    sources: impl IntoIterator<Item = PathBuf>,
+    normalize_sources: bool,
+    passwords: &[PasswordCandidate],
+    job_pw: Option<&str>,
+    script_ctx: &mut PostProcScriptContext,
+    extracted_any: &mut bool,
+    expected_extracted_files: &mut Vec<PathBuf>,
+    archive_source_files: &mut HashSet<PathBuf>,
+) {
+    *extracted_any = true;
+    expected_extracted_files.extend(rep.extracted_files.iter().cloned());
+    record_extract_password_meta(rep, passwords, job_pw, script_ctx);
+    for src in sources {
+        if normalize_sources {
+            insert_normalized_path(archive_source_files, src);
+        } else {
+            archive_source_files.insert(src);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_direct_unpack_reuse_report(
+    nzo_id: &str,
+    direct_unpack_mode: &str,
+    arch_name: Option<&str>,
+    renamed_volumes: usize,
+    rep: &ExtractReport,
+    sources: impl IntoIterator<Item = PathBuf>,
+    passwords: &[PasswordCandidate],
+    job_pw: Option<&str>,
+    script_ctx: &mut PostProcScriptContext,
+    extracted_any: &mut bool,
+    expected_extracted_files: &mut Vec<PathBuf>,
+    archive_source_files: &mut HashSet<PathBuf>,
+    unpack_actions: &mut Vec<String>,
+    action: String,
+) {
+    record_outer_extract_files(
+        rep,
+        sources,
+        true,
+        passwords,
+        job_pw,
+        script_ctx,
+        extracted_any,
+        expected_extracted_files,
+        archive_source_files,
+    );
+    let (extracted_bytes, nested_archives) = compute_extract_report_metrics(rep, passwords);
+    tracing::info!(
+        component = "unpack",
+        nzo_id = %nzo_id,
+        direct_unpack = direct_unpack_mode,
+        renamed_volumes,
+        archive = arch_name.unwrap_or("-"),
+        format = archive_format_label(Some(rep.format)),
+        volumes = rep.source_volumes.len(),
+        extracted_files = rep.extracted_files.len(),
+        extracted_bytes,
+        nested_archives,
+        collision_renames = rep.collision_renames,
+        encrypted = rep.encrypted,
+        password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
+        "Reused Direct Unpack output"
+    );
+    push_unpack_action_with_collisions(unpack_actions, action, rep.collision_renames);
+}
+
+fn consume_nested_archive_sources(
+    sources: &[PathBuf],
+    expected_extracted_files: &mut Vec<PathBuf>,
+    nested_par2_cache: &Arc<Mutex<NestedPar2Cache>>,
+) {
+    let mut removed_inner_sources: HashSet<PathBuf> = HashSet::new();
+    for src in sources {
+        insert_normalized_path(&mut removed_inner_sources, src.clone());
+    }
+    expected_extracted_files.retain(|p| !path_matches_path_set(&removed_inner_sources, p));
+    let mut cache_guard = nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
+    for src in sources {
+        let _ = std::fs::remove_file(src);
+        cache_guard.invalidate_path(src);
+    }
+}
+
+enum ExtractOutcomeScope<'a> {
+    Outer,
+    Nested {
+        depth: usize,
+        nested_par2_cache: &'a Arc<Mutex<NestedPar2Cache>>,
+        unpacked_round: &'a mut bool,
+        used_direct_unpack: bool,
+        verified_ok: bool,
+    },
+}
+
+enum ExtractRetryScope<'a> {
+    Outer {
+        pending_reusable_sets: Option<(
+            &'a mut Vec<DirectUnpackReusableSet>,
+            &'a Arc<Mutex<NestedPar2Cache>>,
+        )>,
+    },
+    Nested {
+        depth: usize,
+        parent_dir: &'a Path,
+        rar_recovery_attempted_dirs: &'a mut HashSet<PathBuf>,
+        nested_par2_cache: &'a Arc<Mutex<NestedPar2Cache>>,
+        unpacked_round: &'a mut bool,
+        used_direct_unpack: bool,
+        verified_ok: bool,
+    },
+}
+
+async fn apply_extract_outcome(
     ctx: &mut OuterUnpackFoldCtx<'_>,
+    scope: ExtractOutcomeScope<'_>,
+    arch_path: &Path,
     arch_name: &str,
     arch_fmt: Option<ArchiveFormat>,
     extract_elapsed_ms: u64,
     outcome: ExtractOutcome,
 ) -> Result<Option<PostProcResult>> {
     let arch_fmt_label = archive_format_label(arch_fmt);
+    let nested_depth = match &scope {
+        ExtractOutcomeScope::Outer => None,
+        ExtractOutcomeScope::Nested { depth, .. } => Some(*depth + 1),
+    };
     match outcome {
         ExtractOutcome::Success(rep) => {
-            for ef in &rep.extracted_files {
-                if !ef.is_file() {
-                    return Err(NzbError::Storage(format!(
-                        "Extracted file disappeared during unpack: {}",
-                        ef.file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "unknown".into())
-                    )));
+            let missing_ctx = if nested_depth.is_some() {
+                "Nested extracted file disappeared during unpack"
+            } else {
+                "Extracted file disappeared during unpack"
+            };
+            verify_extracted_files_present(&rep.extracted_files, missing_ctx)?;
+            match scope {
+                ExtractOutcomeScope::Outer => {
+                    record_outer_extract_files(
+                        &rep,
+                        rep.source_volumes.iter().cloned(),
+                        false,
+                        ctx.passwords,
+                        ctx.job.password.as_deref(),
+                        ctx.script_ctx,
+                        ctx.extracted_any,
+                        ctx.expected_extracted_files,
+                        ctx.archive_source_files,
+                    );
+                }
+                ExtractOutcomeScope::Nested {
+                    nested_par2_cache,
+                    unpacked_round,
+                    ..
+                } => {
+                    *unpacked_round = true;
+                    consume_nested_archive_sources(
+                        &rep.source_volumes,
+                        ctx.expected_extracted_files,
+                        nested_par2_cache,
+                    );
+                    ctx.expected_extracted_files
+                        .extend(rep.extracted_files.iter().cloned());
                 }
             }
-            *ctx.extracted_any = true;
-            ctx.expected_extracted_files
-                .extend(rep.extracted_files.iter().cloned());
-            record_extract_password_meta(
-                &rep,
-                ctx.passwords,
-                ctx.job.password.as_deref(),
-                ctx.script_ctx,
-            );
-            for src in &rep.source_volumes {
-                ctx.archive_source_files.insert(src.clone());
-            }
-            let extracted_bytes: u64 = rep
-                .extracted_files
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum();
-            let nested_archives =
-                find_archive_entrypoints_with_passwords(&rep.extracted_files, ctx.passwords).len();
+            let (extracted_bytes, nested_archives) =
+                compute_extract_report_metrics(&rep, ctx.passwords);
             tracing::info!(
                 component = "unpack",
                 nzo_id = %ctx.job.nzo_id,
+                depth = nested_depth.unwrap_or(0),
                 format = archive_format_label(Some(rep.format)),
                 archive = %arch_name,
                 volumes = rep.source_volumes.len(),
@@ -317,50 +478,61 @@ async fn apply_outer_extract_outcome(
                 elapsed_ms = extract_elapsed_ms,
                 "Archive extracted"
             );
-            ctx.unpack_actions.push(format!(
-                "Unpacked {:?}: {} file(s) (pw_source={:?})",
-                rep.format,
-                rep.extracted_files.len(),
-                rep.used_password_source
-            ));
-            if rep.collision_renames > 0 {
-                ctx.unpack_actions.push(format!(
-                    "Renamed {} colliding archive member(s)",
-                    rep.collision_renames
-                ));
-            }
+            let action = match nested_depth {
+                Some(d) => format!("Recursive unpack depth {d}: {} file(s)", rep.extracted_files.len()),
+                None => format!(
+                    "Unpacked {:?}: {} file(s) (pw_source={:?})",
+                    rep.format,
+                    rep.extracted_files.len(),
+                    rep.used_password_source
+                ),
+            };
+            push_unpack_action_with_collisions(ctx.unpack_actions, action, rep.collision_renames);
             Ok(None)
         }
         ExtractOutcome::PartialCorrupt { report, reason } => {
-            for ef in &report.extracted_files {
-                if !ef.is_file() {
-                    return Err(NzbError::Storage(format!(
-                        "Extracted file disappeared during partial unpack: {}",
-                        ef.file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "unknown".into())
-                    )));
+            let missing_ctx = if nested_depth.is_some() {
+                "Nested extracted file disappeared during partial unpack"
+            } else {
+                "Extracted file disappeared during partial unpack"
+            };
+            verify_extracted_files_present(&report.extracted_files, missing_ctx)?;
+            match scope {
+                ExtractOutcomeScope::Outer => {
+                    record_outer_extract_files(
+                        &report,
+                        report.source_volumes.iter().cloned(),
+                        false,
+                        ctx.passwords,
+                        ctx.job.password.as_deref(),
+                        ctx.script_ctx,
+                        ctx.extracted_any,
+                        ctx.expected_extracted_files,
+                        ctx.archive_source_files,
+                    );
+                }
+                ExtractOutcomeScope::Nested {
+                    nested_par2_cache,
+                    unpacked_round,
+                    ..
+                } => {
+                    *unpacked_round = true;
+                    consume_nested_archive_sources(
+                        &report.source_volumes,
+                        ctx.expected_extracted_files,
+                        nested_par2_cache,
+                    );
+                    ctx.expected_extracted_files
+                        .extend(report.extracted_files.iter().cloned());
                 }
             }
-            *ctx.extracted_any = true;
-            ctx.expected_extracted_files
-                .extend(report.extracted_files.iter().cloned());
-            record_extract_password_meta(
-                &report,
-                ctx.passwords,
-                ctx.job.password.as_deref(),
-                ctx.script_ctx,
-            );
-            for src in &report.source_volumes {
-                ctx.archive_source_files.insert(src.clone());
-            }
-            for cf in &report.corrupt_files {
-                ctx.broken_output_files.insert(cf.clone());
-            }
+            ctx.broken_output_files
+                .extend(report.corrupt_files.iter().cloned());
             let clean_reason = sanitize_error_paths_for_config(&reason, ctx.cfg);
             tracing::warn!(
                 component = "unpack",
                 nzo_id = %ctx.job.nzo_id,
+                depth = nested_depth.unwrap_or(0),
                 format = archive_format_label(Some(report.format)),
                 archive = %arch_name,
                 error = %clean_reason,
@@ -371,20 +543,47 @@ async fn apply_outer_extract_outcome(
                 elapsed_ms = extract_elapsed_ms,
                 "Archive extraction partially failed (keep_broken_archives)"
             );
+            let prefix = match nested_depth {
+                Some(d) => format!("Recursive unpack depth {d} partial (keep_broken)"),
+                None => "Unpack partial (keep_broken)".to_string(),
+            };
             let warn_msg = format!(
-                "Unpack partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
+                "{prefix}: {clean_reason}; retained {} file(s) ({} marked broken)",
                 report.extracted_files.len(),
                 report.corrupt_files.len()
             );
             ctx.partial_broken_reasons.push(clean_reason);
             *ctx.partial_broken_pp_status |= 2;
+            push_unpack_action_with_collisions(
+                ctx.unpack_actions,
+                warn_msg.clone(),
+                report.collision_renames,
+            );
+            let _ = ctx.store.record_warning("WARNING", &warn_msg);
+            Ok(None)
+        }
+        ExtractOutcome::Corrupt(err) if nested_depth.is_some() && ctx.cfg.keep_broken_archives => {
+            let d = nested_depth.unwrap_or(1);
+            let clean_err = sanitize_error_paths_for_config(&err, ctx.cfg);
+            tracing::warn!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                depth = d,
+                format = arch_fmt_label,
+                archive = %arch_name,
+                error = %clean_err,
+                encrypted_policy = ?ctx.cfg.pause_on_pwrar,
+                keep_broken_archives = ctx.cfg.keep_broken_archives,
+                retained_files = 0usize,
+                broken_files = 1usize,
+                elapsed_ms = extract_elapsed_ms,
+                "Nested archive corrupt; continuing due to keep_broken_archives"
+            );
+            let warn_msg = format!("Recursive unpack depth {d} corrupt (keep_broken): {clean_err}");
+            ctx.partial_broken_reasons.push(clean_err);
+            *ctx.partial_broken_pp_status |= 2;
+            ctx.broken_output_files.insert(arch_path.to_path_buf());
             ctx.unpack_actions.push(warn_msg.clone());
-            if report.collision_renames > 0 {
-                ctx.unpack_actions.push(format!(
-                    "Renamed {} colliding archive member(s)",
-                    report.collision_renames
-                ));
-            }
             let _ = ctx.store.record_warning("WARNING", &warn_msg);
             Ok(None)
         }
@@ -394,6 +593,7 @@ async fn apply_outer_extract_outcome(
             tracing::warn!(
                 component = "unpack",
                 nzo_id = %ctx.job.nzo_id,
+                depth = nested_depth.unwrap_or(0),
                 format = arch_fmt_label,
                 archive = %arch_name,
                 error = "wrong_or_missing_password",
@@ -406,12 +606,16 @@ async fn apply_outer_extract_outcome(
                 elapsed_ms = extract_elapsed_ms,
                 "Archive extraction failed: password required or rejected"
             );
+            let prefix = match nested_depth {
+                Some(d) => format!("Recursive unpack depth {d} failed"),
+                None => "Unpacking failed".to_string(),
+            };
             let msg = if ctx.passwords.is_empty() {
-                "Unpacking failed, archive requires a password".to_string()
+                format!("{prefix}, archive requires a password")
             } else {
                 let sources: Vec<&str> = ctx.passwords.iter().map(|c| c.source.as_str()).collect();
                 format!(
-                    "Unpacking failed: decryption or integrity check failed (tried password sources: {})",
+                    "{prefix}: decryption or integrity check failed (tried password sources: {})",
                     sources.join(", ")
                 )
             };
@@ -421,38 +625,63 @@ async fn apply_outer_extract_outcome(
                 actions: std::mem::take(ctx.unpack_actions),
             });
             match ctx.cfg.pause_on_pwrar {
-                EncryptedArchivePolicy::Pause => Ok(Some(PostProcResult::Paused {
-                    reason: msg,
-                    stages: std::mem::take(ctx.stages),
-                })),
-                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
-                    ctx.job.fail_message = msg.clone();
-                    let script_log = maybe_run_pp_script(
-                        ctx.cfg,
-                        ctx.job,
-                        &ctx.job.work_dir,
-                        2,
-                        false,
-                        &[],
-                        ctx.primary_group,
-                        ctx.script_ctx,
-                        ctx.faults,
-                    )
-                    .await;
-                    Ok(Some(PostProcResult::Failed {
+                EncryptedArchivePolicy::Pause => {
+                    if let ExtractOutcomeScope::Nested {
+                        used_direct_unpack: true,
+                        verified_ok,
+                        ..
+                    } = scope
+                    {
+                        if let Ok(files) = list_non_meta_files(&ctx.job.work_dir) {
+                            if !files.is_empty() {
+                                persist_postproc_checkpoint(
+                                    ctx.store,
+                                    &ctx.job.nzo_id,
+                                    &ctx.job.work_dir,
+                                    "unpack",
+                                    verified_ok,
+                                    &files,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    Ok(Some(PostProcResult::Paused {
                         reason: msg,
                         stages: std::mem::take(ctx.stages),
-                        script_log,
                     }))
+                }
+                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
+                    let stages = std::mem::take(ctx.stages);
+                    Ok(Some(
+                        fail_postproc_with_script(
+                            ctx.cfg,
+                            ctx.job,
+                            2,
+                            ctx.primary_group,
+                            ctx.script_ctx,
+                            ctx.faults,
+                            msg,
+                            stages,
+                        )
+                        .await,
+                    ))
                 }
             }
         }
         ExtractOutcome::Corrupt(err) => {
             let _ = std::fs::remove_dir_all(ctx.unpack_staging);
-            let msg = sanitize_error_paths_for_config(&format!("Unpack failed: {err}"), ctx.cfg);
+            let msg = match nested_depth {
+                Some(d) => format!(
+                    "Recursive unpack depth {d} failed: {}",
+                    sanitize_error_paths_for_config(&err, ctx.cfg)
+                ),
+                None => sanitize_error_paths_for_config(&format!("Unpack failed: {err}"), ctx.cfg),
+            };
             tracing::error!(
                 component = "unpack",
                 nzo_id = %ctx.job.nzo_id,
+                depth = nested_depth.unwrap_or(0),
                 format = arch_fmt_label,
                 archive = %arch_name,
                 error = %msg,
@@ -468,42 +697,78 @@ async fn apply_outer_extract_outcome(
                 name: "Unpack".into(),
                 actions: std::mem::take(ctx.unpack_actions),
             });
-            ctx.job.fail_message = msg.clone();
-            let script_log = maybe_run_pp_script(
-                ctx.cfg,
-                ctx.job,
-                &ctx.job.work_dir,
-                2,
-                false,
-                &[],
-                ctx.primary_group,
-                ctx.script_ctx,
-                ctx.faults,
-            )
-            .await;
-            Ok(Some(PostProcResult::Failed {
-                reason: msg,
-                stages: std::mem::take(ctx.stages),
-                script_log,
-            }))
+            let stages = std::mem::take(ctx.stages);
+            Ok(Some(
+                fail_postproc_with_script(
+                    ctx.cfg,
+                    ctx.job,
+                    2,
+                    ctx.primary_group,
+                    ctx.script_ctx,
+                    ctx.faults,
+                    msg,
+                    stages,
+                )
+                .await,
+            ))
         }
     }
 }
 
-async fn extract_single_outer_archive_with_rar_retry(
+async fn apply_outer_extract_outcome(
+    ctx: &mut OuterUnpackFoldCtx<'_>,
+    arch_name: &str,
+    arch_fmt: Option<ArchiveFormat>,
+    extract_elapsed_ms: u64,
+    outcome: ExtractOutcome,
+) -> Result<Option<PostProcResult>> {
+    apply_extract_outcome(
+        ctx,
+        ExtractOutcomeScope::Outer,
+        Path::new(arch_name),
+        arch_name,
+        arch_fmt,
+        extract_elapsed_ms,
+        outcome,
+    )
+    .await
+}
+
+async fn run_extract_or_cleanup_staging(
     arch: &Path,
-    work_files: &mut Vec<PathBuf>,
+    all_files: &[PathBuf],
+    dest_dir: &Path,
+    extract_opts: ExtractOptions,
+    passwords: &[PasswordCandidate],
+    unpack_staging: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExtractOutcome> {
+    match run_extract_in_blocking(arch, all_files, dest_dir, extract_opts, passwords, cancel).await
+    {
+        Ok(o) => Ok(o),
+        Err(NzbError::Cancelled) => {
+            let _ = std::fs::remove_dir_all(unpack_staging);
+            Err(NzbError::Cancelled)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn extract_archive_with_rar_retry(
+    arch: &Path,
+    candidate_files: &mut Vec<PathBuf>,
     extract_opts: ExtractOptions,
     ctx: &mut OuterUnpackFoldCtx<'_>,
-    mut pending_reusable_sets: Option<(
-        &mut Vec<DirectUnpackReusableSet>,
-        &Arc<Mutex<NestedPar2Cache>>,
-    )>,
+    scope: ExtractRetryScope<'_>,
 ) -> Result<Option<PostProcResult>> {
     if ctx.cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(ctx.unpack_staging);
         return Err(NzbError::Cancelled);
     }
+    let dest_dir = match &scope {
+        ExtractRetryScope::Outer { .. } => ctx.unpack_staging,
+        ExtractRetryScope::Nested { parent_dir, .. } => *parent_dir,
+    };
     let arch_fmt = detect_archive_format(arch);
     let arch_name = arch
         .file_name()
@@ -511,101 +776,167 @@ async fn extract_single_outer_archive_with_rar_retry(
         .unwrap_or_else(|| arch.display().to_string());
     let is_rar = matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
     let extract_start = Instant::now();
-    let mut outcome = match run_extract_in_blocking(
+    let mut outcome = run_extract_or_cleanup_staging(
         arch,
-        work_files,
-        ctx.unpack_staging,
+        candidate_files,
+        dest_dir,
         extract_opts,
         ctx.passwords,
+        ctx.unpack_staging,
         ctx.cancel,
     )
-    .await
-    {
-        Ok(o) => o,
-        Err(NzbError::Cancelled) => {
-            let _ = std::fs::remove_dir_all(ctx.unpack_staging);
-            return Err(NzbError::Cancelled);
-        }
-        Err(e) => return Err(e),
-    };
+    .await?;
 
+    let mut scope = scope;
     if is_rar
-        && !*ctx.outer_rar_recovery_attempted
         && matches!(
             outcome,
             ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
         )
     {
-        *ctx.outer_rar_recovery_attempted = true;
-        let rar_cands = collect_rar_candidates(work_files);
-        tracing::info!(
-            component = "unpack",
-            nzo_id = %ctx.job.nzo_id,
-            trigger = "corrupt_extract_retry",
-            archive = %arch_name,
-            rar_candidates = rar_cands.len(),
-            "Attempting RAR .rev/RR recovery after corrupt extraction"
-        );
-        if ctx.job.status != JobStatus::Repairing {
-            ctx.job.status = JobStatus::Repairing;
-            let _ = ctx.store.update_job_progress(ctx.job);
-        }
-        let rrep = match run_rar_recovery_in_dir(&ctx.job.work_dir, rar_cands, ctx.cancel).await {
-            Ok(r) => r,
-            Err(NzbError::Cancelled) => {
-                let _ = std::fs::remove_dir_all(ctx.unpack_staging);
-                return Err(NzbError::Cancelled);
+        let rar_retry_params = match &mut scope {
+            ExtractRetryScope::Outer { .. } if !*ctx.outer_rar_recovery_attempted => {
+                *ctx.outer_rar_recovery_attempted = true;
+                Some((
+                    ctx.job.work_dir.clone(),
+                    collect_rar_candidates(candidate_files),
+                    "corrupt_extract_retry",
+                    0usize,
+                    true,
+                ))
             }
-            Err(e) => return Err(e),
+            ExtractRetryScope::Nested {
+                depth,
+                parent_dir,
+                rar_recovery_attempted_dirs,
+                ..
+            } if !rar_recovery_attempted_dirs.contains(*parent_dir) => {
+                rar_recovery_attempted_dirs.insert(parent_dir.to_path_buf());
+                let dir_files: Vec<PathBuf> = candidate_files
+                    .iter()
+                    .filter(|p| p.parent() == Some(*parent_dir))
+                    .cloned()
+                    .collect();
+                Some((
+                    parent_dir.to_path_buf(),
+                    collect_rar_candidates(&dir_files),
+                    "nested_corrupt_extract_retry",
+                    *depth + 1,
+                    false,
+                ))
+            }
+            _ => None,
         };
-        if ctx.job.status != JobStatus::Unpacking {
-            ctx.job.status = JobStatus::Unpacking;
-            let _ = ctx.store.update_job_progress(ctx.job);
-        }
-        if rrep.did_repair() {
-            record_rar_repaired_paths(&ctx.job.work_dir, &rrep, ctx.rar_repaired_paths);
-            if let Some((ref mut reusable, cache)) = pending_reusable_sets {
-                invalidate_rar_repaired_reusable_sets(
-                    reusable,
-                    ctx.rar_repaired_paths,
-                    Some(cache),
-                );
+
+        if let Some((recovery_dir, rar_cands, trigger, depth_num, update_status)) = rar_retry_params
+        {
+            tracing::info!(
+                component = "unpack",
+                nzo_id = %ctx.job.nzo_id,
+                trigger,
+                depth = depth_num,
+                archive = %arch_name,
+                rar_candidates = rar_cands.len(),
+                "Attempting RAR .rev/RR recovery after corrupt extraction"
+            );
+            if update_status && ctx.job.status != JobStatus::Repairing {
+                ctx.job.status = JobStatus::Repairing;
+                let _ = ctx.store.update_job_progress(ctx.job);
             }
-            if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
-                for f in &report.extracted_files {
-                    let _ = std::fs::remove_file(f);
-                }
-            }
-            let sanitized: Vec<String> = rrep
-                .actions
-                .iter()
-                .map(|a| sanitize_error_paths_for_config(a, ctx.cfg))
-                .collect();
-            ctx.unpack_actions.extend(sanitized.iter().cloned());
-            append_repair_stage_actions(ctx.stages, sanitized);
-            *work_files = list_non_meta_files(&ctx.job.work_dir)?;
-            outcome = match run_extract_in_blocking(
-                arch,
-                work_files,
-                ctx.unpack_staging,
-                extract_opts,
-                ctx.passwords,
-                ctx.cancel,
-            )
-            .await
-            {
-                Ok(o) => o,
+            let rrep = match run_rar_recovery_in_dir(&recovery_dir, rar_cands, ctx.cancel).await {
+                Ok(r) => r,
                 Err(NzbError::Cancelled) => {
                     let _ = std::fs::remove_dir_all(ctx.unpack_staging);
                     return Err(NzbError::Cancelled);
                 }
                 Err(e) => return Err(e),
             };
+            if update_status && ctx.job.status != JobStatus::Unpacking {
+                ctx.job.status = JobStatus::Unpacking;
+                let _ = ctx.store.update_job_progress(ctx.job);
+            }
+            if rrep.did_repair() {
+                if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
+                    for f in &report.extracted_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                let sanitized: Vec<String> = rrep
+                    .actions
+                    .iter()
+                    .map(|a| sanitize_error_paths_for_config(a, ctx.cfg))
+                    .collect();
+                ctx.unpack_actions.extend(sanitized.iter().cloned());
+                match &mut scope {
+                    ExtractRetryScope::Outer {
+                        pending_reusable_sets,
+                    } => {
+                        record_rar_repaired_paths(
+                            &ctx.job.work_dir,
+                            &rrep,
+                            ctx.rar_repaired_paths,
+                        );
+                        if let Some((reusable, cache)) = pending_reusable_sets.as_mut() {
+                            invalidate_rar_repaired_reusable_sets(
+                                reusable,
+                                ctx.rar_repaired_paths,
+                                Some(*cache),
+                            );
+                        }
+                        append_repair_stage_actions(ctx.stages, sanitized);
+                        *candidate_files = list_non_meta_files(&ctx.job.work_dir)?;
+                    }
+                    ExtractRetryScope::Nested { .. } => {
+                        ctx.stages.push(StageLogEntry {
+                            name: "Repair".into(),
+                            actions: sanitized,
+                        });
+                        *candidate_files = collect_files_recursive(ctx.unpack_staging)?;
+                    }
+                }
+                outcome = run_extract_or_cleanup_staging(
+                    arch,
+                    candidate_files,
+                    dest_dir,
+                    extract_opts,
+                    ctx.passwords,
+                    ctx.unpack_staging,
+                    ctx.cancel,
+                )
+                .await?;
+            }
         }
     }
 
+    let outcome_scope = match scope {
+        ExtractRetryScope::Outer { .. } => ExtractOutcomeScope::Outer,
+        ExtractRetryScope::Nested {
+            depth,
+            nested_par2_cache,
+            unpacked_round,
+            used_direct_unpack,
+            verified_ok,
+            ..
+        } => ExtractOutcomeScope::Nested {
+            depth,
+            nested_par2_cache,
+            unpacked_round,
+            used_direct_unpack,
+            verified_ok,
+        },
+    };
+
     let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
-    apply_outer_extract_outcome(ctx, &arch_name, arch_fmt, extract_elapsed_ms, outcome).await
+    apply_extract_outcome(
+        ctx,
+        outcome_scope,
+        arch,
+        &arch_name,
+        arch_fmt,
+        extract_elapsed_ms,
+        outcome,
+    )
+    .await
 }
 
 async fn unpack_outer_archives_sequential(
@@ -618,9 +949,16 @@ async fn unpack_outer_archives_sequential(
         keep_broken: ctx.cfg.keep_broken_archives,
     };
     for arch in first_archives {
-        if let Some(finish) =
-            extract_single_outer_archive_with_rar_retry(arch, work_files, extract_opts, ctx, None)
-                .await?
+        if let Some(finish) = extract_archive_with_rar_retry(
+            arch,
+            work_files,
+            extract_opts,
+            ctx,
+            ExtractRetryScope::Outer {
+                pending_reusable_sets: None,
+            },
+        )
+        .await?
         {
             return Ok(Some(finish));
         }
@@ -678,68 +1016,45 @@ async fn unpack_outer_archives_with_partial_reuse(
                 .unwrap_or_else(|e| e.into_inner())
                 .register_existing_par2_files_in_dir(ctx.unpack_staging);
             *used_direct_unpack = true;
-            *ctx.extracted_any = true;
-            ctx.expected_extracted_files
-                .extend(rep.extracted_files.iter().cloned());
-            record_extract_password_meta(
-                &rep,
-                ctx.passwords,
-                ctx.job.password.as_deref(),
-                ctx.script_ctx,
-            );
-            for src in &rep.source_volumes {
-                insert_normalized_path(ctx.archive_source_files, src.clone());
-            }
-            let extracted_bytes: u64 = rep
-                .extracted_files
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum();
-            let nested_archives =
-                find_archive_entrypoints_with_passwords(&rep.extracted_files, ctx.passwords).len();
-            tracing::info!(
-                component = "unpack",
-                nzo_id = %ctx.job.nzo_id,
-                direct_unpack = "partial_set_reused",
-                renamed_volumes = rs.renamed_volumes,
-                archive = %arch_name,
-                format = archive_format_label(Some(rep.format)),
-                volumes = rep.source_volumes.len(),
-                extracted_files = rep.extracted_files.len(),
-                extracted_bytes,
-                nested_archives,
-                collision_renames = rep.collision_renames,
-                encrypted = rep.encrypted,
-                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
-                "Reused Direct Unpack output for archive set"
-            );
-            if rs.renamed_volumes > 0 {
-                ctx.unpack_actions.push(format!(
+            let action = if rs.renamed_volumes > 0 {
+                format!(
                     "Direct Unpack reused for {arch_name}: {} file(s) (after {} zero-copy PAR2 rename(s))",
                     rep.extracted_files.len(),
                     rs.renamed_volumes
-                ));
+                )
             } else {
-                ctx.unpack_actions.push(format!(
+                format!(
                     "Direct Unpack reused for {arch_name}: {} file(s)",
                     rep.extracted_files.len()
-                ));
-            }
-            if rep.collision_renames > 0 {
-                ctx.unpack_actions.push(format!(
-                    "Renamed {} colliding archive member(s)",
-                    rep.collision_renames
-                ));
-            }
+                )
+            };
+            record_direct_unpack_reuse_report(
+                &ctx.job.nzo_id,
+                "partial_set_reused",
+                Some(&arch_name),
+                rs.renamed_volumes,
+                &rep,
+                rep.source_volumes.iter().cloned(),
+                ctx.passwords,
+                ctx.job.password.as_deref(),
+                ctx.script_ctx,
+                ctx.extracted_any,
+                ctx.expected_extracted_files,
+                ctx.archive_source_files,
+                ctx.unpack_actions,
+                action,
+            );
             continue;
         }
 
-        if let Some(finish) = extract_single_outer_archive_with_rar_retry(
+        if let Some(finish) = extract_archive_with_rar_retry(
             arch,
             work_files,
             extract_opts,
             ctx,
-            Some((reusable_sets, nested_par2_cache)),
+            ExtractRetryScope::Outer {
+                pending_reusable_sets: Some((reusable_sets, nested_par2_cache)),
+            },
         )
         .await?
         {
@@ -799,6 +1114,79 @@ async fn prescan_archives_into_nested_par2_cache(
     })
     .await
     .map_err(|je| NzbError::Archive(format!("Nested PAR2 pre-scan worker panicked: {je}")))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_repair_nested_par2_stage(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    primary_group: &str,
+    faults: &FaultInjector,
+    script_ctx: &PostProcScriptContext,
+    unpack_staging: &Path,
+    nested_par2_cache: &Arc<Mutex<NestedPar2Cache>>,
+    processed_inner_par2_sets: &mut HashSet<(PathBuf, [u8; 16])>,
+    expected_extracted_files: &mut Vec<PathBuf>,
+    unpack_actions: &mut Vec<String>,
+    par2_verify_reports: &mut Vec<Par2VerifyReport>,
+    par2_repair_reports: &mut Vec<Par2RepairReport>,
+    stages: &mut Vec<StageLogEntry>,
+    partial_broken_reasons: &mut Vec<String>,
+    partial_broken_pp_status: &mut i32,
+    broken_output_files: &mut HashSet<PathBuf>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<PostProcResult>> {
+    match run_nested_par2_verify_and_repair(
+        cfg,
+        store,
+        job,
+        unpack_staging,
+        nested_par2_cache,
+        processed_inner_par2_sets,
+        par2_verify_reports,
+        par2_repair_reports,
+        stages,
+        partial_broken_reasons,
+        partial_broken_pp_status,
+        broken_output_files,
+        cancel,
+    )
+    .await
+    {
+        Ok(NestedPar2Outcome::Ok(mutations)) => {
+            apply_nested_par2_mutations(expected_extracted_files, mutations);
+            Ok(None)
+        }
+        Ok(NestedPar2Outcome::Failed(msg)) => {
+            let _ = std::fs::remove_dir_all(unpack_staging);
+            if !unpack_actions.is_empty() {
+                stages.push(StageLogEntry {
+                    name: "Unpack".into(),
+                    actions: std::mem::take(unpack_actions),
+                });
+            }
+            let stages_out = std::mem::take(stages);
+            Ok(Some(
+                fail_postproc_with_script(
+                    cfg,
+                    job,
+                    1,
+                    primary_group,
+                    script_ctx,
+                    faults,
+                    msg,
+                    stages_out,
+                )
+                .await,
+            ))
+        }
+        Err(NzbError::Cancelled) => {
+            let _ = std::fs::remove_dir_all(unpack_staging);
+            Err(NzbError::Cancelled)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,71 +1294,45 @@ pub(super) async fn run_unpack_stage(
                     renamed_volumes,
                 } => {
                     used_direct_unpack = true;
-                    extracted_any = true;
                     if !had_du_par2_cache {
                         nested_par2_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .register_existing_par2_files_in_dir(&unpack_staging);
                     }
-                    expected_extracted_files.extend(du_rep.extracted_files.iter().cloned());
-                    record_extract_password_meta(
-                        &du_rep,
-                        &passwords,
-                        job.password.as_deref(),
-                        script_ctx,
-                    );
-                    for src in remapped_sources {
-                        insert_normalized_path(&mut archive_source_files, src);
-                    }
-                    let du_extracted_bytes: u64 = du_rep
-                        .extracted_files
-                        .iter()
-                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                        .sum();
-                    let du_nested_archives = find_archive_entrypoints_with_passwords(
-                        &du_rep.extracted_files,
-                        &passwords,
-                    )
-                    .len();
                     let direct_unpack_mode = if renamed_volumes > 0 {
                         "reused_after_zero_copy_rename"
                     } else {
                         "reused"
                     };
-                    tracing::info!(
-                        component = "unpack",
-                        nzo_id = %job.nzo_id,
-                        direct_unpack = direct_unpack_mode,
-                        renamed_volumes,
-                        format = archive_format_label(Some(du_rep.format)),
-                        volumes = du_rep.source_volumes.len(),
-                        extracted_files = du_rep.extracted_files.len(),
-                        extracted_bytes = du_extracted_bytes,
-                        nested_archives = du_nested_archives,
-                        collision_renames = du_rep.collision_renames,
-                        encrypted = du_rep.encrypted,
-                        password_source = %du_rep.used_password_source.as_deref().unwrap_or("none"),
-                        "Reused Direct Unpack output"
-                    );
-                    if renamed_volumes > 0 {
-                        unpack_actions.push(format!(
+                    let action = if renamed_volumes > 0 {
+                        format!(
                             "Direct Unpack completed ({} file(s) extracted; reused after {} zero-copy PAR2 rename(s))",
                             du_rep.extracted_files.len(),
                             renamed_volumes
-                        ));
+                        )
                     } else {
-                        unpack_actions.push(format!(
+                        format!(
                             "Direct Unpack completed ({} file(s) extracted)",
                             du_rep.extracted_files.len()
-                        ));
-                    }
-                    if du_rep.collision_renames > 0 {
-                        unpack_actions.push(format!(
-                            "Renamed {} colliding archive member(s)",
-                            du_rep.collision_renames
-                        ));
-                    }
+                        )
+                    };
+                    record_direct_unpack_reuse_report(
+                        &job.nzo_id,
+                        direct_unpack_mode,
+                        None,
+                        renamed_volumes,
+                        &du_rep,
+                        remapped_sources,
+                        &passwords,
+                        job.password.as_deref(),
+                        script_ctx,
+                        &mut extracted_any,
+                        &mut expected_extracted_files,
+                        &mut archive_source_files,
+                        &mut unpack_actions,
+                        action,
+                    );
                 }
                 DirectUnpackReuseDecision::PartialReuse {
                     reusable_sets,
@@ -1226,13 +1588,18 @@ pub(super) async fn run_unpack_stage(
         // Nested PAR2 verification & repair inside `_UNPACK_` (before recursive unpack or publish).
         let mut processed_inner_par2_sets: HashSet<(PathBuf, [u8; 16])> = HashSet::new();
         if extracted_any && unpack_staging.exists() {
-            match run_nested_par2_verify_and_repair(
+            if let Some(failed) = verify_and_repair_nested_par2_stage(
                 cfg,
                 store,
                 job,
+                primary_group,
+                faults,
+                script_ctx,
                 &unpack_staging,
                 &nested_par2_cache,
                 &mut processed_inner_par2_sets,
+                &mut expected_extracted_files,
+                &mut unpack_actions,
                 par2_verify_reports,
                 par2_repair_reports,
                 stages,
@@ -1241,43 +1608,9 @@ pub(super) async fn run_unpack_stage(
                 broken_output_files,
                 cancel,
             )
-            .await
+            .await?
             {
-                Ok(NestedPar2Outcome::Ok(mutations)) => {
-                    apply_nested_par2_mutations(&mut expected_extracted_files, mutations);
-                }
-                Ok(NestedPar2Outcome::Failed(msg)) => {
-                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                    if !unpack_actions.is_empty() {
-                        stages.push(StageLogEntry {
-                            name: "Unpack".into(),
-                            actions: unpack_actions,
-                        });
-                    }
-                    job.fail_message = msg.clone();
-                    let script_log = maybe_run_pp_script(
-                        cfg,
-                        job,
-                        &job.work_dir,
-                        1,
-                        false,
-                        &[],
-                        primary_group,
-                        script_ctx,
-                        faults,
-                    )
-                    .await;
-                    return Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                        reason: msg,
-                        stages: std::mem::take(stages),
-                        script_log,
-                    }));
-                }
-                Err(NzbError::Cancelled) => {
-                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                    return Err(NzbError::Cancelled);
-                }
-                Err(e) => return Err(e),
+                return Ok(UnpackStageOutcome::Finish(failed));
             }
         }
 
@@ -1374,391 +1707,54 @@ pub(super) async fn run_unpack_stage(
                     password_sources = %pw_sources,
                     "Nested archive sets discovered for recursive unpack"
                 );
+                let extract_opts = ExtractOptions {
+                    flat: cfg.flat_unpack,
+                    keep_broken: cfg.keep_broken_archives,
+                };
                 let mut unpacked_round = false;
-                for arch in nested {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = std::fs::remove_dir_all(&unpack_staging);
-                        return Err(NzbError::Cancelled);
-                    }
-                    let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
-                    let arch_fmt = detect_archive_format(&arch);
-                    let arch_fmt_label = archive_format_label(arch_fmt);
-                    let arch_name = arch
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| arch.display().to_string());
-                    let is_rar =
-                        matches!(arch_fmt, Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5));
-                    let extract_opts = ExtractOptions {
-                        flat: cfg.flat_unpack,
-                        keep_broken: cfg.keep_broken_archives,
-                    };
-                    let extract_start = Instant::now();
-                    let mut outcome = match run_extract_in_blocking(
-                        &arch,
-                        &inner_files,
-                        &parent,
-                        extract_opts,
-                        &passwords,
+                {
+                    let mut fold_ctx = OuterUnpackFoldCtx {
+                        cfg,
+                        store,
+                        job,
+                        primary_group,
+                        passwords: &passwords,
+                        pw_sources: &pw_sources,
+                        faults,
                         cancel,
-                    )
-                    .await
-                    {
-                        Ok(o) => o,
-                        Err(NzbError::Cancelled) => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            return Err(NzbError::Cancelled);
-                        }
-                        Err(e) => return Err(e),
+                        unpack_staging: &unpack_staging,
+                        outer_rar_recovery_attempted,
+                        stages,
+                        unpack_actions: &mut unpack_actions,
+                        partial_broken_reasons,
+                        partial_broken_pp_status,
+                        broken_output_files,
+                        rar_repaired_paths,
+                        script_ctx,
+                        extracted_any: &mut extracted_any,
+                        expected_extracted_files: &mut expected_extracted_files,
+                        archive_source_files: &mut archive_source_files,
                     };
-
-                    if is_rar
-                        && !rar_recovery_attempted_dirs.contains(&parent)
-                        && matches!(
-                            outcome,
-                            ExtractOutcome::Corrupt(_) | ExtractOutcome::PartialCorrupt { .. }
+                    for arch in nested {
+                        let parent = arch.parent().unwrap_or(&unpack_staging).to_path_buf();
+                        if let Some(finish) = extract_archive_with_rar_retry(
+                            &arch,
+                            &mut inner_files,
+                            extract_opts,
+                            &mut fold_ctx,
+                            ExtractRetryScope::Nested {
+                                depth,
+                                parent_dir: &parent,
+                                rar_recovery_attempted_dirs: &mut rar_recovery_attempted_dirs,
+                                nested_par2_cache: &nested_par2_cache,
+                                unpacked_round: &mut unpacked_round,
+                                used_direct_unpack,
+                                verified_ok,
+                            },
                         )
-                    {
-                        rar_recovery_attempted_dirs.insert(parent.clone());
-                        let dir_files: Vec<PathBuf> = inner_files
-                            .iter()
-                            .filter(|p| p.parent() == Some(parent.as_path()))
-                            .cloned()
-                            .collect();
-                        let rar_cands = collect_rar_candidates(&dir_files);
-                        tracing::info!(
-                            component = "unpack",
-                            nzo_id = %job.nzo_id,
-                            trigger = "nested_corrupt_extract_retry",
-                            depth = depth + 1,
-                            archive = %arch_name,
-                            rar_candidates = rar_cands.len(),
-                            "Attempting nested RAR .rev/RR recovery after corrupt extraction"
-                        );
-                        let rrep = match run_rar_recovery_in_dir(&parent, rar_cands, cancel).await {
-                            Ok(r) => r,
-                            Err(NzbError::Cancelled) => {
-                                let _ = std::fs::remove_dir_all(&unpack_staging);
-                                return Err(NzbError::Cancelled);
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        if rrep.did_repair() {
-                            if let ExtractOutcome::PartialCorrupt { ref report, .. } = outcome {
-                                for f in &report.extracted_files {
-                                    let _ = std::fs::remove_file(f);
-                                }
-                            }
-                            let sanitized: Vec<String> = rrep
-                                .actions
-                                .iter()
-                                .map(|a| sanitize_error_paths_for_config(a, cfg))
-                                .collect();
-                            unpack_actions.extend(sanitized.iter().cloned());
-                            stages.push(StageLogEntry {
-                                name: "Repair".into(),
-                                actions: sanitized,
-                            });
-                            inner_files = collect_files_recursive(&unpack_staging)?;
-                            outcome = match run_extract_in_blocking(
-                                &arch,
-                                &inner_files,
-                                &parent,
-                                extract_opts,
-                                &passwords,
-                                cancel,
-                            )
-                            .await
-                            {
-                                Ok(o) => o,
-                                Err(NzbError::Cancelled) => {
-                                    let _ = std::fs::remove_dir_all(&unpack_staging);
-                                    return Err(NzbError::Cancelled);
-                                }
-                                Err(e) => return Err(e),
-                            };
-                        }
-                    }
-
-                    let extract_elapsed_ms = extract_start.elapsed().as_millis() as u64;
-                    match outcome {
-                        ExtractOutcome::Success(rep) => {
-                            for ef in &rep.extracted_files {
-                                if !ef.is_file() {
-                                    return Err(NzbError::Storage(format!(
-                                        "Nested extracted file disappeared during unpack: {}",
-                                        ef.file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "unknown".into())
-                                    )));
-                                }
-                            }
-                            unpacked_round = true;
-                            let mut removed_inner_sources: HashSet<PathBuf> = HashSet::new();
-                            for src in &rep.source_volumes {
-                                insert_normalized_path(&mut removed_inner_sources, src.clone());
-                            }
-                            expected_extracted_files
-                                .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
-                            {
-                                let mut cache_guard =
-                                    nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
-                                for src in &rep.source_volumes {
-                                    let _ = std::fs::remove_file(src);
-                                    cache_guard.invalidate_path(src);
-                                }
-                            }
-                            expected_extracted_files.extend(rep.extracted_files.iter().cloned());
-                            let extracted_bytes: u64 = rep
-                                .extracted_files
-                                .iter()
-                                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                                .sum();
-                            let nested_archives = find_archive_entrypoints_with_passwords(
-                                &rep.extracted_files,
-                                &passwords,
-                            )
-                            .len();
-                            tracing::info!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                depth = depth + 1,
-                                format = archive_format_label(Some(rep.format)),
-                                archive = %arch_name,
-                                volumes = rep.source_volumes.len(),
-                                extracted_files = rep.extracted_files.len(),
-                                extracted_bytes,
-                                nested_archives,
-                                collision_renames = rep.collision_renames,
-                                encrypted = rep.encrypted,
-                                password_source = %rep.used_password_source.as_deref().unwrap_or("none"),
-                                elapsed_ms = extract_elapsed_ms,
-                                "Nested archive extracted"
-                            );
-                            unpack_actions.push(format!(
-                                "Recursive unpack depth {}: {} file(s)",
-                                depth + 1,
-                                rep.extracted_files.len()
-                            ));
-                            if rep.collision_renames > 0 {
-                                unpack_actions.push(format!(
-                                    "Renamed {} colliding archive member(s)",
-                                    rep.collision_renames
-                                ));
-                            }
-                        }
-                        ExtractOutcome::PartialCorrupt { report, reason } => {
-                            for ef in &report.extracted_files {
-                                if !ef.is_file() {
-                                    return Err(NzbError::Storage(format!(
-                                        "Nested extracted file disappeared during partial unpack: {}",
-                                        ef.file_name()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "unknown".into())
-                                    )));
-                                }
-                            }
-                            unpacked_round = true;
-                            let mut removed_inner_sources: HashSet<PathBuf> = HashSet::new();
-                            for src in &report.source_volumes {
-                                insert_normalized_path(&mut removed_inner_sources, src.clone());
-                            }
-                            expected_extracted_files
-                                .retain(|p| !path_matches_path_set(&removed_inner_sources, p));
-                            {
-                                let mut cache_guard =
-                                    nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
-                                for src in &report.source_volumes {
-                                    let _ = std::fs::remove_file(src);
-                                    cache_guard.invalidate_path(src);
-                                }
-                            }
-                            expected_extracted_files.extend(report.extracted_files.iter().cloned());
-                            for cf in &report.corrupt_files {
-                                broken_output_files.insert(cf.clone());
-                            }
-                            let clean_reason = sanitize_error_paths_for_config(&reason, cfg);
-                            tracing::warn!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                depth = depth + 1,
-                                format = archive_format_label(Some(report.format)),
-                                archive = %arch_name,
-                                error = %clean_reason,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = report.extracted_files.len(),
-                                broken_files = report.corrupt_files.len(),
-                                elapsed_ms = extract_elapsed_ms,
-                                "Nested archive extraction partially failed (keep_broken_archives)"
-                            );
-                            let warn_msg = format!(
-                                "Recursive unpack depth {} partial (keep_broken): {clean_reason}; retained {} file(s) ({} marked broken)",
-                                depth + 1,
-                                report.extracted_files.len(),
-                                report.corrupt_files.len()
-                            );
-                            partial_broken_reasons.push(clean_reason);
-                            *partial_broken_pp_status |= 2;
-                            unpack_actions.push(warn_msg.clone());
-                            if report.collision_renames > 0 {
-                                unpack_actions.push(format!(
-                                    "Renamed {} colliding archive member(s)",
-                                    report.collision_renames
-                                ));
-                            }
-                            let _ = store.record_warning("WARNING", &warn_msg);
-                        }
-                        ExtractOutcome::Corrupt(err) if cfg.keep_broken_archives => {
-                            let clean_err = sanitize_error_paths_for_config(&err, cfg);
-                            tracing::warn!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                depth = depth + 1,
-                                format = arch_fmt_label,
-                                archive = %arch_name,
-                                error = %clean_err,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = 0usize,
-                                broken_files = 1usize,
-                                elapsed_ms = extract_elapsed_ms,
-                                "Nested archive corrupt; continuing due to keep_broken_archives"
-                            );
-                            let warn_msg = format!(
-                                "Recursive unpack depth {} corrupt (keep_broken): {clean_err}",
-                                depth + 1
-                            );
-                            partial_broken_reasons.push(clean_err);
-                            *partial_broken_pp_status |= 2;
-                            broken_output_files.insert(arch.clone());
-                            unpack_actions.push(warn_msg.clone());
-                            let _ = store.record_warning("WARNING", &warn_msg);
-                        }
-                        ExtractOutcome::WrongPassword { .. } => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            script_ctx.encrypted = true;
-                            tracing::warn!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                depth = depth + 1,
-                                format = arch_fmt_label,
-                                archive = %arch_name,
-                                error = "wrong_or_missing_password",
-                                candidates_tried = passwords.len(),
-                                password_sources = %pw_sources,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = 0usize,
-                                broken_files = 0usize,
-                                elapsed_ms = extract_elapsed_ms,
-                                "Nested archive extraction failed: password required or rejected"
-                            );
-                            let msg = if passwords.is_empty() {
-                                format!(
-                                    "Recursive unpack depth {} failed, archive requires a password",
-                                    depth + 1
-                                )
-                            } else {
-                                let sources: Vec<&str> =
-                                    passwords.iter().map(|c| c.source.as_str()).collect();
-                                format!(
-                                    "Recursive unpack depth {} failed: decryption or integrity check failed (tried password sources: {})",
-                                    depth + 1,
-                                    sources.join(", ")
-                                )
-                            };
-                            unpack_actions.push(msg.clone());
-                            stages.push(StageLogEntry {
-                                name: "Unpack".into(),
-                                actions: unpack_actions,
-                            });
-                            return match cfg.pause_on_pwrar {
-                                EncryptedArchivePolicy::Pause => {
-                                    if used_direct_unpack {
-                                        if let Ok(files) = list_non_meta_files(&job.work_dir) {
-                                            if !files.is_empty() {
-                                                persist_postproc_checkpoint(
-                                                    store,
-                                                    &job.nzo_id,
-                                                    &job.work_dir,
-                                                    "unpack",
-                                                    verified_ok,
-                                                    &files,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    }
-                                    Ok(UnpackStageOutcome::Finish(PostProcResult::Paused {
-                                        reason: msg,
-                                        stages: std::mem::take(stages),
-                                    }))
-                                }
-                                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore => {
-                                    job.fail_message = msg.clone();
-                                    let script_log = maybe_run_pp_script(
-                                        cfg,
-                                        job,
-                                        &job.work_dir,
-                                        2,
-                                        false,
-                                        &[],
-                                        primary_group,
-                                        script_ctx,
-                                        faults,
-                                    )
-                                    .await;
-                                    Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                                        reason: msg,
-                                        stages: std::mem::take(stages),
-                                        script_log,
-                                    }))
-                                }
-                            };
-                        }
-                        ExtractOutcome::Corrupt(err) => {
-                            let _ = std::fs::remove_dir_all(&unpack_staging);
-                            let clean_err = sanitize_error_paths_for_config(&err, cfg);
-                            tracing::error!(
-                                component = "unpack",
-                                nzo_id = %job.nzo_id,
-                                depth = depth + 1,
-                                format = arch_fmt_label,
-                                archive = %arch_name,
-                                error = %clean_err,
-                                encrypted_policy = ?cfg.pause_on_pwrar,
-                                keep_broken_archives = cfg.keep_broken_archives,
-                                retained_files = 0usize,
-                                broken_files = 0usize,
-                                elapsed_ms = extract_elapsed_ms,
-                                "Nested archive extraction failed"
-                            );
-                            let reason =
-                                format!("Recursive unpack depth {} failed: {clean_err}", depth + 1);
-                            unpack_actions.push(reason.clone());
-                            stages.push(StageLogEntry {
-                                name: "Unpack".into(),
-                                actions: unpack_actions,
-                            });
-                            job.fail_message = reason.clone();
-                            let script_log = maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                2,
-                                false,
-                                &[],
-                                primary_group,
-                                script_ctx,
-                                faults,
-                            )
-                            .await;
-                            return Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                                reason,
-                                stages: std::mem::take(stages),
-                                script_log,
-                            }));
+                        .await?
+                        {
+                            return Ok(UnpackStageOutcome::Finish(finish));
                         }
                     }
                 }
@@ -1767,13 +1763,18 @@ pub(super) async fn run_unpack_stage(
                 }
 
                 // Verify and repair any newly extracted inner PAR2 sets before the next unpack depth.
-                match run_nested_par2_verify_and_repair(
+                if let Some(failed) = verify_and_repair_nested_par2_stage(
                     cfg,
                     store,
                     job,
+                    primary_group,
+                    faults,
+                    script_ctx,
                     &unpack_staging,
                     &nested_par2_cache,
                     &mut processed_inner_par2_sets,
+                    &mut expected_extracted_files,
+                    &mut unpack_actions,
                     par2_verify_reports,
                     par2_repair_reports,
                     stages,
@@ -1782,43 +1783,9 @@ pub(super) async fn run_unpack_stage(
                     broken_output_files,
                     cancel,
                 )
-                .await
+                .await?
                 {
-                    Ok(NestedPar2Outcome::Ok(mutations)) => {
-                        apply_nested_par2_mutations(&mut expected_extracted_files, mutations);
-                    }
-                    Ok(NestedPar2Outcome::Failed(msg)) => {
-                        let _ = std::fs::remove_dir_all(&unpack_staging);
-                        if !unpack_actions.is_empty() {
-                            stages.push(StageLogEntry {
-                                name: "Unpack".into(),
-                                actions: unpack_actions,
-                            });
-                        }
-                        job.fail_message = msg.clone();
-                        let script_log = maybe_run_pp_script(
-                            cfg,
-                            job,
-                            &job.work_dir,
-                            1,
-                            false,
-                            &[],
-                            primary_group,
-                            script_ctx,
-                            faults,
-                        )
-                        .await;
-                        return Ok(UnpackStageOutcome::Finish(PostProcResult::Failed {
-                            reason: msg,
-                            stages: std::mem::take(stages),
-                            script_log,
-                        }));
-                    }
-                    Err(NzbError::Cancelled) => {
-                        let _ = std::fs::remove_dir_all(&unpack_staging);
-                        return Err(NzbError::Cancelled);
-                    }
-                    Err(e) => return Err(e),
+                    return Ok(UnpackStageOutcome::Finish(failed));
                 }
             }
         }

@@ -1,4 +1,4 @@
-use crate::http_client::build_http_client;
+use crate::http_client::{build_http_client, percent_decode_utf8_strict};
 use crate::scripts::run_notification_script;
 use base64::Engine;
 use jiff::Timestamp;
@@ -83,6 +83,35 @@ impl Notifier {
         self.deliveries.lock().clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_delivery(
+        &self,
+        results: &mut Vec<NotificationDeliveryRecord>,
+        event: NotifyEvent,
+        channel: String,
+        category: &str,
+        nzo_id: Option<&str>,
+        title: &str,
+        message: &str,
+        res: Result<(), String>,
+    ) {
+        let rec = NotificationDeliveryRecord {
+            event,
+            channel,
+            category: category.to_string(),
+            nzo_id: nzo_id.map(String::from),
+            title: title.to_string(),
+            message: message.to_string(),
+            success: res.is_ok(),
+            error: res
+                .err()
+                .map(|e| nzbrush_core::config::redact_urls_in_text(&e)),
+            timestamp: Timestamp::now().as_second(),
+        };
+        self.deliveries.lock().push(rec.clone());
+        results.push(rec);
+    }
+
     /// Publish an event to subscribers and dispatch it to all matching channels
     /// independently (failure on one channel NEVER prevents delivery on other channels).
     pub async fn dispatch(
@@ -146,21 +175,16 @@ impl Notifier {
                 for (idx, raw_url) in urls.iter().enumerate() {
                     let res =
                         send_apprise_url(cfg, raw_url, event, title, message, cat, nzo_id).await;
-                    let rec = NotificationDeliveryRecord {
+                    self.record_delivery(
+                        &mut results,
                         event,
-                        channel: format!("{}[{}]", ch.name, idx),
-                        category: cat.to_string(),
-                        nzo_id: nzo_id.map(String::from),
-                        title: title.to_string(),
-                        message: message.to_string(),
-                        success: res.is_ok(),
-                        error: res
-                            .err()
-                            .map(|e| nzbrush_core::config::redact_urls_in_text(&e)),
-                        timestamp: Timestamp::now().as_second(),
-                    };
-                    self.deliveries.lock().push(rec.clone());
-                    results.push(rec);
+                        format!("{}[{}]", ch.name, idx),
+                        cat,
+                        nzo_id,
+                        title,
+                        message,
+                        res,
+                    );
                 }
                 continue;
             }
@@ -227,21 +251,16 @@ impl Notifier {
                 NotificationChannelKind::Desktop => send_desktop_notification(title, message).await,
             };
 
-            let rec = NotificationDeliveryRecord {
+            self.record_delivery(
+                &mut results,
                 event,
-                channel: ch.name.clone(),
-                category: cat.to_string(),
-                nzo_id: nzo_id.map(String::from),
-                title: title.to_string(),
-                message: message.to_string(),
-                success: res.is_ok(),
-                error: res
-                    .err()
-                    .map(|e| nzbrush_core::config::redact_urls_in_text(&e)),
-                timestamp: Timestamp::now().as_second(),
-            };
-            self.deliveries.lock().push(rec.clone());
-            results.push(rec);
+                ch.name.clone(),
+                cat,
+                nzo_id,
+                title,
+                message,
+                res,
+            );
         }
 
         results
@@ -270,27 +289,6 @@ fn wire_event_type(event: NotifyEvent) -> &'static str {
 const INVALID_TGRAM_TOKEN_ERR: &str =
     "Invalid Telegram bot token format in tgram:// URL (expected <digits>:<token>)";
 
-fn percent_decode_utf8(input: &str) -> Result<String, ()> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(());
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())? as u8;
-            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())? as u8;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
 /// Parse a Telegram Apprise URL (`tgram://<bot_token>/<chat_id>[/<chat_id>...]`) without going
 /// through `url::Url::parse`, because real Telegram Bot API tokens contain a colon
 /// (`<bot_id>:<secret>`) that generic URL parsers reject as an invalid port number.
@@ -318,7 +316,7 @@ fn parse_tgram_apprise_url(raw: &str) -> Result<(String, Vec<String>), String> {
     })?;
 
     let decoded_token =
-        percent_decode_utf8(raw_token).map_err(|()| INVALID_TGRAM_TOKEN_ERR.to_string())?;
+        percent_decode_utf8_strict(raw_token).map_err(|()| INVALID_TGRAM_TOKEN_ERR.to_string())?;
 
     // Strip an optional case-insensitive `bot` prefix when followed by `<digits>:`.
     let token = if decoded_token
@@ -373,6 +371,46 @@ fn parse_tgram_apprise_url(raw: &str) -> Result<(String, Vec<String>), String> {
     Ok((token.to_string(), chat_ids))
 }
 
+async fn send_http_post_with_client(
+    client: &reqwest::Client,
+    target: &str,
+    service_name: &str,
+    configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<(), String> {
+    let resp = configure(client.post(target))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("{service_name} returned HTTP {}", resp.status()))
+    }
+}
+
+async fn send_http_post(
+    cfg: &Config,
+    target: &str,
+    service_name: &str,
+    configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<(), String> {
+    let client = build_http_client(&cfg.proxy, target, 15).map_err(|e| e.to_string())?;
+    send_http_post_with_client(&client, target, service_name, configure).await
+}
+
+fn apprise_http_origin(parsed: &Url, scheme: &str, service: &str) -> Result<String, String> {
+    let http_scheme = if scheme.ends_with('s') {
+        "https"
+    } else {
+        "http"
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{service} URL missing host"))?;
+    let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!("{http_scheme}://{host}{port_s}"))
+}
+
 /// Pure-Rust Apprise URL dispatcher supporting `json://`, `jsons://`, `webhook://`, `webhooks://`,
 /// `tgram://`, `pover://`, `gotify://`, `gotifys://`, `bark://`, `barks://`, `pbul://`,
 /// `ntfy://`, `ntfys://`, `discord://`, `slack://`, `mailto://`, and `mailtos://`.
@@ -398,20 +436,11 @@ async fn send_apprise_url(
         let mut errors = Vec::new();
         let multi = chat_ids.len() > 1;
         for chat_id in &chat_ids {
-            let err_msg = match client
-                .post(&target)
-                .json(&serde_json::json!({
-                    "chat_id": chat_id,
-                    "text": &text,
-                }))
-                .send()
-                .await
+            if let Err(msg) = send_http_post_with_client(&client, &target, "Telegram API", |req| {
+                req.json(&serde_json::json!({ "chat_id": chat_id, "text": &text }))
+            })
+            .await
             {
-                Ok(resp) if resp.status().is_success() => None,
-                Ok(resp) => Some(format!("Telegram API returned HTTP {}", resp.status())),
-                Err(e) => Some(e.without_url().to_string()),
-            };
-            if let Some(msg) = err_msg {
                 if multi {
                     errors.push(format!("chat_id {chat_id}: {msg}"));
                 } else {
@@ -419,10 +448,11 @@ async fn send_apprise_url(
                 }
             }
         }
-        if errors.is_empty() {
-            return Ok(());
-        }
-        return Err(errors.join("; "));
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
     }
 
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Apprise URL: {e}"))?;
@@ -454,135 +484,75 @@ async fn send_apprise_url(
             // pover://user_key@app_token
             let user = parsed.username();
             let token = parsed.host_str().ok_or("pover URL missing app token")?;
-            let target = "https://api.pushover.net/1/messages.json";
-            let client = build_http_client(&cfg.proxy, target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(target)
-                .form(&[
-                    ("token", token),
-                    ("user", user),
-                    ("title", title),
-                    ("message", message),
-                ])
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Pushover API returned HTTP {}", resp.status()))
-            }
+            send_http_post(
+                cfg,
+                "https://api.pushover.net/1/messages.json",
+                "Pushover API",
+                |req| {
+                    req.form(&[
+                        ("token", token),
+                        ("user", user),
+                        ("title", title),
+                        ("message", message),
+                    ])
+                },
+            )
+            .await
         }
         "gotify" | "gotifys" => {
             // gotify[s]://host[:port]/token
-            let http_scheme = if scheme == "gotifys" { "https" } else { "http" };
-            let host = parsed.host_str().ok_or("gotify URL missing host")?;
-            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let origin = apprise_http_origin(&parsed, &scheme, "gotify")?;
             let token = parsed.path().trim_matches('/');
-            let target = format!("{http_scheme}://{host}{port_s}/message?token={token}");
-            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(&target)
-                .json(&serde_json::json!({ "title": title, "message": message, "priority": 5 }))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Gotify returned HTTP {}", resp.status()))
-            }
+            let target = format!("{origin}/message?token={token}");
+            send_http_post(cfg, &target, "Gotify", |req| {
+                req.json(&serde_json::json!({ "title": title, "message": message, "priority": 5 }))
+            })
+            .await
         }
         "bark" | "barks" => {
             // bark[s]://host[:port]/device_key
-            let http_scheme = if scheme == "barks" { "https" } else { "http" };
-            let host = parsed.host_str().ok_or("bark URL missing host")?;
-            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let origin = apprise_http_origin(&parsed, &scheme, "bark")?;
             let key = parsed.path().trim_matches('/');
-            let target = format!("{http_scheme}://{host}{port_s}/push");
-            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(&target)
-                .json(&serde_json::json!({ "device_key": key, "title": title, "body": message }))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Bark returned HTTP {}", resp.status()))
-            }
+            let target = format!("{origin}/push");
+            send_http_post(cfg, &target, "Bark", |req| {
+                req.json(&serde_json::json!({ "device_key": key, "title": title, "body": message }))
+            })
+            .await
         }
         "pbul" => {
             // pbul://access_token
             let token = parsed.host_str().ok_or("pbul URL missing access token")?;
-            let target = "https://api.pushbullet.com/v2/pushes";
-            let client = build_http_client(&cfg.proxy, target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(target)
-                .header("Access-Token", token)
-                .json(&serde_json::json!({ "type": "note", "title": title, "body": message }))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Pushbullet returned HTTP {}", resp.status()))
-            }
+            send_http_post(cfg, "https://api.pushbullet.com/v2/pushes", "Pushbullet", |req| {
+                req.header("Access-Token", token)
+                    .json(&serde_json::json!({ "type": "note", "title": title, "body": message }))
+            })
+            .await
         }
         "ntfy" | "ntfys" => {
-            let http_scheme = if scheme == "ntfys" { "https" } else { "http" };
-            let host = parsed.host_str().ok_or("ntfy URL missing host")?;
-            let port_s = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-            let target = format!("{http_scheme}://{host}{port_s}{}", parsed.path());
-            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(&target)
-                .header("Title", title)
-                .body(message.to_string())
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("ntfy returned HTTP {}", resp.status()))
-            }
+            let origin = apprise_http_origin(&parsed, &scheme, "ntfy")?;
+            let target = format!("{origin}{}", parsed.path());
+            send_http_post(cfg, &target, "ntfy", |req| {
+                req.header("Title", title).body(message.to_string())
+            })
+            .await
         }
         "discord" => {
             let wid = parsed.host_str().ok_or("discord URL missing webhook_id")?;
             let wtok = parsed.path().trim_start_matches('/');
             let target = format!("https://discord.com/api/webhooks/{wid}/{wtok}");
-            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(&target)
-                .json(&serde_json::json!({ "content": format!("**{title}**\n{message}") }))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Discord webhook returned HTTP {}", resp.status()))
-            }
+            send_http_post(cfg, &target, "Discord webhook", |req| {
+                req.json(&serde_json::json!({ "content": format!("**{title}**\n{message}") }))
+            })
+            .await
         }
         "slack" => {
             let a = parsed.host_str().ok_or("slack URL missing tokenA")?;
             let rest = parsed.path().trim_start_matches('/');
             let target = format!("https://hooks.slack.com/services/{a}/{rest}");
-            let client = build_http_client(&cfg.proxy, &target, 15).map_err(|e| e.to_string())?;
-            let resp = client
-                .post(&target)
-                .json(&serde_json::json!({ "text": format!("*{title}*\n{message}") }))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("Slack webhook returned HTTP {}", resp.status()))
-            }
+            send_http_post(cfg, &target, "Slack webhook", |req| {
+                req.json(&serde_json::json!({ "text": format!("*{title}*\n{message}") }))
+            })
+            .await
         }
         "mailto" | "mailtos" => {
             let host = parsed.host_str().ok_or("mailto URL missing host")?;
@@ -708,23 +678,20 @@ async fn send_webhook(
     category: &str,
     nzo_id: Option<&str>,
 ) -> Result<(), String> {
-    let client = build_http_client(&cfg.proxy, url, 15).map_err(|e| e.to_string())?;
-    let mut req = client.post(url).json(&serde_json::json!({
-        "event": wire_event_type(event),
-        "title": title,
-        "message": message,
-        "category": category,
-        "nzo_id": nzo_id,
-    }));
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
-    if resp.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("Webhook returned HTTP {}", resp.status()))
-    }
+    send_http_post(cfg, url, "Webhook", |mut req| {
+        req = req.json(&serde_json::json!({
+            "event": wire_event_type(event),
+            "title": title,
+            "message": message,
+            "category": category,
+            "nzo_id": nzo_id,
+        }));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req
+    })
+    .await
 }
 
 enum SmtpStream {
@@ -795,6 +762,60 @@ fn build_smtp_tls_connector(custom_ca_pem: Option<&str>) -> Result<TlsConnector,
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
+async fn upgrade_smtp_tcp_to_tls(
+    tcp: TcpStream,
+    host: &str,
+    custom_ca_pem: Option<&str>,
+    phase_label: &str,
+) -> Result<BufReader<SmtpStream>, String> {
+    let connector = build_smtp_tls_connector(custom_ca_pem)?;
+    let sni = ServerName::try_from(host.to_string())
+        .map_err(|_| format!("Invalid SMTP TLS hostname '{host}'"))?;
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
+        .await
+        .map_err(|_| format!("{phase_label} handshake timeout"))?
+        .map_err(|e| format!("{phase_label} handshake failed: {e}"))?;
+    Ok(BufReader::new(SmtpStream::Tls(Box::new(tls))))
+}
+
+async fn smtp_cmd_expect(
+    r: &mut BufReader<SmtpStream>,
+    cmd_bytes: &[u8],
+    expected_codes: &[u16],
+    err_prefix: &str,
+) -> Result<(), String> {
+    r.get_mut()
+        .write_all(cmd_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    r.get_mut().flush().await.map_err(|e| e.to_string())?;
+    let (code, msg) = read_smtp_reply(r).await?;
+    if expected_codes.contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("{err_prefix}: {msg}"))
+    }
+}
+
+async fn smtp_ehlo_8bitmime(
+    r: &mut BufReader<SmtpStream>,
+    err_prefix: &str,
+) -> Result<bool, String> {
+    r.get_mut()
+        .write_all(b"EHLO nzbrush.local\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    r.get_mut().flush().await.map_err(|e| e.to_string())?;
+    let (code, lines) = read_smtp_reply_lines(r).await?;
+    if code != 250 {
+        return Err(format!(
+            "{err_prefix}: {}",
+            lines.last().map(String::as_str).unwrap_or("")
+        ));
+    }
+    Ok(ehlo_supports_8bitmime(&lines))
+}
+
 /// Self-contained pure-Rust async SMTP client supporting Plain, STARTTLS, and Implicit TLS.
 #[allow(clippy::too_many_arguments)]
 async fn send_smtp_email(
@@ -816,14 +837,7 @@ async fn send_smtp_email(
 
     let mut reader = match tls_mode {
         SmtpTlsMode::ImplicitTls => {
-            let connector = build_smtp_tls_connector(custom_ca_pem)?;
-            let sni = ServerName::try_from(host.to_string())
-                .map_err(|_| format!("Invalid SMTP TLS hostname '{host}'"))?;
-            let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
-                .await
-                .map_err(|_| "SMTP TLS handshake timeout".to_string())?
-                .map_err(|e| format!("SMTP TLS handshake failed: {e}"))?;
-            BufReader::new(SmtpStream::Tls(Box::new(tls)))
+            upgrade_smtp_tcp_to_tls(tcp, host, custom_ca_pem, "SMTP TLS").await?
         }
         SmtpTlsMode::Plain | SmtpTlsMode::StartTls => BufReader::new(SmtpStream::Plain(tcp)),
     };
@@ -833,112 +847,57 @@ async fn send_smtp_email(
         return Err(format!("Unexpected SMTP greeting: {msg}"));
     }
 
-    reader
-        .get_mut()
-        .write_all(b"EHLO nzbrush.local\r\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, ehlo_lines) = read_smtp_reply_lines(&mut reader).await?;
-    if code != 250 {
-        return Err(format!(
-            "SMTP EHLO failed: {}",
-            ehlo_lines.last().map(String::as_str).unwrap_or("")
-        ));
-    }
-    let mut supports_8bitmime = ehlo_supports_8bitmime(&ehlo_lines);
+    let mut supports_8bitmime = smtp_ehlo_8bitmime(&mut reader, "SMTP EHLO failed").await?;
 
     if tls_mode == SmtpTlsMode::StartTls {
-        reader
-            .get_mut()
-            .write_all(b"STARTTLS\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        let (code, msg) = read_smtp_reply(&mut reader).await?;
-        if code != 220 {
-            return Err(format!("SMTP STARTTLS rejected: {msg}"));
-        }
-        let inner = reader.into_inner();
-        let tcp_stream = match inner {
+        smtp_cmd_expect(
+            &mut reader,
+            b"STARTTLS\r\n",
+            &[220],
+            "SMTP STARTTLS rejected",
+        )
+        .await?;
+        let tcp_stream = match reader.into_inner() {
             SmtpStream::Plain(t) => t,
             SmtpStream::Tls(_) => unreachable!(),
         };
-        let connector = build_smtp_tls_connector(custom_ca_pem)?;
-        let sni = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("Invalid SMTP TLS hostname '{host}'"))?;
-        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp_stream))
-            .await
-            .map_err(|_| "SMTP STARTTLS handshake timeout".to_string())?
-            .map_err(|e| format!("SMTP STARTTLS handshake failed: {e}"))?;
-        reader = BufReader::new(SmtpStream::Tls(Box::new(tls)));
-
+        reader = upgrade_smtp_tcp_to_tls(tcp_stream, host, custom_ca_pem, "SMTP STARTTLS").await?;
         // Re-issue EHLO over TLS per RFC 3207
-        reader
-            .get_mut()
-            .write_all(b"EHLO nzbrush.local\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        let (code, tls_ehlo_lines) = read_smtp_reply_lines(&mut reader).await?;
-        if code != 250 {
-            return Err(format!(
-                "SMTP post-STARTTLS EHLO failed: {}",
-                tls_ehlo_lines.last().map(String::as_str).unwrap_or("")
-            ));
-        }
-        supports_8bitmime = ehlo_supports_8bitmime(&tls_ehlo_lines);
+        supports_8bitmime =
+            smtp_ehlo_8bitmime(&mut reader, "SMTP post-STARTTLS EHLO failed").await?;
     }
 
     if !username.is_empty() {
-        let auth_raw = format!("\0{username}\0{password}");
-        let encoded = base64::engine::general_purpose::STANDARD.encode(auth_raw);
-        reader
-            .get_mut()
-            .write_all(format!("AUTH PLAIN {encoded}\r\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        let (code, msg) = read_smtp_reply(&mut reader).await?;
-        if code != 235 {
-            return Err(format!("SMTP AUTH failed: {msg}"));
-        }
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("\0{username}\0{password}"));
+        smtp_cmd_expect(
+            &mut reader,
+            format!("AUTH PLAIN {encoded}\r\n").as_bytes(),
+            &[235],
+            "SMTP AUTH failed",
+        )
+        .await?;
     }
 
-    reader
-        .get_mut()
-        .write_all(format!("MAIL FROM:<{from}>\r\n").as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, msg) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        return Err(format!("SMTP MAIL FROM failed: {msg}"));
-    }
+    smtp_cmd_expect(
+        &mut reader,
+        format!("MAIL FROM:<{from}>\r\n").as_bytes(),
+        &[250],
+        "SMTP MAIL FROM failed",
+    )
+    .await?;
 
     for rcpt in to {
-        reader
-            .get_mut()
-            .write_all(format!("RCPT TO:<{rcpt}>\r\n").as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        let (code, msg) = read_smtp_reply(&mut reader).await?;
-        if code != 250 && code != 251 {
-            return Err(format!("SMTP RCPT TO failed: {msg}"));
-        }
+        smtp_cmd_expect(
+            &mut reader,
+            format!("RCPT TO:<{rcpt}>\r\n").as_bytes(),
+            &[250, 251],
+            "SMTP RCPT TO failed",
+        )
+        .await?;
     }
 
-    reader
-        .get_mut()
-        .write_all(b"DATA\r\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, msg) = read_smtp_reply(&mut reader).await?;
-    if code != 354 {
-        return Err(format!("SMTP DATA rejected: {msg}"));
-    }
+    smtp_cmd_expect(&mut reader, b"DATA\r\n", &[354], "SMTP DATA rejected").await?;
 
     let to_hdr = to.join(", ");
     let date_hdr = format_rfc5322_utc(Timestamp::now());
@@ -968,16 +927,13 @@ async fn send_smtp_email(
     }
     payload.push_str(".\r\n");
 
-    reader
-        .get_mut()
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-    let (code, msg) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        return Err(format!("SMTP DATA delivery failed: {msg}"));
-    }
+    smtp_cmd_expect(
+        &mut reader,
+        payload.as_bytes(),
+        &[250],
+        "SMTP DATA delivery failed",
+    )
+    .await?;
 
     let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
     Ok(())

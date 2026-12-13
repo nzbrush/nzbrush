@@ -1,10 +1,10 @@
 use super::fs_ops::{
-    collect_damaged_par2_paths, is_par2_file_path, list_non_meta_files, path_matches_path_set,
-    sanitize_error_paths_for_config,
+    is_par2_file_path, list_non_meta_files, path_matches_path_set, sanitize_error_paths_for_config,
 };
-use super::{
-    format_capped_list, log_par2_set_verification, log_quick_check_ext_ignore_not_applied,
-    map_par2_index_files,
+use super::par2_helpers::{
+    apply_and_record_quick_check_ext_ignore, collect_other_set_exclusions, format_capped_list,
+    format_par2_repair_action, handle_unrepairable_par2_set, log_par2_set_verification,
+    map_par2_index_files, UnrepairablePar2Decision,
 };
 use crate::scripts::PostProcScriptContext;
 use nzbrush_core::archive::{
@@ -16,8 +16,7 @@ use nzbrush_core::archive::{
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::par2::{
-    apply_quick_check_ext_ignore, load_par2_files, par2_report_owned_paths,
-    repair_par2_set_cancellable, safe_par2_target_path,
+    load_par2_files, par2_report_owned_paths, repair_par2_set_cancellable, safe_par2_target_path,
     verify_par2_set_phase1_with_threads_cancellable,
     verify_par2_set_phase2_with_streaming_cancellable,
     verify_par2_set_with_exclusions_and_threads_cancellable,
@@ -188,88 +187,58 @@ pub(super) async fn run_nested_par2_verify_and_repair(
             Vec::with_capacity(set_ids.len());
         let mut owned_by_set: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
 
-        if multi_set {
-            for &sid in &set_ids {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(NzbError::Cancelled);
-                }
-                processed_sets.insert((dir.clone(), sid));
-                let set = sets.remove(&sid).unwrap();
-                let dir_v = dir.clone();
-                let cancel_v = Arc::clone(cancel);
-                let cache_v = Arc::clone(nested_par2_cache);
-                let verify_start = Instant::now();
-                let span = tracing::Span::current();
-                let (set, vrep) = tokio::task::spawn_blocking(move || {
-                    let _enter = span.enter();
-                    let verifier = cache_v
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .checkout_verifier_for_set(&dir_v, &set);
-                    let vrep = verify_par2_set_phase1_with_threads_cancellable(
+        for &sid in &set_ids {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(NzbError::Cancelled);
+            }
+            processed_sets.insert((dir.clone(), sid));
+            let set = sets.remove(&sid).unwrap();
+            let dir_v = dir.clone();
+            let cancel_v = Arc::clone(cancel);
+            let cache_v = Arc::clone(nested_par2_cache);
+            let verify_start = Instant::now();
+            let span = tracing::Span::current();
+            let (set, vrep) = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                let verifier = cache_v
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .checkout_verifier_for_set(&dir_v, &set);
+                let vrep = if multi_set {
+                    verify_par2_set_phase1_with_threads_cancellable(
                         &set,
                         &dir_v,
                         Some(&verifier),
                         full_md5,
                         par2_verify_threads,
                         Some(&cancel_v),
-                    )?;
-                    cache_v
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
-                    Ok::<_, NzbError>((set, vrep))
-                })
-                .await
-                .map_err(|je| {
-                    NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
-                })??;
-                let phase1_ms = verify_start.elapsed().as_millis() as u64;
+                    )?
+                } else {
+                    verify_par2_set_with_threads_cancellable(
+                        &set,
+                        &dir_v,
+                        Some(&verifier),
+                        full_md5,
+                        par2_verify_threads,
+                        Some(&cancel_v),
+                    )?
+                };
+                cache_v
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
+                Ok::<_, NzbError>((set, vrep))
+            })
+            .await
+            .map_err(|je| NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}")))??;
+            let elapsed_ms = verify_start.elapsed().as_millis() as u64;
+            if multi_set {
                 let owned = par2_report_owned_paths(&dir, &vrep);
                 if !owned.is_empty() {
                     owned_by_set.insert(sid, owned);
                 }
-                prepared_inner.push((sid, set, vrep, phase1_ms));
             }
-        } else {
-            for &sid in &set_ids {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(NzbError::Cancelled);
-                }
-                processed_sets.insert((dir.clone(), sid));
-                let set = sets.remove(&sid).unwrap();
-                let dir_v = dir.clone();
-                let cancel_v = Arc::clone(cancel);
-                let cache_v = Arc::clone(nested_par2_cache);
-                let verify_start = Instant::now();
-                let span = tracing::Span::current();
-                let (set, vrep) = tokio::task::spawn_blocking(move || {
-                    let _enter = span.enter();
-                    let verifier = cache_v
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .checkout_verifier_for_set(&dir_v, &set);
-                    let vrep = verify_par2_set_with_threads_cancellable(
-                        &set,
-                        &dir_v,
-                        Some(&verifier),
-                        full_md5,
-                        par2_verify_threads,
-                        Some(&cancel_v),
-                    )?;
-                    cache_v
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .checkin_verifier_after_verify(&dir_v, &set, verifier, &vrep);
-                    Ok::<_, NzbError>((set, vrep))
-                })
-                .await
-                .map_err(|je| {
-                    NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
-                })??;
-                let elapsed_ms = verify_start.elapsed().as_millis() as u64;
-                prepared_inner.push((sid, set, vrep, elapsed_ms));
-            }
+            prepared_inner.push((sid, set, vrep, elapsed_ms));
         }
 
         for (sid, mut set, mut vrep, mut verify_elapsed_ms) in prepared_inner {
@@ -281,12 +250,7 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 .cloned()
                 .unwrap_or_else(|| format!("{}.par2", &vrep.set_id[..8]));
             if multi_set && vrep.needs_repair {
-                let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
-                for (other_sid, paths) in &owned_by_set {
-                    if *other_sid != sid {
-                        exclude_extra.extend(paths.iter().cloned());
-                    }
-                }
+                let exclude_extra = collect_other_set_exclusions(sid, None, &owned_by_set);
                 let dir_v = dir.clone();
                 let cancel_v = Arc::clone(cancel);
                 let cache_v = Arc::clone(nested_par2_cache);
@@ -330,45 +294,16 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                 vrep.disk_reread_bytes
             ));
 
-            if let Some(ignored_res) =
-                apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
-            {
-                let decision = if ignored_res.non_ignored_needs_reconstruction {
-                    "realign_only"
-                } else {
-                    "skip_repair"
-                };
-                tracing::info!(
-                    component = "par2",
-                    nzo_id = %job.nzo_id,
-                    scope = "nested",
-                    dir = %dir_rel,
-                    set_id = %&vrep.set_id[..8],
-                    index_file = %index_file,
-                    skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
-                    decision,
-                    "Nested PAR2 quick_check_ext_ignore applied"
-                );
-                let suffix = if ignored_res.non_ignored_needs_reconstruction {
-                    "renaming/realigning intact non-ignored files"
-                } else {
-                    "all non-ignored files intact, skipping repair"
-                };
-                nested_actions.push(format!(
-                    "Nested PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
-                    &vrep.set_id[..8],
-                    ignored_res.skipped_files.len(),
-                    ignored_res.skipped_files.join(", "),
-                    suffix
-                ));
-            } else {
-                log_quick_check_ext_ignore_not_applied(
-                    &job.nzo_id,
-                    "nested",
-                    &vrep,
-                    &cfg.quick_check_ext_ignore,
-                );
-            }
+            apply_and_record_quick_check_ext_ignore(
+                &job.nzo_id,
+                "nested",
+                "Nested PAR2 set",
+                &index_file,
+                &mut vrep,
+                &cfg.quick_check_ext_ignore,
+                true,
+                &mut nested_actions,
+            );
 
             log_par2_set_verification(
                 &job.nzo_id,
@@ -383,155 +318,81 @@ pub(super) async fn run_nested_par2_verify_and_repair(
 
             if vrep.needs_repair {
                 // If nested PAR2 alone lacks blocks, try nested RAR RR / `.rev` if present.
-                if !vrep.repairable && !dir_rar_recovery_attempted {
-                    let dir_files = list_non_meta_files(&dir)?;
-                    let rar_cands = collect_rar_candidates(&dir_files);
-                    let has_rev = dir_files.iter().any(|p| is_rar_rev_file(p));
-                    if has_rev || !rar_cands.is_empty() {
-                        dir_rar_recovery_attempted = true;
-                        tracing::info!(
-                            component = "unpack",
-                            nzo_id = %job.nzo_id,
-                            trigger = "nested_par2_shortfall",
-                            dir = %dir_rel,
-                            set_id = %&vrep.set_id[..8],
-                            has_rev,
-                            rar_candidates = rar_cands.len(),
-                            "Attempting nested RAR .rev/RR recovery before declaring nested PAR2 unrepairable"
-                        );
-                        let rrep = run_rar_recovery_in_dir(&dir, rar_cands, cancel).await?;
-                        if rrep.did_repair() {
-                            for name in &rrep.reconstructed_volumes {
-                                mutations.added_paths.push(dir.join(name));
-                            }
-                            for act in &rrep.actions {
-                                nested_actions.push(sanitize_error_paths_for_config(act, cfg));
-                            }
-                            let mut exclude_extra: HashSet<PathBuf> = HashSet::new();
-                            for (other_sid, paths) in &owned_by_set {
-                                if *other_sid != sid {
-                                    exclude_extra.extend(paths.iter().cloned());
-                                }
-                            }
-                            let dir_v2 = dir.clone();
-                            let cancel_v2 = Arc::clone(cancel);
-                            let cache_v2 = Arc::clone(nested_par2_cache);
-                            let reverify_start = Instant::now();
-                            let span = tracing::Span::current();
-                            let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
-                                let _enter = span.enter();
-                                let verifier = cache_v2
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .checkout_verifier_for_set(&dir_v2, &set);
-                                let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
-                                    &set,
-                                    &dir_v2,
-                                    Some(&verifier),
-                                    full_md5,
-                                    &exclude_extra,
-                                    par2_verify_threads,
-                                    Some(&cancel_v2),
-                                )?;
-                                cache_v2
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .checkin_verifier_after_verify(&dir_v2, &set, verifier, &rv);
-                                Ok::<_, NzbError>((set, rv))
-                            })
-                            .await
-                            .map_err(|je| {
-                                NzbError::Par2(format!("Nested PAR2 verify worker panicked: {je}"))
-                            })??;
-                            set = re_set;
-                            vrep = re_vrep;
-                            if let Some(ignored_res) =
-                                apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
-                            {
-                                let suffix = if ignored_res.non_ignored_needs_reconstruction {
-                                    "renaming/realigning intact non-ignored files"
-                                } else {
-                                    "all non-ignored files intact, skipping repair"
-                                };
-                                nested_actions.push(format!(
-                                    "Nested PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
-                                    &vrep.set_id[..8],
-                                    ignored_res.skipped_files.len(),
-                                    ignored_res.skipped_files.join(", "),
-                                    suffix
-                                ));
-                            }
-                            log_par2_set_verification(
-                                &job.nzo_id,
-                                "nested_after_rar_recovery",
-                                &index_file,
-                                &set,
-                                &vrep,
-                                &dir,
-                                &cfg.quick_check_ext_ignore,
-                                reverify_start.elapsed().as_millis() as u64,
-                            );
+                let (next_set, rar_shortfall) = try_rar_recovery_on_par2_shortfall(
+                    cfg,
+                    None,
+                    job,
+                    &dir,
+                    Some(&dir_rel),
+                    "nested_par2_shortfall",
+                    sid,
+                    set,
+                    &mut vrep,
+                    None,
+                    &owned_by_set,
+                    Some(nested_par2_cache),
+                    &mut dir_rar_recovery_attempted,
+                    &mut nested_actions,
+                    cancel,
+                )
+                .await?;
+                set = next_set;
+                if let Some(out) = rar_shortfall {
+                    if let Some(reverify_d) = out.reverify_elapsed {
+                        for name in &out.rar_report.reconstructed_volumes {
+                            mutations.added_paths.push(dir.join(name));
                         }
+                        apply_and_record_quick_check_ext_ignore(
+                            &job.nzo_id,
+                            "nested_after_rar_recovery",
+                            "Nested PAR2 set",
+                            &index_file,
+                            &mut vrep,
+                            &cfg.quick_check_ext_ignore,
+                            false,
+                            &mut nested_actions,
+                        );
+                        log_par2_set_verification(
+                            &job.nzo_id,
+                            "nested_after_rar_recovery",
+                            &index_file,
+                            &set,
+                            &vrep,
+                            &dir,
+                            &cfg.quick_check_ext_ignore,
+                            reverify_d.as_millis() as u64,
+                        );
                     }
                 }
 
                 if vrep.needs_repair && !vrep.repairable {
-                    let shortfall_slices = vrep
-                        .missing_or_damaged_slices
-                        .saturating_sub(vrep.available_recovery_slices);
-                    if cfg.keep_broken_archives {
-                        tracing::warn!(
-                            component = "par2",
-                            nzo_id = %job.nzo_id,
-                            scope = "nested",
-                            dir = %dir_rel,
-                            set_id = %&vrep.set_id[..8],
-                            index_file = %index_file,
-                            needed_slices = vrep.missing_or_damaged_slices,
-                            available_slices = vrep.available_recovery_slices,
-                            shortfall_slices,
-                            keep_broken_archives = cfg.keep_broken_archives,
-                            "Nested PAR2 set unrepairable; continuing due to keep_broken_archives"
-                        );
-                    } else {
-                        tracing::error!(
-                            component = "par2",
-                            nzo_id = %job.nzo_id,
-                            scope = "nested",
-                            dir = %dir_rel,
-                            set_id = %&vrep.set_id[..8],
-                            index_file = %index_file,
-                            needed_slices = vrep.missing_or_damaged_slices,
-                            available_slices = vrep.available_recovery_slices,
-                            shortfall_slices,
-                            keep_broken_archives = cfg.keep_broken_archives,
-                            "Nested PAR2 set unrepairable"
-                        );
+                    match handle_unrepairable_par2_set(
+                        cfg,
+                        store,
+                        &job.nzo_id,
+                        "nested",
+                        Some(&dir_rel),
+                        &dir,
+                        &index_file,
+                        &vrep,
+                        false,
+                        "Nested PAR2",
+                        &mut nested_actions,
+                        stages,
+                        partial_broken_reasons,
+                        partial_broken_pp_status,
+                        broken_output_files,
+                    ) {
+                        UnrepairablePar2Decision::ContinueKeepBroken => {
+                            par2_verify_reports.push(vrep);
+                            all_dir_sets_ok = false;
+                            continue;
+                        }
+                        UnrepairablePar2Decision::Abort(msg) => {
+                            par2_verify_reports.push(vrep);
+                            return Ok(NestedPar2Outcome::Failed(msg));
+                        }
                     }
-                    let msg = format!(
-                        "Nested PAR2 repair failed for set {}: need {} blocks, only {} available",
-                        &vrep.set_id[..8],
-                        vrep.missing_or_damaged_slices,
-                        vrep.available_recovery_slices
-                    );
-                    if cfg.keep_broken_archives {
-                        let warn_msg = format!("{msg}; continuing due to keep_broken_archives");
-                        nested_actions.push(warn_msg.clone());
-                        let _ = store.record_warning("WARNING", &warn_msg);
-                        partial_broken_reasons.push(msg);
-                        *partial_broken_pp_status |= 1;
-                        collect_damaged_par2_paths(&dir, &vrep, broken_output_files);
-                        par2_verify_reports.push(vrep);
-                        all_dir_sets_ok = false;
-                        continue;
-                    }
-                    nested_actions.push(msg.clone());
-                    stages.push(StageLogEntry {
-                        name: "Repair".into(),
-                        actions: nested_actions,
-                    });
-                    par2_verify_reports.push(vrep);
-                    return Ok(NestedPar2Outcome::Failed(msg));
                 }
 
                 if vrep.needs_repair {
@@ -598,25 +459,12 @@ pub(super) async fn run_nested_par2_verify_and_repair(
                         elapsed_ms = repair_elapsed_ms,
                         "Nested PAR2 repair finished"
                     );
-                    let total_read_bytes =
-                        vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
-                    if rrep.repaired_slices == 0 && !rrep.repaired_files.is_empty() {
-                        nested_actions.push(format!(
-                            "Nested PAR2 reconstructed/realigned {:?} (0 recovery slices needed, repair_read={}B, total_reread={}B)",
-                            rrep.repaired_files,
-                            rrep.disk_read_bytes,
-                            total_read_bytes
-                        ));
-                    } else {
-                        nested_actions.push(format!(
-                            "Nested PAR2 repaired {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
-                            rrep.repaired_slices,
-                            rrep.in_place,
-                            rrep.repaired_files,
-                            rrep.disk_read_bytes,
-                            total_read_bytes
-                        ));
-                    }
+                    nested_actions.push(format_par2_repair_action(
+                        "Nested PAR2 reconstructed/realigned",
+                        "Nested PAR2 repaired",
+                        &vrep,
+                        &rrep,
+                    ));
                     {
                         let mut cache_guard =
                             nested_par2_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -673,6 +521,133 @@ pub(super) async fn run_nested_par2_verify_and_repair(
     }
 
     Ok(NestedPar2Outcome::Ok(mutations))
+}
+
+pub(super) struct Par2ShortfallRarOutcome {
+    pub db_elapsed: std::time::Duration,
+    pub rar_elapsed: std::time::Duration,
+    pub reverify_elapsed: Option<std::time::Duration>,
+    pub rar_report: RarRecoveryReport,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_rar_recovery_on_par2_shortfall(
+    cfg: &Config,
+    store_for_repairing_status: Option<&Arc<StateStore>>,
+    job: &mut JobRecord,
+    dir: &Path,
+    dir_rel: Option<&str>,
+    trigger: &str,
+    sid: [u8; 16],
+    set: Par2Set,
+    vrep: &mut Par2VerifyReport,
+    base_exclusions: Option<&HashSet<PathBuf>>,
+    owned_by_set: &HashMap<[u8; 16], Vec<PathBuf>>,
+    nested_par2_cache: Option<&Arc<Mutex<NestedPar2Cache>>>,
+    attempted: &mut bool,
+    actions: &mut Vec<String>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Par2Set, Option<Par2ShortfallRarOutcome>)> {
+    if !vrep.needs_repair || vrep.repairable || *attempted {
+        return Ok((set, None));
+    }
+    let dir_files = list_non_meta_files(dir)?;
+    let rar_cands = collect_rar_candidates(&dir_files);
+    let has_rev = dir_files.iter().any(|p| is_rar_rev_file(p));
+    if !has_rev && rar_cands.is_empty() {
+        return Ok((set, None));
+    }
+    *attempted = true;
+    tracing::info!(
+        component = "unpack",
+        nzo_id = %job.nzo_id,
+        trigger,
+        dir = %dir_rel.unwrap_or("."),
+        set_id = %&vrep.set_id[..8],
+        has_rev,
+        rar_candidates = rar_cands.len(),
+        "Attempting RAR .rev/RR recovery before declaring PAR2 unrepairable"
+    );
+    let mut db_elapsed = std::time::Duration::ZERO;
+    if let Some(store) = store_for_repairing_status {
+        if job.status != JobStatus::Repairing {
+            job.status = JobStatus::Repairing;
+            let t_db = Instant::now();
+            let _ = store.update_job_progress(job);
+            db_elapsed = t_db.elapsed();
+        }
+    }
+    let rar_start = Instant::now();
+    let rrep = run_rar_recovery_in_dir(dir, rar_cands, cancel).await?;
+    let rar_elapsed = rar_start.elapsed();
+    if !rrep.did_repair() {
+        return Ok((
+            set,
+            Some(Par2ShortfallRarOutcome {
+                db_elapsed,
+                rar_elapsed,
+                reverify_elapsed: None,
+                rar_report: rrep,
+            }),
+        ));
+    }
+    for act in &rrep.actions {
+        actions.push(sanitize_error_paths_for_config(act, cfg));
+    }
+    let exclude_extra = collect_other_set_exclusions(sid, base_exclusions, owned_by_set);
+    let dir_v2 = dir.to_path_buf();
+    let cancel_v2 = Arc::clone(cancel);
+    let cache_v2 = nested_par2_cache.cloned();
+    let full_md5 = cfg.par2_full_md5_verify;
+    let par2_verify_threads = cfg.par2_threads;
+    let reverify_start = Instant::now();
+    let span = tracing::Span::current();
+    let (re_set, re_vrep) = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        if let Some(cache) = cache_v2 {
+            let verifier = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkout_verifier_for_set(&dir_v2, &set);
+            let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
+                &set,
+                &dir_v2,
+                Some(&verifier),
+                full_md5,
+                &exclude_extra,
+                par2_verify_threads,
+                Some(&cancel_v2),
+            )?;
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkin_verifier_after_verify(&dir_v2, &set, verifier, &rv);
+            Ok::<_, NzbError>((set, rv))
+        } else {
+            let rv = verify_par2_set_with_exclusions_and_threads_cancellable(
+                &set,
+                &dir_v2,
+                None,
+                full_md5,
+                &exclude_extra,
+                par2_verify_threads,
+                Some(&cancel_v2),
+            )?;
+            Ok::<_, NzbError>((set, rv))
+        }
+    })
+    .await
+    .map_err(|je| NzbError::Par2(format!("PAR2 verify worker panicked: {je}")))??;
+    *vrep = re_vrep;
+    Ok((
+        re_set,
+        Some(Par2ShortfallRarOutcome {
+            db_elapsed,
+            rar_elapsed,
+            reverify_elapsed: Some(reverify_start.elapsed()),
+            rar_report: rrep,
+        }),
+    ))
 }
 
 pub(super) async fn run_extract_in_blocking(
@@ -1081,42 +1056,52 @@ fn parse_positive_dedup_u32(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|&n| n >= 1)
 }
 
+fn parse_split_ext_dedup_volume(
+    leaf: &str,
+    expected_ext: &str,
+    min_case1_digits: usize,
+) -> Option<(String, u32, u32)> {
+    let (before_last, last) = leaf.rsplit_once('.')?;
+    // 1. `<stem>.<ext>.<N>.<digits>`
+    if last.len() >= min_case1_digits && last.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(vol_num) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
+            if let Some((before_dedup, dedup_tok)) = before_last.rsplit_once('.') {
+                if let Some(dedup_num) = parse_positive_dedup_u32(dedup_tok) {
+                    if let Some((stem, ext)) = before_dedup.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case(expected_ext) {
+                            return Some((before_dedup.to_string(), vol_num, dedup_num));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. `<stem>.<ext>.<digits>.<N>`
+    if let Some(dedup_num) = parse_positive_dedup_u32(last) {
+        if let Some((before_vol, digits)) = before_last.rsplit_once('.') {
+            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(vol_num) = digits.parse::<u32>().ok().filter(|&n| n >= 1) {
+                    if let Some((stem, ext)) = before_vol.rsplit_once('.') {
+                        if !stem.is_empty() && ext.eq_ignore_ascii_case(expected_ext) {
+                            return Some((before_vol.to_string(), vol_num, dedup_num));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parse a byte-split ZIP volume path, recognizing both primary `<stem>.zip.<digits>`
 /// (`archive.zip.001` -> `("archive.zip", 1, None)`) and numeric-dedup siblings
 /// `<stem>.zip.<N>.<digits>` / `<stem>.zip.<digits>.<N>`
 /// (`archive.zip.1.001` -> `("archive.zip", 1, Some(1))`).
 pub(super) fn parse_split_zip_volume_with_dedup(path: &Path) -> Option<(String, u32, Option<u32>)> {
     let leaf = path.file_name()?.to_str()?;
-    let (before_last, last) = leaf.rsplit_once('.')?;
-    // 1. `<stem>.zip.<N>.<digits>`
-    if last.len() >= 2 && last.bytes().all(|b| b.is_ascii_digit()) {
-        if let Some(vol_num) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
-            if let Some((before_dedup, dedup_tok)) = before_last.rsplit_once('.') {
-                if let Some(dedup_num) = parse_positive_dedup_u32(dedup_tok) {
-                    if let Some((stem, ext)) = before_dedup.rsplit_once('.') {
-                        if !stem.is_empty() && ext.eq_ignore_ascii_case("zip") {
-                            return Some((before_dedup.to_string(), vol_num, Some(dedup_num)));
-                        }
-                    }
-                }
-            }
-        }
+    if let Some((base, vol, dedup)) = parse_split_ext_dedup_volume(leaf, "zip", 2) {
+        return Some((base, vol, Some(dedup)));
     }
-    // 2. `<stem>.zip.<digits>.<N>`
-    if let Some(dedup_num) = parse_positive_dedup_u32(last) {
-        if let Some((before_vol, digits)) = before_last.rsplit_once('.') {
-            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                if let Some(vol_num) = digits.parse::<u32>().ok().filter(|&n| n >= 1) {
-                    if let Some((stem, ext)) = before_vol.rsplit_once('.') {
-                        if !stem.is_empty() && ext.eq_ignore_ascii_case("zip") {
-                            return Some((before_vol.to_string(), vol_num, Some(dedup_num)));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 3. Non-dedup primary `<stem>.zip.<digits>`
     let (base, num) = parse_zip_volume_path(path)?;
     Some((base.to_string(), num, None))
 }
@@ -1127,36 +1112,9 @@ pub(super) fn parse_split_zip_volume_with_dedup(path: &Path) -> Option<(String, 
 /// (`archive.7z.1.001` -> `("archive.7z", 1, Some(1))`).
 pub(super) fn parse_split_7z_volume_with_dedup(path: &Path) -> Option<(String, u32, Option<u32>)> {
     let leaf = path.file_name()?.to_str()?;
-    let (before_last, last) = leaf.rsplit_once('.')?;
-    // 1. `<stem>.7z.<N>.<digits>`
-    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
-        if let Some(vol_num) = last.parse::<u32>().ok().filter(|&n| n >= 1) {
-            if let Some((before_dedup, dedup_tok)) = before_last.rsplit_once('.') {
-                if let Some(dedup_num) = parse_positive_dedup_u32(dedup_tok) {
-                    if let Some((stem, ext)) = before_dedup.rsplit_once('.') {
-                        if !stem.is_empty() && ext.eq_ignore_ascii_case("7z") {
-                            return Some((before_dedup.to_string(), vol_num, Some(dedup_num)));
-                        }
-                    }
-                }
-            }
-        }
+    if let Some((base, vol, dedup)) = parse_split_ext_dedup_volume(leaf, "7z", 1) {
+        return Some((base, vol, Some(dedup)));
     }
-    // 2. `<stem>.7z.<digits>.<N>`
-    if let Some(dedup_num) = parse_positive_dedup_u32(last) {
-        if let Some((before_vol, digits)) = before_last.rsplit_once('.') {
-            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                if let Some(vol_num) = digits.parse::<u32>().ok().filter(|&n| n >= 1) {
-                    if let Some((stem, ext)) = before_vol.rsplit_once('.') {
-                        if !stem.is_empty() && ext.eq_ignore_ascii_case("7z") {
-                            return Some((before_vol.to_string(), vol_num, Some(dedup_num)));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 3. Non-dedup primary `<stem>.7z.<digits>`
     let parsed = parse_7z_volume_name(leaf)?;
     Some((format!("{}.7z", parsed.stem), parsed.volume_number, None))
 }
@@ -1175,7 +1133,10 @@ pub(super) fn has_explicit_archive_or_volume_ext(path: &Path) -> bool {
     };
     let lower = leaf.to_ascii_lowercase();
     let check_one = |name: &str| -> bool {
-        if parse_rar_volume_name(name).is_some() || parse_7z_volume_name(name).is_some() {
+        if parse_rar_volume_name(name).is_some()
+            || parse_7z_volume_name(name).is_some()
+            || parse_zip_volume_path(Path::new(name)).is_some()
+        {
             return true;
         }
         let Some((_, ext)) = name.rsplit_once('.') else {

@@ -35,6 +35,22 @@ pub struct PreQueueDecision {
     pub output: String,
 }
 
+impl PreQueueDecision {
+    fn accept_default(exit_code: i32, output: String) -> Self {
+        Self {
+            accept_code: 1,
+            override_name: None,
+            override_pp: None,
+            override_category: None,
+            override_script: None,
+            override_priority: None,
+            override_group: None,
+            exit_code,
+            output,
+        }
+    }
+}
+
 /// Result of running a Post-Processing, Notification, or End-of-Queue script.
 #[derive(Debug, Clone)]
 pub struct ScriptRunResult {
@@ -215,33 +231,13 @@ pub async fn run_pre_queue_script(
 
     // Non-zero exit or timeout: default to accept (1) safe fallback unless explicit 0/2
     if exit_code != 0 || timed_out {
-        return Ok(PreQueueDecision {
-            accept_code: 1,
-            override_name: None,
-            override_pp: None,
-            override_category: None,
-            override_script: None,
-            override_priority: None,
-            override_group: None,
-            exit_code,
-            output: redacted,
-        });
+        return Ok(PreQueueDecision::accept_default(exit_code, redacted));
     }
 
     let lines: Vec<&str> = raw_stdout.lines().collect();
     if lines.is_empty() {
         // Empty stdout -> accept with no overrides
-        return Ok(PreQueueDecision {
-            accept_code: 1,
-            override_name: None,
-            override_pp: None,
-            override_category: None,
-            override_script: None,
-            override_priority: None,
-            override_group: None,
-            exit_code,
-            output: redacted,
-        });
+        return Ok(PreQueueDecision::accept_default(exit_code, redacted));
     }
 
     let accept_code = lines[0].trim().parse::<i32>().unwrap_or(1);
@@ -267,6 +263,48 @@ pub async fn run_pre_queue_script(
         override_group: line_nonempty(6),
         exit_code,
         output: redacted,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_logged_script(
+    cfg: &Config,
+    path: &Path,
+    script_name: &str,
+    cwd: Option<&Path>,
+    stage: &str,
+    nzo_id: &str,
+    started_at: i64,
+    env_pairs: &[(&str, String)],
+    secrets_to_redact: &[&str],
+) -> Result<ScriptRunResult> {
+    let env_vars = build_prefixed_env(cfg, env_pairs);
+    let (exit_code, stdout, stderr, timed_out) =
+        exec_script(path, cwd, &env_vars, cfg.script_timeout_secs).await?;
+    let finished_at = Timestamp::now().as_second();
+    let combined = format_output(&stdout, &stderr, timed_out);
+    let output = if secrets_to_redact.is_empty() {
+        combined
+    } else {
+        redact_secrets(&combined, secrets_to_redact)
+    };
+    let log_record = ScriptLogRecord {
+        id: 0,
+        nzo_id: nzo_id.to_string(),
+        script_name: script_name.to_string(),
+        stage: stage.to_string(),
+        exit_code,
+        output: output.clone(),
+        started_at,
+        finished_at,
+    };
+    Ok(ScriptRunResult {
+        exit_code,
+        output,
+        timed_out,
+        started_at,
+        finished_at,
+        log_record,
     })
 }
 
@@ -344,84 +382,62 @@ pub async fn run_post_proc_script(
         String::new()
     };
 
-    let env_vars = build_prefixed_env(
+    let env_pairs = [
+        ("NZO_ID", job.nzo_id.clone()),
+        ("FINAL_NAME", job.name.clone()),
+        ("ORIG_NAME", job.name.clone()),
+        ("COMPLETE_DIR", complete_dir.to_string_lossy().into_owned()),
+        ("CAT", job.category.clone()),
+        ("GROUP", primary_group.to_string()),
+        ("PP", job.pp_level.as_i32().to_string()),
+        ("REPAIR", repair_flag.to_string()),
+        ("UNPACK", unpack_flag.to_string()),
+        ("PP_STATUS", pp_status.to_string()),
+        ("STATUS", status_label.to_string()),
+        ("FAIL_MSG", job.fail_message.clone()),
+        ("FILES", files_json),
+        ("BYTES", job.bytes_total.to_string()),
+        ("BYTES_DOWNLOADED", job.bytes_downloaded.to_string()),
+        ("BYTES_TRIED", bytes_tried.to_string()),
+        ("AVG_BPS", avg_bps.to_string()),
+        ("DOWNLOAD_TIME", ctx.download_time.to_string()),
+        ("AGE", age_str),
+        ("API_KEY", cfg.api_key.clone()),
+        ("API_URL", format_api_url(cfg)),
+        ("PROGRAM_DIR", program_dir_string()),
+        ("RAR_COMMAND", rar_command),
+        ("7ZIP_COMMAND", sevenz_command),
+        ("PASSWORD", job.password.clone().unwrap_or_default()),
+        (
+            "CORRECT_PASSWORD",
+            ctx.correct_password.clone().unwrap_or_default(),
+        ),
+        ("ENCRYPTED", encrypted_flag.to_string()),
+        ("DUPLICATE", duplicate_flag.to_string()),
+        ("DUPLICATE_KEY", duplicate_key),
+        ("FAILURE_URL", job.failure_url.clone().unwrap_or_default()),
+        ("ORIG_NZB_GZ", resolve_orig_nzb_backup(cfg, job)),
+        ("OVERSIZED", "0".to_string()),
+        ("UNWANTED_EXT", unwanted_ext_flag.to_string()),
+        ("URL", source_url),
+        ("SCRIPT", script_name.to_string()),
+        ("PRIORITY", job.priority.as_i32().to_string()),
+        ("ORIG_NZB_NAME", orig_nzb.clone()),
+        ("FILENAME", orig_nzb),
+        ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+    ];
+    run_logged_script(
         cfg,
-        &[
-            ("NZO_ID", job.nzo_id.clone()),
-            ("FINAL_NAME", job.name.clone()),
-            ("ORIG_NAME", job.name.clone()),
-            ("COMPLETE_DIR", complete_dir.to_string_lossy().into_owned()),
-            ("CAT", job.category.clone()),
-            ("GROUP", primary_group.to_string()),
-            ("PP", job.pp_level.as_i32().to_string()),
-            ("REPAIR", repair_flag.to_string()),
-            ("UNPACK", unpack_flag.to_string()),
-            ("PP_STATUS", pp_status.to_string()),
-            ("STATUS", status_label.to_string()),
-            ("FAIL_MSG", job.fail_message.clone()),
-            ("FILES", files_json),
-            ("BYTES", job.bytes_total.to_string()),
-            ("BYTES_DOWNLOADED", job.bytes_downloaded.to_string()),
-            ("BYTES_TRIED", bytes_tried.to_string()),
-            ("AVG_BPS", avg_bps.to_string()),
-            ("DOWNLOAD_TIME", ctx.download_time.to_string()),
-            ("AGE", age_str),
-            ("API_KEY", cfg.api_key.clone()),
-            ("API_URL", format_api_url(cfg)),
-            ("PROGRAM_DIR", program_dir_string()),
-            ("RAR_COMMAND", rar_command),
-            ("7ZIP_COMMAND", sevenz_command),
-            ("PASSWORD", job.password.clone().unwrap_or_default()),
-            (
-                "CORRECT_PASSWORD",
-                ctx.correct_password.clone().unwrap_or_default(),
-            ),
-            ("ENCRYPTED", encrypted_flag.to_string()),
-            ("DUPLICATE", duplicate_flag.to_string()),
-            ("DUPLICATE_KEY", duplicate_key),
-            ("FAILURE_URL", job.failure_url.clone().unwrap_or_default()),
-            ("ORIG_NZB_GZ", resolve_orig_nzb_backup(cfg, job)),
-            ("OVERSIZED", "0".to_string()),
-            ("UNWANTED_EXT", unwanted_ext_flag.to_string()),
-            ("URL", source_url),
-            ("SCRIPT", script_name.to_string()),
-            ("PRIORITY", job.priority.as_i32().to_string()),
-            ("ORIG_NZB_NAME", orig_nzb.clone()),
-            ("FILENAME", orig_nzb),
-            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
-        ],
-    );
-
-    let (exit_code, stdout, stderr, timed_out) = exec_script(
         &path,
+        script_name,
         Some(complete_dir),
-        &env_vars,
-        cfg.script_timeout_secs,
+        "postproc",
+        &job.nzo_id,
+        started_at,
+        &env_pairs,
+        secrets_to_redact,
     )
-    .await?;
-    let finished_at = Timestamp::now().as_second();
-    let combined = format_output(&stdout, &stderr, timed_out);
-    let redacted = redact_secrets(&combined, secrets_to_redact);
-
-    let log_record = ScriptLogRecord {
-        id: 0,
-        nzo_id: job.nzo_id.clone(),
-        script_name: script_name.to_string(),
-        stage: "postproc".to_string(),
-        exit_code,
-        output: redacted.clone(),
-        started_at,
-        finished_at,
-    };
-
-    Ok(ScriptRunResult {
-        exit_code,
-        output: redacted,
-        timed_out,
-        started_at,
-        finished_at,
-        log_record,
-    })
+    .await
 }
 
 /// Execute a Notification script using `NZBRUSH_*` environment variables.
@@ -438,61 +454,36 @@ pub async fn run_notification_script(
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Timestamp::now().as_second();
-
-    let rar_command = configured_tool_command(cfg.unrar_bin.as_ref());
-    let sevenz_command = configured_tool_command(cfg.sevenz_bin.as_ref());
-    let env_vars = build_prefixed_env(
+    let env_pairs = [
+        ("NOTIFICATION_TYPE", event_type.to_string()),
+        ("NOTIFICATION_TITLE", title.to_string()),
+        ("NOTIFICATION_MSG", message.to_string()),
+        ("NOTIFICATION_MESSAGE", message.to_string()),
+        ("MSG", message.to_string()),
+        ("MESSAGE", message.to_string()),
+        ("NOTIFICATION_PARAMETERS", cfg.nscript_parameters.clone()),
+        ("PARAMETERS", cfg.nscript_parameters.clone()),
+        ("API_KEY", cfg.api_key.clone()),
+        ("API_URL", format_api_url(cfg)),
+        ("PROGRAM_DIR", program_dir_string()),
+        ("RAR_COMMAND", configured_tool_command(cfg.unrar_bin.as_ref())),
+        ("7ZIP_COMMAND", configured_tool_command(cfg.sevenz_bin.as_ref())),
+        ("CAT", category.to_string()),
+        ("NZO_ID", nzo_id.unwrap_or("").to_string()),
+        ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+    ];
+    run_logged_script(
         cfg,
-        &[
-            ("NOTIFICATION_TYPE", event_type.to_string()),
-            ("NOTIFICATION_TITLE", title.to_string()),
-            ("NOTIFICATION_MSG", message.to_string()),
-            ("NOTIFICATION_MESSAGE", message.to_string()),
-            ("MSG", message.to_string()),
-            ("MESSAGE", message.to_string()),
-            ("NOTIFICATION_PARAMETERS", cfg.nscript_parameters.clone()),
-            ("PARAMETERS", cfg.nscript_parameters.clone()),
-            ("API_KEY", cfg.api_key.clone()),
-            ("API_URL", format_api_url(cfg)),
-            ("PROGRAM_DIR", program_dir_string()),
-            ("RAR_COMMAND", rar_command),
-            ("7ZIP_COMMAND", sevenz_command),
-            ("CAT", category.to_string()),
-            ("NZO_ID", nzo_id.unwrap_or("").to_string()),
-            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
-        ],
-    );
-
-    let (exit_code, stdout, stderr, timed_out) = exec_script(
         &path,
+        script_name,
         cfg.script_dir.as_deref(),
-        &env_vars,
-        cfg.script_timeout_secs,
+        "notification",
+        nzo_id.unwrap_or("notification"),
+        started_at,
+        &env_pairs,
+        secrets_to_redact,
     )
-    .await?;
-    let finished_at = Timestamp::now().as_second();
-    let combined = format_output(&stdout, &stderr, timed_out);
-    let redacted = redact_secrets(&combined, secrets_to_redact);
-
-    let log_record = ScriptLogRecord {
-        id: 0,
-        nzo_id: nzo_id.unwrap_or("notification").to_string(),
-        script_name: script_name.to_string(),
-        stage: "notification".to_string(),
-        exit_code,
-        output: redacted.clone(),
-        started_at,
-        finished_at,
-    };
-
-    Ok(ScriptRunResult {
-        exit_code,
-        output: redacted,
-        timed_out,
-        started_at,
-        finished_at,
-        log_record,
-    })
+    .await
 }
 
 /// Execute End-of-Queue script using `NZBRUSH_*` environment variables.
@@ -503,45 +494,23 @@ pub async fn run_end_of_queue_script(
 ) -> Result<ScriptRunResult> {
     let path = resolve_script_path(cfg, script_name)?;
     let started_at = Timestamp::now().as_second();
-
-    let env_vars = build_prefixed_env(
+    let env_pairs = [
+        ("QUEUE_STATUS", "finished".to_string()),
+        ("QUEUE_COMPLETED", completed_count.to_string()),
+        ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
+    ];
+    run_logged_script(
         cfg,
-        &[
-            ("QUEUE_STATUS", "finished".to_string()),
-            ("QUEUE_COMPLETED", completed_count.to_string()),
-            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
-        ],
-    );
-
-    let (exit_code, stdout, stderr, timed_out) = exec_script(
         &path,
+        script_name,
         cfg.script_dir.as_deref(),
-        &env_vars,
-        cfg.script_timeout_secs,
+        "end_of_queue",
+        "end_of_queue",
+        started_at,
+        &env_pairs,
+        &[],
     )
-    .await?;
-    let finished_at = Timestamp::now().as_second();
-    let combined = format_output(&stdout, &stderr, timed_out);
-
-    let log_record = ScriptLogRecord {
-        id: 0,
-        nzo_id: "end_of_queue".to_string(),
-        script_name: script_name.to_string(),
-        stage: "end_of_queue".to_string(),
-        exit_code,
-        output: combined.clone(),
-        started_at,
-        finished_at,
-    };
-
-    Ok(ScriptRunResult {
-        exit_code,
-        output: combined,
-        timed_out,
-        started_at,
-        finished_at,
-        log_record,
-    })
+    .await
 }
 
 async fn exec_script(

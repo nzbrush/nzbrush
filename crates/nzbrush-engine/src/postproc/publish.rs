@@ -653,6 +653,38 @@ pub(super) async fn maybe_run_pp_script(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn fail_postproc_with_script(
+    cfg: &Config,
+    job: &mut JobRecord,
+    pp_status: i32,
+    primary_group: &str,
+    ctx: &PostProcScriptContext,
+    faults: &FaultInjector,
+    reason: String,
+    stages: Vec<StageLogEntry>,
+) -> PostProcResult {
+    let work_dir = job.work_dir.clone();
+    job.fail_message = reason.clone();
+    let script_log = maybe_run_pp_script(
+        cfg,
+        job,
+        &work_dir,
+        pp_status,
+        false,
+        &[],
+        primary_group,
+        ctx,
+        faults,
+    )
+    .await;
+    PostProcResult::Failed {
+        reason,
+        stages,
+        script_log,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage_and_publish_output(
     cfg: &Config,
     store: &Arc<StateStore>,
@@ -1113,24 +1145,17 @@ pub(super) async fn stage_and_publish_output(
                     let _ = std::fs::remove_dir_all(&unpack_staging);
                 }
                 script_ctx.unwanted_ext = true;
-                job.fail_message = msg.clone();
-                let script_log = maybe_run_pp_script(
+                return Ok(fail_postproc_with_script(
                     cfg,
                     job,
-                    &job.work_dir,
                     3,
-                    false,
-                    &[],
                     primary_group,
                     &script_ctx,
                     faults,
-                )
-                .await;
-                return Ok(PostProcResult::Failed {
-                    reason: msg,
+                    msg,
                     stages,
-                    script_log,
-                });
+                )
+                .await);
             }
             UnwantedExtAction::Off => {}
         }

@@ -19,7 +19,9 @@ pub(crate) use fs_ops::{
 pub(crate) use par2_helpers::par2_set_has_complete_index;
 pub(crate) use unpack::{append_extra_nzb_meta_passwords, load_job_nzb_meta_passwords};
 
-use archive_ops::{collect_rar_candidates, run_rar_recovery_in_dir};
+use archive_ops::{
+    collect_rar_candidates, run_rar_recovery_in_dir, try_rar_recovery_on_par2_shortfall,
+};
 #[cfg(test)]
 use archive_ops::{find_archive_entrypoints_for_job, NestedPar2Mutations};
 #[cfg(test)]
@@ -35,23 +37,24 @@ use du_reuse::{
     WorkDirPathNormalizer,
 };
 use fs_ops::{
-    collect_damaged_par2_paths, find_par2_files_with_intact, find_sfv_files,
-    insert_normalized_path, list_non_meta_files, path_matches_path_set, verify_sfv_files,
+    find_par2_files_with_intact, find_sfv_files, insert_normalized_path, list_non_meta_files,
+    path_matches_path_set, verify_sfv_files,
 };
 #[cfg(test)]
 use fs_ops::{paths_refer_to_same_file, publish_directory, PathMatchIndex};
 use par2_helpers::{
-    append_repair_stage_actions, collect_colliding_par2_targets, format_capped_list,
-    load_discovered_par2_sets, log_par2_set_verification, log_quick_check_ext_ignore_not_applied,
-    map_par2_index_files, maybe_disambiguate_par2_set, merge_single_par2_set_update,
-    prune_stale_recovery_slices, record_claimed_protected_paths, record_par2_covered_paths,
-    record_rar_repaired_paths, resolve_multi_set_owned_paths, should_skip_heuristic_set,
-    snapshot_work_dir_file_sizes, sync_par2_renamed_job_files, LoadedPar2Sets,
-    ObfuscatedPar2SetAllowance, Par2SourceFileInfo,
+    append_repair_stage_actions, apply_and_record_quick_check_ext_ignore,
+    collect_colliding_par2_targets, collect_other_set_exclusions, format_capped_list,
+    format_par2_repair_action, handle_unrepairable_par2_set, load_discovered_par2_sets,
+    log_par2_set_verification, map_par2_index_files, maybe_disambiguate_par2_set,
+    merge_single_par2_set_update, prune_stale_recovery_slices, record_claimed_protected_paths,
+    record_par2_covered_paths, record_rar_repaired_paths, resolve_multi_set_owned_paths,
+    should_skip_heuristic_set, snapshot_work_dir_file_sizes, sync_par2_renamed_job_files,
+    LoadedPar2Sets, ObfuscatedPar2SetAllowance, Par2SourceFileInfo, UnrepairablePar2Decision,
 };
 #[cfg(test)]
 use publish::resolve_safe_publish_staging_dest;
-use publish::{maybe_run_pp_script, stage_and_publish_output};
+use publish::{fail_postproc_with_script, stage_and_publish_output};
 use unpack::{run_unpack_stage, UnpackStageOutcome, UnpackStageOutput};
 
 use crate::fault::FaultInjector;
@@ -160,41 +163,32 @@ impl Par2RecoveryFetchReport {
             .saturating_add(self.partial_volumes)
             .saturating_add(self.failed_volumes)
     }
+
+    fn format_volume_summary(&self) -> String {
+        let mut parts = vec![format!("{} complete volume(s)", self.complete_volumes)];
+        if self.partial_volumes > 0 {
+            parts.push(format!("{} partial volume(s) on disk", self.partial_volumes));
+        }
+        if self.failed_volumes > 0 {
+            parts.push(format!("{} failed volume(s)", self.failed_volumes));
+        }
+        parts.join(", ")
+    }
 }
 
 pub(crate) fn format_par2_recovery_fetch_action(
     report: &Par2RecoveryFetchReport,
     added_recovery_blocks: usize,
 ) -> String {
-    let mut parts = vec![format!("{} complete volume(s)", report.complete_volumes)];
-    if report.partial_volumes > 0 {
-        parts.push(format!(
-            "{} partial volume(s) on disk",
-            report.partial_volumes
-        ));
-    }
-    if report.failed_volumes > 0 {
-        parts.push(format!("{} failed volume(s)", report.failed_volumes));
-    }
     format!(
         "PAR2 recovery fetch: {} ({} usable recovery block(s) added)",
-        parts.join(", "),
+        report.format_volume_summary(),
         added_recovery_blocks
     )
 }
 
 fn format_par2_bootstrap_action(report: &Par2RecoveryFetchReport) -> String {
-    let mut parts = vec![format!("{} complete volume(s)", report.complete_volumes)];
-    if report.partial_volumes > 0 {
-        parts.push(format!(
-            "{} partial volume(s) on disk",
-            report.partial_volumes
-        ));
-    }
-    if report.failed_volumes > 0 {
-        parts.push(format!("{} failed volume(s)", report.failed_volumes));
-    }
-    format!("PAR2 missing-index bootstrap: {}", parts.join(", "))
+    format!("PAR2 missing-index bootstrap: {}", report.format_volume_summary())
 }
 
 /// Callback interface allowing post-processing to request extra PAR2 recovery volumes on demand.
@@ -662,12 +656,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .cloned()
                         .unwrap_or_else(|| format!("{}.par2", &vrep.set_id[..8]));
                     if multi_set && vrep.needs_repair {
-                        let mut exclude_extra = claimed_protected_paths.clone();
-                        for (other_sid, paths) in &owned_by_set {
-                            if *other_sid != sid {
-                                exclude_extra.extend(paths.iter().cloned());
-                            }
-                        }
+                        let exclude_extra = collect_other_set_exclusions(
+                            sid,
+                            Some(&claimed_protected_paths),
+                            &owned_by_set,
+                        );
                         let work_dir_v = job.work_dir.clone();
                         let prior_byte_repair =
                             par2_repair_reports.iter().any(|r: &Par2RepairReport| {
@@ -724,43 +717,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         vrep.disk_reread_bytes
                     ));
 
-                    if let Some(ignored_res) =
-                        apply_quick_check_ext_ignore(&mut vrep, &cfg.quick_check_ext_ignore)
-                    {
-                        let decision = if ignored_res.non_ignored_needs_reconstruction {
-                            "realign_only"
-                        } else {
-                            "skip_repair"
-                        };
-                        tracing::info!(
-                            component = "par2",
-                            nzo_id = %job.nzo_id,
-                            set_id = %&vrep.set_id[..8],
-                            index_file = %index_file,
-                            skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
-                            decision,
-                            "PAR2 quick_check_ext_ignore skipped missing/damaged ignored extensions because all non-ignored files are intact"
-                        );
-                        let suffix = if ignored_res.non_ignored_needs_reconstruction {
-                            "renaming/realigning intact non-ignored files"
-                        } else {
-                            "all non-ignored files intact, skipping repair"
-                        };
-                        verify_actions.push(format!(
-                            "PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
-                            &vrep.set_id[..8],
-                            ignored_res.skipped_files.len(),
-                            ignored_res.skipped_files.join(", "),
-                            suffix
-                        ));
-                    } else {
-                        log_quick_check_ext_ignore_not_applied(
-                            &job.nzo_id,
-                            "outer",
-                            &vrep,
-                            &cfg.quick_check_ext_ignore,
-                        );
-                    }
+                    apply_and_record_quick_check_ext_ignore(
+                        &job.nzo_id,
+                        "outer",
+                        "PAR2 set",
+                        &index_file,
+                        &mut vrep,
+                        &cfg.quick_check_ext_ignore,
+                        true,
+                        &mut verify_actions,
+                    );
 
                     log_par2_set_verification(
                         &job.nzo_id,
@@ -906,12 +872,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     update_report_recovery_slices(&set, &mut vrep);
                                 }
                                 if gained_ifsc {
-                                    let mut exclude_extra = claimed_protected_paths.clone();
-                                    for (other_sid, paths) in &owned_by_set {
-                                        if *other_sid != sid {
-                                            exclude_extra.extend(paths.iter().cloned());
-                                        }
-                                    }
+                                    let exclude_extra = collect_other_set_exclusions(
+                                        sid,
+                                        Some(&claimed_protected_paths),
+                                        &owned_by_set,
+                                    );
                                     let work_dir_iv = job.work_dir.clone();
                                     let cancel_iv = Arc::clone(&cancel);
                                     let ifsc_verify_start = Instant::now();
@@ -998,157 +963,243 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
 
                         // If PAR2 alone does not have enough recovery blocks, try RAR Recovery Record / `.rev`
                         // volumes when RAR candidates or `.rev` files are present, then re-verify PAR2.
-                        if vrep.needs_repair && !vrep.repairable && !outer_rar_recovery_attempted {
-                            let work_files_rr = list_non_meta_files(&job.work_dir)?;
-                            let rar_cands = collect_rar_candidates(&work_files_rr);
-                            let has_rev = work_files_rr.iter().any(|p| is_rar_rev_file(p));
-                            if has_rev || !rar_cands.is_empty() {
-                                outer_rar_recovery_attempted = true;
-                                tracing::info!(
-                                    component = "unpack",
-                                    nzo_id = %job.nzo_id,
-                                    trigger = "par2_shortfall",
-                                    set_id = %&vrep.set_id[..8],
-                                    has_rev,
-                                    rar_candidates = rar_cands.len(),
-                                    "Attempting RAR .rev/RR recovery before declaring PAR2 unrepairable"
+                        let work_dir_rr = job.work_dir.clone();
+                        let (next_set, rar_shortfall) = try_rar_recovery_on_par2_shortfall(
+                            cfg,
+                            Some(store),
+                            job,
+                            &work_dir_rr,
+                            None,
+                            "par2_shortfall",
+                            sid,
+                            set,
+                            &mut vrep,
+                            Some(&claimed_protected_paths),
+                            &owned_by_set,
+                            None,
+                            &mut outer_rar_recovery_attempted,
+                            &mut verify_actions,
+                            &cancel,
+                        )
+                        .await?;
+                        set = next_set;
+                        if let Some(out) = rar_shortfall {
+                            pp_db_commit_us = pp_db_commit_us.saturating_add(dur_us(out.db_elapsed));
+                            par2_repair_us = par2_repair_us.saturating_add(dur_us(out.rar_elapsed));
+                            if let Some(reverify_d) = out.reverify_elapsed {
+                                had_rar_repair = true;
+                                record_rar_repaired_paths(
+                                    &job.work_dir,
+                                    &out.rar_report,
+                                    &mut rar_repaired_paths,
                                 );
-                                if job.status != JobStatus::Repairing {
-                                    job.status = JobStatus::Repairing;
-                                    let t_db = Instant::now();
-                                    let _ = store.update_job_progress(job);
-                                    pp_db_commit_us =
-                                        pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
+                                if (has_heuristic_files || !claimed_protected_paths.is_empty())
+                                    && prune_stale_recovery_slices(&mut set, &claimed_protected_paths)
+                                        > 0
+                                {
+                                    update_report_recovery_slices(&set, &mut vrep);
                                 }
-                                let rar_rec_start = Instant::now();
-                                let rrep =
-                                    run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel)
-                                        .await?;
-                                par2_repair_us =
-                                    par2_repair_us.saturating_add(dur_us(rar_rec_start.elapsed()));
-                                if rrep.did_repair() {
-                                    had_rar_repair = true;
-                                    record_rar_repaired_paths(
+                                maybe_disambiguate_par2_set(
+                                    &job.nzo_id,
+                                    &index_file,
+                                    &job.work_dir,
+                                    sid,
+                                    &mut set,
+                                    &mut vrep,
+                                    &colliding_targets_lower,
+                                    &claimed_protected_paths,
+                                    &owned_by_set,
+                                    &mut verify_actions,
+                                );
+                                verify_actions.push(format!(
+                                    "PAR2 re-verify after RAR recovery ({}): {}/{} slices valid",
+                                    &vrep.set_id[..8],
+                                    vrep.valid_slices,
+                                    vrep.total_slices
+                                ));
+                                apply_and_record_quick_check_ext_ignore(
+                                    &job.nzo_id,
+                                    "outer_after_rar_recovery",
+                                    "PAR2 set",
+                                    &index_file,
+                                    &mut vrep,
+                                    &cfg.quick_check_ext_ignore,
+                                    false,
+                                    &mut verify_actions,
+                                );
+                                par2_verify_us = par2_verify_us.saturating_add(dur_us(reverify_d));
+                                log_par2_set_verification(
+                                    &job.nzo_id,
+                                    "outer_after_rar_recovery",
+                                    &index_file,
+                                    &set,
+                                    &vrep,
+                                    &job.work_dir,
+                                    &cfg.quick_check_ext_ignore,
+                                    reverify_d.as_millis() as u64,
+                                );
+                            }
+                        }
+
+                        if vrep.needs_repair && !vrep.repairable {
+                            match handle_unrepairable_par2_set(
+                                cfg,
+                                store,
+                                &job.nzo_id,
+                                "outer",
+                                None,
+                                &job.work_dir,
+                                &index_file,
+                                &vrep,
+                                true,
+                                "PAR2",
+                                &mut verify_actions,
+                                &mut stages,
+                                &mut partial_broken_reasons,
+                                &mut partial_broken_pp_status,
+                                &mut broken_output_files,
+                            ) {
+                                UnrepairablePar2Decision::ContinueKeepBroken => {
+                                    record_claimed_protected_paths(
                                         &job.work_dir,
-                                        &rrep,
-                                        &mut rar_repaired_paths,
+                                        &vrep,
+                                        None,
+                                        &mut claimed_protected_paths,
                                     );
-                                    for act in &rrep.actions {
-                                        verify_actions
-                                            .push(sanitize_error_paths_for_config(act, cfg));
-                                    }
-                                    let mut exclude_extra = claimed_protected_paths.clone();
-                                    for (other_sid, paths) in &owned_by_set {
-                                        if *other_sid != sid {
-                                            exclude_extra.extend(paths.iter().cloned());
-                                        }
-                                    }
-                                    let work_dir_v2 = job.work_dir.clone();
-                                    let cancel_v2 = Arc::clone(&cancel);
-                                    let reverify_start = Instant::now();
-                                    let span = tracing::Span::current();
-                                    let (re_set, re_vrep) =
-                                        tokio::task::spawn_blocking(move || {
-                                            let _enter = span.enter();
-                                            let rv =
-                                            verify_par2_set_with_exclusions_and_threads_cancellable(
-                                                &set,
-                                                &work_dir_v2,
-                                                None,
-                                                full_md5,
-                                                &exclude_extra,
-                                                par2_verify_threads,
-                                                Some(&cancel_v2),
-                                            )?;
-                                            Ok::<_, NzbError>((set, rv))
-                                        })
-                                        .await
-                                        .map_err(
-                                            |je| {
-                                                NzbError::Par2(format!(
-                                                    "PAR2 verify worker panicked: {je}"
-                                                ))
-                                            },
-                                        )??;
-                                    set = re_set;
-                                    vrep = re_vrep;
-                                    if (has_heuristic_files || !claimed_protected_paths.is_empty())
-                                        && prune_stale_recovery_slices(
-                                            &mut set,
-                                            &claimed_protected_paths,
-                                        ) > 0
-                                    {
-                                        update_report_recovery_slices(&set, &mut vrep);
-                                    }
-                                    maybe_disambiguate_par2_set(
-                                        &job.nzo_id,
-                                        &index_file,
+                                    let mut ignored_scratch = Vec::new();
+                                    let mut ignored_missing_scratch = Vec::new();
+                                    record_par2_covered_paths(
                                         &job.work_dir,
-                                        sid,
-                                        &mut set,
-                                        &mut vrep,
-                                        &colliding_targets_lower,
-                                        &claimed_protected_paths,
-                                        &owned_by_set,
-                                        &mut verify_actions,
-                                    );
-                                    verify_actions.push(format!(
-                                        "PAR2 re-verify after RAR recovery ({}): {}/{} slices valid",
-                                        &vrep.set_id[..8],
-                                        vrep.valid_slices,
-                                        vrep.total_slices
-                                    ));
-                                    if let Some(ignored_res) = apply_quick_check_ext_ignore(
-                                        &mut vrep,
-                                        &cfg.quick_check_ext_ignore,
-                                    ) {
-                                        let decision =
-                                            if ignored_res.non_ignored_needs_reconstruction {
-                                                "realign_only"
-                                            } else {
-                                                "skip_repair"
-                                            };
-                                        tracing::info!(
-                                            component = "par2",
-                                            nzo_id = %job.nzo_id,
-                                            set_id = %&vrep.set_id[..8],
-                                            index_file = %index_file,
-                                            skipped_files = %format_capped_list(&ignored_res.skipped_files, 15),
-                                            decision,
-                                            "PAR2 quick_check_ext_ignore applied after RAR recovery"
-                                        );
-                                        let suffix = if ignored_res.non_ignored_needs_reconstruction
-                                        {
-                                            "renaming/realigning intact non-ignored files"
-                                        } else {
-                                            "all non-ignored files intact, skipping repair"
-                                        };
-                                        verify_actions.push(format!(
-                                            "PAR2 set {}: skipped {} missing/damaged ignored file(s) ({}) via quick_check_ext_ignore; {}",
-                                            &vrep.set_id[..8],
-                                            ignored_res.skipped_files.len(),
-                                            ignored_res.skipped_files.join(", "),
-                                            suffix
-                                        ));
-                                    }
-                                    let reverify_d = reverify_start.elapsed();
-                                    par2_verify_us =
-                                        par2_verify_us.saturating_add(dur_us(reverify_d));
-                                    log_par2_set_verification(
-                                        &job.nzo_id,
-                                        "outer_after_rar_recovery",
-                                        &index_file,
                                         &set,
                                         &vrep,
-                                        &job.work_dir,
-                                        &cfg.quick_check_ext_ignore,
-                                        reverify_d.as_millis() as u64,
+                                        None,
+                                        &mut par2_broken_covered_paths,
+                                        &mut ignored_scratch,
+                                        &mut ignored_missing_scratch,
                                     );
+                                    par2_verify_reports.push(vrep);
+                                    all_sets_ok = false;
+                                    any_par2_set_failed = true;
+                                    continue;
+                                }
+                                UnrepairablePar2Decision::Abort(msg) => {
+                                    par2_verify_reports.push(vrep);
+                                    return Ok(fail_postproc_with_script(
+                                        cfg,
+                                        job,
+                                        1,
+                                        primary_group,
+                                        &script_ctx,
+                                        faults,
+                                        msg,
+                                        stages,
+                                    )
+                                    .await);
                                 }
                             }
                         }
 
-                        if !vrep.needs_repair {
+                        if vrep.needs_repair {
+                            if job.status != JobStatus::Repairing {
+                                job.status = JobStatus::Repairing;
+                                let t_db = Instant::now();
+                                let _ = store.update_job_progress(job);
+                                pp_db_commit_us =
+                                    pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
+                            }
+                            let work_dir_rep = job.work_dir.clone();
+                            let par2_inplace = cfg.par2_inplace;
+                            let par2_threads = cfg.par2_threads;
+                            let par2_memory_mb = cfg.par2_memory_mb;
+                            let cancel_rep = Arc::clone(&cancel);
+                            let repair_start = Instant::now();
+                            tracing::info!(
+                                component = "par2",
+                                nzo_id = %job.nzo_id,
+                                set_id = %&vrep.set_id[..8],
+                                index_file = %index_file,
+                                needed_slices = vrep.missing_or_damaged_slices,
+                                available_slices = vrep.available_recovery_slices,
+                                threads = par2_threads,
+                                in_place = par2_inplace,
+                                "PAR2 repair started"
+                            );
+                            let span = tracing::Span::current();
+                            let (repaired_set, repaired_vrep, rrep) =
+                                tokio::task::spawn_blocking(move || {
+                                    let _enter = span.enter();
+                                    let rrep = repair_par2_set_cancellable(
+                                        &set,
+                                        &work_dir_rep,
+                                        &vrep,
+                                        par2_inplace,
+                                        par2_threads,
+                                        par2_memory_mb,
+                                        Some(&cancel_rep),
+                                    )?;
+                                    Ok::<_, NzbError>((set, vrep, rrep))
+                                })
+                                .await
+                                .map_err(|je| {
+                                    NzbError::Par2(format!("PAR2 repair worker panicked: {je}"))
+                                })??;
+                            let repair_d = repair_start.elapsed();
+                            par2_repair_us = par2_repair_us.saturating_add(dur_us(repair_d));
+                            let repair_elapsed_ms = repair_d.as_millis() as u64;
+                            set = repaired_set;
+                            vrep = repaired_vrep;
+                            tracing::info!(
+                                component = "par2",
+                                nzo_id = %job.nzo_id,
+                                set_id = %&vrep.set_id[..8],
+                                repaired_slices = rrep.repaired_slices,
+                                repaired_files = %format_capped_list(&rrep.repaired_files, 15),
+                                in_place = rrep.in_place,
+                                verified_after_repair = rrep.verified_after_repair,
+                                disk_read_bytes = rrep.disk_read_bytes,
+                                stripes = rrep.stripes,
+                                stripe_size = rrep.stripe_size,
+                                read_ms = rrep.read_ms,
+                                gf_ms = rrep.gf_ms,
+                                write_ms = rrep.write_ms,
+                                sync_ms = rrep.sync_ms,
+                                elapsed_ms = repair_elapsed_ms,
+                                "PAR2 repair finished"
+                            );
+                            if rrep.verified_after_repair {
+                                let t_db = Instant::now();
+                                sync_par2_renamed_job_files(
+                                    store,
+                                    &job.nzo_id,
+                                    &job.work_dir,
+                                    &vrep,
+                                );
+                                pp_db_commit_us =
+                                    pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
+                                record_par2_covered_paths(
+                                    &job.work_dir,
+                                    &set,
+                                    &vrep,
+                                    Some(&rrep),
+                                    &mut par2_covered_paths,
+                                    &mut par2_reconstructed_from_scratch_specs,
+                                    &mut par2_ignored_missing_specs,
+                                );
+                            }
+                            verify_actions.push(format_par2_repair_action(
+                                "Reconstructed/realigned",
+                                "Repaired",
+                                &vrep,
+                                &rrep,
+                            ));
+                            record_claimed_protected_paths(
+                                &job.work_dir,
+                                &vrep,
+                                Some(&rrep),
+                                &mut claimed_protected_paths,
+                            );
+                            par2_repair_reports.push(rrep);
+                        } else {
                             record_claimed_protected_paths(
                                 &job.work_dir,
                                 &vrep,
@@ -1164,235 +1215,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 &mut par2_reconstructed_from_scratch_specs,
                                 &mut par2_ignored_missing_specs,
                             );
-                            processed_par2_set_stats.push((
-                                sid,
-                                set.files.len(),
-                                vrep.total_slices.max(set.total_input_slices()),
-                                set.slice_size,
-                            ));
-                            par2_verify_reports.push(vrep);
-                            all_sets_ok &= true;
-                            continue;
                         }
-
-                        if !vrep.repairable {
-                            let unsafe_names: Vec<&str> = vrep
-                                .files
-                                .iter()
-                                .filter(|f| f.unsafe_path)
-                                .map(|f| f.filename.as_str())
-                                .collect();
-                            let shortfall_slices = vrep
-                                .missing_or_damaged_slices
-                                .saturating_sub(vrep.available_recovery_slices);
-                            if cfg.keep_broken_archives {
-                                tracing::warn!(
-                                    component = "par2",
-                                    nzo_id = %job.nzo_id,
-                                    set_id = %&vrep.set_id[..8],
-                                    index_file = %index_file,
-                                    needed_slices = vrep.missing_or_damaged_slices,
-                                    available_slices = vrep.available_recovery_slices,
-                                    shortfall_slices,
-                                    unsafe_paths = !unsafe_names.is_empty(),
-                                    keep_broken_archives = cfg.keep_broken_archives,
-                                    "PAR2 set unrepairable; continuing due to keep_broken_archives"
-                                );
-                            } else {
-                                tracing::error!(
-                                    component = "par2",
-                                    nzo_id = %job.nzo_id,
-                                    set_id = %&vrep.set_id[..8],
-                                    index_file = %index_file,
-                                    needed_slices = vrep.missing_or_damaged_slices,
-                                    available_slices = vrep.available_recovery_slices,
-                                    shortfall_slices,
-                                    unsafe_paths = !unsafe_names.is_empty(),
-                                    keep_broken_archives = cfg.keep_broken_archives,
-                                    "PAR2 set unrepairable"
-                                );
-                            }
-                            let msg = if !unsafe_names.is_empty() {
-                                format!(
-                                    "PAR2 verification failed for set {}: unrepresentable filename(s): {:?}",
-                                    &vrep.set_id[..8],
-                                    unsafe_names
-                                )
-                            } else {
-                                format!(
-                                    "PAR2 repair failed for set {}: need {} blocks, only {} available",
-                                    &vrep.set_id[..8],
-                                    vrep.missing_or_damaged_slices,
-                                    vrep.available_recovery_slices
-                                )
-                            };
-                            if cfg.keep_broken_archives {
-                                let warn_msg =
-                                    format!("{msg}; continuing due to keep_broken_archives");
-                                verify_actions.push(warn_msg.clone());
-                                let _ = store.record_warning("WARNING", &warn_msg);
-                                partial_broken_reasons.push(msg);
-                                partial_broken_pp_status |= 1;
-                                collect_damaged_par2_paths(
-                                    &job.work_dir,
-                                    &vrep,
-                                    &mut broken_output_files,
-                                );
-                                record_claimed_protected_paths(
-                                    &job.work_dir,
-                                    &vrep,
-                                    None,
-                                    &mut claimed_protected_paths,
-                                );
-                                let mut ignored_scratch = Vec::new();
-                                let mut ignored_missing_scratch = Vec::new();
-                                record_par2_covered_paths(
-                                    &job.work_dir,
-                                    &set,
-                                    &vrep,
-                                    None,
-                                    &mut par2_broken_covered_paths,
-                                    &mut ignored_scratch,
-                                    &mut ignored_missing_scratch,
-                                );
-                                par2_verify_reports.push(vrep);
-                                all_sets_ok = false;
-                                any_par2_set_failed = true;
-                                continue;
-                            }
-                            verify_actions.push(msg.clone());
-                            stages.push(StageLogEntry {
-                                name: "Repair".into(),
-                                actions: verify_actions,
-                            });
-                            par2_verify_reports.push(vrep);
-                            job.fail_message = msg.clone();
-                            let script_log = maybe_run_pp_script(
-                                cfg,
-                                job,
-                                &job.work_dir,
-                                1,
-                                false,
-                                &[],
-                                primary_group,
-                                &script_ctx,
-                                faults,
-                            )
-                            .await;
-                            return Ok(PostProcResult::Failed {
-                                reason: msg,
-                                stages,
-                                script_log,
-                            });
-                        }
-
-                        if job.status != JobStatus::Repairing {
-                            job.status = JobStatus::Repairing;
-                            let t_db = Instant::now();
-                            let _ = store.update_job_progress(job);
-                            pp_db_commit_us =
-                                pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
-                        }
-                        let work_dir_rep = job.work_dir.clone();
-                        let par2_inplace = cfg.par2_inplace;
-                        let par2_threads = cfg.par2_threads;
-                        let par2_memory_mb = cfg.par2_memory_mb;
-                        let cancel_rep = Arc::clone(&cancel);
-                        let repair_start = Instant::now();
-                        tracing::info!(
-                            component = "par2",
-                            nzo_id = %job.nzo_id,
-                            set_id = %&vrep.set_id[..8],
-                            index_file = %index_file,
-                            needed_slices = vrep.missing_or_damaged_slices,
-                            available_slices = vrep.available_recovery_slices,
-                            threads = par2_threads,
-                            in_place = par2_inplace,
-                            "PAR2 repair started"
-                        );
-                        let span = tracing::Span::current();
-                        let (repaired_set, repaired_vrep, rrep) =
-                            tokio::task::spawn_blocking(move || {
-                                let _enter = span.enter();
-                                let rrep = repair_par2_set_cancellable(
-                                    &set,
-                                    &work_dir_rep,
-                                    &vrep,
-                                    par2_inplace,
-                                    par2_threads,
-                                    par2_memory_mb,
-                                    Some(&cancel_rep),
-                                )?;
-                                Ok::<_, NzbError>((set, vrep, rrep))
-                            })
-                            .await
-                            .map_err(|je| {
-                                NzbError::Par2(format!("PAR2 repair worker panicked: {je}"))
-                            })??;
-                        let repair_d = repair_start.elapsed();
-                        par2_repair_us = par2_repair_us.saturating_add(dur_us(repair_d));
-                        let repair_elapsed_ms = repair_d.as_millis() as u64;
-                        set = repaired_set;
-                        vrep = repaired_vrep;
-                        tracing::info!(
-                            component = "par2",
-                            nzo_id = %job.nzo_id,
-                            set_id = %&vrep.set_id[..8],
-                            repaired_slices = rrep.repaired_slices,
-                            repaired_files = %format_capped_list(&rrep.repaired_files, 15),
-                            in_place = rrep.in_place,
-                            verified_after_repair = rrep.verified_after_repair,
-                            disk_read_bytes = rrep.disk_read_bytes,
-                            stripes = rrep.stripes,
-                            stripe_size = rrep.stripe_size,
-                            read_ms = rrep.read_ms,
-                            gf_ms = rrep.gf_ms,
-                            write_ms = rrep.write_ms,
-                            sync_ms = rrep.sync_ms,
-                            elapsed_ms = repair_elapsed_ms,
-                            "PAR2 repair finished"
-                        );
-                        if rrep.verified_after_repair {
-                            let t_db = Instant::now();
-                            sync_par2_renamed_job_files(store, &job.nzo_id, &job.work_dir, &vrep);
-                            pp_db_commit_us =
-                                pp_db_commit_us.saturating_add(dur_us(t_db.elapsed()));
-                            record_par2_covered_paths(
-                                &job.work_dir,
-                                &set,
-                                &vrep,
-                                Some(&rrep),
-                                &mut par2_covered_paths,
-                                &mut par2_reconstructed_from_scratch_specs,
-                                &mut par2_ignored_missing_specs,
-                            );
-                        }
-                        let total_read_bytes =
-                            vrep.disk_reread_bytes.saturating_add(rrep.disk_read_bytes);
-                        if rrep.repaired_slices == 0 && !rrep.repaired_files.is_empty() {
-                            verify_actions.push(format!(
-                                "Reconstructed/realigned {:?} (0 recovery slices needed, repair_read={}B, total_reread={}B)",
-                                rrep.repaired_files,
-                                rrep.disk_read_bytes,
-                                total_read_bytes
-                            ));
-                        } else {
-                            verify_actions.push(format!(
-                                "Repaired {} slice(s) in-place={} across {:?} (repair_read={}B, total_reread={}B)",
-                                rrep.repaired_slices,
-                                rrep.in_place,
-                                rrep.repaired_files,
-                                rrep.disk_read_bytes,
-                                total_read_bytes
-                            ));
-                        }
-                        record_claimed_protected_paths(
-                            &job.work_dir,
-                            &vrep,
-                            Some(&rrep),
-                            &mut claimed_protected_paths,
-                        );
-                        par2_repair_reports.push(rrep);
                     } else {
                         record_claimed_protected_paths(
                             &job.work_dir,
@@ -1712,24 +1535,17 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                 name: "Verify".into(),
                                 actions: sfv_actions,
                             });
-                            job.fail_message = reason.clone();
-                            let script_log = maybe_run_pp_script(
+                            return Ok(fail_postproc_with_script(
                                 cfg,
                                 job,
-                                &job.work_dir,
                                 1,
-                                false,
-                                &[],
                                 primary_group,
                                 &script_ctx,
                                 faults,
-                            )
-                            .await;
-                            return Ok(PostProcResult::Failed {
                                 reason,
                                 stages,
-                                script_log,
-                            });
+                            )
+                            .await);
                         }
                     }
                 } else if !sfv_actions.is_empty() {
@@ -1815,24 +1631,17 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     )
     .await?
     {
-        job.fail_message = reason.clone();
-        let script_log = maybe_run_pp_script(
+        return Ok(fail_postproc_with_script(
             cfg,
             job,
-            &job.work_dir,
             1,
-            false,
-            &[],
             primary_group,
             &script_ctx,
             faults,
-        )
-        .await;
-        return Ok(PostProcResult::Failed {
             reason,
             stages,
-            script_log,
-        });
+        )
+        .await);
     }
 
     let par2_reread_bytes = par2_verify_reports

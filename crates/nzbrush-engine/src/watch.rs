@@ -1,3 +1,4 @@
+use crate::http_client::has_nzb_or_container_ext;
 use nzbrush_core::error::Result;
 use nzbrush_core::state::WatchFileStateRecord;
 use parking_lot::Mutex;
@@ -198,6 +199,21 @@ impl WatchScanner {
         self.claimed_retries.lock().clear();
     }
 
+    fn reset_unmounted_or_missing_dir(
+        &self,
+        hydrated_dir: &mut Option<HydratedWatchDir>,
+        watch_dir: &Path,
+    ) {
+        self.clear_in_memory_state();
+        if let Some(prev) = hydrated_dir.as_mut() {
+            if prev.dir == watch_dir {
+                prev.loaded = false;
+            } else {
+                *hydrated_dir = None;
+            }
+        }
+    }
+
     fn watch_dir_dev(path: &Path) -> Option<u64> {
         #[cfg(unix)]
         {
@@ -303,11 +319,7 @@ impl WatchScanner {
         if fname.starts_with(".nzbrush_claim_") {
             return parse_orphaned_watch_claim_filename(fname).is_some();
         }
-        if fname.starts_with('.') {
-            return false;
-        }
-        let lower = fname.to_ascii_lowercase();
-        is_watch_supported_ext(&lower)
+        !fname.starts_with('.') && has_nzb_or_container_ext(fname)
     }
 
     /// Ensure persisted watch state has been hydrated from SQLite for `watch_dir` before scanning.
@@ -415,11 +427,7 @@ impl WatchScanner {
         completed_indices: &[usize],
         had_enqueued: bool,
     ) -> Option<WatchFileStateRecord> {
-        let (file_len, mtime) = meta_sig.or_else(|| {
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok()))
-        })?;
+        let (file_len, mtime) = meta_sig.or_else(|| Self::file_meta_sig(path))?;
         let (mtime_sec, mtime_nsec) = Self::system_time_to_unix_parts(mtime);
         let mut sorted_indices = completed_indices.to_vec();
         sorted_indices.sort_unstable();
@@ -447,26 +455,37 @@ impl WatchScanner {
         std::mem::take(&mut *self.relocated_records.lock())
     }
 
+    fn record_terminal_status(
+        &self,
+        path: &Path,
+        status: &str,
+        meta_sig: Option<WatchFileSig>,
+    ) -> Option<WatchFileStateRecord> {
+        let dispatched = self.dispatched_meta.lock().remove(path);
+        let sig = meta_sig.or(dispatched).or_else(|| Self::file_meta_sig(path));
+        let is_ingested = status == "ingested";
+        let record = sig.and_then(|sig| {
+            if is_ingested {
+                self.ingested_files.lock().insert(path.to_path_buf(), sig);
+            } else {
+                self.rejected_files.lock().insert(path.to_path_buf(), sig);
+            }
+            self.persisted_record_for(path, status, Some(sig), &[], false)
+        });
+        if is_ingested {
+            self.rejected_files.lock().remove(path);
+        } else {
+            self.ingested_files.lock().remove(path);
+        }
+        self.partial_containers.lock().remove(path);
+        record
+    }
+
     /// Cache `(path, len, mtime)` for a rejected/unparseable watch file so subsequent scans skip
     /// it (and avoid re-running `pre_script` every 2 scans forever) until the file is modified or
     /// replaced on disk.
     pub fn record_rejected(&self, path: &Path) -> Option<WatchFileStateRecord> {
-        let meta_sig = self
-            .dispatched_meta
-            .lock()
-            .remove(path)
-            .or_else(|| {
-                std::fs::metadata(path)
-                    .ok()
-                    .map(|m| (m.len(), m.modified().ok()))
-            });
-        let record = meta_sig.and_then(|sig| {
-            self.rejected_files.lock().insert(path.to_path_buf(), sig);
-            self.persisted_record_for(path, "rejected", Some(sig), &[], false)
-        });
-        self.ingested_files.lock().remove(path);
-        self.partial_containers.lock().remove(path);
-        record
+        self.record_terminal_status(path, "rejected", None)
     }
 
     /// Cache `(path, len, mtime)` for a successfully ingested watch file that could not be removed
@@ -476,19 +495,7 @@ impl WatchScanner {
         path: &Path,
         meta_sig: Option<(u64, Option<SystemTime>)>,
     ) -> Option<WatchFileStateRecord> {
-        let dispatched = self.dispatched_meta.lock().remove(path);
-        let sig = meta_sig.or(dispatched).or_else(|| {
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok()))
-        });
-        let record = sig.and_then(|sig| {
-            self.ingested_files.lock().insert(path.to_path_buf(), sig);
-            self.persisted_record_for(path, "ingested", Some(sig), &[], false)
-        });
-        self.rejected_files.lock().remove(path);
-        self.partial_containers.lock().remove(path);
-        record
+        self.record_terminal_status(path, "ingested", meta_sig)
     }
 
     /// Clear temporary tracking for an accepted/removed or permanently handled candidate.
@@ -607,11 +614,7 @@ impl WatchScanner {
         if completed_indices.is_empty() && !had_enqueued {
             return None;
         }
-        let sig = meta_sig.or_else(|| {
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok()))
-        })?;
+        let sig = meta_sig.or_else(|| Self::file_meta_sig(path))?;
         let (merged_indices, merged_had_enqueued) = {
             let mut map = self.partial_containers.lock();
             match map.get_mut(path) {
@@ -681,14 +684,7 @@ impl WatchScanner {
         let mut in_progress = Vec::new();
         if !watch_dir.is_dir() {
             let mut hydrated_dir = self.hydrated_dir.lock();
-            self.clear_in_memory_state();
-            if let Some(prev) = hydrated_dir.as_mut() {
-                if prev.dir == watch_dir {
-                    prev.loaded = false;
-                } else {
-                    *hydrated_dir = None;
-                }
-            }
+            self.reset_unmounted_or_missing_dir(&mut hydrated_dir, watch_dir);
             return Ok((ready, in_progress));
         }
 
@@ -813,14 +809,7 @@ impl WatchScanner {
                     );
                 }
             }
-            self.clear_in_memory_state();
-            if let Some(prev) = hydrated_dir.as_mut() {
-                if prev.dir == watch_dir {
-                    prev.loaded = false;
-                } else {
-                    *hydrated_dir = None;
-                }
-            }
+            self.reset_unmounted_or_missing_dir(&mut hydrated_dir, watch_dir);
             return Ok((ready, in_progress));
         }
 
@@ -847,27 +836,9 @@ impl WatchScanner {
         let mut pruned = self.pruned_paths.lock();
         let mut relocated = self.relocated_records.lock();
         seen.retain(|p, _| present_paths.contains(p));
-        rejected.retain(|p, _| {
-            let keep = present_paths.contains(p);
-            if !keep {
-                pruned.push(p.clone());
-            }
-            keep
-        });
-        ingested.retain(|p, _| {
-            let keep = present_paths.contains(p);
-            if !keep {
-                pruned.push(p.clone());
-            }
-            keep
-        });
-        partial.retain(|p, _| {
-            let keep = present_paths.contains(p);
-            if !keep {
-                pruned.push(p.clone());
-            }
-            keep
-        });
+        retain_present_or_prune(&mut rejected, &present_paths, &mut pruned);
+        retain_present_or_prune(&mut ingested, &present_paths, &mut pruned);
+        retain_present_or_prune(&mut partial, &present_paths, &mut pruned);
         dispatched.retain(|p, _| present_paths.contains(p));
 
         for (path, subdir_category) in raw_files {
@@ -960,9 +931,7 @@ impl WatchScanner {
                         }
                         partial.insert(original_path.clone(), (saved_sig, saved_progress));
                     }
-                    if let Ok(meta) = std::fs::metadata(&original_path) {
-                        let len = meta.len();
-                        let mtime = meta.modified().ok();
+                    if let Some((len, mtime)) = Self::file_meta_sig(&original_path) {
                         if len == 0 {
                             in_progress.push(original_path);
                         } else {
@@ -1003,42 +972,26 @@ impl WatchScanner {
                 in_progress.push(path);
                 continue;
             }
-            if lower.ends_with(".nfo") {
-                continue;
-            }
-            if !is_watch_supported_ext(&lower) {
+            if lower.ends_with(".nfo") || !has_nzb_or_container_ext(&lower) {
                 continue;
             }
 
-            let meta = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Some((len, mtime)) = Self::file_meta_sig(&path) else {
+                continue;
             };
-            let len = meta.len();
-            let mtime = meta.modified().ok();
             if len == 0 {
                 in_progress.push(path);
                 continue;
             }
-
-            if let Some(&(rej_len, rej_mtime)) = rejected.get(&path) {
-                if rej_len == len && rej_mtime == mtime {
-                    continue;
-                }
-                rejected.remove(&path);
-                pruned.push(path.clone());
+            let sig = (len, mtime);
+            let skip_rejected = matches_or_prune_sig(&mut rejected, &path, sig, &mut pruned);
+            let skip_ingested = matches_or_prune_sig(&mut ingested, &path, sig, &mut pruned);
+            if skip_rejected || skip_ingested {
+                continue;
             }
 
-            if let Some(&(ing_len, ing_mtime)) = ingested.get(&path) {
-                if ing_len == len && ing_mtime == mtime {
-                    continue;
-                }
-                ingested.remove(&path);
-                pruned.push(path.clone());
-            }
-
-            if let Some(&((part_len, part_mtime), _)) = partial.get(&path) {
-                if part_len != len || part_mtime != mtime {
+            if let Some(&(part_sig, _)) = partial.get(&path) {
+                if part_sig != sig {
                     partial.remove(&path);
                     pruned.push(path.clone());
                 }
@@ -1211,29 +1164,47 @@ fn is_unsupported_rename_noreplace_err(err: &std::io::Error) -> bool {
     }
 }
 
+fn retain_present_or_prune<V>(
+    map: &mut HashMap<PathBuf, V>,
+    present: &HashSet<PathBuf>,
+    pruned: &mut Vec<PathBuf>,
+) {
+    map.retain(|p, _| {
+        let keep = present.contains(p);
+        if !keep {
+            pruned.push(p.clone());
+        }
+        keep
+    });
+}
+
+fn matches_or_prune_sig(
+    map: &mut HashMap<PathBuf, WatchFileSig>,
+    path: &Path,
+    sig: WatchFileSig,
+    pruned: &mut Vec<PathBuf>,
+) -> bool {
+    let Some(&saved) = map.get(path) else {
+        return false;
+    };
+    if saved == sig {
+        return true;
+    }
+    map.remove(path);
+    pruned.push(path.to_path_buf());
+    false
+}
+
 fn parse_orphaned_watch_claim_filename(claim_fname: &str) -> Option<String> {
     let rest = claim_fname.strip_prefix(".nzbrush_claim_")?;
     let (hex, orig_name) = rest.split_once('_')?;
     if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    if orig_name.is_empty()
-        || orig_name.starts_with('.')
-        || !is_watch_supported_ext(&orig_name.to_ascii_lowercase())
-    {
+    if orig_name.is_empty() || orig_name.starts_with('.') || !has_nzb_or_container_ext(orig_name) {
         return None;
     }
     Some(orig_name.to_string())
-}
-
-fn is_watch_supported_ext(lower: &str) -> bool {
-    lower.ends_with(".nzb")
-        || lower.ends_with(".gz")
-        || lower.ends_with(".gzip")
-        || lower.ends_with(".bz2")
-        || lower.ends_with(".zip")
-        || lower.ends_with(".rar")
-        || lower.ends_with(".7z")
 }
 
 #[cfg(test)]

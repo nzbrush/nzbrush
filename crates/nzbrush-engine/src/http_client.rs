@@ -18,33 +18,27 @@ pub struct FetchedNzb {
     pub attempts: usize,
 }
 
+fn push_unique_category_candidate(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !out.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+        out.push(trimmed.to_string());
+    }
+}
+
 impl FetchedNzb {
     /// Ordered non-empty category header candidates (`X-DNZB-Category`, `Category_ID`)
     /// in HTTP response header arrival order.
     pub fn category_header_candidates(&self) -> Vec<String> {
-        if !self.category_headers.is_empty() {
-            let mut out = Vec::with_capacity(self.category_headers.len());
-            for cand in &self.category_headers {
-                let trimmed = cand.trim();
-                if !trimmed.is_empty()
-                    && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
-                {
-                    out.push(trimmed.to_string());
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+        let mut out = Vec::with_capacity(self.category_headers.len().max(2));
+        for cand in &self.category_headers {
+            push_unique_category_candidate(&mut out, cand);
         }
-        let mut out = Vec::new();
-        for cand in [self.dnzb_category.as_deref(), self.category_id.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
+        if out.is_empty() {
+            for cand in [self.dnzb_category.as_deref(), self.category_id.as_deref()]
+                .into_iter()
+                .flatten()
             {
-                out.push(trimmed.to_string());
+                push_unique_category_candidate(&mut out, cand);
             }
         }
         out
@@ -534,40 +528,32 @@ async fn fetch_nzb_url_with_limit(
     }
     let route = explain_http_proxy_route(proxy, url);
     let client = build_http_client(proxy, url, 30).inspect_err(|e| {
-        tracing::warn!(
-            component = "http",
-            url = %safe_url,
-            proxy_mode = %route.mode,
-            error = %e,
-            "Failed creating HTTP client for NZB URL fetch"
-        );
+        tracing::warn!(component = "http", url = %safe_url, proxy_mode = %route.mode, error = %e, "Failed creating HTTP client for NZB URL fetch");
     })?;
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
+    let size_limit_err = || {
+        NzbError::Parse(format!(
+            "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
+        ))
+    };
 
     for attempt in 1..=max_attempts {
         match client.get(url).send().await {
             Ok(mut resp) => 'response: {
                 let status = resp.status();
+                let code = status.as_u16();
                 let headers = resp.headers().clone();
                 let dnzb_rcode = header_str(&headers, "x-dnzb-rcode");
                 let dnzb_rtext =
                     header_str(&headers, "x-dnzb-rtext").map(|s| redact_urls_in_text(&s));
+                let rcode_s = dnzb_rcode.as_deref().unwrap_or("-");
+                let rtext_s = dnzb_rtext.as_deref().unwrap_or("-");
 
                 if status.is_success() {
                     if let Some(cl) = resp.content_length().filter(|&cl| cl > max_bytes as u64) {
-                        tracing::warn!(
-                            component = "http",
-                            url = %safe_url,
-                            status = status.as_u16(),
-                            attempt,
-                            content_length = cl,
-                            max_bytes,
-                            "URL fetch rejected: Content-Length exceeds limit"
-                        );
-                        return Err(NzbError::Parse(format!(
-                            "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
-                        )));
+                        tracing::warn!(component = "http", url = %safe_url, status = code, attempt, content_length = cl, max_bytes, "URL fetch rejected: Content-Length exceeds limit");
+                        return Err(size_limit_err());
                     }
                     let dnzb_name = header_str(&headers, "x-dnzb-name");
                     let dnzb_category = header_str(&headers, "x-dnzb-category");
@@ -578,15 +564,7 @@ async fn fetch_nzb_url_with_limit(
                     let filename = extract_content_disposition_filename(&headers)
                         .or_else(|| derive_url_filename(url, resp.url()));
                     if is_dnzb_error_header(dnzb_rcode.as_deref(), dnzb_rtext.as_deref()) {
-                        tracing::warn!(
-                            component = "http",
-                            url = %safe_url,
-                            status = status.as_u16(),
-                            attempt,
-                            dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
-                            dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
-                            "URL fetch response included indexer X-DNZB error header"
-                        );
+                        tracing::warn!(component = "http", url = %safe_url, status = code, attempt, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "URL fetch response included indexer X-DNZB error header");
                     }
                     let initial_cap = resp
                         .content_length()
@@ -599,15 +577,7 @@ async fn fetch_nzb_url_with_limit(
                             Ok(None) => break,
                             Err(e) => {
                                 let clean = sanitize_reqwest_error(e, url, &safe_url);
-                                tracing::warn!(
-                                    component = "http",
-                                    url = %safe_url,
-                                    status = status.as_u16(),
-                                    attempt,
-                                    bytes_read = bytes.len(),
-                                    error = %clean,
-                                    "Failed reading NZB response body"
-                                );
+                                tracing::warn!(component = "http", url = %safe_url, status = code, attempt, bytes_read = bytes.len(), error = %clean, "Failed reading NZB response body");
                                 // Discard this partial response before the next GET.
                                 last_err =
                                     format!("Failed reading NZB body from {safe_url}: {clean}");
@@ -615,29 +585,14 @@ async fn fetch_nzb_url_with_limit(
                             }
                         };
                         if bytes.len().saturating_add(chunk.len()) > max_bytes {
-                            tracing::warn!(
-                                component = "http",
-                                url = %safe_url,
-                                status = status.as_u16(),
-                                attempt,
-                                bytes_read = bytes.len(),
-                                chunk_len = chunk.len(),
-                                max_bytes,
-                                "URL fetch aborted: streaming response body exceeds limit"
-                            );
-                            return Err(NzbError::Parse(format!(
-                                "URL response from {safe_url} exceeds maximum allowed size ({max_bytes} bytes)"
-                            )));
+                            tracing::warn!(component = "http", url = %safe_url, status = code, attempt, bytes_read = bytes.len(), chunk_len = chunk.len(), max_bytes, "URL fetch aborted: streaming response body exceeds limit");
+                            return Err(size_limit_err());
                         }
                         bytes.extend_from_slice(&chunk);
                     }
                     tracing::debug!(
-                        component = "http",
-                        url = %safe_url,
-                        status = status.as_u16(),
-                        attempt,
-                        proxy_mode = %route.mode,
-                        proxy_bypassed = route.bypassed,
+                        component = "http", url = %safe_url, status = code, attempt,
+                        proxy_mode = %route.mode, proxy_bypassed = route.bypassed,
                         filename = filename.as_deref().unwrap_or("-"),
                         dnzb_name = dnzb_name.as_deref().unwrap_or("-"),
                         category_headers = ?category_headers,
@@ -645,8 +600,7 @@ async fn fetch_nzb_url_with_limit(
                         category_id = category_id.as_deref().unwrap_or("-"),
                         has_header_password = dnzb_password.is_some(),
                         has_failure_url = dnzb_failure_url.is_some(),
-                        content_len = bytes.len(),
-                        "Fetched NZB URL"
+                        content_len = bytes.len(), "Fetched NZB URL"
                     );
                     return Ok(FetchedNzb {
                         bytes,
@@ -659,30 +613,11 @@ async fn fetch_nzb_url_with_limit(
                         dnzb_password,
                         attempts: attempt,
                     });
-                } else if status.is_server_error() || status.as_u16() == 429 {
-                    tracing::warn!(
-                        component = "http",
-                        url = %safe_url,
-                        status = status.as_u16(),
-                        attempt,
-                        max_attempts,
-                        proxy_mode = %route.mode,
-                        dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
-                        dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
-                        "Retryable HTTP status fetching NZB URL"
-                    );
+                } else if status.is_server_error() || code == 429 {
+                    tracing::warn!(component = "http", url = %safe_url, status = code, attempt, max_attempts, proxy_mode = %route.mode, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "Retryable HTTP status fetching NZB URL");
                     last_err = format!("HTTP {status} from {safe_url}");
                 } else {
-                    tracing::warn!(
-                        component = "http",
-                        url = %safe_url,
-                        status = status.as_u16(),
-                        attempt,
-                        proxy_mode = %route.mode,
-                        dnzb_rcode = dnzb_rcode.as_deref().unwrap_or("-"),
-                        dnzb_rtext = dnzb_rtext.as_deref().unwrap_or("-"),
-                        "Non-retryable HTTP status fetching NZB URL"
-                    );
+                    tracing::warn!(component = "http", url = %safe_url, status = code, attempt, proxy_mode = %route.mode, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "Non-retryable HTTP status fetching NZB URL");
                     return Err(NzbError::Storage(format!(
                         "URL fetch rejected with HTTP {status} from {safe_url}"
                     )));
@@ -690,42 +625,19 @@ async fn fetch_nzb_url_with_limit(
             }
             Err(e) => {
                 let clean = sanitize_reqwest_error(e, url, &safe_url);
-                tracing::warn!(
-                    component = "http",
-                    url = %safe_url,
-                    attempt,
-                    max_attempts,
-                    proxy_mode = %route.mode,
-                    error = %clean,
-                    "HTTP request error fetching NZB URL"
-                );
+                tracing::warn!(component = "http", url = %safe_url, attempt, max_attempts, proxy_mode = %route.mode, error = %clean, "HTTP request error fetching NZB URL");
                 last_err = format!("HTTP request failed for {safe_url}: {clean}");
             }
         }
 
         if attempt < max_attempts {
             let backoff_ms = base_backoff_ms * (attempt as u64);
-            tracing::warn!(
-                component = "http",
-                url = %safe_url,
-                attempt,
-                next_attempt = attempt + 1,
-                max_attempts,
-                backoff_ms,
-                reason = %last_err,
-                "Retrying NZB URL fetch after backoff"
-            );
+            tracing::warn!(component = "http", url = %safe_url, attempt, next_attempt = attempt + 1, max_attempts, backoff_ms, reason = %last_err, "Retrying NZB URL fetch after backoff");
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     }
 
-    tracing::warn!(
-        component = "http",
-        url = %safe_url,
-        max_attempts,
-        reason = %last_err,
-        "URL fetch failed after exhausting retries"
-    );
+    tracing::warn!(component = "http", url = %safe_url, max_attempts, reason = %last_err, "URL fetch failed after exhausting retries");
     Err(NzbError::Storage(format!(
         "URL fetch failed after {max_attempts} attempts: {last_err}"
     )))
@@ -770,15 +682,8 @@ fn extract_category_headers(headers: &reqwest::header::HeaderMap) -> Vec<String>
         if name.as_str().eq_ignore_ascii_case("x-dnzb-category")
             || name.as_str().eq_ignore_ascii_case("category_id")
         {
-            if let Some(val) = headers.get(name) {
-                if let Ok(raw) = val.to_str() {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty()
-                        && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed))
-                    {
-                        out.push(trimmed.to_string());
-                    }
-                }
+            if let Some(Ok(raw)) = headers.get(name).map(|v| v.to_str()) {
+                push_unique_category_candidate(&mut out, raw);
             }
         }
     }
@@ -894,14 +799,23 @@ fn decode_rfc5987_value(val: &str) -> Option<String> {
     }
 }
 
+fn decode_percent_hex_pair(bytes: &[u8], idx: usize) -> Option<u8> {
+    if idx + 2 < bytes.len() {
+        if let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2])) {
+            return Some((hi << 4) | lo);
+        }
+    }
+    None
+}
+
 fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
+        if bytes[i] == b'%' {
+            if let Some(decoded) = decode_percent_hex_pair(bytes, i) {
+                out.push(decoded);
                 i += 3;
                 continue;
             }
@@ -910,6 +824,22 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+pub(crate) fn percent_decode_utf8_strict(input: &str) -> std::result::Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(decode_percent_hex_pair(bytes, i).ok_or(())?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -929,15 +859,11 @@ fn url_last_path_filename(u: &Url) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn has_nzb_or_container_ext(name: &str) -> bool {
+pub(crate) fn has_nzb_or_container_ext(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
-    l.ends_with(".nzb")
-        || l.ends_with(".gz")
-        || l.ends_with(".gzip")
-        || l.ends_with(".bz2")
-        || l.ends_with(".zip")
-        || l.ends_with(".7z")
-        || l.ends_with(".rar")
+    [".nzb", ".gz", ".gzip", ".bz2", ".zip", ".7z", ".rar"]
+        .iter()
+        .any(|ext| l.ends_with(ext))
 }
 
 fn derive_url_filename(initial_url: &str, final_url: &Url) -> Option<String> {
