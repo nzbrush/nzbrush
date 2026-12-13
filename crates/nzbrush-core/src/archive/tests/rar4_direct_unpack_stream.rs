@@ -628,111 +628,103 @@ fn test_rar4_compressed_aes128_cbc_encrypted_p_and_hp_incremental_direct_unpack(
     let expected_sha = sha256_bytes(&expected);
     let compressed = compress_rar29_stream(&expected);
 
-    // 1. `-p` (plaintext headers, encrypted compressed stream with non-16-byte-aligned splits!)
-    let pw = "Rar4Stream#Key99";
-    let file_salt = [0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F, 0x80];
-    let (key, iv) = rar4_derive_aes128_key_iv(pw, Some(&file_salt));
-    let encrypted_stream = aes_cbc_encrypt(&key, &iv, &compressed);
-    let p_splits = even_non16_splits(encrypted_stream.len(), 5);
-    assert!(
-        p_splits[..4].iter().any(|&s| !s.is_multiple_of(16)),
-        "splits must exercise non-16-byte-aligned AES-128-CBC volume boundaries"
-    );
-    let p_names: Vec<String> = (1..=5).map(|i| format!("enc_p.part{i}.rar")).collect();
-    let p_vols = write_custom_rar4_volumes(
-        &dir.path().join("p_vols"),
-        &p_names,
-        "secret_p.dat",
-        &encrypted_stream,
-        &p_splits,
-        expected.len() as u64,
-        expected_crc,
-        29,
-        0x33,
-        false,
-        Some(file_salt),
-        None,
-    );
-
-    // Wrong password must abort cleanly and delete `_UNPACK`
-    let bad_unpack = dir.path().join("_UNPACK_bad_p");
-    let mut du_bad =
-        DirectUnpacker::with_password_strings(bad_unpack.clone(), false, vec!["wrong-pass".into()]);
-    let mut aborted = false;
-    for vol in &p_vols {
-        if !du_bad.feed_volume(vol).unwrap() {
-            aborted = true;
-            break;
-        }
+    struct EncCase<'a> {
+        tag: &'a str,
+        num_vols: usize,
+        inner_name: &'a str,
+        method: u8,
+        pw: &'a str,
+        salt: [u8; 8],
+        hp: bool,
+        cands: Vec<PasswordCandidate>,
+        expected_source: Option<&'a str>,
+        check_wrong_pw_abort: bool,
     }
-    assert!(aborted && du_bad.is_aborted());
-    assert!(!bad_unpack.exists());
-    assert!(du_bad.finish().is_none());
 
-    // Correct password streams incrementally on Volume 1..4 before Volume 5 arrives!
-    let ok_unpack = dir.path().join("_UNPACK_ok_p");
-    let rep_p = assert_direct_unpack_incremental(
-        &p_vols,
-        &ok_unpack,
-        "secret_p.dat",
-        &expected,
-        vec![PasswordCandidate {
-            source: "manual".into(),
-            value: pw.to_string(),
-        }],
-    );
-    assert!(rep_p.encrypted);
-    assert_eq!(
-        sha256_bytes(&std::fs::read(&rep_p.extracted_files[0]).unwrap()),
-        expected_sha
-    );
-
-    // 2. `-hp` (encrypted headers + encrypted compressed stream, multiple password candidates)
-    let hp_pw = "HeaderAndPayload!2026";
-    let hp_salt = [0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28];
-    let (hp_key, hp_iv) = rar4_derive_aes128_key_iv(hp_pw, Some(&hp_salt));
-    let hp_cipher = aes_cbc_encrypt(&hp_key, &hp_iv, &compressed);
-    let hp_splits = even_non16_splits(hp_cipher.len(), 4);
-    let hp_names: Vec<String> = (1..=4).map(|i| format!("enc_hp.part{i}.rar")).collect();
-    let hp_vols = write_custom_rar4_volumes(
-        &dir.path().join("hp_vols"),
-        &hp_names,
-        "nested/secret_hp.dat",
-        &hp_cipher,
-        &hp_splits,
-        expected.len() as u64,
-        expected_crc,
-        29,
-        0x35,
-        false,
-        Some(hp_salt),
-        Some(hp_pw),
-    );
-
-    let hp_unpack = dir.path().join("_UNPACK_ok_hp");
-    let cands = vec![
-        PasswordCandidate {
-            source: "pw_list:1".into(),
-            value: "incorrect-candidate".into(),
+    let cases = [
+        EncCase {
+            tag: "p",
+            num_vols: 5,
+            inner_name: "secret_p.dat",
+            method: 0x33,
+            pw: "Rar4Stream#Key99",
+            salt: [0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F, 0x80],
+            hp: false,
+            cands: pw_cands(&[("manual", "Rar4Stream#Key99")]),
+            expected_source: None,
+            check_wrong_pw_abort: true,
         },
-        PasswordCandidate {
-            source: "nzb_meta".into(),
-            value: hp_pw.into(),
+        EncCase {
+            tag: "hp",
+            num_vols: 4,
+            inner_name: "nested/secret_hp.dat",
+            method: 0x35,
+            pw: "HeaderAndPayload!2026",
+            salt: [0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28],
+            hp: true,
+            cands: pw_cands(&[
+                ("pw_list:1", "incorrect-candidate"),
+                ("nzb_meta", "HeaderAndPayload!2026"),
+            ]),
+            expected_source: Some("nzb_meta"),
+            check_wrong_pw_abort: false,
         },
     ];
-    let rep_hp = assert_direct_unpack_incremental(
-        &hp_vols,
-        &hp_unpack,
-        "nested/secret_hp.dat",
-        &expected,
-        cands,
-    );
-    assert!(rep_hp.encrypted);
-    assert_eq!(rep_hp.used_password_source.as_deref(), Some("nzb_meta"));
-    assert_eq!(
-        sha256_bytes(&std::fs::read(&rep_hp.extracted_files[0]).unwrap()),
-        expected_sha
-    );
+
+    for c in cases {
+        let (key, iv) = rar4_derive_aes128_key_iv(c.pw, Some(&c.salt));
+        let cipher = aes_cbc_encrypt(&key, &iv, &compressed);
+        let splits = even_non16_splits(cipher.len(), c.num_vols);
+        assert!(
+            splits[..c.num_vols - 1]
+                .iter()
+                .any(|&s| !s.is_multiple_of(16)),
+            "{}: splits must exercise non-16-byte-aligned AES-128-CBC volume boundaries",
+            c.tag
+        );
+        let names: Vec<String> = (1..=c.num_vols)
+            .map(|i| format!("enc_{}.part{i}.rar", c.tag))
+            .collect();
+        let vols = write_custom_rar4_volumes(
+            &dir.path().join(format!("{}_vols", c.tag)),
+            &names,
+            c.inner_name,
+            &cipher,
+            &splits,
+            expected.len() as u64,
+            expected_crc,
+            29,
+            c.method,
+            false,
+            Some(c.salt),
+            c.hp.then_some(c.pw),
+        );
+
+        if c.check_wrong_pw_abort {
+            assert_direct_unpack_aborts_cleanly(
+                &vols,
+                &dir.path().join(format!("_UNPACK_bad_{}", c.tag)),
+                &pw_cands(&[("manual", "wrong-pass")]),
+                None,
+            );
+        }
+
+        let rep = assert_direct_unpack_incremental(
+            &vols,
+            &dir.path().join(format!("_UNPACK_ok_{}", c.tag)),
+            c.inner_name,
+            &expected,
+            c.cands,
+        );
+        assert!(rep.encrypted);
+        if let Some(src) = c.expected_source {
+            assert_eq!(rep.used_password_source.as_deref(), Some(src));
+        }
+        assert_eq!(
+            sha256_bytes(&std::fs::read(&rep.extracted_files[0]).unwrap()),
+            expected_sha
+        );
+    }
 }
 
 #[test]
@@ -1144,41 +1136,8 @@ fn test_rar20_and_rar26_multivolume_lz_and_audio_incremental_direct_unpack() {
         push_bits(&mut aud_bits, l as u32, 4);
     }
     for _ch in 0..2 {
-        // 4 delta symbols (0, 15, 241, 255) get len 2; remaining entries get 0
-        // idx 0: len 2
-        push_bits(&mut aud_bits, 0, 1);
-        // idx 1..15: 14 zeros
-        push_bits(&mut aud_bits, 1, 1);
-        push_bits(&mut aud_bits, 14 - 11, 7);
-        // idx 15: len 2
-        push_bits(&mut aud_bits, 0, 1);
-        // idx 16..241: 225 zeros = 138 + 87
-        push_bits(&mut aud_bits, 1, 1);
-        push_bits(&mut aud_bits, 138 - 11, 7);
-        push_bits(&mut aud_bits, 1, 1);
-        push_bits(&mut aud_bits, 87 - 11, 7);
-        // idx 241: len 2
-        push_bits(&mut aud_bits, 0, 1);
-        // idx 242..255: 13 zeros
-        push_bits(&mut aud_bits, 1, 1);
-        push_bits(&mut aud_bits, 13 - 11, 7);
-        // idx 255: len 2, idx 256: 0 ->Wait: 1 zero left; instead put 4th symbol at idx 256 (table reload) so 242..256 is 14 zeros!
-        push_bits(&mut aud_bits, 0, 1); // idx 255 -> len 2
-                                        // Wait: idx 256 needs 0! Let's check: 1 + 14 + 1 + 225 + 1 + 13 + 1 = 256! Still 1 entry (idx 256) left!
-                                        // Wait: if we put 3rd symbol at 240 (16..240 = 224 zeros = 138 + 86) and 4th symbol at 256 (241..256 = 15 zeros),
-                                        // then 1 + 14 + 1 + 224 + 1 + 15 + 1 = 257 exact entries! Let's verify above!
-    }
-    // Rebuild `aud_bits` cleanly with exact 257 entries per channel:
-    aud_bits.clear();
-    push_bits(&mut aud_bits, 1, 1); // is_audio = 1
-    push_bits(&mut aud_bits, 0, 1); // keep_old = 0
-    push_bits(&mut aud_bits, 1, 2); // 2 channels
-    for &l in &bc_aud {
-        push_bits(&mut aud_bits, l as u32, 4);
-    }
-    for _ch in 0..2 {
-        // Symbols 0 (code 00), 15 (code 01), 240 (code 10), 255 (code 11) -> wait: idx 256 needs 0;
-        // put 4th symbol at 256 (code 11): 0 (1) + 14 zeros + 15 (1) + 224 zeros + 240 (1) + 15 zeros + 256 (1) = 257!
+        // Symbols 0 (code 00), 15 (code 01), 240 (code 10), 256 (code 11):
+        // 0 (1) + 14 zeros + 15 (1) + 224 zeros + 240 (1) + 15 zeros + 256 (1) = 257!
         push_bits(&mut aud_bits, 0, 1); // idx 0: len 2
         push_bits(&mut aud_bits, 1, 1);
         push_bits(&mut aud_bits, 14 - 11, 7); // idx 1..15
@@ -1304,102 +1263,74 @@ fn test_rar4_compressed_corrupt_middle_volume_and_solid_deferral_cleanup() {
         .collect();
 
     // 1. Corrupt compressed payload in Volume 2 (zero/garble interior compressed bitstream)
+    // 2. Valid compressed stream with wrong authoritative CRC32 on final volume 4
+    // 3. Solid RAR4 (`is_solid = true`) continues to defer cleanly to post-processing unpack
     let mut bad_stream = compressed.clone();
-    let v2_start = splits[0];
-    let v2_end = splits[0] + splits[1];
-    for b in &mut bad_stream[v2_start..v2_end] {
+    for b in &mut bad_stream[splits[0]..splits[0] + splits[1]] {
         *b ^= 0xFF;
     }
-    let bad_vols = write_custom_rar4_volumes(
-        &dir.path().join("bad_v2"),
-        &names,
-        "broken.mkv",
-        &bad_stream,
-        &splits,
-        expected.len() as u64,
-        crc,
-        29,
-        0x33,
-        false,
-        None,
-        None,
-    );
 
-    let unpack_bad = dir.path().join("_UNPACK_bad_v2");
-    let mut du_bad = DirectUnpacker::new(unpack_bad.clone(), false);
-    assert!(du_bad.feed_volume(&bad_vols[0]).unwrap());
-    assert!(unpack_bad.exists());
-    let mut saw_abort = false;
-    for vol in &bad_vols[1..] {
-        if !du_bad.feed_volume(vol).unwrap() {
-            saw_abort = true;
-            break;
+    for (tag, inner_name, stream_ref, file_crc, is_solid, min_ok_vols, reason_sub) in [
+        ("bad_v2", "broken.mkv", &bad_stream, crc, false, 1usize, None),
+        (
+            "bad_crc",
+            "bad_crc.mkv",
+            &compressed,
+            crc ^ 0xDEAD_BEEF,
+            false,
+            3,
+            None,
+        ),
+        (
+            "solid_rar4",
+            "solid.mkv",
+            &compressed,
+            crc,
+            true,
+            0,
+            Some("Solid RAR archive deferred"),
+        ),
+    ] {
+        let vols = write_custom_rar4_volumes(
+            &dir.path().join(tag),
+            &names,
+            inner_name,
+            stream_ref,
+            &splits,
+            expected.len() as u64,
+            file_crc,
+            29,
+            0x33,
+            is_solid,
+            None,
+            None,
+        );
+        let unpack_dir = dir.path().join(format!("_UNPACK_{tag}"));
+        let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
+        for vol in &vols[..min_ok_vols] {
+            assert!(du.feed_volume(vol).unwrap(), "{tag}: prefix volume should feed ok");
         }
+        if min_ok_vols > 0 {
+            assert!(unpack_dir.exists(), "{tag}: staging dir must exist before abort");
+        }
+        let mut saw_abort = false;
+        for vol in &vols[min_ok_vols..] {
+            if !du.feed_volume(vol).unwrap() {
+                saw_abort = true;
+                break;
+            }
+        }
+        assert!(saw_abort && du.is_aborted(), "{tag}: must abort cleanly");
+        if let Some(sub) = reason_sub {
+            assert!(
+                du.abort_reason().unwrap_or_default().contains(sub),
+                "{tag}: unexpected abort reason: {:?}",
+                du.abort_reason()
+            );
+        }
+        assert!(!unpack_dir.exists(), "{tag}: staging dir must be removed on abort");
+        assert!(du.finish().is_none());
     }
-    assert!(
-        saw_abort && du_bad.is_aborted(),
-        "corrupted compressed payload in volume 2 must abort DirectUnpack cleanly"
-    );
-    assert!(
-        !unpack_bad.exists(),
-        "_UNPACK staging directory must be removed immediately on abort"
-    );
-    assert!(du_bad.finish().is_none());
-
-    // 2. Valid compressed stream with wrong authoritative CRC32 on final volume 4
-    let bad_crc_vols = write_custom_rar4_volumes(
-        &dir.path().join("bad_crc"),
-        &names,
-        "bad_crc.mkv",
-        &compressed,
-        &splits,
-        expected.len() as u64,
-        crc ^ 0xDEAD_BEEF,
-        29,
-        0x33,
-        false,
-        None,
-        None,
-    );
-    let unpack_crc = dir.path().join("_UNPACK_bad_crc");
-    let mut du_crc = DirectUnpacker::new(unpack_crc.clone(), false);
-    for vol in &bad_crc_vols[..3] {
-        assert!(du_crc.feed_volume(vol).unwrap());
-    }
-    assert!(!du_crc.feed_volume(&bad_crc_vols[3]).unwrap());
-    assert!(du_crc.is_aborted());
-    assert!(!unpack_crc.exists());
-    assert!(du_crc.finish().is_none());
-
-    // 3. Solid RAR4 (`is_solid = true`) continues to defer cleanly to post-processing unpack
-    let solid_vols = write_custom_rar4_volumes(
-        &dir.path().join("solid_rar4"),
-        &names,
-        "solid.mkv",
-        &compressed,
-        &splits,
-        expected.len() as u64,
-        crc,
-        29,
-        0x33,
-        true,
-        None,
-        None,
-    );
-    let unpack_solid = dir.path().join("_UNPACK_solid_rar4");
-    let mut du_solid = DirectUnpacker::new(unpack_solid.clone(), false);
-    assert!(!du_solid.feed_volume(&solid_vols[0]).unwrap());
-    assert!(du_solid.is_aborted());
-    assert!(
-        du_solid
-            .abort_reason()
-            .unwrap_or_default()
-            .contains("Solid RAR archive deferred"),
-        "unexpected abort reason: {:?}",
-        du_solid.abort_reason()
-    );
-    assert!(!unpack_solid.exists());
-    assert!(du_solid.finish().is_none());
 }
 
 #[test]
@@ -1539,30 +1470,26 @@ fn test_late_par2_backfill_buffer_o1_caps_overwrite_and_fifo_backfill() {
     let fb = bf_dir.join("b.bin");
     let fc = bf_dir.join("c_unmatched.bin");
 
-    let a_v1 = b"stale-version-of-a-before-overwrite".to_vec();
-    std::fs::write(&fa, &a_v1).unwrap();
-    let ga_v1 = VerifiedDiskFileGuard::capture_from_disk(&fa).unwrap();
-    let (na1, ia1) = make_retained(fa.clone(), a_v1, ga_v1);
-    buf.retain_file(na1, ia1);
+    let write_and_retain = |buf: &mut LatePar2BackfillBuffer, path: &Path, bytes: Vec<u8>| {
+        std::fs::write(path, &bytes).unwrap();
+        let guard = VerifiedDiskFileGuard::capture_from_disk(path).unwrap();
+        let (norm, item) = make_retained(path.to_path_buf(), bytes, guard);
+        buf.retain_file(norm, item);
+    };
 
+    write_and_retain(
+        &mut buf,
+        &fa,
+        b"stale-version-of-a-before-overwrite".to_vec(),
+    );
     let b_bytes: Vec<u8> = (0..2048u32).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
-    std::fs::write(&fb, &b_bytes).unwrap();
-    let gb = VerifiedDiskFileGuard::capture_from_disk(&fb).unwrap();
-    let (nb, ib) = make_retained(fb.clone(), b_bytes, gb);
-    buf.retain_file(nb, ib);
-
+    write_and_retain(&mut buf, &fb, b_bytes);
     let c_bytes = b"unmatched-extra-notes-stays-retained".to_vec();
-    std::fs::write(&fc, &c_bytes).unwrap();
-    let gc = VerifiedDiskFileGuard::capture_from_disk(&fc).unwrap();
-    let (nc, ic) = make_retained(fc.clone(), c_bytes.clone(), gc);
-    buf.retain_file(nc, ic);
+    write_and_retain(&mut buf, &fc, c_bytes.clone());
 
     // Overwrite `a.bin` on disk and re-retain v2 so stale gen 0 in fifo is skipped during backfill!
     let a_v2: Vec<u8> = (0..4096u32).map(|i| ((i * 13 + 9) & 0xFF) as u8).collect();
-    std::fs::write(&fa, &a_v2).unwrap();
-    let ga_v2 = VerifiedDiskFileGuard::capture_from_disk(&fa).unwrap();
-    let (na2, ia2) = make_retained(fa.clone(), a_v2, ga_v2);
-    buf.retain_file(na2, ia2);
+    write_and_retain(&mut buf, &fa, a_v2);
     assert_eq!(buf.len(), 3);
 
     let par2_paths = create_par2_set(&[fa.clone(), fb.clone()], &bf_dir, "set", 512, &[]).unwrap();

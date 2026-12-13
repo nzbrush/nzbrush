@@ -248,3 +248,171 @@ fn assert_direct_unpack_incremental(
     assert_eq!(std::fs::read(&target_path).unwrap(), expected);
     rep
 }
+
+fn pw_cand(source: &str, value: &str) -> PasswordCandidate {
+    PasswordCandidate {
+        source: source.to_string(),
+        value: value.to_string(),
+    }
+}
+
+fn pw_cands(pairs: &[(&str, &str)]) -> Vec<PasswordCandidate> {
+    pairs.iter().map(|&(s, v)| pw_cand(s, v)).collect()
+}
+
+fn assert_cancellable_extract_pair(
+    label: &str,
+    vols: &[PathBuf],
+    base_dir: &Path,
+    pws: &[PasswordCandidate],
+    expected_format: ArchiveFormat,
+    expected_payload: &[u8],
+) {
+    let cancel_true = AtomicBool::new(true);
+    let res = extract_archive_set_cancellable(
+        &vols[0],
+        vols,
+        &base_dir.join(format!("out_{label}_cancel")),
+        false,
+        pws,
+        Some(&cancel_true),
+    );
+    assert!(
+        matches!(res, Err(NzbError::Cancelled)),
+        "{label}: expected Err(NzbError::Cancelled), got {res:?}"
+    );
+
+    let cancel_false = AtomicBool::new(false);
+    match extract_archive_set_cancellable(
+        &vols[0],
+        vols,
+        &base_dir.join(format!("out_{label}_ok")),
+        false,
+        pws,
+        Some(&cancel_false),
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(r) => {
+            assert_eq!(r.format, expected_format);
+            assert_eq!(r.extracted_files.len(), 1);
+            assert_eq!(
+                std::fs::read(&r.extracted_files[0]).unwrap(),
+                expected_payload
+            );
+        }
+        other => panic!("{label}: expected Success, got {other:?}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_keep_broken_clean_corrupt_then_partial(
+    label: &str,
+    vols: &[PathBuf],
+    base_dir: &Path,
+    pws: &[PasswordCandidate],
+    expected_format: ArchiveFormat,
+    absent_when_false: &[&str],
+    expected_extracted_count: usize,
+    expected_corrupt_rel: &[&str],
+) -> (PathBuf, ExtractReport) {
+    let out_false = base_dir.join(format!("{label}_false"));
+    match extract_archive_set_with_options(
+        &vols[0],
+        vols,
+        &out_false,
+        ExtractOptions {
+            flat: false,
+            keep_broken: false,
+        },
+        pws,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Corrupt(_) => {}
+        other => panic!("{label}: expected Corrupt when keep_broken=false, got {other:?}"),
+    }
+    for rel in absent_when_false {
+        assert!(!out_false.join(rel).exists(), "{label}: {rel} must be cleaned");
+    }
+
+    let out_true = base_dir.join(format!("{label}_true"));
+    match extract_archive_set_with_options(
+        &vols[0],
+        vols,
+        &out_true,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        pws,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            assert_eq!(report.format, expected_format);
+            assert!(!reason.is_empty());
+            assert_eq!(report.extracted_files.len(), expected_extracted_count);
+            let expected_corrupt: Vec<PathBuf> =
+                expected_corrupt_rel.iter().map(|r| out_true.join(r)).collect();
+            assert_eq!(report.corrupt_files, expected_corrupt);
+            for rel in absent_when_false {
+                if !expected_corrupt_rel.contains(rel) {
+                    assert!(!report.corrupt_files.contains(&out_true.join(rel)));
+                }
+            }
+            (out_true, report)
+        }
+        other => panic!("{label}: expected PartialCorrupt when keep_broken=true, got {other:?}"),
+    }
+}
+
+fn assert_direct_unpack_aborts_cleanly(
+    vols: &[PathBuf],
+    unpack_dir: &Path,
+    pws: &[PasswordCandidate],
+    expected_reason_substr: Option<&str>,
+) {
+    let mut du = DirectUnpacker::with_passwords(unpack_dir.to_path_buf(), false, pws.to_vec());
+    let mut aborted = false;
+    for vol in vols {
+        if !du.feed_volume(vol).unwrap() {
+            aborted = true;
+            break;
+        }
+    }
+    assert!(aborted && du.is_aborted());
+    if let Some(sub) = expected_reason_substr {
+        assert!(
+            du.abort_reason().unwrap_or_default().contains(sub),
+            "expected abort_reason containing {sub:?}, got {:?}",
+            du.abort_reason()
+        );
+    }
+    assert!(!unpack_dir.exists());
+    assert!(du.finish().is_none());
+}
+
+fn assert_extract_corrupt_msg(
+    label: &str,
+    ep: &Path,
+    all: &[PathBuf],
+    out_dir: &Path,
+    pws: &[PasswordCandidate],
+    expected_substr: Option<&str>,
+) -> String {
+    match extract_archive_set(ep, all, out_dir, false, pws).unwrap() {
+        ExtractOutcome::Corrupt(msg) => {
+            if let Some(sub) = expected_substr {
+                assert!(
+                    msg.contains(sub),
+                    "{label}: expected Corrupt containing {sub:?}, got {msg:?}"
+                );
+            }
+            msg
+        }
+        other => panic!("{label}: expected Corrupt, got {other:?}"),
+    }
+}

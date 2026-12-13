@@ -155,20 +155,8 @@ fn test_encrypted_multivolume_7z_success_wrong_password_and_structural_errors() 
         vols.len()
     );
 
-    let good_pws = vec![
-        PasswordCandidate {
-            source: "wrong_cand".into(),
-            value: "nope".into(),
-        },
-        PasswordCandidate {
-            source: "nzb_meta".into(),
-            value: "Secret7zPass!".into(),
-        },
-    ];
-    let bad_pws = vec![PasswordCandidate {
-        source: "nzb_meta".into(),
-        value: "WrongPass!".into(),
-    }];
+    let good_pws = pw_cands(&[("wrong_cand", "nope"), ("nzb_meta", "Secret7zPass!")]);
+    let bad_pws = pw_cands(&[("nzb_meta", "WrongPass!")]);
 
     // 1. Correct password -> extracts all files and reports ALL source volumes
     let out_ok = dir.path().join("out_ok");
@@ -198,118 +186,65 @@ fn test_encrypted_multivolume_7z_success_wrong_password_and_structural_errors() 
         "failed password attempt must not leave partial output files"
     );
 
-    // 3. Missing first volume (.002..N only) WITH candidate password -> Corrupt (NOT WrongPassword!)
-    let missing_first = &vols[1..];
-    match extract_archive_set(
-        &missing_first[0],
-        missing_first,
-        &dir.path().join("out_mf"),
-        false,
-        &good_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("missing first volume"),
-                "unexpected msg: {msg}"
-            );
-        }
-        other => panic!("missing first volume must return Corrupt, got {other:?}"),
-    }
+    // 3..=7. Structural/CRC failures WITH candidate password MUST return Corrupt (NOT WrongPassword!)
+    let clone_vols = |name: &str| -> Vec<PathBuf> {
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        vols.iter()
+            .map(|v| {
+                let dst = sub.join(v.file_name().unwrap());
+                std::fs::copy(v, &dst).unwrap();
+                dst
+            })
+            .collect()
+    };
 
-    // 4. Missing middle volume WITH candidate password -> Corrupt (NOT WrongPassword!)
     let mut missing_mid = vols.clone();
     missing_mid.remove(1);
-    match extract_archive_set(
-        &missing_mid[0],
-        &missing_mid,
-        &dir.path().join("out_mm"),
-        false,
-        &good_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(msg.contains("missing volume"), "unexpected msg: {msg}");
-            assert!(msg.contains('2'), "expected missing volume 2 in msg: {msg}");
-        }
-        other => panic!("missing middle volume must return Corrupt, got {other:?}"),
-    }
 
-    // 5. Missing trailing volume (truncated tail) WITH candidate password -> Corrupt (NOT WrongPassword!)
-    let truncated_tail = &vols[..vols.len() - 1];
-    match extract_archive_set(
-        &truncated_tail[0],
-        truncated_tail,
-        &dir.path().join("out_trunc"),
-        false,
-        &good_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("truncated") || msg.contains("incomplete tail"),
-                "unexpected truncated tail msg: {msg}"
-            );
-        }
-        other => panic!("truncated tail must return Corrupt, got {other:?}"),
-    }
-
-    // 6. Corrupted start header CRC WITH candidate password -> Corrupt (NOT WrongPassword!)
-    let bad_hdr_dir = dir.path().join("bad_start_crc");
-    std::fs::create_dir_all(&bad_hdr_dir).unwrap();
-    let mut bad_hdr_vols = Vec::new();
-    for v in &vols {
-        let dst = bad_hdr_dir.join(v.file_name().unwrap());
-        std::fs::copy(v, &dst).unwrap();
-        bad_hdr_vols.push(dst);
-    }
+    let bad_hdr_vols = clone_vols("bad_start_crc");
     let mut v1_bytes = std::fs::read(&bad_hdr_vols[0]).unwrap();
     v1_bytes[10] ^= 0xFF; // corrupt start_header_crc
     std::fs::write(&bad_hdr_vols[0], &v1_bytes).unwrap();
-    match extract_archive_set(
-        &bad_hdr_vols[0],
-        &bad_hdr_vols,
-        &dir.path().join("out_bad_start"),
-        false,
-        &good_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(msg.contains("start header CRC"), "unexpected msg: {msg}");
-        }
-        other => panic!("corrupt start header CRC must return Corrupt, got {other:?}"),
-    }
 
-    // 7. Corrupted next header CRC (last byte of last volume flipped) WITH candidate password -> Corrupt!
-    let bad_next_dir = dir.path().join("bad_next_crc");
-    std::fs::create_dir_all(&bad_next_dir).unwrap();
-    let mut bad_next_vols = Vec::new();
-    for v in &vols {
-        let dst = bad_next_dir.join(v.file_name().unwrap());
-        std::fs::copy(v, &dst).unwrap();
-        bad_next_vols.push(dst);
-    }
+    let bad_next_vols = clone_vols("bad_next_crc");
     let last_path = bad_next_vols.last().unwrap();
     let mut last_bytes = std::fs::read(last_path).unwrap();
     *last_bytes.last_mut().unwrap() ^= 0xFF;
     std::fs::write(last_path, &last_bytes).unwrap();
-    match extract_archive_set(
-        &bad_next_vols[0],
-        &bad_next_vols,
-        &dir.path().join("out_bad_next"),
-        false,
-        &good_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(msg.contains("next header CRC"), "unexpected msg: {msg}");
-        }
-        other => panic!("corrupt next header CRC must return Corrupt, got {other:?}"),
+
+    for (tag, case_vols, check_fn) in [
+        (
+            "out_mf",
+            &vols[1..],
+            (|msg: &str| assert!(msg.contains("missing first volume"), "{msg}"))
+                as fn(&str),
+        ),
+        ("out_mm", &missing_mid[..], |msg: &str| {
+            assert!(msg.contains("missing volume") && msg.contains('2'), "{msg}");
+        }),
+        ("out_trunc", &vols[..vols.len() - 1], |msg: &str| {
+            assert!(
+                msg.contains("truncated") || msg.contains("incomplete tail"),
+                "{msg}"
+            );
+        }),
+        ("out_bad_start", &bad_hdr_vols[..], |msg: &str| {
+            assert!(msg.contains("start header CRC"), "{msg}");
+        }),
+        ("out_bad_next", &bad_next_vols[..], |msg: &str| {
+            assert!(msg.contains("next header CRC"), "{msg}");
+        }),
+    ] {
+        let msg = assert_extract_corrupt_msg(
+            tag,
+            &case_vols[0],
+            case_vols,
+            &dir.path().join(tag),
+            &good_pws,
+            None,
+        );
+        check_fn(&msg);
     }
 
     // 8. Single-volume encrypted .7z continues to work
@@ -1010,85 +945,67 @@ fn test_resolve_password_candidates_preserves_whitespace_and_nzb_meta_extract() 
     let pw_file = dir.path().join("passwords.txt");
     std::fs::write(&pw_file, "   \r\n secret \r\n\nplain_pw\n").unwrap();
 
+    fn as_pairs(cands: &[PasswordCandidate]) -> Vec<(&str, &str)> {
+        cands
+            .iter()
+            .map(|c| (c.source.as_str(), c.value.as_str()))
+            .collect()
+    }
+
     let manual_only = resolve_password_candidates(Some(" secret "), None, None, None, None);
-    assert_eq!(
-        manual_only
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("manual", " secret "), ("manual:trimmed", "secret")]
-    );
-
-    let name_only = resolve_password_candidates(None, Some(" secret "), None, None, None);
-    assert_eq!(
-        name_only
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("filename", " secret "), ("filename:trimmed", "secret")]
-    );
-
-    let meta_only = resolve_password_candidates(None, None, Some(" secret "), None, None);
-    assert_eq!(
-        meta_only
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("nzb_meta", " secret "), ("nzb_meta:trimmed", "secret")]
-    );
-
-    let idx_only = resolve_password_candidates(None, None, None, Some(" secret "), None);
-    assert_eq!(
-        idx_only
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("indexer_header", " secret "),
-            ("indexer_header:trimmed", "secret"),
-        ]
-    );
-
-    let file_only = resolve_password_candidates(None, None, None, None, Some(&pw_file));
-    assert_eq!(
-        file_only
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("password_file:2", " secret "),
-            ("password_file:2:trimmed", "secret"),
-            ("password_file:4", "plain_pw"),
-        ]
-    );
-
-    // Precedence order across all 5 sources with deduplication.
-    let combined = resolve_password_candidates(
-        Some(" m_pw "),
-        Some(" f_pw "),
-        Some(" n_pw "),
-        Some(" i_pw "),
-        Some(&pw_file),
-    );
-    assert_eq!(
-        combined
-            .iter()
-            .map(|c| (c.source.as_str(), c.value.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("manual", " m_pw "),
-            ("manual:trimmed", "m_pw"),
-            ("filename", " f_pw "),
-            ("filename:trimmed", "f_pw"),
-            ("nzb_meta", " n_pw "),
-            ("nzb_meta:trimmed", "n_pw"),
-            ("indexer_header", " i_pw "),
-            ("indexer_header:trimmed", "i_pw"),
-            ("password_file:2", " secret "),
-            ("password_file:2:trimmed", "secret"),
-            ("password_file:4", "plain_pw"),
-        ]
-    );
+    for (resolved, expected) in [
+        (
+            manual_only.clone(),
+            vec![("manual", " secret "), ("manual:trimmed", "secret")],
+        ),
+        (
+            resolve_password_candidates(None, Some(" secret "), None, None, None),
+            vec![("filename", " secret "), ("filename:trimmed", "secret")],
+        ),
+        (
+            resolve_password_candidates(None, None, Some(" secret "), None, None),
+            vec![("nzb_meta", " secret "), ("nzb_meta:trimmed", "secret")],
+        ),
+        (
+            resolve_password_candidates(None, None, None, Some(" secret "), None),
+            vec![
+                ("indexer_header", " secret "),
+                ("indexer_header:trimmed", "secret"),
+            ],
+        ),
+        (
+            resolve_password_candidates(None, None, None, None, Some(&pw_file)),
+            vec![
+                ("password_file:2", " secret "),
+                ("password_file:2:trimmed", "secret"),
+                ("password_file:4", "plain_pw"),
+            ],
+        ),
+        (
+            resolve_password_candidates(
+                Some(" m_pw "),
+                Some(" f_pw "),
+                Some(" n_pw "),
+                Some(" i_pw "),
+                Some(&pw_file),
+            ),
+            vec![
+                ("manual", " m_pw "),
+                ("manual:trimmed", "m_pw"),
+                ("filename", " f_pw "),
+                ("filename:trimmed", "f_pw"),
+                ("nzb_meta", " n_pw "),
+                ("nzb_meta:trimmed", "n_pw"),
+                ("indexer_header", " i_pw "),
+                ("indexer_header:trimmed", "i_pw"),
+                ("password_file:2", " secret "),
+                ("password_file:2:trimmed", "secret"),
+                ("password_file:4", "plain_pw"),
+            ],
+        ),
+    ] {
+        assert_eq!(as_pairs(&resolved), expected);
+    }
 
     // 2. `extract_nzb_meta_password` and `parse_nzb` both preserve leading/trailing spaces
     //    inside `<meta type="password">`, ignore blank/empty tags, and stop at `</head>` / `<file>`.
@@ -1132,69 +1049,39 @@ fn test_resolve_password_candidates_preserves_whitespace_and_nzb_meta_extract() 
 
     // 3. End-to-end encrypted 7z extraction with a truly space-padded password AND trimmed fallback.
     let payload = b"space-padded-password-7z-payload";
-    let padded_vols = create_7z_volumes(
-        &[("padded.txt", payload.as_slice())],
-        &dir.path().join("padded_7z"),
-        "padded",
-        0,
-        Some(" secret "),
-        true,
-    )
-    .unwrap();
-    let out_padded = dir.path().join("out_padded");
-    match extract_archive_set_with_options(
-        &padded_vols[0],
-        &padded_vols,
-        &out_padded,
-        ExtractOptions {
-            flat: false,
-            keep_broken: false,
-        },
-        &manual_only,
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Success(rep) => {
-            assert_eq!(rep.used_password_source.as_deref(), Some("manual"));
-            assert_eq!(
-                std::fs::read(out_padded.join("padded.txt")).unwrap(),
-                payload
-            );
+    for (tag, archive_pw, expected_src) in [
+        ("padded", " secret ", "manual"),
+        ("trimmed", "secret", "manual:trimmed"),
+    ] {
+        let inner = format!("{tag}.txt");
+        let vols = create_7z_volumes(
+            &[(&inner, payload.as_slice())],
+            &dir.path().join(format!("{tag}_7z")),
+            tag,
+            0,
+            Some(archive_pw),
+            true,
+        )
+        .unwrap();
+        let out_dir = dir.path().join(format!("out_{tag}"));
+        match extract_archive_set_with_options(
+            &vols[0],
+            &vols,
+            &out_dir,
+            ExtractOptions {
+                flat: false,
+                keep_broken: false,
+            },
+            &manual_only,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::Success(rep) => {
+                assert_eq!(rep.used_password_source.as_deref(), Some(expected_src));
+                assert_eq!(std::fs::read(out_dir.join(&inner)).unwrap(), payload);
+            }
+            other => panic!("expected Success for {tag} password, got {other:?}"),
         }
-        other => panic!("expected Success with space-padded password, got {other:?}"),
-    }
-
-    let trimmed_vols = create_7z_volumes(
-        &[("trimmed.txt", payload.as_slice())],
-        &dir.path().join("trimmed_7z"),
-        "trimmed",
-        0,
-        Some("secret"),
-        true,
-    )
-    .unwrap();
-    let out_trimmed = dir.path().join("out_trimmed");
-    match extract_archive_set_with_options(
-        &trimmed_vols[0],
-        &trimmed_vols,
-        &out_trimmed,
-        ExtractOptions {
-            flat: false,
-            keep_broken: false,
-        },
-        &manual_only,
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Success(rep) => {
-            assert_eq!(rep.used_password_source.as_deref(), Some("manual:trimmed"));
-            assert_eq!(
-                std::fs::read(out_trimmed.join("trimmed.txt")).unwrap(),
-                payload
-            );
-        }
-        other => panic!("expected Success via trimmed fallback password, got {other:?}"),
     }
 }

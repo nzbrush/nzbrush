@@ -125,6 +125,16 @@ fn make_synthetic_rar5(payload_len: usize, seed: u8) -> Vec<u8> {
     )
 }
 
+fn assert_rr_unrepairable_untouched(
+    repair_fn: fn(&std::path::Path, Option<&AtomicBool>) -> crate::error::Result<usize>,
+    archive_path: &std::path::Path,
+    damaged: &[u8],
+) {
+    fs::write(archive_path, damaged).unwrap();
+    assert_eq!(repair_fn(archive_path, None).unwrap(), 0);
+    assert_eq!(fs::read(archive_path).unwrap(), damaged);
+}
+
 #[test]
 fn test_rar4_bch_syndrome_zero_and_all_erasure_patterns() {
     let gf = gf256();
@@ -268,20 +278,14 @@ fn test_rar4_recovery_record_repairs_contiguous_burst_and_rejects_unrepairable()
     unrepairable[2 * 512 + 10] ^= 0x33;
     unrepairable[10 * 512 + 20] ^= 0x44;
     unrepairable[3 * 512 + 5] ^= 0x55;
-    fs::write(&archive_path, &unrepairable).unwrap();
-
-    let repaired_unrep = repair_rar4_recovery_record(&archive_path, None).unwrap();
-    assert_eq!(repaired_unrep, 0);
-    assert_eq!(fs::read(&archive_path).unwrap(), unrepairable);
+    assert_rr_unrepairable_untouched(repair_rar4_recovery_record, &archive_path, &unrepairable);
 
     // Also verify HEAD_ENDARC corruption prevents atomic commit when archive remains corrupt.
     let mut endarc_bad = intact_with_rr.clone();
     endarc_bad[512 + 7] ^= 0xAA; // repairable data sector
     let elen = endarc_bad.len();
     endarc_bad[elen - 10] ^= 0xFF; // corrupt HEAD_ENDARC (outside protected range!)
-    fs::write(&archive_path, &endarc_bad).unwrap();
-    assert_eq!(repair_rar4_recovery_record(&archive_path, None).unwrap(), 0);
-    assert_eq!(fs::read(&archive_path).unwrap(), endarc_bad);
+    assert_rr_unrepairable_untouched(repair_rar4_recovery_record, &archive_path, &endarc_bad);
 
     // Also test legacy 0x78 PROTECT_HEAD format.
     let legacy_path = tmp.path().join("legacy78.rar");
@@ -404,9 +408,7 @@ fn test_rar5_recovery_record_gf256_repairs_multiple_damaged_sectors() {
     for &s in &[1usize, 2, 4, 6, 8] {
         too_many[s * 4096 + 33] ^= 0xEE;
     }
-    fs::write(&archive_path, &too_many).unwrap();
-    assert_eq!(repair_rar5_recovery_record(&archive_path, None).unwrap(), 0);
-    assert_eq!(fs::read(&archive_path).unwrap(), too_many);
+    assert_rr_unrepairable_untouched(repair_rar5_recovery_record, &archive_path, &too_many);
 
     // Also exercise multi-group RS partitioning (> 255 - rec_per_group sectors -> 2 groups).
     let big_path = tmp.path().join("multigroup_v5.rar");
@@ -626,33 +628,31 @@ fn test_malformed_and_oob_rev_headers_rejected_safely() {
     let revs = create_rar4_rev_volumes(&[v1.clone(), v2.clone()], 1).unwrap();
     let valid_rar4_rev = fs::read(&revs[0]).unwrap();
 
-    // Case 1: CVE-2023-40477 style OOB `rev_idx >= rec_count` in RAR4 .rev footer
-    let mut oob_rev = valid_rar4_rev.clone();
-    let flen = oob_rev.len();
-    oob_rev[flen - 5] = 5; // rev_idx = 5 >= rec_count = 1
-    let new_crc = crc32fast::hash(&oob_rev[..flen - 4]);
-    oob_rev[flen - 4..].copy_from_slice(&new_crc.to_le_bytes());
-    let p_oob = tmp.path().join("oob.part01.rev");
-    fs::write(&p_oob, &oob_rev).unwrap();
-    assert!(parse_rar4_rev_volume(&p_oob, None).is_err());
+    // Case 1..3: Malformed RAR4 `.rev` footers / filenames (CVE-2023-40477 OOB `rev_idx >= rec_count`,
+    // `data_count + rec_count > 255` overflow, and legacy RAR 3.0 filename overflow).
+    let flen = valid_rar4_rev.len();
+    let patch_rar4_rev = |data_m1: u8, rec_m1: u8, rev_idx: u8| -> Vec<u8> {
+        let mut b = valid_rar4_rev.clone();
+        b[flen - 7] = data_m1;
+        b[flen - 6] = rec_m1;
+        b[flen - 5] = rev_idx;
+        let crc = crc32fast::hash(&b[..flen - 4]);
+        b[flen - 4..].copy_from_slice(&crc.to_le_bytes());
+        b
+    };
+    let oob_rev = patch_rar4_rev(valid_rar4_rev[flen - 7], valid_rar4_rev[flen - 6], 5);
+    let over_rev = patch_rar4_rev(199, 99, 0);
+    for (fname, bytes) in [
+        ("oob.part01.rev", oob_rev.as_slice()),
+        ("overflow.part01.rev", over_rev.as_slice()),
+        ("legacy_200_100_1.rev", &[0u8; 64][..]),
+    ] {
+        let p = tmp.path().join(fname);
+        fs::write(&p, bytes).unwrap();
+        assert!(parse_rar4_rev_volume(&p, None).is_err(), "{fname} must fail");
+    }
 
-    // Case 2: data_count + rec_count > 255 overflow in RAR4 .rev footer
-    let mut over_rev = valid_rar4_rev.clone();
-    over_rev[flen - 7] = 199; // data_count = 200
-    over_rev[flen - 6] = 99; // rec_count = 100 -> 300 > 255
-    over_rev[flen - 5] = 0;
-    let over_crc = crc32fast::hash(&over_rev[..flen - 4]);
-    over_rev[flen - 4..].copy_from_slice(&over_crc.to_le_bytes());
-    let p_over = tmp.path().join("overflow.part01.rev");
-    fs::write(&p_over, &over_rev).unwrap();
-    assert!(parse_rar4_rev_volume(&p_over, None).is_err());
-
-    // Case 3: Legacy RAR 3.0 filename with OOB rev_1based > rec_count or sum > 255
-    let p_leg_oob = tmp.path().join("legacy_200_100_1.rev");
-    fs::write(&p_leg_oob, vec![0u8; 64]).unwrap();
-    assert!(parse_rar4_rev_volume(&p_leg_oob, None).is_err());
-
-    // Case 4: RAR5 .rev with flipped payload byte -> CRC32 must reject it
+    // Case 4 & 5: RAR5 `.rev` with flipped payload byte & CVE-2026-14191 crafted OOB `rec_num`
     let r5_v1 = tmp.path().join("r5bad.part01.rar");
     let r5_v2 = tmp.path().join("r5bad.part02.rar");
     fs::write(&r5_v1, make_synthetic_rar5(4096, 11)).unwrap();
@@ -661,10 +661,7 @@ fn test_malformed_and_oob_rev_headers_rejected_safely() {
     let mut r5_bytes = fs::read(&r5_revs[0]).unwrap();
     let mid = r5_bytes.len() / 2;
     r5_bytes[mid] ^= 0xFF;
-    fs::write(&r5_revs[0], &r5_bytes).unwrap();
-    assert!(parse_rar5_rev_volume(&r5_revs[0], None).is_err());
 
-    // Case 5: CVE-2026-14191 crafted RAR5 `Rar!\x1aRev` with OOB rec_num < data_count and overflow
     let mut hbody = Vec::new();
     hbody.push(1u8); // version
     hbody.extend_from_slice(&40000u16.to_le_bytes()); // data_count
@@ -681,9 +678,14 @@ fn test_malformed_and_oob_rev_headers_rejected_safely() {
     crafted_r5.extend_from_slice(&bcrc.to_le_bytes());
     crafted_r5.extend_from_slice(&hsz.to_le_bytes());
     crafted_r5.extend_from_slice(&hbody);
-    let p_crafted_r5 = tmp.path().join("crafted5.part01.rev");
-    fs::write(&p_crafted_r5, &crafted_r5).unwrap();
-    assert!(parse_rar5_rev_volume(&p_crafted_r5, None).is_err());
+
+    for (path, bytes) in [
+        (r5_revs[0].clone(), r5_bytes.as_slice()),
+        (tmp.path().join("crafted5.part01.rev"), crafted_r5.as_slice()),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(parse_rar5_rev_volume(&path, None).is_err());
+    }
 
     // Case 6: Crafted RAR4 Protect+ header with overflowing total_blocks / rec_sectors
     let p_bad_rr = tmp.path().join("bad_rr.rar");
@@ -721,29 +723,22 @@ fn test_rar_recovery_respects_cancellation_and_gf65536_inversion_cancel() {
     append_rar4_recovery_record(&archive_path, 4).unwrap();
 
     let cancel = AtomicBool::new(true);
-
-    let err1 = repair_rar4_recovery_record(&archive_path, Some(&cancel)).unwrap_err();
-    assert!(matches!(err1, NzbError::Cancelled));
-
-    let err2 = repair_rar5_recovery_record(&archive_path, Some(&cancel)).unwrap_err();
-    assert!(matches!(err2, NzbError::Cancelled));
-
-    let err3 = repair_rar_rev_volumes(tmp.path(), &[], Some(&cancel)).unwrap_err();
-    assert!(matches!(err3, NzbError::Cancelled));
-
-    let err4 = attempt_rar_recovery(
-        tmp.path(),
-        std::slice::from_ref(&archive_path),
-        Some(&cancel),
-    )
-    .unwrap_err();
-    assert!(matches!(err4, NzbError::Cancelled));
-
-    // Direct cancellation test during GF(2^16) Cauchy matrix inversion
     let rev_indices: Vec<usize> = (0..64).collect();
     let rows = build_cauchy_rows_gf65536(64, 64, &rev_indices, None).unwrap();
-    let inv_err = invert_matrix_gf65536(rows, Some(&cancel)).unwrap_err();
-    assert!(matches!(inv_err, NzbError::Cancelled));
+    for err in [
+        repair_rar4_recovery_record(&archive_path, Some(&cancel)).unwrap_err(),
+        repair_rar5_recovery_record(&archive_path, Some(&cancel)).unwrap_err(),
+        repair_rar_rev_volumes(tmp.path(), &[], Some(&cancel)).unwrap_err(),
+        attempt_rar_recovery(
+            tmp.path(),
+            std::slice::from_ref(&archive_path),
+            Some(&cancel),
+        )
+        .unwrap_err(),
+        invert_matrix_gf65536(rows, Some(&cancel)).unwrap_err(),
+    ] {
+        assert!(matches!(err, NzbError::Cancelled));
+    }
 
     // Verify bounded stripe size stays within memory budget for large rev counts
     assert_eq!(bounded_rev_stripe_size(1), 256 * 1024);
@@ -1093,9 +1088,7 @@ fn test_rar5_rb_single_stripe_burst_header_and_mixed_damage() {
     for s in 0..7usize {
         unrep[s * sector_size + 5] ^= 0x99;
     }
-    fs::write(&archive_path, &unrep).unwrap();
-    assert_eq!(repair_rar5_recovery_record(&archive_path, None).unwrap(), 0);
-    assert_eq!(fs::read(&archive_path).unwrap(), unrep);
+    assert_rr_unrepairable_untouched(repair_rar5_recovery_record, &archive_path, &unrep);
 
     // Case 4: Unrepairable mixed damage (4 damaged data sectors + 3 corrupted {RB} blocks ->
     // only 3 intact {RB} blocks < 4 needed): must leave file byte-identical.
@@ -1106,9 +1099,7 @@ fn test_rar5_rb_single_stripe_burst_header_and_mixed_damage() {
     for blk in &layout[0..3] {
         mixed_unrep[rb_payload_off + blk.rel_off + 25] ^= 0xFF;
     }
-    fs::write(&archive_path, &mixed_unrep).unwrap();
-    assert_eq!(repair_rar5_recovery_record(&archive_path, None).unwrap(), 0);
-    assert_eq!(fs::read(&archive_path).unwrap(), mixed_unrep);
+    assert_rr_unrepairable_untouched(repair_rar5_recovery_record, &archive_path, &mixed_unrep);
 }
 
 #[test]
@@ -1182,9 +1173,7 @@ fn test_rar5_rb_multi_stripe_repair_and_short_final_sector() {
             missing_stripe[rb_off_a + blk.rel_off + 16] ^= 0xFF;
         }
     }
-    fs::write(&path_a, &missing_stripe).unwrap();
-    assert_eq!(repair_rar5_recovery_record(&path_a, None).unwrap(), 0);
-    assert_eq!(fs::read(&path_a).unwrap(), missing_stripe);
+    assert_rr_unrepairable_untouched(repair_rar5_recovery_record, &path_a, &missing_stripe);
 
     // Case B: Final sector ends BEFORE `slice_offset = 65536`, so in stripe 1 the final sector has
     // `off >= protected_size` (0 actual bytes, hash == 0u64).
@@ -1311,27 +1300,55 @@ fn test_rar5_rb_real_rar_cli_interop() {
         out
     };
 
-    // ------------------------------------------------------------------------
+    let run_rar_create =
+        |extra_args: &[&str], arc_path: &std::path::Path, src_file: &std::path::Path| {
+            let status = Command::new(&rar_bin)
+                .args(["a", "-ep", "-idq", "-ma5"])
+                .args(extra_args)
+                .arg(arc_path)
+                .arg(src_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "rar a {extra_args:?} failed");
+        };
+    let assert_unrar_test = |extra_args: &[&str], arc_path: &std::path::Path| {
+        let status = Command::new(&unrar_bin)
+            .args(["t", "-idq"])
+            .args(extra_args)
+            .arg(arc_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "unrar t {extra_args:?} failed on {arc_path:?}");
+    };
+    let assert_extracts_file = |vols: &[std::path::PathBuf],
+                                out_name: &str,
+                                pws: &[crate::archive::PasswordCandidate],
+                                expected_name: &str,
+                                expected_bytes: &[u8]| {
+        let extract_dir = tmp.path().join(out_name);
+        let outcome =
+            crate::archive::extract_archive_set(&vols[0], vols, &extract_dir, false, pws).unwrap();
+        assert!(
+            matches!(outcome, crate::archive::ExtractOutcome::Success(_)),
+            "{out_name}: expected clean extraction, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read(extract_dir.join(expected_name)).unwrap(),
+            expected_bytes
+        );
+    };
+
     // 1. Real 64 KiB `-ma5 -m3 -rr10%`: 2048B burst at offset 0 + mid-archive burst
-    // ------------------------------------------------------------------------
     {
         let payload = make_payload(64 * 1024, 0xCAFE_BABE_1234_5678);
         let src_file = tmp.path().join("payload64k.bin");
         let arc_path = tmp.path().join("real64k.rar");
         fs::write(&src_file, &payload).unwrap();
-
-        let status = Command::new(&rar_bin)
-            .args(["a", "-ep", "-idq", "-ma5", "-m3", "-rr10%"])
-            .arg(&arc_path)
-            .arg(&src_file)
-            .status()
-            .unwrap();
-        assert!(status.success(), "rar a -ma5 -m3 -rr10% failed");
+        run_rar_create(&["-m3", "-rr10%"], &arc_path, &src_file);
 
         let orig = fs::read(&arc_path).unwrap();
         assert_eq!(repair_rar5_recovery_record(&arc_path, None).unwrap(), 0);
 
-        // Corrupt 2048-byte burst at offset 0 (destroying signature + headers) + 1024-byte burst mid-archive.
         let mut damaged = orig.clone();
         for b in &mut damaged[0..2048] {
             *b ^= 0xA5;
@@ -1342,54 +1359,25 @@ fn test_rar5_rb_real_rar_cli_interop() {
         fs::write(&arc_path, &damaged).unwrap();
 
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
-        assert!(
-            repaired >= 4,
-            "expected >= 4 repaired sectors, got {repaired}"
-        );
+        assert!(repaired >= 4, "expected >= 4 repaired sectors, got {repaired}");
         assert_eq!(fs::read(&arc_path).unwrap(), orig);
-
-        let unrar_status = Command::new(&unrar_bin)
-            .args(["t", "-idq"])
-            .arg(&arc_path)
-            .status()
-            .unwrap();
-        assert!(unrar_status.success(), "unrar t failed after {{RB}} repair");
-
-        let extract_dir = tmp.path().join("extract_64k");
-        let outcome = crate::archive::extract_archive_set(
-            &arc_path,
+        assert_unrar_test(&[], &arc_path);
+        assert_extracts_file(
             std::slice::from_ref(&arc_path),
-            &extract_dir,
-            false,
+            "extract_64k",
             &[],
-        )
-        .unwrap();
-        assert!(
-            matches!(outcome, crate::archive::ExtractOutcome::Success(_)),
-            "expected clean extraction, got {outcome:?}"
-        );
-        assert_eq!(
-            fs::read(extract_dir.join("payload64k.bin")).unwrap(),
-            payload
+            "payload64k.bin",
+            &payload,
         );
     }
 
-    // ------------------------------------------------------------------------
     // 2. Real 14 MiB `-ma5 -m0 -rr5%` (multi-stripe: sector_size > 65536, 2 stripes!)
-    // ------------------------------------------------------------------------
     {
         let payload = make_payload(14 * 1024 * 1024, 0x0123_4567_89AB_CDEF);
         let src_file = tmp.path().join("payload14m.bin");
         let arc_path = tmp.path().join("real14m.rar");
         fs::write(&src_file, &payload).unwrap();
-
-        let status = Command::new(&rar_bin)
-            .args(["a", "-ep", "-idq", "-ma5", "-m0", "-rr5%"])
-            .arg(&arc_path)
-            .arg(&src_file)
-            .status()
-            .unwrap();
-        assert!(status.success(), "rar a -ma5 -m0 -rr5% failed");
+        run_rar_create(&["-m0", "-rr5%"], &arc_path, &src_file);
 
         let orig = fs::read(&arc_path).unwrap();
         let (sector_size, protected_size) = {
@@ -1407,8 +1395,6 @@ fn test_rar5_rb_real_rar_cli_interop() {
             (rec.sector_size as usize, rec.protected_size as usize)
         };
 
-        // Corrupt bytes spanning BOTH stripes: offset 0 (stripe 0), across the 65536 boundary in
-        // sector 1 (both stripes), and inside stripe 1 of sector 50, plus the final protected byte.
         let mut damaged = orig.clone();
         for b in &mut damaged[0..1024] {
             *b ^= 0xFF;
@@ -1422,44 +1408,22 @@ fn test_rar5_rb_real_rar_cli_interop() {
         fs::write(&arc_path, &damaged).unwrap();
 
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
-        assert!(
-            repaired >= 4,
-            "expected repairs across both stripes, got {repaired}"
-        );
+        assert!(repaired >= 4, "expected repairs across both stripes, got {repaired}");
         assert_eq!(fs::read(&arc_path).unwrap(), orig);
-
-        let unrar_status = Command::new(&unrar_bin)
-            .args(["t", "-idq"])
-            .arg(&arc_path)
-            .status()
-            .unwrap();
-        assert!(
-            unrar_status.success(),
-            "unrar t failed on repaired 14 MiB multi-stripe archive"
-        );
+        assert_unrar_test(&[], &arc_path);
     }
 
-    // ------------------------------------------------------------------------
     // 3. Real 64 KiB `-ma5 -hpSecret123 -rr10%`: 1024B burst at offset 0
-    // ------------------------------------------------------------------------
     {
         let payload = make_payload(64 * 1024, 0xDEAD_BEEF_F00D_FACE);
         let src_file = tmp.path().join("secret64k.bin");
         let arc_path = tmp.path().join("real_hp.rar");
         fs::write(&src_file, &payload).unwrap();
-
-        let status = Command::new(&rar_bin)
-            .args(["a", "-ep", "-idq", "-ma5", "-hpSecret123", "-rr10%"])
-            .arg(&arc_path)
-            .arg(&src_file)
-            .status()
-            .unwrap();
-        assert!(status.success(), "rar a -ma5 -hpSecret123 -rr10% failed");
+        run_rar_create(&["-hpSecret123", "-rr10%"], &arc_path, &src_file);
 
         let orig = fs::read(&arc_path).unwrap();
         assert!(verify_rar5_archive_structure(&arc_path, None).unwrap());
 
-        // Corrupt 1024-byte contiguous burst at offset 0 (destroying signature + HEAD_CRYPT).
         let mut damaged = orig.clone();
         for b in &mut damaged[0..1024] {
             *b ^= 0xEE;
@@ -1469,57 +1433,29 @@ fn test_rar5_rb_real_rar_cli_interop() {
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
         assert!(repaired >= 1, "expected repaired sectors on -hp archive");
         assert_eq!(fs::read(&arc_path).unwrap(), orig);
+        assert_unrar_test(&["-pSecret123"], &arc_path);
 
-        let unrar_status = Command::new(&unrar_bin)
-            .args(["t", "-idq", "-pSecret123"])
-            .arg(&arc_path)
-            .status()
-            .unwrap();
-        assert!(
-            unrar_status.success(),
-            "unrar t -pSecret123 failed after -hp {{RB}} repair"
-        );
-
-        let extract_dir = tmp.path().join("extract_hp");
         let passwords = vec![crate::archive::PasswordCandidate {
             source: "manual".to_string(),
             value: "Secret123".to_string(),
         }];
-        let outcome = crate::archive::extract_archive_set(
-            &arc_path,
+        assert_extracts_file(
             std::slice::from_ref(&arc_path),
-            &extract_dir,
-            false,
+            "extract_hp",
             &passwords,
-        )
-        .unwrap();
-        assert!(
-            matches!(outcome, crate::archive::ExtractOutcome::Success(_)),
-            "expected clean -hp extraction, got {outcome:?}"
-        );
-        assert_eq!(
-            fs::read(extract_dir.join("secret64k.bin")).unwrap(),
-            payload
+            "secret64k.bin",
+            &payload,
         );
     }
 
-    // ------------------------------------------------------------------------
     // 4. Real 64 KiB `-ma5 -m3 -rr10%`: simultaneous data + `{RB}` + `HEAD_SERVICE "RR"` header
     //    corruption -> repaired prefix passes BOTH `unrar t` AND `extract_archive_set`!
-    // ------------------------------------------------------------------------
     {
         let payload = make_payload(64 * 1024, 0x1122_3344_5566_7788);
         let src_file = tmp.path().join("mixed_real.bin");
         let arc_path = tmp.path().join("real_mixed_rr_hdr.rar");
         fs::write(&src_file, &payload).unwrap();
-
-        let status = Command::new(&rar_bin)
-            .args(["a", "-ep", "-idq", "-ma5", "-m3", "-rr10%"])
-            .arg(&arc_path)
-            .arg(&src_file)
-            .status()
-            .unwrap();
-        assert!(status.success(), "rar a failed for mixed RR header test");
+        run_rar_create(&["-m3", "-rr10%"], &arc_path, &src_file);
 
         let orig = fs::read(&arc_path).unwrap();
         let rb_pos = orig
@@ -1527,8 +1463,6 @@ fn test_rar5_rb_real_rar_cli_interop() {
             .position(|w| w == RAR5_RB_MAGIC)
             .expect("must locate {RB} in real rar5 archive");
         let mut damaged = orig.clone();
-        // Corrupt data at offset 0 (signature) + mid-archive, corrupt HEAD_SERVICE "RR" header
-        // right before the first `{RB}` block, and corrupt the first `{RB}` block itself.
         for b in &mut damaged[0..512] {
             *b ^= 0xAA;
         }
@@ -1539,39 +1473,17 @@ fn test_rar5_rb_real_rar_cli_interop() {
 
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
         assert!(repaired >= 2);
-
-        let unrar_status = Command::new(&unrar_bin)
-            .args(["t", "-idq"])
-            .arg(&arc_path)
-            .status()
-            .unwrap();
-        assert!(
-            unrar_status.success(),
-            "unrar t failed after mixed data+RR-header+{{RB}} repair"
-        );
-
-        let extract_dir = tmp.path().join("extract_mixed_real");
-        let outcome = crate::archive::extract_archive_set(
-            &arc_path,
+        assert_unrar_test(&[], &arc_path);
+        assert_extracts_file(
             std::slice::from_ref(&arc_path),
-            &extract_dir,
-            false,
+            "extract_mixed_real",
             &[],
-        )
-        .unwrap();
-        assert!(
-            matches!(outcome, crate::archive::ExtractOutcome::Success(_)),
-            "expected clean extraction after mixed RR header repair, got {outcome:?}"
-        );
-        assert_eq!(
-            fs::read(extract_dir.join("mixed_real.bin")).unwrap(),
-            payload
+            "mixed_real.bin",
+            &payload,
         );
     }
 
-    // ------------------------------------------------------------------------
     // 5. Real multi-volume `-ma5 -m0 -v50k -rr10%`: corrupt volume 1 + volume 2
-    // ------------------------------------------------------------------------
     {
         let mv_dir = tmp.path().join("mv_test");
         fs::create_dir_all(&mv_dir).unwrap();
@@ -1579,14 +1491,7 @@ fn test_rar5_rb_real_rar_cli_interop() {
         let src_file = mv_dir.join("mv_data.bin");
         let arc_base = mv_dir.join("mvset.rar");
         fs::write(&src_file, &payload).unwrap();
-
-        let status = Command::new(&rar_bin)
-            .args(["a", "-ep", "-idq", "-ma5", "-m0", "-v50k", "-rr10%"])
-            .arg(&arc_base)
-            .arg(&src_file)
-            .status()
-            .unwrap();
-        assert!(status.success(), "rar a -v50k -rr10% failed");
+        run_rar_create(&["-m0", "-v50k", "-rr10%"], &arc_base, &src_file);
 
         let mut vols: Vec<std::path::PathBuf> = fs::read_dir(&mv_dir)
             .unwrap()
@@ -1616,15 +1521,7 @@ fn test_rar5_rb_real_rar_cli_interop() {
         assert_eq!(report.repaired_volumes.len(), 2);
         assert_eq!(fs::read(&vols[0]).unwrap(), orig_v0);
         assert_eq!(fs::read(&vols[1]).unwrap(), orig_v1);
-
-        let extract_dir = tmp.path().join("extract_mv");
-        let outcome =
-            crate::archive::extract_archive_set(&vols[0], &vols, &extract_dir, false, &[]).unwrap();
-        assert!(
-            matches!(outcome, crate::archive::ExtractOutcome::Success(_)),
-            "expected clean multi-volume extraction, got {outcome:?}"
-        );
-        assert_eq!(fs::read(extract_dir.join("mv_data.bin")).unwrap(), payload);
+        assert_extracts_file(&vols, "extract_mv", &[], "mv_data.bin", &payload);
     }
 }
 

@@ -473,16 +473,9 @@ fn assert_multifile_legacy_rar4_shape(
 
         let pws: Vec<PasswordCandidate> = match mode {
             LegacyMultiMode::Plain => Vec::new(),
-            LegacyMultiMode::FileEncrypted(pw) | LegacyMultiMode::HeaderEncrypted(pw) => vec![
-                PasswordCandidate {
-                    source: "password_file:1".into(),
-                    value: "wrong_pw_first".into(),
-                },
-                PasswordCandidate {
-                    source: "nzb_meta".into(),
-                    value: pw.to_string(),
-                },
-            ],
+            LegacyMultiMode::FileEncrypted(pw) | LegacyMultiMode::HeaderEncrypted(pw) => {
+                pw_cands(&[("password_file:1", "wrong_pw_first"), ("nzb_meta", pw)])
+            }
         };
 
         let out_dir = dir.join(format!("out_{label}"));
@@ -579,17 +572,30 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
 
     // 3. Edge case: span1 with >6 pure middles (7) is skipped cleanly without hang while span2
     //    with 2 pure middles in the same archive is still CRC-reordered.
+    // 4. Edge case: compressed file1 (-m3, method 0x33) with 2 middles is skipped cleanly while
+    //    stored file2 (-m0, method 0x30) with 2 reverse-named middles in the same archive is resolved.
+    let assert_tail_span_reordered = |work_name: &str,
+                                      files: &[(&str, &[u8], u8)],
+                                      names: &[&str],
+                                      plan: &[&[(usize, Option<usize>)]],
+                                      tail_range: std::ops::Range<usize>| {
+        let work = dir.path().join(work_name);
+        let vols =
+            build_multifile_legacy_rar4_volumes(files, names, plan, &work, LegacyMultiMode::Plain);
+        let mut shuffled = vols.clone();
+        shuffled.sort();
+        let discovered =
+            discover_rar_volumes_with_passwords(&vols[0], &shuffled, &[], None).unwrap();
+        assert_eq!(
+            &discovered[tail_range.clone()],
+            &vols[tail_range],
+            "{work_name}: trailing stored span must still be CRC-reordered"
+        );
+    };
+
     let file_gt6: Vec<u8> = (0..25_000usize)
         .map(|i| ((i.wrapping_mul(83) ^ (i >> 4) ^ 0x66) & 0xFF) as u8)
         .collect();
-    let gt6_files: [(&str, &[u8], u8); 2] = [
-        ("over_cap.bin", &file_gt6, 0x30),
-        ("resolvable.bin", &file_b, 0x30),
-    ];
-    let gt6_names = [
-        "mmm_v01", "v_m7", "v_m6", "v_m5", "v_m4", "v_m3", "v_m2", "v_m1", "kkk_v09", "yyy_v10",
-        "ccc_v11", "aaa_v12",
-    ];
     let gt6_plan: [&[(usize, Option<usize>)]; 12] = [
         &[(0, Some(2_700))],
         &[(0, Some(2_700))],
@@ -604,36 +610,20 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
         &[(1, Some(2_507))],
         &[(1, None)],
     ];
-    let gt6_work = dir.path().join("work_gt6_then_mid2");
-    let gt6_vols = build_multifile_legacy_rar4_volumes(
-        &gt6_files,
-        &gt6_names,
+    assert_tail_span_reordered(
+        "work_gt6_then_mid2",
+        &[("over_cap.bin", &file_gt6, 0x30), ("resolvable.bin", &file_b, 0x30)],
+        &[
+            "mmm_v01", "v_m7", "v_m6", "v_m5", "v_m4", "v_m3", "v_m2", "v_m1", "kkk_v09",
+            "yyy_v10", "ccc_v11", "aaa_v12",
+        ],
         &gt6_plan,
-        &gt6_work,
-        LegacyMultiMode::Plain,
-    );
-    let mut gt6_shuffled = gt6_vols.clone();
-    gt6_shuffled.sort();
-    let gt6_discovered =
-        discover_rar_volumes_with_passwords(&gt6_vols[0], &gt6_shuffled, &[], None).unwrap();
-    assert_eq!(
-        &gt6_discovered[8..12],
-        &gt6_vols[8..12],
-        "2-middle span following a 7-middle over-cap span must still be CRC-reordered"
+        8..12,
     );
 
-    // 4. Edge case: compressed file1 (-m3, method 0x33) with 2 middles is skipped cleanly while
-    //    stored file2 (-m0, method 0x30) with 2 reverse-named middles in the same archive is resolved.
     let file_comp: Vec<u8> = (0..12_000usize)
         .map(|i| ((i / 7).wrapping_mul(19) ^ (i % 13)) as u8)
         .collect();
-    let mixed_files: [(&str, &[u8], u8); 2] = [
-        ("compressed.bin", &file_comp, 0x33),
-        ("stored.bin", &file_b, 0x30),
-    ];
-    let mixed_names = [
-        "mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "yyy_v5", "ccc_v6", "aaa_v7",
-    ];
     let mixed_plan: [&[(usize, Option<usize>)]; 7] = [
         &[(0, Some(800))],
         &[(0, Some(800))],
@@ -643,22 +633,14 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
         &[(1, Some(2_507))],
         &[(1, None)],
     ];
-    let mixed_work = dir.path().join("work_mixed_comp_then_stored");
-    let mixed_vols = build_multifile_legacy_rar4_volumes(
-        &mixed_files,
-        &mixed_names,
+    assert_tail_span_reordered(
+        "work_mixed_comp_then_stored",
+        &[("compressed.bin", &file_comp, 0x33), ("stored.bin", &file_b, 0x30)],
+        &[
+            "mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "yyy_v5", "ccc_v6", "aaa_v7",
+        ],
         &mixed_plan,
-        &mixed_work,
-        LegacyMultiMode::Plain,
-    );
-    let mut mixed_shuffled = mixed_vols.clone();
-    mixed_shuffled.sort();
-    let mixed_discovered =
-        discover_rar_volumes_with_passwords(&mixed_vols[0], &mixed_shuffled, &[], None).unwrap();
-    assert_eq!(
-        &mixed_discovered[3..7],
-        &mixed_vols[3..7],
-        "stored span following a compressed span must still be CRC-reordered"
+        3..7,
     );
 }
 
@@ -708,55 +690,97 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_eq6_cap() {
 
 #[test]
 fn test_strip_dedup_numeric_suffix_patterns_and_rejections() {
-    assert_eq!(
-        strip_dedup_numeric_suffix("nr.part1.1.rar"),
-        Some(("nr.part1.rar".to_string(), 1))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("nr.part2.2.rar"),
-        Some(("nr.part2.rar".to_string(), 2))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("nr.part01.10.rar"),
-        Some(("nr.part01.rar".to_string(), 10))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("foo.1.rar"),
-        Some(("foo.rar".to_string(), 1))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("foo.1.r00"),
-        Some(("foo.r00".to_string(), 1))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("foo.2.s05"),
-        Some(("foo.s05".to_string(), 2))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("obf_hash.1.bin"),
-        Some(("obf_hash.bin".to_string(), 1))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix("obf_noext.1"),
-        Some(("obf_noext".to_string(), 1))
-    );
-    assert_eq!(
-        strip_dedup_numeric_suffix(".hidden.1"),
-        Some((".hidden".to_string(), 1))
-    );
+    for (input, base, idx) in [
+        ("nr.part1.1.rar", "nr.part1.rar", 1),
+        ("nr.part2.2.rar", "nr.part2.rar", 2),
+        ("nr.part01.10.rar", "nr.part01.rar", 10),
+        ("foo.1.rar", "foo.rar", 1),
+        ("foo.1.r00", "foo.r00", 1),
+        ("foo.2.s05", "foo.s05", 2),
+        ("obf_hash.1.bin", "obf_hash.bin", 1),
+        ("obf_noext.1", "obf_noext", 1),
+        (".hidden.1", ".hidden", 1),
+    ] {
+        assert_eq!(
+            strip_dedup_numeric_suffix(input),
+            Some((base.to_string(), idx)),
+            "expected dedup strip for {input}"
+        );
+    }
 
     // Leading-zero tokens and ordinary RAR / 7z split names must NEVER be stripped.
-    assert_eq!(strip_dedup_numeric_suffix("nr.part1.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("nr.part01.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.r00"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.001.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.01.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.0.rar"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.7z.001"), None);
-    assert_eq!(strip_dedup_numeric_suffix("foo.001"), None);
-    assert_eq!(strip_dedup_numeric_suffix(".hidden"), None);
-    assert_eq!(strip_dedup_numeric_suffix("plain"), None);
+    for rejected in [
+        "nr.part1.rar",
+        "nr.part01.rar",
+        "foo.rar",
+        "foo.r00",
+        "foo.001.rar",
+        "foo.01.rar",
+        "foo.0.rar",
+        "foo.7z.001",
+        "foo.001",
+        ".hidden",
+        "plain",
+    ] {
+        assert_eq!(
+            strip_dedup_numeric_suffix(rejected),
+            None,
+            "{rejected} must not strip"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_single_ep_extract_and_sources(
+    label: &str,
+    ep_candidates: &[PathBuf],
+    all: &[PathBuf],
+    expected_ep: &Path,
+    out_dir: &Path,
+    pws: &[PasswordCandidate],
+    keep_broken: bool,
+    expected_payload: &[u8],
+    expected_src_len: usize,
+    must_contain_srcs: &[&Path],
+) -> ExtractReport {
+    let eps = select_rar_entrypoints_with_passwords(ep_candidates, pws, None).unwrap();
+    assert_eq!(eps, vec![expected_ep.to_path_buf()], "{label}: entrypoint mismatch");
+    match extract_archive_set_with_options(
+        expected_ep,
+        all,
+        out_dir,
+        ExtractOptions {
+            flat: false,
+            keep_broken,
+        },
+        pws,
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert_eq!(rep.extracted_files.len(), 1);
+            assert_eq!(
+                std::fs::read(&rep.extracted_files[0]).unwrap(),
+                expected_payload,
+                "{label}: payload mismatch"
+            );
+            assert_eq!(
+                rep.source_volumes.len(),
+                expected_src_len,
+                "{label}: source_volumes count mismatch"
+            );
+            for &src in must_contain_srcs {
+                assert!(
+                    rep.source_volumes.contains(&src.to_path_buf()),
+                    "{label}: source_volumes missing {}",
+                    src.display()
+                );
+            }
+            rep
+        }
+        other => panic!("{label}: expected Success, got {other:?}"),
+    }
 }
 
 #[test]
@@ -848,172 +872,125 @@ fn test_duplicate_rar_d2_damaged_primary_falls_back_to_intact_duplicate() {
         .collect();
     let names: Vec<String> = (1..=4).map(|i| format!("nr.part{i}.rar")).collect();
 
-    // Case A: `nr.part2.rar` has a zeroed missing-segment hole in the middle, `nr.part2.1.rar` is intact.
-    {
-        let work = dir.path().join("d2_mid_hole");
+    #[derive(Clone, Copy)]
+    enum DamageKind {
+        MidHole(usize),
+        Seg0Hole(usize),
+    }
+
+    struct D2Case<'a> {
+        tag: &'a str,
+        dup_slots: &'a [(usize, &'a str)],
+        damages: &'a [(usize, DamageKind)],
+        filter_detected_for_ep: bool,
+        ep_is_first_dup: bool,
+        test_keep_broken_both: bool,
+    }
+
+    // Case A: middle hole in part2; Case B: seg0 hole in part2; Case C: seg0 hole in part1;
+    // Case D: two damaged primary volumes (part1 & part3) rescued simultaneously by `.1` copies.
+    let cases = [
+        D2Case {
+            tag: "d2_mid_hole",
+            dup_slots: &[(1, "nr.part2.1.rar")],
+            damages: &[(1, DamageKind::MidHole(512))],
+            filter_detected_for_ep: false,
+            ep_is_first_dup: false,
+            test_keep_broken_both: true,
+        },
+        D2Case {
+            tag: "d2_seg0_part2",
+            dup_slots: &[(1, "nr.part2.1.rar")],
+            damages: &[(1, DamageKind::Seg0Hole(256))],
+            filter_detected_for_ep: true,
+            ep_is_first_dup: false,
+            test_keep_broken_both: false,
+        },
+        D2Case {
+            tag: "d2_seg0_part1",
+            dup_slots: &[(0, "nr.part1.1.rar")],
+            damages: &[(0, DamageKind::Seg0Hole(256))],
+            filter_detected_for_ep: true,
+            ep_is_first_dup: true,
+            test_keep_broken_both: false,
+        },
+        D2Case {
+            tag: "d2_multi_slot",
+            dup_slots: &[(0, "nr.part1.1.rar"), (2, "nr.part3.1.rar")],
+            damages: &[(0, DamageKind::MidHole(256)), (2, DamageKind::MidHole(256))],
+            filter_detected_for_ep: false,
+            ep_is_first_dup: false,
+            test_keep_broken_both: false,
+        },
+    ];
+
+    for c in cases {
+        let work = dir.path().join(c.tag);
         let vols =
             create_rar5_volumes(&[("payload.bin", &payload)], &work, &names, false, None).unwrap();
-        let dup_p2 = work.join("nr.part2.1.rar");
-        std::fs::copy(&vols[1], &dup_p2).unwrap();
-
-        let mut p2_bytes = std::fs::read(&vols[1]).unwrap();
-        let hole_start = p2_bytes.len() / 2;
-        let hole_end = (hole_start + 512).min(p2_bytes.len());
-        p2_bytes[hole_start..hole_end].fill(0);
-        std::fs::write(&vols[1], &p2_bytes).unwrap();
-
-        let mut all = vols.clone();
-        all.push(dup_p2.clone());
-
-        let eps = select_rar_entrypoints_with_passwords(&all, &[], None).unwrap();
-        assert_eq!(eps, vec![vols[0].clone()]);
-
-        for keep_broken in [false, true] {
-            let out_dir = dir.path().join(format!("out_mid_kb_{keep_broken}"));
-            let outcome = extract_archive_set_with_options(
-                &vols[0],
-                &all,
-                &out_dir,
-                ExtractOptions {
-                    flat: false,
-                    keep_broken,
-                },
-                &[],
-                None,
-            )
-            .unwrap();
-            match outcome {
-                ExtractOutcome::Success(rep) => {
-                    assert_eq!(rep.extracted_files.len(), 1);
-                    assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                    assert!(rep.source_volumes.contains(&vols[1]));
-                    assert!(rep.source_volumes.contains(&dup_p2));
-                    assert_eq!(rep.source_volumes.len(), 5);
+        let mut dups = Vec::with_capacity(c.dup_slots.len());
+        for &(slot, dup_name) in c.dup_slots {
+            let dup = work.join(dup_name);
+            std::fs::copy(&vols[slot], &dup).unwrap();
+            dups.push(dup);
+        }
+        for &(slot, kind) in c.damages {
+            let mut b = std::fs::read(&vols[slot]).unwrap();
+            match kind {
+                DamageKind::MidHole(len) => {
+                    let mid = b.len() / 2;
+                    let end = (mid + len).min(b.len());
+                    b[mid..end].fill(0);
                 }
-                other => panic!(
-                    "d2 middle hole (keep_broken={keep_broken}): expected Success, got {other:?}"
-                ),
+                DamageKind::Seg0Hole(len) => {
+                    b[..len].fill(0);
+                }
             }
-        }
-    }
-
-    // Case B: `nr.part2.rar` has a leading-zero missing-seg0 hole (no RAR magic!), `nr.part2.1.rar` is intact.
-    {
-        let work = dir.path().join("d2_seg0_part2");
-        let vols =
-            create_rar5_volumes(&[("payload.bin", &payload)], &work, &names, false, None).unwrap();
-        let dup_p2 = work.join("nr.part2.1.rar");
-        std::fs::copy(&vols[1], &dup_p2).unwrap();
-
-        let mut p2_bytes = std::fs::read(&vols[1]).unwrap();
-        p2_bytes[..256].fill(0);
-        std::fs::write(&vols[1], &p2_bytes).unwrap();
-        assert_eq!(detect_archive_format(&vols[1]), None);
-
-        let mut all = vols.clone();
-        all.push(dup_p2.clone());
-        let rar_detected: Vec<PathBuf> = all
-            .iter()
-            .filter(|p| {
-                matches!(
-                    detect_archive_format(p),
-                    Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
-                )
-            })
-            .cloned()
-            .collect();
-
-        let eps = select_rar_entrypoints_with_passwords(&rar_detected, &[], None).unwrap();
-        assert_eq!(eps, vec![vols[0].clone()]);
-
-        let out_dir = dir.path().join("out_seg0_part2");
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert!(rep.source_volumes.contains(&vols[1]));
-                assert!(rep.source_volumes.contains(&dup_p2));
-                assert_eq!(rep.source_volumes.len(), 5);
+            std::fs::write(&vols[slot], &b).unwrap();
+            if matches!(kind, DamageKind::Seg0Hole(_)) {
+                assert_eq!(detect_archive_format(&vols[slot]), None);
             }
-            other => panic!("d2 seg0 part2: expected Success, got {other:?}"),
-        }
-    }
-
-    // Case C: `nr.part1.rar` has a leading-zero seg0 hole (no RAR magic!), `nr.part1.1.rar` is intact.
-    {
-        let work = dir.path().join("d2_seg0_part1");
-        let vols =
-            create_rar5_volumes(&[("payload.bin", &payload)], &work, &names, false, None).unwrap();
-        let dup_p1 = work.join("nr.part1.1.rar");
-        std::fs::copy(&vols[0], &dup_p1).unwrap();
-
-        let mut p1_bytes = std::fs::read(&vols[0]).unwrap();
-        p1_bytes[..256].fill(0);
-        std::fs::write(&vols[0], &p1_bytes).unwrap();
-        assert_eq!(detect_archive_format(&vols[0]), None);
-
-        let mut all = vols.clone();
-        all.push(dup_p1.clone());
-        let rar_detected: Vec<PathBuf> = all
-            .iter()
-            .filter(|p| {
-                matches!(
-                    detect_archive_format(p),
-                    Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
-                )
-            })
-            .cloned()
-            .collect();
-
-        let eps = select_rar_entrypoints_with_passwords(&rar_detected, &[], None).unwrap();
-        assert_eq!(eps, vec![dup_p1.clone()]);
-
-        let out_dir = dir.path().join("out_seg0_part1");
-        match extract_archive_set(&dup_p1, &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert!(rep.source_volumes.contains(&vols[0]));
-                assert!(rep.source_volumes.contains(&dup_p1));
-                assert_eq!(rep.source_volumes.len(), 5);
-            }
-            other => panic!("d2 seg0 part1: expected Success, got {other:?}"),
-        }
-    }
-
-    // Case D: TWO damaged primary volumes (`part1` and `part3`) rescued simultaneously by `.1` copies.
-    {
-        let work = dir.path().join("d2_multi_slot");
-        let vols =
-            create_rar5_volumes(&[("payload.bin", &payload)], &work, &names, false, None).unwrap();
-        let dup_p1 = work.join("nr.part1.1.rar");
-        let dup_p3 = work.join("nr.part3.1.rar");
-        std::fs::copy(&vols[0], &dup_p1).unwrap();
-        std::fs::copy(&vols[2], &dup_p3).unwrap();
-
-        for idx in [0usize, 2] {
-            let mut b = std::fs::read(&vols[idx]).unwrap();
-            let mid = b.len() / 2;
-            let end = (mid + 256).min(b.len());
-            b[mid..end].fill(0);
-            std::fs::write(&vols[idx], &b).unwrap();
         }
 
         let mut all = vols.clone();
-        all.push(dup_p1.clone());
-        all.push(dup_p3.clone());
-        assert_eq!(
-            select_rar_entrypoints_with_passwords(&all, &[], None).unwrap(),
-            vec![vols[0].clone()]
-        );
+        all.extend(dups.iter().cloned());
+        let ep_inputs: Vec<PathBuf> = if c.filter_detected_for_ep {
+            all.iter()
+                .filter(|p| {
+                    matches!(
+                        detect_archive_format(p),
+                        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5)
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            all.clone()
+        };
+        let expected_ep = if c.ep_is_first_dup { &dups[0] } else { &vols[0] };
+        let mut required_srcs: Vec<&Path> = dups.iter().map(PathBuf::as_path).collect();
+        for &(slot, _) in c.damages {
+            required_srcs.push(&vols[slot]);
+        }
 
-        let out_dir = dir.path().join("out_multi_slot");
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert_eq!(rep.source_volumes.len(), 6);
-                assert!(rep.source_volumes.contains(&dup_p1));
-                assert!(rep.source_volumes.contains(&dup_p3));
-            }
-            other => panic!("d2 multi-slot: expected Success, got {other:?}"),
+        let kb_modes: &[bool] = if c.test_keep_broken_both {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &kb in kb_modes {
+            assert_single_ep_extract_and_sources(
+                c.tag,
+                &ep_inputs,
+                &all,
+                expected_ep,
+                &dir.path().join(format!("out_{}_{kb}", c.tag)),
+                &[],
+                kb,
+                &payload,
+                4 + dups.len(),
+                &required_srcs,
+            );
         }
     }
 }
@@ -1038,39 +1015,26 @@ fn test_duplicate_rar_d2b_r5_damaged_duplicate_suppressed_and_in_source_volumes(
                 let end = (mid + 512).min(dup_bytes.len());
                 dup_bytes[mid..end].fill(0);
             }
-            "seg0_hole" => {
-                dup_bytes[..256].fill(0);
-            }
-            "all_zero" => {
-                dup_bytes.fill(0);
-            }
+            "seg0_hole" => dup_bytes[..256].fill(0),
+            "all_zero" => dup_bytes.fill(0),
             _ => unreachable!(),
         }
         std::fs::write(&dup_p2, &dup_bytes).unwrap();
 
         let mut all = vols.clone();
         all.push(dup_p2.clone());
-
-        let eps = select_rar_entrypoints_with_passwords(&all, &[], None).unwrap();
-        assert_eq!(
-            eps,
-            vec![vols[0].clone()],
-            "r5/d2b ({mode}): damaged nr.part2.1.rar must not spawn an entrypoint"
+        assert_single_ep_extract_and_sources(
+            mode,
+            &all,
+            &all,
+            &vols[0],
+            &dir.path().join(format!("out_{mode}")),
+            &[],
+            false,
+            &payload,
+            5,
+            &[&dup_p2],
         );
-
-        let out_dir = dir.path().join(format!("out_{mode}"));
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(rep.extracted_files.len(), 1);
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert!(
-                    rep.source_volumes.contains(&dup_p2),
-                    "r5/d2b ({mode}): source_volumes must include damaged duplicate nr.part2.1.rar"
-                );
-                assert_eq!(rep.source_volumes.len(), 5);
-            }
-            other => panic!("r5/d2b ({mode}): expected Success, got {other:?}"),
-        }
     }
 }
 
@@ -1237,23 +1201,19 @@ fn test_duplicate_rar_single_volume_distinct_preserved_and_identical_deduplicate
         std::fs::copy(&a_vol[0], &dup).unwrap();
         let all = vec![a_vol[0].clone(), dup.clone()];
 
-        let eps = select_rar_entrypoints_with_passwords(&all, &[], None).unwrap();
-        assert_eq!(eps, vec![a_vol[0].clone()]);
-
-        let out_dir = dir.path().join("out_identical_single");
-        match extract_archive_set(&a_vol[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(rep.extracted_files.len(), 1);
-                assert_eq!(rep.collision_renames, 0);
-                assert_eq!(
-                    std::fs::read(&rep.extracted_files[0]).unwrap(),
-                    b"exact duplicate payload"
-                );
-                assert!(rep.source_volumes.contains(&a_vol[0]));
-                assert!(rep.source_volumes.contains(&dup));
-            }
-            other => panic!("identical single-volume: expected Success, got {other:?}"),
-        }
+        let rep = assert_single_ep_extract_and_sources(
+            "identical_single",
+            &all,
+            &all,
+            &a_vol[0],
+            &dir.path().join("out_identical_single"),
+            &[],
+            false,
+            b"exact duplicate payload",
+            2,
+            &[&a_vol[0], &dup],
+        );
+        assert_eq!(rep.collision_renames, 0);
 
         // DirectUnpacker must also deduplicate byte-identical single-volume `pack.1.rar`.
         let du_rep =
@@ -1330,21 +1290,18 @@ fn test_duplicate_rar_legacy_obfuscated_and_hp_encrypted_sets() {
         let mut all = vols.clone();
         all.push(dup_rar.clone());
         all.push(dup_r00.clone());
-
-        assert_eq!(
-            select_rar_entrypoints_with_passwords(&all, &[], None).unwrap(),
-            vec![vols[0].clone()]
+        assert_single_ep_extract_and_sources(
+            "dup_legacy",
+            &all,
+            &all,
+            &vols[0],
+            &dir.path().join("out_dup_legacy"),
+            &[],
+            false,
+            &payload,
+            5,
+            &[&dup_rar, &dup_r00],
         );
-        let out_dir = dir.path().join("out_dup_legacy");
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert_eq!(rep.source_volumes.len(), 5);
-                assert!(rep.source_volumes.contains(&dup_rar));
-                assert!(rep.source_volumes.contains(&dup_r00));
-            }
-            other => panic!("dup legacy: expected Success, got {other:?}"),
-        }
     }
 
     // 3. Encrypted `-hp` RAR5 multi-volume set with damaged `enc.part2.rar` + intact `enc.part2.1.rar`.
@@ -1368,25 +1325,18 @@ fn test_duplicate_rar_legacy_obfuscated_and_hp_encrypted_sets() {
 
         let mut all = vols.clone();
         all.push(dup_p2.clone());
-        let pws = vec![PasswordCandidate {
-            source: "manual".into(),
-            value: "s3cr3t".into(),
-        }];
-
-        assert_eq!(
-            select_rar_entrypoints_with_passwords(&all, &pws, None).unwrap(),
-            vec![vols[0].clone()]
+        assert_single_ep_extract_and_sources(
+            "hp_dup",
+            &all,
+            &all,
+            &vols[0],
+            &dir.path().join("out_hp_dup"),
+            &pw_cands(&[("manual", "s3cr3t")]),
+            false,
+            &payload,
+            4,
+            &[&vols[1], &dup_p2],
         );
-        let out_dir = dir.path().join("out_hp_dup");
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &pws).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert_eq!(rep.source_volumes.len(), 4);
-                assert!(rep.source_volumes.contains(&vols[1]));
-                assert!(rep.source_volumes.contains(&dup_p2));
-            }
-            other => panic!("hp dup fallback: expected Success, got {other:?}"),
-        }
     }
 
     // 4. Obfuscated multi-volume set (`aaa111.bin`, `bbb222.bin`, `ccc333.bin`) + duplicate `bbb222.1.bin`.
@@ -1411,18 +1361,17 @@ fn test_duplicate_rar_legacy_obfuscated_and_hp_encrypted_sets() {
             vols[0].clone(),
             vols[1].clone(),
         ];
-        assert_eq!(
-            select_rar_entrypoints_with_passwords(&all, &[], None).unwrap(),
-            vec![vols[0].clone()]
+        assert_single_ep_extract_and_sources(
+            "obf_dup",
+            &all,
+            &all,
+            &vols[0],
+            &dir.path().join("out_obf_dup"),
+            &[],
+            false,
+            &payload,
+            4,
+            &[&dup_mid],
         );
-        let out_dir = dir.path().join("out_obf_dup");
-        match extract_archive_set(&vols[0], &all, &out_dir, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(std::fs::read(&rep.extracted_files[0]).unwrap(), payload);
-                assert_eq!(rep.source_volumes.len(), 4);
-                assert!(rep.source_volumes.contains(&dup_mid));
-            }
-            other => panic!("obf dup: expected Success, got {other:?}"),
-        }
     }
 }

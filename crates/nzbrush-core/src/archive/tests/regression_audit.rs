@@ -211,30 +211,20 @@ fn test_appledouble_split_7z_and_zip_continuations_ignored_in_detect_format() {
 #[test]
 fn test_split_zip_2digit_dedup_siblings_nonexistent_candidates_and_7z_dedup_fallback() {
     // 1. Unit cases for `strip_split_volume_dedup_suffix`
-    assert_eq!(
-        strip_split_volume_dedup_suffix("archive.7z.1.001"),
-        Some(("archive.7z.001".into(), 1))
-    );
-    assert_eq!(
-        strip_split_volume_dedup_suffix("archive.7z.001.2"),
-        Some(("archive.7z.001".into(), 2))
-    );
-    assert_eq!(
-        strip_split_volume_dedup_suffix("sub/archive.zip.3.01"),
-        Some(("sub/archive.zip.01".into(), 3))
-    );
-    assert_eq!(
-        strip_split_volume_dedup_suffix("archive.zip.002.1"),
-        Some(("archive.zip.002".into(), 1))
-    );
-    assert_eq!(
-        strip_split_volume_dedup_suffix("movie.1.z01"),
-        Some(("movie.z01".into(), 1))
-    );
-    assert_eq!(
-        strip_split_volume_dedup_suffix("movie.z02.4"),
-        Some(("movie.z02".into(), 4))
-    );
+    for (input, base, idx) in [
+        ("archive.7z.1.001", "archive.7z.001", 1),
+        ("archive.7z.001.2", "archive.7z.001", 2),
+        ("sub/archive.zip.3.01", "sub/archive.zip.01", 3),
+        ("archive.zip.002.1", "archive.zip.002", 1),
+        ("movie.1.z01", "movie.z01", 1),
+        ("movie.z02.4", "movie.z02", 4),
+    ] {
+        assert_eq!(
+            strip_split_volume_dedup_suffix(input),
+            Some((base.into(), idx)),
+            "expected split dedup strip for {input}"
+        );
+    }
     for neg in [
         "Release.7z.01",
         "Release.7z.001",
@@ -616,20 +606,14 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
             !du_no_first.feed_volume(&vols[1]).unwrap(),
             "{label}: DirectUnpacker must abort on vol 1 missing vol 0"
         );
-        match extract_archive_set(
+        assert_extract_corrupt_msg(
+            label,
             &vols[1],
             &vols[1..],
             &dir.path().join(format!("ext_nf_{label}")),
-            false,
             &[],
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Corrupt(msg) => {
-                assert!(msg.contains("Missing first volume"), "{label}: {msg}");
-            }
-            other => panic!("{label}: missing vol 0 must return Corrupt, got {other:?}"),
-        }
+            Some("Missing first volume"),
+        );
 
         // 2. Missing middle volume (`[v0, v2]`) and out-of-order (`[v0, v2, v1]`) at file boundary:
         let mut du_gap = DirectUnpacker::new(dir.path().join(format!("du_gap_{label}")), false);
@@ -640,19 +624,13 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
         );
 
         let gap_vols = vec![vols[0].clone(), vols[2].clone()];
-        assert!(
-            matches!(
-                extract_archive_set(
-                    &vols[0],
-                    &gap_vols,
-                    &dir.path().join(format!("ext_gap_{label}")),
-                    false,
-                    &[],
-                )
-                .unwrap(),
-                ExtractOutcome::Corrupt(_)
-            ),
-            "{label}: missing middle volume at file boundary must report Corrupt"
+        assert_extract_corrupt_msg(
+            label,
+            &vols[0],
+            &gap_vols,
+            &dir.path().join(format!("ext_gap_{label}")),
+            &[],
+            None,
         );
 
         // 3. Missing final volume (`[v0, v1]`, `v1.has_next_volume == true`) at file boundary:
@@ -664,19 +642,13 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
             "{label}: DirectUnpacker::finish must return None when final volume is missing"
         );
 
-        assert!(
-            matches!(
-                extract_archive_set(
-                    &vols[0],
-                    &vols[..2],
-                    &dir.path().join(format!("ext_tail_{label}")),
-                    false,
-                    &[],
-                )
-                .unwrap(),
-                ExtractOutcome::Corrupt(ref msg) if msg.contains("missing trailing volume")
-            ),
-            "{label}: missing trailing volume must return Corrupt"
+        assert_extract_corrupt_msg(
+            label,
+            &vols[0],
+            &vols[..2],
+            &dir.path().join(format!("ext_tail_{label}")),
+            &[],
+            Some("missing trailing volume"),
         );
 
         let out_kb = dir.path().join(format!("ext_tail_kb_{label}"));
@@ -819,16 +791,54 @@ fn test_rar_missing_volumes_at_file_boundaries_direct_unpack_multiset_and_hp_crc
 fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     let dir = tempdir().unwrap();
     let pw = "ConfirmedSecret#42";
-    let right_pws = vec![PasswordCandidate {
-        source: "manual".into(),
-        value: pw.into(),
-    }];
-    let wrong_pws = vec![PasswordCandidate {
-        source: "manual".into(),
-        value: "WrongGuess#00".into(),
-    }];
+    let right_pws = pw_cands(&[("manual", pw)]);
+    let wrong_pws = pw_cands(&[("manual", "WrongGuess#00")]);
     let data_a = gen_incompressible(0xAAAA_1111_BBBB_2222, 4096);
     let data_b = gen_incompressible(0xCCCC_3333_DDDD_4444, 4096);
+
+    let assert_second_entry_corrupt_matrix = |tag: &str, vols: &[PathBuf]| {
+        assert!(matches!(
+            extract_archive_set(
+                &vols[0],
+                vols,
+                &dir.path().join(format!("wp_{tag}")),
+                false,
+                &wrong_pws,
+            )
+            .unwrap(),
+            ExtractOutcome::WrongPassword { encrypted: true }
+        ));
+
+        assert_extract_corrupt_msg(
+            tag,
+            &vols[0],
+            vols,
+            &dir.path().join(format!("corrupt_{tag}")),
+            &right_pws,
+            None,
+        );
+
+        let out_kb = dir.path().join(format!("kb_{tag}"));
+        match extract_archive_set_with_options(
+            &vols[0],
+            vols,
+            &out_kb,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            &right_pws,
+            None,
+        )
+        .unwrap()
+        {
+            ExtractOutcome::PartialCorrupt { report, .. } => {
+                assert_eq!(std::fs::read(out_kb.join("alpha.bin")).unwrap(), data_a);
+                assert!(report.extracted_files.contains(&out_kb.join("alpha.bin")));
+            }
+            other => panic!("{tag}: expected PartialCorrupt preserving alpha.bin, got {other:?}"),
+        }
+    };
 
     // 1. RAR4 `-p` & RAR5 `-p`: Entry 1 intact (confirms password!), Entry 2 corrupted on disk
     for (tag, is_rar5) in [("rar4_p", false), ("rar5_p", true)] {
@@ -854,7 +864,6 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
             .unwrap()
         };
 
-        // Locate `beta.bin` second-half slice in `part2.rar` and flip payload bytes
         let info2 = parse_rar_volume_headers_from_file(&vols[1], None).unwrap();
         let beta_chunk = info2
             .chunks
@@ -862,58 +871,10 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
             .find(|c| c.filename == "beta.bin")
             .unwrap();
         let mut v2_bytes = std::fs::read(&vols[1]).unwrap();
-        let corrupt_off = beta_chunk.data_offset as usize + 16;
-        v2_bytes[corrupt_off] ^= 0xFF;
+        v2_bytes[beta_chunk.data_offset as usize + 16] ^= 0xFF;
         std::fs::write(&vols[1], &v2_bytes).unwrap();
 
-        // Wrong password -> WrongPassword
-        assert!(matches!(
-            extract_archive_set(
-                &vols[0],
-                &vols,
-                &dir.path().join(format!("wp_{tag}")),
-                false,
-                &wrong_pws
-            )
-            .unwrap(),
-            ExtractOutcome::WrongPassword { encrypted: true }
-        ));
-
-        // Right password, keep_broken = false -> Corrupt (NEVER WrongPassword!)
-        match extract_archive_set(
-            &vols[0],
-            &vols,
-            &dir.path().join(format!("corrupt_{tag}")),
-            false,
-            &right_pws,
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Corrupt(_) => {}
-            other => panic!("{tag}: expected Corrupt (not WrongPassword!), got {other:?}"),
-        }
-
-        // Right password, keep_broken = true -> PartialCorrupt preserving intact `alpha.bin`!
-        let out_kb = dir.path().join(format!("kb_{tag}"));
-        match extract_archive_set_with_options(
-            &vols[0],
-            &vols,
-            &out_kb,
-            ExtractOptions {
-                flat: false,
-                keep_broken: true,
-            },
-            &right_pws,
-            None,
-        )
-        .unwrap()
-        {
-            ExtractOutcome::PartialCorrupt { report, .. } => {
-                assert_eq!(std::fs::read(out_kb.join("alpha.bin")).unwrap(), data_a);
-                assert!(report.extracted_files.contains(&out_kb.join("alpha.bin")));
-            }
-            other => panic!("{tag}: expected PartialCorrupt preserving alpha.bin, got {other:?}"),
-        }
+        assert_second_entry_corrupt_matrix(tag, &vols);
     }
 
     // 2. Encrypted ZIP:
@@ -921,63 +882,16 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     let zip_dir = dir.path().join("enc_zip");
     std::fs::create_dir_all(&zip_dir).unwrap();
     let mut enc_zip = build_zip_bytes(&[("alpha.bin", &data_a), ("beta.bin", &data_b)], Some(pw));
-    // Locate second local file header (`PK\x03\x04`) and corrupt ciphertext inside `beta.bin`
     let second_lfh = (4..enc_zip.len() - 4)
         .find(|&i| enc_zip[i..i + 4] == *b"PK\x03\x04")
         .expect("second LFH");
     enc_zip[second_lfh + 120] ^= 0xFF;
     let enc_zip_path = zip_dir.join("corrupt_body.zip");
     std::fs::write(&enc_zip_path, &enc_zip).unwrap();
-
-    assert!(matches!(
-        extract_archive_set(
-            &enc_zip_path,
-            std::slice::from_ref(&enc_zip_path),
-            &dir.path().join("zip_wp"),
-            false,
-            &wrong_pws,
-        )
-        .unwrap(),
-        ExtractOutcome::WrongPassword { encrypted: true }
-    ));
-
-    match extract_archive_set(
-        &enc_zip_path,
-        std::slice::from_ref(&enc_zip_path),
-        &dir.path().join("zip_corrupt"),
-        false,
-        &right_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(_) => {}
-        other => panic!("encrypted ZIP body corruption must return Corrupt, got {other:?}"),
-    }
-
-    let zip_kb = dir.path().join("zip_kb");
-    match extract_archive_set_with_options(
-        &enc_zip_path,
-        std::slice::from_ref(&enc_zip_path),
-        &zip_kb,
-        ExtractOptions {
-            flat: false,
-            keep_broken: true,
-        },
-        &right_pws,
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::PartialCorrupt { report, .. } => {
-            assert_eq!(std::fs::read(zip_kb.join("alpha.bin")).unwrap(), data_a);
-            assert!(report.extracted_files.contains(&zip_kb.join("alpha.bin")));
-        }
-        other => panic!("encrypted ZIP keep_broken must return PartialCorrupt, got {other:?}"),
-    }
+    assert_second_entry_corrupt_matrix("zip", std::slice::from_ref(&enc_zip_path));
 
     //    (b) Encrypted ZIP with unsupported compression method (method 14 = LZMA) -> Corrupt!
     let mut unsup_zip = build_zip_bytes(&[("only.bin", &data_a)], None);
-    // Set encrypted bit (flag 0x0001) and compression method 14 (LZMA) in both LFH and CD!
     unsup_zip[6..8].copy_from_slice(&0x0001u16.to_le_bytes());
     unsup_zip[8..10].copy_from_slice(&14u16.to_le_bytes());
     let cd_pos = (4..unsup_zip.len() - 4)
@@ -987,20 +901,14 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     unsup_zip[cd_pos + 10..cd_pos + 12].copy_from_slice(&14u16.to_le_bytes());
     let unsup_path = zip_dir.join("unsupported_lzma.zip");
     std::fs::write(&unsup_path, &unsup_zip).unwrap();
-    match extract_archive_set(
+    assert_extract_corrupt_msg(
+        "zip_unsup",
         &unsup_path,
         std::slice::from_ref(&unsup_path),
         &dir.path().join("zip_unsup"),
-        false,
         &right_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(msg.contains("unsupported"), "unexpected msg: {msg}");
-        }
-        other => panic!("unsupported ZIP codec must return Corrupt, got {other:?}"),
-    }
+        Some("unsupported"),
+    );
 
     // 3. Encrypted 7z: Entry 1 (`alpha.bin`) intact, Entry 2 (`beta.bin`) stream corrupted on disk
     let s7_dir = dir.path().join("enc_7z");
@@ -1014,56 +922,9 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     )
     .unwrap();
     let mut s7_raw = std::fs::read(&s7_vols[0]).unwrap();
-    // Stream 0 (`alpha.bin`) occupies ~4112 bytes starting at offset 32; stream 1 (`beta.bin`)
-    // occupies ~4112 bytes starting around offset 4144 (before the encoded 7z header).
     s7_raw[32 + 5000] ^= 0xFF;
     std::fs::write(&s7_vols[0], &s7_raw).unwrap();
-
-    assert!(matches!(
-        extract_archive_set(
-            &s7_vols[0],
-            &s7_vols,
-            &dir.path().join("s7_wp"),
-            false,
-            &wrong_pws,
-        )
-        .unwrap(),
-        ExtractOutcome::WrongPassword { encrypted: true }
-    ));
-
-    match extract_archive_set(
-        &s7_vols[0],
-        &s7_vols,
-        &dir.path().join("s7_corrupt"),
-        false,
-        &right_pws,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(_) => {}
-        other => panic!("encrypted 7z 2nd-entry corruption must return Corrupt, got {other:?}"),
-    }
-
-    let s7_kb = dir.path().join("s7_kb");
-    match extract_archive_set_with_options(
-        &s7_vols[0],
-        &s7_vols,
-        &s7_kb,
-        ExtractOptions {
-            flat: false,
-            keep_broken: true,
-        },
-        &right_pws,
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::PartialCorrupt { report, .. } => {
-            assert_eq!(std::fs::read(s7_kb.join("alpha.bin")).unwrap(), data_a);
-            assert!(report.extracted_files.contains(&s7_kb.join("alpha.bin")));
-        }
-        other => panic!("encrypted 7z keep_broken must return PartialCorrupt, got {other:?}"),
-    }
+    assert_second_entry_corrupt_matrix("s7", &s7_vols);
 
     // 4. Premature disk EOF on Entry 1 (`!pw_confirmed`) in RAR (`MultiVolumeChunkReader`) and
     //    encrypted ZIP (`MultiVolumeReader` EOF) must report `Corrupt`, NEVER `WrongPassword`!
@@ -1078,35 +939,14 @@ fn test_encrypted_rar_zip_7z_body_corruption_vs_wrong_password() {
     .unwrap();
     let r4_hdr = parse_rar_volume_headers_from_file(&r4_eof_vols[0], None).unwrap();
     let ch0 = &r4_hdr.chunks[0];
-    // Truncate disk file inside packed payload after header was parsed
     let trunc_file = std::fs::OpenOptions::new()
         .write(true)
         .open(&r4_eof_vols[0])
         .unwrap();
     trunc_file.set_len(ch0.data_offset + 32).unwrap();
     drop(trunc_file);
-    let spec0 = crate::archive::rar::RarFileStreamSpec {
-        is_rar5: false,
-        unpacked_size: ch0.unpacked_size,
-        unp_unknown: false,
-        expected_crc32: ch0.file_crc32,
-        has_crc32: ch0.has_crc32,
-        expected_blake2sp: None,
-        method: ch0.method,
-        unp_ver: ch0.unp_ver,
-        is_solid: false,
-        use_large_dc: false,
-        dict_size: ch0.dict_size,
-        encrypted: true,
-        rar4_salt: ch0.rar4_salt,
-        rar5_crypt: None,
-        confirmed_rar350_mode: None,
-    };
-    let slice0 = [crate::archive::rar::RarChunkDiskSlice {
-        volume_path: r4_eof_vols[0].clone(),
-        data_offset: ch0.data_offset,
-        pack_size: ch0.pack_size,
-    }];
+    let spec0 = crate::archive::rar::RarFileStreamSpec::from_member(&ch0.spec, None);
+    let slice0 = [ch0.disk_slice()];
     let mut dec_state = crate::archive::rar::RarArchiveDecoderState::new();
     let eof_res = crate::archive::rar::decode_rar_file_to_file_with_options(
         &slice0,

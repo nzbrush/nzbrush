@@ -27,30 +27,34 @@ fn legacy_rar_volume_names(stem: &str, count: usize, uppercase_boundaries: bool)
 fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
     // 0. Exact order mapping across `.rar`, `.r00..r99`, `.s00..s99`, `.t00..t99`, `.u00..u81`, `.z99`,
     //    uppercase variants, `.partNNN.rar`, UTF-8 stems, and invalid non-RAR suffixes.
-    assert_eq!(rar_volume_order("rune-control.resonant.rar"), 0);
-    assert_eq!(rar_volume_order("rune-control.resonant.RAR"), 0);
-    assert_eq!(rar_volume_order("rune-control.resonant.r00"), 1);
-    assert_eq!(rar_volume_order("rune-control.resonant.r99"), 100);
-    assert_eq!(rar_volume_order("rune-control.resonant.s00"), 101);
-    assert_eq!(rar_volume_order("rune-control.resonant.S00"), 101);
-    assert_eq!(rar_volume_order("rune-control.resonant.s99"), 200);
-    assert_eq!(rar_volume_order("rune-control.resonant.t00"), 201);
-    assert_eq!(rar_volume_order("rune-control.resonant.t99"), 300);
-    assert_eq!(rar_volume_order("rune-control.resonant.u00"), 301);
-    assert_eq!(rar_volume_order("rune-control.resonant.u81"), 382);
-    assert_eq!(rar_volume_order("rune-control.resonant.U81"), 382);
-    assert_eq!(rar_volume_order("rune-control.resonant.z99"), 900);
-    assert_eq!(rar_volume_order("sample.part001.rar"), 1);
-    assert_eq!(rar_volume_order("SAMPLE.PART383.RAR"), 383);
-    assert_eq!(rar_volume_order("movie.part.rar"), 0);
-    assert_eq!(rar_volume_order("电影.s00"), 101);
-    assert_eq!(rar_volume_order("sample.q99"), usize::MAX);
-    assert_eq!(rar_volume_order("sample.a00"), usize::MAX);
-    assert_eq!(rar_volume_order("sample.r0"), usize::MAX);
-    assert_eq!(rar_volume_order("sample.r000"), usize::MAX);
-    assert_eq!(rar_volume_order("sample.001"), usize::MAX);
-    assert_eq!(rar_volume_order(".rar"), usize::MAX);
-    assert_eq!(rar_volume_order(".r00"), usize::MAX);
+    for (fname, expected) in [
+        ("rune-control.resonant.rar", 0),
+        ("rune-control.resonant.RAR", 0),
+        ("rune-control.resonant.r00", 1),
+        ("rune-control.resonant.r99", 100),
+        ("rune-control.resonant.s00", 101),
+        ("rune-control.resonant.S00", 101),
+        ("rune-control.resonant.s99", 200),
+        ("rune-control.resonant.t00", 201),
+        ("rune-control.resonant.t99", 300),
+        ("rune-control.resonant.u00", 301),
+        ("rune-control.resonant.u81", 382),
+        ("rune-control.resonant.U81", 382),
+        ("rune-control.resonant.z99", 900),
+        ("sample.part001.rar", 1),
+        ("SAMPLE.PART383.RAR", 383),
+        ("movie.part.rar", 0),
+        ("电影.s00", 101),
+        ("sample.q99", usize::MAX),
+        ("sample.a00", usize::MAX),
+        ("sample.r0", usize::MAX),
+        ("sample.r000", usize::MAX),
+        ("sample.001", usize::MAX),
+        (".rar", usize::MAX),
+        (".r00", usize::MAX),
+    ] {
+        assert_eq!(rar_volume_order(fname), expected, "order mismatch for {fname}");
+    }
 
     // 1. Field volume naming reproduction: 6,128 deterministic bytes split across 383 volumes
     //    (16 bytes payload per volume: `.rar`, `.r00..r99`, `.s00..s99`, `.t00..t99`, `.u00..u81`).
@@ -213,44 +217,30 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
 
     // 4. Genuine missing middle volume (`.s00`) and missing trailing volume (`.u81`) MUST fail
     //    and avoid publishing a partial ISO as completed.
-    let without_s00: Vec<PathBuf> = legacy_vols
-        .iter()
-        .filter(|p| !p.to_string_lossy().ends_with(".s00"))
-        .cloned()
-        .collect();
-    assert_eq!(without_s00.len(), VOLUME_COUNT - 1);
-    let out_missing_mid = dir.path().join("out_missing_s00");
-    match extract_archive_set(&legacy_vols[0], &without_s00, &out_missing_mid, false, &[]).unwrap()
-    {
-        ExtractOutcome::Corrupt(_) => {}
-        other => panic!("missing middle volume .s00 must report Corrupt, got {other:?}"),
+    for (drop_ext, out_name, expected_sub) in [
+        (".s00", "out_missing_s00", None),
+        (".u81", "out_missing_u81", Some("missing trailing volume")),
+    ] {
+        let without_vol: Vec<PathBuf> = legacy_vols
+            .iter()
+            .filter(|p| !p.to_string_lossy().ends_with(drop_ext))
+            .cloned()
+            .collect();
+        assert_eq!(without_vol.len(), VOLUME_COUNT - 1);
+        let out_missing = dir.path().join(out_name);
+        assert_extract_corrupt_msg(
+            out_name,
+            &legacy_vols[0],
+            &without_vol,
+            &out_missing,
+            &[],
+            expected_sub,
+        );
+        assert!(
+            !out_missing.join("rune-control.resonant.iso").exists(),
+            "{out_name} must not leave a partial ISO published"
+        );
     }
-    assert!(
-        !out_missing_mid.join("rune-control.resonant.iso").exists(),
-        "missing middle volume must not leave a partial ISO published"
-    );
-
-    let without_u81: Vec<PathBuf> = legacy_vols
-        .iter()
-        .filter(|p| !p.to_string_lossy().ends_with(".u81"))
-        .cloned()
-        .collect();
-    assert_eq!(without_u81.len(), VOLUME_COUNT - 1);
-    let out_missing_tail = dir.path().join("out_missing_u81");
-    match extract_archive_set(&legacy_vols[0], &without_u81, &out_missing_tail, false, &[]).unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("missing trailing volume"),
-                "expected missing trailing volume error, got: {msg}"
-            );
-        }
-        other => panic!("missing trailing volume .u81 must report Corrupt, got {other:?}"),
-    }
-    assert!(
-        !out_missing_tail.join("rune-control.resonant.iso").exists(),
-        "missing trailing volume must not leave a partial ISO published"
-    );
 }
 
 fn write_raw_rar4_multivolume(
@@ -483,6 +473,62 @@ fn test_sort_rar_volumes_within_sets_reorders_only_set_slots() {
     let mut already: Vec<&str> = vec!["a.rar", "a.r00", "a.r01", "b.bin"];
     sort_rar_volumes_within_sets(&mut already, |n| Some(*n));
     assert_eq!(already, vec!["a.rar", "a.r00", "a.r01", "b.bin"]);
+}
+
+fn assert_dangling_split_rejected_and_keep_broken_retains_sibling(
+    tag: &str,
+    vols: &[PathBuf],
+    base_dir: &Path,
+    truncated_name: &str,
+    sibling_name: &str,
+    sibling_bytes: &[u8],
+) {
+    assert_extract_corrupt_msg(
+        tag,
+        &vols[0],
+        vols,
+        &base_dir.join(format!("out_{tag}")),
+        &[],
+        Some("missing continuation"),
+    );
+
+    let out_kb = base_dir.join(format!("out_{tag}_kb"));
+    match extract_archive_set_with_options(
+        &vols[0],
+        vols,
+        &out_kb,
+        ExtractOptions {
+            flat: false,
+            keep_broken: true,
+        },
+        &[],
+        None,
+    )
+    .unwrap()
+    {
+        ExtractOutcome::PartialCorrupt { report, reason } => {
+            assert!(reason.contains("missing continuation"), "{tag}: {reason}");
+            assert_eq!(
+                std::fs::read(out_kb.join(sibling_name)).unwrap(),
+                sibling_bytes
+            );
+            assert!(
+                report
+                    .corrupt_files
+                    .iter()
+                    .any(|p| p.file_name().unwrap().to_string_lossy() == truncated_name),
+                "{tag}: truncated split member must be flagged corrupt: {:?}",
+                report.corrupt_files
+            );
+        }
+        other => panic!("{tag}: expected PartialCorrupt under keep_broken, got {other:?}"),
+    }
+
+    let mut du = DirectUnpacker::new(base_dir.join(format!("out_{tag}_du")), false);
+    assert!(du.feed_volume(&vols[0]).unwrap());
+    assert!(!du.feed_volume(&vols[1]).unwrap());
+    assert!(du.is_aborted());
+    assert!(du.finish().is_none());
 }
 
 #[test]
@@ -722,50 +768,14 @@ fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack()
     )
     .unwrap();
     let dn_vols = vec![dn1.clone(), dn2.clone()];
-    match extract_archive_set(&dn1, &dn_vols, &dir.path().join("out_dn"), false, &[]).unwrap() {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("missing continuation"),
-                "unexpected msg: {msg}"
-            );
-        }
-        other => panic!("expected Corrupt for dangling split continuation, got {other:?}"),
-    }
-    let out_dn_kb = dir.path().join("out_dn_kb");
-    match extract_archive_set_with_options(
-        &dn1,
+    assert_dangling_split_rejected_and_keep_broken_retains_sibling(
+        "dn",
         &dn_vols,
-        &out_dn_kb,
-        ExtractOptions {
-            flat: false,
-            keep_broken: true,
-        },
-        &[],
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::PartialCorrupt { report, reason } => {
-            assert!(reason.contains("missing continuation"), "{reason}");
-            assert_eq!(
-                std::fs::read(out_dn_kb.join("notes.txt")).unwrap(),
-                extra_notes
-            );
-            assert!(
-                report
-                    .corrupt_files
-                    .iter()
-                    .any(|p| p.file_name().unwrap().to_string_lossy() == v1_name),
-                "truncated part01 file must be marked corrupt: {:?}",
-                report.corrupt_files
-            );
-        }
-        other => panic!("expected PartialCorrupt under keep_broken, got {other:?}"),
-    }
-    let mut du_dn = DirectUnpacker::new(dir.path().join("out_du_dn"), false);
-    assert!(du_dn.feed_volume(&dn1).unwrap());
-    assert!(!du_dn.feed_volume(&dn2).unwrap());
-    assert!(du_dn.is_aborted());
+        dir.path(),
+        v1_name,
+        "notes.txt",
+        extra_notes,
+    );
 }
 
 #[test]
@@ -865,65 +875,14 @@ fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
     )
     .unwrap();
     let d_vols = vec![d_part1.clone(), d_part2.clone()];
-
-    match extract_archive_set(
-        &d_part1,
+    assert_dangling_split_rejected_and_keep_broken_retains_sibling(
+        "rar5_dangling",
         &d_vols,
-        &dir.path().join("out_rar5_dangling"),
-        false,
-        &[],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("missing continuation"),
-                "unexpected dangling RAR5 msg: {msg}"
-            );
-        }
-        other => panic!("expected Corrupt for dangling RAR5 split, got {other:?}"),
-    }
-
-    let out_d_kb = dir.path().join("out_rar5_dangling_kb");
-    match extract_archive_set_with_options(
-        &d_part1,
-        &d_vols,
-        &out_d_kb,
-        ExtractOptions {
-            flat: false,
-            keep_broken: true,
-        },
-        &[],
-        None,
-    )
-    .unwrap()
-    {
-        ExtractOutcome::PartialCorrupt { report, reason } => {
-            assert!(
-                reason.contains("missing continuation"),
-                "unexpected keep_broken reason: {reason}"
-            );
-            assert_eq!(
-                std::fs::read(out_d_kb.join("sibling.txt")).unwrap(),
-                sibling
-            );
-            assert!(
-                report
-                    .corrupt_files
-                    .iter()
-                    .any(|p| p.file_name().unwrap().to_string_lossy() == "truncated.bin"),
-                "truncated split member must be flagged corrupt: {:?}",
-                report.corrupt_files
-            );
-        }
-        other => panic!("expected PartialCorrupt for dangling RAR5 keep_broken, got {other:?}"),
-    }
-
-    let mut du_d = DirectUnpacker::new(dir.path().join("out_rar5_dangling_du"), false);
-    assert!(du_d.feed_volume(&d_part1).unwrap());
-    assert!(!du_d.feed_volume(&d_part2).unwrap());
-    assert!(du_d.is_aborted());
-    assert!(du_d.finish().is_none());
+        dir.path(),
+        "truncated.bin",
+        "sibling.txt",
+        sibling,
+    );
 
     // (c) Missing middle volume in a 3-volume RAR5 set (`[part1, part3]`) MUST be rejected
     //     cleanly in `extract_archive_set` (and `DirectUnpacker`) without publishing partial output.
@@ -1030,106 +989,44 @@ fn test_rar4_split_continuation_method_mismatch_does_not_panic() {
         .map(|i| ((i.wrapping_mul(73).wrapping_add(19) ^ (i >> 3)) & 0xFF) as u8)
         .collect();
 
-    // 1. Forward mismatch (P2-2 panic reproducer):
-    //    Volume 1 is compressed `0x33` (`split_after = true`), while Volume 2 claims stored `0x30`
-    //    (`split_before = true`).
-    let fwd_dir = dir.path().join("fwd_mismatch");
-    let fwd_vols = crate::archive::rar::create_rar4_volumes_real(
-        &[("episode.mkv", &payload)],
-        &fwd_dir,
-        &["show.part1.rar".into(), "show.part2.rar".into()],
-        true,
-        None,
-    )
-    .unwrap();
-    mutate_rar4_file_header_method(&fwd_vols[1], 0x30);
+    // 1. Forward mismatch (0x33 -> 0x30) & 2. Reverse mismatch (0x30 -> 0x33):
+    for (tag, compress_v1, mutated_v2_method) in [("fwd", true, 0x30u8), ("rev", false, 0x33u8)] {
+        let sub = dir.path().join(format!("{tag}_mismatch"));
+        let vnames = ["show.part1.rar".into(), "show.part2.rar".into()];
+        let vols = if compress_v1 {
+            crate::archive::rar::create_rar4_volumes_real(
+                &[("episode.mkv", &payload)],
+                &sub,
+                &vnames,
+                true,
+                None,
+            )
+            .unwrap()
+        } else {
+            create_rar4_volumes(&[("episode.mkv", &payload)], &sub, &vnames, None).unwrap()
+        };
+        mutate_rar4_file_header_method(&vols[1], mutated_v2_method);
 
-    let mut du_fwd = DirectUnpacker::new(dir.path().join("out_du_fwd"), false);
-    assert!(
-        du_fwd.feed_volume(&fwd_vols[0]).unwrap(),
-        "volume 1 must be accepted cleanly into DirectUnpacker"
-    );
-    assert!(
-        !du_fwd.feed_volume(&fwd_vols[1]).unwrap(),
-        "mismatched continuation volume 2 must abort cleanly without panicking"
-    );
-    assert!(du_fwd.is_aborted());
-    assert!(
-        du_fwd
-            .abort_reason()
-            .unwrap_or_default()
-            .contains("Incompatible RAR split continuation header"),
-        "unexpected DirectUnpacker abort reason: {:?}",
-        du_fwd.abort_reason()
-    );
-    assert!(du_fwd.finish().is_none());
+        let mut du = DirectUnpacker::new(dir.path().join(format!("out_du_{tag}")), false);
+        assert!(du.feed_volume(&vols[0]).unwrap());
+        assert!(!du.feed_volume(&vols[1]).unwrap());
+        assert!(du.is_aborted());
+        assert!(
+            du.abort_reason()
+                .unwrap_or_default()
+                .contains("Incompatible RAR split continuation header"),
+            "{tag}: unexpected DirectUnpacker abort reason: {:?}",
+            du.abort_reason()
+        );
+        assert!(du.finish().is_none());
 
-    match extract_archive_set(
-        &fwd_vols[0],
-        &fwd_vols,
-        &dir.path().join("out_pp_fwd"),
-        false,
-        &[],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("Incompatible RAR split continuation header"),
-                "unexpected Corrupt message: {msg}"
-            );
-        }
-        other => panic!("expected Corrupt for 0x33 -> 0x30 split mismatch, got {other:?}"),
-    }
-
-    // 2. Reverse mismatch:
-    //    Volume 1 is stored `0x30` (`split_after = true`), while Volume 2 claims compressed `0x33`
-    //    (`split_before = true`) with a valid 16-bit header CRC.
-    let rev_dir = dir.path().join("rev_mismatch");
-    let rev_vols = create_rar4_volumes(
-        &[("episode.mkv", &payload)],
-        &rev_dir,
-        &["show.part1.rar".into(), "show.part2.rar".into()],
-        None,
-    )
-    .unwrap();
-    mutate_rar4_file_header_method(&rev_vols[1], 0x33);
-
-    let mut du_rev = DirectUnpacker::new(dir.path().join("out_du_rev"), false);
-    assert!(
-        du_rev.feed_volume(&rev_vols[0]).unwrap(),
-        "volume 1 must be accepted cleanly into DirectUnpacker"
-    );
-    assert!(
-        !du_rev.feed_volume(&rev_vols[1]).unwrap(),
-        "reverse mismatched continuation volume 2 must abort cleanly without panicking"
-    );
-    assert!(du_rev.is_aborted());
-    assert!(
-        du_rev
-            .abort_reason()
-            .unwrap_or_default()
-            .contains("Incompatible RAR split continuation header"),
-        "unexpected DirectUnpacker abort reason: {:?}",
-        du_rev.abort_reason()
-    );
-    assert!(du_rev.finish().is_none());
-
-    match extract_archive_set(
-        &rev_vols[0],
-        &rev_vols,
-        &dir.path().join("out_pp_rev"),
-        false,
-        &[],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Corrupt(msg) => {
-            assert!(
-                msg.contains("Incompatible RAR split continuation header"),
-                "unexpected Corrupt message: {msg}"
-            );
-        }
-        other => panic!("expected Corrupt for 0x30 -> 0x33 split mismatch, got {other:?}"),
+        assert_extract_corrupt_msg(
+            tag,
+            &vols[0],
+            &vols,
+            &dir.path().join(format!("out_pp_{tag}")),
+            &[],
+            Some("Incompatible RAR split continuation header"),
+        );
     }
 }

@@ -1,5 +1,17 @@
 use super::*;
 
+fn rename_and_reverse_vols(work: &Path, named: &[PathBuf], obf_names: &[&str]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    assert_eq!(named.len(), obf_names.len());
+    let mut expected = Vec::with_capacity(named.len());
+    for (src, &name) in named.iter().zip(obf_names.iter()) {
+        let dst = work.join(name);
+        std::fs::rename(src, &dst).unwrap();
+        expected.push(dst);
+    }
+    let shuffled: Vec<PathBuf> = expected.iter().rev().cloned().collect();
+    (expected, shuffled)
+}
+
 #[test]
 fn test_obfuscated_rar5_hp_multivolume_discovery_and_extraction_without_par2() {
     let dir = tempdir().unwrap();
@@ -19,35 +31,16 @@ fn test_obfuscated_rar5_hp_multivolume_discovery_and_extraction_without_par2() {
         "ObfHpPass#5",
     );
 
-    // Rename all 3 volumes to shuffled extensionless obfuscated names
-    let obf_vol1 = work.join("mmm_vol1");
-    let obf_vol2 = work.join("aaa_vol2");
-    let obf_vol3 = work.join("zzz_vol3");
-    std::fs::rename(&named[0], &obf_vol1).unwrap();
-    std::fs::rename(&named[1], &obf_vol2).unwrap();
-    std::fs::rename(&named[2], &obf_vol3).unwrap();
-    let shuffled = vec![obf_vol3.clone(), obf_vol2.clone(), obf_vol1.clone()];
-
-    let good_pws = vec![
-        PasswordCandidate {
-            source: "manual".into(),
-            value: "wrong_first".into(),
-        },
-        PasswordCandidate {
-            source: "nzb_meta".into(),
-            value: "ObfHpPass#5".into(),
-        },
-    ];
-
-    let out_good = dir.path().join("out_good");
-    let expected_order = vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()];
+    let (expected_order, shuffled) =
+        rename_and_reverse_vols(&work, &named, &["mmm_vol1", "aaa_vol2", "zzz_vol3"]);
+    let good_pws = pw_cands(&[("manual", "wrong_first"), ("nzb_meta", "ObfHpPass#5")]);
     let rep = assert_obfuscated_rar_discovery_and_extract(
         "rar5_obf_hp",
         &expected_order,
         &shuffled,
         Some(1),
         &good_pws,
-        &out_good,
+        &dir.path().join("out_good"),
         &[("secret_movie.bin", &payload)],
     );
     assert!(rep.encrypted);
@@ -79,28 +72,16 @@ fn test_obfuscated_rar4_hp_multivolume_discovery_and_extraction_without_par2() {
 
     // Deliberately make vol 3 alphabetically FIRST and vol 2 alphabetically LAST to prove
     // ordering uses RAR4 first/middle/last header markers instead of filename order.
-    let obf_vol1 = work.join("mmm_vol1");
-    let obf_vol2 = work.join("zzz_vol2");
-    let obf_vol3 = work.join("aaa_vol3");
-    std::fs::rename(&named[0], &obf_vol1).unwrap();
-    std::fs::rename(&named[1], &obf_vol2).unwrap();
-    std::fs::rename(&named[2], &obf_vol3).unwrap();
-    let shuffled = vec![obf_vol3.clone(), obf_vol2.clone(), obf_vol1.clone()];
-
-    let good_pws = vec![PasswordCandidate {
-        source: "nzb_meta".into(),
-        value: "Rar4ObfHp#9".into(),
-    }];
-
-    let out_good = dir.path().join("out_r4_good");
-    let expected_order = vec![obf_vol1.clone(), obf_vol2.clone(), obf_vol3.clone()];
+    let (expected_order, shuffled) =
+        rename_and_reverse_vols(&work, &named, &["mmm_vol1", "zzz_vol2", "aaa_vol3"]);
+    let good_pws = pw_cands(&[("nzb_meta", "Rar4ObfHp#9")]);
     let rep = assert_obfuscated_rar_discovery_and_extract(
         "rar4_obf_hp",
         &expected_order,
         &shuffled,
         None,
         &good_pws,
-        &out_good,
+        &dir.path().join("out_r4_good"),
         &[("stream_obf_r4.bin", &payload)],
     );
     assert!(rep.encrypted);
@@ -111,7 +92,7 @@ fn test_obfuscated_rar4_hp_multivolume_discovery_and_extraction_without_par2() {
     assert_locked_obfuscated_rar_wrong_password(
         "r4",
         &shuffled,
-        Some(&obf_vol1),
+        Some(&expected_order[0]),
         dir.path(),
         "bad_pw",
     );
@@ -170,72 +151,73 @@ fn strip_rar4_endarc_volnumber(path: &Path, hp_password: Option<&str>) {
     std::fs::write(path, &data).unwrap();
 }
 
-#[test]
-fn test_obfuscated_rar4_5_volumes_ordered_by_earc_volnumber() {
-    let dir = tempdir().unwrap();
+#[derive(Clone, Copy)]
+enum Rar4FiveVolMode<'a> {
+    PlainStored,
+    PlainCompressed,
+    FileEncrypted(&'a str),
+    HeaderEncrypted(&'a str),
+}
+
+fn run_obfuscated_rar4_5vol_cases(
+    base_dir: &Path,
+    tmp_stem: &str,
+    member_name: &str,
+    payload: &[u8],
+    strip_volnumber: bool,
+    cases: &[(&str, Rar4FiveVolMode<'_>)],
+) {
+    use super::super::rar::parse_rar_volume_headers_from_file;
     // Deliberately scrambled lexical names so lexical order (`aaa_v5, bbb_v3, kkk_v4, mmm_v1,
     // zzz_v2`) and middle-only lexical order (`bbb_v3, kkk_v4, zzz_v2`) differ from true order.
     let obf_names = ["mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "aaa_v5"];
-    let tmp_names: Vec<String> = (1..=5).map(|i| format!("r4set.part{i}.rar")).collect();
+    let tmp_names: Vec<String> = (1..=5).map(|i| format!("{tmp_stem}.part{i}.rar")).collect();
 
-    // Plaintext with varied pattern (compressible for `-m3` yet distinct per volume)
-    let payload: Vec<u8> = (0..131_085usize)
-        .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
-        .collect();
-
-    enum Mode<'a> {
-        PlainStored,
-        PlainCompressed,
-        FileEncrypted(&'a str),
-        HeaderEncrypted(&'a str),
-    }
-
-    let modes = [
-        ("plain_stored", Mode::PlainStored),
-        ("plain_m3", Mode::PlainCompressed),
-        ("file_p", Mode::FileEncrypted("Rar4Obf5Pass#P")),
-        ("header_hp", Mode::HeaderEncrypted("Rar4Obf5Pass#HP")),
-    ];
-
-    for (label, mode) in modes {
-        let work = dir.path().join(format!("work_{label}"));
+    for &(label, mode) in cases {
+        let work = base_dir.join(format!("work_{label}"));
         let named = match mode {
-            Mode::PlainStored => create_rar4_volumes_real(
-                &[("movie_5vol.bin", &payload)],
-                &work,
-                &tmp_names,
-                false,
-                None,
-            )
-            .unwrap(),
-            Mode::PlainCompressed => create_rar4_volumes_real(
-                &[("movie_5vol.bin", &payload)],
-                &work,
-                &tmp_names,
-                true,
-                None,
-            )
-            .unwrap(),
-            Mode::FileEncrypted(pw) => create_rar4_volumes_real(
-                &[("movie_5vol.bin", &payload)],
+            Rar4FiveVolMode::PlainStored => {
+                create_rar4_volumes_real(&[(member_name, payload)], &work, &tmp_names, false, None)
+                    .unwrap()
+            }
+            Rar4FiveVolMode::PlainCompressed => {
+                create_rar4_volumes_real(&[(member_name, payload)], &work, &tmp_names, true, None)
+                    .unwrap()
+            }
+            Rar4FiveVolMode::FileEncrypted(pw) => create_rar4_volumes_real(
+                &[(member_name, payload)],
                 &work,
                 &tmp_names,
                 false,
                 Some(pw),
             )
             .unwrap(),
-            Mode::HeaderEncrypted(pw) => {
-                create_rar4_hp_test_volumes("movie_5vol.bin", &payload, &work, &tmp_names, pw)
+            Rar4FiveVolMode::HeaderEncrypted(pw) => {
+                create_rar4_hp_test_volumes(member_name, payload, &work, &tmp_names, pw)
             }
         };
 
+        let hp_pw = match mode {
+            Rar4FiveVolMode::HeaderEncrypted(pw) => Some(pw),
+            _ => None,
+        };
         let mut expected_order = Vec::with_capacity(5);
         for (src, name) in named.iter().zip(obf_names.iter()) {
+            if strip_volnumber {
+                strip_rar4_endarc_volnumber(src, hp_pw);
+            }
             let dst = work.join(name);
             std::fs::rename(src, &dst).unwrap();
+            if strip_volnumber {
+                let hdr = parse_rar_volume_headers_from_file(&dst, hp_pw).unwrap();
+                assert_eq!(
+                    hdr.volume_number, None,
+                    "mode={label}: EARC_VOLNUMBER must be stripped on {name}"
+                );
+            }
             expected_order.push(dst);
         }
-        // Input listing in reversed/scrambled order
+
         let shuffled = vec![
             expected_order[4].clone(),
             expected_order[2].clone(),
@@ -243,132 +225,72 @@ fn test_obfuscated_rar4_5_volumes_ordered_by_earc_volnumber() {
             expected_order[1].clone(),
             expected_order[0].clone(),
         ];
-
-        let pws: Vec<PasswordCandidate> = match mode {
-            Mode::PlainStored | Mode::PlainCompressed => Vec::new(),
-            Mode::FileEncrypted(pw) | Mode::HeaderEncrypted(pw) => vec![
-                PasswordCandidate {
-                    source: "password_file:1".into(),
-                    value: "wrong_candidate".into(),
-                },
-                PasswordCandidate {
-                    source: "nzb_meta".into(),
-                    value: pw.to_string(),
-                },
-            ],
+        let pws = match mode {
+            Rar4FiveVolMode::PlainStored | Rar4FiveVolMode::PlainCompressed => Vec::new(),
+            Rar4FiveVolMode::FileEncrypted(pw) | Rar4FiveVolMode::HeaderEncrypted(pw) => {
+                pw_cands(&[("password_file:1", "wrong_candidate"), ("nzb_meta", pw)])
+            }
         };
 
-        let out_dir = dir.path().join(format!("out_{label}"));
         assert_obfuscated_rar_discovery_and_extract(
             label,
             &expected_order,
             &shuffled,
             Some(2),
             &pws,
-            &out_dir,
-            &[("movie_5vol.bin", &payload)],
+            &base_dir.join(format!("out_{label}")),
+            &[(member_name, payload)],
         );
     }
 }
 
 #[test]
-fn test_obfuscated_rar4_5_volumes_legacy_without_earc_volnumber_crc_fallback() {
-    use super::super::rar::parse_rar_volume_headers_from_file;
+fn test_obfuscated_rar4_5_volumes_ordered_by_earc_volnumber() {
     let dir = tempdir().unwrap();
-    let obf_names = ["mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "aaa_v5"];
-    let tmp_names: Vec<String> = (1..=5).map(|i| format!("legacy.part{i}.rar")).collect();
+    let payload: Vec<u8> = (0..131_085usize)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    run_obfuscated_rar4_5vol_cases(
+        dir.path(),
+        "r4set",
+        "movie_5vol.bin",
+        &payload,
+        false,
+        &[
+            ("plain_stored", Rar4FiveVolMode::PlainStored),
+            ("plain_m3", Rar4FiveVolMode::PlainCompressed),
+            ("file_p", Rar4FiveVolMode::FileEncrypted("Rar4Obf5Pass#P")),
+            (
+                "header_hp",
+                Rar4FiveVolMode::HeaderEncrypted("Rar4Obf5Pass#HP"),
+            ),
+        ],
+    );
+}
 
+#[test]
+fn test_obfuscated_rar4_5_volumes_legacy_without_earc_volnumber_crc_fallback() {
+    let dir = tempdir().unwrap();
     // Non-16-byte-aligned payload length (131_085 -> AES padded 131_088 -> div_ceil(5) = 26_218,
     // 26_218 % 16 == 10!) so BOTH `-p` and `-hp` exercise unaligned cross-volume AES-128-CBC boundaries!
     let payload: Vec<u8> = (0..131_085usize)
         .map(|i| ((i.wrapping_mul(41) ^ (i >> 6) ^ 0xA5) & 0xFF) as u8)
         .collect();
-
-    enum LegacyMode<'a> {
-        Plain,
-        FileEncrypted(&'a str),
-        HeaderEncrypted(&'a str),
-    }
-
-    for (label, mode) in [
-        ("legacy_plain", LegacyMode::Plain),
-        ("legacy_p", LegacyMode::FileEncrypted("LegacyP5#Pass")),
-        ("legacy_hp", LegacyMode::HeaderEncrypted("LegacyHp5#Pass")),
-    ] {
-        let work = dir.path().join(format!("work_{label}"));
-        let named = match mode {
-            LegacyMode::Plain => create_rar4_volumes_real(
-                &[("legacy_split.bin", &payload)],
-                &work,
-                &tmp_names,
-                false,
-                None,
-            )
-            .unwrap(),
-            LegacyMode::FileEncrypted(pw) => create_rar4_volumes_real(
-                &[("legacy_split.bin", &payload)],
-                &work,
-                &tmp_names,
-                false,
-                Some(pw),
-            )
-            .unwrap(),
-            LegacyMode::HeaderEncrypted(pw) => {
-                create_rar4_hp_test_volumes("legacy_split.bin", &payload, &work, &tmp_names, pw)
-            }
-        };
-
-        let hp_pw = match mode {
-            LegacyMode::HeaderEncrypted(pw) => Some(pw),
-            LegacyMode::Plain | LegacyMode::FileEncrypted(_) => None,
-        };
-
-        let mut expected_order = Vec::with_capacity(5);
-        for (src, name) in named.iter().zip(obf_names.iter()) {
-            strip_rar4_endarc_volnumber(src, hp_pw);
-            let dst = work.join(name);
-            std::fs::rename(src, &dst).unwrap();
-            let hdr = parse_rar_volume_headers_from_file(&dst, hp_pw).unwrap();
-            assert_eq!(
-                hdr.volume_number, None,
-                "mode={label}: EARC_VOLNUMBER must be stripped on {name}"
-            );
-            expected_order.push(dst);
-        }
-
-        let shuffled = vec![
-            expected_order[4].clone(),
-            expected_order[2].clone(),
-            expected_order[3].clone(),
-            expected_order[1].clone(),
-            expected_order[0].clone(),
-        ];
-
-        let pws: Vec<PasswordCandidate> = match mode {
-            LegacyMode::Plain => Vec::new(),
-            LegacyMode::FileEncrypted(pw) | LegacyMode::HeaderEncrypted(pw) => vec![
-                PasswordCandidate {
-                    source: "password_file:1".into(),
-                    value: "wrong_pw_first".into(),
-                },
-                PasswordCandidate {
-                    source: "nzb_meta".into(),
-                    value: pw.to_string(),
-                },
-            ],
-        };
-
-        let out_dir = dir.path().join(format!("out_{label}"));
-        assert_obfuscated_rar_discovery_and_extract(
-            label,
-            &expected_order,
-            &shuffled,
-            Some(2),
-            &pws,
-            &out_dir,
-            &[("legacy_split.bin", &payload)],
-        );
-    }
+    run_obfuscated_rar4_5vol_cases(
+        dir.path(),
+        "legacy",
+        "legacy_split.bin",
+        &payload,
+        true,
+        &[
+            ("legacy_plain", Rar4FiveVolMode::PlainStored),
+            ("legacy_p", Rar4FiveVolMode::FileEncrypted("LegacyP5#Pass")),
+            (
+                "legacy_hp",
+                Rar4FiveVolMode::HeaderEncrypted("LegacyHp5#Pass"),
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -380,6 +302,15 @@ fn test_rar4_earc_volnumber_parsing_and_partial_volnumber_ordering() {
     let payload: Vec<u8> = (0..65_537usize)
         .map(|i| ((i * 19 + 3) & 0xFF) as u8)
         .collect();
+
+    let assert_volnumbers = |vols: &[PathBuf], pw: Option<&str>| {
+        for (idx, p) in vols.iter().enumerate() {
+            let info = parse_rar_volume_headers_from_file(p, pw).unwrap();
+            assert_eq!(info.volume_number, Some(idx as u64));
+            let mem = parse_rar4_unified_with_password(&std::fs::read(p).unwrap(), pw).unwrap();
+            assert_eq!(mem.volume_number, Some(idx as u64));
+        }
+    };
 
     // 1. Plain multi-volume RAR4: both file parser and in-memory parser extract volume_number 0, 1, 2
     let plain_vols = create_rar4_volumes_real(
@@ -394,12 +325,7 @@ fn test_rar4_earc_volnumber_parsing_and_partial_volnumber_ordering() {
         None,
     )
     .unwrap();
-    for (idx, p) in plain_vols.iter().enumerate() {
-        let info = parse_rar_volume_headers_from_file(p, None).unwrap();
-        assert_eq!(info.volume_number, Some(idx as u64));
-        let mem = parse_rar4_unified(&std::fs::read(p).unwrap()).unwrap();
-        assert_eq!(mem.volume_number, Some(idx as u64));
-    }
+    assert_volnumbers(&plain_vols, None);
 
     // 2. Real WinRAR-style HEAD_ENDARC flags 0x400f (SKIP_IF_UNKNOWN | NEXT_VOLUME | DATACRC | REVSPACE | VOLNUMBER)
     let mut winrar_style = std::fs::read(&plain_vols[1]).unwrap();
@@ -434,13 +360,7 @@ fn test_rar4_earc_volnumber_parsing_and_partial_volnumber_ordering() {
         ],
         hp_pw,
     );
-    for (idx, p) in hp_vols.iter().enumerate() {
-        let info = parse_rar_volume_headers_from_file(p, Some(hp_pw)).unwrap();
-        assert_eq!(info.volume_number, Some(idx as u64));
-        let mem =
-            parse_rar4_unified_with_password(&std::fs::read(p).unwrap(), Some(hp_pw)).unwrap();
-        assert_eq!(mem.volume_number, Some(idx as u64));
-    }
+    assert_volnumbers(&hp_vols, Some(hp_pw));
 
     // 4. Partial volume_number edge case: last volume (`aaa_v5`, lexically first!) lacks EARC_VOLNUMBER
     //    while v1..v4 carry Some(0..3) -> last volume must sort at the end (usize::MAX), never first/middle.
@@ -730,16 +650,7 @@ fn test_obfuscated_rar4_legacy_encrypted_padding_only_last_volume() {
             expected_order[1].clone(),
             expected_order[0].clone(),
         ];
-        let pws = vec![
-            PasswordCandidate {
-                source: "password_file:1".into(),
-                value: "wrong_pw_first".into(),
-            },
-            PasswordCandidate {
-                source: "nzb_meta".into(),
-                value: pw.to_string(),
-            },
-        ];
+        let pws = pw_cands(&[("password_file:1", "wrong_pw_first"), ("nzb_meta", pw)]);
 
         let out_dir = dir.path().join(format!("out_{label}"));
         assert_obfuscated_rar_discovery_and_extract(
@@ -778,10 +689,7 @@ fn test_obfuscated_rar4_legacy_encrypted_padding_only_last_volume() {
         guard_vols[1].clone(),
         guard_vols[0].clone(),
     ];
-    let guard_pws = vec![PasswordCandidate {
-        source: "nzb_meta".into(),
-        value: guard_pw.to_string(),
-    }];
+    let guard_pws = pw_cands(&[("nzb_meta", guard_pw)]);
     let guard_discovered =
         discover_rar_volumes_with_passwords(&guard_vols[0], &guard_shuffled, &guard_pws, None)
             .unwrap();
