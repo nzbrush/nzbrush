@@ -131,160 +131,88 @@ fn direct_unpack_reuse_guard_unit_invariants() {
         sync_ms: 0,
     };
 
-    assert_eq!(
-        evaluate_direct_unpack_reuse(&work_dir, &unpack_staging, &base_du, &[], true, 0, &[])
-            .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "rar_repair_occurred"
-        }
-    );
-    assert_eq!(
-        evaluate_direct_unpack_reuse(&work_dir, &unpack_staging, &base_du, &[], false, 1, &[])
-            .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "par2_or_partial_failure"
-        }
-    );
     let mut bad_rrep = make_zc_report(vec![]);
     bad_rrep.verified_after_repair = false;
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &base_du,
-            &[bad_rrep],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "par2_byte_repair_occurred"
-        }
-    );
     let mut empty_src_du = base_du.clone();
     empty_src_du.source_volumes.clear();
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &empty_src_du,
-            &[],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "direct_unpack_sources_empty"
-        }
-    );
-    let staging_touch = make_zc_report(vec![(
-        work_dir.join("obf_x"),
-        unpack_staging.join("touched.bin"),
-    )]);
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &base_du,
-            &[staging_touch],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "rename_touched_unpack_staging"
-        }
-    );
-    let overwrite_rrep = make_zc_report(vec![(work_dir.join("other_obf"), src1.clone())]);
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &base_du,
-            &[overwrite_rrep],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "direct_unpack_source_overwritten"
-        }
-    );
-    let missing_dst_rrep = make_zc_report(vec![(src1.clone(), work_dir.join("nonexistent.rar"))]);
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &base_du,
-            &[missing_dst_rrep],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "direct_unpack_source_missing"
-        }
-    );
     let mut two_src_du = base_du.clone();
     two_src_du.source_volumes = vec![work_dir.join("obf_a"), work_dir.join("obf_b")];
-    let collide_overwrite_rrep = make_zc_report(vec![
-        (work_dir.join("obf_a"), src1.clone()),
-        (work_dir.join("obf_b"), src1.clone()),
-    ]);
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
-            &two_src_du,
-            &[collide_overwrite_rrep],
-            false,
-            0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "direct_unpack_source_overwritten"
-        }
-    );
     let src1_hardlink = work_dir.join("vol1_hardlink.rar");
     std::fs::hard_link(&src1, &src1_hardlink).unwrap();
     let mut hardlink_du = base_du.clone();
     hardlink_du.source_volumes = vec![src1.clone(), src1_hardlink];
-    assert_eq!(
-        evaluate_direct_unpack_reuse(&work_dir, &unpack_staging, &hardlink_du, &[], false, 0, &[])
-            .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "direct_unpack_source_collision"
-        }
-    );
     let split_target = work_dir.join("extra.001");
     std::fs::write(&split_target, b"split-part").unwrap();
-    let non_du_arch_rrep = make_zc_report(vec![(work_dir.join("obf_split"), split_target)]);
-    assert_eq!(
-        evaluate_direct_unpack_reuse(
-            &work_dir,
-            &unpack_staging,
+
+    for (du, rreps, rar_repaired, broken_cnt, expected_reason) in [
+        (&base_du, vec![], true, 0i32, "rar_repair_occurred"),
+        (&base_du, vec![], false, 1, "par2_or_partial_failure"),
+        (&base_du, vec![bad_rrep], false, 0, "par2_byte_repair_occurred"),
+        (&empty_src_du, vec![], false, 0, "direct_unpack_sources_empty"),
+        (
             &base_du,
-            &[non_du_arch_rrep],
+            vec![make_zc_report(vec![(
+                work_dir.join("obf_x"),
+                unpack_staging.join("touched.bin"),
+            )])],
             false,
             0,
-            &[]
-        )
-        .unwrap(),
-        DirectUnpackReuseDecision::Fallback {
-            reason: "renamed_archive_not_in_direct_unpack"
-        }
-    );
+            "rename_touched_unpack_staging",
+        ),
+        (
+            &base_du,
+            vec![make_zc_report(vec![(work_dir.join("other_obf"), src1.clone())])],
+            false,
+            0,
+            "direct_unpack_source_overwritten",
+        ),
+        (
+            &base_du,
+            vec![make_zc_report(vec![(src1.clone(), work_dir.join("nonexistent.rar"))])],
+            false,
+            0,
+            "direct_unpack_source_missing",
+        ),
+        (
+            &two_src_du,
+            vec![make_zc_report(vec![
+                (work_dir.join("obf_a"), src1.clone()),
+                (work_dir.join("obf_b"), src1.clone()),
+            ])],
+            false,
+            0,
+            "direct_unpack_source_overwritten",
+        ),
+        (&hardlink_du, vec![], false, 0, "direct_unpack_source_collision"),
+        (
+            &base_du,
+            vec![make_zc_report(vec![(work_dir.join("obf_split"), split_target)])],
+            false,
+            0,
+            "renamed_archive_not_in_direct_unpack",
+        ),
+    ] {
+        assert_eq!(
+            evaluate_direct_unpack_reuse(
+                &work_dir,
+                &unpack_staging,
+                du,
+                &rreps,
+                rar_repaired,
+                broken_cnt,
+                &[]
+            )
+            .unwrap(),
+            DirectUnpackReuseDecision::Fallback {
+                reason: expected_reason
+            }
+        );
+    }
 }
 
 #[tokio::test]
 async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e2e() {
-    use nzbrush_core::archive::{create_rar5_volumes, DirectUnpacker};
+    use nzbrush_core::archive::create_rar5_volumes;
     use nzbrush_core::par2::create_par2_set;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -329,13 +257,8 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
             .collect();
         h.mark_all_completed(&nzb_files);
 
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        for p in &obf_paths {
-            assert!(du.feed_volume(p).unwrap());
-        }
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"reused-ok").unwrap();
+        let (_unpack_staging, du_rep) =
+            h.seed_direct_unpack(&obf_paths, Some(("du_sentinel.txt", b"reused-ok")));
 
         let res = h
             .bytes_tried(payload.len() as u64)
@@ -356,31 +279,15 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
                 assert!(par2_repair[0].all_zero_copy_renames);
                 assert_eq!(par2_repair[0].disk_read_bytes, 0);
                 assert_eq!(par2_repair[0].zero_copy_renames.len(), 3);
-                assert!(
-                    final_dir.join("du_sentinel.txt").is_file(),
-                    "{tag}: sentinel must survive when _UNPACK_ is reused without re-extracting"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
+                assert!(final_dir.join("du_sentinel.txt").is_file(), "{tag}");
+                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
                 let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains("zero-copy PAR2 rename"),
-                    "{tag}: stage log should mention zero-copy PAR2 rename: {slog}"
-                );
+                assert!(slog.contains("zero-copy PAR2 rename"), "{tag}: {slog}");
                 for (i, name) in vol_names.iter().enumerate() {
                     if pp_level == PostProcessLevel::Delete {
-                        assert!(
-                            !final_dir.join(name).exists(),
-                            "{tag}: renamed archive {name} must be deleted at pp=Delete"
-                        );
+                        assert!(!final_dir.join(name).exists(), "{tag}: {name}");
                     } else {
-                        assert_eq!(
-                            std::fs::read(final_dir.join(name)).unwrap(),
-                            orig_vol_bytes[i],
-                            "{tag}: renamed archive {name} must be preserved at pp=Unpack"
-                        );
+                        assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), orig_vol_bytes[i]);
                     }
                 }
                 for obf in obf_names {
@@ -391,14 +298,14 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
         }
     }
 
-    // Positive 3: Obfuscated multi-volume RAR + obfuscated companion `.nfo` both renamed by PAR2
-    // -> Direct Unpack reused, extracted payload AND renamed `.nfo` published cleanly!
-    {
-        let tag = "pos3_companion_nfo";
-        let nzb_files = ["obf_v1", "obf_v2", "obf_nfo", "release.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-
-        let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
+    // Shared 2-volume obfuscated RAR + PAR2 + Direct Unpack builder for Positive 3 & Negative 1..4.
+    let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
+    let setup_2vol_case = |tag: &str,
+                           nzb_files: &[&str],
+                           rec_blocks: &[(u32, u32)],
+                           extra_canon: Option<(&str, &[u8], &str)>|
+     -> (PostProcTestHarness, PathBuf, PathBuf, ExtractReport) {
+        let h = PostProcTestHarness::new(&tmp.path().join(tag), tag, nzb_files);
         let vols = create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
             h.work_dir(),
@@ -407,332 +314,135 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
             None,
         )
         .unwrap();
+        let mut protected = vols.clone();
+        let extra_pair = extra_canon.map(|(canon_name, bytes, obf_name)| {
+            let p = h.write_work_file(canon_name, bytes);
+            protected.push(p.clone());
+            (p, h.work_dir().join(obf_name))
+        });
+        create_par2_set(&protected, h.work_dir(), "release", 4096, rec_blocks).unwrap();
+
+        let obf_v1 = h.work_dir().join("obf_v1");
+        let obf_v2 = h.work_dir().join("obf_v2");
+        std::fs::rename(&vols[0], &obf_v1).unwrap();
+        std::fs::rename(&vols[1], &obf_v2).unwrap();
+        if let Some((canon_p, obf_p)) = extra_pair {
+            std::fs::rename(&canon_p, &obf_p).unwrap();
+        }
+        let (unpack_staging, du_rep) =
+            h.seed_direct_unpack(&[obf_v1, obf_v2.clone()], Some(("du_sentinel.txt", b"stale")));
+        (h, obf_v2, unpack_staging, du_rep)
+    };
+
+    // Positive 3: Obfuscated RAR + obfuscated companion `.nfo` both renamed by PAR2 -> reused!
+    {
         let nfo_bytes = b"Movie.2026.1080p - Release NFO\r\n";
-        let nfo_canon = h.write_work_file("movie.nfo", nfo_bytes);
-
-        let mut protected = vols.clone();
-        protected.push(nfo_canon.clone());
-        create_par2_set(&protected, h.work_dir(), "release", 4096, &[]).unwrap();
-
-        let obf_v1 = h.work_dir().join("obf_v1");
-        let obf_v2 = h.work_dir().join("obf_v2");
-        let obf_nfo = h.work_dir().join("obf_nfo");
-        std::fs::rename(&vols[0], &obf_v1).unwrap();
-        std::fs::rename(&vols[1], &obf_v2).unwrap();
-        std::fs::rename(&nfo_canon, &obf_nfo).unwrap();
-        h.mark_all_completed(&nzb_files);
-
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_v1).unwrap());
-        assert!(du.feed_volume(&obf_v2).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"reused-nfo").unwrap();
-
-        let res = h
-            .bytes_tried(payload.len() as u64)
-            .direct_unpack_report(du_rep)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                used_direct_unpack,
-                ..
-            } => {
-                assert!(
-                    used_direct_unpack,
-                    "companion .nfo rename must still reuse Direct Unpack"
-                );
+        let nzb = ["obf_v1", "obf_v2", "obf_nfo", "release.par2"];
+        let (mut h, _, _, du_rep) =
+            setup_2vol_case("pos3_companion_nfo", &nzb, &[], Some(("movie.nfo", nfo_bytes, "obf_nfo")));
+        h.mark_all_completed(&nzb);
+        match h.bytes_tried(payload.len() as u64).direct_unpack_report(du_rep).run_ok().await {
+            PostProcResult::Completed { final_dir, used_direct_unpack, .. } => {
+                assert!(used_direct_unpack);
                 assert!(final_dir.join("du_sentinel.txt").is_file());
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("movie.nfo")).unwrap(),
-                    nfo_bytes
-                );
+                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                assert_eq!(std::fs::read(final_dir.join("movie.nfo")).unwrap(), nfo_bytes);
                 assert!(!final_dir.join("movie.part1.rar").exists());
                 assert!(!final_dir.join("movie.part2.rar").exists());
             }
-            other => panic!("{tag}: expected Completed, got {other:?}"),
+            other => panic!("pos3_companion_nfo: expected Completed, got {other:?}"),
         }
     }
 
-    // Negative 1: Damaged obfuscated RAR volume requiring PAR2 RS slice repair (`repaired_slices > 0`)
-    // + stale pre-repair Direct Unpack report -> MUST fall back, delete stale `_UNPACK_`, re-extract!
-    {
-        let tag = "neg1_rs_repair";
-        let nzb_files = ["obf_v1", "obf_v2", "release.par2", "release.vol00+04.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+    // Negative 1..4: RS slice repair, byte-shift m==0 copy, revealed 2nd `.zip`, and missing extracted file
+    // all MUST fall back (`!used_direct_unpack`), wipe stale `_UNPACK_` sentinel, and extract clean output!
+    let bonus_payload = b"bonus-zip-extracted-content-exact";
+    let bonus_zip = build_test_stored_zip_archive(&[("bonus.txt", bonus_payload)]);
+    for (tag, mode) in [
+        ("neg1_rs_repair", "rs_repair"),
+        ("neg2_byte_shift", "byte_shift"),
+        ("neg3_second_zip_revealed", "second_zip"),
+        ("neg4_missing_extracted_file", "missing_extracted"),
+    ] {
+        let (nzb_vec, rec_blocks, extra_canon) = match mode {
+            "rs_repair" => (
+                vec!["obf_v1", "obf_v2", "release.par2", "release.vol00+04.par2"],
+                &[(0u32, 4u32)][..],
+                None,
+            ),
+            "second_zip" => (
+                vec!["obf_v1", "obf_v2", "obf_zip", "release.par2"],
+                &[][..],
+                Some(("bonus.zip", bonus_zip.as_slice(), "obf_zip")),
+            ),
+            _ => (vec!["obf_v1", "obf_v2", "release.par2"], &[][..], None),
+        };
+        let (mut h, obf_v2, unpack_staging, du_rep) =
+            setup_2vol_case(tag, &nzb_vec, rec_blocks, extra_canon);
 
-        let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
-        let vols = create_rar5_volumes(
-            &[("payload.bin", payload.as_slice())],
-            h.work_dir(),
-            &two_names,
-            false,
-            None,
-        )
-        .unwrap();
-        create_par2_set(&vols, h.work_dir(), "release", 4096, &[(0, 4)]).unwrap();
-
-        let obf_v1 = h.work_dir().join("obf_v1");
-        let obf_v2 = h.work_dir().join("obf_v2");
-        std::fs::rename(&vols[0], &obf_v1).unwrap();
-        std::fs::rename(&vols[1], &obf_v2).unwrap();
-
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_v1).unwrap());
-        assert!(du.feed_volume(&obf_v2).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        // Overwrite staged payload with stale bytes + sentinel to prove fallback deletes `_UNPACK_`.
-        std::fs::write(unpack_staging.join("payload.bin"), b"stale-pre-repair").unwrap();
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"stale").unwrap();
-
-        // Corrupt 1 slice in `obf_v2` so PAR2 RS repair is required.
-        let mut dmg = std::fs::read(&obf_v2).unwrap();
-        let dmg_end = 8192.min(dmg.len());
-        for b in &mut dmg[4096..dmg_end] {
-            *b ^= 0xFF;
+        match mode {
+            "rs_repair" => {
+                std::fs::write(unpack_staging.join("payload.bin"), b"stale-pre-repair").unwrap();
+                let mut dmg = std::fs::read(&obf_v2).unwrap();
+                let dmg_end = 8192.min(dmg.len());
+                for b in &mut dmg[4096..dmg_end] {
+                    *b ^= 0xFF;
+                }
+                std::fs::write(&obf_v2, &dmg).unwrap();
+            }
+            "byte_shift" => {
+                std::fs::write(unpack_staging.join("payload.bin"), b"stale-shifted").unwrap();
+                let mut shifted = vec![0x5Au8; 53];
+                shifted.extend_from_slice(&std::fs::read(&obf_v2).unwrap());
+                std::fs::write(&obf_v2, &shifted).unwrap();
+            }
+            "missing_extracted" => {
+                std::fs::remove_file(unpack_staging.join("payload.bin")).unwrap();
+            }
+            _ => {}
         }
-        std::fs::write(&obf_v2, &dmg).unwrap();
-        h.mark_all_completed(&nzb_files);
+        h.mark_all_completed(&nzb_vec);
 
-        let res = h
+        match h
             .bytes_tried(payload.len() as u64)
             .direct_unpack_report(du_rep)
             .run_ok()
-            .await;
-
-        match res {
+            .await
+        {
             PostProcResult::Completed {
                 final_dir,
                 par2_repair,
                 used_direct_unpack,
                 ..
             } => {
-                assert!(
-                    !used_direct_unpack,
-                    "RS slice repair must force fallback from Direct Unpack"
-                );
-                assert_eq!(par2_repair.len(), 1);
-                assert!(par2_repair[0].repaired_slices > 0);
-                assert!(!par2_repair[0].all_zero_copy_renames);
-                assert!(
-                    !final_dir.join("du_sentinel.txt").exists(),
-                    "stale _UNPACK_ must be deleted on fallback"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-            }
-            other => panic!("{tag}: expected Completed, got {other:?}"),
-        }
-    }
-
-    // Negative 2: Byte-shifted obfuscated RAR volume (`m == 0`, temp-copy reconstruction,
-    // `all_zero_copy_renames == false`) + Direct Unpack report -> MUST fall back and re-extract!
-    {
-        let tag = "neg2_byte_shift";
-        let nzb_files = ["obf_v1", "obf_v2", "release.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-
-        let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
-        let vols = create_rar5_volumes(
-            &[("payload.bin", payload.as_slice())],
-            h.work_dir(),
-            &two_names,
-            false,
-            None,
-        )
-        .unwrap();
-        create_par2_set(&vols, h.work_dir(), "release", 4096, &[]).unwrap();
-
-        let obf_v1 = h.work_dir().join("obf_v1");
-        let obf_v2 = h.work_dir().join("obf_v2");
-        std::fs::rename(&vols[0], &obf_v1).unwrap();
-        std::fs::rename(&vols[1], &obf_v2).unwrap();
-
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_v1).unwrap());
-        assert!(du.feed_volume(&obf_v2).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(unpack_staging.join("payload.bin"), b"stale-shifted").unwrap();
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"stale").unwrap();
-
-        // Prepend extra garbage bytes to `obf_v2` so m==0 reconstruction must byte-copy.
-        let mut shifted = vec![0x5Au8; 53];
-        shifted.extend_from_slice(&std::fs::read(&obf_v2).unwrap());
-        std::fs::write(&obf_v2, &shifted).unwrap();
-        h.mark_all_completed(&nzb_files);
-
-        let res = h
-            .bytes_tried(payload.len() as u64)
-            .direct_unpack_report(du_rep)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                par2_repair,
-                used_direct_unpack,
-                ..
-            } => {
-                assert!(
-                    !used_direct_unpack,
-                    "byte-shift copy reconstruction must force fallback from Direct Unpack"
-                );
-                assert_eq!(par2_repair.len(), 1);
-                assert_eq!(par2_repair[0].repaired_slices, 0);
-                assert!(!par2_repair[0].all_zero_copy_renames);
-                assert!(par2_repair[0].disk_read_bytes > 0);
-                assert!(!final_dir.join("du_sentinel.txt").exists());
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-            }
-            other => panic!("{tag}: expected Completed, got {other:?}"),
-        }
-    }
-
-    // Negative 3: Obfuscated RAR extracted by Direct Unpack + second obfuscated `.zip` revealed
-    // by PAR2 zero-copy rename -> MUST fall back and extract BOTH archives!
-    {
-        let tag = "neg3_second_zip_revealed";
-        let nzb_files = ["obf_v1", "obf_v2", "obf_zip", "release.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-
-        let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
-        let vols = create_rar5_volumes(
-            &[("payload.bin", payload.as_slice())],
-            h.work_dir(),
-            &two_names,
-            false,
-            None,
-        )
-        .unwrap();
-        let bonus_payload = b"bonus-zip-extracted-content-exact";
-        let zip_canon = h.write_work_file(
-            "bonus.zip",
-            &build_test_stored_zip_archive(&[("bonus.txt", bonus_payload)]),
-        );
-
-        let mut protected = vols.clone();
-        protected.push(zip_canon.clone());
-        create_par2_set(&protected, h.work_dir(), "release", 4096, &[]).unwrap();
-
-        let obf_v1 = h.work_dir().join("obf_v1");
-        let obf_v2 = h.work_dir().join("obf_v2");
-        let obf_zip = h.work_dir().join("obf_zip");
-        std::fs::rename(&vols[0], &obf_v1).unwrap();
-        std::fs::rename(&vols[1], &obf_v2).unwrap();
-        std::fs::rename(&zip_canon, &obf_zip).unwrap();
-        h.mark_all_completed(&nzb_files);
-
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_v1).unwrap());
-        assert!(du.feed_volume(&obf_v2).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"stale").unwrap();
-
-        let res = h
-            .bytes_tried(payload.len() as u64)
-            .direct_unpack_report(du_rep)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                par2_repair,
-                used_direct_unpack,
-                ..
-            } => {
-                assert!(
-                    !used_direct_unpack,
-                    "revealed second archive (.zip) must force fallback from Direct Unpack"
-                );
-                assert_eq!(par2_repair.len(), 1);
-                assert!(par2_repair[0].all_zero_copy_renames);
-                assert!(!final_dir.join("du_sentinel.txt").exists());
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("bonus.txt")).unwrap(),
-                    bonus_payload
-                );
-                assert!(!final_dir.join("bonus.zip").exists());
-                assert!(!final_dir.join("movie.part1.rar").exists());
-                assert!(!final_dir.join("movie.part2.rar").exists());
-            }
-            other => panic!("{tag}: expected Completed, got {other:?}"),
-        }
-    }
-
-    // Negative 4: Direct Unpack report whose extracted file in `_UNPACK_` was deleted/missing
-    // on disk -> MUST fall back and re-extract cleanly!
-    {
-        let tag = "neg4_missing_extracted_file";
-        let nzb_files = ["obf_v1", "obf_v2", "release.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-
-        let two_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
-        let vols = create_rar5_volumes(
-            &[("payload.bin", payload.as_slice())],
-            h.work_dir(),
-            &two_names,
-            false,
-            None,
-        )
-        .unwrap();
-        create_par2_set(&vols, h.work_dir(), "release", 4096, &[]).unwrap();
-
-        let obf_v1 = h.work_dir().join("obf_v1");
-        let obf_v2 = h.work_dir().join("obf_v2");
-        std::fs::rename(&vols[0], &obf_v1).unwrap();
-        std::fs::rename(&vols[1], &obf_v2).unwrap();
-        h.mark_all_completed(&nzb_files);
-
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_v1).unwrap());
-        assert!(du.feed_volume(&obf_v2).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::remove_file(unpack_staging.join("payload.bin")).unwrap();
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"stale").unwrap();
-
-        let res = h
-            .bytes_tried(payload.len() as u64)
-            .direct_unpack_report(du_rep)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                used_direct_unpack,
-                ..
-            } => {
-                assert!(
-                    !used_direct_unpack,
-                    "missing extracted file in _UNPACK_ must force fallback from Direct Unpack"
-                );
-                assert!(!final_dir.join("du_sentinel.txt").exists());
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
+                assert!(!used_direct_unpack, "{tag}: must fall back from Direct Unpack");
+                assert!(!final_dir.join("du_sentinel.txt").exists(), "{tag}");
+                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                match mode {
+                    "rs_repair" => {
+                        assert_eq!(par2_repair.len(), 1);
+                        assert!(par2_repair[0].repaired_slices > 0);
+                        assert!(!par2_repair[0].all_zero_copy_renames);
+                    }
+                    "byte_shift" => {
+                        assert_eq!(par2_repair.len(), 1);
+                        assert_eq!(par2_repair[0].repaired_slices, 0);
+                        assert!(!par2_repair[0].all_zero_copy_renames);
+                        assert!(par2_repair[0].disk_read_bytes > 0);
+                    }
+                    "second_zip" => {
+                        assert_eq!(par2_repair.len(), 1);
+                        assert!(par2_repair[0].all_zero_copy_renames);
+                        assert_eq!(
+                            std::fs::read(final_dir.join("bonus.txt")).unwrap(),
+                            bonus_payload
+                        );
+                        assert!(!final_dir.join("bonus.zip").exists());
+                        assert!(!final_dir.join("movie.part1.rar").exists());
+                        assert!(!final_dir.join("movie.part2.rar").exists());
+                    }
+                    _ => {}
+                }
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
@@ -741,7 +451,7 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
 
 #[tokio::test]
 async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
-    use nzbrush_core::archive::{create_rar5_volumes, DirectUnpacker};
+    use nzbrush_core::archive::create_rar5_volumes;
     use nzbrush_core::par2::{create_par2_set, load_par2_files, StreamingPar2Verifier};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -794,12 +504,8 @@ async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
         sv.feed_contiguous_range("obf_vol_a", 0, &v0_bytes, v0_bytes.len() as u64);
         sv.feed_contiguous_range("obf_vol_b", 0, &v1_bytes, v1_bytes.len() as u64);
 
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        assert!(du.feed_volume(&obf_a).unwrap());
-        assert!(du.feed_volume(&obf_b).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(unpack_staging.join("du_sentinel.txt"), b"reused_ok").unwrap();
+        let (_unpack_staging, du_rep) =
+            h.seed_direct_unpack(&[obf_a, obf_b], Some(("du_sentinel.txt", b"reused_ok")));
 
         let res = h
             .bytes_tried((v0_bytes.len() + v1_bytes.len()) as u64)
@@ -845,19 +551,17 @@ async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
         }
     }
 
-    // 2. Multi-set obfuscated PostProc: two independent PAR2 sets go through
-    //    `multi_set && vrep.needs_repair` -> `verify_par2_set_phase2_with_streaming_cancellable`.
-    {
-        let tag = "multi_set_phase2_streaming_reuse";
-        let data_a: Vec<u8> = (0..(64 * 1024))
-            .map(|i| ((i * 29 + 3) & 0xff) as u8)
-            .collect();
-        let data_b: Vec<u8> = (0..(64 * 1024))
-            .map(|i| ((i * 53 + 11) & 0xff) as u8)
-            .collect();
+    // 2 & 3: Multi-set obfuscated PostProc Phase 2 streaming reuse (`full_md5_verify = false`) vs
+    //        negative tamper detection (`full_md5_verify = true` with disk bytes tampered past 16 KiB).
+    let data_a = deterministic_payload(64 * 1024, 0x1111_2222_3333_4444);
+    let data_b = deterministic_payload(64 * 1024, 0x5555_6666_7777_8888);
+    for (tag, full_md5, tamper_beta) in [
+        ("multi_set_phase2_streaming_reuse", false, false),
+        ("multi_set_full_md5_detects_tamper", true, true),
+    ] {
         let nzb_files = ["obf_alpha", "obf_beta", "set_a.par2", "set_b.par2"];
         let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-        h.cfg.par2_full_md5_verify = false;
+        h.cfg.par2_full_md5_verify = full_md5;
         h.no_deobfuscate();
         h.job.pp_level = PostProcessLevel::Repair;
 
@@ -886,15 +590,21 @@ async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
                 sv.register_set(set);
             }
         }
-
-        std::fs::rename(&alpha_canon, h.work_dir().join("obf_alpha")).unwrap();
-        std::fs::rename(&beta_canon, h.work_dir().join("obf_beta")).unwrap();
-        h.mark_all_completed(&nzb_files);
-
         assert!(sv.try_bind_by_prefix("obf_alpha", &data_a, None).is_some());
         assert!(sv.try_bind_by_prefix("obf_beta", &data_b, None).is_some());
         sv.feed_contiguous_range("obf_alpha", 0, &data_a, data_a.len() as u64);
         sv.feed_contiguous_range("obf_beta", 0, &data_b, data_b.len() as u64);
+
+        std::fs::rename(&alpha_canon, h.work_dir().join("obf_alpha")).unwrap();
+        if tamper_beta {
+            let mut tampered_b = data_b.clone();
+            tampered_b[32 * 1024] ^= 0xff;
+            std::fs::remove_file(&beta_canon).unwrap();
+            h.write_work_file("obf_beta", &tampered_b);
+        } else {
+            std::fs::rename(&beta_canon, h.work_dir().join("obf_beta")).unwrap();
+        }
+        h.mark_all_completed(&nzb_files);
 
         let res = h
             .bytes_tried((data_a.len() + data_b.len()) as u64)
@@ -902,91 +612,31 @@ async fn phase2_streaming_cache_reuse_single_and_multi_set_e2e() {
             .run_ok()
             .await;
 
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                par2_verify,
-                par2_repair,
-                ..
-            } => {
-                assert_eq!(par2_verify.len(), 2);
-                for vrep in &par2_verify {
-                    assert!(
-                        vrep.disk_reread_bytes <= 16_384 * 2,
-                        "multi-set Phase 2 should read only 16 KiB prefixes (got {})",
-                        vrep.disk_reread_bytes
-                    );
-                    assert!(vrep.files.iter().all(|f| f.verified_without_reread));
+        if tamper_beta {
+            assert!(
+                matches!(res, PostProcResult::Failed { .. }),
+                "{tag}: full_md5_verify=true must detect tampered bytes past 16 KiB, got {res:?}"
+            );
+        } else {
+            match res {
+                PostProcResult::Completed {
+                    final_dir,
+                    par2_verify,
+                    par2_repair,
+                    ..
+                } => {
+                    assert_eq!(par2_verify.len(), 2);
+                    for vrep in &par2_verify {
+                        assert!(vrep.disk_reread_bytes <= 16_384 * 2);
+                        assert!(vrep.files.iter().all(|f| f.verified_without_reread));
+                    }
+                    assert_eq!(par2_repair.len(), 2);
+                    assert!(par2_repair.iter().all(|r| r.all_zero_copy_renames));
+                    assert_eq!(std::fs::read(final_dir.join("alpha.bin")).unwrap(), data_a);
+                    assert_eq!(std::fs::read(final_dir.join("beta.bin")).unwrap(), data_b);
                 }
-                assert_eq!(par2_repair.len(), 2);
-                assert!(par2_repair.iter().all(|r| r.all_zero_copy_renames));
-                assert_eq!(std::fs::read(final_dir.join("alpha.bin")).unwrap(), data_a);
-                assert_eq!(std::fs::read(final_dir.join("beta.bin")).unwrap(), data_b);
-            }
-            other => panic!("{tag}: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 3. Multi-set negative control: `par2_full_md5_verify = true` MUST NOT trust streaming cache
-    //    when on-disk bytes past 16 KiB were tampered.
-    {
-        let tag = "multi_set_full_md5_detects_tamper";
-        let data_a = deterministic_payload(64 * 1024, 0x1111_2222_3333_4444);
-        let data_b = deterministic_payload(64 * 1024, 0x5555_6666_7777_8888);
-        let nzb_files = ["obf_alpha", "obf_beta", "set_a.par2", "set_b.par2"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-        h.cfg.par2_full_md5_verify = true;
-        h.no_deobfuscate();
-        h.job.pp_level = PostProcessLevel::Repair;
-
-        let alpha_canon = h.write_work_file("alpha.bin", &data_a);
-        let beta_canon = h.write_work_file("beta.bin", &data_b);
-        let par2_a = create_par2_set(
-            std::slice::from_ref(&alpha_canon),
-            h.work_dir(),
-            "set_a",
-            8192,
-            &[],
-        )
-        .unwrap();
-        let par2_b = create_par2_set(
-            std::slice::from_ref(&beta_canon),
-            h.work_dir(),
-            "set_b",
-            8192,
-            &[],
-        )
-        .unwrap();
-
-        let mut sv = StreamingPar2Verifier::default();
-        for p in [&par2_a, &par2_b] {
-            for set in load_par2_files(p).unwrap().values() {
-                sv.register_set(set);
+                other => panic!("{tag}: expected Completed, got {other:?}"),
             }
         }
-
-        // Feed intact bytes into streaming cache, then corrupt disk bytes past 16 KiB in obf_beta.
-        assert!(sv.try_bind_by_prefix("obf_alpha", &data_a, None).is_some());
-        assert!(sv.try_bind_by_prefix("obf_beta", &data_b, None).is_some());
-        sv.feed_contiguous_range("obf_alpha", 0, &data_a, data_a.len() as u64);
-        sv.feed_contiguous_range("obf_beta", 0, &data_b, data_b.len() as u64);
-
-        let mut tampered_b = data_b.clone();
-        tampered_b[32 * 1024] ^= 0xff;
-        std::fs::rename(&alpha_canon, h.work_dir().join("obf_alpha")).unwrap();
-        std::fs::remove_file(&beta_canon).unwrap();
-        h.write_work_file("obf_beta", &tampered_b);
-        h.mark_all_completed(&nzb_files);
-
-        let res = h
-            .bytes_tried((data_a.len() + data_b.len()) as u64)
-            .streaming_par2(Arc::new(sv))
-            .run_ok()
-            .await;
-
-        assert!(
-            matches!(res, PostProcResult::Failed { .. }),
-            "full_md5_verify=true must detect tampered bytes past 16 KiB in multi-set Phase 2, got {res:?}"
-        );
     }
 }

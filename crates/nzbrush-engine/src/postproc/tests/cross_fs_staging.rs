@@ -1,5 +1,28 @@
 use super::*;
 
+fn preseed_stale_target_staging(
+    target_base: &Path,
+    nzo_id: &str,
+    unpack_marker: Option<&str>,
+    publish_marker: Option<&str>,
+) {
+    let safe_id = nzbrush_core::nzb::sanitize_filename(nzo_id);
+    if let Some(uf) = unpack_marker {
+        let dir = target_base.join(format!(".nzbrush_unpack_{safe_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        if !uf.is_empty() {
+            std::fs::write(dir.join(uf), b"stale-u").unwrap();
+        }
+    }
+    if let Some(pf) = publish_marker {
+        let dir = target_base.join(format!(".nzbrush_publish_{safe_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        if !pf.is_empty() {
+            std::fs::write(dir.join(pf), b"stale-p").unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
     use nzbrush_core::archive::create_rar5_volumes;
@@ -33,18 +56,12 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
         h.write_work_file("release.nfo", nfo_bytes);
         h.mark_all_completed(&nzb_files);
 
-        // Pre-seed stale target-FS staging dirs to prove Opt 4 target-FS staging actually executes
-        // and wipes prior crashed leftovers.
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        let stale_publish = h
-            .cfg
-            .complete_dir
-            .join(format!(".nzbrush_publish_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
-        std::fs::create_dir_all(&stale_publish).unwrap();
-        std::fs::write(stale_unpack.join("stale_unpack.txt"), b"stale-u").unwrap();
-        std::fs::write(stale_publish.join("stale_publish.txt"), b"stale-p").unwrap();
+        preseed_stale_target_staging(
+            &h.cfg.complete_dir,
+            h.nzo_id(),
+            Some("stale_unpack.txt"),
+            Some("stale_publish.txt"),
+        );
 
         h.faults
             .simulate_different_target_fs
@@ -109,13 +126,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
         h.write_work_file("ep.nfo", nfo_bytes);
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = target_base.join(format!(".nzbrush_unpack_{safe_id}"));
-        let stale_publish = target_base.join(format!(".nzbrush_publish_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
-        std::fs::create_dir_all(&stale_publish).unwrap();
-        std::fs::write(stale_unpack.join("stale.txt"), b"old").unwrap();
-        std::fs::write(stale_publish.join("stale_pub.txt"), b"old").unwrap();
+        preseed_stale_target_staging(&target_base, h.nzo_id(), Some("stale.txt"), Some("stale_pub.txt"));
 
         h.faults
             .simulate_different_target_fs
@@ -181,10 +192,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
-        std::fs::write(stale_unpack.join("stale.bin"), b"stale").unwrap();
+        preseed_stale_target_staging(&h.cfg.complete_dir, h.nzo_id(), Some("stale.bin"), None);
 
         h.faults
             .simulate_different_target_fs
@@ -215,7 +223,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
 
 #[tokio::test]
 async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
-    use nzbrush_core::archive::{create_rar5_volumes, DirectUnpacker};
+    use nzbrush_core::archive::create_rar5_volumes;
     use nzbrush_core::config::CategoryConfig;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -248,14 +256,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        let stale_publish = h
-            .cfg
-            .complete_dir
-            .join(format!(".nzbrush_publish_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
-        std::fs::create_dir_all(&stale_publish).unwrap();
+        preseed_stale_target_staging(&h.cfg.complete_dir, h.nzo_id(), Some(""), Some(""));
 
         h.faults
             .simulate_different_target_fs
@@ -308,9 +309,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
+        preseed_stale_target_staging(&h.cfg.complete_dir, h.nzo_id(), Some(""), None);
 
         h.faults
             .simulate_different_target_fs
@@ -348,15 +347,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        std::fs::create_dir_all(h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}")))
-            .unwrap();
-        std::fs::create_dir_all(
-            h.cfg
-                .complete_dir
-                .join(format!(".nzbrush_publish_{safe_id}")),
-        )
-        .unwrap();
+        preseed_stale_target_staging(&h.cfg.complete_dir, h.nzo_id(), Some(""), Some(""));
 
         h.faults
             .simulate_different_target_fs
@@ -442,10 +433,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        std::fs::create_dir_all(&stale_unpack).unwrap();
-        std::fs::write(stale_unpack.join("stale.txt"), b"must-be-cleaned").unwrap();
+        preseed_stale_target_staging(&h.cfg.complete_dir, h.nzo_id(), Some("stale.txt"), None);
 
         h.faults
             .simulate_different_target_fs
@@ -600,12 +588,8 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(local_unpack.clone(), false);
-        assert!(du.feed_volume(&vols[0]).unwrap());
-        assert!(du.feed_volume(&vols[1]).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-        std::fs::write(local_unpack.join("du_sentinel.txt"), b"local-du-reused").unwrap();
+        let (_local_unpack, du_rep) =
+            h.seed_direct_unpack(&vols, Some(("du_sentinel.txt", b"local-du-reused")));
 
         h.faults
             .simulate_different_target_fs
@@ -812,27 +796,23 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
         .map(|i| ((i * 59 + 23) & 0xff) as u8)
         .collect();
 
-    // Case 1: Deleting an extracted file while unpack is still running MUST abort with
-    // `Err(NzbError::Storage(_))` (NEVER silently `Completed`) and keep RAR sources intact.
-    {
-        let tag = "vanished_mid_unpack_no_silent_loss";
+    let setup_160_rar_job = |tag: &str, member_prefix: &str| -> PostProcTestHarness {
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
         let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
         h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
-
-        let entries_data: Vec<(String, Vec<u8>)> = (0..160)
+        let entries_data: Vec<(String, &[u8])> = (0..160)
             .map(|idx| {
                 let data = if idx % 2 == 0 {
-                    payload_a.clone()
+                    payload_a.as_slice()
                 } else {
-                    payload_b.clone()
+                    payload_b.as_slice()
                 };
-                (format!("ep_{idx:03}.bin"), data)
+                (format!("{member_prefix}_{idx:03}.bin"), data)
             })
             .collect();
         let entry_refs: Vec<(&str, &[u8])> = entries_data
             .iter()
-            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .map(|(n, d)| (n.as_str(), *d))
             .collect();
         create_rar5_volumes(
             &entry_refs,
@@ -843,9 +823,19 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
         )
         .unwrap();
         h.mark_all_completed(&nzb_files);
+        h.faults
+            .simulate_different_target_fs
+            .store(true, Ordering::SeqCst);
+        h
+    };
 
+    // Case 1: Deleting an extracted file while unpack is still running MUST abort with
+    // `Err(NzbError::Storage(_))` (NEVER silently `Completed`) and keep RAR sources intact.
+    {
+        let tag = "vanished_mid_unpack_no_silent_loss";
+        let mut h = setup_160_rar_job(tag, "ep");
         let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let target_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let watch_target = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
         let target_publish = h
             .cfg
             .complete_dir
@@ -855,7 +845,6 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
         let deleted_mid_unpack = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_watcher);
         let deleted_c = Arc::clone(&deleted_mid_unpack);
-        let watch_target = target_unpack.clone();
 
         let watcher = std::thread::spawn(move || {
             let ep0 = watch_target.join("ep_000.bin");
@@ -869,7 +858,6 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
                     && !final_dest.exists()
                     && std::fs::remove_file(&ep0).is_ok()
                 {
-                    // Confirm removal actually occurred BEFORE extraction reached the last entry.
                     if !ep_last.exists() && !target_publish.exists() && !final_dest.exists() {
                         deleted_c.store(true, Ordering::SeqCst);
                     }
@@ -879,15 +867,7 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             }
         });
 
-        h.faults
-            .simulate_different_target_fs
-            .store(true, Ordering::SeqCst);
-
-        let res = h
-            .bytes_tried((payload_a.len() * 160) as u64)
-            .run()
-            .await;
-
+        let res = h.bytes_tried((payload_a.len() * 160) as u64).run().await;
         stop_watcher.store(true, Ordering::Relaxed);
         let _ = watcher.join();
 
@@ -895,14 +875,10 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             deleted_mid_unpack.load(Ordering::SeqCst),
             "watcher must observe and delete ep_000.bin strictly mid-unpack"
         );
-        assert!(
-            matches!(res, Err(NzbError::Storage(_))),
-            "deleting an extracted file mid-unpack must abort with Storage error, got {res:?}"
-        );
+        assert!(matches!(res, Err(NzbError::Storage(_))), "got {res:?}");
         assert!(
             h.work_dir().join("rel.part1.rar").is_file()
-                && h.work_dir().join("rel.part2.rar").is_file(),
-            "RAR sources must remain intact in work_dir when extracted file vanishes"
+                && h.work_dir().join("rel.part2.rar").is_file()
         );
         assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
     }
@@ -911,36 +887,9 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
     // MUST abort (NEVER silently return Completed with missing output) and keep RAR sources intact.
     {
         let tag = "vanished_mid_publish_no_silent_loss";
-        let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-        h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
-
-        let entries_data: Vec<(String, Vec<u8>)> = (0..160)
-            .map(|idx| {
-                let data = if idx % 2 == 0 {
-                    payload_a.clone()
-                } else {
-                    payload_b.clone()
-                };
-                (format!("pub_{idx:03}.bin"), data)
-            })
-            .collect();
-        let entry_refs: Vec<(&str, &[u8])> = entries_data
-            .iter()
-            .map(|(n, d)| (n.as_str(), d.as_slice()))
-            .collect();
-        create_rar5_volumes(
-            &entry_refs,
-            h.work_dir(),
-            &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-        h.mark_all_completed(&nzb_files);
-
+        let mut h = setup_160_rar_job(tag, "pub");
         let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let target_publish = h
+        let watch_pub = h
             .cfg
             .complete_dir
             .join(format!(".nzbrush_publish_{safe_id}"));
@@ -948,7 +897,6 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
         let deleted_in_publish = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_watcher);
         let deleted_c = Arc::clone(&deleted_in_publish);
-        let watch_pub = target_publish.clone();
 
         let watcher = std::thread::spawn(move || {
             let p0 = watch_pub.join("pub_000.bin");
@@ -961,34 +909,20 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             }
         });
 
-        h.faults
-            .simulate_different_target_fs
-            .store(true, Ordering::SeqCst);
-
-        let res = h
-            .bytes_tried((payload_a.len() * 160) as u64)
-            .run()
-            .await;
-
+        let res = h.bytes_tried((payload_a.len() * 160) as u64).run().await;
         stop_watcher.store(true, Ordering::Relaxed);
         let _ = watcher.join();
 
         if deleted_in_publish.load(Ordering::SeqCst) {
-            assert!(
-                matches!(res, Err(NzbError::Storage(_))),
-                "deleting a file inside publish staging must abort with Storage error, got {res:?}"
-            );
+            assert!(matches!(res, Err(NzbError::Storage(_))), "got {res:?}");
             assert!(
                 h.work_dir().join("rel.part1.rar").is_file()
-                    && h.work_dir().join("rel.part2.rar").is_file(),
-                "RAR sources must stay intact when publish staging loses a file"
+                    && h.work_dir().join("rel.part2.rar").is_file()
             );
             assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
         } else {
             match res.unwrap() {
-                PostProcResult::Completed { final_files, .. } => {
-                    assert_eq!(final_files.len(), 160);
-                }
+                PostProcResult::Completed { final_files, .. } => assert_eq!(final_files.len(), 160),
                 other => panic!("unexpected result: {other:?}"),
             }
         }

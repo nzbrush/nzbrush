@@ -19,6 +19,34 @@ fn snapshot_dir_sha256(root: &Path) -> BTreeMap<String, [u8; 32]> {
     out
 }
 
+fn named_file_entries(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(String, PathBuf)> {
+    paths
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+        .collect()
+}
+
+fn create_2vol_episode_sets(
+    build_dir: &Path,
+    episodes: &[(&str, &[u8], &str)],
+    compress: bool,
+    password: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for &(member, data, stem) in episodes {
+        let vols = create_rar5_volumes(
+            &[(member, data)],
+            build_dir,
+            &[format!("{stem}.part1.rar"), format!("{stem}.part2.rar")],
+            compress,
+            password,
+        )
+        .unwrap();
+        out.extend(vols);
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_multi_set_season_pack_full_reuse_e2e() {
     assert_eq!(
@@ -37,36 +65,16 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
     let ep2 = deterministic_payload(104 * 1024, 202);
     let ep3 = deterministic_payload(88 * 1024, 303);
 
-    let set1 = create_rar5_volumes(
-        &[("Show.S01E01.mkv", ep1.as_slice())],
+    let all_files = named_file_entries(create_2vol_episode_sets(
         &build_dir,
-        &["S01E01.part1.rar".into(), "S01E01.part2.rar".into()],
+        &[
+            ("Show.S01E01.mkv", ep1.as_slice(), "S01E01"),
+            ("Show.S01E02.mkv", ep2.as_slice(), "S01E02"),
+            ("Show.S01E03.mkv", ep3.as_slice(), "S01E03"),
+        ],
         true,
         Some("season-pw-2026"),
-    )
-    .unwrap();
-    let set2 = create_rar5_volumes(
-        &[("Show.S01E02.mkv", ep2.as_slice())],
-        &build_dir,
-        &["S01E02.part1.rar".into(), "S01E02.part2.rar".into()],
-        true,
-        Some("season-pw-2026"),
-    )
-    .unwrap();
-    let set3 = create_rar5_volumes(
-        &[("Show.S01E03.mkv", ep3.as_slice())],
-        &build_dir,
-        &["S01E03.part1.rar".into(), "S01E03.part2.rar".into()],
-        true,
-        Some("season-pw-2026"),
-    )
-    .unwrap();
-
-    let mut all_files = Vec::new();
-    for p in set1.into_iter().chain(set2).chain(set3) {
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        all_files.push((name, p));
-    }
+    ));
     let (nzb, bodies) =
         build_e2e_nzb_and_yenc_articles("season_full", &all_files, 32 * 1024, &HashSet::new());
     let (eng, nzo_id, hist) = run_e2e_direct_unpack_job(
@@ -157,26 +165,15 @@ async fn partial_set_failure_plus_par2_repair_partial_reuse_e2e() {
         let ep1 = deterministic_payload(80 * 1024, 411);
         let ep2 = deterministic_payload(84 * 1024, 522);
 
-        let set1 = create_rar5_volumes(
-            &[("Show.S01E01.mkv", ep1.as_slice())],
+        let protected_vols = create_2vol_episode_sets(
             &build_dir,
-            &["S01E01.part1.rar".into(), "S01E01.part2.rar".into()],
+            &[
+                ("Show.S01E01.mkv", ep1.as_slice(), "S01E01"),
+                ("Show.S01E02.mkv", ep2.as_slice(), "S01E02"),
+            ],
             true,
             None,
-        )
-        .unwrap();
-        let set2 = create_rar5_volumes(
-            &[("Show.S01E02.mkv", ep2.as_slice())],
-            &build_dir,
-            &["S01E02.part1.rar".into(), "S01E02.part2.rar".into()],
-            true,
-            None,
-        )
-        .unwrap();
-
-        let mut protected_vols = Vec::new();
-        protected_vols.extend(set1.iter().cloned());
-        protected_vols.extend(set2.iter().cloned());
+        );
         let par2_files =
             create_par2_set(&protected_vols, &build_dir, "season", 4096, &[(0, 6)]).unwrap();
 
@@ -434,60 +431,34 @@ async fn cross_set_filename_collision_equivalence_direct_unpack_on_vs_off() {
         let build_dir = tmp.path().join(format!("build_{scenario}"));
         std::fs::create_dir_all(&build_dir).unwrap();
 
-        let nfo_0 = format!("release-notes-from-{}-0", stems[0]).into_bytes();
-        let nfo_1 = format!("release-notes-from-{}-1-longer", stems[1]).into_bytes();
-        let nfo_2 = format!("release-notes-from-{}-2-longest", stems[2]).into_bytes();
-        let ep_0 = deterministic_payload(68 * 1024, 901);
-        let ep_1 = deterministic_payload(74 * 1024, 902);
-        let ep_2 = deterministic_payload(66 * 1024, 903);
-
-        let set0 = create_rar5_volumes(
-            &[
-                ("sub_a/readme.nfo", nfo_0.as_slice()),
-                (&format!("{}.bin", stems[0]), ep_0.as_slice()),
-            ],
-            &build_dir,
-            &[
-                format!("{}.part1.rar", stems[0]),
-                format!("{}.part2.rar", stems[0]),
-            ],
-            true,
-            None,
-        )
-        .unwrap();
-        let set1 = create_rar5_volumes(
-            &[
-                ("sub_b/readme.nfo", nfo_1.as_slice()),
-                (&format!("{}.bin", stems[1]), ep_1.as_slice()),
-            ],
-            &build_dir,
-            &[
-                format!("{}.part1.rar", stems[1]),
-                format!("{}.part2.rar", stems[1]),
-            ],
-            true,
-            None,
-        )
-        .unwrap();
-        let set2 = create_rar5_volumes(
-            &[
-                ("sub_c/readme.nfo", nfo_2.as_slice()),
-                (&format!("{}.bin", stems[2]), ep_2.as_slice()),
-            ],
-            &build_dir,
-            &[
-                format!("{}.part1.rar", stems[2]),
-                format!("{}.part2.rar", stems[2]),
-            ],
-            true,
-            None,
-        )
-        .unwrap();
-
+        let nfos = [
+            format!("release-notes-from-{}-0", stems[0]).into_bytes(),
+            format!("release-notes-from-{}-1-longer", stems[1]).into_bytes(),
+            format!("release-notes-from-{}-2-longest", stems[2]).into_bytes(),
+        ];
+        let eps = [
+            deterministic_payload(68 * 1024, 901),
+            deterministic_payload(74 * 1024, 902),
+            deterministic_payload(66 * 1024, 903),
+        ];
         let mut rar_vols = Vec::new();
-        rar_vols.extend(set0);
-        rar_vols.extend(set1);
-        rar_vols.extend(set2);
+        for (idx, sub) in ["sub_a", "sub_b", "sub_c"].into_iter().enumerate() {
+            let vols = create_rar5_volumes(
+                &[
+                    (&format!("{sub}/readme.nfo"), nfos[idx].as_slice()),
+                    (&format!("{}.bin", stems[idx]), eps[idx].as_slice()),
+                ],
+                &build_dir,
+                &[
+                    format!("{}.part1.rar", stems[idx]),
+                    format!("{}.part2.rar", stems[idx]),
+                ],
+                true,
+                None,
+            )
+            .unwrap();
+            rar_vols.extend(vols);
+        }
         let par2_files = create_par2_set(&rar_vols, &build_dir, "pack", 4096, &[(0, 6)]).unwrap();
 
         let broken_name = format!("{}.part2.rar", stems[1]);
@@ -914,38 +885,18 @@ async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and
     let ep2 = deterministic_payload(64 * 1024, 502);
     let ep3 = deterministic_payload(64 * 1024, 503);
 
-    let set1 = create_rar5_volumes(
-        &[("Show.S01E01.mkv", ep1.as_slice())],
+    let all_vols = create_2vol_episode_sets(
         &build_dir,
-        &["S01E01.part1.rar".into(), "S01E01.part2.rar".into()],
+        &[
+            ("Show.S01E01.mkv", ep1.as_slice(), "S01E01"),
+            ("Show.S01E02.mkv", ep2.as_slice(), "S01E02"),
+            ("Show.S01E03.mkv", ep3.as_slice(), "S01E03"),
+        ],
         true,
         None,
-    )
-    .unwrap();
-    let set2 = create_rar5_volumes(
-        &[("Show.S01E02.mkv", ep2.as_slice())],
-        &build_dir,
-        &["S01E02.part1.rar".into(), "S01E02.part2.rar".into()],
-        true,
-        None,
-    )
-    .unwrap();
-    let set3 = create_rar5_volumes(
-        &[("Show.S01E03.mkv", ep3.as_slice())],
-        &build_dir,
-        &["S01E03.part1.rar".into(), "S01E03.part2.rar".into()],
-        true,
-        None,
-    )
-    .unwrap();
-
-    let mut base_files: Vec<(String, PathBuf)> = Vec::new();
-    for p in set1.iter().chain(&set2).chain(&set3) {
-        base_files.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            p.clone(),
-        ));
-    }
+    );
+    let set1 = [all_vols[0].clone(), all_vols[1].clone()];
+    let base_files = named_file_entries(all_vols);
 
     // Direct ownership check: `DirectUnpacker::finish_preserving_set_slots()` attaches
     // `DirectUnpackMultiSetMeta` and `NestedPar2Cache` directly to `ExtractReport`; dropping

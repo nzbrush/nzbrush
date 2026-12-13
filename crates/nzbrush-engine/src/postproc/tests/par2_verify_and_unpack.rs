@@ -348,76 +348,51 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
         .map(|(n, b)| (n.as_str(), b.as_slice()))
         .collect();
 
-    // (a) keep_broken_archives = false -> MUST return Failed (not Completed) with truncation detail.
-    {
-        let mut h = PostProcTestHarness::new(
-            &tmp.path().join("fail_case"),
-            "nested_trunc_fail",
-            &["outer.7z"],
-        );
-        h.cfg.keep_broken_archives = false;
+    // (a) keep_broken_archives = false -> Failed; (b) keep_broken_archives = true -> CompletedPartial.
+    for (dir_tag, job_name, keep_broken) in [
+        ("fail_case", "nested_trunc_fail", false),
+        ("partial_case", "nested_trunc_partial", true),
+    ] {
+        let mut h =
+            PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &["outer.7z"]);
+        h.cfg.keep_broken_archives = keep_broken;
         create_7z_volumes(&truncated_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
         let res = h.bytes_tried(10_000).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("truncated") || reason.contains("incomplete"),
-                    "expected truncated/incomplete tail detail, got {reason:?}"
-                );
-                assert_eq!(h.job.fail_message, reason);
+        if keep_broken {
+            match res {
+                PostProcResult::CompletedPartial {
+                    final_files,
+                    reason,
+                    ..
+                } => {
+                    assert!(
+                        reason.contains("truncated") || reason.contains("incomplete"),
+                        "expected truncated/incomplete tail detail, got {reason:?}"
+                    );
+                    assert!(
+                        final_files.iter().any(|p| p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.ends_with(".broken"))),
+                        "corrupt inner archive entrypoint should be marked .broken: {final_files:?}"
+                    );
+                }
+                other => panic!("expected CompletedPartial, got {other:?}"),
             }
-            other => panic!("expected Failed for truncated inner 7z, got {other:?}"),
-        }
-        assert!(
-            !h.work_dir()
-                .join(format!("_UNPACK_{}", h.nzo_id()))
-                .exists(),
-            "_UNPACK_ staging must be cleaned up on recursive unpack failure"
-        );
-        assert!(
-            std::fs::read_dir(&h.cfg.complete_dir)
-                .unwrap()
-                .next()
-                .is_none(),
-            "nothing may be published to complete_dir on failure"
-        );
-    }
-
-    // (b) keep_broken_archives = true -> MUST return CompletedPartial (not plain Completed).
-    {
-        let mut h = PostProcTestHarness::new(
-            &tmp.path().join("partial_case"),
-            "nested_trunc_partial",
-            &["outer.7z"],
-        );
-        h.cfg.keep_broken_archives = true;
-        create_7z_volumes(&truncated_entries, h.work_dir(), "outer", 0, None, false).unwrap();
-
-        let res = h.bytes_tried(10_000).run_ok().await;
-
-        match res {
-            PostProcResult::CompletedPartial {
-                final_files,
-                reason,
-                ..
-            } => {
-                assert!(
-                    reason.contains("truncated") || reason.contains("incomplete"),
-                    "expected truncated/incomplete tail detail in CompletedPartial, got {reason:?}"
-                );
-                assert!(
-                    final_files.iter().any(|p| p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.ends_with(".broken"))),
-                    "corrupt inner archive entrypoint should be marked .broken: {final_files:?}"
-                );
+        } else {
+            match res {
+                PostProcResult::Failed { reason, .. } => {
+                    assert!(
+                        reason.contains("truncated") || reason.contains("incomplete"),
+                        "expected truncated/incomplete tail detail, got {reason:?}"
+                    );
+                    assert_eq!(h.job.fail_message, reason);
+                }
+                other => panic!("expected Failed for truncated inner 7z, got {other:?}"),
             }
-            other => {
-                panic!("expected CompletedPartial when keep_broken_archives=true, got {other:?}")
-            }
+            assert!(!h.work_dir().join(format!("_UNPACK_{}", h.nzo_id())).exists());
+            assert!(std::fs::read_dir(&h.cfg.complete_dir).unwrap().next().is_none());
         }
     }
 }
@@ -456,51 +431,9 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
         .map(|(n, b)| (n.as_str(), b.as_slice()))
         .collect();
 
-    // (a) pause_on_pwrar = Pause -> MUST return Paused, never leak password, mention source.
-    {
-        let mut h = PostProcTestHarness::new(
-            &tmp.path().join("pause_case"),
-            "nested_pw_pause",
-            &["outer.7z"],
-        );
-        h.cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-        h.job.password = Some(wrong_pw.into());
-        create_7z_volumes(&enc_entries, h.work_dir(), "outer", 0, None, false).unwrap();
-
-        let res = h.bytes_tried(10_000).run_ok().await;
-
-        match res {
-            PostProcResult::Paused { reason, .. } => {
-                assert!(
-                    !reason.contains(wrong_pw) && !reason.contains(real_pw),
-                    "Paused reason must NEVER leak password values: {reason:?}"
-                );
-                assert!(
-                    reason.contains("manual"),
-                    "Paused reason must mention password source: {reason:?}"
-                );
-            }
-            other => {
-                panic!("expected Paused for encrypted inner 7z with Pause policy, got {other:?}")
-            }
-        }
-        assert!(
-            !h.work_dir()
-                .join(format!("_UNPACK_{}", h.nzo_id()))
-                .exists(),
-            "_UNPACK_ staging must be cleaned up when pausing on inner WrongPassword"
-        );
-        assert!(
-            std::fs::read_dir(&h.cfg.complete_dir)
-                .unwrap()
-                .next()
-                .is_none(),
-            "nothing may be published to complete_dir when paused"
-        );
-    }
-
-    // (b) pause_on_pwrar = Abort or Ignore (default) -> MUST return Failed (matching outer unpack).
+    // Pause -> returns Paused; Abort / Ignore -> returns Failed; never leaks password, mentions source.
     for (tag, policy) in [
+        ("pause", EncryptedArchivePolicy::Pause),
         ("abort", EncryptedArchivePolicy::Abort),
         ("ignore", EncryptedArchivePolicy::Ignore),
     ] {
@@ -514,21 +447,26 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
         create_7z_volumes(&enc_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
         let res = h.bytes_tried(10_000).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    !reason.contains(wrong_pw) && !reason.contains(real_pw),
-                    "{tag}: Failed reason must NEVER leak password values: {reason:?}"
-                );
-                assert!(
-                    reason.contains("manual"),
-                    "{tag}: Failed reason must mention password source: {reason:?}"
-                );
-                assert_eq!(h.job.fail_message, reason);
+        let reason = match (policy, res) {
+            (EncryptedArchivePolicy::Pause, PostProcResult::Paused { reason, .. }) => {
+                assert!(!h.work_dir().join(format!("_UNPACK_{}", h.nzo_id())).exists());
+                assert!(std::fs::read_dir(&h.cfg.complete_dir).unwrap().next().is_none());
+                reason
             }
-            other => panic!("{tag}: expected Failed for encrypted inner 7z, got {other:?}"),
-        }
+            (
+                EncryptedArchivePolicy::Abort | EncryptedArchivePolicy::Ignore,
+                PostProcResult::Failed { reason, .. },
+            ) => {
+                assert_eq!(h.job.fail_message, reason);
+                reason
+            }
+            (pol, other) => panic!("{tag} ({pol:?}): unexpected outcome {other:?}"),
+        };
+        assert!(
+            !reason.contains(wrong_pw) && !reason.contains(real_pw),
+            "{tag}: reason must NEVER leak password values: {reason:?}"
+        );
+        assert!(reason.contains("manual"), "{tag}: {reason:?}");
     }
 }
 
@@ -555,68 +493,22 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
     let tmp = tempfile::tempdir().unwrap();
     let payload = b"synthetic-mp4-video-stream-payload-0123456789";
 
-    // (a) Default quick_check_ext_ignore = ["nfo", "sfv", "srr"]: missing 479B .nfo is skipped
-    //     BEFORE fetching extra PAR2 volumes, and the archive extracts cleanly.
-    {
+    // (a) Default quick_check_ext_ignore skips missing .nfo without fetching PAR2;
+    // (b) Clearing quick_check_ext_ignore triggers recovery fetch and fails with 0 blocks.
+    for (dir_tag, job_name, clear_ignore) in [
+        ("ignore_on", "missing_nfo_ok", false),
+        ("ignore_off", "missing_nfo_fail", true),
+    ] {
         let mut h = PostProcTestHarness::new(
-            &tmp.path().join("ignore_on"),
-            "missing_nfo_ok",
+            &tmp.path().join(dir_tag),
+            job_name,
             &["release.7z", "release.par2"],
         );
-        assert!(h.cfg.quick_check_ext_ignore.iter().any(|e| e == "nfo"));
-        create_7z_volumes(
-            &[("video.mp4", payload.as_slice())],
-            h.work_dir(),
-            "release",
-            0,
-            None,
-            false,
-        )
-        .unwrap();
-        let archive_path = h.work_dir().join("release.7z");
-        let nfo_path = h.write_work_file("release.nfo", &[b'N'; 479]);
-        create_par2_set(
-            &[archive_path, nfo_path.clone()],
-            h.work_dir(),
-            "release",
-            1024,
-            &[],
-        )
-        .unwrap();
-        std::fs::remove_file(&nfo_path).unwrap();
-
-        let fetcher = CountingFetcher {
-            calls: AtomicUsize::new(0),
-        };
-        let res = h.bytes_tried(4096).run_with_fetcher_ok(&fetcher).await;
-
-        assert_eq!(
-            fetcher.calls.load(Ordering::SeqCst),
-            0,
-            "must NOT fetch extra PAR2 volumes when only an ignored .nfo is missing"
-        );
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("video.mp4")).unwrap(), payload);
-                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"),
-                    "stage log should document skipped .nfo: {slog}"
-                );
-            }
-            other => panic!("expected Completed, got {other:?}"),
+        if clear_ignore {
+            h.cfg.quick_check_ext_ignore.clear();
+        } else {
+            assert!(h.cfg.quick_check_ext_ignore.iter().any(|e| e == "nfo"));
         }
-    }
-
-    // (b) When quick_check_ext_ignore is explicitly cleared, missing .nfo still triggers recovery
-    //     fetch and fails if no recovery blocks are available.
-    {
-        let mut h = PostProcTestHarness::new(
-            &tmp.path().join("ignore_off"),
-            "missing_nfo_fail",
-            &["release.7z", "release.par2"],
-        );
-        h.cfg.quick_check_ext_ignore.clear();
         create_7z_volumes(
             &[("video.mp4", payload.as_slice())],
             h.work_dir(),
@@ -642,16 +534,24 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
             calls: AtomicUsize::new(0),
         };
         let res = h.bytes_tried(4096).run_with_fetcher_ok(&fetcher).await;
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), usize::from(clear_ignore));
 
-        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("need 1 blocks, only 0 available"),
-                    "{reason}"
-                );
+        if clear_ignore {
+            match res {
+                PostProcResult::Failed { reason, .. } => {
+                    assert!(reason.contains("need 1 blocks, only 0 available"), "{reason}");
+                }
+                other => panic!("expected Failed when quick_check_ext_ignore is empty, got {other:?}"),
             }
-            other => panic!("expected Failed when quick_check_ext_ignore is empty, got {other:?}"),
+        } else {
+            match res {
+                PostProcResult::Completed { final_dir, .. } => {
+                    assert_eq!(std::fs::read(final_dir.join("video.mp4")).unwrap(), payload);
+                    let slog = serde_json::to_string(&h.job.stage_log).unwrap();
+                    assert!(slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"));
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
         }
     }
 }
@@ -1103,47 +1003,26 @@ async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_de
                 );
             }
             // Deterministic 0..N collision resolution matching sequential ZIP underscore style:
-            assert_eq!(
-                std::fs::read(final_dir.join("info.nfo")).unwrap(),
-                b"nfo-ep1"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("info_1.nfo")).unwrap(),
-                b"nfo-ep2"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("info_2.nfo")).unwrap(),
-                b"nfo-ep3"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("info_3.nfo")).unwrap(),
-                b"nfo-ep4"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("info_4.nfo")).unwrap(),
-                b"nfo-ep5"
-            );
-
-            assert_eq!(
-                std::fs::read(final_dir.join("Subs/en.srt")).unwrap(),
-                b"sub-ep1"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("Subs/en_1.srt")).unwrap(),
-                b"sub-ep2"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("Subs/en_2.srt")).unwrap(),
-                b"sub-ep3"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("Subs/en_3.srt")).unwrap(),
-                b"sub-ep4"
-            );
-            assert_eq!(
-                std::fs::read(final_dir.join("Subs/en_4.srt")).unwrap(),
-                b"sub-ep5"
-            );
+            for (idx, (nfo_rel, sub_rel)) in [
+                ("info.nfo", "Subs/en.srt"),
+                ("info_1.nfo", "Subs/en_1.srt"),
+                ("info_2.nfo", "Subs/en_2.srt"),
+                ("info_3.nfo", "Subs/en_3.srt"),
+                ("info_4.nfo", "Subs/en_4.srt"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ep = idx + 1;
+                assert_eq!(
+                    std::fs::read(final_dir.join(nfo_rel)).unwrap(),
+                    format!("nfo-ep{ep}").into_bytes()
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join(sub_rel)).unwrap(),
+                    format!("sub-ep{ep}").into_bytes()
+                );
+            }
 
             let unpack_stage = h
                 .job
@@ -1211,22 +1090,14 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_no_parallel_slot_dirs_anywhere(tmp.path());
-                assert_eq!(
-                    std::fs::read(final_dir.join("release.nfo")).unwrap(),
-                    b"rar-ep1"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("release(1).nfo")).unwrap(),
-                    b"rar-ep2"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("release(2).nfo")).unwrap(),
-                    b"rar-ep3"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("release(3).nfo")).unwrap(),
-                    b"rar-ep4"
-                );
+                for (rel, expected) in [
+                    ("release.nfo", &b"rar-ep1"[..]),
+                    ("release(1).nfo", &b"rar-ep2"[..]),
+                    ("release(2).nfo", &b"rar-ep3"[..]),
+                    ("release(3).nfo", &b"rar-ep4"[..]),
+                ] {
+                    assert_eq!(std::fs::read(final_dir.join(rel)).unwrap(), expected);
+                }
             }
             other => panic!("expected Completed, got {other:?}"),
         }

@@ -11,6 +11,26 @@ use nzbrush_core::par2::{
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
+fn build_rar4_or_rar5_entries(
+    fmt: &str,
+    entries: &[(&str, &[u8])],
+    dir: &Path,
+    vol_names: &[&str],
+    password: Option<&str>,
+) -> Vec<(String, PathBuf)> {
+    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
+
+    let names: Vec<String> = vol_names.iter().map(|s| (*s).to_string()).collect();
+    let vols = match fmt {
+        "rar4" => create_rar4_volumes_real(entries, dir, &names, true, password).unwrap(),
+        "rar5" => create_rar5_volumes(entries, dir, &names, true, password).unwrap(),
+        _ => unreachable!(),
+    };
+    vols.into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+        .collect()
+}
+
 #[test]
 fn sha256_self_test_nist_abc() {
     let digest = sha256_digest(b"abc");
@@ -391,6 +411,21 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
         cache
     };
 
+    let assert_guard_invalidated_and_damaged =
+        |cache: &Arc<Mutex<NestedPar2Cache>>,
+         stage: &Path,
+         target_path: &Path,
+         full_md5: bool,
+         expected_slice: usize| {
+            let mut c = cache.lock().unwrap();
+            let verifier = c.checkout_verifier_for_set(stage, &set);
+            assert!(c.guard_for_path(target_path).is_none());
+            let vrep = verify_par2_set_with_mode(&set, stage, Some(&verifier), full_md5).unwrap();
+            assert!(vrep.needs_repair);
+            assert_eq!(vrep.files[0].damaged_slices, vec![expected_slice]);
+            assert_eq!(vrep.disk_reread_bytes, payload_len as u64);
+        };
+
     // 1. Confirm `par2_full_md5_verify = true` mode hits the cache with 0 disk re-read,
     //    then mutate a single byte in the middle of the file (keeping size & prefix unchanged,
     //    advancing mtime) and verify guard invalidation + damage detection.
@@ -406,7 +441,6 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
             .unwrap()
             .validate_on_disk(&target_path));
 
-        // Initial check in `full_md5_verify = true` mode: 0 disk re-read!
         {
             let mut c = cache.lock().unwrap();
             let verifier = c.checkout_verifier_for_set(&stage, &set);
@@ -418,67 +452,33 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
             c.checkin_verifier_after_verify(&stage, &set, verifier, &vrep);
         }
 
-        // Sleep past coarse OS filesystem timer tick (e.g. 4ms Linux HZ) and flip 1 byte in slice 3
-        // (middle of file, well beyond 16 KiB prefix) while keeping file length unchanged.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mid_off = 3 * slice_size + 4096;
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&target_path)
-                .unwrap();
+            let mut f = std::fs::OpenOptions::new().write(true).open(&target_path).unwrap();
             f.seek(SeekFrom::Start(mid_off)).unwrap();
             f.write_all(&[payload[mid_off as usize] ^ 0xFF]).unwrap();
-            // Explicitly advance mtime by 1s in case the host FS uses 1-second mtime resolution.
             let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
             let _ = f.set_modified(bumped);
         }
-        assert_eq!(
-            std::fs::metadata(&target_path).unwrap().len(),
-            payload_len as u64
-        );
-
-        let mut c = cache.lock().unwrap();
-        let verifier = c.checkout_verifier_for_set(&stage, &set);
-        assert!(
-            c.guard_for_path(&target_path).is_none(),
-            "mtime change on middle-byte mutation must invalidate VerifiedDiskFileGuard"
-        );
-        let vrep = verify_par2_set_with_mode(&set, &stage, Some(&verifier), true).unwrap();
-        assert!(vrep.needs_repair);
-        assert_eq!(vrep.files[0].damaged_slices, vec![3]);
-        assert_eq!(vrep.disk_reread_bytes, payload_len as u64);
+        assert_eq!(std::fs::metadata(&target_path).unwrap().len(), payload_len as u64);
+        assert_guard_invalidated_and_damaged(&cache, &stage, &target_path, true, 3);
     }
 
-    // 2. Prefix mutation in first 16 KiB WITH spoofed/restored exact mtime (same inode, same len,
-    //    same mtime): `prefix_16k_md5` guard check MUST catch it and invalidate!
+    // 2. Prefix mutation in first 16 KiB WITH spoofed/restored exact mtime: `prefix_16k_md5` catches it!
     {
         let tmp = tempfile::tempdir().unwrap();
         let stage = tmp.path().join("stage_prefix");
         let cache = extract_and_seed(&stage);
         let target_path = stage.join("payload.bin");
         let orig_modified = std::fs::metadata(&target_path).unwrap().modified().unwrap();
-
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&target_path)
-                .unwrap();
+            let mut f = std::fs::OpenOptions::new().write(true).open(&target_path).unwrap();
             f.seek(SeekFrom::Start(512)).unwrap();
             f.write_all(&[payload[512] ^ 0x01]).unwrap();
             f.set_modified(orig_modified).unwrap();
         }
-
-        let mut c = cache.lock().unwrap();
-        let verifier = c.checkout_verifier_for_set(&stage, &set);
-        assert!(
-            c.guard_for_path(&target_path).is_none(),
-            "prefix_16k_md5 check must catch in-place prefix mutation even with identical mtime/len/ino"
-        );
-        let vrep = verify_par2_set_with_mode(&set, &stage, Some(&verifier), false).unwrap();
-        assert!(vrep.needs_repair);
-        assert_eq!(vrep.files[0].damaged_slices, vec![0]);
-        assert_eq!(vrep.disk_reread_bytes, payload_len as u64);
+        assert_guard_invalidated_and_damaged(&cache, &stage, &target_path, false, 0);
     }
 
     // 3. Atomic file replacement (new inode, same filename and same file size): guard MUST invalidate.
@@ -487,24 +487,12 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
         let stage = tmp.path().join("stage_replace");
         let cache = extract_and_seed(&stage);
         let target_path = stage.join("payload.bin");
-
         let mut replacement = payload.clone();
-        let last_slice_off = (5 * slice_size) as usize + 128;
-        replacement[last_slice_off] ^= 0x80;
+        replacement[(5 * slice_size) as usize + 128] ^= 0x80;
         let replacement_tmp = stage.join("replacement.tmp");
         std::fs::write(&replacement_tmp, &replacement).unwrap();
         std::fs::rename(&replacement_tmp, &target_path).unwrap();
-
-        let mut c = cache.lock().unwrap();
-        let verifier = c.checkout_verifier_for_set(&stage, &set);
-        assert!(
-            c.guard_for_path(&target_path).is_none(),
-            "inode/mtime change from file replacement must invalidate VerifiedDiskFileGuard"
-        );
-        let vrep = verify_par2_set_with_mode(&set, &stage, Some(&verifier), true).unwrap();
-        assert!(vrep.needs_repair);
-        assert_eq!(vrep.files[0].damaged_slices, vec![5]);
-        assert_eq!(vrep.disk_reread_bytes, payload_len as u64);
+        assert_guard_invalidated_and_damaged(&cache, &stage, &target_path, true, 5);
     }
 }
 
@@ -775,7 +763,6 @@ fn read_published_single_file(storage: &str, expected_filename: &str) -> Vec<u8>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_reread() {
     use crate::engine::AddJobOptions;
-    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
 
     // Exact Codex P2-02 reproducer: 512 KiB `movie.mkv` + 8-slice `movie.par2` across
     // {ZIP, RAR4 compressed, RAR5 compressed} × {DirectUnpack OFF, ON} × {PAR2 before, after}.
@@ -818,28 +805,13 @@ async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_r
                     std::fs::write(&zp, build_test_stored_zip_archive(&entries)).unwrap();
                     vec![("outer.zip".to_string(), zp)]
                 }
-                "rar4" => create_rar4_volumes_real(
+                "rar4" | "rar5" => build_rar4_or_rar5_entries(
+                    fmt,
                     &entries,
                     build_tmp.path(),
-                    &["outer.part1.rar".to_string(), "outer.part2.rar".to_string()],
-                    true,
+                    &["outer.part1.rar", "outer.part2.rar"],
                     None,
-                )
-                .unwrap()
-                .into_iter()
-                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-                .collect(),
-                "rar5" => create_rar5_volumes(
-                    &entries,
-                    build_tmp.path(),
-                    &["outer.part1.rar".to_string(), "outer.part2.rar".to_string()],
-                    true,
-                    None,
-                )
-                .unwrap()
-                .into_iter()
-                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-                .collect(),
+                ),
                 _ => unreachable!(),
             };
 
@@ -922,7 +894,6 @@ async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_r
 async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poison_nested_par2_cache(
 ) {
     use crate::engine::AddJobOptions;
-    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
 
     let movie_len = 512 * 1024usize;
     let slice_size = 64 * 1024u64;
@@ -957,29 +928,13 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
             ("movie.mkv", clean_movie.as_slice()),
             ("movie.par2", idx_bytes.as_slice()),
         ];
-        let vols = if fmt == "rar4" {
-            create_rar4_volumes_real(
-                &entries,
-                build_tmp.path(),
-                &["enc.part1.rar".to_string(), "enc.part2.rar".to_string()],
-                true,
-                Some("real-nested-pw-99"),
-            )
-            .unwrap()
-        } else {
-            create_rar5_volumes(
-                &entries,
-                build_tmp.path(),
-                &["enc.part1.rar".to_string(), "enc.part2.rar".to_string()],
-                true,
-                Some("real-nested-pw-99"),
-            )
-            .unwrap()
-        };
-        let archive_files: Vec<(String, PathBuf)> = vols
-            .into_iter()
-            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-            .collect();
+        let archive_files = build_rar4_or_rar5_entries(
+            fmt,
+            &entries,
+            build_tmp.path(),
+            &["enc.part1.rar", "enc.part2.rar"],
+            Some("real-nested-pw-99"),
+        );
         let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
             &format!("pw_retry_{fmt}"),
             &archive_files,
@@ -1056,29 +1011,13 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
                     (rec_name.as_str(), rec_bytes.as_slice()),
                 ]
             };
-            let vols = if fmt == "rar4" {
-                create_rar4_volumes_real(
-                    &entries,
-                    build_tmp.path(),
-                    &["dmg.part1.rar".to_string(), "dmg.part2.rar".to_string()],
-                    true,
-                    None,
-                )
-                .unwrap()
-            } else {
-                create_rar5_volumes(
-                    &entries,
-                    build_tmp.path(),
-                    &["dmg.part1.rar".to_string(), "dmg.part2.rar".to_string()],
-                    true,
-                    None,
-                )
-                .unwrap()
-            };
-            let archive_files: Vec<(String, PathBuf)> = vols
-                .into_iter()
-                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-                .collect();
+            let archive_files = build_rar4_or_rar5_entries(
+                fmt,
+                &entries,
+                build_tmp.path(),
+                &["dmg.part1.rar", "dmg.part2.rar"],
+                None,
+            );
             let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
                 &format!("dmg_{fmt}_{par2_before}"),
                 &archive_files,
@@ -1141,7 +1080,7 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
 async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_multiset_slot_parking(
 ) {
     use crate::engine::AddJobOptions;
-    use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
+    use nzbrush_core::archive::create_rar5_volumes;
 
     // 1. 9 MiB payload (> 8 MiB late-PAR2 retention cap!) with `movie.par2` BEFORE `movie.mkv`
     //    on both compressed RAR4 and compressed RAR5 with `DirectUnpack ON` -> pure O(1)-RAM
@@ -1170,30 +1109,8 @@ async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_m
             ("movie.par2", large_par2_bytes.as_slice()),
             ("movie.mkv", large_movie.as_slice()),
         ];
-        let vols = if fmt == "rar4" {
-            // Single volume so `movie.par2` completes sequentially before 9 MiB `movie.mkv` begins.
-            create_rar4_volumes_real(
-                &entries,
-                build_tmp.path(),
-                &["large.rar".to_string()],
-                true,
-                None,
-            )
-            .unwrap()
-        } else {
-            create_rar5_volumes(
-                &entries,
-                build_tmp.path(),
-                &["large.rar".to_string()],
-                true,
-                None,
-            )
-            .unwrap()
-        };
-        let archive_files: Vec<(String, PathBuf)> = vols
-            .into_iter()
-            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-            .collect();
+        let archive_files =
+            build_rar4_or_rar5_entries(fmt, &entries, build_tmp.path(), &["large.rar"], None);
         let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
             &format!("large9m_{fmt}"),
             &archive_files,

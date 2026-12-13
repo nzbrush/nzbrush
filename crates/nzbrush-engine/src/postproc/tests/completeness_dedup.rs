@@ -5,29 +5,20 @@ fn dedup_suffix_stripping_content_verification_and_reconstructed_spec_matching()
     use nzbrush_core::state::{JobSegmentRecord, SegmentState};
 
     // 1. Positive decimal dedup suffix stripping matches `deduplicate_job_filename` conventions.
-    assert_eq!(
-        strip_dedup_filename_suffix("x.1.bin").as_deref(),
-        Some("x.bin")
-    );
-    assert_eq!(
-        strip_dedup_filename_suffix("sub/a.b.12.rar").as_deref(),
-        Some("sub/a.b.rar")
-    );
-    assert_eq!(
-        strip_dedup_filename_suffix("payload.1").as_deref(),
-        Some("payload")
-    );
-    assert_eq!(
-        strip_dedup_filename_suffix(".hidden.2").as_deref(),
-        Some(".hidden")
-    );
-    // Reject leading zeros, zero, non-numeric, and unsuffixed names.
-    assert_eq!(strip_dedup_filename_suffix("x.0.bin"), None);
-    assert_eq!(strip_dedup_filename_suffix("x.01.bin"), None);
-    assert_eq!(strip_dedup_filename_suffix("release.001"), None);
-    assert_eq!(strip_dedup_filename_suffix("archive.part1.rar"), None);
-    assert_eq!(strip_dedup_filename_suffix(".1"), None);
-    assert_eq!(strip_dedup_filename_suffix("x.bin"), None);
+    for (input, expected) in [
+        ("x.1.bin", Some("x.bin")),
+        ("sub/a.b.12.rar", Some("sub/a.b.rar")),
+        ("payload.1", Some("payload")),
+        (".hidden.2", Some(".hidden")),
+        ("x.0.bin", None),
+        ("x.01.bin", None),
+        ("release.001", None),
+        ("archive.part1.rar", None),
+        (".1", None),
+        ("x.bin", None),
+    ] {
+        assert_eq!(strip_dedup_filename_suffix(input).as_deref(), expected);
+    }
 
     // 2. Content verification requires matching verified segments & bounds, never different bytes.
     let tmp = tempfile::tempdir().unwrap();
@@ -198,167 +189,92 @@ fn content_verified_duplicate_rejects_zero_only_verified_segments() {
 
 #[test]
 fn absent_multivolume_archive_dedup_sibling_exempts_only_safe_multivolume_cases() {
-    // 1. w4 / v8: absent `nr.part2.rar` replaced by extracted `nr.part2.1.rar`.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let extracted = [
-            w.join("nr.part1.rar"),
-            w.join("nr.part2.1.rar"),
-            w.join("nr.part3.rar"),
-            w.join("nr.part4.rar"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"rar-vol").unwrap();
+    let seed_set = |w: &Path, extracted: &[&str], extra: &[&str]| -> HashSet<PathBuf> {
+        let mut sources = HashSet::new();
+        for rel in extracted {
+            let p = w.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, b"rar-vol").unwrap();
+            sources.insert(p);
         }
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "nr.part2.rar",
-            &sources
-        ));
-        // On-disk file must NEVER be exempted even if damaged/empty.
-        std::fs::write(w.join("nr.part2.rar"), b"").unwrap();
-        assert!(!is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "nr.part2.rar",
-            &sources
-        ));
+        for rel in extra {
+            let p = w.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, b"extra").unwrap();
+        }
+        sources
+    };
+
+    // 1..5: Table of multi-volume vs single-volume RAR dedup sibling exemption cases.
+    for (extracted, extra, checks) in [
+        (
+            &["nr.part1.rar", "nr.part2.1.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &[][..],
+            &[("nr.part2.rar", true)][..],
+        ),
+        (
+            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.1.rar"][..],
+            &[][..],
+            &[("nr.part4.rar", true)][..],
+        ),
+        (
+            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &["readme.1.txt"][..],
+            &[("nr.part4.1.rar", true)][..],
+        ),
+        (
+            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &["nr.part1.1.rar"][..],
+            &[("nr.part4.1.rar", false)][..],
+        ),
+        (
+            &["nr.part1.1.rar", "nr.part2.1.rar", "nr.part3.1.rar", "nr.part4.1.rar"][..],
+            &["nr.part1.rar"][..],
+            &[("nr.part4.rar", false)][..],
+        ),
+        (
+            &["pack.1.rar", "other.part1.rar", "other.part2.rar"][..],
+            &[][..],
+            &[("pack.rar", false), ("pack.2.rar", false)][..],
+        ),
+        (
+            &["CD1/foo.1.rar", "CD1/foo.r00", "CD1/foo.r01"][..],
+            &[][..],
+            &[
+                ("CD1/foo.rar", true),
+                ("CD1/foo.1.r00", true),
+                ("CD2/foo.rar", false),
+            ][..],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let _ = std::fs::create_dir_all(tmp.path().join("CD2"));
+        let sources = seed_set(tmp.path(), extracted, extra);
+        for &(candidate, expected) in checks {
+            assert_eq!(
+                is_absent_multivolume_archive_dedup_sibling(tmp.path(), candidate, &sources),
+                expected,
+                "candidate={candidate} extracted={extracted:?} extra={extra:?}"
+            );
+        }
     }
 
-    // 2. w5 / v7: absent `nr.part4.rar` replaced by extracted `nr.part4.1.rar`.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let extracted = [
-            w.join("nr.part1.rar"),
-            w.join("nr.part2.rar"),
-            w.join("nr.part3.rar"),
-            w.join("nr.part4.1.rar"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"rar-vol").unwrap();
-        }
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "nr.part4.rar",
-            &sources
-        ));
-    }
-
-    // 3. v14: absent redundant `nr.part4.1.rar` alongside extracted `nr.part1..4.rar`,
-    //    even with unrelated `.1.` non-archive file on disk; must reject once an unextracted
-    //    `nr.part1.1.rar` (distinct 2nd archive set B) sits on disk.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let extracted = [
-            w.join("nr.part1.rar"),
-            w.join("nr.part2.rar"),
-            w.join("nr.part3.rar"),
-            w.join("nr.part4.rar"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"rar-vol").unwrap();
-        }
-        std::fs::write(w.join("readme.1.txt"), b"unrelated").unwrap();
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "nr.part4.1.rar",
-            &sources
-        ));
-
-        // Add unextracted `nr.part1.1.rar` belonging to an incomplete distinct 2nd set B.
-        std::fs::write(w.join("nr.part1.1.rar"), b"set-b-vol1").unwrap();
-        assert!(
-            !is_absent_multivolume_archive_dedup_sibling(w, "nr.part4.1.rar", &sources),
-            "absent volume of incomplete 2nd set B must never be exempted"
-        );
-    }
-
-    // 4. Mirror incomplete set A: set B (`nr.part1.1..4.1.rar`) extracted while unextracted
-    //    `nr.part1.rar` sits on disk and `nr.part4.rar` is absent -> must reject.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let extracted = [
-            w.join("nr.part1.1.rar"),
-            w.join("nr.part2.1.rar"),
-            w.join("nr.part3.1.rar"),
-            w.join("nr.part4.1.rar"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"set-b").unwrap();
-        }
-        std::fs::write(w.join("nr.part1.rar"), b"set-a-vol1").unwrap();
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(!is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "nr.part4.rar",
-            &sources
-        ));
-    }
-
-    // 5. svd6 / standalone single-volume RAR: `pack.rar` vs `pack.1.rar` must NEVER be exempted,
-    //    even if an unrelated multi-volume RAR set was also extracted in the same directory.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let extracted = [
-            w.join("pack.1.rar"),
-            w.join("other.part1.rar"),
-            w.join("other.part2.rar"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"rar").unwrap();
-        }
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(!is_absent_multivolume_archive_dedup_sibling(
-            w, "pack.rar", &sources
-        ));
-        assert!(!is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "pack.2.rar",
-            &sources
-        ));
-    }
-
-    // 6. Legacy multi-volume RAR (`.rar` + `.r00` + `.r01`) and subdirectory isolation.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let w = tmp.path();
-        let cd1 = w.join("CD1");
-        let cd2 = w.join("CD2");
-        std::fs::create_dir_all(&cd1).unwrap();
-        std::fs::create_dir_all(&cd2).unwrap();
-        let extracted = [
-            cd1.join("foo.1.rar"),
-            cd1.join("foo.r00"),
-            cd1.join("foo.r01"),
-        ];
-        for p in &extracted {
-            std::fs::write(p, b"legacy-rar").unwrap();
-        }
-        let sources: HashSet<PathBuf> = extracted.into_iter().collect();
-        assert!(is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "CD1/foo.rar",
-            &sources
-        ));
-        assert!(is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "CD1/foo.1.r00",
-            &sources
-        ));
-        // Sibling directory must not cross-exempt.
-        assert!(!is_absent_multivolume_archive_dedup_sibling(
-            w,
-            "CD2/foo.rar",
-            &sources
-        ));
-    }
+    // On-disk file must NEVER be exempted even if damaged/empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let sources = seed_set(
+        tmp.path(),
+        &["nr.part1.rar", "nr.part2.1.rar", "nr.part3.rar", "nr.part4.rar"],
+        &["nr.part2.rar"],
+    );
+    assert!(!is_absent_multivolume_archive_dedup_sibling(
+        tmp.path(),
+        "nr.part2.rar",
+        &sources
+    ));
 }
 
 #[tokio::test]
@@ -563,150 +479,80 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     };
 
     let mark_intact_4seg = |h: &PostProcTestHarness, file_index: usize| {
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                file_index,
-                &[
-                    (1, 0, 4096, 0),
-                    (2, 4096, 4096, 0),
-                    (3, 8192, 4096, 0),
-                    (4, 12_288, 4096, 0),
-                ],
-                16_384,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), file_index, Some(16_384), None, true)
-            .unwrap();
+        h.mark_verified_segments_completed(
+            file_index,
+            &[
+                (1, 0, 4096, 0),
+                (2, 4096, 4096, 0),
+                (3, 8192, 4096, 0),
+                (4, 12_288, 4096, 0),
+            ],
+            16_384,
+        );
     };
+    let mut damaged_seg2 = content_a.clone();
+    damaged_seg2[4096..8192].fill(0);
+    let mut damaged_seg3 = content_a.clone();
+    damaged_seg3[8192..12_288].fill(0);
 
-    // 1. dm10: `x.bin` intact completed, `x.1.bin` missing seg 3, NO PAR2 -> removes damaged
-    //    `x.1.bin` and publishes clean `x.bin`.
-    {
-        let mut h = make_env(
+    // 1..3: dm10 (missing seg 3 in dup), dm11 (missing seg 2 in primary), dm12 (omitted seg 3 in dup).
+    for (tag, pp_level, dup_segs, primary_damaged, missing_seg, expected_log) in [
+        (
             "dm10_no_par2",
             PostProcessLevel::Delete,
-            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
-        );
-        let mut damaged = content_a.clone();
-        damaged[8192..12_288].fill(0);
-        h.write_work_file("x.bin", &content_a);
-        h.write_work_file("x.1.bin", &damaged);
-        mark_intact_4seg(&h, 0);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
-                12_288,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 3);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(32_768).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
-                assert!(!final_dir.join("x.1.bin").exists());
-                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains("Removed damaged duplicate 'x.1.bin'"),
-                    "stage log should record dm10 cleanup: {slog}"
-                );
-            }
-            other => panic!("dm10: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 2. dm11: `x.bin` missing seg 2, `x.1.bin` intact completed, NO PAR2 (at `pp=Repair`) ->
-    //    replaces damaged `x.bin` with intact `x.1.bin` and publishes byte-exact `x.bin`.
-    {
-        let mut h = make_env(
+            &[1u32, 2, 3, 4][..],
+            false,
+            &[3u32][..],
+            "Removed damaged duplicate 'x.1.bin'",
+        ),
+        (
             "dm11_no_par2",
             PostProcessLevel::Repair,
-            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
-        );
-        let mut damaged = content_a.clone();
-        damaged[4096..8192].fill(0);
-        h.write_work_file("x.bin", &damaged);
-        h.write_work_file("x.1.bin", &content_a);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
-                12_288,
-            )
-            .unwrap();
-        h.mark_segment_missing(0, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
-            .unwrap();
-        mark_intact_4seg(&h, 1);
-
-        let res = h.bytes_tried(32_768).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
-                assert!(!final_dir.join("x.1.bin").exists());
-                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains(
-                        "Replaced damaged 'x.bin' with verified intact duplicate 'x.1.bin'"
-                    ),
-                    "stage log should record dm11 replacement: {slog}"
-                );
-            }
-            other => panic!("dm11: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 3. dm12: `x.bin` intact completed, `x.1.bin` incomplete assembly (omitted NZB seg 3, all
-    //    listed segs Verified, `completed=false`), NO PAR2 -> removes damaged `x.1.bin`.
-    {
-        let mut h = make_env(
+            &[1u32, 2, 3, 4][..],
+            true,
+            &[2u32][..],
+            "Replaced damaged 'x.bin' with verified intact duplicate 'x.1.bin'",
+        ),
+        (
             "dm12_no_par2",
             PostProcessLevel::Delete,
-            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 4])],
-        );
-        let mut damaged = content_a.clone();
-        damaged[8192..12_288].fill(0);
-        h.write_work_file("x.bin", &content_a);
-        h.write_work_file("x.1.bin", &damaged);
-        mark_intact_4seg(&h, 0);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
+            &[1u32, 2, 4][..],
+            false,
+            &[][..],
+            "Removed damaged duplicate 'x.1.bin' (incomplete assembly / missing NZB segment; verified base 'x.bin')",
+        ),
+    ] {
+        let mut h = make_env(tag, pp_level, &[("x.bin", &[1, 2, 3, 4]), ("x.bin", dup_segs)]);
+        if primary_damaged {
+            h.write_work_file("x.bin", &damaged_seg2);
+            h.write_work_file("x.1.bin", &content_a);
+            h.mark_partial_file(
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+                missing_seg,
+                16_384,
+            );
+            mark_intact_4seg(&h, 1);
+        } else {
+            h.write_work_file("x.bin", &content_a);
+            h.write_work_file("x.1.bin", &damaged_seg3);
+            mark_intact_4seg(&h, 0);
+            h.mark_partial_file(
                 1,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
-                12_288,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
-            .unwrap();
+                missing_seg,
+                16_384,
+            );
+        }
 
-        let res = h.bytes_tried(32_768).run_ok().await;
-
-        match res {
+        match h.bytes_tried(32_768).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
                 let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains(
-                        "Removed damaged duplicate 'x.1.bin' (incomplete assembly / missing NZB segment; verified base 'x.bin')"
-                    ),
-                    "stage log should record dm12 cleanup: {slog}"
-                );
+                assert!(slog.contains(expected_log), "{tag}: {slog}");
             }
-            other => panic!("dm12: expected Completed, got {other:?}"),
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 
@@ -722,45 +568,24 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
                 ("x.bin", &[1, 2, 3, 4]),
             ],
         );
-        let mut damaged_primary = content_a.clone();
-        damaged_primary[4096..8192].fill(0);
-        let mut damaged_dup = content_a.clone();
-        damaged_dup[8192..12_288].fill(0);
-        h.write_work_file("x.bin", &damaged_primary);
-        h.write_work_file("x.1.bin", &damaged_dup);
+        h.write_work_file("x.bin", &damaged_seg2);
+        h.write_work_file("x.1.bin", &damaged_seg3);
         h.write_work_file("x.2.bin", &content_a);
-
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
-                12_288,
-            )
-            .unwrap();
-        h.mark_segment_missing(0, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
-            .unwrap();
-
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
-                12_288,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 3);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
-            .unwrap();
-
+        h.mark_partial_file(
+            0,
+            &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+            &[2],
+            16_384,
+        );
+        h.mark_partial_file(
+            1,
+            &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+            &[3],
+            16_384,
+        );
         mark_intact_4seg(&h, 2);
 
-        let res = h.bytes_tried(49_152).run_ok().await;
-
-        match res {
+        match h.bytes_tried(49_152).run_ok().await {
             PostProcResult::Completed {
                 final_dir,
                 final_files,
@@ -770,131 +595,70 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
                 assert!(!final_dir.join("x.2.bin").exists());
-                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                assert!(
-                    slog.contains("Removed damaged duplicate 'x.1.bin'"),
-                    "stage log should record Case A removal of x.1.bin: {slog}"
-                );
-                assert!(
-                    slog.contains(
-                        "Replaced damaged 'x.bin' with verified intact duplicate 'x.2.bin'"
-                    ),
-                    "stage log should record Case B replacement with x.2.bin: {slog}"
+                h.assert_stage_action("Repair", "Removed damaged duplicate 'x.1.bin'", "3-copy");
+                h.assert_stage_action(
+                    "Repair",
+                    "Replaced damaged 'x.bin' with verified intact duplicate 'x.2.bin'",
+                    "3-copy",
                 );
             }
             other => panic!("3-copy: expected Completed, got {other:?}"),
         }
     }
 
-    // 5a. Negative control (`dm5` without PAR2, Case A & Case B): different content -> MUST FAIL
-    //     and preserve BOTH files untouched.
-    for (tag, primary_damaged) in [("dm5_no_par2_case_a", false), ("dm5_no_par2_case_b", true)] {
-        let mut h = make_env(
-            tag,
-            PostProcessLevel::Delete,
-            &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
-        );
-        let base_path = h.work_dir().join("x.bin");
-        let dup_path = h.work_dir().join("x.1.bin");
-        if primary_damaged {
-            let mut damaged_a = content_a.clone();
-            damaged_a[4096..8192].fill(0);
-            h.write_work_file("x.bin", &damaged_a);
-            h.write_work_file("x.1.bin", &content_b);
-            h.store
-                .mark_segments_verified_batch(
-                    h.nzo_id(),
-                    0,
-                    &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
-                    12_288,
-                )
-                .unwrap();
-            h.mark_segment_missing(0, 2);
-            h.store
-                .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
-                .unwrap();
-            mark_intact_4seg(&h, 1);
-        } else {
-            let mut damaged_b = content_b.clone();
-            damaged_b[8192..12_288].fill(0);
-            h.write_work_file("x.bin", &content_a);
-            h.write_work_file("x.1.bin", &damaged_b);
-            mark_intact_4seg(&h, 0);
-            h.store
-                .mark_segments_verified_batch(
-                    h.nzo_id(),
-                    1,
-                    &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
-                    12_288,
-                )
-                .unwrap();
-            h.mark_segment_missing(1, 3);
-            h.store
-                .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
-                .unwrap();
-        }
-
-        let res = h.bytes_tried(32_768).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                let expected = if primary_damaged { "x.bin" } else { "x.1.bin" };
-                assert!(reason.contains(expected), "{tag}: {reason}");
-                assert!(base_path.is_file(), "{tag}: x.bin must be preserved");
-                assert!(dup_path.is_file(), "{tag}: x.1.bin must be preserved");
-            }
-            other => panic!("{tag}: expected Failed for distinct content, got {other:?}"),
-        }
-    }
-
-    // 5b. Negative control (`z1` without PAR2, Case A & Case B): zero-only verified segment ->
-    //     MUST FAIL and preserve BOTH files untouched.
+    // 5a & 5b: Negative controls (`dm5` distinct content & `z1` zero-only verified segment, Case A & B).
+    let mut damaged_b = content_b.clone();
+    damaged_b[8192..12_288].fill(0);
     let mut base_with_zero_tail = content_a.clone();
     base_with_zero_tail[12_288..16_384].fill(0);
     let all_zero_file = vec![0u8; 16_384];
-    for (tag, primary_damaged) in [("z1_no_par2_case_a", false), ("z1_no_par2_case_b", true)] {
+
+    for (tag, fname, dup_fname, primary_damaged, zero_only) in [
+        ("dm5_no_par2_case_a", "x.bin", "x.1.bin", false, false),
+        ("dm5_no_par2_case_b", "x.bin", "x.1.bin", true, false),
+        ("z1_no_par2_case_a", "same.bin", "same.1.bin", false, true),
+        ("z1_no_par2_case_b", "same.bin", "same.1.bin", true, true),
+    ] {
         let mut h = make_env(
             tag,
             PostProcessLevel::Delete,
-            &[("same.bin", &[1, 2, 3, 4]), ("same.bin", &[1, 2, 3, 4])],
+            &[(fname, &[1, 2, 3, 4]), (fname, &[1, 2, 3, 4])],
         );
         let (intact_idx, damaged_idx) = if primary_damaged { (1, 0) } else { (0, 1) };
-        let (base_path, dup_path) = if primary_damaged {
-            (
-                h.write_work_file("same.bin", &all_zero_file),
-                h.write_work_file("same.1.bin", &base_with_zero_tail),
-            )
-        } else {
-            (
-                h.write_work_file("same.bin", &base_with_zero_tail),
-                h.write_work_file("same.1.bin", &all_zero_file),
-            )
+        let (p_bytes, d_bytes): (&[u8], &[u8]) = match (zero_only, primary_damaged) {
+            (false, true) => (&damaged_seg2, &content_b),
+            (false, false) => (&content_a, &damaged_b),
+            (true, true) => (&all_zero_file, &base_with_zero_tail),
+            (true, false) => (&base_with_zero_tail, &all_zero_file),
         };
+        let base_path = h.write_work_file(fname, p_bytes);
+        let dup_path = h.write_work_file(dup_fname, d_bytes);
         mark_intact_4seg(&h, intact_idx);
-        for seg_num in 1..=3 {
-            h.mark_segment_missing(damaged_idx, seg_num);
+        if zero_only {
+            h.mark_partial_file(damaged_idx, &[(4, 12_288, 4096, 0)], &[1, 2, 3], 16_384);
+        } else if primary_damaged {
+            h.mark_partial_file(
+                0,
+                &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
+                &[2],
+                16_384,
+            );
+        } else {
+            h.mark_partial_file(
+                1,
+                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
+                &[3],
+                16_384,
+            );
         }
-        h.store
-            .mark_segments_verified_batch(h.nzo_id(), damaged_idx, &[(4, 12_288, 4096, 0)], 4096)
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), damaged_idx, Some(16_384), None, false)
-            .unwrap();
 
-        let res = h.bytes_tried(32_768).run_ok().await;
-
-        match res {
+        match h.bytes_tried(32_768).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
-                let expected = if primary_damaged {
-                    "same.bin"
-                } else {
-                    "same.1.bin"
-                };
+                let expected = if primary_damaged { fname } else { dup_fname };
                 assert!(reason.contains(expected), "{tag}: {reason}");
-                assert!(base_path.is_file(), "{tag}: same.bin must be preserved");
-                assert!(dup_path.is_file(), "{tag}: same.1.bin must be preserved");
+                assert!(base_path.is_file() && dup_path.is_file(), "{tag}");
             }
-            other => panic!("{tag}: expected Failed for zero-only verified seg, got {other:?}"),
+            other => panic!("{tag}: expected Failed, got {other:?}"),
         }
     }
 }
@@ -933,237 +697,71 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
     );
     let mut damaged_v2 = v_bytes[1].clone();
     damaged_v2[..4096].fill(0);
+    let mut damaged_mid_v2 = v_bytes[1].clone();
+    damaged_mid_v2[4096..8192].fill(0);
+    let total_v2 = v_bytes[1].len() as u64;
 
-    let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
+    // 1 (`d2@Unpack` Case B head hole), 1b (`d2@Unpack` Case B mid hole), 2 (`d2@Unpack` Case A).
+    for (tag, primary_damaged, mid_hole, expected_repair_action) in [
+        ("d2_unpack_case_b", true, false, Some("Replaced damaged 'nr.part2.rar'")),
+        ("d2_unpack_case_b_mid_hole", true, true, None),
+        ("d2_unpack_case_a", false, false, Some("Removed damaged duplicate 'nr.part2.1.rar'")),
+    ] {
+        let dmg_segs: &[u32] = if mid_hole { &[1, 2, 3] } else { &[1, 2] };
+        let (p_segs, d_segs): (&[u32], &[u32]) = if primary_damaged {
+            (dmg_segs, &[1])
+        } else {
+            (&[1], dmg_segs)
+        };
         let mut h = PostProcTestHarness::with_file_segments(
             &tmp.path().join(tag),
             tag,
             PostProcessLevel::Unpack,
-            file_specs,
+            &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", p_segs),
+                ("nr.part2.rar", d_segs),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+            ],
         );
         h.no_deobfuscate();
-        h
-    };
-    let mark_damaged_v2 = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
-        h.mark_segment_missing(fidx, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                fidx,
-                &[(2, 4096, total_len - 4096, 0)],
-                total_len - 4096,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
-            .unwrap();
-    };
 
-    // 1. d2@Unpack (Case B): damaged primary `nr.part2.rar` (4 KiB hole in seg 1) + intact dedup
-    //    sibling `nr.part2.1.rar` at `pp=Unpack` -> extracts `payload.bin` AND atomically replaces
-    //    damaged `nr.part2.rar` with intact `nr.part2.1.rar` so ONLY intact `nr.part1..4.rar` +
-    //    `payload.bin` are published.
-    {
-        let mut h = make_env(
-            "d2_unpack_case_b",
-            &[
-                ("nr.part1.rar", &[1]),
-                ("nr.part2.rar", &[1, 2]),
-                ("nr.part2.rar", &[1]),
-                ("nr.part3.rar", &[1]),
-                ("nr.part4.rar", &[1]),
-            ],
-        );
+        let dmg_bytes = if mid_hole { &damaged_mid_v2 } else { &damaged_v2 };
         h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", &damaged_v2);
-        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part2.rar", if primary_damaged { dmg_bytes } else { &v_bytes[1] });
+        h.write_work_file("nr.part2.1.rar", if primary_damaged { &v_bytes[1] } else { dmg_bytes });
         h.write_work_file("nr.part3.rar", &v_bytes[2]);
         h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
         h.mark_file_completed(0, v_bytes[0].len() as u64);
-        mark_damaged_v2(&h, 1, v_bytes[1].len() as u64);
-        h.mark_file_completed(2, v_bytes[1].len() as u64);
-        h.mark_file_completed(3, v_bytes[2].len() as u64);
-        h.mark_file_completed(4, v_bytes[3].len() as u64);
-
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                let entries: Vec<String> = std::fs::read_dir(&final_dir)
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .collect();
-                assert!(
-                    final_dir.join("payload.bin").is_file(),
-                    "d2@Unpack Case B missing payload.bin; final_dir={entries:?}, stage_log={:?}",
-                    h.job.stage_log
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part1.rar")).unwrap(),
-                    v_bytes[0]
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1],
-                    "d2@Unpack must publish intact nr.part2.rar instead of the 4 KiB-hole copy"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part3.rar")).unwrap(),
-                    v_bytes[2]
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part4.rar")).unwrap(),
-                    v_bytes[3]
-                );
-                assert!(
-                    !final_dir.join("nr.part2.1.rar").exists(),
-                    "d2@Unpack must not leave redundant nr.part2.1.rar behind after replacing nr.part2.rar"
-                );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Repair"
-                        && s.actions
-                            .iter()
-                            .any(|a| a.contains("Replaced damaged 'nr.part2.rar'"))),
-                    "d2@Unpack Case B must record replacement in Repair stage, got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("d2@Unpack Case B: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 1b. d2@Unpack (Case B, middle 4 KiB hole in seg 2 while seg 1 header & seg 3 are intact):
-    //     both `nr.part2.rar` and `nr.part2.1.rar` have valid RAR5 headers and land in
-    //     `archive_source_files`; `pp=Unpack` must still replace damaged `nr.part2.rar` with
-    //     intact `nr.part2.1.rar`.
-    {
-        let mut damaged_mid_v2 = v_bytes[1].clone();
-        damaged_mid_v2[4096..8192].fill(0);
-        let total_v2 = v_bytes[1].len() as u64;
-        let mut h = make_env(
-            "d2_unpack_case_b_mid_hole",
-            &[
-                ("nr.part1.rar", &[1]),
-                ("nr.part2.rar", &[1, 2, 3]),
-                ("nr.part2.rar", &[1]),
-                ("nr.part3.rar", &[1]),
-                ("nr.part4.rar", &[1]),
-            ],
-        );
-        h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", &damaged_mid_v2);
-        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
-        h.write_work_file("nr.part3.rar", &v_bytes[2]);
-        h.write_work_file("nr.part4.rar", &v_bytes[3]);
-
-        h.mark_file_completed(0, v_bytes[0].len() as u64);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
+        let (dmg_idx, intact_idx) = if primary_damaged { (1, 2) } else { (2, 1) };
+        if mid_hole {
+            h.mark_partial_file(
+                dmg_idx,
                 &[(1, 0, 4096, 0), (3, 8192, total_v2 - 8192, 0)],
-                total_v2 - 4096,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(total_v2), None, false)
-            .unwrap();
-        h.mark_file_completed(2, total_v2);
-        h.mark_file_completed(3, v_bytes[2].len() as u64);
-        h.mark_file_completed(4, v_bytes[3].len() as u64);
-
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1],
-                    "d2@Unpack mid-hole must publish intact nr.part2.rar"
-                );
-                assert!(
-                    !final_dir.join("nr.part2.1.rar").exists(),
-                    "d2@Unpack mid-hole must not leave nr.part2.1.rar behind"
-                );
-            }
-            other => panic!("d2@Unpack Case B mid-hole: expected Completed, got {other:?}"),
+                &[2],
+                total_v2,
+            );
+        } else {
+            h.mark_partial_file(dmg_idx, &[(2, 4096, total_v2 - 4096, 0)], &[1], total_v2);
         }
-    }
-
-    // 2. d2@Unpack (Case A): intact primary `nr.part2.rar` + damaged dedup sibling `nr.part2.1.rar`
-    //    at `pp=Unpack` -> extracts `payload.bin` AND deletes damaged `nr.part2.1.rar` so ONLY
-    //    intact `nr.part1..4.rar` + `payload.bin` are published.
-    {
-        let mut h = make_env(
-            "d2_unpack_case_a",
-            &[
-                ("nr.part1.rar", &[1]),
-                ("nr.part2.rar", &[1]),
-                ("nr.part2.rar", &[1, 2]),
-                ("nr.part3.rar", &[1]),
-                ("nr.part4.rar", &[1]),
-            ],
-        );
-        h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", &v_bytes[1]);
-        h.write_work_file("nr.part2.1.rar", &damaged_v2);
-        h.write_work_file("nr.part3.rar", &v_bytes[2]);
-        h.write_work_file("nr.part4.rar", &v_bytes[3]);
-
-        h.mark_file_completed(0, v_bytes[0].len() as u64);
-        h.mark_file_completed(1, v_bytes[1].len() as u64);
-        mark_damaged_v2(&h, 2, v_bytes[1].len() as u64);
+        h.mark_file_completed(intact_idx, total_v2);
         h.mark_file_completed(3, v_bytes[2].len() as u64);
         h.mark_file_completed(4, v_bytes[3].len() as u64);
 
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried(payload.len() as u64).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part1.rar")).unwrap(),
-                    v_bytes[0]
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1]
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part3.rar")).unwrap(),
-                    v_bytes[2]
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part4.rar")).unwrap(),
-                    v_bytes[3]
-                );
-                assert!(
-                    !final_dir.join("nr.part2.1.rar").exists(),
-                    "d2@Unpack Case A must delete damaged nr.part2.1.rar before publishing"
-                );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Repair"
-                        && s.actions
-                            .iter()
-                            .any(|a| a.contains("Removed damaged duplicate 'nr.part2.1.rar'"))),
-                    "d2@Unpack Case A must record removal in Repair stage, got {:?}",
-                    h.job.stage_log
-                );
+                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                for (i, name) in vol_names.iter().enumerate() {
+                    assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), v_bytes[i]);
+                }
+                assert!(!final_dir.join("nr.part2.1.rar").exists(), "{tag}");
+                if let Some(expected_act) = expected_repair_action {
+                    h.assert_stage_action("Repair", expected_act, tag);
+                }
             }
-            other => panic!("d2@Unpack Case A: expected Completed, got {other:?}"),
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 }

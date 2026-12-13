@@ -17,198 +17,100 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         PostProcTestHarness::with_file_segments(&tmp.path().join(tag), tag, pp_level, file_specs)
     };
 
-    // 1. s1: intact x.bin + damaged x.nfo + complete x.sfv listing both x.bin and x.nfo at pp=Repair -> Completed.
-    {
-        let mut h = make_env(
-            "sfv_s1_damaged_nfo",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.nfo", &[1, 2]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\nx.nfo {x_nfo_crc:08x}\r\n").into_bytes();
-        let mut damaged_nfo = x_nfo_intact.clone();
-        damaged_nfo[0..10].fill(0);
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.nfo", &damaged_nfo);
-        h.write_work_file("x.sfv", &sfv_bytes);
+    // 1..4: Positive `x.bin` + `x.sfv` subcases at pp=Repair (s1 damaged/missing nfo, s3a nul hole,
+    //       s6a omitted tail seg, and UTF-8 BOM + CP437 comment + exempted .rev).
+    let mut damaged_nfo = x_nfo_intact.clone();
+    damaged_nfo[..10].fill(0);
+    let mut sfv_hole = vec![0u8; 64];
+    sfv_hole.extend_from_slice(b"corrupt_tail_no_hex_here\n");
+    let sfv_trunc = b"x.bin deadbeef_trunc_badhex".to_vec();
+    let mut sfv_cp437 = b"\xEF\xBB\xBF; Scene \xB0\xB1\xB2\xDB caf\xE9\r\nmissing.rev BADHEX_EXEMPTED\r\n".to_vec();
+    sfv_cp437.extend_from_slice(format!("x.bin {x_bin_crc:08X}\r\n").as_bytes());
+    let sfv_both_crlf = format!("x.bin {x_bin_crc:08x}\r\nx.nfo {x_nfo_crc:08x}\r\n").into_bytes();
+    let sfv_both_lf = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
 
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_segment_missing(1, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(2, 10, (damaged_nfo.len() - 10) as u64, 0)],
-                damaged_nfo.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(damaged_nfo.len() as u64), None, false)
-            .unwrap();
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
-                    "expected SFV verified 1 file(s) in Verify stage, got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("s1 damaged nfo: expected Completed, got {other:?}"),
-        }
+    enum PosCase<'a> {
+        DamagedNfo,
+        MissingNfo,
+        IncompleteSfvNulHole(&'a [u8]),
+        IncompleteSfvOmittedTail(&'a [u8]),
+        CompleteSfv(&'a [u8]),
     }
 
-    // 1b. s1 (missing x.nfo): intact x.bin + missing x.nfo + complete x.sfv at pp=Repair -> Completed.
-    {
-        let mut h = make_env(
-            "sfv_s1_missing_nfo",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.nfo", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_segment_missing(1, 1);
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-            }
-            other => panic!("s1 missing nfo: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 2. s3a: intact x.bin + incomplete x.sfv (missing seg 1 -> leading NUL hole) at pp=Repair -> Completed.
-    {
-        let mut h = make_env(
+    for (tag, kind, expected_verify_action) in [
+        ("sfv_s1_damaged_nfo", PosCase::DamagedNfo, Some("SFV verified 1 file(s)")),
+        ("sfv_s1_missing_nfo", PosCase::MissingNfo, None),
+        (
             "sfv_s3a_nul_hole",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.sfv", &[1, 2])],
-        );
-        let mut sfv_hole = vec![0u8; 64];
-        sfv_hole.extend_from_slice(b"corrupt_tail_no_hex_here\n");
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_hole);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_segment_missing(1, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(2, 64, (sfv_hole.len() - 64) as u64, 0)],
-                sfv_hole.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(sfv_hole.len() as u64), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions
-                            .iter()
-                            .any(|a| a == "Skipped 1 incomplete SFV file(s)")),
-                    "expected Skipped 1 incomplete SFV file(s), got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => {
-                panic!("s3a incomplete sfv (missing seg 0): expected Completed, got {other:?}")
-            }
-        }
-    }
-
-    // 3. s6a: intact x.bin + incomplete x.sfv (omitted tail seg -> all listed segs Verified,
-    //    `completed == false` / `incomplete_assembly`, truncated CRC line) at pp=Repair -> Completed.
-    {
-        let mut h = make_env(
+            PosCase::IncompleteSfvNulHole(&sfv_hole),
+            Some("Skipped 1 incomplete SFV file(s)"),
+        ),
+        (
             "sfv_s6a_omitted_tail",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_trunc = b"x.bin deadbeef_trunc_badhex".to_vec();
+            PosCase::IncompleteSfvOmittedTail(&sfv_trunc),
+            Some("Skipped 1 incomplete SFV file(s)"),
+        ),
+        (
+            "sfv_cp437_bom",
+            PosCase::CompleteSfv(&sfv_cp437),
+            Some("SFV verified 1 file(s)"),
+        ),
+    ] {
+        let specs: &[(&str, &[u32])] = match kind {
+            PosCase::DamagedNfo => &[("x.bin", &[1]), ("x.nfo", &[1, 2]), ("x.sfv", &[1])],
+            PosCase::MissingNfo => &[("x.bin", &[1]), ("x.nfo", &[1]), ("x.sfv", &[1])],
+            PosCase::IncompleteSfvNulHole(_) => &[("x.bin", &[1]), ("x.sfv", &[1, 2])],
+            PosCase::IncompleteSfvOmittedTail(_) | PosCase::CompleteSfv(_) => {
+                &[("x.bin", &[1]), ("x.sfv", &[1])]
+            }
+        };
+        let mut h = make_env(tag, PostProcessLevel::Repair, specs);
         h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_trunc);
-
         h.mark_file_completed(0, x_bin.len() as u64);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, sfv_trunc.len() as u64, 0)],
-                sfv_trunc.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(128), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions
-                            .iter()
-                            .any(|a| a == "Skipped 1 incomplete SFV file(s)")),
-                    "expected Skipped 1 incomplete SFV file(s), got {:?}",
-                    h.job.stage_log
+        match kind {
+            PosCase::DamagedNfo => {
+                h.write_work_file("x.nfo", &damaged_nfo);
+                h.write_work_file("x.sfv", &sfv_both_crlf);
+                h.mark_partial_file(
+                    1,
+                    &[(2, 10, (damaged_nfo.len() - 10) as u64, 0)],
+                    &[1],
+                    damaged_nfo.len() as u64,
+                );
+                h.mark_file_completed(2, sfv_both_crlf.len() as u64);
+            }
+            PosCase::MissingNfo => {
+                h.write_work_file("x.sfv", &sfv_both_lf);
+                h.mark_segment_missing(1, 1);
+                h.mark_file_completed(2, sfv_both_lf.len() as u64);
+            }
+            PosCase::IncompleteSfvNulHole(sfv) => {
+                h.write_work_file("x.sfv", sfv);
+                h.mark_partial_file(
+                    1,
+                    &[(2, 64, (sfv.len() - 64) as u64, 0)],
+                    &[1],
+                    sfv.len() as u64,
                 );
             }
-            other => {
-                panic!("s6a incomplete sfv (omitted tail seg): expected Completed, got {other:?}")
+            PosCase::IncompleteSfvOmittedTail(sfv) => {
+                h.write_work_file("x.sfv", sfv);
+                h.mark_partial_file(1, &[(1, 0, sfv.len() as u64, 0)], &[], 128);
+            }
+            PosCase::CompleteSfv(sfv) => {
+                h.write_work_file("x.sfv", sfv);
+                h.mark_file_completed(1, sfv.len() as u64);
             }
         }
-    }
-
-    // 4. Complete x.sfv with UTF-8 BOM + non-UTF8 CP437/Latin-1 `;` comment line + exempted `.rev`
-    //    + valid x.bin entry at pp=Repair -> Completed.
-    {
-        let mut h = make_env(
-            "sfv_cp437_bom",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let mut sfv_bytes = Vec::new();
-        sfv_bytes.extend_from_slice(b"\xEF\xBB\xBF; Scene \xB0\xB1\xB2\xDB caf\xE9\r\n");
-        sfv_bytes.extend_from_slice(b"missing.rev BADHEX_EXEMPTED\r\n");
-        sfv_bytes.extend_from_slice(format!("x.bin {x_bin_crc:08X}\r\n").as_bytes());
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, sfv_bytes.len() as u64);
-
         let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
-                    "expected SFV verified 1 file(s), got {:?}",
-                    h.job.stage_log
-                );
+                if let Some(expected_act) = expected_verify_action {
+                    h.assert_stage_action("Verify", expected_act, tag);
+                }
             }
-            other => panic!("CP437/BOM sfv: expected Completed, got {other:?}"),
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 
@@ -253,13 +155,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         std::fs::write(&vols[1], &damaged_v2).unwrap();
 
         h.mark_file_completed(0, intact_v1.len() as u64);
-        h.store
-            .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(intact_v2.len() as u64), None, false)
-            .unwrap();
+        h.mark_partial_file(1, &[(1, 0, 4096, 0)], &[2], intact_v2.len() as u64);
         h.mark_file_completed(2, sfv_bytes.len() as u64);
 
         let res = h
@@ -274,103 +170,58 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
                     intact_v2,
                     "Step 1b must repair rr.part2.rar before SFV verification"
                 );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
-                    "expected SFV verified 2 file(s) after Step 1b repair, got {:?}",
-                    h.job.stage_log
-                );
+                h.assert_stage_action("Verify", "SFV verified 2 file(s)", "Step 1b before SFV");
             }
             other => panic!("Step 1b before SFV: expected Completed, got {other:?}"),
         }
     }
 
-    // 6. Negative control 1: solo damaged only.nfo + complete only.sfv (NO non-aux data file) -> Failed.
-    {
-        let mut h = make_env(
+    // 6..8: Negative controls (solo damaged only.nfo, corrupt x.bin, and `../escape.bin` traversal).
+    let mut bad_solo_nfo = x_nfo_intact.clone();
+    bad_solo_nfo[0] ^= 0xFF;
+    let mut corrupt_bin = x_bin.clone();
+    corrupt_bin[1024] ^= 0xAA;
+    let sfv_solo = format!("only.nfo {x_nfo_crc:08x}\n").into_bytes();
+    let sfv_escape = format!("../escape.bin {x_bin_crc:08x}\n").into_bytes();
+
+    for (tag, files, write_escape, expected_err) in [
+        (
             "sfv_neg1_solo_nfo",
-            PostProcessLevel::Repair,
-            &[("only.nfo", &[1]), ("only.sfv", &[1])],
-        );
-        let sfv_bytes = format!("only.nfo {x_nfo_crc:08x}\n").into_bytes();
-        let mut damaged_nfo = x_nfo_intact.clone();
-        damaged_nfo[0] ^= 0xFF;
-        h.write_work_file("only.nfo", &damaged_nfo);
-        h.write_work_file("only.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, damaged_nfo.len() as u64);
-        h.mark_file_completed(1, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(damaged_nfo.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("SFV CRC mismatch for 'only.nfo'"),
-                    "solo nfo negative control unexpected reason: {reason}"
-                );
-            }
-            other => panic!("solo damaged only.nfo: expected Failed, got {other:?}"),
-        }
-    }
-
-    // 7. Negative control 2: corrupt x.bin + complete x.sfv listing x.bin and x.nfo -> Failed.
-    {
-        let mut h = make_env(
+            vec![("only.nfo", bad_solo_nfo.as_slice()), ("only.sfv", sfv_solo.as_slice())],
+            false,
+            "SFV CRC mismatch for 'only.nfo'",
+        ),
+        (
             "sfv_neg2_corrupt_bin",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.nfo", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
-        let mut corrupt_bin = x_bin.clone();
-        corrupt_bin[1024] ^= 0xAA;
-        h.write_work_file("x.bin", &corrupt_bin);
-        h.write_work_file("x.nfo", &x_nfo_intact);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, corrupt_bin.len() as u64);
-        h.mark_file_completed(1, x_nfo_intact.len() as u64);
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(corrupt_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("SFV CRC mismatch for 'x.bin'"),
-                    "corrupt x.bin negative control unexpected reason: {reason}"
-                );
-            }
-            other => panic!("corrupt x.bin: expected Failed, got {other:?}"),
-        }
-    }
-
-    // 8. Negative control 3: path traversal `../escape.bin` in x.sfv -> Failed.
-    {
-        let mut h = make_env(
+            vec![
+                ("x.bin", corrupt_bin.as_slice()),
+                ("x.nfo", x_nfo_intact.as_slice()),
+                ("x.sfv", sfv_both_lf.as_slice()),
+            ],
+            false,
+            "SFV CRC mismatch for 'x.bin'",
+        ),
+        (
             "sfv_neg3_traversal",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let escape_path = h.work_dir().parent().unwrap().join("escape.bin");
-        std::fs::write(&escape_path, &x_bin).unwrap();
-        let sfv_bytes = format!("../escape.bin {x_bin_crc:08x}\n").into_bytes();
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
+            vec![("x.bin", x_bin.as_slice()), ("x.sfv", sfv_escape.as_slice())],
+            true,
+            "Invalid SFV target path",
+        ),
+    ] {
+        let specs: Vec<(&str, &[u32])> = files.iter().map(|&(n, _)| (n, &[1u32][..])).collect();
+        let mut h = make_env(tag, PostProcessLevel::Repair, &specs);
+        if write_escape {
+            std::fs::write(h.work_dir().parent().unwrap().join("escape.bin"), &x_bin).unwrap();
+        }
+        for (idx, &(fname, data)) in files.iter().enumerate() {
+            h.write_work_file(fname, data);
+            h.mark_file_completed(idx, data.len() as u64);
+        }
+        match h.bytes_tried(files[0].1.len() as u64).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("Invalid SFV target path"),
-                    "path traversal negative control unexpected reason: {reason}"
-                );
+                assert!(reason.contains(expected_err), "{tag}: {reason}");
             }
-            other => panic!("path traversal in sfv: expected Failed, got {other:?}"),
+            other => panic!("{tag}: expected Failed, got {other:?}"),
         }
     }
 
@@ -525,42 +376,25 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         h
     };
     let mark_damaged_head = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
-        h.mark_segment_missing(fidx, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                fidx,
-                &[(2, 4096, total_len - 4096, 0)],
-                total_len - 4096,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
-            .unwrap();
+        h.mark_partial_file(fidx, &[(2, 4096, total_len - 4096, 0)], &[1], total_len);
     };
     let mark_damaged_mid = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                fidx,
-                &[(1, 0, 4096, 0), (3, 8192, total_len - 8192, 0)],
-                total_len - 4096,
-            )
-            .unwrap();
-        h.mark_segment_missing(fidx, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
-            .unwrap();
+        h.mark_partial_file(
+            fidx,
+            &[(1, 0, 4096, 0), (3, 8192, total_len - 8192, 0)],
+            &[2],
+            total_len,
+        );
     };
 
-    // 1. P3-1 (`o_d2s`): damaged primary `nr.part2.rar` + intact dedup sibling `nr.part2.1.rar`
-    //    + complete `nr.sfv` (no PAR2) at `pp=Unpack` -> passes SFV, extracts payload, replaces
-    //    `nr.part2.rar` cleanly in Completeness Gate.
-    {
-        let mut h = make_env(
-            "sfv_o_d2s",
-            PostProcessLevel::Unpack,
-            &[
+    // 1, 1b, 3: Multi-volume RAR dedup recovery subcases (`o_d2s`, `o_d2s_absent`, `o_d2s_3copy`).
+    for (tag, mode) in [
+        ("sfv_o_d2s", "damaged_primary"),
+        ("sfv_o_d2s_absent", "absent_primary"),
+        ("sfv_o_d2s_3copy", "three_copy"),
+    ] {
+        let specs: &[(&str, &[u32])] = match mode {
+            "damaged_primary" => &[
                 ("nr.part1.rar", &[1]),
                 ("nr.part2.rar", &[1, 2]),
                 ("nr.part2.rar", &[1]),
@@ -568,61 +402,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 ("nr.part4.rar", &[1]),
                 ("nr.sfv", &[1]),
             ],
-        );
-        h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", &damaged_v2_head);
-        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
-        h.write_work_file("nr.part3.rar", &v_bytes[2]);
-        h.write_work_file("nr.part4.rar", &v_bytes[3]);
-        h.write_work_file("nr.sfv", &nr_sfv_bytes);
-
-        h.mark_file_completed(0, v_bytes[0].len() as u64);
-        mark_damaged_head(&h, 1, v_bytes[1].len() as u64);
-        h.mark_file_completed(2, v_bytes[1].len() as u64);
-        h.mark_file_completed(3, v_bytes[2].len() as u64);
-        h.mark_file_completed(4, v_bytes[3].len() as u64);
-        h.mark_file_completed(5, nr_sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1]
-                );
-                assert!(!final_dir.join("nr.part2.1.rar").exists());
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 4 file(s)")),
-                    "o_d2s expected SFV verified 4 file(s), got {:?}",
-                    h.job.stage_log
-                );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Repair"
-                        && s.actions
-                            .iter()
-                            .any(|a| a.contains("Replaced damaged 'nr.part2.rar'"))),
-                    "o_d2s expected Repair replacement action, got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("o_d2s: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 1b. P3-1 (`o_d2s_absent_primary`): absent `nr.part2.rar` (0% downloaded) + intact
-    //     `nr.part2.1.rar` + complete `nr.sfv` -> Pass 2 dedup sibling fallback passes SFV,
-    //     unpacks `payload.bin`, Completeness Gate exempts absent multivolume dedup sibling.
-    {
-        let mut h = make_env(
-            "sfv_o_d2s_absent",
-            PostProcessLevel::Unpack,
-            &[
+            "absent_primary" => &[
                 ("nr.part1.rar", &[1]),
                 ("nr.part2.rar", &[1]),
                 ("nr.part2.rar", &[1]),
@@ -630,47 +410,63 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 ("nr.part4.rar", &[1]),
                 ("nr.sfv", &[1]),
             ],
-        );
+            _ => &[
+                ("nr.part1.rar", &[1]),
+                ("nr.part2.rar", &[1, 2]),
+                ("nr.part2.rar", &[1, 2, 3]),
+                ("nr.part2.rar", &[1]),
+                ("nr.part3.rar", &[1]),
+                ("nr.part4.rar", &[1]),
+                ("nr.sfv", &[1]),
+            ],
+        };
+        let mut h = make_env(tag, PostProcessLevel::Unpack, specs);
         h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        // `nr.part2.rar` intentionally absent on disk
-        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
         h.write_work_file("nr.part3.rar", &v_bytes[2]);
         h.write_work_file("nr.part4.rar", &v_bytes[3]);
         h.write_work_file("nr.sfv", &nr_sfv_bytes);
-
         h.mark_file_completed(0, v_bytes[0].len() as u64);
-        h.mark_segment_missing(1, 1);
-        h.mark_file_completed(2, v_bytes[1].len() as u64);
-        h.mark_file_completed(3, v_bytes[2].len() as u64);
-        h.mark_file_completed(4, v_bytes[3].len() as u64);
-        h.mark_file_completed(5, nr_sfv_bytes.len() as u64);
 
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1]
-                );
-                assert!(!final_dir.join("nr.part2.1.rar").exists());
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 4 file(s)")),
-                    "o_d2s_absent expected SFV verified 4 file(s), got {:?}",
-                    h.job.stage_log
-                );
+        let v2_len = v_bytes[1].len() as u64;
+        let tail_base = if mode == "three_copy" {
+            h.write_work_file("nr.part2.rar", &damaged_v2_head);
+            h.write_work_file("nr.part2.1.rar", &damaged_v2_mid);
+            h.write_work_file("nr.part2.2.rar", &v_bytes[1]);
+            mark_damaged_head(&h, 1, v2_len);
+            mark_damaged_mid(&h, 2, v2_len);
+            h.mark_file_completed(3, v2_len);
+            4usize
+        } else {
+            if mode == "damaged_primary" {
+                h.write_work_file("nr.part2.rar", &damaged_v2_head);
+                mark_damaged_head(&h, 1, v2_len);
+            } else {
+                h.mark_segment_missing(1, 1);
             }
-            other => panic!("o_d2s_absent: expected Completed, got {other:?}"),
+            h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+            h.mark_file_completed(2, v2_len);
+            3usize
+        };
+        h.mark_file_completed(tail_base, v_bytes[2].len() as u64);
+        h.mark_file_completed(tail_base + 1, v_bytes[3].len() as u64);
+        h.mark_file_completed(tail_base + 2, nr_sfv_bytes.len() as u64);
+
+        match h.bytes_tried(payload.len() as u64).run_ok().await {
+            PostProcResult::Completed { final_dir, .. } => {
+                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                assert_eq!(std::fs::read(final_dir.join("nr.part2.rar")).unwrap(), v_bytes[1]);
+                assert!(!final_dir.join("nr.part2.1.rar").exists());
+                assert!(!final_dir.join("nr.part2.2.rar").exists());
+                h.assert_stage_action("Verify", "SFV verified 4 file(s)", tag);
+                if mode == "damaged_primary" {
+                    h.assert_stage_action("Repair", "Replaced damaged 'nr.part2.rar'", tag);
+                }
+            }
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 
-    // 2. P3-1 (`o_dm12s`): non-archive damaged primary `x.bin` + intact `x.1.bin` + complete
-    //    `x.sfv` (no PAR2) at `pp=Repair` -> passes SFV and Completeness Gate replaces `x.bin`.
+    // 2. P3-1 (`o_dm12s`): non-archive damaged primary `x.bin` + intact `x.1.bin` + complete `x.sfv`.
     {
         let mut h = make_env(
             "sfv_o_dm12s",
@@ -683,294 +479,109 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         h.write_work_file("x.bin", &damaged_x);
         h.write_work_file("x.1.bin", &x_bin);
         h.write_work_file("x.sfv", &sfv_bytes);
-
         mark_damaged_mid(&h, 0, x_bin.len() as u64);
         h.mark_file_completed(1, x_bin.len() as u64);
         h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried(x_bin.len() as u64).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(!final_dir.join("x.1.bin").exists());
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
-                    "o_dm12s expected SFV verified 1 file(s), got {:?}",
-                    h.job.stage_log
-                );
+                h.assert_stage_action("Verify", "SFV verified 1 file(s)", "o_dm12s");
             }
             other => panic!("o_dm12s: expected Completed, got {other:?}"),
         }
     }
 
-    // 3. P3-1 (`o_d2s_3copy`): 3 copies — damaged `nr.part2.rar`, damaged `nr.part2.1.rar`,
-    //    intact `nr.part2.2.rar` + complete `nr.sfv` -> skips incomplete `.1`, matches `.2`,
-    //    unpacks `payload.bin`, removes `.1`, replaces primary with `.2`.
-    {
-        let mut h = make_env(
-            "sfv_o_d2s_3copy",
-            PostProcessLevel::Unpack,
-            &[
-                ("nr.part1.rar", &[1]),
-                ("nr.part2.rar", &[1, 2]),
-                ("nr.part2.rar", &[1, 2, 3]),
-                ("nr.part2.rar", &[1]),
-                ("nr.part3.rar", &[1]),
-                ("nr.part4.rar", &[1]),
-                ("nr.sfv", &[1]),
-            ],
-        );
-        h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", &damaged_v2_head);
-        h.write_work_file("nr.part2.1.rar", &damaged_v2_mid);
-        h.write_work_file("nr.part2.2.rar", &v_bytes[1]);
-        h.write_work_file("nr.part3.rar", &v_bytes[2]);
-        h.write_work_file("nr.part4.rar", &v_bytes[3]);
-        h.write_work_file("nr.sfv", &nr_sfv_bytes);
-
-        h.mark_file_completed(0, v_bytes[0].len() as u64);
-        mark_damaged_head(&h, 1, v_bytes[1].len() as u64);
-        mark_damaged_mid(&h, 2, v_bytes[1].len() as u64);
-        h.mark_file_completed(3, v_bytes[1].len() as u64);
-        h.mark_file_completed(4, v_bytes[2].len() as u64);
-        h.mark_file_completed(5, v_bytes[3].len() as u64);
-        h.mark_file_completed(6, nr_sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
-                    v_bytes[1]
-                );
-                assert!(!final_dir.join("nr.part2.1.rar").exists());
-                assert!(!final_dir.join("nr.part2.2.rar").exists());
-            }
-            other => panic!("o_d2s_3copy: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 4. P3-1 Negative control: COMPLETE primary with wrong bytes + intact dedup sibling with
-    //    right CRC -> strictly FAILS SFV (`SFV CRC mismatch`).
-    {
-        let mut h = make_env(
-            "sfv_neg_complete_primary_bad_bytes",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let mut corrupt_x = x_bin.clone();
-        corrupt_x[128] ^= 0xFF;
+    // 4..5: P3-1 Negative controls (complete primary bad bytes vs both primary & sibling damaged).
+    for (tag, both_damaged) in [
+        ("sfv_neg_complete_primary_bad_bytes", false),
+        ("sfv_neg_both_damaged", true),
+    ] {
+        let specs: &[(&str, &[u32])] = if both_damaged {
+            &[("x.bin", &[1, 2]), ("x.bin", &[1, 2, 3]), ("x.sfv", &[1])]
+        } else {
+            &[("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])]
+        };
+        let mut h = make_env(tag, PostProcessLevel::Repair, specs);
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        h.write_work_file("x.bin", &corrupt_x);
-        h.write_work_file("x.1.bin", &x_bin);
+        if both_damaged {
+            let mut d1 = x_bin.clone();
+            d1[..4096].fill(0);
+            let mut d2 = x_bin.clone();
+            d2[4096..8192].fill(0);
+            h.write_work_file("x.bin", &d1);
+            h.write_work_file("x.1.bin", &d2);
+            mark_damaged_head(&h, 0, x_bin.len() as u64);
+            mark_damaged_mid(&h, 1, x_bin.len() as u64);
+        } else {
+            let mut corrupt_x = x_bin.clone();
+            corrupt_x[128] ^= 0xFF;
+            h.write_work_file("x.bin", &corrupt_x);
+            h.write_work_file("x.1.bin", &x_bin);
+            h.mark_file_completed(0, corrupt_x.len() as u64);
+            h.mark_file_completed(1, x_bin.len() as u64);
+        }
         h.write_work_file("x.sfv", &sfv_bytes);
-
-        // Both primary and sibling are marked COMPLETE in DB.
-        h.mark_file_completed(0, corrupt_x.len() as u64);
-        h.mark_file_completed(1, x_bin.len() as u64);
         h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried(x_bin.len() as u64).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("SFV CRC mismatch for 'x.bin'"),
-                    "complete primary wrong bytes unexpected reason: {reason}"
-                );
+                assert!(reason.contains("SFV CRC mismatch for 'x.bin'"), "{tag}: {reason}");
             }
-            other => panic!("complete primary bad bytes: expected Failed, got {other:?}"),
+            other => panic!("{tag}: expected Failed, got {other:?}"),
         }
     }
 
-    // 5. P3-1 Negative control: damaged primary + damaged sibling -> FAILS SFV.
-    {
-        let mut h = make_env(
-            "sfv_neg_both_damaged",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1, 2]), ("x.bin", &[1, 2, 3]), ("x.sfv", &[1])],
-        );
-        let mut damaged_1 = x_bin.clone();
-        damaged_1[..4096].fill(0);
-        let mut damaged_2 = x_bin.clone();
-        damaged_2[4096..8192].fill(0);
-        let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        h.write_work_file("x.bin", &damaged_1);
-        h.write_work_file("x.1.bin", &damaged_2);
-        h.write_work_file("x.sfv", &sfv_bytes);
+    // 6..9: P3-2 & P3-3 encoding, subpath flattening, obfuscated CRC fallback, and CR-only lines.
+    let mut lat1_sfv = b"caf\xe9.bin ".to_vec();
+    lat1_sfv.extend_from_slice(format!("{x_bin_crc:08x}\r\n").as_bytes());
+    lat1_sfv.extend_from_slice(b"price_\x80.bin ");
+    lat1_sfv.extend_from_slice(format!("{y_bin_crc:08x}\r\n").as_bytes());
+    let sub_sfv = format!("sub\\x.bin {x_bin_crc:08x}\r\n").into_bytes();
+    let obf_sfv = format!("release.part01.bin {x_bin_crc:08x}\r\n").into_bytes();
+    let cr_sfv = format!("; CR-only SFV\rx.bin {x_bin_crc:08x}\ry.bin {y_bin_crc:08x}\r").into_bytes();
 
-        mark_damaged_head(&h, 0, x_bin.len() as u64);
-        mark_damaged_mid(&h, 1, x_bin.len() as u64);
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("SFV CRC mismatch for 'x.bin'"),
-                    "both damaged unexpected reason: {reason}"
-                );
-            }
-            other => panic!("both damaged: expected Failed, got {other:?}"),
-        }
-    }
-
-    // 6. P3-2 (`o_lat1`): Latin-1 (`caf\xe9.bin`) and Windows-1252 (`price_\x80.bin`) entries
-    //    matching UTF-8 filenames (`café.bin`, `price_€.bin`) on disk -> Completed.
-    {
-        let mut h = make_env(
+    for (tag, data_files, sfv_bytes) in [
+        (
             "sfv_o_lat1",
-            PostProcessLevel::Repair,
-            &[
-                ("caf\u{00e9}.bin", &[1]),
-                ("price_\u{20ac}.bin", &[1]),
-                ("x.sfv", &[1]),
-            ],
-        );
-        let mut sfv_bytes = Vec::new();
-        sfv_bytes.extend_from_slice(b"caf\xe9.bin ");
-        sfv_bytes.extend_from_slice(format!("{x_bin_crc:08x}\r\n").as_bytes());
-        sfv_bytes.extend_from_slice(b"price_\x80.bin ");
-        sfv_bytes.extend_from_slice(format!("{y_bin_crc:08x}\r\n").as_bytes());
-        h.write_work_file("caf\u{00e9}.bin", &x_bin);
-        h.write_work_file("price_\u{20ac}.bin", &y_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, y_bin.len() as u64);
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h
-            .bytes_tried((x_bin.len() + y_bin.len()) as u64)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("caf\u{00e9}.bin")).unwrap(),
-                    x_bin
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("price_\u{20ac}.bin")).unwrap(),
-                    y_bin
-                );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
-                    "o_lat1 expected SFV verified 2 file(s), got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("o_lat1: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 7. P3-2 (`o_sub`): SFV lists `sub\x.bin`, flattened `x.bin` lives directly in work_dir -> Completed.
-    {
-        let mut h = make_env(
-            "sfv_o_sub",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes = format!("sub\\x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
-                    "o_sub expected SFV verified 1 file(s), got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("o_sub: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 8. P3-2 (obfuscated filename CRC fallback): obfuscated file on disk matches SFV entry by CRC.
-    {
-        let mut h = make_env(
+            vec![("caf\u{00e9}.bin", x_bin.as_slice()), ("price_\u{20ac}.bin", y_bin.as_slice())],
+            lat1_sfv.as_slice(),
+        ),
+        ("sfv_o_sub", vec![("x.bin", x_bin.as_slice())], sub_sfv.as_slice()),
+        (
             "sfv_obfuscated_crc_fallback",
-            PostProcessLevel::Repair,
-            &[("a8f3c910d4e2", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes = format!("release.part01.bin {x_bin_crc:08x}\r\n").into_bytes();
-        h.write_work_file("a8f3c910d4e2", &x_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
-
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, sfv_bytes.len() as u64);
-
-        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("a8f3c910d4e2")).unwrap(),
-                    x_bin
-                );
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
-                    "obfuscated CRC fallback expected SFV verified 1 file(s), got {:?}",
-                    h.job.stage_log
-                );
-            }
-            other => panic!("obfuscated CRC fallback: expected Completed, got {other:?}"),
-        }
-    }
-
-    // 9. P3-3 (`o_cr`): CR-only (`\r`) line endings in `.sfv` -> Completed.
-    {
-        let mut h = make_env(
+            vec![("a8f3c910d4e2", x_bin.as_slice())],
+            obf_sfv.as_slice(),
+        ),
+        (
             "sfv_o_cr",
-            PostProcessLevel::Repair,
-            &[("x.bin", &[1]), ("y.bin", &[1]), ("x.sfv", &[1])],
-        );
-        let sfv_bytes =
-            format!("; CR-only SFV\rx.bin {x_bin_crc:08x}\ry.bin {y_bin_crc:08x}\r").into_bytes();
-        h.write_work_file("x.bin", &x_bin);
-        h.write_work_file("y.bin", &y_bin);
-        h.write_work_file("x.sfv", &sfv_bytes);
+            vec![("x.bin", x_bin.as_slice()), ("y.bin", y_bin.as_slice())],
+            cr_sfv.as_slice(),
+        ),
+    ] {
+        let mut specs: Vec<(&str, &[u32])> =
+            data_files.iter().map(|&(n, _)| (n, &[1u32][..])).collect();
+        specs.push(("x.sfv", &[1u32][..]));
+        let mut h = make_env(tag, PostProcessLevel::Repair, &specs);
+        let mut total_len = 0u64;
+        for (idx, &(fname, data)) in data_files.iter().enumerate() {
+            h.write_work_file(fname, data);
+            h.mark_file_completed(idx, data.len() as u64);
+            total_len += data.len() as u64;
+        }
+        h.write_work_file("x.sfv", sfv_bytes);
+        h.mark_file_completed(data_files.len(), sfv_bytes.len() as u64);
 
-        h.mark_file_completed(0, x_bin.len() as u64);
-        h.mark_file_completed(1, y_bin.len() as u64);
-        h.mark_file_completed(2, sfv_bytes.len() as u64);
-
-        let res = h
-            .bytes_tried((x_bin.len() + y_bin.len()) as u64)
-            .run_ok()
-            .await;
-
-        match res {
+        match h.bytes_tried(total_len).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
-                assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), y_bin);
-                assert!(
-                    h.job.stage_log.iter().any(|s| s.name == "Verify"
-                        && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
-                    "o_cr expected SFV verified 2 file(s), got {:?}",
-                    h.job.stage_log
-                );
+                for &(fname, data) in &data_files {
+                    assert_eq!(std::fs::read(final_dir.join(fname)).unwrap(), data);
+                }
+                let expected = format!("SFV verified {} file(s)", data_files.len());
+                h.assert_stage_action("Verify", &expected, tag);
             }
-            other => panic!("o_cr: expected Completed, got {other:?}"),
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 

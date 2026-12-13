@@ -1,5 +1,37 @@
 use super::*;
 
+fn make_test_par2_pkt(
+    pkt_len: usize,
+    md5_fill: u8,
+    set_fill: u8,
+    pkt_type: &[u8; 16],
+) -> Vec<u8> {
+    let actual_len = pkt_len.max(64);
+    let mut pkt = vec![0u8; actual_len];
+    pkt[0..8].copy_from_slice(b"PAR2\0PKT");
+    pkt[8..16].copy_from_slice(&(pkt_len as u64).to_le_bytes());
+    pkt[16..32].fill(md5_fill);
+    pkt[32..48].fill(set_fill);
+    pkt[48..64].copy_from_slice(pkt_type);
+    pkt
+}
+
+fn parse_par2_pkt_offsets(rec_bytes: &[u8]) -> Vec<usize> {
+    let mut pkt_offsets = Vec::new();
+    let mut off = 0usize;
+    while off + 64 <= rec_bytes.len() && &rec_bytes[off..off + 8] == b"PAR2\0PKT" {
+        pkt_offsets.push(off);
+        let len = u64::from_le_bytes(rec_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+        assert!(len >= 64 && len.is_multiple_of(4));
+        off += len;
+    }
+    assert!(
+        pkt_offsets.len() >= 6,
+        "real recovery volume must have >= 6 packets: {pkt_offsets:?}"
+    );
+    pkt_offsets
+}
+
 #[test]
 fn par2_detection_sniffs_split_volume_extensions_but_skips_named_media() {
     let dir = tempfile::tempdir().unwrap();
@@ -40,11 +72,7 @@ fn par2_detection_scans_zero_prefixed_extensionless_files_but_skips_named_and_no
     let dir = tempfile::tempdir().unwrap();
 
     let make_par2_pkt = |pkt_len: u64, pkt_type: &[u8; 16]| -> Vec<u8> {
-        let mut pkt = vec![0u8; pkt_len.max(64) as usize];
-        pkt[0..8].copy_from_slice(b"PAR2\0PKT");
-        pkt[8..16].copy_from_slice(&pkt_len.to_le_bytes());
-        pkt[48..64].copy_from_slice(pkt_type);
-        pkt
+        make_test_par2_pkt(pkt_len as usize, 0, 0, pkt_type)
     };
     let valid_pkt = make_par2_pkt(128, b"PAR 2.0\0Main\0\0\0\0");
 
@@ -208,19 +236,7 @@ fn par2_detection_accepts_zero_prefixed_truncated_tail_variants() {
     .unwrap();
     let rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
-    // Parse exact packet start offsets from the real PAR2 recovery volume.
-    let mut pkt_offsets = Vec::new();
-    let mut off = 0usize;
-    while off + 64 <= rec_bytes.len() && &rec_bytes[off..off + 8] == b"PAR2\0PKT" {
-        pkt_offsets.push(off);
-        let len = u64::from_le_bytes(rec_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
-        assert!(len >= 64 && len.is_multiple_of(4));
-        off += len;
-    }
-    assert!(
-        pkt_offsets.len() >= 6,
-        "real recovery volume must have >= 6 packets: {pkt_offsets:?}"
-    );
+    let pkt_offsets = parse_par2_pkt_offsets(&rec_bytes);
 
     // (1) Missing seg 0 (first packet header zeroed) AND truncated mid-packet body after >= 1 complete packet.
     let mut trunc_mid_body = rec_bytes[..pkt_offsets[4] + 512].to_vec();
@@ -341,19 +357,7 @@ fn par2_detection_accepts_interior_hole_ending_inside_packet_magic() {
     .unwrap();
     let rec_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
-    // Parse exact packet start offsets from the real PAR2 recovery volume.
-    let mut pkt_offsets = Vec::new();
-    let mut off = 0usize;
-    while off + 64 <= rec_bytes.len() && &rec_bytes[off..off + 8] == b"PAR2\0PKT" {
-        pkt_offsets.push(off);
-        let len = u64::from_le_bytes(rec_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
-        assert!(len >= 64 && len.is_multiple_of(4));
-        off += len;
-    }
-    assert!(
-        pkt_offsets.len() >= 6,
-        "real recovery volume must have >= 6 packets: {pkt_offsets:?}"
-    );
+    let pkt_offsets = parse_par2_pkt_offsets(&rec_bytes);
 
     // Pick a target packet whose predecessor has a body (len > 64) and which itself has a body
     // (len > 128) so we can test both full-packet chaining and truncated-final-packet EOF.
@@ -547,9 +551,29 @@ fn par2_detection_rejects_zero_prefixed_containers_with_embedded_par2() {
         (bytes, aligned_off)
     };
 
-    // (2) Zero-prefixed `-m0` RAR5 containing 4-byte-aligned multi-packet `.par2` with trailing
-    // bytes zeroed AND truncated (simulating seg 0 + seg last both missing!).
-    let (rar5_bytes, rar5_par2_off) = align_archive(&|lead| {
+    // (2..4) Zero-prefixed `-m0` RAR5, `-m0` RAR4, and `-0` stored ZIP containing 4-byte-aligned
+    // multi-packet `.par2` with trailing bytes zeroed AND truncated (simulating seg 0 + last missing).
+    let assert_aligned_container_rejected = |tag: &str, build: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let (bytes, par2_off) = align_archive(build);
+        let cut = par2_off + inner_par2.len() - 256;
+        let mut zero_tail = bytes;
+        zero_tail[..8192].fill(0);
+        zero_tail[cut..].fill(0);
+        let p_zt = dir.path().join(format!("obf{tag}_m0_seg0_last_zero"));
+        std::fs::write(&p_zt, &zero_tail).unwrap();
+        assert!(
+            !is_par2_file_path(&p_zt),
+            "{tag}: zero-prefixed container missing seg 0 + last (zero-padded) must NOT be misclassified"
+        );
+        let p_tr = dir.path().join(format!("obf{tag}_m0_seg0_last_trunc"));
+        std::fs::write(&p_tr, &zero_tail[..cut]).unwrap();
+        assert!(
+            !is_par2_file_path(&p_tr),
+            "{tag}: zero-prefixed container missing seg 0 + last (truncated) must NOT be misclassified"
+        );
+    };
+
+    assert_aligned_container_rejected("rar5", &|lead| {
         let vols = create_rar5_volumes(
             &[("movie.bin", lead), ("nested.par2", inner_par2.as_slice())],
             dir.path(),
@@ -560,25 +584,23 @@ fn par2_detection_rejects_zero_prefixed_containers_with_embedded_par2() {
         .unwrap();
         std::fs::read(&vols[0]).unwrap()
     });
-    let mut rar5_zero_tail = rar5_bytes.clone();
-    rar5_zero_tail[..8192].fill(0);
-    rar5_zero_tail[rar5_par2_off + inner_par2.len() - 256..].fill(0);
-    let p_rar5_zt = dir.path().join("obfrar5_m0_seg0_last_zero");
-    std::fs::write(&p_rar5_zt, &rar5_zero_tail).unwrap();
-    assert!(
-        !is_par2_file_path(&p_rar5_zt),
-        "zero-prefixed -m0 RAR5 missing seg 0 + last (zero-padded) must NOT be misclassified"
-    );
-    let p_rar5_tr = dir.path().join("obfrar5_m0_seg0_last_trunc");
-    std::fs::write(
-        &p_rar5_tr,
-        &rar5_zero_tail[..rar5_par2_off + inner_par2.len() - 256],
-    )
-    .unwrap();
-    assert!(
-        !is_par2_file_path(&p_rar5_tr),
-        "zero-prefixed -m0 RAR5 missing seg 0 + last (truncated) must NOT be misclassified"
-    );
+    assert_aligned_container_rejected("rar4", &|lead| {
+        let vols = create_rar4_volumes_real(
+            &[("movie.bin", lead), ("nested.par2", inner_par2.as_slice())],
+            dir.path(),
+            &["tmp_m0_rar4".to_string()],
+            false,
+            None,
+        )
+        .unwrap();
+        std::fs::read(&vols[0]).unwrap()
+    });
+    assert_aligned_container_rejected("zip", &|lead| {
+        build_test_stored_zip_archive(&[
+            ("movie.bin", lead),
+            ("nested.par2", inner_par2.as_slice()),
+        ])
+    });
 
     // Single-file `-m0` RAR5 where `inner.par2` starts right after `HEAD_FILE` at a 4-byte-aligned
     // offset, with sig+HEAD_MAIN zeroed and HEAD_ENDARC wiped.
@@ -600,67 +622,6 @@ fn par2_detection_rejects_zero_prefixed_containers_with_embedded_par2() {
     let p_rar5_single = dir.path().join("obfrar5_m0_single_seg0_last");
     std::fs::write(&p_rar5_single, &single_rar5).unwrap();
     assert!(!is_par2_file_path(&p_rar5_single));
-
-    // (3) Zero-prefixed `-m0` RAR4 containing 4-byte-aligned multi-packet `.par2` with trailing
-    // bytes zeroed AND truncated.
-    let (rar4_bytes, rar4_par2_off) = align_archive(&|lead| {
-        let vols = create_rar4_volumes_real(
-            &[("movie.bin", lead), ("nested.par2", inner_par2.as_slice())],
-            dir.path(),
-            &["tmp_m0_rar4".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-        std::fs::read(&vols[0]).unwrap()
-    });
-    let mut rar4_zero_tail = rar4_bytes;
-    rar4_zero_tail[..8192].fill(0);
-    rar4_zero_tail[rar4_par2_off + inner_par2.len() - 256..].fill(0);
-    let p_rar4_zt = dir.path().join("obfrar4_m0_seg0_last_zero");
-    std::fs::write(&p_rar4_zt, &rar4_zero_tail).unwrap();
-    assert!(
-        !is_par2_file_path(&p_rar4_zt),
-        "zero-prefixed -m0 RAR4 missing seg 0 + last (zero-padded) must NOT be misclassified"
-    );
-    let p_rar4_tr = dir.path().join("obfrar4_m0_seg0_last_trunc");
-    std::fs::write(
-        &p_rar4_tr,
-        &rar4_zero_tail[..rar4_par2_off + inner_par2.len() - 256],
-    )
-    .unwrap();
-    assert!(
-        !is_par2_file_path(&p_rar4_tr),
-        "zero-prefixed -m0 RAR4 missing seg 0 + last (truncated) must NOT be misclassified"
-    );
-
-    // (4) Zero-prefixed `-0` stored ZIP containing 4-byte-aligned multi-packet `.par2` with
-    // central directory zeroed AND truncated.
-    let (zip_bytes, zip_par2_off) = align_archive(&|lead| {
-        build_test_stored_zip_archive(&[
-            ("movie.bin", lead),
-            ("nested.par2", inner_par2.as_slice()),
-        ])
-    });
-    let mut zip_zero_tail = zip_bytes;
-    zip_zero_tail[..8192].fill(0);
-    zip_zero_tail[zip_par2_off + inner_par2.len() - 256..].fill(0);
-    let p_zip_zt = dir.path().join("obfzip_m0_seg0_last_zero");
-    std::fs::write(&p_zip_zt, &zip_zero_tail).unwrap();
-    assert!(
-        !is_par2_file_path(&p_zip_zt),
-        "zero-prefixed stored ZIP missing seg 0 + last (zero-padded) must NOT be misclassified"
-    );
-    let p_zip_tr = dir.path().join("obfzip_m0_seg0_last_trunc");
-    std::fs::write(
-        &p_zip_tr,
-        &zip_zero_tail[..zip_par2_off + inner_par2.len() - 256],
-    )
-    .unwrap();
-    assert!(
-        !is_par2_file_path(&p_zip_tr),
-        "zero-prefixed stored ZIP missing seg 0 + last (truncated) must NOT be misclassified"
-    );
 }
 
 #[test]
@@ -785,29 +746,28 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         p
     };
 
-    // (1) Intact extensionless ISO 9660 images at 2048-byte sector offsets and raw 2352-byte CD
-    // sector offsets (Mode 1 `0x9310` and Mode 2 Form 1 `0x9318`).
-    let iso_cases: &[(&str, usize, [u8; 7])] = &[
-        ("extless_iso_pvd_8000", 0x8000, *b"\x01CD001\x01"),
+    // (1 & 3) Intact extensionless ISO 9660 (2048-byte + raw 2352-byte Mode 1/2 sectors) and
+    // UDF / ECMA-167 (`BEA01`, `NSR02`, `NSR03`, `BOOT2`, `TEA01`) disc images -> O(1) reject.
+    for &(name, sig_off, ref sig) in &[
+        ("extless_iso_pvd_8000", 0x8000usize, *b"\x01CD001\x01"),
         ("extless_iso_boot_8000", 0x8000, *b"\x00CD001\x01"),
         ("extless_iso_svd_8800", 0x8800, *b"\x02CD001\x01"),
         ("extless_iso_term_9000", 0x9000, *b"\xFFCD001\x01"),
         ("extless_iso_raw_m1_9310", 0x9310, *b"\x01CD001\x01"),
         ("extless_iso_raw_m2_9318", 0x9318, *b"\x01CD001\x01"),
-    ];
-    for &(name, sig_off, ref sig) in iso_cases {
+        ("extless_udf_bea01_8000", 0x8000, *b"\x00BEA01\x01"),
+        ("extless_udf_nsr02_8000", 0x8000, *b"\x00NSR02\x01"),
+        ("extless_udf_nsr02_8800", 0x8800, *b"\x00NSR02\x01"),
+        ("extless_udf_nsr03_9000", 0x9000, *b"\x00NSR03\x01"),
+        ("extless_udf_tea01_9800", 0x9800, *b"\x00TEA01\x01"),
+        ("extless_udf_boot2_8800", 0x8800, *b"\x00BOOT2\x01"),
+    ] {
         let p = write_disc_image(name, sig_off, sig);
         let start = Instant::now();
         let detected = is_par2_file_path(&p);
         let elapsed = start.elapsed();
-        assert!(
-            !detected,
-            "{name}: intact extensionless ISO 9660 image with embedded PAR2 must NOT be classified as PAR2"
-        );
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "{name}: ISO 9660 rejection must be O(1), took {elapsed:?}"
-        );
+        assert!(!detected, "{name}: disc image with embedded PAR2 must NOT be PAR2");
+        assert!(elapsed < Duration::from_millis(200), "{name}: took {elapsed:?}");
     }
 
     // (2) Intact extensionless ISO 9660 image with a multi-MiB (4 MiB) non-PAR2 gap between two
@@ -823,48 +783,15 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         for _ in 0..4 {
             f.write_all(&non_par2_chunk).unwrap();
         }
-        // Align second embedded PAR2 to a 2048-byte sector boundary, followed by trailing zeros.
         let cur = f.stream_position().unwrap();
         let aligned = (cur + 2047) & !2047;
         f.seek(SeekFrom::Start(aligned)).unwrap();
         f.write_all(&par2_bytes).unwrap();
-        f.set_len(aligned + par2_bytes.len() as u64 + 65536)
-            .unwrap();
+        f.set_len(aligned + par2_bytes.len() as u64 + 65536).unwrap();
     }
     let start = Instant::now();
-    assert!(
-        !is_par2_file_path(&p_iso_gap),
-        "extensionless ISO 9660 with 4 MiB non-PAR2 gap between embedded PAR2 files must NOT be classified as PAR2"
-    );
-    assert!(
-        start.elapsed() < Duration::from_millis(200),
-        "ISO 9660 with 4 MiB gap must reject in O(1), took {:?}",
-        start.elapsed()
-    );
-
-    // (3) Intact extensionless UDF / ECMA-167 disc images (`BEA01`, `NSR02`, `NSR03`, `BOOT2`, `TEA01`).
-    let udf_cases: &[(&str, usize, [u8; 7])] = &[
-        ("extless_udf_bea01_8000", 0x8000, *b"\x00BEA01\x01"),
-        ("extless_udf_nsr02_8000", 0x8000, *b"\x00NSR02\x01"),
-        ("extless_udf_nsr02_8800", 0x8800, *b"\x00NSR02\x01"),
-        ("extless_udf_nsr03_9000", 0x9000, *b"\x00NSR03\x01"),
-        ("extless_udf_tea01_9800", 0x9800, *b"\x00TEA01\x01"),
-        ("extless_udf_boot2_8800", 0x8800, *b"\x00BOOT2\x01"),
-    ];
-    for &(name, sig_off, ref sig) in udf_cases {
-        let p = write_disc_image(name, sig_off, sig);
-        let start = Instant::now();
-        let detected = is_par2_file_path(&p);
-        let elapsed = start.elapsed();
-        assert!(
-            !detected,
-            "{name}: intact extensionless UDF image with embedded PAR2 must NOT be classified as PAR2"
-        );
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "{name}: UDF rejection must be O(1), took {elapsed:?}"
-        );
-    }
+    assert!(!is_par2_file_path(&p_iso_gap));
+    assert!(start.elapsed() < Duration::from_millis(200));
 
     // (4) Positive control: a real zero-prefixed PAR2 recovery volume (missing seg 0 across the
     // first 32 KiB, without any ISO/UDF signature) must still be detected as PAR2.
@@ -1366,13 +1293,7 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
     let dir = tempfile::tempdir().unwrap();
 
     let make_pkt = |pkt_len: usize, set_byte: u8, pkt_type: &[u8; 16]| -> Vec<u8> {
-        let mut pkt = vec![0x11u8; pkt_len];
-        pkt[0..8].copy_from_slice(b"PAR2\0PKT");
-        pkt[8..16].copy_from_slice(&(pkt_len as u64).to_le_bytes());
-        pkt[16..32].fill(0x22);
-        pkt[32..48].fill(set_byte);
-        pkt[48..64].copy_from_slice(pkt_type);
-        pkt
+        make_test_par2_pkt(pkt_len, 0x22, set_byte, pkt_type)
     };
 
     let set_a = 0xAAu8;
@@ -1382,92 +1303,57 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
     let pkt_b1 = make_pkt(128, set_b, b"PAR 2.0\0RecvSlic");
     let pkt_b2 = make_pkt(128, set_b, b"PAR 2.0\0FileDesc");
 
-    // (1) Mid-chain `recovery_set_id` switch must be rejected; consistent set ID passes.
-    let mut mid_switch = vec![0u8; 4096];
-    mid_switch.extend_from_slice(&pkt_a1);
-    mid_switch.extend_from_slice(&pkt_a2);
-    mid_switch.extend_from_slice(&pkt_b1);
-    mid_switch.extend_from_slice(&pkt_b2);
-    let p_mid = dir.path().join("set_id_switch_mid_chain");
-    std::fs::write(&p_mid, &mid_switch).unwrap();
-    assert!(
-        !is_par2_file_path(&p_mid),
-        "zero-prefixed PAR2 chain switching recovery_set_id mid-chain must be rejected"
-    );
-
-    let mut mid_ok = vec![0u8; 4096];
-    mid_ok.extend_from_slice(&pkt_a1);
-    mid_ok.extend_from_slice(&pkt_a2);
-    let p_mid_ok = dir.path().join("set_id_consistent_mid_chain");
-    std::fs::write(&p_mid_ok, &mid_ok).unwrap();
-    assert!(is_par2_file_path(&p_mid_ok));
-
-    // (2) `recovery_set_id` switch across an interior hole (both pure-zero and zero+nonzero)
-    // must be rejected; matching set ID across the same hole passes.
-    for (tag, gap_nonzero) in [("pure_zero", false), ("nonzero_tail", true)] {
-        let mut hole_switch = vec![0u8; 4096];
-        hole_switch.extend_from_slice(&pkt_a1);
-        hole_switch.extend_from_slice(&[0u8; 4096]);
-        if gap_nonzero {
-            hole_switch.extend_from_slice(&[0x5Au8; 4096]);
-        }
-        hole_switch.extend_from_slice(&pkt_b1);
-        let p_hole = dir.path().join(format!("set_id_switch_hole_{tag}"));
-        std::fs::write(&p_hole, &hole_switch).unwrap();
-        assert!(
-            !is_par2_file_path(&p_hole),
-            "{tag}: switching recovery_set_id across an interior hole must be rejected"
-        );
-
-        let mut hole_ok = vec![0u8; 4096];
-        hole_ok.extend_from_slice(&pkt_a1);
-        hole_ok.extend_from_slice(&[0u8; 4096]);
-        if gap_nonzero {
-            hole_ok.extend_from_slice(&[0x5Au8; 4096]);
-        }
-        hole_ok.extend_from_slice(&pkt_a2);
-        let p_hole_ok = dir.path().join(format!("set_id_consistent_hole_{tag}"));
-        std::fs::write(&p_hole_ok, &hole_ok).unwrap();
-        assert!(is_par2_file_path(&p_hole_ok));
-    }
-
-    // (3) Leading-zero-masked packet and truncated header (>= 48 bytes) with mismatched set ID
-    // must also be rejected.
-    let mut masked_switch = vec![0u8; 4096];
-    masked_switch.extend_from_slice(&pkt_a1);
     let mut pkt_b_masked = pkt_b1.clone();
     pkt_b_masked[..4].fill(0);
-    masked_switch.extend_from_slice(&pkt_b_masked);
-    let p_masked = dir.path().join("set_id_switch_masked");
-    std::fs::write(&p_masked, &masked_switch).unwrap();
-    assert!(
-        !is_par2_file_path(&p_masked),
-        "leading-zero-masked packet with mismatched recovery_set_id must be rejected"
-    );
-
-    let mut trunc_switch = vec![0u8; 4096];
-    trunc_switch.extend_from_slice(&pkt_a1);
-    trunc_switch.extend_from_slice(&pkt_b1[..52]);
-    let p_trunc = dir.path().join("set_id_switch_trunc_hdr");
-    std::fs::write(&p_trunc, &trunc_switch).unwrap();
-    assert!(
-        !is_par2_file_path(&p_trunc),
-        "truncated PAR2 header (>= 48 bytes) with mismatched recovery_set_id must be rejected"
-    );
-
-    let mut split_switch = vec![0u8; 4096];
-    split_switch.extend_from_slice(&pkt_a1);
     let mut split_b = [0u8; 64];
     split_b[..52].copy_from_slice(&pkt_b1[..52]);
-    split_switch.extend_from_slice(&split_b);
-    split_switch.extend_from_slice(&[0u8; 4096]);
-    split_switch.extend_from_slice(&pkt_b2);
-    let p_split = dir.path().join("set_id_switch_split_hdr");
-    std::fs::write(&p_split, &split_switch).unwrap();
-    assert!(
-        !is_par2_file_path(&p_split),
-        "zero-padded split PAR2 header with mismatched recovery_set_id must be rejected"
-    );
+    let zero_4k = [0u8; 4096];
+    let nz_4k = [0x5Au8; 4096];
+
+    // (1..3) Mid-chain, interior-hole, leading-zero-masked, truncated, and split-header set_id checks.
+    for (name, chunks, expected) in [
+        (
+            "set_id_switch_mid_chain",
+            vec![&zero_4k[..], &pkt_a1, &pkt_a2, &pkt_b1, &pkt_b2],
+            false,
+        ),
+        ("set_id_consistent_mid_chain", vec![&zero_4k[..], &pkt_a1, &pkt_a2], true),
+        (
+            "set_id_switch_hole_pure_zero",
+            vec![&zero_4k[..], &pkt_a1, &zero_4k, &pkt_b1],
+            false,
+        ),
+        (
+            "set_id_consistent_hole_pure_zero",
+            vec![&zero_4k[..], &pkt_a1, &zero_4k, &pkt_a2],
+            true,
+        ),
+        (
+            "set_id_switch_hole_nonzero_tail",
+            vec![&zero_4k[..], &pkt_a1, &zero_4k, &nz_4k, &pkt_b1],
+            false,
+        ),
+        (
+            "set_id_consistent_hole_nonzero_tail",
+            vec![&zero_4k[..], &pkt_a1, &zero_4k, &nz_4k, &pkt_a2],
+            true,
+        ),
+        ("set_id_switch_masked", vec![&zero_4k[..], &pkt_a1, &pkt_b_masked], false),
+        ("set_id_switch_trunc_hdr", vec![&zero_4k[..], &pkt_a1, &pkt_b1[..52]], false),
+        (
+            "set_id_switch_split_hdr",
+            vec![&zero_4k[..], &pkt_a1, &split_b, &zero_4k, &pkt_b2],
+            false,
+        ),
+    ] {
+        let mut buf = Vec::new();
+        for c in chunks {
+            buf.extend_from_slice(c);
+        }
+        let p = dir.path().join(name);
+        std::fs::write(&p, &buf).unwrap();
+        assert_eq!(is_par2_file_path(&p), expected, "{name}");
+    }
 
     // (4) Flood of 2,000 unaligned (`pkt_off % 4 != 0`) `PAR2\0PKT` headers positioned past 128 KiB
     // so every hit would otherwise trigger a full 132 KiB container lookback scan. Container probe

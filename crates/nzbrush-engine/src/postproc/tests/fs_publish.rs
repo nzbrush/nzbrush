@@ -2,22 +2,26 @@ use super::*;
 
 #[test]
 fn sanitize_error_paths_strips_local_paths_and_preserves_messages() {
-    assert_eq!(
-        sanitize_error_paths("Failed opening '/private/tmp/nzb_test/work/sample.bin': denied"),
-        "Failed opening 'sample.bin': denied"
-    );
-    assert_eq!(
-        sanitize_error_paths("Download failed - Not on your server(s)"),
-        "Download failed - Not on your server(s)"
-    );
-    assert_eq!(
-        sanitize_error_paths("Unpacking failed, archive requires a password"),
-        "Unpacking failed, archive requires a password"
-    );
-    assert_eq!(
-        sanitize_error_paths("Fetch failed from https://indexer.local/api/nzb/123"),
-        "Fetch failed from https://indexer.local/api/nzb/123"
-    );
+    for (raw, expected) in [
+        (
+            "Failed opening '/private/tmp/nzb_test/work/sample.bin': denied",
+            "Failed opening 'sample.bin': denied",
+        ),
+        (
+            "Download failed - Not on your server(s)",
+            "Download failed - Not on your server(s)",
+        ),
+        (
+            "Unpacking failed, archive requires a password",
+            "Unpacking failed, archive requires a password",
+        ),
+        (
+            "Fetch failed from https://indexer.local/api/nzb/123",
+            "Fetch failed from https://indexer.local/api/nzb/123",
+        ),
+    ] {
+        assert_eq!(sanitize_error_paths(raw), expected);
+    }
 }
 
 #[test]
@@ -474,79 +478,35 @@ fn staging_dir_guard_and_stage_file_for_publish_unit() {
 
 #[test]
 fn split_leading_category_prefix_and_password_utf8_no_panic() {
-    // Multi-byte UTF-8 remainders where `s.len() - ext.len()` falls inside a char must not panic.
-    assert_eq!(
-        split_leading_category_prefix("{{movies}}测试电影"),
-        (Some("movies".into()), "测试电影".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{movies}}测试电影"),
-        None
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{movies}}测试{{秘密123}}.nzb"),
-        (Some("movies".into()), "测试{{秘密123}}.nzb".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{movies}}测试{{秘密123}}.nzb"),
-        Some("秘密123".into())
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{movies}}测试.gz"),
-        (Some("movies".into()), "测试.gz".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{movies}}测试.gz"),
-        None
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{movies}}🎬剧集{{口令}}.NZB.GZ"),
-        (Some("movies".into()), "🎬剧集{{口令}}.NZB.GZ".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{movies}}🎬剧集{{口令}}.NZB.GZ"),
-        Some("口令".into())
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{电影}}测试.nzb"),
-        (Some("电影".into()), "测试.nzb".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{电影}}测试.nzb"),
-        None
-    );
-
-    // Extension-only remainders must not be misclassified as category prefixes.
-    assert_eq!(
-        split_leading_category_prefix("{{OnlyPass}}.nzb"),
-        (None, "{{OnlyPass}}.nzb".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{OnlyPass}}.nzb"),
-        Some("OnlyPass".into())
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{movies}}.nzb.gz"),
-        (None, "{{movies}}.nzb.gz".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{movies}}.nzb.gz"),
-        Some("movies".into())
-    );
-
-    assert_eq!(
-        split_leading_category_prefix("{{秘密}}.NZB.GZ"),
-        (None, "{{秘密}}.NZB.GZ".into())
-    );
-    assert_eq!(
-        extract_braced_password_after_cat_prefix("{{秘密}}.NZB.GZ"),
-        Some("秘密".into())
-    );
+    for (input, expected_cat, expected_rest, expected_pw) in [
+        ("{{movies}}测试电影", Some("movies"), "测试电影", None),
+        (
+            "{{movies}}测试{{秘密123}}.nzb",
+            Some("movies"),
+            "测试{{秘密123}}.nzb",
+            Some("秘密123"),
+        ),
+        ("{{movies}}测试.gz", Some("movies"), "测试.gz", None),
+        (
+            "{{movies}}🎬剧集{{口令}}.NZB.GZ",
+            Some("movies"),
+            "🎬剧集{{口令}}.NZB.GZ",
+            Some("口令"),
+        ),
+        ("{{电影}}测试.nzb", Some("电影"), "测试.nzb", None),
+        ("{{OnlyPass}}.nzb", None, "{{OnlyPass}}.nzb", Some("OnlyPass")),
+        ("{{movies}}.nzb.gz", None, "{{movies}}.nzb.gz", Some("movies")),
+        ("{{秘密}}.NZB.GZ", None, "{{秘密}}.NZB.GZ", Some("秘密")),
+    ] {
+        assert_eq!(
+            split_leading_category_prefix(input),
+            (expected_cat.map(str::to_string), expected_rest.to_string())
+        );
+        assert_eq!(
+            extract_braced_password_after_cat_prefix(input),
+            expected_pw.map(str::to_string)
+        );
+    }
 }
 
 #[tokio::test]
@@ -901,65 +861,89 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
 
 #[tokio::test]
 async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_preserve_inodes() {
-    use nzbrush_core::archive::{create_rar5_volumes, DirectUnpacker};
+    use nzbrush_core::archive::create_rar5_volumes;
 
     let tmp = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = (0..(16 * 1024))
         .map(|i| ((i * 53 + 19) & 0xff) as u8)
         .collect();
 
-    // Case 1: Direct root in `unpack_staging` (32 files + `__MACOSX` junk + `.rev` file)
-    {
-        let tag = "opt1_unpack_direct_root";
-        let nzb_files = ["pack.part1.rar", "pack.part2.rar"];
+    // Case 1 (`wrapped = false`): Direct root in `unpack_staging` (32 files + `__MACOSX` + `.rev`).
+    // Case 2 (`wrapped = true`): Unwrapped single wrapper dir (`Release.Boxset.2026/Season 1/ep_XX.mkv`).
+    for (tag, wrapped, count, stem) in [
+        ("opt1_unpack_direct_root", false, 32usize, "pack"),
+        ("opt1_unpack_unwrapped_wrapper", true, 24usize, "box"),
+    ] {
+        let v1_name = format!("{stem}.part1.rar");
+        let v2_name = format!("{stem}.part2.rar");
+        let nzb_files = [v1_name.as_str(), v2_name.as_str()];
         let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
         h.no_deobfuscate();
+        h.cfg.flat_unpack = false;
         h.primary_group = "alt.binaries.tv".into();
 
-        let entry_names: Vec<String> = (0..32).map(|i| format!("ep_{i:02}.mkv")).collect();
-        let entry_refs: Vec<(&str, &[u8])> = entry_names
+        let archive_names: Vec<String> = (0..count)
+            .map(|i| {
+                if wrapped {
+                    format!("Release.Boxset.2026/Season 1/ep_{i:02}.mkv")
+                } else {
+                    format!("ep_{i:02}.mkv")
+                }
+            })
+            .collect();
+        let entry_refs: Vec<(&str, &[u8])> = archive_names
             .iter()
             .map(|n| (n.as_str(), payload.as_slice()))
             .collect();
         let vols = create_rar5_volumes(
             &entry_refs,
             h.work_dir(),
-            &["pack.part1.rar".to_string(), "pack.part2.rar".to_string()],
+            &[v1_name.clone(), v2_name.clone()],
             false,
             None,
         )
         .unwrap();
         h.mark_all_completed(&nzb_files);
 
-        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(local_unpack.clone(), false);
-        assert!(du.feed_volume(&vols[0]).unwrap());
-        assert!(du.feed_volume(&vols[1]).unwrap());
-        let du_rep = du.finish().unwrap();
-
-        // Inject skipped AppleDouble + `.rev` inside `local_unpack` to prove junk pruning before rename.
+        let (local_unpack, du_rep) = h.seed_direct_unpack(&vols, None);
         std::fs::create_dir_all(local_unpack.join("__MACOSX")).unwrap();
         std::fs::write(
-            local_unpack.join("__MACOSX").join("._ep_00.mkv"),
+            local_unpack.join("__MACOSX").join("._junk"),
             b"\x00\x05\x16\x07appledouble",
         )
         .unwrap();
-        std::fs::write(local_unpack.join("pack.part1.rev"), b"rar-rev-junk").unwrap();
+        let expected_renamed_dir = if wrapped {
+            let wrapper_dir = local_unpack.join("Release.Boxset.2026");
+            std::fs::write(
+                wrapper_dir.join("._Season 1"),
+                b"\x00\x05\x16\x07inner-appledouble",
+            )
+            .unwrap();
+            wrapper_dir
+        } else {
+            std::fs::write(local_unpack.join("pack.part1.rev"), b"rar-rev-junk").unwrap();
+            local_unpack.clone()
+        };
 
         #[cfg(unix)]
-        let (orig_unpack_dir_ino, orig_inos) = {
+        let (orig_dir_ino, orig_inos) = {
             use std::os::unix::fs::MetadataExt;
-            let dir_ino = std::fs::metadata(&local_unpack).unwrap().ino();
+            let dir_ino = std::fs::metadata(&expected_renamed_dir).unwrap().ino();
             let mut inos = Vec::new();
-            for name in &entry_names {
-                let m = std::fs::metadata(local_unpack.join(name)).unwrap();
-                inos.push((name.clone(), m.dev(), m.ino()));
+            for i in 0..count {
+                let rel = if wrapped {
+                    format!("Season 1/ep_{i:02}.mkv")
+                } else {
+                    format!("ep_{i:02}.mkv")
+                };
+                let m = std::fs::metadata(expected_renamed_dir.join(&rel)).unwrap();
+                inos.push((rel, m.dev(), m.ino()));
             }
             (dir_ino, inos)
         };
 
         let res = h
-            .bytes_tried((payload.len() * 32) as u64)
+            .bytes_tried((payload.len() * count) as u64)
             .direct_unpack_report(du_rep)
             .run_ok()
             .await;
@@ -972,8 +956,10 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
                 ..
             } => {
                 assert!(used_direct_unpack);
-                assert_eq!(final_files.len(), 32);
+                assert_eq!(final_files.len(), count);
                 assert!(!final_dir.join("__MACOSX").exists());
+                assert!(!final_dir.join("Release.Boxset.2026").exists());
+                assert!(!final_dir.join("._Season 1").exists());
                 assert!(!final_dir.join("pack.part1.rev").exists());
                 assert!(!h.work_dir().exists());
                 assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
@@ -981,107 +967,7 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    assert_eq!(
-                        std::fs::metadata(&final_dir).unwrap().ino(),
-                        orig_unpack_dir_ino,
-                        "Path A must rename unpack_staging -> publish_staging -> final_dir directly"
-                    );
-                    for (name, dev, ino) in orig_inos {
-                        let m = std::fs::metadata(final_dir.join(&name)).unwrap();
-                        assert_eq!((m.dev(), m.ino()), (dev, ino));
-                        assert_eq!(m.nlink(), 1);
-                    }
-                }
-            }
-            other => panic!("expected Completed, got {other:?}"),
-        }
-    }
-
-    // Case 2: Unwrapped single wrapper directory (`Release.Boxset.2026/Season 1/ep_XX.mkv`)
-    {
-        let tag = "opt1_unpack_unwrapped_wrapper";
-        let nzb_files = ["box.part1.rar", "box.part2.rar"];
-        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
-        h.no_deobfuscate();
-        h.cfg.flat_unpack = false;
-        h.primary_group = "alt.binaries.tv".into();
-
-        let archive_names: Vec<String> = (0..24)
-            .map(|i| format!("Release.Boxset.2026/Season 1/ep_{i:02}.mkv"))
-            .collect();
-        let entry_refs: Vec<(&str, &[u8])> = archive_names
-            .iter()
-            .map(|n| (n.as_str(), payload.as_slice()))
-            .collect();
-        let vols = create_rar5_volumes(
-            &entry_refs,
-            h.work_dir(),
-            &["box.part1.rar".to_string(), "box.part2.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-        h.mark_all_completed(&nzb_files);
-
-        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(local_unpack.clone(), false);
-        assert!(du.feed_volume(&vols[0]).unwrap());
-        assert!(du.feed_volume(&vols[1]).unwrap());
-        let du_rep = du.finish().unwrap();
-
-        let wrapper_dir = local_unpack.join("Release.Boxset.2026");
-        std::fs::create_dir_all(local_unpack.join("__MACOSX")).unwrap();
-        std::fs::write(
-            local_unpack.join("__MACOSX").join("._Release.Boxset.2026"),
-            b"\x00\x05\x16\x07outer",
-        )
-        .unwrap();
-        std::fs::write(
-            wrapper_dir.join("._Season 1"),
-            b"\x00\x05\x16\x07inner-appledouble",
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        let (orig_wrapper_ino, orig_inos) = {
-            use std::os::unix::fs::MetadataExt;
-            let dir_ino = std::fs::metadata(&wrapper_dir).unwrap().ino();
-            let mut inos = Vec::new();
-            for i in 0..24 {
-                let rel = format!("Season 1/ep_{i:02}.mkv");
-                let m = std::fs::metadata(wrapper_dir.join(&rel)).unwrap();
-                inos.push((rel, m.dev(), m.ino()));
-            }
-            (dir_ino, inos)
-        };
-
-        let res = h
-            .bytes_tried((payload.len() * 24) as u64)
-            .direct_unpack_report(du_rep)
-            .run_ok()
-            .await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 24);
-                assert!(!final_dir.join("Release.Boxset.2026").exists());
-                assert!(!final_dir.join("__MACOSX").exists());
-                assert!(!final_dir.join("._Season 1").exists());
-                assert!(!h.work_dir().exists());
-                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    assert_eq!(
-                        std::fs::metadata(&final_dir).unwrap().ino(),
-                        orig_wrapper_ino,
-                        "Path A must rename unwrapped wrapper dir directly to publish_staging -> final_dir"
-                    );
+                    assert_eq!(std::fs::metadata(&final_dir).unwrap().ino(), orig_dir_ino);
                     for (rel, dev, ino) in orig_inos {
                         let m = std::fs::metadata(final_dir.join(&rel)).unwrap();
                         assert_eq!((m.dev(), m.ino()), (dev, ino));
@@ -1089,7 +975,7 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
                     }
                 }
             }
-            other => panic!("expected Completed, got {other:?}"),
+            other => panic!("{tag}: expected Completed, got {other:?}"),
         }
     }
 }

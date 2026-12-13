@@ -169,7 +169,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
 
 #[tokio::test]
 async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_repairs_empty() {
-    use nzbrush_core::archive::{create_7z_volumes, create_rar5_volumes, DirectUnpacker};
+    use nzbrush_core::archive::{create_7z_volumes, create_rar5_volumes};
     use nzbrush_core::rar_recovery::create_rar5_rev_volumes;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -205,12 +205,7 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             None,
         )
         .unwrap();
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        for v in &main_vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("direct unpack report");
+        let (unpack_staging, du_rep) = h.seed_direct_unpack(&main_vols, None);
 
         match kind {
             "zip" => {
@@ -312,12 +307,7 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             None,
         )
         .unwrap();
-        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
-        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
-        for v in &main_vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("direct unpack report");
+        let (unpack_staging, du_rep) = h.seed_direct_unpack(&main_vols, None);
 
         let bonus_vols = create_rar5_volumes(
             &[("bonus.txt", extra_payload.as_slice())],
@@ -472,42 +462,39 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
             ("mimetype", b"application/epub+zip"),
             ("META-INF/container.xml", b"<container/>"),
         ]);
-        let mut h = PostProcTestHarness::new(
-            &tmp.path().join("obf_epub_mime"),
-            "Great.Novel.2025",
-            &["a1b2c3d4e5f60718293a"],
-        );
-        h.write_work_file("a1b2c3d4e5f60718293a", &epub_bytes);
-        h.mark_all_completed(&["a1b2c3d4e5f60718293a"]);
-        let res = h.bytes_tried(epub_bytes.len() as u64).run_ok().await;
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("Great.Novel.2025.epub")).unwrap(),
-                    epub_bytes
-                );
-            }
-            other => panic!("expected intact Great.Novel.2025.epub, got {other:?}"),
-        }
-
         let docx_bytes = build_test_stored_zip_archive(&[("[Content_Types].xml", b"<Types/>")]);
-        let mut h2 = PostProcTestHarness::new(
-            &tmp.path().join("obf_docx_title"),
-            "Quarterly.Report.2025.docx",
-            &["f1e2d3c4b5a697887766.bin"],
-        );
-        h2.write_work_file("f1e2d3c4b5a697887766.bin", &docx_bytes);
-        h2.mark_all_completed(&["f1e2d3c4b5a697887766.bin"]);
-        let res2 = h2.bytes_tried(docx_bytes.len() as u64).run_ok().await;
-        match res2 {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(
-                    std::fs::read(final_dir.join("Quarterly.Report.2025.docx")).unwrap(),
-                    docx_bytes
-                );
-                assert!(!final_dir.join("Quarterly.Report.2025.docx.bin").exists());
+
+        for (dir_tag, job_name, obf_name, pkg_bytes, expected_name, forbidden_name) in [
+            (
+                "obf_epub_mime",
+                "Great.Novel.2025",
+                "a1b2c3d4e5f60718293a",
+                &epub_bytes,
+                "Great.Novel.2025.epub",
+                None,
+            ),
+            (
+                "obf_docx_title",
+                "Quarterly.Report.2025.docx",
+                "f1e2d3c4b5a697887766.bin",
+                &docx_bytes,
+                "Quarterly.Report.2025.docx",
+                Some("Quarterly.Report.2025.docx.bin"),
+            ),
+        ] {
+            let mut h =
+                PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &[obf_name]);
+            h.write_work_file(obf_name, pkg_bytes);
+            h.mark_all_completed(&[obf_name]);
+            match h.bytes_tried(pkg_bytes.len() as u64).run_ok().await {
+                PostProcResult::Completed { final_dir, .. } => {
+                    assert_eq!(std::fs::read(final_dir.join(expected_name)).unwrap(), *pkg_bytes);
+                    if let Some(forbidden) = forbidden_name {
+                        assert!(!final_dir.join(forbidden).exists());
+                    }
+                }
+                other => panic!("{dir_tag}: expected Completed ({expected_name}), got {other:?}"),
             }
-            other => panic!("expected intact Quarterly.Report.2025.docx, got {other:?}"),
         }
     }
 

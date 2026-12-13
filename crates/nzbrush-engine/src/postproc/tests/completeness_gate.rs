@@ -110,35 +110,16 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
     };
 
     // Truth table for `file_has_incomplete_assembly`.
-    assert!(file_has_incomplete_assembly(
-        &make_file(false),
-        &[
-            make_seg(1, SegmentState::Verified),
-            make_seg(3, SegmentState::Verified),
-        ]
-    ));
-    assert!(!file_has_incomplete_assembly(
-        &make_file(true),
-        &[
-            make_seg(1, SegmentState::Verified),
-            make_seg(2, SegmentState::Verified),
-        ]
-    ));
-    assert!(!file_has_incomplete_assembly(&make_file(false), &[]));
-    assert!(!file_has_incomplete_assembly(
-        &make_file(false),
-        &[
-            make_seg(1, SegmentState::Pending),
-            make_seg(2, SegmentState::Pending),
-        ]
-    ));
-    assert!(!file_has_incomplete_assembly(
-        &make_file(false),
-        &[
-            make_seg(1, SegmentState::Verified),
-            make_seg(2, SegmentState::Missing),
-        ]
-    ));
+    for (completed, seg_specs, expected) in [
+        (false, vec![(1, SegmentState::Verified), (3, SegmentState::Verified)], true),
+        (true, vec![(1, SegmentState::Verified), (2, SegmentState::Verified)], false),
+        (false, vec![], false),
+        (false, vec![(1, SegmentState::Pending), (2, SegmentState::Pending)], false),
+        (false, vec![(1, SegmentState::Verified), (2, SegmentState::Missing)], false),
+    ] {
+        let segs: Vec<_> = seg_specs.into_iter().map(|(n, s)| make_seg(n, s)).collect();
+        assert_eq!(file_has_incomplete_assembly(&make_file(completed), &segs), expected);
+    }
 
     // Step 1b RAR5 RR triggers at `pp=Repair` when every listed segment is `Verified`
     // (`count_incomplete_segments == 0`) yet `completed == false` (omitted NZB segment hole).
@@ -172,13 +153,7 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
     let v1_len = std::fs::metadata(&vols[0]).unwrap().len();
     let v2_len = intact_v2.len() as u64;
     h.mark_file_completed(0, v1_len);
-    // `rr.part2.rar` has all listed segments Verified, but `completed == false` (omitted NZB seg).
-    h.store
-        .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
-        .unwrap();
-    h.store
-        .update_job_file_meta(h.nzo_id(), 1, Some(v2_len), None, false)
-        .unwrap();
+    h.mark_partial_file(1, &[(1, 0, 4096, 0)], &[], v2_len);
 
     let res = h.bytes_tried(v1_len + v2_len).run_ok().await;
 
@@ -210,16 +185,17 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
         )
     };
 
-    // 1. Missing NNTP segment at `pp=Download` MUST fail even when PAR2 index + recovery exist,
-    //    and MUST NOT repair, delete, or mutate files in `work_dir`.
-    {
+    // 1 & 2. Missing NNTP segment vs incomplete assembly (`!completed && all_listed_segs_verified`)
+    //        at `pp=Download` MUST fail even when PAR2 index + recovery exist, preserving `work_dir`.
+    let mut damaged = orig.clone();
+    damaged[4096..8192].fill(0);
+    for (tag, x_segs, missing_segs, expected_detail) in [
+        ("pp_dl_missing_seg", &[1u32, 2, 3][..], &[2u32][..], "1/3 segments missing"),
+        ("pp_dl_incomplete_asm", &[1u32, 3][..], &[][..], "incomplete assembly"),
+    ] {
         let mut h = make_env(
-            "pp_dl_missing_seg",
-            &[
-                ("x.bin", &[1, 2, 3]),
-                ("x.par2", &[1]),
-                ("x.vol0+4.par2", &[1]),
-            ],
+            tag,
+            &[("x.bin", x_segs), ("x.par2", &[1]), ("x.vol0+4.par2", &[1])],
         );
         let x_path = h.write_work_file("x.bin", &orig);
         create_par2_set(
@@ -230,93 +206,24 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
             &[(0, 4)],
         )
         .unwrap();
-        let mut damaged = orig.clone();
-        damaged[4096..8192].fill(0);
         std::fs::write(&x_path, &damaged).unwrap();
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
-                8192,
-            )
-            .unwrap();
-        h.mark_segment_missing(0, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, false)
-            .unwrap();
+        h.mark_partial_file(
+            0,
+            &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
+            missing_segs,
+            orig.len() as u64,
+        );
 
-        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried(orig.len() as u64).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
                 assert!(
-                    reason.contains("x.bin") && reason.contains("1/3 segments missing"),
-                    "unexpected failure reason: {reason}"
+                    reason.contains("x.bin") && reason.contains(expected_detail),
+                    "{tag}: unexpected failure reason: {reason}"
                 );
-                assert_eq!(
-                    std::fs::read(&x_path).unwrap(),
-                    damaged,
-                    "pp=Download must not mutate or repair x.bin"
-                );
+                assert_eq!(std::fs::read(&x_path).unwrap(), damaged);
                 assert!(h.work_dir().join("x.par2").is_file());
             }
-            other => panic!("expected Failed at pp=Download for missing segment, got {other:?}"),
-        }
-    }
-
-    // 2. Incomplete assembly (`!completed && all_listed_segs_verified`) at `pp=Download` MUST fail
-    //    even when PAR2 files exist in `work_dir`, and preserve files untouched.
-    {
-        let mut h = make_env(
-            "pp_dl_incomplete_asm",
-            &[
-                ("x.bin", &[1, 3]),
-                ("x.par2", &[1]),
-                ("x.vol0+4.par2", &[1]),
-            ],
-        );
-        let x_path = h.write_work_file("x.bin", &orig);
-        create_par2_set(
-            std::slice::from_ref(&x_path),
-            h.work_dir(),
-            "x",
-            2048,
-            &[(0, 4)],
-        )
-        .unwrap();
-        let mut damaged = orig.clone();
-        damaged[4096..8192].fill(0);
-        std::fs::write(&x_path, &damaged).unwrap();
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
-                8192,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("x.bin") && reason.contains("incomplete assembly"),
-                    "unexpected failure reason: {reason}"
-                );
-                assert_eq!(
-                    std::fs::read(&x_path).unwrap(),
-                    damaged,
-                    "pp=Download must not mutate x.bin on incomplete assembly"
-                );
-            }
-            other => {
-                panic!("expected Failed at pp=Download for incomplete assembly, got {other:?}")
-            }
+            other => panic!("{tag}: expected Failed at pp=Download, got {other:?}"),
         }
     }
 
@@ -327,46 +234,25 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
             "pp_dl_no_dup_mutation",
             &[("x.bin", &[1, 2, 3]), ("x.bin", &[1, 2, 3])],
         );
-        let mut damaged = orig.clone();
-        damaged[4096..8192].fill(0);
         let base_path = h.write_work_file("x.bin", &orig);
         let dup_path = h.write_work_file("x.1.bin", &damaged);
+        h.mark_verified_segments_completed(
+            0,
+            &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+            orig.len() as u64,
+        );
+        h.mark_partial_file(
+            1,
+            &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
+            &[2],
+            orig.len() as u64,
+        );
 
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
-                orig.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, true)
-            .unwrap();
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
-                8192,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(orig.len() as u64), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried((orig.len() * 2) as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried((orig.len() * 2) as u64).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
                 assert!(reason.contains("x.1.bin"), "unexpected reason: {reason}");
                 assert_eq!(std::fs::read(&base_path).unwrap(), orig);
-                assert_eq!(
-                    std::fs::read(&dup_path).unwrap(),
-                    damaged,
-                    "pp=Download must never delete or mutate duplicate files"
-                );
+                assert_eq!(std::fs::read(&dup_path).unwrap(), damaged);
             }
             other => panic!("expected Failed at pp=Download for damaged duplicate, got {other:?}"),
         }
@@ -380,23 +266,15 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
             &[("x.bin", &[1, 2, 3]), ("notes.nfo", &[1]), ("x.par2", &[1])],
         );
         h.write_work_file("x.bin", &orig);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
-                orig.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, true)
-            .unwrap();
+        h.mark_verified_segments_completed(
+            0,
+            &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+            orig.len() as u64,
+        );
         h.mark_segment_missing(1, 1);
         h.mark_segment_missing(2, 1);
 
-        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
-
-        match res {
+        match h.bytes_tried(orig.len() as u64).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
             }
@@ -452,272 +330,143 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     };
 
     let mark_intact_x_bin = |h: &PostProcTestHarness, file_index: usize| {
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                file_index,
-                &[(1, 0, 8192, 0), (2, 8192, 8192, 0), (3, 16_384, 8192, 0)],
-                orig.len() as u64,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), file_index, Some(orig.len() as u64), None, true)
-            .unwrap();
+        h.mark_verified_segments_completed(
+            file_index,
+            &[(1, 0, 8192, 0), (2, 8192, 8192, 0), (3, 16_384, 8192, 0)],
+            orig.len() as u64,
+        );
     };
 
-    // 1a. p6/p8/p13 (missing middle segment): intact `x.bin` + obfuscated extensionless PAR2
-    //     `rec_blob` starting with `PAR2\0PKT` missing segment 2 -> Completed, `x.bin` intact.
-    {
-        let mut h = make_env(
-            "pp_dl_obf_par2_mid_seg_missing",
-            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
-        );
-        h.write_work_file("x.bin", &orig);
-        h.write_work_file("rec_blob", &rec_mid_hole);
-        mark_intact_x_bin(&h, 0);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
-                4096 + rec_tail_len,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
-            .unwrap();
+    let mut damaged_non_par2 = orig[..12_288].to_vec();
+    damaged_non_par2[..4096].fill(0);
 
-        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
-            }
-            other => {
-                panic!("p6/p8/p13 missing middle seg: expected Completed at pp=Download, got {other:?}")
-            }
-        }
+    // Subcases 1a, 1b, 2a, 2b (positive obfuscated PAR2 exemptions) & 3, 4a, 4b (negative controls).
+    struct ObfCase<'a> {
+        tag: &'a str,
+        blob_name: &'a str,
+        blob_segs: &'a [u32],
+        blob_bytes: Option<&'a [u8]>,
+        verified: Vec<(u32, u64, u64, u32)>,
+        missing: &'a [u32],
+        total_len: u64,
+        check_zero_trap_fixture: bool,
+        expected_err: Option<&'a [&'a str]>,
     }
 
-    // 1b. p6/p8/p13 (omitted NZB segment / incomplete_assembly): intact `x.bin` + obfuscated
-    //     extensionless PAR2 `rec_blob` starting with `PAR2\0PKT` whose NZB omits segment 2
-    //     (all listed segs Verified, `completed=false`) -> Completed, `x.bin` intact.
-    {
-        let mut h = make_env(
-            "pp_dl_obf_par2_mid_seg_omitted",
-            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 3])],
-        );
-        h.write_work_file("x.bin", &orig);
-        h.write_work_file("rec_blob", &rec_mid_hole);
-        mark_intact_x_bin(&h, 0);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
-                4096 + rec_tail_len,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
-            }
-            other => {
-                panic!("p6/p8/p13 omitted seg: expected Completed at pp=Download, got {other:?}")
-            }
-        }
-    }
-
-    // 2a. p7 (missing segment 0, zero-prefixed PAR2): intact `x.bin` + obfuscated extensionless
-    //     PAR2 `rec_blob` missing seg 1 (zero-prefixed on disk with genuine PAR2 packets after
-    //     the zero hole, no verified seg at offset 0) -> Completed, `x.bin` intact.
-    {
-        let mut h = make_env(
-            "pp_dl_obf_par2_p7_zero_prefix",
-            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
-        );
-        h.write_work_file("x.bin", &orig);
-        h.write_work_file("rec_blob", &rec_zero_prefix);
-        mark_intact_x_bin(&h, 0);
-        h.mark_segment_missing(1, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
-                4096 + rec_tail_len,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
-            }
-            other => {
-                panic!("p7 zero-prefixed PAR2: expected Completed at pp=Download, got {other:?}")
-            }
-        }
-    }
-
-    // 2b. p7o (omitted segment 0 / incomplete_assembly, zero-prefixed PAR2): intact `x.bin` +
-    //     obfuscated extensionless PAR2 `rec_blob` whose NZB omits seg 1 (segs 2 & 3 Verified,
-    //     zero-prefixed on disk) -> Completed, `x.bin` intact.
-    {
-        let mut h = make_env(
-            "pp_dl_obf_par2_p7o_zero_prefix_omitted",
-            &[("x.bin", &[1, 2, 3]), ("rec_blob", &[2, 3])],
-        );
-        h.write_work_file("x.bin", &orig);
-        h.write_work_file("rec_blob", &rec_zero_prefix);
-        mark_intact_x_bin(&h, 0);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
-                4096 + rec_tail_len,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
-
-        match res {
-            PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
-            }
-            other => {
-                panic!("p7o zero-prefixed PAR2 omitted seg: expected Completed at pp=Download, got {other:?}")
-            }
-        }
-    }
-
-    // 3. Negative control (p9): intact `x.bin` + absent obfuscated 1-seg file (`!fpath.is_file()`)
-    //    at `pp=Download` -> MUST FAIL.
-    {
-        let mut h = make_env(
-            "pp_dl_p9_absent_obf",
-            &[("x.bin", &[1, 2, 3]), ("c6f3e5b0a1d2", &[1])],
-        );
+    for c in [
+        ObfCase {
+            tag: "pp_dl_obf_par2_mid_seg_missing",
+            blob_name: "rec_blob",
+            blob_segs: &[1, 2, 3],
+            blob_bytes: Some(&rec_mid_hole),
+            verified: vec![(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            missing: &[2],
+            total_len: rec_len,
+            check_zero_trap_fixture: false,
+            expected_err: None,
+        },
+        ObfCase {
+            tag: "pp_dl_obf_par2_mid_seg_omitted",
+            blob_name: "rec_blob",
+            blob_segs: &[1, 3],
+            blob_bytes: Some(&rec_mid_hole),
+            verified: vec![(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            missing: &[],
+            total_len: rec_len,
+            check_zero_trap_fixture: false,
+            expected_err: None,
+        },
+        ObfCase {
+            tag: "pp_dl_obf_par2_p7_zero_prefix",
+            blob_name: "rec_blob",
+            blob_segs: &[1, 2, 3],
+            blob_bytes: Some(&rec_zero_prefix),
+            verified: vec![(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            missing: &[1],
+            total_len: rec_len,
+            check_zero_trap_fixture: false,
+            expected_err: None,
+        },
+        ObfCase {
+            tag: "pp_dl_obf_par2_p7o_zero_prefix_omitted",
+            blob_name: "rec_blob",
+            blob_segs: &[2, 3],
+            blob_bytes: Some(&rec_zero_prefix),
+            verified: vec![(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            missing: &[],
+            total_len: rec_len,
+            check_zero_trap_fixture: false,
+            expected_err: None,
+        },
+        ObfCase {
+            tag: "pp_dl_p9_absent_obf",
+            blob_name: "c6f3e5b0a1d2",
+            blob_segs: &[1],
+            blob_bytes: None,
+            verified: vec![],
+            missing: &[1],
+            total_len: 0,
+            check_zero_trap_fixture: false,
+            expected_err: Some(&["c6f3e5b0a1d2", "1/1 segments missing"]),
+        },
+        ObfCase {
+            tag: "pp_dl_k5obf_non_par2_data",
+            blob_name: "k5obf_blob",
+            blob_segs: &[1, 2, 3],
+            blob_bytes: Some(&damaged_non_par2),
+            verified: vec![(2, 4096, 4096, 0), (3, 8192, 4096, 0)],
+            missing: &[1],
+            total_len: 12_288,
+            check_zero_trap_fixture: false,
+            expected_err: Some(&["k5obf_blob"]),
+        },
+        ObfCase {
+            tag: "pp_dl_intact_prefix_zero_trap",
+            blob_name: "zero_trap",
+            blob_segs: &[1, 2, 3],
+            blob_bytes: Some(&rec_zero_prefix),
+            verified: vec![(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            missing: &[2],
+            total_len: rec_len,
+            check_zero_trap_fixture: true,
+            expected_err: Some(&["zero_trap", "1/3 segments missing"]),
+        },
+    ] {
+        let mut h = make_env(c.tag, &[("x.bin", &[1, 2, 3]), (c.blob_name, c.blob_segs)]);
         let x_path = h.write_work_file("x.bin", &orig);
         mark_intact_x_bin(&h, 0);
-        h.mark_segment_missing(1, 1);
 
-        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
+        let blob_path = c.blob_bytes.map(|b| h.write_work_file(c.blob_name, b));
+        if c.check_zero_trap_fixture {
+            let tp = blob_path.as_ref().unwrap();
+            assert!(
+                is_par2_file_path(tp) && !is_primary_par2_file_path(tp),
+                "test fixture must trigger zero-prefix heuristic unless intact-prefix guard applies"
+            );
+        }
+        if c.total_len > 0 {
+            h.mark_partial_file(1, &c.verified, c.missing, c.total_len);
+        } else {
+            for &m in c.missing {
+                h.mark_segment_missing(1, m);
+            }
+        }
 
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("c6f3e5b0a1d2") && reason.contains("1/1 segments missing"),
-                    "p9 unexpected failure reason: {reason}"
-                );
+        let res = h.bytes_tried(orig.len() as u64 + c.total_len).run_ok().await;
+        match (c.expected_err, res) {
+            (None, PostProcResult::Completed { final_dir, .. }) => {
+                assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
+            }
+            (Some(needles), PostProcResult::Failed { reason, .. }) => {
+                for needle in needles {
+                    assert!(reason.contains(needle), "{}: {reason}", c.tag);
+                }
                 assert_eq!(std::fs::read(&x_path).unwrap(), orig);
+                if let (Some(bp), Some(expected_blob)) = (blob_path, c.blob_bytes) {
+                    assert_eq!(std::fs::read(bp).unwrap(), expected_blob);
+                }
             }
-            other => {
-                panic!("p9 absent obfuscated file: expected Failed at pp=Download, got {other:?}")
-            }
-        }
-    }
-
-    // 4a. Negative control (k5obf): damaged obfuscated non-PAR2 data file (zero-prefixed on disk
-    //     because seg 1 is missing, non-PAR2 bytes afterward) at `pp=Download` -> MUST FAIL.
-    {
-        let mut h = make_env(
-            "pp_dl_k5obf_non_par2_data",
-            &[("x.bin", &[1, 2, 3]), ("k5obf_blob", &[1, 2, 3])],
-        );
-        let mut damaged_non_par2 = orig[..12_288].to_vec();
-        damaged_non_par2[..4096].fill(0);
-        h.write_work_file("x.bin", &orig);
-        let blob_path = h.write_work_file("k5obf_blob", &damaged_non_par2);
-        mark_intact_x_bin(&h, 0);
-        h.mark_segment_missing(1, 1);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(2, 4096, 4096, 0), (3, 8192, 4096, 0)],
-                8192,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(12_288), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64 + 12_288).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("k5obf_blob"),
-                    "k5obf unexpected failure reason: {reason}"
-                );
-                assert_eq!(std::fs::read(&blob_path).unwrap(), damaged_non_par2);
-            }
-            other => {
-                panic!("k5obf non-PAR2 data file: expected Failed at pp=Download, got {other:?}")
-            }
-        }
-    }
-
-    // 4b. Negative control (intact-prefix zero-padded trap): damaged obfuscated file whose seg 1
-    //     at offset 0 IS Verified (authentic leading zeros) and embeds genuine PAR2 packets later
-    //     -> intact-prefix guard restricts detection to `is_primary_par2_file_path` so it MUST FAIL.
-    {
-        let mut h = make_env(
-            "pp_dl_intact_prefix_zero_trap",
-            &[("x.bin", &[1, 2, 3]), ("zero_trap", &[1, 2, 3])],
-        );
-        h.write_work_file("x.bin", &orig);
-        let trap_path = h.write_work_file("zero_trap", &rec_zero_prefix);
-        assert!(
-            is_par2_file_path(&trap_path) && !is_primary_par2_file_path(&trap_path),
-            "test fixture must trigger zero-prefix heuristic unless intact-prefix guard applies"
-        );
-        mark_intact_x_bin(&h, 0);
-        // Seg 1 at offset 0 is Verified (authentic zero prefix), seg 2 is Missing!
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                1,
-                &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
-                4096 + rec_tail_len,
-            )
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
-            .unwrap();
-
-        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
-
-        match res {
-            PostProcResult::Failed { reason, .. } => {
-                assert!(
-                    reason.contains("zero_trap") && reason.contains("1/3 segments missing"),
-                    "intact-prefix trap unexpected failure reason: {reason}"
-                );
-                assert_eq!(std::fs::read(&trap_path).unwrap(), rec_zero_prefix);
-            }
-            other => {
-                panic!(
-                    "intact-prefix zero-padded trap: expected Failed at pp=Download, got {other:?}"
-                )
-            }
+            (_, other) => panic!("{}: unexpected result {other:?}", c.tag),
         }
     }
 
@@ -728,38 +477,20 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
             "pp_dl_only_obf_par2_and_damaged_nfo",
             &[("rec_blob", &[1, 2, 3]), ("only.nfo", &[1, 2])],
         );
-        assert!(
-            is_quick_check_ignored_file("only.nfo", &h.cfg.quick_check_ext_ignore),
-            "only.nfo must be in quick_check_ext_ignore so test exercises non_par2_data_count == 0"
-        );
+        assert!(is_quick_check_ignored_file(
+            "only.nfo",
+            &h.cfg.quick_check_ext_ignore
+        ));
         h.write_work_file("rec_blob", &rec_bytes);
         let nfo_path = h.write_work_file("only.nfo", &[b'A'; 4096]);
-        h.store
-            .mark_segments_verified_batch(
-                h.nzo_id(),
-                0,
-                &[
-                    (1, 0, 4096, 0),
-                    (2, 4096, 4096, 0),
-                    (3, 8192, rec_tail_len, 0),
-                ],
-                rec_len,
-            )
-            .unwrap();
-        h.store
-            .update_job_file_meta(h.nzo_id(), 0, Some(rec_len), None, true)
-            .unwrap();
-        h.store
-            .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
-            .unwrap();
-        h.mark_segment_missing(1, 2);
-        h.store
-            .update_job_file_meta(h.nzo_id(), 1, Some(8192), None, false)
-            .unwrap();
+        h.mark_verified_segments_completed(
+            0,
+            &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            rec_len,
+        );
+        h.mark_partial_file(1, &[(1, 0, 4096, 0)], &[2], 8192);
 
-        let res = h.bytes_tried(rec_len + 4096).run_ok().await;
-
-        match res {
+        match h.bytes_tried(rec_len + 4096).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
                 assert!(
                     reason.contains("only.nfo") && reason.contains("1/2 segments missing"),
@@ -767,9 +498,9 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
                 );
                 assert!(nfo_path.is_file());
             }
-            other => {
-                panic!("only obfuscated PAR2 + damaged only.nfo: expected Failed at pp=Download, got {other:?}")
-            }
+            other => panic!(
+                "only obfuscated PAR2 + damaged only.nfo: expected Failed at pp=Download, got {other:?}"
+            ),
         }
     }
 }

@@ -619,6 +619,75 @@ impl PostProcTestHarness {
             .unwrap();
     }
 
+    pub fn mark_verified_segments_completed(
+        &self,
+        fidx: usize,
+        verified: &[(u32, u64, u64, u32)],
+        total_len: u64,
+    ) {
+        self.store
+            .mark_segments_verified_batch(&self.job.nzo_id, fidx, verified, total_len)
+            .unwrap();
+        self.store
+            .update_job_file_meta(&self.job.nzo_id, fidx, Some(total_len), None, true)
+            .unwrap();
+    }
+
+    pub fn mark_partial_file(
+        &self,
+        fidx: usize,
+        verified: &[(u32, u64, u64, u32)],
+        missing: &[u32],
+        total_len: u64,
+    ) {
+        if !verified.is_empty() {
+            let verified_bytes: u64 = verified.iter().map(|&(_, _, len, _)| len).sum();
+            self.store
+                .mark_segments_verified_batch(&self.job.nzo_id, fidx, verified, verified_bytes)
+                .unwrap();
+        }
+        for &seg in missing {
+            self.mark_segment_missing(fidx, seg);
+        }
+        self.store
+            .update_job_file_meta(&self.job.nzo_id, fidx, Some(total_len), None, false)
+            .unwrap();
+    }
+
+    pub fn has_stage_action(&self, stage_name: &str, needle: &str) -> bool {
+        self.job
+            .stage_log
+            .iter()
+            .any(|s| s.name == stage_name && s.actions.iter().any(|a| a.contains(needle)))
+    }
+
+    pub fn assert_stage_action(&self, stage_name: &str, needle: &str, ctx: &str) {
+        assert!(
+            self.has_stage_action(stage_name, needle),
+            "{ctx}: expected '{needle}' in stage '{stage_name}', got {:?}",
+            self.job.stage_log
+        );
+    }
+
+    pub fn seed_direct_unpack(
+        &self,
+        vols: &[PathBuf],
+        sentinel: Option<(&str, &[u8])>,
+    ) -> (PathBuf, ExtractReport) {
+        use nzbrush_core::archive::DirectUnpacker;
+
+        let unpack_staging = self.job.work_dir.join(format!("_UNPACK_{}", self.job.nzo_id));
+        let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
+        for v in vols {
+            assert!(du.feed_volume(v).unwrap());
+        }
+        let rep = du.finish().expect("DirectUnpacker must finish cleanly");
+        if let Some((name, bytes)) = sentinel {
+            std::fs::write(unpack_staging.join(name), bytes).unwrap();
+        }
+        (unpack_staging, rep)
+    }
+
     pub async fn run(&mut self) -> Result<PostProcResult> {
         self.run_with_fetcher(&NoopPar2Fetcher).await
     }
