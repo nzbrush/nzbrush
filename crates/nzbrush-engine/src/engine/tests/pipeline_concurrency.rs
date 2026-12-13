@@ -198,6 +198,16 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
         (srv, completed)
     }
 
+    let assert_telemetry_eq = |ev: &BTreeMap<String, String>, pairs: &[(&str, &str)]| {
+        for &(k, v) in pairs {
+            assert_eq!(
+                ev.get(k).map(String::as_str),
+                Some(v),
+                "field {k} in {ev:?}"
+            );
+        }
+    };
+
     // ── Subcase 1: High-concurrency pool (16 conns, depth 2, 120 segments across 6 files) ──
     let (srv_hi, completed_hi) = run_telemetry_case("hi", (6, 20), 2, 2, 256, 30).await;
     assert!(
@@ -205,48 +215,26 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
         "16-connection pool with 120 segments should fan out across multiple connections, got {}",
         srv_hi.connections_accepted()
     );
-    assert_eq!(
-        completed_hi.get("effective_max_conns").map(String::as_str),
-        Some("16")
+    let hi_budget = (64 * 1024 * 1024).to_string();
+    assert_telemetry_eq(
+        &completed_hi,
+        &[
+            ("effective_max_conns", "16"),
+            ("effective_depth", "2"),
+            ("work_cap", "32"),
+            ("result_cap", "32"),
+            ("inflight_byte_budget", &hi_budget),
+            ("decoded_inline_segs", "120"),
+            ("decoded_blocking_segs", "0"),
+        ],
     );
-    assert_eq!(
-        completed_hi.get("effective_depth").map(String::as_str),
-        Some("2")
-    );
-    assert_eq!(completed_hi.get("work_cap").map(String::as_str), Some("32"));
-    assert_eq!(
-        completed_hi.get("result_cap").map(String::as_str),
-        Some("32")
-    );
-    assert_eq!(
-        completed_hi.get("inflight_byte_budget").map(String::as_str),
-        Some(&(64 * 1024 * 1024).to_string()[..])
-    );
-    let peak_segs_hi: usize = completed_hi
-        .get("peak_inflight_segs")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let peak_segs_hi: usize = completed_hi["peak_inflight_segs"].parse().unwrap();
     assert!(
         peak_segs_hi > 1 && peak_segs_hi <= 120,
         "expected peak_inflight_segs in 2..=120, got {peak_segs_hi}"
     );
-    let peak_bytes_hi: usize = completed_hi
-        .get("peak_inflight_bytes")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let peak_bytes_hi: usize = completed_hi["peak_inflight_bytes"].parse().unwrap();
     assert!(peak_bytes_hi > 0, "expected peak_inflight_bytes > 0");
-    assert_eq!(
-        completed_hi.get("decoded_inline_segs").map(String::as_str),
-        Some("120")
-    );
-    assert_eq!(
-        completed_hi
-            .get("decoded_blocking_segs")
-            .map(String::as_str),
-        Some("0")
-    );
     for key in [
         "select_wait_ms",
         "write_seg_ms",
@@ -263,38 +251,19 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
 
     // ── Subcase 2: max_inflight_articles = 1 completes cleanly without deadlock ──
     let (_srv_one, completed_one) = run_telemetry_case("one", (2, 10), 0, 1, 1, 15).await;
-    assert_eq!(
-        completed_one.get("effective_max_conns").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        completed_one.get("effective_depth").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(completed_one.get("work_cap").map(String::as_str), Some("4"));
-    assert_eq!(
-        completed_one.get("result_cap").map(String::as_str),
-        Some("4")
-    );
-    assert_eq!(
-        completed_one
-            .get("inflight_byte_budget")
-            .map(String::as_str),
-        Some(&(32 * 1024 * 1024).to_string()[..])
-    );
-    assert_eq!(
-        completed_one.get("peak_inflight_segs").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        completed_one.get("decoded_inline_segs").map(String::as_str),
-        Some("0")
-    );
-    assert_eq!(
-        completed_one
-            .get("decoded_blocking_segs")
-            .map(String::as_str),
-        Some("20")
+    let one_budget = (32 * 1024 * 1024).to_string();
+    assert_telemetry_eq(
+        &completed_one,
+        &[
+            ("effective_max_conns", "1"),
+            ("effective_depth", "1"),
+            ("work_cap", "4"),
+            ("result_cap", "4"),
+            ("inflight_byte_budget", &one_budget),
+            ("peak_inflight_segs", "1"),
+            ("decoded_inline_segs", "0"),
+            ("decoded_blocking_segs", "20"),
+        ],
     );
 }
 
@@ -806,29 +775,30 @@ async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_f
     let p1 = b"propagation-file-1-payload";
     let p2 = b"propagation-file-2-payload";
 
-    // 1. File 1 posted 2h ago, File 2 posted 2m ago with propagation_delay_mins = 60:
-    //    job.post_date still shows oldest (2h ago), but download is deferred with 0 NNTP requests!
-    {
-        let (nzb_xml, bodies) = build_dated_two_file_nzb(
-            "prop_recent",
-            ("f1.bin", two_hours_ago, p1),
-            ("f2.bin", two_mins_ago, p2),
-        );
+    let spawn_prop_case = |tag: &'static str, title: &'static str, f2_date: i64| async move {
+        let (nzb_xml, bodies) =
+            build_dated_two_file_nzb(tag, ("f1.bin", two_hours_ago, p1), ("f2.bin", f2_date, p2));
         let srv = MockNntpTestServer::spawn(bodies).await;
         let engine = TestEngine::builder()
             .server(&srv, 1)
             .configure(|cfg| cfg.propagation_delay_mins = 60)
             .build();
-
         let nzo_id = engine
             .add_nzb_simple(
-                "prop_recent.nzb",
+                &format!("{tag}.nzb"),
                 &nzb_xml,
-                "PropRecent",
+                title,
                 PostProcessLevel::Download,
             )
             .await;
+        (srv, engine, nzo_id)
+    };
 
+    // 1. File 1 posted 2h ago, File 2 posted 2m ago with propagation_delay_mins = 60:
+    //    job.post_date still shows oldest (2h ago), but download is deferred with 0 NNTP requests!
+    {
+        let (srv, engine, nzo_id) =
+            spawn_prop_case("prop_recent", "PropRecent", two_mins_ago).await;
         assert_eq!(
             engine.job(&nzo_id).post_date,
             Some(two_hours_ago),
@@ -854,26 +824,9 @@ async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_f
     // 2. File 1 posted 2h ago, File 2 has bogus future timestamp (+30d):
     //    must ignore the bogus future timestamp and download normally (not stalled forever)!
     {
-        let (nzb_xml, bodies) = build_dated_two_file_nzb(
-            "prop_future",
-            ("f1.bin", two_hours_ago, p1),
-            ("f2.bin", bogus_future, p2),
-        );
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = TestEngine::builder()
-            .server(&srv, 1)
-            .configure(|cfg| cfg.propagation_delay_mins = 60)
-            .build();
-
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                "prop_future.nzb",
-                &nzb_xml,
-                "PropFuture",
-                PostProcessLevel::Download,
-            )
-            .await;
-
+        let (srv, engine, nzo_id) =
+            spawn_prop_case("prop_future", "PropFuture", bogus_future).await;
+        engine.run_until_idle().await.unwrap();
         engine.assert_history_completed(&nzo_id);
         assert_eq!(srv.body_calls(), 2);
     }

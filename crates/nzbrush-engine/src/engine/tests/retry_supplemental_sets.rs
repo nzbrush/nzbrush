@@ -1,168 +1,13 @@
 use super::*;
 use nzbrush_core::par2::create_par2_set;
 
-fn synth_bytes(len: usize, mul: usize, add: usize) -> Vec<u8> {
-    (0..len).map(|i| ((i * mul + add) & 0xFF) as u8).collect()
-}
-
-fn wrap_nzb(password: Option<&str>, body: &str) -> String {
-    let head = match password {
-        Some(pw) => format!("  <head><meta type=\"password\">{pw}</meta></head>\n"),
-        None => String::new(),
-    };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{head}{body}</nzb>"
-    )
-}
-
-fn chunked_file_frag(
-    filename: &str,
-    date: i64,
-    data: &[u8],
-    num_parts: usize,
-    mid_stem: &str,
-    skip_articles: &[usize],
-    articles: &mut HashMap<String, Vec<u8>>,
-) -> String {
-    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
-    let chunks = split_chunks(data, num_parts);
-    let mids: Vec<String> = (1..=num_parts)
-        .map(|i| format!("{prefix}-{i}@{domain}"))
-        .collect();
-    let parts: Vec<(&str, &[u8])> = mids
-        .iter()
-        .zip(chunks)
-        .map(|(m, c)| (m.as_str(), c))
-        .collect();
-    build_multipart_file_xml_fragment(filename, date, &parts, skip_articles, articles)
-}
-
-fn par2_set_frags(
-    par2_paths: &[PathBuf],
-    date: i64,
-    mid_stem: &str,
-    articles: &mut HashMap<String, Vec<u8>>,
-) -> String {
-    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
-    let mut xml = String::new();
-    for (idx, p) in par2_paths.iter().enumerate() {
-        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-        let raw = std::fs::read(p).unwrap();
-        let suffix = match idx {
-            0 => "idx".to_string(),
-            1 => "vol".to_string(),
-            n => format!("vol{n}"),
-        };
-        let mid = format!("{prefix}-{suffix}@{domain}");
-        xml.push_str(&build_multipart_file_xml_fragment(
-            &fname,
-            date,
-            &[(&mid, &raw)],
-            &[],
-            articles,
-        ));
-    }
-    xml
-}
-
-fn make_rar4_vols(
-    dir: &Path,
-    inner_name: &str,
-    payload: &[u8],
-    vol_names: &[&str],
-    password: Option<&str>,
-) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
-    let names: Vec<String> = vol_names.iter().map(|&s| s.to_string()).collect();
-    let paths = nzbrush_core::archive::create_rar4_volumes_real(
-        &[(inner_name, payload)],
-        dir,
-        &names,
-        false,
-        password,
-    )
-    .unwrap();
-    let bytes = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    (paths, bytes)
-}
-
-struct SupplementalHarness {
-    srv: MockNntpTestServer,
-    eng: TestEngine,
-    orig_id: String,
-    work_dir: PathBuf,
-}
-
-impl SupplementalHarness {
-    async fn run_initial_failure(
-        articles: HashMap<String, Vec<u8>>,
-        nzb_name: &str,
-        orig_xml: &str,
-    ) -> Self {
-        let srv = MockNntpTestServer::spawn(articles).await;
-        let eng = TestEngine::builder()
-            .server(&srv, 1)
-            .configure(|c| c.fail_hopeless_jobs = false)
-            .build();
-        let orig_id = eng
-            .add_nzb(nzb_name, orig_xml.as_bytes(), AddJobOptions::default())
-            .await;
-        tokio::time::timeout(Duration::from_secs(10), eng.run_until_idle())
-            .await
-            .expect("initial failing attempt should finish")
-            .unwrap();
-        eng.assert_history_failed(&orig_id);
-        let work_dir = eng.job(&orig_id).work_dir;
-        srv.clear_requested_mids();
-        Self {
-            srv,
-            eng,
-            orig_id,
-            work_dir,
-        }
-    }
-
-    fn begin_retry(&self, sup_xml: &str) -> String {
-        self.eng
-            .retry_job(&self.orig_id, Some(sup_xml.as_bytes()), None)
-            .unwrap()
-            .started()
-            .expect("retry must start")
-            .to_string()
-    }
-
-    async fn finish_retry(&self, new_id: &str) -> HistoryRecord {
-        tokio::time::timeout(Duration::from_secs(10), self.eng.run_until_idle())
-            .await
-            .expect("retried attempt should finish")
-            .unwrap();
-        self.eng.assert_history_completed(new_id)
-    }
-
-    async fn retry_to_completed(&self, sup_xml: &str) -> HistoryRecord {
-        let new_id = self.begin_retry(sup_xml);
-        self.finish_retry(&new_id).await
-    }
-}
-
 #[tokio::test]
 async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2() {
     // Codex Round 6 P1-01A: Direct-posted `movie.mkv` (65536 bytes, 1-byte diff V1 vs V2,
     // real PAR2 with 5 recovery blocks) tested WITH new PAR2, WITHOUT new PAR2, and with
     // independently named `check.par2`. Stale V1 PAR2 must be evicted so PAR2 never reverts
     // V2 back to V1!
-    #[derive(Clone, Copy)]
-    enum Variant {
-        WithNewPar2,
-        WithoutPar2,
-        IndependentCheckPar2,
-    }
-
-    for variant in [
-        Variant::WithNewPar2,
-        Variant::WithoutPar2,
-        Variant::IndependentCheckPar2,
-    ] {
+    for (par2_base, include_v2_par2) in [("movie", true), ("movie", false), ("check", false)] {
         let tmp = tempfile::tempdir().unwrap();
         let v1_dir = tmp.path().join("v1");
         let v2_dir = tmp.path().join("v2");
@@ -179,10 +24,6 @@ async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2
         std::fs::write(&v1_path, &v1_payload).unwrap();
         std::fs::write(&v2_path, &v2_payload).unwrap();
 
-        let par2_base = match variant {
-            Variant::IndependentCheckPar2 => "check",
-            Variant::WithNewPar2 | Variant::WithoutPar2 => "movie",
-        };
         let par2_v1 = create_par2_set(
             std::slice::from_ref(&v1_path),
             &v1_dir,
@@ -200,14 +41,14 @@ async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2
         )
         .unwrap();
 
-        // Split movie.mkv into 2 segments so missing segment 2 (8 slices > 5 recovery blocks)
-        // makes V1 genuinely unrepairable -> Failed.
         let mut articles = HashMap::new();
         let now = Timestamp::now().as_second();
+        let (par2_v1_frags, _) =
+            par2_set_frags(&par2_v1, now - 600, "v1-par@r6p101a.test", &mut articles);
         let orig_xml = wrap_nzb(
             None,
             &format!(
-                "{}{}",
+                "{}{par2_v1_frags}",
                 chunked_file_frag(
                     "movie.mkv",
                     now - 600,
@@ -217,7 +58,6 @@ async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2
                     &[1],
                     &mut articles
                 ),
-                par2_set_frags(&par2_v1, now - 600, "v1-par@r6p101a.test", &mut articles),
             ),
         );
 
@@ -230,13 +70,10 @@ async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2
             &[],
             &mut articles,
         );
-        if matches!(variant, Variant::WithNewPar2) {
-            sup_frags.push_str(&par2_set_frags(
-                &par2_v2,
-                now - 120,
-                "v2-par@r6p101a.test",
-                &mut articles,
-            ));
+        if include_v2_par2 {
+            let (par2_v2_frags, _) =
+                par2_set_frags(&par2_v2, now - 120, "v2-par@r6p101a.test", &mut articles);
+            sup_frags.push_str(&par2_v2_frags);
         }
         let sup_xml = wrap_nzb(None, &sup_frags);
 
@@ -253,9 +90,7 @@ async fn supplemental_retry_direct_posted_mkv_evicts_stale_par2_and_publishes_v2
 #[tokio::test]
 async fn supplemental_retry_shared_part1_msgid_with_republished_part2_evicts_stale_par2() {
     // Codex Round 6 P1-01B: 2-volume RAR4 set where `movie.part1.rar` is byte-identical and
-    // shares its Message-ID between V1 and V2, while ONLY `movie.part2.rar` is republished with
-    // modified inner file 2 bytes + new Message-ID. Stale V1 PAR2 (5 recovery blocks) must be
-    // evicted so it cannot revert `movie.part2.rar` back to V1!
+    // shares its Message-ID between V1 and V2, while ONLY `movie.part2.rar` is republished.
     let tmp = tempfile::tempdir().unwrap();
     let v1_dir = tmp.path().join("v1");
     let v2_dir = tmp.path().join("v2");
@@ -289,10 +124,12 @@ async fn supplemental_retry_shared_part1_msgid_with_republished_part2_evicts_sta
         &[],
         &mut articles,
     );
+    let (par2_v1_frags, _) =
+        par2_set_frags(&par2_v1, now - 600, "v1-par@r6p101b.test", &mut articles);
     let orig_xml = wrap_nzb(
         None,
         &format!(
-            "{shared_p1_frag}{}{}",
+            "{shared_p1_frag}{}{par2_v1_frags}",
             chunked_file_frag(
                 "movie.part2.rar",
                 now - 600,
@@ -302,10 +139,8 @@ async fn supplemental_retry_shared_part1_msgid_with_republished_part2_evicts_sta
                 &[0, 1],
                 &mut articles
             ),
-            par2_set_frags(&par2_v1, now - 600, "v1-par@r6p101b.test", &mut articles),
         ),
     );
-    // Retry shares part1.rar Message-ID and republishes ONLY part2.rar (no PAR2).
     let sup_xml = wrap_nzb(
         None,
         &format!(
@@ -339,9 +174,101 @@ async fn supplemental_retry_shared_part1_msgid_with_republished_part2_evicts_sta
 
 #[tokio::test]
 async fn supplemental_retry_independent_extensionless_rars_and_cbz_preserve_siblings() {
-    // Codex Round 6 P1-02A: Two independent extensionless RAR4 archives (`ab8cf7440c63eb7e291f1`
-    // complete, `ab8cf7440c63eb7e291f2` missing + `episode2.par2`). Retrying ONLY episode 2 +
-    // `episode2.par2` must preserve episode 1 and publish BOTH episodes byte-exact!
+    struct SiblingCase<'a> {
+        nzb_name: &'a str,
+        domain: &'a str,
+        f1_nzb_name: &'a str,
+        f1_wire: &'a [u8],
+        f1_out_name: &'a str,
+        f1_expected: &'a [u8],
+        f2_nzb_name: &'a str,
+        f2_v1_path: &'a Path,
+        f2_v1_wire: &'a [u8],
+        f2_v2_path: &'a Path,
+        f2_v2_wire: &'a [u8],
+        f2_out_name: &'a str,
+        f2_expected: &'a [u8],
+        par2_base: &'a str,
+    }
+
+    async fn run_sibling_case(c: SiblingCase<'_>) {
+        let par2_v1 = create_par2_set(
+            std::slice::from_ref(&c.f2_v1_path.to_path_buf()),
+            c.f2_v1_path.parent().unwrap(),
+            c.par2_base,
+            512,
+            &[(0, 2)],
+        )
+        .unwrap();
+        let par2_v2 = create_par2_set(
+            std::slice::from_ref(&c.f2_v2_path.to_path_buf()),
+            c.f2_v2_path.parent().unwrap(),
+            c.par2_base,
+            512,
+            &[(0, 2)],
+        )
+        .unwrap();
+
+        let mut articles = HashMap::new();
+        let now = Timestamp::now().as_second();
+        let (p1_frags, _) = par2_set_frags(
+            &par2_v1,
+            now - 600,
+            &format!("f2a-p@{}", c.domain),
+            &mut articles,
+        );
+        let (p2_frags, _) = par2_set_frags(
+            &par2_v2,
+            now - 120,
+            &format!("f2b-p@{}", c.domain),
+            &mut articles,
+        );
+        let f1_stem = format!("f1@{}", c.domain);
+        let f2a_stem = format!("f2a@{}", c.domain);
+        let f2b_stem = format!("f2b@{}", c.domain);
+        let orig_body = chunked_files_body(
+            now - 600,
+            &[
+                (c.f1_nzb_name, c.f1_wire, 2, &f1_stem, &[]),
+                (c.f2_nzb_name, c.f2_v1_wire, 2, &f2a_stem, &[1]),
+            ],
+            &mut articles,
+        );
+        let sup_body = chunked_files_body(
+            now - 120,
+            &[(c.f2_nzb_name, c.f2_v2_wire, 2, &f2b_stem, &[])],
+            &mut articles,
+        );
+        let orig_xml = wrap_nzb(None, &format!("{orig_body}{p1_frags}"));
+        let sup_xml = wrap_nzb(None, &format!("{sup_body}{p2_frags}"));
+
+        let h = SupplementalHarness::run_initial_failure(articles, c.nzb_name, &orig_xml).await;
+        let new_id = h.begin_retry(&sup_xml);
+        assert!(
+            h.work_dir.join(c.f1_nzb_name).exists(),
+            "independent sibling {} must survive on disk",
+            c.f1_nzb_name
+        );
+
+        let hist = h.finish_retry(&new_id).await;
+        let retry_fetches = h.srv.requested_mids();
+        assert!(
+            !retry_fetches.iter().any(|m| m.starts_with("<f1-")),
+            "retry must not re-fetch {}: {retry_fetches:?}",
+            c.f1_nzb_name
+        );
+        let published = read_published_files_map(&hist.storage);
+        assert_eq!(
+            published.get(c.f1_out_name).map(Vec::as_slice),
+            Some(c.f1_expected)
+        );
+        assert_eq!(
+            published.get(c.f2_out_name).map(Vec::as_slice),
+            Some(c.f2_expected)
+        );
+    }
+
+    // Codex Round 6 P1-02A: Two independent extensionless RAR4 archives.
     {
         let tmp = tempfile::tempdir().unwrap();
         let ep1_payload = synth_bytes(4096, 3, 11);
@@ -358,89 +285,41 @@ async fn supplemental_retry_independent_extensionless_rars_and_cbz_preserve_sibl
             &[ep1_name],
             None,
         );
-        let ep2_v1_dir = tmp.path().join("ep2_v1");
-        let ep2_v2_dir = tmp.path().join("ep2_v2");
-        let (ep2_v1_paths, ep2_v1_vols) =
-            make_rar4_vols(&ep2_v1_dir, "ep2.mkv", &ep2_v1_payload, &[ep2_name], None);
-        let (ep2_v2_paths, ep2_v2_vols) =
-            make_rar4_vols(&ep2_v2_dir, "ep2.mkv", &ep2_v2_payload, &[ep2_name], None);
-
-        let par2_v1 =
-            create_par2_set(&ep2_v1_paths, &ep2_v1_dir, "episode2", 512, &[(0, 2)]).unwrap();
-        let par2_v2 =
-            create_par2_set(&ep2_v2_paths, &ep2_v2_dir, "episode2", 512, &[(0, 2)]).unwrap();
-
-        let mut articles = HashMap::new();
-        let now = Timestamp::now().as_second();
-        let orig_xml = wrap_nzb(
+        let (ep2_v1_paths, ep2_v1_vols) = make_rar4_vols(
+            &tmp.path().join("ep2_v1"),
+            "ep2.mkv",
+            &ep2_v1_payload,
+            &[ep2_name],
             None,
-            &format!(
-                "{}{}{}",
-                chunked_file_frag(
-                    ep1_name,
-                    now - 600,
-                    &ep1_vols[0],
-                    2,
-                    "ep1@r6p102a.test",
-                    &[],
-                    &mut articles
-                ),
-                chunked_file_frag(
-                    ep2_name,
-                    now - 600,
-                    &ep2_v1_vols[0],
-                    2,
-                    "ep2a@r6p102a.test",
-                    &[1],
-                    &mut articles
-                ),
-                par2_set_frags(&par2_v1, now - 600, "ep2a-p@r6p102a.test", &mut articles),
-            ),
         );
-        let sup_xml = wrap_nzb(
+        let (ep2_v2_paths, ep2_v2_vols) = make_rar4_vols(
+            &tmp.path().join("ep2_v2"),
+            "ep2.mkv",
+            &ep2_v2_payload,
+            &[ep2_name],
             None,
-            &format!(
-                "{}{}",
-                chunked_file_frag(
-                    ep2_name,
-                    now - 120,
-                    &ep2_v2_vols[0],
-                    2,
-                    "ep2b@r6p102a.test",
-                    &[],
-                    &mut articles
-                ),
-                par2_set_frags(&par2_v2, now - 120, "ep2b-p@r6p102a.test", &mut articles),
-            ),
         );
 
-        let h = SupplementalHarness::run_initial_failure(articles, "r6_p102a.nzb", &orig_xml).await;
-        let new_id = h.begin_retry(&sup_xml);
-        assert!(
-            h.work_dir.join(ep1_name).exists(),
-            "independent extensionless ep1 RAR must survive on disk"
-        );
-
-        let hist = h.finish_retry(&new_id).await;
-        let retry_fetches = h.srv.requested_mids();
-        assert!(
-            !retry_fetches.iter().any(|m| m.starts_with("<ep1-")),
-            "retry must not re-fetch ep1: {retry_fetches:?}"
-        );
-        let published = read_published_files_map(&hist.storage);
-        assert_eq!(
-            published.get("ep1.mkv").map(Vec::as_slice),
-            Some(ep1_payload.as_slice())
-        );
-        assert_eq!(
-            published.get("ep2.mkv").map(Vec::as_slice),
-            Some(ep2_v2_payload.as_slice())
-        );
+        run_sibling_case(SiblingCase {
+            nzb_name: "r6_p102a.nzb",
+            domain: "r6p102a.test",
+            f1_nzb_name: ep1_name,
+            f1_wire: &ep1_vols[0],
+            f1_out_name: "ep1.mkv",
+            f1_expected: &ep1_payload,
+            f2_nzb_name: ep2_name,
+            f2_v1_path: &ep2_v1_paths[0],
+            f2_v1_wire: &ep2_v1_vols[0],
+            f2_v2_path: &ep2_v2_paths[0],
+            f2_v2_wire: &ep2_v2_vols[0],
+            f2_out_name: "ep2.mkv",
+            f2_expected: &ep2_v2_payload,
+            par2_base: "episode2",
+        })
+        .await;
     }
 
-    // Codex Round 6 P1-02B: Two deliverable `.cbz` ZIP files (`book1.cbz` complete, `book2.cbz`
-    // missing + `book2.par2`). Retrying ONLY `book2.cbz` + `book2.par2` must preserve `book1.cbz`
-    // and publish BOTH `.cbz` files intact and byte-exact!
+    // Codex Round 6 P1-02B: Two deliverable `.cbz` ZIP files.
     {
         let tmp = tempfile::tempdir().unwrap();
         let b2_v1_dir = tmp.path().join("b2_v1");
@@ -462,100 +341,30 @@ async fn supplemental_retry_independent_extensionless_rars_and_cbz_preserve_sibl
         std::fs::write(&b2_v1_path, &book2_v1_bytes).unwrap();
         std::fs::write(&b2_v2_path, &book2_v2_bytes).unwrap();
 
-        let par2_v1 = create_par2_set(
-            std::slice::from_ref(&b2_v1_path),
-            &b2_v1_dir,
-            "book2",
-            512,
-            &[(0, 2)],
-        )
-        .unwrap();
-        let par2_v2 = create_par2_set(
-            std::slice::from_ref(&b2_v2_path),
-            &b2_v2_dir,
-            "book2",
-            512,
-            &[(0, 2)],
-        )
-        .unwrap();
-
-        let mut articles = HashMap::new();
-        let now = Timestamp::now().as_second();
-        let orig_xml = wrap_nzb(
-            None,
-            &format!(
-                "{}{}{}",
-                chunked_file_frag(
-                    "book1.cbz",
-                    now - 600,
-                    &book1_bytes,
-                    2,
-                    "bk1@r6p102b.test",
-                    &[],
-                    &mut articles
-                ),
-                chunked_file_frag(
-                    "book2.cbz",
-                    now - 600,
-                    &book2_v1_bytes,
-                    2,
-                    "bk2a@r6p102b.test",
-                    &[1],
-                    &mut articles
-                ),
-                par2_set_frags(&par2_v1, now - 600, "bk2a-p@r6p102b.test", &mut articles),
-            ),
-        );
-        let sup_xml = wrap_nzb(
-            None,
-            &format!(
-                "{}{}",
-                chunked_file_frag(
-                    "book2.cbz",
-                    now - 120,
-                    &book2_v2_bytes,
-                    2,
-                    "bk2b@r6p102b.test",
-                    &[],
-                    &mut articles
-                ),
-                par2_set_frags(&par2_v2, now - 120, "bk2b-p@r6p102b.test", &mut articles),
-            ),
-        );
-
-        let h = SupplementalHarness::run_initial_failure(articles, "r6_p102b.nzb", &orig_xml).await;
-        let new_id = h.begin_retry(&sup_xml);
-        assert!(
-            h.work_dir.join("book1.cbz").exists(),
-            "deliverable book1.cbz must survive on disk"
-        );
-
-        let hist = h.finish_retry(&new_id).await;
-        let retry_fetches = h.srv.requested_mids();
-        assert!(
-            !retry_fetches.iter().any(|m| m.starts_with("<bk1-")),
-            "retry must not re-fetch book1.cbz: {retry_fetches:?}"
-        );
-        let published = read_published_files_map(&hist.storage);
-        assert_eq!(
-            published.get("book1.cbz").map(Vec::as_slice),
-            Some(book1_bytes.as_slice()),
-            "book1.cbz must be published intact and byte-exact"
-        );
-        assert_eq!(
-            published.get("book2.cbz").map(Vec::as_slice),
-            Some(book2_v2_bytes.as_slice()),
-            "book2.cbz must be published intact from V2 byte-exact"
-        );
+        run_sibling_case(SiblingCase {
+            nzb_name: "r6_p102b.nzb",
+            domain: "r6p102b.test",
+            f1_nzb_name: "book1.cbz",
+            f1_wire: &book1_bytes,
+            f1_out_name: "book1.cbz",
+            f1_expected: &book1_bytes,
+            f2_nzb_name: "book2.cbz",
+            f2_v1_path: &b2_v1_path,
+            f2_v1_wire: &book2_v1_bytes,
+            f2_v2_path: &b2_v2_path,
+            f2_v2_wire: &book2_v2_bytes,
+            f2_out_name: "book2.cbz",
+            f2_expected: &book2_v2_bytes,
+            par2_base: "book2",
+        })
+        .await;
     }
 }
 
 #[tokio::test]
 async fn supplemental_retry_par2_overlap_preserves_completed_part1_and_completes() {
     // Codex Round 6 P2-01: `movie.part1.rar` done, `movie.part2.rar` missing, `movie.par2` +
-    // `movie.vol00+01.par2` done. Supplement supplies `movie.part2.rar` + re-posted `movie.par2`
-    // + `movie.vol00+01.par2` (NO `part1.rar`). Completed `part1.rar` must NOT be deleted and
-    // must NOT be re-fetched!
+    // `movie.vol00+01.par2` done. Supplement supplies `movie.part2.rar` + re-posted PAR2.
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     let payload = synth_bytes(6144, 29, 13);
@@ -570,47 +379,41 @@ async fn supplemental_retry_par2_overlap_preserves_completed_part1_and_completes
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
-        None,
-        &format!(
-            "{}{}{}",
-            chunked_file_frag(
+    let (orig_p_frags, _) = par2_set_frags(&par2, now - 600, "orig-p@r6p201.test", &mut articles);
+    let (sup_p_frags, _) = par2_set_frags(&par2, now - 120, "sup-p@r6p201.test", &mut articles);
+    let orig_body = chunked_files_body(
+        now - 600,
+        &[
+            (
                 "movie.part1.rar",
-                now - 600,
                 &vol_bytes[0],
                 2,
                 "orig-p1@r6p201.test",
                 &[],
-                &mut articles
             ),
-            chunked_file_frag(
+            (
                 "movie.part2.rar",
-                now - 600,
                 &vol_bytes[1],
                 2,
                 "orig-p2@r6p201.test",
                 &[0, 1],
-                &mut articles
             ),
-            par2_set_frags(&par2, now - 600, "orig-p@r6p201.test", &mut articles),
-        ),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
-        None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "movie.part2.rar",
-                now - 120,
-                &vol_bytes[1],
-                2,
-                "sup-p2@r6p201.test",
-                &[],
-                &mut articles
-            ),
-            par2_set_frags(&par2, now - 120, "sup-p@r6p201.test", &mut articles),
-        ),
+    let sup_body = chunked_files_body(
+        now - 120,
+        &[(
+            "movie.part2.rar",
+            &vol_bytes[1],
+            2,
+            "sup-p2@r6p201.test",
+            &[],
+        )],
+        &mut articles,
     );
+    let orig_xml = wrap_nzb(None, &format!("{orig_body}{orig_p_frags}"));
+    let sup_xml = wrap_nzb(None, &format!("{sup_body}{sup_p_frags}"));
 
     let h = SupplementalHarness::run_initial_failure(articles, "r6_p201.nzb", &orig_xml).await;
     assert!(h.work_dir.join("movie.part1.rar").exists());
@@ -633,8 +436,7 @@ async fn supplemental_retry_par2_overlap_preserves_completed_part1_and_completes
 #[tokio::test]
 async fn supplemental_retry_zero_padding_change_evicts_old_volumes_without_stale_fetches() {
     // Codex Round 6 P2-02: `movie.part1.rar` + `movie.part2.rar` (missing) retried with
-    // `movie.part01.rar` + `movie.part02.rar` (Release B). Must evict old volumes cleanly,
-    // send ZERO NNTP requests for stale `movie.part2.rar`, and publish Release B byte-exact!
+    // `movie.part01.rar` + `movie.part02.rar` (Release B).
     let tmp = tempfile::tempdir().unwrap();
     let payload_a = synth_bytes(4096, 11, 3);
     let payload_b = synth_bytes(4096, 37, 59);
@@ -657,53 +459,35 @@ async fn supplemental_retry_zero_padding_change_evicts_old_volumes_without_stale
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
+    let orig_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "movie.part1.rar",
-                now - 600,
-                &a_vols[0],
-                2,
-                "old-p1@r6p202.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
-                "movie.part2.rar",
-                now - 600,
-                &a_vols[1],
-                2,
-                "old-p2@r6p202.test",
-                &[1],
-                &mut articles
-            ),
-        ),
+        now - 600,
+        &[
+            ("movie.part1.rar", &a_vols[0], 2, "old-p1@r6p202.test", &[]),
+            ("movie.part2.rar", &a_vols[1], 2, "old-p2@r6p202.test", &[1]),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
+    let sup_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
+        now - 120,
+        &[
+            (
                 "movie.part01.rar",
-                now - 120,
                 &b_vols[0],
                 2,
                 "new-p01@r6p202.test",
                 &[],
-                &mut articles
             ),
-            chunked_file_frag(
+            (
                 "movie.part02.rar",
-                now - 120,
                 &b_vols[1],
                 2,
                 "new-p02@r6p202.test",
                 &[],
-                &mut articles
             ),
-        ),
+        ],
+        &mut articles,
     );
 
     let h = SupplementalHarness::run_initial_failure(articles, "r6_p202.nzb", &orig_xml).await;
@@ -742,8 +526,7 @@ async fn supplemental_retry_zero_padding_change_evicts_old_volumes_without_stale
 #[tokio::test]
 async fn supplemental_retry_password_only_same_msgids_syncs_nzb_and_completes() {
     // P3-2 E2E: Encrypted RAR4 job fails with wrong OLDPW from original NZB; retrying with
-    // an identical-segment NZB carrying NEWPW must sync work_dir/__nzbrush_job.nzb and unpack
-    // to Completed with zero extra NNTP fetches.
+    // an identical-segment NZB carrying NEWPW must sync work_dir/__nzbrush_job.nzb and unpack.
     let tmp = tempfile::tempdir().unwrap();
     let payload = synth_bytes(4096, 29, 11);
     let (_, vols) = make_rar4_vols(
@@ -756,26 +539,13 @@ async fn supplemental_retry_password_only_same_msgids_syncs_nzb_and_completes() 
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let file_frags = format!(
-        "{}{}",
-        chunked_file_frag(
-            "secret.part01.rar",
-            now - 300,
-            &vols[0],
-            2,
-            "p32-1@pwonly.test",
-            &[],
-            &mut articles
-        ),
-        chunked_file_frag(
-            "secret.part02.rar",
-            now - 300,
-            &vols[1],
-            2,
-            "p32-2@pwonly.test",
-            &[],
-            &mut articles
-        ),
+    let file_frags = chunked_files_body(
+        now - 300,
+        &[
+            ("secret.part01.rar", &vols[0], 2, "p32-1@pwonly.test", &[]),
+            ("secret.part02.rar", &vols[1], 2, "p32-2@pwonly.test", &[]),
+        ],
+        &mut articles,
     );
     let orig_xml = wrap_nzb(Some("OLDPW"), &file_frags);
     let sup_xml = wrap_nzb(Some("NEWPW"), &file_frags);
@@ -802,10 +572,7 @@ async fn supplemental_retry_password_only_same_msgids_syncs_nzb_and_completes() 
 async fn supplemental_retry_direct_posted_multifile_within_10pct_replaces_completed_v1_with_v2() {
     // P2 regression: Direct-posted multi-file V1 (`movie.mkv` 65,536 B completes 100% +
     // `sample.mkv` 4,096 B fails on seg 2 with 430, both without and with real V1 `release.par2`)
-    // retried with incompatible V2 (`movie.mkv` 64,000 B within <=10% + `sample.mkv` 4,096 B,
-    // distinct content and 0 shared Message-IDs, plus V2 `release.par2` when `with_par2 = true`).
-    // Retry must replace BOTH files in place, fetch V2 `movie.mkv` and V2 `sample.mkv`, and
-    // publish ONLY `movie.mkv` and `sample.mkv` matching V2 byte-for-byte.
+    // retried with incompatible V2 (`movie.mkv` 64,000 B within <=10% + `sample.mkv` 4,096 B).
     for with_par2 in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let v1_dir = tmp.path().join("v1");
@@ -822,88 +589,51 @@ async fn supplemental_retry_direct_posted_multifile_within_10pct_replaces_comple
 
         let mut articles = HashMap::new();
         let now = Timestamp::now().as_second();
-        let mut orig_frags = format!(
-            "{}{}",
-            chunked_file_frag(
-                "movie.mkv",
-                now - 600,
-                &v1_movie,
-                2,
-                "v1-movie@p2multi.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
-                "sample.mkv",
-                now - 600,
-                &v1_sample,
-                2,
-                "v1-sample@p2multi.test",
-                &[1],
-                &mut articles
-            ),
+        let mut orig_frags = chunked_files_body(
+            now - 600,
+            &[
+                ("movie.mkv", &v1_movie, 2, "v1-movie@p2multi.test", &[]),
+                ("sample.mkv", &v1_sample, 2, "v1-sample@p2multi.test", &[1]),
+            ],
+            &mut articles,
         );
-        let mut sup_frags = format!(
-            "{}{}",
-            chunked_file_frag(
-                "movie.mkv",
-                now - 120,
-                &v2_movie,
-                2,
-                "v2-movie@p2multi.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
-                "sample.mkv",
-                now - 120,
-                &v2_sample,
-                2,
-                "v2-sample@p2multi.test",
-                &[],
-                &mut articles
-            ),
+        let mut sup_frags = chunked_files_body(
+            now - 120,
+            &[
+                ("movie.mkv", &v2_movie, 2, "v2-movie@p2multi.test", &[]),
+                ("sample.mkv", &v2_sample, 2, "v2-sample@p2multi.test", &[]),
+            ],
+            &mut articles,
         );
 
         if with_par2 {
-            let v1_m_path = v1_dir.join("movie.mkv");
-            let v1_s_path = v1_dir.join("sample.mkv");
-            std::fs::write(&v1_m_path, &v1_movie).unwrap();
-            std::fs::write(&v1_s_path, &v1_sample).unwrap();
-            // 1024-byte blocks => missing seg 2 of sample.mkv drops 2 slices > 1 recovery block.
-            let par2_v1 = create_par2_set(
-                &[v1_m_path, v1_s_path],
-                &v1_dir,
-                "release",
-                1_024,
-                &[(0, 1)],
-            )
-            .unwrap();
-            orig_frags.push_str(&par2_set_frags(
-                &par2_v1,
-                now - 600,
-                "v1-par@p2multi.test",
-                &mut articles,
-            ));
-
-            let v2_m_path = v2_dir.join("movie.mkv");
-            let v2_s_path = v2_dir.join("sample.mkv");
-            std::fs::write(&v2_m_path, &v2_movie).unwrap();
-            std::fs::write(&v2_s_path, &v2_sample).unwrap();
-            let par2_v2 = create_par2_set(
-                &[v2_m_path, v2_s_path],
-                &v2_dir,
-                "release",
-                1_024,
-                &[(0, 1)],
-            )
-            .unwrap();
-            sup_frags.push_str(&par2_set_frags(
-                &par2_v2,
-                now - 120,
-                "v2-par@p2multi.test",
-                &mut articles,
-            ));
+            for (dir, movie, sample, date, stem, target) in [
+                (
+                    &v1_dir,
+                    &v1_movie,
+                    &v1_sample,
+                    now - 600,
+                    "v1-par@p2multi.test",
+                    &mut orig_frags,
+                ),
+                (
+                    &v2_dir,
+                    &v2_movie,
+                    &v2_sample,
+                    now - 120,
+                    "v2-par@p2multi.test",
+                    &mut sup_frags,
+                ),
+            ] {
+                let m_path = dir.join("movie.mkv");
+                let s_path = dir.join("sample.mkv");
+                std::fs::write(&m_path, movie).unwrap();
+                std::fs::write(&s_path, sample).unwrap();
+                let par2 =
+                    create_par2_set(&[m_path, s_path], dir, "release", 1_024, &[(0, 1)]).unwrap();
+                let (p_frags, _) = par2_set_frags(&par2, date, stem, &mut articles);
+                target.push_str(&p_frags);
+            }
         }
 
         let orig_xml = wrap_nzb(None, &orig_frags);
@@ -913,12 +643,12 @@ async fn supplemental_retry_direct_posted_multifile_within_10pct_replaces_comple
             SupplementalHarness::run_initial_failure(articles, "p2_direct_multi.nzb", &orig_xml)
                 .await;
         let v1_files = h.eng.store.get_job_files(&h.orig_id).unwrap();
-        let v1_movie_rec = v1_files
-            .iter()
-            .find(|f| f.filename == "movie.mkv")
-            .expect("movie.mkv row");
         assert!(
-            v1_movie_rec.completed,
+            v1_files
+                .iter()
+                .find(|f| f.filename == "movie.mkv")
+                .unwrap()
+                .completed,
             "V1 movie.mkv must have completed 100% before retry (with_par2={with_par2})"
         );
 
@@ -959,13 +689,11 @@ async fn supplemental_retry_direct_posted_multifile_within_10pct_replaces_comple
         );
         assert_eq!(
             published.get("movie.mkv").map(Vec::as_slice),
-            Some(v2_movie.as_slice()),
-            "published movie.mkv must match V2 byte-for-byte (with_par2={with_par2})"
+            Some(v2_movie.as_slice())
         );
         assert_eq!(
             published.get("sample.mkv").map(Vec::as_slice),
-            Some(v2_sample.as_slice()),
-            "published sample.mkv must match V2 byte-for-byte (with_par2={with_par2})"
+            Some(v2_sample.as_slice())
         );
     }
 }

@@ -173,65 +173,49 @@ async fn enqueue_add_url_async_404_and_malformed_nzb_record_redacted_failed_hist
 
     let engine = TestEngine::builder().no_proxy_loopback().build();
 
-    // 1. HTTP 404 URL with secret query parameter
-    let nzo_404 = engine
-        .enqueue_add_url_async(
-            srv.url("/missing.nzb?apikey=SecretKey404"),
-            AddJobOptions::default(),
-        )
-        .unwrap();
-
-    let hist_404 = wait_for_history_item(&engine, &nzo_404).await;
-    assert_eq!(hist_404.nzo_id, nzo_404);
-    assert_eq!(hist_404.status, "Failed");
-    assert!(
-        hist_404.fail_message.starts_with("URL Fetching failed;"),
-        "unexpected 404 fail_message: {}",
-        hist_404.fail_message
-    );
-    assert!(
-        !hist_404.fail_message.contains("SecretKey404"),
-        "API key must be redacted in fail_message: {}",
-        hist_404.fail_message
-    );
-    assert!(
-        hist_404.fail_message.contains("apikey=**********"),
-        "API key should be masked in fail_message: {}",
-        hist_404.fail_message
-    );
-    assert!(
-        engine.store.get_job(&nzo_404).unwrap().is_none(),
-        "failed URL placeholder must be removed from jobs table"
-    );
-    assert!(!hist_404.stage_log.is_empty());
-
-    // 2. HTTP 200 with malformed / empty NZB payload
-    let nzo_bad = engine
-        .enqueue_add_url_async(
-            srv.url("/broken.nzb?apikey=SecretKeyBad"),
-            AddJobOptions::default(),
-        )
-        .unwrap();
-
-    let hist_bad = wait_for_history_item(&engine, &nzo_bad).await;
-    assert_eq!(hist_bad.nzo_id, nzo_bad);
-    assert_eq!(hist_bad.status, "Failed");
-    assert!(
-        hist_bad
-            .fail_message
-            .starts_with("URL Fetching failed; Empty NZB file broken.nzb"),
-        "unexpected malformed NZB fail_message: {}",
-        hist_bad.fail_message
-    );
-    assert!(
-        !hist_bad.fail_message.contains("SecretKeyBad"),
-        "API key must not leak in malformed NZB fail_message: {}",
-        hist_bad.fail_message
-    );
-    assert!(
-        engine.store.get_job(&nzo_bad).unwrap().is_none(),
-        "malformed NZB placeholder must be removed from jobs table"
-    );
+    for (path_q, secret, expected_prefix, check_masked) in [
+        (
+            "/missing.nzb?apikey=SecretKey404",
+            "SecretKey404",
+            "URL Fetching failed;",
+            true,
+        ),
+        (
+            "/broken.nzb?apikey=SecretKeyBad",
+            "SecretKeyBad",
+            "URL Fetching failed; Empty NZB file broken.nzb",
+            false,
+        ),
+    ] {
+        let nzo_id = engine
+            .enqueue_add_url_async(srv.url(path_q), AddJobOptions::default())
+            .unwrap();
+        let hist = wait_for_history_item(&engine, &nzo_id).await;
+        assert_eq!(hist.nzo_id, nzo_id);
+        assert_eq!(hist.status, "Failed");
+        assert!(
+            hist.fail_message.starts_with(expected_prefix),
+            "unexpected fail_message for {path_q}: {}",
+            hist.fail_message
+        );
+        assert!(
+            !hist.fail_message.contains(secret),
+            "API key must be redacted in fail_message: {}",
+            hist.fail_message
+        );
+        if check_masked {
+            assert!(
+                hist.fail_message.contains("apikey=**********"),
+                "API key should be masked in fail_message: {}",
+                hist.fail_message
+            );
+            assert!(!hist.stage_log.is_empty());
+        }
+        assert!(
+            engine.store.get_job(&nzo_id).unwrap().is_none(),
+            "failed URL placeholder must be removed from jobs table"
+        );
+    }
     let warnings = engine.store.list_warnings().unwrap();
     assert!(
         warnings
@@ -863,40 +847,46 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
 
 #[tokio::test]
 async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_rejected() {
+    async fn assert_watch_rejection_cached(
+        engine: &NzbEngine,
+        target: &Path,
+        err_substr: Option<&str>,
+    ) {
+        let scan1 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan1.skipped_in_progress, vec![target.to_path_buf()]);
+        assert!(scan1.failed_files.is_empty());
+
+        let scan2 = engine.scan_watch_dir(true).await.unwrap();
+        assert_eq!(scan2.failed_files.len(), 1, "scan2 report: {scan2:?}");
+        assert_eq!(scan2.failed_files[0].0, target);
+        assert!(scan2.enqueued_jobs.is_empty());
+        if let Some(sub) = err_substr {
+            assert!(scan2.failed_files[0].1.contains(sub));
+        }
+
+        for scan_idx in 3..=4 {
+            let scan = engine.scan_watch_dir(true).await.unwrap();
+            assert!(
+                scan.failed_files.is_empty() && scan.skipped_in_progress.is_empty(),
+                "{} must stay cached as rejected on scan {scan_idx}: {scan:?}",
+                target.display()
+            );
+        }
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     let watch_dir = tmp.path().join("watch");
     std::fs::create_dir_all(&watch_dir).unwrap();
 
-    // 1. Corrupt-deflate `.zip` fails once on the ingest pass and is cached as rejected
-    //    across subsequent two-pass stability scans (no infinite retry loop).
+    // 1. Corrupt-deflate `.zip` fails once on the ingest pass and is cached as rejected.
     let engine = TestEngine::at(tmp.path().join("data1"))
-        .configure(|cfg| {
-            cfg.watch_dir = Some(watch_dir.clone());
-        })
+        .configure(|cfg| cfg.watch_dir = Some(watch_dir.clone()))
         .build();
-
     let corrupt_zip_path = watch_dir.join("corrupt_deflate.zip");
     std::fs::write(&corrupt_zip_path, build_corrupt_deflate_zip_bytes()).unwrap();
+    assert_watch_rejection_cached(&engine, &corrupt_zip_path, None).await;
 
-    let scan1 = engine.scan_watch_dir(true).await.unwrap();
-    assert_eq!(scan1.skipped_in_progress, vec![corrupt_zip_path.clone()]);
-    assert!(scan1.failed_files.is_empty());
-
-    let scan2 = engine.scan_watch_dir(true).await.unwrap();
-    assert_eq!(scan2.failed_files.len(), 1, "scan2 report: {scan2:?}");
-    assert_eq!(scan2.failed_files[0].0, corrupt_zip_path);
-    assert!(scan2.enqueued_jobs.is_empty());
-
-    for scan_idx in 3..=4 {
-        let scan = engine.scan_watch_dir(true).await.unwrap();
-        assert!(
-            scan.failed_files.is_empty() && scan.skipped_in_progress.is_empty(),
-            "corrupt zip must stay cached as rejected on scan {scan_idx}: {scan:?}"
-        );
-    }
-
-    // 2. Watch file failing `pre_script` with `NzbError::Config` (`pre_script = Some("missing.sh")`,
-    //    unconfigured `script_dir`) is also cached as rejected and not retried forever until touched.
+    // 2. Watch file failing `pre_script` with `NzbError::Config` is also cached until touched.
     let watch_dir2 = tmp.path().join("watch2");
     std::fs::create_dir_all(&watch_dir2).unwrap();
     let engine2 = TestEngine::at(tmp.path().join("data2"))
@@ -906,41 +896,16 @@ async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_re
             cfg.script_dir = None;
         })
         .build();
-
     let valid_nzb = make_watch_nzb("watch", "watch-pre-err");
     let pre_err_path = watch_dir2.join("pre_script_cfg_err.nzb");
     std::fs::write(&pre_err_path, &valid_nzb).unwrap();
-
-    let p_scan1 = engine2.scan_watch_dir(true).await.unwrap();
-    assert_eq!(p_scan1.skipped_in_progress, vec![pre_err_path.clone()]);
-    assert!(p_scan1.failed_files.is_empty());
-
-    let p_scan2 = engine2.scan_watch_dir(true).await.unwrap();
-    assert_eq!(p_scan2.failed_files.len(), 1, "p_scan2 report: {p_scan2:?}");
-    assert_eq!(p_scan2.failed_files[0].0, pre_err_path);
-    assert!(p_scan2.failed_files[0].1.contains("script_dir"));
-
-    for scan_idx in 3..=4 {
-        let p_scan = engine2.scan_watch_dir(true).await.unwrap();
-        assert!(
-            p_scan.failed_files.is_empty() && p_scan.skipped_in_progress.is_empty(),
-            "pre_script Config error must stay cached on scan {scan_idx}: {p_scan:?}"
-        );
-    }
+    assert_watch_rejection_cached(&engine2, &pre_err_path, Some("script_dir")).await;
 
     // Touching/modifying the file on disk invalidates the rejection cache so it retries once.
     let mut touched = valid_nzb;
     touched.push(b'\n');
     std::fs::write(&pre_err_path, touched).unwrap();
-
-    let p_scan5 = engine2.scan_watch_dir(true).await.unwrap();
-    assert_eq!(p_scan5.skipped_in_progress, vec![pre_err_path.clone()]);
-    assert!(p_scan5.failed_files.is_empty());
-
-    let p_scan6 = engine2.scan_watch_dir(true).await.unwrap();
-    assert_eq!(p_scan6.failed_files.len(), 1);
-    let p_scan7 = engine2.scan_watch_dir(true).await.unwrap();
-    assert!(p_scan7.failed_files.is_empty() && p_scan7.skipped_in_progress.is_empty());
+    assert_watch_rejection_cached(&engine2, &pre_err_path, Some("script_dir")).await;
 }
 
 #[tokio::test]
@@ -1078,15 +1043,10 @@ async fn watch_scan_atomic_claim_preserves_same_name_replacement_during_pre_scri
         "JobB file should be removed after ingest"
     );
 
-    let mut names: Vec<String> = engine
-        .store
-        .list_active_jobs()
-        .unwrap()
-        .into_iter()
-        .map(|j| j.name)
-        .collect();
-    names.sort();
-    assert_eq!(names, vec!["JobA".to_string(), "JobB".to_string()]);
+    assert_eq!(
+        sorted_active_job_names(&engine),
+        vec!["JobA".to_string(), "JobB".to_string()]
+    );
 }
 
 #[cfg(unix)]
@@ -1176,16 +1136,8 @@ async fn watch_scan_retains_multi_nzb_container_on_partial_transient_failure_and
         "batch.zip must be removed once complete"
     );
 
-    let mut names: Vec<String> = engine
-        .store
-        .list_active_jobs()
-        .unwrap()
-        .into_iter()
-        .map(|j| j.name)
-        .collect();
-    names.sort();
     assert_eq!(
-        names,
+        sorted_active_job_names(&engine),
         vec!["BatchAlpha".to_string(), "BatchBeta".to_string()],
         "a.nzb must not be duplicated when retrying b.nzb"
     );
@@ -1349,16 +1301,8 @@ async fn watch_scan_recovers_orphaned_claim_files_after_restart() {
     assert!(report.failed_files.is_empty(), "report: {report:?}");
     assert_eq!(report.enqueued_jobs.len(), 3, "report: {report:?}");
 
-    let mut names: Vec<String> = engine
-        .store
-        .list_active_jobs()
-        .unwrap()
-        .into_iter()
-        .map(|j| j.name)
-        .collect();
-    names.sort();
     assert_eq!(
-        names,
+        sorted_active_job_names(&engine),
         vec![
             "NewerOccupied".to_string(),
             "OrphanOccupied".to_string(),

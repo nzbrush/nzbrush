@@ -349,33 +349,55 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_losslessly() {
-    let payload = deterministic_payload(73, 256 * 1024);
+struct PauseDuringDuDrainCase<'a> {
+    seed: u64,
+    payload_len: usize,
+    prefix: &'a str,
+    vol_count: usize,
+    inner_name: &'a str,
+    pw: &'a str,
+    par2_blocks: Option<u32>,
+    hook_vol_idx: usize,
+    expected_fed_before: Option<&'a [usize]>,
+    expected_fed_after: &'a [usize],
+}
+
+async fn run_pause_during_du_drain_case(case: PauseDuringDuDrainCase<'_>) -> HistoryRecord {
+    let PauseDuringDuDrainCase {
+        seed,
+        payload_len,
+        prefix,
+        vol_count,
+        inner_name,
+        pw,
+        par2_blocks,
+        hook_vol_idx,
+        expected_fed_before,
+        expected_fed_after,
+    } = case;
+    let payload = deterministic_payload(seed, payload_len);
     let blobs = make_rar4_and_par2_blobs(
-        "show",
-        4,
-        ("episode.bin", &payload),
-        Some("drain-pause-pw"),
-        Some(8),
+        prefix,
+        vol_count,
+        (inner_name, &payload),
+        Some(pw),
+        par2_blocks,
     );
-    let (nzb, bodies, _) = nzb_from_blobs("du_drain_pause", &blobs, 32768);
+    let (nzb, bodies, _) = nzb_from_blobs(&format!("du_pause_{prefix}"), &blobs, 32768);
     let srv = MockNntpTestServer::spawn(bodies).await;
 
     let eng = build_perf_engine(&srv, true);
-    // Note: `show.par2` (primary PAR2 index) is scheduled at `order_idx == 0`, so `show.part1.rar`
-    // is `order_idx == 1`, leaving `show.part2.rar`..`show.part4.rar` (`2..=4`) queued behind it.
-    let gate_after_part1 = Gate::new();
-    let gate_worker = Arc::clone(&gate_after_part1);
+    let gate = Gate::new();
+    let gate_worker = Arc::clone(&gate);
     *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx| {
-        if idx == 1 {
+        if idx == hook_vol_idx {
             gate_worker.arrive_and_wait();
         }
     }));
 
     let nzo_id = eng
         .add_nzb(
-            "show{{drain-pause-pw}}.nzb",
+            &format!("{prefix}{{{{{pw}}}}}.nzb"),
             &nzb,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
@@ -390,34 +412,31 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
     wait_for_du_drain_gate(
         &eng,
         &nzo_id,
-        &gate_after_part1,
-        "timed out waiting for final DirectUnpack drain",
+        &gate,
+        "timed out waiting for DirectUnpack drain",
     )
     .await;
 
     assert!(eng.pause_job(&nzo_id).unwrap());
     tokio::time::sleep(Duration::from_millis(5)).await;
-    gate_after_part1.release();
-
+    gate.release();
     assert!(dl_task.await.unwrap());
 
-    // Job MUST remain cleanly `Paused` (never overwritten by `Completed` or `Verifying`),
-    // and queued volumes 2..=4 must NOT have been unpacked after pause!
     let paused_job = eng.job(&nzo_id);
     assert_eq!(paused_job.status, JobStatus::Paused);
     assert!(paused_job.paused);
     assert!(eng.get_history_item(&nzo_id).unwrap().is_none());
-    assert!(eng.paused_direct_unpack_cache.lock().contains_key(&nzo_id));
-    let fed_before_resume: Vec<usize> = eng
-        .direct_unpack_fed_log
-        .lock()
-        .iter()
-        .map(|(_, idx)| *idx)
-        .collect();
-    assert_eq!(fed_before_resume, vec![1]);
+    if let Some(before) = expected_fed_before {
+        assert!(eng.paused_direct_unpack_cache.lock().contains_key(&nzo_id));
+        let fed_before: Vec<usize> = eng
+            .direct_unpack_fed_log
+            .lock()
+            .iter()
+            .map(|(_, idx)| *idx)
+            .collect();
+        assert_eq!(fed_before, before);
+    }
 
-    // Resume and run to completion: `part1.rar` (`1`) must NOT be re-unpacked, PAR2 must not
-    // re-read disk, and the extracted payload must match byte-for-byte.
     *eng.direct_unpack_after_volume_hook.lock() = None;
     assert!(eng.resume_job(&nzo_id).unwrap());
     eng.run_until_idle().await.unwrap();
@@ -428,10 +447,28 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
         .iter()
         .map(|(_, idx)| *idx)
         .collect();
-    assert_eq!(fed_total, vec![1, 2, 3, 4]);
+    assert_eq!(fed_total, expected_fed_after);
 
     let hist = eng.assert_history_completed(&nzo_id);
     assert_eq!(std::fs::read(&hist.storage).unwrap(), payload);
+    hist
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_losslessly() {
+    let hist = run_pause_during_du_drain_case(PauseDuringDuDrainCase {
+        seed: 73,
+        payload_len: 256 * 1024,
+        prefix: "show",
+        vol_count: 4,
+        inner_name: "episode.bin",
+        pw: "drain-pause-pw",
+        par2_blocks: Some(8),
+        hook_vol_idx: 1,
+        expected_fed_before: Some(&[1]),
+        expected_fed_after: &[1, 2, 3, 4],
+    })
+    .await;
     let perf = hist.perf_telemetry.expect("perf_telemetry on resumed job");
     assert_eq!(perf.par2_reread_bytes, 0);
     assert!(perf.direct_unpack_ms >= 1);
@@ -441,60 +478,19 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_pause_right_as_last_direct_unpack_volume_finishes_still_honors_pause() {
-    let payload = deterministic_payload(91, 160 * 1024);
-    let blobs =
-        make_rar4_and_par2_blobs("last", 3, ("clip.bin", &payload), Some("last-vol-pw"), None);
-    let (nzb, bodies, _) = nzb_from_blobs("du_last_vol_pause", &blobs, 32768);
-    let srv = MockNntpTestServer::spawn(bodies).await;
-
-    let eng = build_perf_engine(&srv, true);
-    let gate_last = Gate::new();
-    let gate_worker = Arc::clone(&gate_last);
-    *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx| {
-        if idx == 2 {
-            gate_worker.arrive_and_wait();
-        }
-    }));
-
-    let nzo_id = eng
-        .add_nzb("last{{last-vol-pw}}.nzb", &nzb, AddJobOptions::default())
-        .await;
-
-    let eng_dl = Arc::<NzbEngine>::clone(&eng);
-    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await.unwrap() });
-
-    wait_for_du_drain_gate(
-        &eng,
-        &nzo_id,
-        &gate_last,
-        "timed out waiting for last volume drain",
-    )
+    run_pause_during_du_drain_case(PauseDuringDuDrainCase {
+        seed: 91,
+        payload_len: 160 * 1024,
+        prefix: "last",
+        vol_count: 3,
+        inner_name: "clip.bin",
+        pw: "last-vol-pw",
+        par2_blocks: None,
+        hook_vol_idx: 2,
+        expected_fed_before: None,
+        expected_fed_after: &[0, 1, 2],
+    })
     .await;
-
-    // Pause right as the last volume finished `feed_volume` before `DrainBarrier` completes.
-    assert!(eng.pause_job(&nzo_id).unwrap());
-    gate_last.release();
-    assert!(dl_task.await.unwrap());
-
-    let paused_job = eng.job(&nzo_id);
-    assert_eq!(paused_job.status, JobStatus::Paused);
-    assert!(paused_job.paused);
-    assert!(eng.get_history_item(&nzo_id).unwrap().is_none());
-
-    *eng.direct_unpack_after_volume_hook.lock() = None;
-    assert!(eng.resume_job(&nzo_id).unwrap());
-    eng.run_until_idle().await.unwrap();
-
-    // Resuming commits the preserved unpacker without re-feeding any of volumes 0..=2.
-    let fed_total: Vec<usize> = eng
-        .direct_unpack_fed_log
-        .lock()
-        .iter()
-        .map(|(_, idx)| *idx)
-        .collect();
-    assert_eq!(fed_total, vec![0, 1, 2]);
-    let hist = eng.assert_history_completed(&nzo_id);
-    assert_eq!(std::fs::read(&hist.storage).unwrap(), payload);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -719,66 +715,51 @@ async fn e2e_plain_mkv_records_zero_direct_unpack_backlog_while_obfuscated_rar_u
     all_bodies.extend(bodies_obf);
     let srv = MockNntpTestServer::spawn(all_bodies).await;
 
-    // Run Case 1: Plain `movie.mkv`
-    {
-        let eng = build_perf_engine(&srv, true);
-        let id = eng
-            .add_and_run_idle(
-                "plain_movie.nzb",
-                &nzb_plain,
-                AddJobOptions {
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await;
+    let run_du_case = |nzb_name: &'static str, xml: &str, expected: &[u8]| {
+        let srv = &srv;
+        let xml = xml.to_string();
+        let expected = expected.to_vec();
+        async move {
+            let eng = build_perf_engine(srv, true);
+            let id = eng
+                .add_and_run_idle(
+                    nzb_name,
+                    &xml,
+                    AddJobOptions {
+                        pp: Some(PostProcessLevel::Delete),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let hist = eng.assert_history_completed(&id);
+            assert_eq!(read_published_single_file(&hist.storage, "mkv"), expected);
+            hist.perf_telemetry.expect("perf_telemetry")
+        }
+    };
 
-        let hist = eng.assert_history_completed(&id);
-        assert_eq!(read_published_single_file(&hist.storage, "mkv"), plain_mkv);
-        let perf = hist.perf_telemetry.expect("plain perf_telemetry");
-        assert_eq!(
-            perf.direct_unpack_queued_peak_vols, 0,
-            "plain non-RAR file must not count toward direct_unpack_queued_peak_vols (perf={perf:?})"
-        );
-        assert_eq!(
-            perf.direct_unpack_queued_peak_bytes, 0,
-            "plain non-RAR file must not count toward direct_unpack_queued_peak_bytes (perf={perf:?})"
-        );
-        assert_eq!(perf.direct_unpack_ms, 0);
-    }
+    let perf_plain = run_du_case("plain_movie.nzb", &nzb_plain, &plain_mkv).await;
+    assert_eq!(
+        perf_plain.direct_unpack_queued_peak_vols, 0,
+        "plain non-RAR file must not count toward direct_unpack_queued_peak_vols (perf={perf_plain:?})"
+    );
+    assert_eq!(
+        perf_plain.direct_unpack_queued_peak_bytes, 0,
+        "plain non-RAR file must not count toward direct_unpack_queued_peak_bytes (perf={perf_plain:?})"
+    );
+    assert_eq!(perf_plain.direct_unpack_ms, 0);
 
-    // Run Case 2: Obfuscated RAR volumes (`8f9e1a2b`, `7c6d5e4f`)
-    {
-        let eng = build_perf_engine(&srv, true);
-        let id = eng
-            .add_and_run_idle(
-                "obfuscated_rar.nzb",
-                &nzb_obf,
-                AddJobOptions {
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await;
-
-        let hist = eng.assert_history_completed(&id);
-        assert_eq!(
-            read_published_single_file(&hist.storage, "mkv"),
-            rar_payload
-        );
-        let perf = hist.perf_telemetry.expect("obf perf_telemetry");
-        assert_eq!(
-            perf.publish_method.as_deref(),
-            Some("direct_unpack_dir_rename"),
-            "obfuscated RAR volumes must be extracted by DirectUnpacker during download (perf={perf:?})"
-        );
-        assert!(
-            perf.direct_unpack_queued_peak_vols >= 1,
-            "obfuscated RAR volumes must record direct_unpack_queued_peak_vols >= 1 (perf={perf:?})"
-        );
-        assert!(
-            perf.direct_unpack_queued_peak_bytes >= obf_v0.len().min(obf_v1.len()) as u64,
-            "obfuscated RAR volumes must record direct_unpack_queued_peak_bytes > 0 (perf={perf:?})"
-        );
-    }
+    let perf_obf = run_du_case("obfuscated_rar.nzb", &nzb_obf, &rar_payload).await;
+    assert_eq!(
+        perf_obf.publish_method.as_deref(),
+        Some("direct_unpack_dir_rename"),
+        "obfuscated RAR volumes must be extracted by DirectUnpacker during download (perf={perf_obf:?})"
+    );
+    assert!(
+        perf_obf.direct_unpack_queued_peak_vols >= 1,
+        "obfuscated RAR volumes must record direct_unpack_queued_peak_vols >= 1 (perf={perf_obf:?})"
+    );
+    assert!(
+        perf_obf.direct_unpack_queued_peak_bytes >= obf_v0.len().min(obf_v1.len()) as u64,
+        "obfuscated RAR volumes must record direct_unpack_queued_peak_bytes > 0 (perf={perf_obf:?})"
+    );
 }

@@ -1,37 +1,26 @@
 use super::*;
 
-#[cfg(unix)]
-fn sorted_active_job_names(engine: &NzbEngine) -> Vec<String> {
-    let mut names: Vec<String> = engine
-        .store
-        .list_active_jobs()
-        .unwrap()
-        .into_iter()
-        .map(|j| j.name)
-        .collect();
-    names.sort();
-    names
-}
-
 #[test]
 fn single_file_storage_path_distinguishes_single_vs_multi_and_subdirs() {
     let tmp = tempfile::tempdir().unwrap();
-    let single_dir = tmp.path().join("single");
-    std::fs::create_dir_all(&single_dir).unwrap();
-    let only_file = single_dir.join("movie.mkv");
-    std::fs::write(&only_file, b"payload").unwrap();
-    assert_eq!(single_file_storage_path(&single_dir), Some(only_file));
-
-    let multi_dir = tmp.path().join("multi");
-    std::fs::create_dir_all(&multi_dir).unwrap();
-    std::fs::write(multi_dir.join("a.bin"), b"a").unwrap();
-    std::fs::write(multi_dir.join("b.bin"), b"b").unwrap();
-    assert_eq!(single_file_storage_path(&multi_dir), None);
-
-    let nested_dir = tmp.path().join("nested");
-    std::fs::create_dir_all(nested_dir.join("sub")).unwrap();
-    std::fs::write(nested_dir.join("a.bin"), b"a").unwrap();
-    assert_eq!(single_file_storage_path(&nested_dir), None);
+    for (dir_name, files, subdirs, expect_single) in [
+        ("single", &["movie.mkv"][..], &[][..], Some("movie.mkv")),
+        ("multi", &["a.bin", "b.bin"][..], &[][..], None),
+        ("nested", &["a.bin"][..], &["sub"][..], None),
+    ] {
+        let dir = tmp.path().join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for sub in subdirs {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for f in files {
+            std::fs::write(dir.join(f), b"payload").unwrap();
+        }
+        assert_eq!(
+            single_file_storage_path(&dir),
+            expect_single.map(|f| dir.join(f))
+        );
+    }
 }
 
 #[tokio::test]
@@ -357,25 +346,35 @@ async fn in_process_pause_resume_zero_reread_and_tamper_fallback() {
         })
         .build();
 
-    // Part A: Clean in-process pause -> resume must do ZERO disk re-reads
-    let nzo1 = engine
-        .add_nzb_simple(
-            "zr_clean.nzb",
-            nzb_xml.as_bytes(),
-            "ZeroRereadClean",
-            PostProcessLevel::Download,
-        )
-        .await;
+    let pause_at_seg2 = |nzb_name: &'static str,
+                         title: &'static str,
+                         min_body_calls: usize,
+                         reason: &'static str| {
+        let engine = &engine;
+        let srv = &srv;
+        let xml = nzb_xml.as_bytes();
+        async move {
+            let nzo = engine
+                .add_nzb_simple(nzb_name, xml, title, PostProcessLevel::Download)
+                .await;
+            let eng_dl = Arc::clone(engine);
+            let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                srv.wait_for_body_calls_at_least(min_body_calls),
+            )
+            .await
+            .expect("second BODY must arrive");
+            engine.pause_global(Some(reason.into())).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            srv.release_all();
+            assert!(dl_task.await.unwrap().unwrap());
+            nzo
+        }
+    };
 
-    let eng_dl = Arc::clone(&engine);
-    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
-    tokio::time::timeout(Duration::from_secs(2), srv.wait_for_hit(seg1))
-        .await
-        .expect("second BODY must arrive");
-    engine.pause_global(Some("clean pause".into())).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    srv.release_all();
-    assert!(dl_task.await.unwrap().unwrap());
+    // Part A: Clean in-process pause -> resume must do ZERO disk re-reads
+    let nzo1 = pause_at_seg2("zr_clean.nzb", "ZeroRereadClean", 2, "clean pause").await;
     assert_eq!(
         engine.diagnostics().disk_bytes_read,
         0,
@@ -400,27 +399,13 @@ async fn in_process_pause_resume_zero_reread_and_tamper_fallback() {
     let seg0_before_b = srv.request_count_for(seg0);
     srv.gate_mid_once(seg1.clone());
 
-    let nzo2 = engine
-        .add_nzb_simple(
-            "zr_tamper.nzb",
-            nzb_xml.as_bytes(),
-            "ZeroRereadTamper",
-            PostProcessLevel::Download,
-        )
-        .await;
-
-    let eng_dl2 = Arc::clone(&engine);
-    let dl_task2 = tokio::spawn(async move { eng_dl2.download_next_job().await });
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        srv.wait_for_body_calls_at_least(calls_before_b + 2),
+    let nzo2 = pause_at_seg2(
+        "zr_tamper.nzb",
+        "ZeroRereadTamper",
+        calls_before_b + 2,
+        "tamper pause",
     )
-    .await
-    .expect("second BODY must arrive for tamper test");
-    engine.pause_global(Some("tamper pause".into())).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    srv.release_all();
-    assert!(dl_task2.await.unwrap().unwrap());
+    .await;
 
     // Corrupt segment 0 on disk and change file size so metadata validation rejects the cache
     let partial_path = engine.job(&nzo2).work_dir.join("zero_reread.bin");
@@ -968,8 +953,6 @@ async fn watch_scan_persists_per_entry_container_progress_before_mid_container_c
 #[cfg(unix)]
 #[tokio::test]
 async fn watch_scan_ingested_claim_remove_failure_cleans_up_without_duplicating() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let watch_dir = tmp.path().join("watch_claim_rm_fail");
     let script_dir = tmp.path().join("scripts");
@@ -1018,30 +1001,46 @@ async fn watch_scan_ingested_claim_remove_failure_cleans_up_without_duplicating(
     let claim1 = PathBuf::from(&persisted1[0].path);
     assert!(claim1.exists());
 
-    // While watch_dir is still 0o555, another scan must NOT restore or duplicate the job.
-    let scan3 = engine1.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan3.enqueued_jobs.is_empty()
-            && scan3.failed_files.is_empty()
-            && scan3.skipped_in_progress.is_empty(),
-        "scan3 while read-only: {scan3:?}"
-    );
-    assert!(claim1.exists());
-    assert_eq!(engine1.store.list_active_jobs().unwrap().len(), 1);
+    async fn verify_ro_then_writable_claim_cleanup(
+        eng: &NzbEngine,
+        watch_dir: &Path,
+        claim: &Path,
+        orig_nzb: &Path,
+        expected_active_jobs: usize,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let scan_ro = eng.scan_watch_dir(true).await.unwrap();
+        assert!(
+            scan_ro.enqueued_jobs.is_empty()
+                && scan_ro.failed_files.is_empty()
+                && scan_ro.skipped_in_progress.is_empty(),
+            "scan while read-only: {scan_ro:?}"
+        );
+        assert!(claim.exists());
+        assert_eq!(
+            eng.store.list_active_jobs().unwrap().len(),
+            expected_active_jobs
+        );
 
-    // Restore 0o755 -> next scan deletes claim1 cleanly with 0 duplicate jobs and prunes DB row.
-    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let scan4 = engine1.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan4.enqueued_jobs.is_empty()
-            && scan4.failed_files.is_empty()
-            && scan4.skipped_in_progress.is_empty(),
-        "scan4 after chmod 0755: {scan4:?}"
-    );
-    assert!(!claim1.exists(), "ingested claim1 must be deleted");
-    assert!(!nzb1.exists(), "original nzb1 must NOT be restored");
-    assert_eq!(engine1.store.list_active_jobs().unwrap().len(), 1);
-    assert!(engine1.store.list_watch_file_states().unwrap().is_empty());
+        std::fs::set_permissions(watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scan_rw = eng.scan_watch_dir(true).await.unwrap();
+        assert!(
+            scan_rw.enqueued_jobs.is_empty()
+                && scan_rw.failed_files.is_empty()
+                && scan_rw.skipped_in_progress.is_empty(),
+            "cleanup scan after 0o755: {scan_rw:?}"
+        );
+        assert!(!claim.exists(), "ingested claim must be deleted");
+        assert!(!orig_nzb.exists(), "original nzb must NOT be restored");
+        assert_eq!(
+            eng.store.list_active_jobs().unwrap().len(),
+            expected_active_jobs
+        );
+        assert!(eng.store.list_watch_file_states().unwrap().is_empty());
+    }
+
+    // While watch_dir is 0o555, scan must NOT duplicate; after 0o755, claim1 deletes cleanly.
+    verify_ro_then_writable_claim_cleanup(&engine1, &watch_dir, &claim1, &nzb1, 1).await;
 
     // Part 2: Cross-restart Engine 2 cleanup on the same SQLite DB.
     let nzb2 = watch_dir.join("claim_cleanup_two.nzb");
@@ -1059,38 +1058,7 @@ async fn watch_scan_ingested_claim_remove_failure_cleans_up_without_duplicating(
 
     // Engine 2 hydrates from SQLite: still 0o555 -> no duplicate; then 0o755 -> deletes claim2 with 0 duplicates.
     let engine2 = NzbEngine::new(cfg).unwrap();
-    let scan7 = engine2.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan7.enqueued_jobs.is_empty()
-            && scan7.failed_files.is_empty()
-            && scan7.skipped_in_progress.is_empty(),
-        "Engine 2 scan while 0o555: {scan7:?}"
-    );
-    assert!(claim2.exists());
-    assert_eq!(engine2.store.list_active_jobs().unwrap().len(), 2);
-
-    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let scan8 = engine2.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan8.enqueued_jobs.is_empty()
-            && scan8.failed_files.is_empty()
-            && scan8.skipped_in_progress.is_empty(),
-        "Engine 2 cleanup scan after 0o755: {scan8:?}"
-    );
-    assert!(
-        !claim2.exists(),
-        "ingested claim2 must be deleted after restart"
-    );
-    assert!(!nzb2.exists(), "original nzb2 must NOT be restored");
-    assert_eq!(
-        engine2.store.list_active_jobs().unwrap().len(),
-        2,
-        "total active jobs must stay 2 with 0 duplicates"
-    );
-    assert!(
-        engine2.store.list_watch_file_states().unwrap().is_empty(),
-        "watch_file_state must be empty after cleanup"
-    );
+    verify_ro_then_writable_claim_cleanup(&engine2, &watch_dir, &claim2, &nzb2, 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

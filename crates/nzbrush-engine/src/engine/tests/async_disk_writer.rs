@@ -31,62 +31,72 @@ async fn wait_until(timeout: Duration, poll: Duration, desc: &str, mut cond: imp
 
 fn assert_completed_sha(engine: &TestEngine, nzo_id: &str, filename: &str, expected_sha: &str) {
     let hist = engine.assert_history_completed(nzo_id);
-    let p = Path::new(&hist.storage);
-    let target = if p.is_file() {
-        p.to_path_buf()
-    } else {
-        p.join(filename)
-    };
-    let out_bytes = std::fs::read(target).unwrap();
+    let out_bytes = read_published_file(&hist.storage, filename);
     assert_eq!(sha256_hex(&out_bytes), expected_sha);
 }
 
 #[tokio::test]
 async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_flushed() {
-    // Case A: Segments buffered in FileAssembler RAM (< 4 MiB SSD flush threshold) across DB tick.
-    {
-        let payload = deterministic_payload(11, 1024 * 1024); // 4 x 256 KiB = 1 MiB
+    async fn spawn_gated_4seg_case(
+        seed: u64,
+        tag: &'static str,
+        fname: &'static str,
+        cache_limit: Option<usize>,
+        write_delay: Option<Duration>,
+    ) -> (
+        String,
+        MockNntpTestServer,
+        TestEngine,
+        String,
+        tokio::task::JoinHandle<Result<usize>>,
+        Option<nzbrush_core::storage::PathWriteDelayGuard>,
+    ) {
+        let payload = deterministic_payload(seed, 1024 * 1024); // 4 x 256 KiB = 1 MiB
         let expected_sha = sha256_hex(&payload);
-        let (xml, bodies, mids) =
-            build_yenc_nzb("ram_inv", &[("payload.bin", &payload, 256 * 1024)]);
-
-        // Gate segments 3 & 4 so segments 1 & 2 (512 KiB < 4 MiB flush threshold) sit in RAM.
+        let (xml, bodies, mids) = build_yenc_nzb(tag, &[(fname, &payload, 256 * 1024)]);
+        let mid2 = mids[0][2].clone();
         let srv = MockNntpTestServer::builder(bodies)
             .gate_mids([mids[0][2].clone(), mids[0][3].clone()])
             .spawn()
             .await;
-
-        let engine = disk_engine_builder(&srv, 1)
-            .configure(|cfg| {
-                cfg.articles_per_request = 1;
+        let builder = disk_engine_builder(&srv, 1).configure(|cfg| {
+            cfg.articles_per_request = 1;
+            if let Some(lim) = cache_limit {
+                cfg.article_cache_limit_bytes = lim;
+            } else {
                 cfg.storage_io_profile = StorageIoProfile::Ssd;
-            })
-            .build();
+            }
+        });
+        let delay_guard = write_delay
+            .map(|d| register_path_write_delay(builder.config_ref().download_dir.clone(), d));
+        let engine = builder.build();
         let nzo_id = engine
-            .add_nzb("ram_inv.nzb", &xml, AddJobOptions::default())
+            .add_nzb(&format!("{tag}.nzb"), &xml, AddJobOptions::default())
             .await;
-
         let eng_bg = Arc::<NzbEngine>::clone(&engine);
         let run_handle = tokio::spawn(async move { eng_bg.run_until_idle().await });
-
-        // Wait until segments 1 & 2 (512 KiB) are decoded and buffered in FileAssembler RAM
-        // (and connection 1 has moved on to request gated segment 3).
         wait_until(
             Duration::from_secs(5),
             Duration::from_millis(10),
-            "segments 1..2 in RAM",
+            "segments 1..2 buffered/dispatched",
             || {
-                let cached = engine
+                engine
                     .limiter
                     .metrics
                     .current_cache_bytes
-                    .load(Ordering::SeqCst);
-                cached >= 512 * 1024 && srv.request_count_for(&mids[0][2]) >= 1
+                    .load(Ordering::SeqCst)
+                    >= 512 * 1024
+                    && srv.request_count_for(&mid2) >= 1
             },
         )
         .await;
+        (expected_sha, srv, engine, nzo_id, run_handle, delay_guard)
+    }
 
-        // Let at least one 250ms DB flush tick fire while segments 1..2 are buffered only in RAM.
+    // Case A: Segments buffered in FileAssembler RAM (< 4 MiB SSD flush threshold) across DB tick.
+    {
+        let (expected_sha, srv, engine, nzo_id, run_handle, _) =
+            spawn_gated_4seg_case(11, "ram_inv", "payload.bin", None, None).await;
         tokio::time::sleep(Duration::from_millis(350)).await;
 
         assert_eq!(
@@ -104,7 +114,6 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
             "file must not be written before 4 MiB flush threshold or file end"
         );
 
-        // Release remaining segments -> file flushes & finalizes -> all 4 segments Verified & SHA matches!
         srv.release_all();
         run_handle.await.unwrap().unwrap();
 
@@ -118,49 +127,15 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
 
     // Case B: Batch popped from FileAssembler and actively in-flight inside slow DiskWriter across DB tick.
     {
-        let payload = deterministic_payload(29, 1024 * 1024); // 4 x 256 KiB = 1 MiB
-        let expected_sha = sha256_hex(&payload);
-        let (xml, bodies, mids) =
-            build_yenc_nzb("inflight_inv", &[("inflight.bin", &payload, 256 * 1024)]);
-
-        let srv = MockNntpTestServer::builder(bodies)
-            .gate_mids([mids[0][2].clone(), mids[0][3].clone()])
-            .spawn()
-            .await;
-
-        let builder = disk_engine_builder(&srv, 1).configure(|cfg| {
-            cfg.articles_per_request = 1;
-            // Set cache limit to 512 KiB so segments 1 & 2 IMMEDIATELY pop into DiskWriter!
-            cfg.article_cache_limit_bytes = 512 * 1024;
-        });
-        let delay_guard = register_path_write_delay(
-            builder.config_ref().download_dir.clone(),
-            Duration::from_millis(600),
-        );
-        let engine = builder.build();
-        let nzo_id = engine
-            .add_nzb("inflight_inv.nzb", &xml, AddJobOptions::default())
-            .await;
-
-        let eng_bg = Arc::<NzbEngine>::clone(&engine);
-        let run_handle = tokio::spawn(async move { eng_bg.run_until_idle().await });
-
-        wait_until(
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-            "segments 1..2 in DiskWriter",
-            || {
-                let cached = engine
-                    .limiter
-                    .metrics
-                    .current_cache_bytes
-                    .load(Ordering::SeqCst);
-                cached >= 512 * 1024 && srv.request_count_for(&mids[0][2]) >= 1
-            },
+        let (expected_sha, srv, engine, nzo_id, run_handle, delay_guard) = spawn_gated_4seg_case(
+            29,
+            "inflight_inv",
+            "inflight.bin",
+            Some(512 * 1024),
+            Some(Duration::from_millis(600)),
         )
         .await;
 
-        // Wait 300ms (past the 250ms DB tick, but before the 600ms DiskWriter batch finishes!).
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             verified_segment_count(&engine, &nzo_id),
@@ -168,7 +143,6 @@ async fn crash_consistency_decoded_in_ram_is_never_marked_sqlite_verified_until_
             "in-flight DiskWriter batch MUST NOT mark SQLite Verified before physical write completes"
         );
 
-        // Wait for the 600ms write + next DB tick so Batch 1 commits even before segments 3..4 release!
         wait_until(
             Duration::from_secs(5),
             Duration::from_millis(25),
@@ -533,22 +507,28 @@ async fn hdd_vs_ssd_storage_io_profile_caps_active_files_and_adapts_flush_batche
         }
     };
 
-    let multi_hdd = run_multi(StorageIoProfile::Hdd).await;
-    let multi_ssd = run_multi(StorageIoProfile::Ssd).await;
-
-    assert_eq!(multi_hdd.initial_profile, ResolvedStorageProfile::Hdd);
-    assert_eq!(multi_hdd.final_profile, ResolvedStorageProfile::Hdd);
-    assert!(
-        multi_hdd.peak_active_files <= 6,
-        "HDD profile must cap active files to <= 6, got {}",
-        multi_hdd.peak_active_files
-    );
-    assert_eq!(multi_ssd.initial_profile, ResolvedStorageProfile::Ssd);
-    assert_eq!(multi_ssd.final_profile, ResolvedStorageProfile::Ssd);
-    assert_eq!(
-        multi_ssd.peak_active_files, 10,
-        "SSD profile must admit all 10 files concurrently"
-    );
+    for (profile, resolved, max_active_bounds) in [
+        (
+            StorageIoProfile::Hdd,
+            ResolvedStorageProfile::Hdd,
+            (1usize, 6usize),
+        ),
+        (
+            StorageIoProfile::Ssd,
+            ResolvedStorageProfile::Ssd,
+            (10usize, 10usize),
+        ),
+    ] {
+        let snap = run_multi(profile).await;
+        assert_eq!(snap.initial_profile, resolved);
+        assert_eq!(snap.final_profile, resolved);
+        assert!(
+            snap.peak_active_files >= max_active_bounds.0
+                && snap.peak_active_files <= max_active_bounds.1,
+            "{profile:?} expected peak_active_files in {max_active_bounds:?}, got {}",
+            snap.peak_active_files
+        );
+    }
 
     // Part B: 25 MiB sequential file (`25 x 1 MiB` segments in strict order via `connections = 1`):
     // - HDD MUST coalesce writes into exact `12 MiB` flush batches (`12 + 12 + 1 MiB` = 3 batches)!
@@ -581,27 +561,14 @@ async fn hdd_vs_ssd_storage_io_profile_caps_active_files_and_adapts_flush_batche
         }
     };
 
-    let seq_hdd = run_seq(StorageIoProfile::Hdd).await;
-    let seq_ssd = run_seq(StorageIoProfile::Ssd).await;
-
-    assert_eq!(
-        seq_hdd.max_batch_bytes,
-        12 * 1024 * 1024,
-        "HDD profile must coalesce sequential writes into 12 MiB batches"
-    );
-    assert_eq!(
-        seq_hdd.batch_count, 3,
-        "25 MiB on HDD = 12 + 12 + 1 MiB (3 batches)"
-    );
-    assert_eq!(
-        seq_ssd.max_batch_bytes,
-        4 * 1024 * 1024,
-        "SSD profile must flush sequential writes in 4 MiB batches"
-    );
-    assert_eq!(
-        seq_ssd.batch_count, 7,
-        "25 MiB on SSD = 6 x 4 + 1 MiB (7 batches)"
-    );
+    for (profile, expected_batch_bytes, expected_batches) in [
+        (StorageIoProfile::Hdd, 12 * 1024 * 1024, 3u64),
+        (StorageIoProfile::Ssd, 4 * 1024 * 1024, 7u64),
+    ] {
+        let snap = run_seq(profile).await;
+        assert_eq!(snap.max_batch_bytes, expected_batch_bytes);
+        assert_eq!(snap.batch_count, expected_batches);
+    }
 }
 
 #[tokio::test]

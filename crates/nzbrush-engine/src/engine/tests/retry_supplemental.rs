@@ -1,185 +1,12 @@
 use super::*;
 use nzbrush_core::par2::create_par2_set;
 
-fn synth_bytes(len: usize, mul: usize, add: usize) -> Vec<u8> {
-    (0..len).map(|i| ((i * mul + add) & 0xFF) as u8).collect()
-}
-
-fn wrap_nzb(password: Option<&str>, body: &str) -> String {
-    let head = match password {
-        Some(pw) => format!("  <head><meta type=\"password\">{pw}</meta></head>\n"),
-        None => String::new(),
-    };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{head}{body}</nzb>"
-    )
-}
-
-fn single_file_frag(
-    filename: &str,
-    date: i64,
-    data: &[u8],
-    mid: &str,
-    articles: &mut HashMap<String, Vec<u8>>,
-) -> String {
-    build_multipart_file_xml_fragment(filename, date, &[(mid, data)], &[], articles)
-}
-
-fn chunked_file_frag(
-    filename: &str,
-    date: i64,
-    data: &[u8],
-    num_parts: usize,
-    mid_stem: &str,
-    skip_articles: &[usize],
-    articles: &mut HashMap<String, Vec<u8>>,
-) -> String {
-    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
-    let chunks = split_chunks(data, num_parts);
-    let mids: Vec<String> = (1..=num_parts)
-        .map(|i| format!("{prefix}-{i}@{domain}"))
-        .collect();
-    let parts: Vec<(&str, &[u8])> = mids
-        .iter()
-        .zip(chunks)
-        .map(|(m, c)| (m.as_str(), c))
-        .collect();
-    build_multipart_file_xml_fragment(filename, date, &parts, skip_articles, articles)
-}
-
-fn par2_set_frags(
-    par2_paths: &[PathBuf],
-    date: i64,
-    mid_stem: &str,
-    articles: &mut HashMap<String, Vec<u8>>,
-) -> (String, Vec<String>) {
-    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
-    let mut xml = String::new();
-    let mut names = Vec::with_capacity(par2_paths.len());
-    for (idx, p) in par2_paths.iter().enumerate() {
-        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
-        let raw = std::fs::read(p).unwrap();
-        let suffix = match idx {
-            0 => "idx".to_string(),
-            1 => "vol".to_string(),
-            n => format!("vol{n}"),
-        };
-        let mid = format!("{prefix}-{suffix}@{domain}");
-        xml.push_str(&single_file_frag(&fname, date, &raw, &mid, articles));
-        names.push(fname);
-    }
-    (xml, names)
-}
-
-fn make_rar5_vols(
-    dir: &Path,
-    inner_name: &str,
-    payload: &[u8],
-    vol_names: &[&str],
-) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
-    let names: Vec<String> = vol_names.iter().map(|&s| s.to_string()).collect();
-    let paths = nzbrush_core::archive::create_rar5_volumes(
-        &[(inner_name, payload)],
-        dir,
-        &names,
-        false,
-        None,
-    )
-    .unwrap();
-    let bytes = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    (paths, bytes)
-}
-
-fn make_rar4_vols(
-    dir: &Path,
-    inner_name: &str,
-    payload: &[u8],
-    vol_names: &[&str],
-    password: Option<&str>,
-) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
-    let names: Vec<String> = vol_names.iter().map(|&s| s.to_string()).collect();
-    let paths = nzbrush_core::archive::create_rar4_volumes_real(
-        &[(inner_name, payload)],
-        dir,
-        &names,
-        false,
-        password,
-    )
-    .unwrap();
-    let bytes = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    (paths, bytes)
-}
-
-struct SupplementalHarness {
-    srv: MockNntpTestServer,
-    eng: TestEngine,
-    orig_id: String,
-    work_dir: PathBuf,
-}
-
-impl SupplementalHarness {
-    async fn run_initial_failure(
-        articles: HashMap<String, Vec<u8>>,
-        nzb_name: &str,
-        orig_xml: &str,
-    ) -> Self {
-        let srv = MockNntpTestServer::spawn(articles).await;
-        let eng = TestEngine::builder()
-            .server(&srv, 1)
-            .configure(|c| c.fail_hopeless_jobs = false)
-            .build();
-        let orig_id = eng
-            .add_nzb(nzb_name, orig_xml.as_bytes(), AddJobOptions::default())
-            .await;
-        tokio::time::timeout(Duration::from_secs(10), eng.run_until_idle())
-            .await
-            .expect("initial failing attempt should finish")
-            .unwrap();
-        eng.assert_history_failed(&orig_id);
-        let work_dir = eng.job(&orig_id).work_dir;
-        srv.clear_requested_mids();
-        Self {
-            srv,
-            eng,
-            orig_id,
-            work_dir,
-        }
-    }
-
-    fn begin_retry(&self, sup_xml: &str) -> String {
-        self.eng
-            .retry_job(&self.orig_id, Some(sup_xml.as_bytes()), None)
-            .unwrap()
-            .started()
-            .expect("retry must start")
-            .to_string()
-    }
-
-    async fn finish_retry(&self, new_id: &str) -> HistoryRecord {
-        tokio::time::timeout(Duration::from_secs(10), self.eng.run_until_idle())
-            .await
-            .expect("retried attempt should finish")
-            .unwrap();
-        self.eng.assert_history_completed(new_id)
-    }
-
-    async fn retry_to_completed(&self, sup_xml: &str) -> HistoryRecord {
-        let new_id = self.begin_retry(sup_xml);
-        self.finish_retry(&new_id).await
-    }
-}
-
 #[tokio::test]
 async fn supplemental_retry_replaces_completed_rar_volume_from_incompatible_release_without_mixing()
 {
     // Codex P1-02: two genuine 2-volume RAR5 archives with identical volume filenames
     // (`pack.part01.rar`, `pack.part02.rar`) and identical volume byte sizes (within 10%)
     // but different inner file contents (Release A vs Release B).
-    // Original NZB (Release A) downloads `pack.part01.rar` completely and gets 430 on
-    // `pack.part02.rar` seg 2 -> Failed. Retrying with supplemental NZB (Release B,
-    // different Message-IDs) must replace BOTH volumes, delete stale Release A
-    // `pack.part01.rar`, unpack cleanly, and publish exact Release B extracted bytes.
     let tmp = tempfile::tempdir().unwrap();
     let payload_a = synth_bytes(4096, 17, 3);
     let payload_b = synth_bytes(4096, 29, 71);
@@ -211,53 +38,23 @@ async fn supplemental_retry_replaces_completed_rar_volume_from_incompatible_rele
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
+    let orig_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 600,
-                &a_vols[0],
-                2,
-                "relA-p1@p102.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 600,
-                &a_vols[1],
-                2,
-                "relA-p2@p102.test",
-                &[1],
-                &mut articles,
-            ),
-        ),
+        now - 600,
+        &[
+            ("pack.part01.rar", &a_vols[0], 2, "relA-p1@p102.test", &[]),
+            ("pack.part02.rar", &a_vols[1], 2, "relA-p2@p102.test", &[1]),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
+    let sup_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 120,
-                &b_vols[0],
-                2,
-                "relB-p1@p102.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 120,
-                &b_vols[1],
-                2,
-                "relB-p2@p102.test",
-                &[],
-                &mut articles,
-            ),
-        ),
+        now - 120,
+        &[
+            ("pack.part01.rar", &b_vols[0], 2, "relB-p1@p102.test", &[]),
+            ("pack.part02.rar", &b_vols[1], 2, "relB-p2@p102.test", &[]),
+        ],
+        &mut articles,
     );
 
     let h =
@@ -290,8 +87,7 @@ async fn supplemental_retry_replaces_completed_rar_volume_from_incompatible_rele
 async fn supplemental_retry_replaces_stale_par2_without_reverting_release_b_to_release_a() {
     // Codex P1-01A & P1-01B: two real 2-volume RAR5 sets of identical size (65536-byte inner
     // payload differing by 1 byte: Release A vs Release B), each with real PAR2 index + 5-block
-    // recovery volume. Release A downloads part01 + PAR2 completely and fails on part02 (>5
-    // missing blocks). Retrying with Release B (both WITH Release B's PAR2 and WITHOUT PAR2)
+    // recovery volume. Retrying with Release B (both WITH Release B's PAR2 and WITHOUT PAR2)
     // must discard Release A's PAR2 so PAR2 never reverts Release B back to Release A or fails.
     for with_new_par2 in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -314,51 +110,33 @@ async fn supplemental_retry_replaces_stale_par2_without_reverting_release_b_to_r
 
         let mut articles = HashMap::new();
         let now = Timestamp::now().as_second();
-
-        let mut orig_body = chunked_file_frag(
-            "pack.part01.rar",
+        // Omit 3 of 4 segments (~24KB = 6-7 PAR2 slices > 5 recovery blocks) -> unrepairable fail.
+        let mut orig_body = chunked_files_body(
             now - 600,
-            &a_bytes[0],
-            2,
-            "relA-p1@p101.test",
-            &[],
+            &[
+                ("pack.part01.rar", &a_bytes[0], 2, "relA-p1@p101.test", &[]),
+                (
+                    "pack.part02.rar",
+                    &a_bytes[1],
+                    4,
+                    "relA-p2@p101.test",
+                    &[1, 2, 3],
+                ),
+            ],
             &mut articles,
         );
-        // Omit 3 of 4 segments (~24KB = 6-7 PAR2 slices > 5 recovery blocks) -> unrepairable fail.
-        orig_body.push_str(&chunked_file_frag(
-            "pack.part02.rar",
-            now - 600,
-            &a_bytes[1],
-            4,
-            "relA-p2@p101.test",
-            &[1, 2, 3],
-            &mut articles,
-        ));
         let (par2_a_frags, old_par2_names) =
             par2_set_frags(&par2_a, now - 600, "relA-par2@p101.test", &mut articles);
         orig_body.push_str(&par2_a_frags);
         let orig_xml = wrap_nzb(None, &orig_body);
 
-        let mut sup_body = format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 120,
-                &b_bytes[0],
-                2,
-                "relB-p1@p101.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 120,
-                &b_bytes[1],
-                2,
-                "relB-p2@p101.test",
-                &[],
-                &mut articles,
-            ),
+        let mut sup_body = chunked_files_body(
+            now - 120,
+            &[
+                ("pack.part01.rar", &b_bytes[0], 2, "relB-p1@p101.test", &[]),
+                ("pack.part02.rar", &b_bytes[1], 2, "relB-p2@p101.test", &[]),
+            ],
+            &mut articles,
         );
         if with_new_par2 {
             let (par2_b_frags, _) =
@@ -371,7 +149,6 @@ async fn supplemental_retry_replaces_stale_par2_without_reverting_release_b_to_r
             .await;
         let new_id = h.begin_retry(&sup_xml);
 
-        // Immediately after retry_job, every stale Release A PAR2 file must be gone from work_dir.
         for par_name in &old_par2_names {
             assert!(
                 !h.work_dir.join(par_name).exists(),
@@ -432,7 +209,6 @@ async fn supplemental_retry_replaces_three_volume_rar_with_two_volume_release_wi
 ) {
     // Codex P2-01: Release A is a 3-volume RAR5 set (part01 & part02 complete, part03 missing
     // seg -> Failed). Supplemental Release B is a 2-volume RAR5 set (different Message-IDs).
-    // Retry must drop obsolete part03.rar, fetch 0 segments for it, and publish Release B.
     let tmp = tempfile::tempdir().unwrap();
     let payload_a = synth_bytes(6144, 13, 5);
     let payload_b = synth_bytes(6144, 37, 91);
@@ -453,62 +229,24 @@ async fn supplemental_retry_replaces_three_volume_rar_with_two_volume_release_wi
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
+    let orig_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 600,
-                &a_vols[0],
-                2,
-                "a3-p1@p201.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 600,
-                &a_vols[1],
-                2,
-                "a3-p2@p201.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part03.rar",
-                now - 600,
-                &a_vols[2],
-                2,
-                "a3-p3@p201.test",
-                &[1],
-                &mut articles,
-            ),
-        ),
+        now - 600,
+        &[
+            ("pack.part01.rar", &a_vols[0], 2, "a3-p1@p201.test", &[]),
+            ("pack.part02.rar", &a_vols[1], 2, "a3-p2@p201.test", &[]),
+            ("pack.part03.rar", &a_vols[2], 2, "a3-p3@p201.test", &[1]),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
+    let sup_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 120,
-                &b_vols[0],
-                2,
-                "b2-p1@p201.test",
-                &[],
-                &mut articles,
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 120,
-                &b_vols[1],
-                2,
-                "b2-p2@p201.test",
-                &[],
-                &mut articles,
-            ),
-        ),
+        now - 120,
+        &[
+            ("pack.part01.rar", &b_vols[0], 2, "b2-p1@p201.test", &[]),
+            ("pack.part02.rar", &b_vols[1], 2, "b2-p2@p201.test", &[]),
+        ],
+        &mut articles,
     );
 
     let h = SupplementalHarness::run_initial_failure(articles, "p201_3to2.nzb", &orig_xml).await;
@@ -553,17 +291,42 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
     // (a) extensionless obfuscated RAR5 volumes (`obf_vol_a`, `obf_vol_b`);
     // (b) case-changed `PACK.PART01.RAR`/`PACK.PART02.RAR` against `pack.part01.rar`/`pack.part02.rar`;
     // (c) original NZB listing ONLY `pack.part01.rar` (fails in postproc) retried with full Release B.
-    enum Variant {
-        ObfuscatedExtensionless,
-        CaseChanged,
-        MissingTrailingVolumePostproc,
-    }
+    type VolSpec = (&'static str, usize, &'static str, &'static [usize]);
+    type SupVolSpec = (&'static str, usize, &'static str);
+    let cases: &[(&str, &[VolSpec], &[SupVolSpec])] = &[
+        (
+            "obfuscated",
+            &[
+                ("obf_vol_a", 0, "a-obf1@p202.test", &[]),
+                ("obf_vol_b", 1, "a-obf2@p202.test", &[1]),
+            ],
+            &[
+                ("obf_vol_a", 0, "b-obf1@p202.test"),
+                ("obf_vol_b", 1, "b-obf2@p202.test"),
+            ],
+        ),
+        (
+            "case_changed",
+            &[
+                ("pack.part01.rar", 0, "a-case1@p202.test", &[]),
+                ("pack.part02.rar", 1, "a-case2@p202.test", &[1]),
+            ],
+            &[
+                ("PACK.PART01.RAR", 0, "b-case1@p202.test"),
+                ("PACK.PART02.RAR", 1, "b-case2@p202.test"),
+            ],
+        ),
+        (
+            "missing_trailing_vol",
+            &[("pack.part01.rar", 0, "a-miss1@p202.test", &[])],
+            &[
+                ("pack.part01.rar", 0, "b-miss1@p202.test"),
+                ("pack.part02.rar", 1, "b-miss2@p202.test"),
+            ],
+        ),
+    ];
 
-    for variant in [
-        Variant::ObfuscatedExtensionless,
-        Variant::CaseChanged,
-        Variant::MissingTrailingVolumePostproc,
-    ] {
+    for &(label, orig_specs, sup_specs) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let payload_a = synth_bytes(4096, 19, 7);
         let payload_b = synth_bytes(4096, 41, 53);
@@ -585,134 +348,16 @@ async fn supplemental_retry_handles_obfuscated_case_changed_and_missing_trailing
 
         let mut articles = HashMap::new();
         let now = Timestamp::now().as_second();
-
-        let (label, orig_body, sup_body) = match variant {
-            Variant::ObfuscatedExtensionless => (
-                "obfuscated",
-                format!(
-                    "{}{}",
-                    chunked_file_frag(
-                        "obf_vol_a",
-                        now - 600,
-                        &a_vols[0],
-                        2,
-                        "a-obf1@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                    chunked_file_frag(
-                        "obf_vol_b",
-                        now - 600,
-                        &a_vols[1],
-                        2,
-                        "a-obf2@p202.test",
-                        &[1],
-                        &mut articles
-                    ),
-                ),
-                format!(
-                    "{}{}",
-                    chunked_file_frag(
-                        "obf_vol_a",
-                        now - 120,
-                        &b_vols[0],
-                        2,
-                        "b-obf1@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                    chunked_file_frag(
-                        "obf_vol_b",
-                        now - 120,
-                        &b_vols[1],
-                        2,
-                        "b-obf2@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                ),
-            ),
-            Variant::CaseChanged => (
-                "case_changed",
-                format!(
-                    "{}{}",
-                    chunked_file_frag(
-                        "pack.part01.rar",
-                        now - 600,
-                        &a_vols[0],
-                        2,
-                        "a-case1@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                    chunked_file_frag(
-                        "pack.part02.rar",
-                        now - 600,
-                        &a_vols[1],
-                        2,
-                        "a-case2@p202.test",
-                        &[1],
-                        &mut articles
-                    ),
-                ),
-                format!(
-                    "{}{}",
-                    chunked_file_frag(
-                        "PACK.PART01.RAR",
-                        now - 120,
-                        &b_vols[0],
-                        2,
-                        "b-case1@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                    chunked_file_frag(
-                        "PACK.PART02.RAR",
-                        now - 120,
-                        &b_vols[1],
-                        2,
-                        "b-case2@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                ),
-            ),
-            Variant::MissingTrailingVolumePostproc => (
-                "missing_trailing_vol",
-                chunked_file_frag(
-                    "pack.part01.rar",
-                    now - 600,
-                    &a_vols[0],
-                    2,
-                    "a-miss1@p202.test",
-                    &[],
-                    &mut articles,
-                ),
-                format!(
-                    "{}{}",
-                    chunked_file_frag(
-                        "pack.part01.rar",
-                        now - 120,
-                        &b_vols[0],
-                        2,
-                        "b-miss1@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                    chunked_file_frag(
-                        "pack.part02.rar",
-                        now - 120,
-                        &b_vols[1],
-                        2,
-                        "b-miss2@p202.test",
-                        &[],
-                        &mut articles
-                    ),
-                ),
-            ),
-        };
-        let orig_xml = wrap_nzb(None, &orig_body);
-        let sup_xml = wrap_nzb(None, &sup_body);
+        let orig_rows: Vec<_> = orig_specs
+            .iter()
+            .map(|&(name, idx, stem, skip)| (name, a_vols[idx].as_slice(), 2, stem, skip))
+            .collect();
+        let sup_rows: Vec<_> = sup_specs
+            .iter()
+            .map(|&(name, idx, stem)| (name, b_vols[idx].as_slice(), 2, stem, &[][..]))
+            .collect();
+        let orig_xml = chunked_files_nzb(None, now - 600, &orig_rows, &mut articles);
+        let sup_xml = chunked_files_nzb(None, now - 120, &sup_rows, &mut articles);
 
         let h = SupplementalHarness::run_initial_failure(
             articles,
@@ -753,20 +398,15 @@ async fn supplemental_retry_partial_multi_volume_and_nfo_preserves_completed_par
     // Codex Round 5 P1-01A:
     // (a) 3-vol RAR4 (`part1` done, `part2`+`part3` missing), retry supplies ONLY `part2`+`part3`;
     // (b) 2-vol RAR4 (`part1` done, `part2` missing), retry supplies ONLY `part2`+`movie.nfo`.
-    // Neither may delete completed `part1.rar`; both must preserve `part1.rar` and unpack cleanly.
-    enum Variant {
-        Part2AndPart3,
-        Part2AndNfo,
-    }
-
-    for variant in [Variant::Part2AndPart3, Variant::Part2AndNfo] {
+    for (vol_names, add_nfo) in [
+        (
+            &["movie.part1.rar", "movie.part2.rar", "movie.part3.rar"][..],
+            false,
+        ),
+        (&["movie.part1.rar", "movie.part2.rar"][..], true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let payload = synth_bytes(6144, 23, 11);
-
-        let vol_names: &[&str] = match variant {
-            Variant::Part2AndPart3 => &["movie.part1.rar", "movie.part2.rar", "movie.part3.rar"],
-            Variant::Part2AndNfo => &["movie.part1.rar", "movie.part2.rar"],
-        };
         let (_, vol_bytes) = make_rar4_vols(
             &tmp.path().join("src"),
             "movie.mkv",
@@ -802,7 +442,7 @@ async fn supplemental_retry_partial_multi_volume_and_nfo_preserves_completed_par
                 &mut articles,
             ));
         }
-        if matches!(variant, Variant::Part2AndNfo) {
+        if add_nfo {
             sup_frags.push_str(&single_file_frag(
                 "movie.nfo",
                 now - 120,
@@ -874,62 +514,48 @@ async fn supplemental_retry_multi_episode_pack_preserves_untouched_episode1_and_
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
+    let orig_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}{}",
-            chunked_file_frag(
-                "show.s01e01.rar",
-                now - 600,
-                &ep1_vols[0],
-                2,
-                "ep1@p101b.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
+        now - 600,
+        &[
+            ("show.s01e01.rar", &ep1_vols[0], 2, "ep1@p101b.test", &[]),
+            (
                 "show.s01e02.part1.rar",
-                now - 600,
                 &ep2_a[0],
                 2,
                 "ep2a-1@p101b.test",
                 &[],
-                &mut articles
             ),
-            chunked_file_frag(
+            (
                 "show.s01e02.part2.rar",
-                now - 600,
                 &ep2_a[1],
                 2,
                 "ep2a-2@p101b.test",
                 &[1],
-                &mut articles
             ),
-        ),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
+    let sup_xml = chunked_files_nzb(
         None,
-        &format!(
-            "{}{}",
-            chunked_file_frag(
+        now - 120,
+        &[
+            (
                 "show.s01e02.part1.rar",
-                now - 120,
                 &ep2_b[0],
                 2,
                 "ep2b-1@p101b.test",
                 &[],
-                &mut articles
             ),
-            chunked_file_frag(
+            (
                 "show.s01e02.part2.rar",
-                now - 120,
                 &ep2_b[1],
                 2,
                 "ep2b-2@p101b.test",
                 &[],
-                &mut articles
             ),
-        ),
+        ],
+        &mut articles,
     );
 
     let h = SupplementalHarness::run_initial_failure(articles, "p101b.nzb", &orig_xml).await;
@@ -967,8 +593,6 @@ async fn supplemental_retry_multi_episode_pack_preserves_untouched_episode1_and_
 async fn supplemental_retry_replaces_republished_episode_despite_shared_nfo_and_episode1_msgids() {
     // Codex Round 5 P1-02: Pack shares `show.s01e01.rar` AND `release.nfo` Message-IDs while
     // `show.s01e02` is republished (Version B -> Version C with 1-byte diff + real PAR2 sets).
-    // Test both high recovery (stale PAR2 would revert C -> B) and low recovery (stale PAR2
-    // would fail repair). Both must preserve Episode 1/NFO and publish Version C byte-exact!
     for (label, old_rec_slices) in [
         ("high_recovery_revert_trap", 4u32),
         ("low_recovery_fail_trap", 1u32),
@@ -1014,76 +638,72 @@ async fn supplemental_retry_replaces_republished_episode_despite_shared_nfo_and_
 
         let mut articles = HashMap::new();
         let now = Timestamp::now().as_second();
-        let shared_ep1_frag = chunked_file_frag(
-            "show.s01e01.rar",
-            now - 600,
-            &ep1_vols[0],
-            2,
-            "shared-ep1@p102.test",
-            &[],
-            &mut articles,
-        );
-        let shared_nfo_frag = single_file_frag(
-            "release.nfo",
-            now - 600,
-            b"shared pack nfo\n",
-            "shared-nfo-1@p102.test",
-            &mut articles,
+        let shared_prefix = format!(
+            "{}{}",
+            chunked_file_frag(
+                "show.s01e01.rar",
+                now - 600,
+                &ep1_vols[0],
+                2,
+                "shared-ep1@p102.test",
+                &[],
+                &mut articles
+            ),
+            single_file_frag(
+                "release.nfo",
+                now - 600,
+                b"shared pack nfo\n",
+                "shared-nfo-1@p102.test",
+                &mut articles
+            ),
         );
         let (par2_b_frags, _) =
             par2_set_frags(&par2_b, now - 600, "b-par@p102.test", &mut articles);
         let (par2_c_frags, _) =
             par2_set_frags(&par2_c, now - 120, "c-par@p102.test", &mut articles);
 
-        let orig_xml = wrap_nzb(
-            None,
-            &format!(
-                "{shared_ep1_frag}{shared_nfo_frag}{}{}{par2_b_frags}",
-                chunked_file_frag(
+        let orig_ep2 = chunked_files_body(
+            now - 600,
+            &[
+                (
                     "show.s01e02.part1.rar",
-                    now - 600,
                     &ep2_b[0],
                     2,
                     "b-ep2-1@p102.test",
                     &[],
-                    &mut articles
                 ),
-                chunked_file_frag(
+                (
                     "show.s01e02.part2.rar",
-                    now - 600,
                     &ep2_b[1],
                     2,
                     "b-ep2-2@p102.test",
                     &[0, 1],
-                    &mut articles
                 ),
-            ),
+            ],
+            &mut articles,
         );
-        // Revised pack keeps SAME shared Episode 1 & NFO Message-IDs, replaces Episode 2 + PAR2.
-        let sup_xml = wrap_nzb(
-            None,
-            &format!(
-                "{shared_ep1_frag}{shared_nfo_frag}{}{}{par2_c_frags}",
-                chunked_file_frag(
+        let sup_ep2 = chunked_files_body(
+            now - 120,
+            &[
+                (
                     "show.s01e02.part1.rar",
-                    now - 120,
                     &ep2_c[0],
                     2,
                     "c-ep2-1@p102.test",
                     &[],
-                    &mut articles
                 ),
-                chunked_file_frag(
+                (
                     "show.s01e02.part2.rar",
-                    now - 120,
                     &ep2_c[1],
                     2,
                     "c-ep2-2@p102.test",
                     &[],
-                    &mut articles
                 ),
-            ),
+            ],
+            &mut articles,
         );
+        let orig_xml = wrap_nzb(None, &format!("{shared_prefix}{orig_ep2}{par2_b_frags}"));
+        let sup_xml = wrap_nzb(None, &format!("{shared_prefix}{sup_ep2}{par2_c_frags}"));
 
         let h = SupplementalHarness::run_initial_failure(
             articles,
@@ -1116,8 +736,6 @@ async fn supplemental_retry_replaces_republished_episode_despite_shared_nfo_and_
 async fn supplemental_retry_replacement_updates_auto_password_and_saved_job_nzb() {
     // Codex Round 5 P2-01: Two real AES-encrypted RAR4 releases with DIFFERENT
     // `<meta type="password">` (`oldpass` vs `newpass`), user retries with `new_password = None`.
-    // Retry must update DB `jobs.password` to `newpass`, update `work_dir/__nzbrush_job.nzb`,
-    // and decrypt/publish Release B byte-exact.
     let tmp = tempfile::tempdir().unwrap();
     let payload_a = synth_bytes(4096, 13, 7);
     let payload_b = synth_bytes(4096, 37, 83);
@@ -1141,53 +759,23 @@ async fn supplemental_retry_replacement_updates_auto_password_and_saved_job_nzb(
 
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-    let orig_xml = wrap_nzb(
+    let orig_xml = chunked_files_nzb(
         Some("oldpass"),
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 600,
-                &a_vols[0],
-                2,
-                "old-p1@p201pw.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 600,
-                &a_vols[1],
-                2,
-                "old-p2@p201pw.test",
-                &[1],
-                &mut articles
-            ),
-        ),
+        now - 600,
+        &[
+            ("pack.part01.rar", &a_vols[0], 2, "old-p1@p201pw.test", &[]),
+            ("pack.part02.rar", &a_vols[1], 2, "old-p2@p201pw.test", &[1]),
+        ],
+        &mut articles,
     );
-    let sup_xml = wrap_nzb(
+    let sup_xml = chunked_files_nzb(
         Some("newpass"),
-        &format!(
-            "{}{}",
-            chunked_file_frag(
-                "pack.part01.rar",
-                now - 120,
-                &b_vols[0],
-                2,
-                "new-p1@p201pw.test",
-                &[],
-                &mut articles
-            ),
-            chunked_file_frag(
-                "pack.part02.rar",
-                now - 120,
-                &b_vols[1],
-                2,
-                "new-p2@p201pw.test",
-                &[],
-                &mut articles
-            ),
-        ),
+        now - 120,
+        &[
+            ("pack.part01.rar", &b_vols[0], 2, "new-p1@p201pw.test", &[]),
+            ("pack.part02.rar", &b_vols[1], 2, "new-p2@p201pw.test", &[]),
+        ],
+        &mut articles,
     );
 
     let h = SupplementalHarness::run_initial_failure(articles, "p201_enc.nzb", &orig_xml).await;

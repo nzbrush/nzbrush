@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::tests::BuiltNzbFixture;
 use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::rar_recovery::append_rar5_recovery_record;
@@ -53,14 +54,6 @@ fn build_rar4_movie_par2_fixture(
     }
 }
 
-fn make_par2_engine(srv: &MockNntpTestServer, serial: bool) -> TestEngine {
-    if serial {
-        TestEngine::with_serial_nntp(srv)
-    } else {
-        TestEngine::with_nntp(srv)
-    }
-}
-
 fn make_par2_engine_with(
     srv: &MockNntpTestServer,
     serial: bool,
@@ -75,6 +68,52 @@ fn make_par2_engine_with(
     builder.configure(configure).build()
 }
 
+async fn run_par2_delete_fixture(
+    nzb_name: &str,
+    job_name: &str,
+    serial: bool,
+    configure: impl FnOnce(&mut Config),
+    fixture: BuiltNzbFixture,
+) -> (TestEngine, MockNntpTestServer, String, Vec<Vec<String>>) {
+    let (nzb_xml, bodies, file_mids) = fixture.into_parts();
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = make_par2_engine_with(&srv, serial, configure);
+    let nzo_id = engine
+        .add_simple_and_run_idle(nzb_name, &nzb_xml, job_name, PostProcessLevel::Delete)
+        .await;
+    (engine, srv, nzo_id, file_mids)
+}
+
+fn assert_not_on_servers_failure(engine: &TestEngine, nzo_id: &str) {
+    let failed = engine.assert_failed(nzo_id);
+    assert_eq!(
+        failed.fail_message,
+        "Download failed - Not on your server(s)"
+    );
+    let hist = engine.assert_history_failed(nzo_id);
+    assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+}
+
+fn assert_movie_published_and_clean(
+    engine: &TestEngine,
+    nzo_id: &str,
+    expected_payload: &[u8],
+    absent_files: &[&str],
+) {
+    let (_done, final_dir) = engine.assert_published(nzo_id);
+    assert_eq!(
+        std::fs::read(final_dir.join("movie.mkv")).unwrap(),
+        expected_payload
+    );
+    for &absent in absent_files {
+        assert!(
+            !final_dir.join(absent).exists(),
+            "unexpected leftover file {absent} in {}",
+            final_dir.display()
+        );
+    }
+}
+
 async fn assert_rar5_rr_repairs_missing_seg0_without_par2(
     tag: &str,
     arc_name: &str,
@@ -85,21 +124,16 @@ async fn assert_rar5_rr_repairs_missing_seg0_without_par2(
     expected_payload: &[u8],
 ) {
     assert!(arc_bytes.chunks(seg_size).len() >= 10);
-    let (nzb_xml, bodies) = NzbFixtureBuilder::new(tag)
-        .add_file(NzbFileSpec::new(arc_name, arc_bytes, seg_size).drop_articles(&[0]))
-        .build()
-        .into_xml_and_bodies();
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_serial_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            &format!("{tag}.nzb"),
-            &nzb_xml,
-            job_name,
-            PostProcessLevel::Delete,
-        )
-        .await;
+    let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+        &format!("{tag}.nzb"),
+        job_name,
+        true,
+        |_| {},
+        NzbFixtureBuilder::new(tag)
+            .add_file(NzbFileSpec::new(arc_name, arc_bytes, seg_size).drop_articles(&[0]))
+            .build(),
+    )
+    .await;
     engine.assert_completed(&nzo_id);
     let hist = engine.assert_history_completed(&nzo_id);
     let out_path = PathBuf::from(&hist.storage);
@@ -178,8 +212,7 @@ fn test_obfuscated_recovery_candidate_and_slice_detection_helpers() {
 
     let tmp = tempfile::tempdir().unwrap();
     let data_path = tmp.path().join("sample.bin");
-    let data = deterministic_payload(0x51C0_0001, 16 * 1024);
-    std::fs::write(&data_path, &data).unwrap();
+    std::fs::write(&data_path, deterministic_payload(0x51C0_0001, 16 * 1024)).unwrap();
     let par2_paths = create_par2_set(
         std::slice::from_ref(&data_path),
         tmp.path(),
@@ -190,88 +223,58 @@ fn test_obfuscated_recovery_candidate_and_slice_detection_helpers() {
     .unwrap();
     assert_eq!(par2_paths.len(), 2);
 
-    let obf_rec_par2 = tmp.path().join("d4f82b19.par2");
-    std::fs::copy(&par2_paths[1], &obf_rec_par2).unwrap();
-    let obf_rec_noext = tmp.path().join("9a8b7c6d");
-    std::fs::copy(&par2_paths[1], &obf_rec_noext).unwrap();
-    let obf_idx_noext = tmp.path().join("e5f60718");
-    std::fs::copy(&par2_paths[0], &obf_idx_noext).unwrap();
-    let non_par2_noext = tmp.path().join("a1b2c3d4");
-    std::fs::copy(&data_path, &non_par2_noext).unwrap();
-
+    let copies = [
+        (&par2_paths[1], "d4f82b19.par2", true),
+        (&par2_paths[1], "9a8b7c6d", true),
+        (&par2_paths[0], "e5f60718", false),
+        (&data_path, "a1b2c3d4", false),
+    ];
     assert!(!file_has_par2_recovery_slices(&par2_paths[0]));
     assert!(file_has_par2_recovery_slices(&par2_paths[1]));
-    assert!(file_has_par2_recovery_slices(&obf_rec_par2));
-    assert!(file_has_par2_recovery_slices(&obf_rec_noext));
-    assert!(!file_has_par2_recovery_slices(&obf_idx_noext));
     assert!(!file_has_par2_recovery_slices(&data_path));
-    assert!(!file_has_par2_recovery_slices(&non_par2_noext));
+    for (src, name, expected) in copies {
+        let dst = tmp.path().join(name);
+        std::fs::copy(src, &dst).unwrap();
+        assert_eq!(file_has_par2_recovery_slices(&dst), expected);
+    }
 }
 
 #[tokio::test]
 async fn test_obfuscated_par2_recovery_volume_name_repairs_missing_article() {
     let fx = build_rar4_movie_par2_fixture(0x0BF1_0001, "release", "release", "movie.mkv", 6);
-    let par2_rec = fx.par2_rec.as_ref().unwrap();
-
-    // Obfuscated `.par2` recovery volume name (NO `.vol` suffix) + obfuscated RAR volume names.
-    let (nzb_xml, bodies) = NzbFixtureBuilder::new("obf_par2_ext")
-        .file("a7c391e0.par2", &fx.par2_idx, 16 * 1024)
-        .file("d4f82b19.par2", par2_rec, 16 * 1024)
-        .add_file(NzbFileSpec::new("7b2e4a91.part1.rar", &fx.vol1, 8192).drop_articles(&[1]))
-        .file("91c4e022.part2.rar", &fx.vol2, 8192)
-        .build()
-        .into_xml_and_bodies();
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "obf_par2_ext.nzb",
-            &nzb_xml,
-            "ObfPar2ExtRelease",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (_done, final_dir) = engine.assert_published(&nzo_id);
-    assert_eq!(
-        std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-        fx.payload
-    );
+    let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+        "obf_par2_ext.nzb",
+        "ObfPar2ExtRelease",
+        false,
+        |_| {},
+        NzbFixtureBuilder::new("obf_par2_ext")
+            .file("a7c391e0.par2", &fx.par2_idx, 16 * 1024)
+            .file("d4f82b19.par2", fx.par2_rec.as_ref().unwrap(), 16 * 1024)
+            .add_file(NzbFileSpec::new("7b2e4a91.part1.rar", &fx.vol1, 8192).drop_articles(&[1]))
+            .file("91c4e022.part2.rar", &fx.vol2, 8192)
+            .build(),
+    )
+    .await;
+    assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &[]);
 }
 
 #[tokio::test]
 async fn test_fully_obfuscated_extensionless_par2_repairs_missing_article() {
     let fx = build_rar4_movie_par2_fixture(0x0BF2_0002, "release", "release", "movie.mkv", 6);
-    let par2_rec = fx.par2_rec.as_ref().unwrap();
-
-    // Worst-case order: damaged extensionless archive volume FIRST, PAR2 recovery volume LAST,
-    // with NO `.par2` and NO `.rar` extension anywhere in the NZB.
-    let (nzb_xml, bodies) = NzbFixtureBuilder::new("obf_noext")
-        .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(&[1]))
-        .file("b2c3d4e5", &fx.vol2, 8192)
-        .file("e5f60718", &fx.par2_idx, 16 * 1024)
-        .file("9a8b7c6d", par2_rec, 16 * 1024)
-        .build()
-        .into_xml_and_bodies();
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    // Serial mode guarantees `a1b2c3d4` finishes with its missing segment BEFORE any PAR2 file starts.
-    let engine = TestEngine::with_serial_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "obf_noext.nzb",
-            &nzb_xml,
-            "FullyObfExtensionlessRelease",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (_done, final_dir) = engine.assert_published(&nzo_id);
-    assert_eq!(
-        std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-        fx.payload
-    );
+    let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+        "obf_noext.nzb",
+        "FullyObfExtensionlessRelease",
+        true,
+        |_| {},
+        NzbFixtureBuilder::new("obf_noext")
+            .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(&[1]))
+            .file("b2c3d4e5", &fx.vol2, 8192)
+            .file("e5f60718", &fx.par2_idx, 16 * 1024)
+            .file("9a8b7c6d", fx.par2_rec.as_ref().unwrap(), 16 * 1024)
+            .build(),
+    )
+    .await;
+    assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &[]);
 }
 
 #[tokio::test]
@@ -279,29 +282,23 @@ async fn test_multiset_obfuscated_par2_recovery_volumes_repair_missing_article()
     let fx_a = build_rar4_movie_par2_fixture(0x0BF3_000A, "set_a", "set_a", "alpha.mkv", 6);
     let fx_b = build_rar4_movie_par2_fixture(0x0BF3_000B, "set_b", "set_b", "beta.mkv", 6);
 
-    // Two independent obfuscated PAR2 sets (none with `.vol` suffix) + 1 missing article on set A.
-    let (nzb_xml, bodies) = NzbFixtureBuilder::new("obf_multiset")
-        .file("aa11bb22.par2", &fx_a.par2_idx, 16 * 1024)
-        .file("cc33dd44.par2", fx_a.par2_rec.as_ref().unwrap(), 16 * 1024)
-        .file("ee55ff66.par2", &fx_b.par2_idx, 16 * 1024)
-        .file("1122aabb.par2", fx_b.par2_rec.as_ref().unwrap(), 16 * 1024)
-        .add_file(NzbFileSpec::new("90ab12cd.part1.rar", &fx_a.vol1, 8192).drop_articles(&[1]))
-        .file("90ab12cd.part2.rar", &fx_a.vol2, 8192)
-        .file("fe34dc56.part1.rar", &fx_b.vol1, 8192)
-        .file("fe34dc56.part2.rar", &fx_b.vol2, 8192)
-        .build()
-        .into_xml_and_bodies();
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "obf_multiset.nzb",
-            &nzb_xml,
-            "MultiSetObfPar2Release",
-            PostProcessLevel::Delete,
-        )
-        .await;
+    let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+        "obf_multiset.nzb",
+        "MultiSetObfPar2Release",
+        false,
+        |_| {},
+        NzbFixtureBuilder::new("obf_multiset")
+            .file("aa11bb22.par2", &fx_a.par2_idx, 16 * 1024)
+            .file("cc33dd44.par2", fx_a.par2_rec.as_ref().unwrap(), 16 * 1024)
+            .file("ee55ff66.par2", &fx_b.par2_idx, 16 * 1024)
+            .file("1122aabb.par2", fx_b.par2_rec.as_ref().unwrap(), 16 * 1024)
+            .add_file(NzbFileSpec::new("90ab12cd.part1.rar", &fx_a.vol1, 8192).drop_articles(&[1]))
+            .file("90ab12cd.part2.rar", &fx_a.vol2, 8192)
+            .file("fe34dc56.part1.rar", &fx_b.vol1, 8192)
+            .file("fe34dc56.part2.rar", &fx_b.vol2, 8192)
+            .build(),
+    )
+    .await;
 
     let (_done, final_dir) = engine.assert_published(&nzo_id);
     assert_eq!(
@@ -317,34 +314,19 @@ async fn test_multiset_obfuscated_par2_recovery_volumes_repair_missing_article()
 #[tokio::test]
 async fn test_non_obfuscated_index_only_par2_still_fails_fast_on_missing_article() {
     let fx = build_rar4_movie_par2_fixture(0x0BF4_0004, "set", "movie", "movie.mkv", 0);
-
-    let (nzb_xml, bodies, file_mids) = NzbFixtureBuilder::new("ctrl_index_only")
-        .file("set.par2", &fx.par2_idx, 16 * 1024)
-        .add_file(NzbFileSpec::new("movie.part1.rar", &fx.vol1, 8192).drop_articles(&[1]))
-        .file("movie.part2.rar", &fx.vol2, 8192)
-        .build()
-        .into_parts();
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    // Serial mode ensures `set.par2` completes first (confirmed 0 recovery slices), then
-    // `movie.part1.rar` fails fast before any segment of `movie.part2.rar` is ever requested.
-    let engine = TestEngine::with_serial_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "ctrl_index_only.nzb",
-            &nzb_xml,
-            "IndexOnlyNoRecovery",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let failed = engine.assert_failed(&nzo_id);
-    assert_eq!(
-        failed.fail_message,
-        "Download failed - Not on your server(s)"
-    );
-    let hist = engine.assert_history_failed(&nzo_id);
-    assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+    let (engine, srv, nzo_id, file_mids) = run_par2_delete_fixture(
+        "ctrl_index_only.nzb",
+        "IndexOnlyNoRecovery",
+        true,
+        |_| {},
+        NzbFixtureBuilder::new("ctrl_index_only")
+            .file("set.par2", &fx.par2_idx, 16 * 1024)
+            .add_file(NzbFileSpec::new("movie.part1.rar", &fx.vol1, 8192).drop_articles(&[1]))
+            .file("movie.part2.rar", &fx.vol2, 8192)
+            .build(),
+    )
+    .await;
+    assert_not_on_servers_failure(&engine, &nzo_id);
 
     let reqs = srv.requested_mids();
     for mid in &file_mids[2] {
@@ -360,11 +342,9 @@ async fn test_rar5_embedded_rr_repairs_missing_article_without_par2() {
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
-
     let payload = deterministic_payload(0x5252_0005, 64 * 1024);
 
-    // Subcase A (always-on, no external CLI): RAR5 archive with embedded RR and ZERO PAR2 files,
-    // missing segment 0 (wiping the RAR5 signature).
+    // Subcase A (always-on, no external CLI): RAR5 archive with embedded RR and ZERO PAR2 files.
     let vols = create_rar5_volumes(
         &[("payload.bin", payload.as_slice())],
         &src_dir,
@@ -387,8 +367,7 @@ async fn test_rar5_embedded_rr_repairs_missing_article_without_par2() {
     )
     .await;
 
-    // Subcase B (when official `rar` CLI is installed): real `rar -ma5 -m3 -rr15%` `{RB}` archive
-    // with ZERO PAR2 files and missing segment 0 (wiping RAR5 signature).
+    // Subcase B (when official `rar` CLI is installed): real `rar -ma5 -m3 -rr15%` `{RB}` archive.
     let rar_bin = ["/opt/homebrew/bin/rar", "/usr/local/bin/rar", "rar"]
         .into_iter()
         .find(|cand| {
@@ -431,80 +410,48 @@ async fn test_rar5_embedded_rr_repairs_missing_article_without_par2() {
 async fn test_extensionless_par2_missing_seg0_with_intact_data_completes() {
     let fx = build_rar4_movie_par2_fixture(0x0BF6_0001, "release", "release", "movie.mkv", 8);
     let par2_rec = fx.par2_rec.as_ref().unwrap();
-    assert!(
-        par2_rec.chunks(8192).len() >= 3,
-        "recovery volume must span multiple segments"
-    );
+    assert!(par2_rec.chunks(8192).len() >= 3);
 
-    // Variant A: extensionless PAR2 recovery volume missing segment 0 while data is 100% intact,
-    // across serial/parallel and direct_write on/off modes.
+    // Variant A: extensionless PAR2 recovery volume missing segment 0 while data is 100% intact.
     for (label, serial, direct_write) in [
         ("serial_dw_on", true, true),
         ("parallel_dw_on", false, true),
         ("serial_dw_off", true, false),
     ] {
-        let (nzb_xml, bodies) =
+        let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+            &format!("intact_{label}.nzb"),
+            &format!("ExtlessPar2Seg0Intact_{label}"),
+            serial,
+            |cfg| cfg.direct_write = direct_write,
             NzbFixtureBuilder::new(&format!("extless_par2_seg0_intact_{label}"))
                 .file("a1b2c3d4", &fx.vol1, 8192)
                 .file("b2c3d4e5", &fx.vol2, 8192)
                 .file("e5f60718", &fx.par2_idx, 16 * 1024)
                 .add_file(NzbFileSpec::new("m5n6b7v8", par2_rec, 8192).drop_articles(&[0]))
-                .build()
-                .into_xml_and_bodies();
-
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = make_par2_engine_with(&srv, serial, |cfg| {
-            cfg.direct_write = direct_write;
-        });
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                &format!("intact_{label}.nzb"),
-                &nzb_xml,
-                &format!("ExtlessPar2Seg0Intact_{label}"),
-                PostProcessLevel::Delete,
-            )
-            .await;
-
-        let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_eq!(
-            std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-            fx.payload
-        );
-        assert!(
-            !final_dir.join("m5n6b7v8").exists(),
-            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
-        );
+                .build(),
+        )
+        .await;
+        assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &["m5n6b7v8"]);
     }
 
-    // Variant B: index-only extensionless PAR2 (ZERO recovery slices anywhere in the job!)
-    // missing segment 0 while all data volumes are 100% intact.
+    // Variant B: index-only extensionless PAR2 missing segment 0 while data volumes are intact.
     let mut doubled_idx = fx.par2_idx.clone();
     doubled_idx.extend_from_slice(&fx.par2_idx);
     let idx_seg_sz = fx.par2_idx.len();
-    let (nzb_xml, bodies, file_mids) = NzbFixtureBuilder::new("extless_par2_idxonly_seg0_intact")
-        .file("a1b2c3d4", &fx.vol1, 8192)
-        .file("b2c3d4e5", &fx.vol2, 8192)
-        .add_file(NzbFileSpec::new("m5n6b7v8", &doubled_idx, idx_seg_sz).drop_articles(&[0]))
-        .build()
-        .into_parts();
+    let (engine, _srv, nzo_id, file_mids) = run_par2_delete_fixture(
+        "idxonly_seg0_intact.nzb",
+        "ExtlessIndexOnlyPar2Seg0Intact",
+        true,
+        |_| {},
+        NzbFixtureBuilder::new("extless_par2_idxonly_seg0_intact")
+            .file("a1b2c3d4", &fx.vol1, 8192)
+            .file("b2c3d4e5", &fx.vol2, 8192)
+            .add_file(NzbFileSpec::new("m5n6b7v8", &doubled_idx, idx_seg_sz).drop_articles(&[0]))
+            .build(),
+    )
+    .await;
     assert_eq!(file_mids[2].len(), 2);
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_serial_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "idxonly_seg0_intact.nzb",
-            &nzb_xml,
-            "ExtlessIndexOnlyPar2Seg0Intact",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (_done, final_dir) = engine.assert_published(&nzo_id);
-    assert_eq!(
-        std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-        fx.payload
-    );
+    assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &[]);
 }
 
 #[tokio::test]
@@ -605,16 +552,7 @@ async fn test_extensionless_par2_missing_seg0_repairs_damaged_data_all_orderings
                 PostProcessLevel::Delete,
             )
             .await;
-
-        let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_eq!(
-            std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-            fx.payload
-        );
-        assert!(
-            !final_dir.join("m5n6b7v8").exists(),
-            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
-        );
+        assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &["m5n6b7v8"]);
     }
 }
 
@@ -623,31 +561,19 @@ async fn test_extensionless_non_par2_missing_seg0_with_index_only_par2_still_fai
     let fx = build_rar4_movie_par2_fixture(0x0BF6_0003, "release", "release", "movie.mkv", 0);
 
     for (label, serial) in [("serial", true), ("parallel", false)] {
-        let (nzb_xml, bodies) = NzbFixtureBuilder::new(&format!("ctrl_extless_data_seg0_{label}"))
-            .file("set.par2", &fx.par2_idx, 16 * 1024)
-            .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(&[0]))
-            .file("b2c3d4e5", &fx.vol2, 8192)
-            .build()
-            .into_xml_and_bodies();
-
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = make_par2_engine(&srv, serial);
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                &format!("ctrl_extless_seg0_{label}.nzb"),
-                &nzb_xml,
-                &format!("CtrlExtlessNonPar2Seg0_{label}"),
-                PostProcessLevel::Delete,
-            )
-            .await;
-
-        let failed = engine.assert_failed(&nzo_id);
-        assert_eq!(
-            failed.fail_message,
-            "Download failed - Not on your server(s)"
-        );
-        let hist = engine.assert_history_failed(&nzo_id);
-        assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
+        let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+            &format!("ctrl_extless_seg0_{label}.nzb"),
+            &format!("CtrlExtlessNonPar2Seg0_{label}"),
+            serial,
+            |_| {},
+            NzbFixtureBuilder::new(&format!("ctrl_extless_data_seg0_{label}"))
+                .file("set.par2", &fx.par2_idx, 16 * 1024)
+                .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(&[0]))
+                .file("b2c3d4e5", &fx.vol2, 8192)
+                .build(),
+        )
+        .await;
+        assert_not_on_servers_failure(&engine, &nzo_id);
     }
 }
 
@@ -661,17 +587,9 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
     assert!(fx.vol1.chunks(8192).len() >= 3);
     let rec_last_seg = rec_segs - 1;
 
-    // Part 1: Direct runs across intact data (`datadrop=0`) and damaged data (`datadrop=1`),
-    // serial & parallel, and `direct_write` on/off.
-    for (label, datadrop, serial, direct_write) in [
-        ("du0_dd0_serial_dw_on", false, true, true),
-        ("du0_dd0_parallel_dw_on", false, false, true),
-        ("du0_dd0_serial_dw_off", false, true, false),
-        ("du0_dd1_serial_dw_on", true, true, true),
-        ("du0_dd1_parallel_dw_on", true, false, true),
-    ] {
+    let build_s0last_fixture = |label: &str, datadrop: bool| {
         let data_drops: &[usize] = if datadrop { &[1] } else { &[] };
-        let (nzb_xml, bodies) = NzbFixtureBuilder::new(&format!("extless_par2_s0last_{label}"))
+        NzbFixtureBuilder::new(&format!("extless_par2_s0last_{label}"))
             .add_file(
                 NzbFileSpec::new("m5n6b7v8", par2_rec, 8192).drop_articles(&[0, rec_last_seg]),
             )
@@ -679,53 +597,38 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
             .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(data_drops))
             .file("b2c3d4e5", &fx.vol2, 8192)
             .build()
-            .into_xml_and_bodies();
+    };
 
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = make_par2_engine_with(&srv, serial, |cfg| {
-            cfg.direct_write = direct_write;
-            cfg.direct_unpack = false;
-        });
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                &format!("s0last_{label}.nzb"),
-                &nzb_xml,
-                &format!("ExtlessPar2S0Last_{label}"),
-                PostProcessLevel::Delete,
-            )
-            .await;
-
-        let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_eq!(
-            std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-            fx.payload
-        );
-        assert!(
-            !final_dir.join("m5n6b7v8").exists(),
-            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
-        );
+    // Part 1: Direct runs across intact & damaged data, serial & parallel, `direct_write` on/off.
+    for (label, datadrop, serial, direct_write) in [
+        ("du0_dd0_serial_dw_on", false, true, true),
+        ("du0_dd0_parallel_dw_on", false, false, true),
+        ("du0_dd0_serial_dw_off", false, true, false),
+        ("du0_dd1_serial_dw_on", true, true, true),
+        ("du0_dd1_parallel_dw_on", true, false, true),
+    ] {
+        let (engine, _srv, nzo_id, _) = run_par2_delete_fixture(
+            &format!("s0last_{label}.nzb"),
+            &format!("ExtlessPar2S0Last_{label}"),
+            serial,
+            |cfg| {
+                cfg.direct_write = direct_write;
+                cfg.direct_unpack = false;
+            },
+            build_s0last_fixture(label, datadrop),
+        )
+        .await;
+        assert_movie_published_and_clean(&engine, &nzo_id, &fx.payload, &["m5n6b7v8"]);
     }
 
-    // Part 2: Pause/Resume AND Pause/Restart with `direct_unpack = false` (`du=0`), both when
-    // gating mid-download of the seg0+last-damaged extensionless PAR2 (truncated on disk) AND when
-    // gating after that PAR2 volume has already been finalized on disk.
+    // Part 2: Pause/Resume AND Pause/Restart with `direct_unpack = false`.
     for (label, restart_engine, datadrop, gate_after_par2) in [
         ("pause_resume_dd0", false, false, false),
         ("pause_restart_dd0", true, false, false),
         ("pause_restart_dd1", true, true, false),
         ("pause_restart_after_par2_dd0", true, false, true),
     ] {
-        let data_drops: &[usize] = if datadrop { &[1] } else { &[] };
-        let (nzb_xml, bodies, file_mids) =
-            NzbFixtureBuilder::new(&format!("extless_par2_s0last_{label}"))
-                .add_file(
-                    NzbFileSpec::new("m5n6b7v8", par2_rec, 8192).drop_articles(&[0, rec_last_seg]),
-                )
-                .file("e5f60718", &fx.par2_idx, 16 * 1024)
-                .add_file(NzbFileSpec::new("a1b2c3d4", &fx.vol1, 8192).drop_articles(data_drops))
-                .file("b2c3d4e5", &fx.vol2, 8192)
-                .build()
-                .into_parts();
+        let (nzb_xml, bodies, file_mids) = build_s0last_fixture(label, datadrop).into_parts();
         let gate_mid = if gate_after_par2 {
             file_mids[3][1].clone()
         } else {
@@ -781,7 +684,7 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
             "{label}: job must settle into Paused"
         );
 
-        let final_dir = if restart_engine {
+        if restart_engine {
             eng.request_shutdown();
             eng.wait_for_active_flush(Duration::from_secs(5)).await;
             loops.abort_all();
@@ -790,8 +693,7 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
             let eng2 = make_eng();
             assert!(eng2.resume_job(&nzo_id).unwrap());
             eng2.run_until_idle().await.unwrap();
-            let (_done, final_dir) = eng2.assert_published(&nzo_id);
-            final_dir
+            assert_movie_published_and_clean(&eng2, &nzo_id, &fx.payload, &["m5n6b7v8"]);
         } else {
             assert!(eng.resume_job(&nzo_id).unwrap());
             let wait_done = Instant::now() + Duration::from_secs(15);
@@ -803,20 +705,10 @@ async fn test_extensionless_par2_missing_seg0_and_last_completes_and_repairs() {
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
-            let (_done, final_dir) = eng.assert_published(&nzo_id);
+            assert_movie_published_and_clean(&eng, &nzo_id, &fx.payload, &["m5n6b7v8"]);
             eng.request_shutdown();
             eng.wait_for_active_flush(Duration::from_secs(5)).await;
             loops.abort_all();
-            final_dir
-        };
-
-        assert_eq!(
-            std::fs::read(final_dir.join("movie.mkv")).unwrap(),
-            fx.payload
-        );
-        assert!(
-            !final_dir.join("m5n6b7v8").exists(),
-            "{label}: damaged extensionless PAR2 volume must be cleaned up under Delete PP"
-        );
+        }
     }
 }

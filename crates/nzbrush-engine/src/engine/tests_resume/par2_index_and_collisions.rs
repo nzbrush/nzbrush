@@ -64,40 +64,79 @@ fn build_single_file_par2_set(
     )
 }
 
-fn drop_all_file_mids(bodies: &mut HashMap<String, Vec<u8>>, mids: &[String]) {
-    for mid in mids {
-        assert!(bodies.remove(mid).is_some());
-    }
+struct MissingIdxPublishSpec<'a> {
+    tag: &'a str,
+    job_name: &'a str,
+    entries: &'a [(&'a str, &'a [u8])],
+    drop_segs: &'a [(usize, usize)],
+    drop_files: &'a [usize],
+    expected_outputs: &'a [(&'a str, &'a [u8])],
+    absent_outputs: &'a [&'a str],
+    unfetched_files: &'a [usize],
+    fetched_files: &'a [usize],
 }
 
-fn assert_complete_dir_empty(engine: &TestEngine, ctx: &str) {
-    let dir = engine.complete_dir();
-    assert!(
-        !dir.exists() || std::fs::read_dir(dir).unwrap().next().is_none(),
-        "{ctx}: nothing may be published to complete_dir"
-    );
-}
-
-fn build_fixed_seg_nzb(tag: &str, entries: &[(&str, &[u8])], seg_size: usize) -> BuiltYencNzb {
-    let mut builder = NzbFixtureBuilder::new(tag);
-    for &(fname, raw) in entries {
-        builder = builder.file(fname, raw, seg_size);
+async fn run_missing_index_publish_case(spec: MissingIdxPublishSpec<'_>) -> JobRecord {
+    let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(spec.tag, spec.entries, 4096);
+    for &(fidx, sidx) in spec.drop_segs {
+        assert!(bodies.remove(&file_mids[fidx][sidx]).is_some());
     }
-    builder.build().into_parts()
+    for &fidx in spec.drop_files {
+        drop_all_file_mids(&mut bodies, &file_mids[fidx]);
+    }
+
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = TestEngine::with_nntp(&srv);
+    let nzo_id = engine
+        .add_simple_and_run_idle(
+            &format!("{}.nzb", spec.tag),
+            &nzb_xml,
+            spec.job_name,
+            PostProcessLevel::Delete,
+        )
+        .await;
+
+    let (done, final_dir) = engine.assert_published(&nzo_id);
+    for &(fname, expected_bytes) in spec.expected_outputs {
+        assert_eq!(
+            std::fs::read(final_dir.join(fname)).unwrap(),
+            expected_bytes
+        );
+    }
+    for &absent in spec.absent_outputs {
+        assert!(!final_dir.join(absent).exists());
+    }
+    if !spec.unfetched_files.is_empty() || !spec.fetched_files.is_empty() {
+        let reqs = srv.requested_mids();
+        for &fidx in spec.unfetched_files {
+            for mid in &file_mids[fidx] {
+                assert!(
+                    !reqs.contains(mid),
+                    "{}: file[{fidx}] must NOT be spuriously fetched ({mid})",
+                    spec.tag
+                );
+            }
+        }
+        for &fidx in spec.fetched_files {
+            assert!(
+                file_mids[fidx].iter().all(|mid| reqs.contains(mid)),
+                "{}: file[{fidx}] must be fetched during bootstrap",
+                spec.tag
+            );
+        }
+    }
+    done
 }
 
 #[tokio::test]
 async fn test_missing_par2_index_multiset_named_bootstraps_deferred_vol_and_repairs() {
-    // Repro k1 / iso i8 / vhdx i8:
-    // Two independent named PAR2 sets (`x` and `y`). `x` is fully intact with `x.par2` and
-    // deferred `x.vol0+8.par2`. `y.bin` is missing 1 segment, `y.par2` is missing (430), and
-    // `y.vol0+8.par2` is deferred during download.
     let sx = build_single_file_par2_set(0x4B31_0001, 32 * 1024, "x.bin", "x", 4096, &[(0, 8)]);
     let sy = build_single_file_par2_set(0x4B31_0002, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
 
-    let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
-        "k1_multiset_missing_idx",
-        &[
+    let done = run_missing_index_publish_case(MissingIdxPublishSpec {
+        tag: "k1_multiset_missing_idx",
+        job_name: "K1MultisetMissingIdx",
+        entries: &[
             ("x.bin", &sx.data),
             ("x.par2", &sx.par2_idx),
             ("x.vol0+8.par2", &sx.par2_vols[0]),
@@ -105,44 +144,19 @@ async fn test_missing_par2_index_multiset_named_bootstraps_deferred_vol_and_repa
             ("y.par2", &sy.par2_idx),
             ("y.vol0+8.par2", &sy.par2_vols[0]),
         ],
-        4096,
-    );
-    assert!(bodies.remove(&file_mids[3][3]).is_some());
-    drop_all_file_mids(&mut bodies, &file_mids[4]);
+        drop_segs: &[(3, 3)],
+        drop_files: &[4],
+        expected_outputs: &[("x.bin", &sx.data), ("y.bin", &sy.data)],
+        absent_outputs: &["x.par2", "x.vol0+8.par2", "y.par2", "y.vol0+8.par2"],
+        unfetched_files: &[2],
+        fetched_files: &[5],
+    })
+    .await;
 
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "k1_multiset_missing_idx.nzb",
-            &nzb_xml,
-            "K1MultisetMissingIdx",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (done, final_dir) = engine.assert_published(&nzo_id);
     assert!(
         done.warnings.is_empty(),
         "unexpected warnings: {:?}",
         done.warnings
-    );
-    assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), sx.data);
-    assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), sy.data);
-    for par2_name in ["x.par2", "x.vol0+8.par2", "y.par2", "y.vol0+8.par2"] {
-        assert!(!final_dir.join(par2_name).exists());
-    }
-
-    let reqs = srv.requested_mids();
-    for mid in &file_mids[2] {
-        assert!(
-            !reqs.contains(mid),
-            "covered stem x must NOT spuriously fetch x.vol0+8.par2 ({mid})"
-        );
-    }
-    assert!(
-        file_mids[5].iter().all(|mid| reqs.contains(mid)),
-        "uncovered stem y must bootstrap y.vol0+8.par2"
     );
     let slog = serde_json::to_string(&done.stage_log).unwrap();
     assert!(
@@ -153,16 +167,13 @@ async fn test_missing_par2_index_multiset_named_bootstraps_deferred_vol_and_repa
 
 #[tokio::test]
 async fn test_missing_par2_index_multiset_obfuscated_repairs_without_false_gate_failure() {
-    // Repro k3:
-    // Two independent fully obfuscated extensionless PAR2 sets. `p5o6i7u8` (set y's index)
-    // is 100% missing (430), `k5f6g7h8` (`y.bin`) is missing 1 segment, and `v5c6x7z8`
-    // (`y.vol0+8.par2`) is intact.
     let sx = build_single_file_par2_set(0x4B33_0001, 32 * 1024, "x.bin", "x", 4096, &[(0, 8)]);
     let sy = build_single_file_par2_set(0x4B33_0002, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
 
-    let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
-        "k3_multiset_obf",
-        &[
+    run_missing_index_publish_case(MissingIdxPublishSpec {
+        tag: "k3_multiset_obf",
+        job_name: "K3MultisetObf",
+        entries: &[
             ("k1a2s3d4", &sx.data),
             ("k5f6g7h8", &sy.data),
             ("p1o2i3u4", &sx.par2_idx),
@@ -170,38 +181,18 @@ async fn test_missing_par2_index_multiset_obfuscated_repairs_without_false_gate_
             ("p5o6i7u8", &sy.par2_idx),
             ("v5c6x7z8", &sy.par2_vols[0]),
         ],
-        4096,
-    );
-    assert!(bodies.remove(&file_mids[1][3]).is_some());
-    drop_all_file_mids(&mut bodies, &file_mids[4]);
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "k3_multiset_obf.nzb",
-            &nzb_xml,
-            "K3MultisetObf",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (_done, final_dir) = engine.assert_published(&nzo_id);
-    assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), sx.data);
-    assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), sy.data);
-    for obf_par2 in ["p1o2i3u4", "v1c2x3z4", "p5o6i7u8", "v5c6x7z8"] {
-        assert!(
-            !final_dir.join(obf_par2).exists(),
-            "obfuscated PAR2 file {obf_par2} must be removed under Delete PP"
-        );
-    }
+        drop_segs: &[(1, 3)],
+        drop_files: &[4],
+        expected_outputs: &[("x.bin", &sx.data), ("y.bin", &sy.data)],
+        absent_outputs: &["p1o2i3u4", "v1c2x3z4", "p5o6i7u8", "v5c6x7z8"],
+        unfetched_files: &[],
+        fetched_files: &[],
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_uncovered_incomplete_file_not_covered_by_par2_fails_instead_of_publishing() {
-    // Repro k4:
-    // `x.bin` is covered by `x.par2` + `x.vol0+8.par2` while `y.bin` is NOT covered by any PAR2
-    // set and has missing segment(s). PostProc MUST fail instead of publishing `y.bin`.
     let sx = build_single_file_par2_set(0x4B34_0001, 32 * 1024, "x.bin", "x", 4096, &[(0, 8)]);
     let y_data = deterministic_payload(0x4B34_0002, 32 * 1024);
 
@@ -233,8 +224,7 @@ async fn test_uncovered_incomplete_file_not_covered_by_par2_fails_instead_of_pub
             )
             .await;
 
-        let failed = engine.assert_failed(&nzo_id);
-        assert!(!failed.published, "k4 ({tag}): must not publish");
+        let failed = assert_failed_empty_complete(&engine, &nzo_id, &format!("k4 ({tag})"));
         assert!(
             failed.fail_message.contains("y.bin")
                 && failed.fail_message.contains("not covered by PAR2"),
@@ -242,101 +232,62 @@ async fn test_uncovered_incomplete_file_not_covered_by_par2_fails_instead_of_pub
             failed.fail_message
         );
         engine.assert_history_failed(&nzo_id);
-        assert_complete_dir_empty(&engine, &format!("k4 ({tag})"));
     }
 }
 
 #[tokio::test]
 async fn test_missing_par2_index_single_set_bootstraps_smallest_vol_and_repairs() {
-    // Subcase A (k5): single PAR2 set where `y.par2` is missing, `y.vol0+8.par2` is deferred,
-    // and `y.bin` is missing 1 segment -> bootstraps `y.vol0+8.par2` and repairs `y.bin`.
-    {
-        let sy = build_single_file_par2_set(0x4B35_0001, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
-        let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
-            "k5_single_missing_idx",
-            &[
-                ("y.bin", &sy.data),
-                ("y.par2", &sy.par2_idx),
-                ("y.vol0+8.par2", &sy.par2_vols[0]),
-            ],
-            4096,
-        );
-        assert!(bodies.remove(&file_mids[0][3]).is_some());
-        drop_all_file_mids(&mut bodies, &file_mids[1]);
+    // Subcase A (k5): single PAR2 set where `y.par2` is missing and `y.vol0+8.par2` is deferred.
+    let sy_a = build_single_file_par2_set(0x4B35_0001, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
+    run_missing_index_publish_case(MissingIdxPublishSpec {
+        tag: "k5_single_missing_idx",
+        job_name: "K5SingleMissingIdx",
+        entries: &[
+            ("y.bin", &sy_a.data),
+            ("y.par2", &sy_a.par2_idx),
+            ("y.vol0+8.par2", &sy_a.par2_vols[0]),
+        ],
+        drop_segs: &[(0, 3)],
+        drop_files: &[1],
+        expected_outputs: &[("y.bin", &sy_a.data)],
+        absent_outputs: &["y.vol0+8.par2"],
+        unfetched_files: &[],
+        fetched_files: &[],
+    })
+    .await;
 
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = TestEngine::with_nntp(&srv);
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                "k5_single_missing_idx.nzb",
-                &nzb_xml,
-                "K5SingleMissingIdx",
-                PostProcessLevel::Delete,
-            )
-            .await;
-
-        let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), sy.data);
-        assert!(!final_dir.join("y.vol0+8.par2").exists());
-    }
-
-    // Subcase B (k9 multi-vol smallest-first fallback): `y.par2` is missing, smallest
-    // `y.vol00+01.par2` is ALSO missing (430), `y.vol01+02.par2` is intact, and larger
-    // `y.vol03+08.par2` is intact. Bootstrap must stop BEFORE touching `y.vol03+08.par2`.
-    {
-        let sy = build_single_file_par2_set(
-            0x4B39_0001,
-            32 * 1024,
-            "y.bin",
-            "y",
-            4096,
-            &[(0, 1), (1, 2), (3, 8)],
-        );
-        let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
-            "k9_multivol_fallback",
-            &[
-                ("y.bin", &sy.data),
-                ("y.par2", &sy.par2_idx),
-                ("y.vol00+01.par2", &sy.par2_vols[0]),
-                ("y.vol01+02.par2", &sy.par2_vols[1]),
-                ("y.vol03+08.par2", &sy.par2_vols[2]),
-            ],
-            4096,
-        );
-        assert!(bodies.remove(&file_mids[0][3]).is_some());
-        drop_all_file_mids(&mut bodies, &file_mids[1]);
-        drop_all_file_mids(&mut bodies, &file_mids[2]);
-
-        let srv = MockNntpTestServer::spawn(bodies).await;
-        let engine = TestEngine::with_nntp(&srv);
-        let nzo_id = engine
-            .add_simple_and_run_idle(
-                "k9_multivol_fallback.nzb",
-                &nzb_xml,
-                "K9MultiVolFallback",
-                PostProcessLevel::Delete,
-            )
-            .await;
-
-        let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), sy.data);
-        assert!(!final_dir.join("y.vol01+02.par2").exists());
-
-        let reqs = srv.requested_mids();
-        for mid in &file_mids[4] {
-            assert!(
-                !reqs.contains(mid),
-                "bootstrap must stop once vol01+02 yields a valid index and never fetch vol03+08 ({mid})"
-            );
-        }
-    }
+    // Subcase B (k9 multi-vol smallest-first fallback): `y.par2` and `y.vol00+01.par2` missing,
+    // `y.vol01+02.par2` intact -> bootstrap stops BEFORE touching `y.vol03+08.par2`.
+    let sy_b = build_single_file_par2_set(
+        0x4B39_0001,
+        32 * 1024,
+        "y.bin",
+        "y",
+        4096,
+        &[(0, 1), (1, 2), (3, 8)],
+    );
+    run_missing_index_publish_case(MissingIdxPublishSpec {
+        tag: "k9_multivol_fallback",
+        job_name: "K9MultiVolFallback",
+        entries: &[
+            ("y.bin", &sy_b.data),
+            ("y.par2", &sy_b.par2_idx),
+            ("y.vol00+01.par2", &sy_b.par2_vols[0]),
+            ("y.vol01+02.par2", &sy_b.par2_vols[1]),
+            ("y.vol03+08.par2", &sy_b.par2_vols[2]),
+        ],
+        drop_segs: &[(0, 3)],
+        drop_files: &[1, 2],
+        expected_outputs: &[("y.bin", &sy_b.data)],
+        absent_outputs: &["y.vol01+02.par2"],
+        unfetched_files: &[4],
+        fetched_files: &[],
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_missing_par2_index_and_missing_deferred_vol_fails_cleanly() {
-    // Repro k5_vol_also_missing:
-    // `y.par2` is missing AND `y.vol0+8.par2` is ALSO missing (all 430), while `y.bin` is
-    // missing 1 segment.
     let sy = build_single_file_par2_set(0x4B35_F001, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
     let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
         "k5_vol_also_missing",
@@ -362,8 +313,7 @@ async fn test_missing_par2_index_and_missing_deferred_vol_fails_cleanly() {
         )
         .await;
 
-    let failed = engine.assert_failed(&nzo_id);
-    assert!(!failed.published);
+    let failed = assert_failed_empty_complete(&engine, &nzo_id, "k5_vol_also_missing");
     assert!(
         failed.fail_message.contains("y.bin")
             && failed.fail_message.contains("not covered by PAR2"),
@@ -375,41 +325,27 @@ async fn test_missing_par2_index_and_missing_deferred_vol_fails_cleanly() {
         slog.contains("PAR2 missing-index bootstrap") && slog.contains("1 failed volume(s)"),
         "stage log must record failed bootstrap attempt: {slog}"
     );
-    assert_complete_dir_empty(&engine, "k5_vol_also_missing");
 }
 
 #[tokio::test]
 async fn test_missing_par2_index_with_intact_data_bootstraps_verifies_and_completes() {
-    // Repro k8:
-    // Single PAR2 set where `y.par2` is missing (430), `y.bin` is 100% intact, and
-    // `y.vol0+8.par2` is deferred.
     let sy = build_single_file_par2_set(0x4B38_0001, 32 * 1024, "y.bin", "y", 4096, &[(0, 8)]);
-    let (nzb_xml, mut bodies, file_mids) = build_fixed_seg_nzb(
-        "k8_missing_idx_intact",
-        &[
+    run_missing_index_publish_case(MissingIdxPublishSpec {
+        tag: "k8_missing_idx_intact",
+        job_name: "K8MissingIdxIntact",
+        entries: &[
             ("y.bin", &sy.data),
             ("y.par2", &sy.par2_idx),
             ("y.vol0+8.par2", &sy.par2_vols[0]),
         ],
-        4096,
-    );
-    drop_all_file_mids(&mut bodies, &file_mids[1]);
-
-    let srv = MockNntpTestServer::spawn(bodies).await;
-    let engine = TestEngine::with_nntp(&srv);
-    let nzo_id = engine
-        .add_simple_and_run_idle(
-            "k8_missing_idx_intact.nzb",
-            &nzb_xml,
-            "K8MissingIdxIntact",
-            PostProcessLevel::Delete,
-        )
-        .await;
-
-    let (_done, final_dir) = engine.assert_published(&nzo_id);
-    assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), sy.data);
-    assert!(!final_dir.join("y.par2").exists());
-    assert!(!final_dir.join("y.vol0+8.par2").exists());
+        drop_segs: &[],
+        drop_files: &[1],
+        expected_outputs: &[("y.bin", &sy.data)],
+        absent_outputs: &["y.par2", "y.vol0+8.par2"],
+        unfetched_files: &[],
+        fetched_files: &[],
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -433,12 +369,9 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
     assert_ne!(s1.data, s2.data);
     assert_ne!(s1.set_id, s2.set_id);
 
-    let c1 = s1.data.as_slice();
-    let c2 = s2.data.as_slice();
-    let s1_idx = s1.par2_idx.as_slice();
-    let s1_vol = s1.par2_vols[0].as_slice();
-    let s2_idx = s2.par2_idx.as_slice();
-    let s2_vol = s2.par2_vols[0].as_slice();
+    let (c1, c2) = (s1.data.as_slice(), s2.data.as_slice());
+    let (s1_idx, s1_vol) = (s1.par2_idx.as_slice(), s1.par2_vols[0].as_slice());
+    let (s2_idx, s2_vol) = (s2.par2_idx.as_slice(), s2.par2_vols[0].as_slice());
 
     let with_named_par2 = |n1, d1, n2, d2| {
         [
@@ -450,15 +383,6 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
             ("s2.vol0+8.par2", s2_vol),
         ]
     };
-
-    struct CaseSpec<'a> {
-        label: &'a str,
-        entries: [(&'a str, &'a [u8]); 6],
-        drops: &'a [(usize, usize)],
-        serial: bool,
-        unfetched: &'a [usize],
-    }
-
     let all_obf_entries = [
         ("k1a2s3d4", c1),
         ("k5f6g7h8", c2),
@@ -468,38 +392,39 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
         ("v5c6x7z8", s2_vol),
     ];
 
-    let cases = [
-        CaseSpec {
-            label: "s1_two_same_intact",
-            entries: with_named_par2("same.bin", c1, "same.bin", c2),
-            drops: &[],
-            serial: false,
-            unfetched: &[3, 5],
-        },
-        CaseSpec {
-            label: "s2_two_same_drop_2nd",
-            entries: with_named_par2("same.bin", c1, "same.bin", c2),
-            drops: &[(1, 3)],
-            serial: false,
-            unfetched: &[3],
-        },
-        CaseSpec {
-            label: "s3_two_same_drop_1st",
-            entries: with_named_par2("same.bin", c1, "same.bin", c2),
-            drops: &[(0, 3)],
-            serial: false,
-            unfetched: &[5],
-        },
-        CaseSpec {
-            label: "s4_two_same_drop_both",
-            entries: with_named_par2("same.bin", c1, "same.bin", c2),
-            drops: &[(0, 2), (1, 5)],
-            serial: false,
-            unfetched: &[],
-        },
-        CaseSpec {
-            label: "s4_two_same_drop_both_swapped_sid",
-            entries: [
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, [(&str, &[u8]); 6], &[(usize, usize)], bool, &[usize])] = &[
+        (
+            "s1_two_same_intact",
+            with_named_par2("same.bin", c1, "same.bin", c2),
+            &[],
+            false,
+            &[3, 5],
+        ),
+        (
+            "s2_two_same_drop_2nd",
+            with_named_par2("same.bin", c1, "same.bin", c2),
+            &[(1, 3)],
+            false,
+            &[3],
+        ),
+        (
+            "s3_two_same_drop_1st",
+            with_named_par2("same.bin", c1, "same.bin", c2),
+            &[(0, 3)],
+            false,
+            &[5],
+        ),
+        (
+            "s4_two_same_drop_both",
+            with_named_par2("same.bin", c1, "same.bin", c2),
+            &[(0, 2), (1, 5)],
+            false,
+            &[],
+        ),
+        (
+            "s4_two_same_drop_both_swapped_sid",
+            [
                 ("same.bin", c2),
                 ("same.bin", c1),
                 ("s2.par2", s2_idx),
@@ -507,13 +432,13 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
                 ("s1.par2", s1_idx),
                 ("s1.vol0+8.par2", s1_vol),
             ],
-            drops: &[(0, 2), (1, 5)],
-            serial: false,
-            unfetched: &[],
-        },
-        CaseSpec {
-            label: "s5_par2_first_drop_2nd",
-            entries: [
+            &[(0, 2), (1, 5)],
+            false,
+            &[],
+        ),
+        (
+            "s5_par2_first_drop_2nd",
+            [
                 ("s1.par2", s1_idx),
                 ("s1.vol0+8.par2", s1_vol),
                 ("s2.par2", s2_idx),
@@ -521,69 +446,68 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
                 ("same.bin", c1),
                 ("same.bin", c2),
             ],
-            drops: &[(5, 3)],
-            serial: true,
-            unfetched: &[1],
-        },
-        CaseSpec {
-            label: "s6_obf_data_intact",
-            entries: with_named_par2("k1a2s3d4", c1, "k5f6g7h8", c2),
-            drops: &[],
-            serial: false,
-            unfetched: &[3, 5],
-        },
-        CaseSpec {
-            label: "s7_obf_data_drop_2nd",
-            entries: with_named_par2("k1a2s3d4", c1, "k5f6g7h8", c2),
-            drops: &[(1, 3)],
-            serial: false,
-            unfetched: &[3],
-        },
-        CaseSpec {
-            label: "s8_all_obf_drop_1st",
-            entries: all_obf_entries,
-            drops: &[(0, 4)],
-            serial: false,
-            unfetched: &[],
-        },
-        CaseSpec {
-            label: "s9_all_obf_drop_seg0_2nd",
-            entries: all_obf_entries,
-            drops: &[(1, 0)],
-            serial: false,
-            unfetched: &[],
-        },
-        CaseSpec {
-            label: "s10_named_dropped_obf_intact",
-            entries: with_named_par2("same.bin", c1, "k5f6g7h8", c2),
-            drops: &[(0, 3)],
-            serial: false,
-            unfetched: &[5],
-        },
-        CaseSpec {
-            label: "s10_named_dropped_obf_intact_swapped_sid",
-            entries: with_named_par2("same.bin", c2, "k5f6g7h8", c1),
-            drops: &[(0, 3)],
-            serial: false,
-            unfetched: &[3],
-        },
-        CaseSpec {
-            label: "s10_named_intact_obf_drop_seg0",
-            entries: with_named_par2("same.bin", c1, "k5f6g7h8", c2),
-            drops: &[(1, 0)],
-            serial: false,
-            unfetched: &[3],
-        },
+            &[(5, 3)],
+            true,
+            &[1],
+        ),
+        (
+            "s6_obf_data_intact",
+            with_named_par2("k1a2s3d4", c1, "k5f6g7h8", c2),
+            &[],
+            false,
+            &[3, 5],
+        ),
+        (
+            "s7_obf_data_drop_2nd",
+            with_named_par2("k1a2s3d4", c1, "k5f6g7h8", c2),
+            &[(1, 3)],
+            false,
+            &[3],
+        ),
+        (
+            "s8_all_obf_drop_1st",
+            all_obf_entries,
+            &[(0, 4)],
+            false,
+            &[],
+        ),
+        (
+            "s9_all_obf_drop_seg0_2nd",
+            all_obf_entries,
+            &[(1, 0)],
+            false,
+            &[],
+        ),
+        (
+            "s10_named_dropped_obf_intact",
+            with_named_par2("same.bin", c1, "k5f6g7h8", c2),
+            &[(0, 3)],
+            false,
+            &[5],
+        ),
+        (
+            "s10_named_dropped_obf_intact_swapped_sid",
+            with_named_par2("same.bin", c2, "k5f6g7h8", c1),
+            &[(0, 3)],
+            false,
+            &[3],
+        ),
+        (
+            "s10_named_intact_obf_drop_seg0",
+            with_named_par2("same.bin", c1, "k5f6g7h8", c2),
+            &[(1, 0)],
+            false,
+            &[3],
+        ),
     ];
 
-    for case in cases {
+    for &(label, ref entries, drops, serial, unfetched) in cases {
         let (nzb_xml, mut bodies, file_mids) =
-            build_fixed_seg_nzb(case.label, &case.entries, COLLIDING_SEG_SIZE);
-        for &(fidx, sidx) in case.drops {
+            build_fixed_seg_nzb(label, entries, COLLIDING_SEG_SIZE);
+        for &(fidx, sidx) in drops {
             assert!(
                 bodies.remove(&file_mids[fidx][sidx]).is_some(),
-                "{}: missing drop target ({fidx}, {sidx})",
-                case.label
+                "{label}: missing drop target ({fidx}, {sidx})"
             );
         }
 
@@ -591,10 +515,8 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
         let builder = TestEngine::builder()
             .default_pp(PostProcessLevel::Delete)
             .direct_write(true)
-            .configure(|cfg| {
-                cfg.par2_streaming_verify = true;
-            });
-        let engine = if case.serial {
+            .configure(|cfg| cfg.par2_streaming_verify = true);
+        let engine = if serial {
             builder.serial_server(&srv).build()
         } else {
             builder.server(&srv, 2).build()
@@ -602,32 +524,30 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
 
         let nzo_id = engine
             .add_simple_and_run_idle(
-                &format!("{}.nzb", case.label),
+                &format!("{label}.nzb"),
                 &nzb_xml,
-                &format!("Colliding_{}", case.label),
+                &format!("Colliding_{label}"),
                 PostProcessLevel::Delete,
             )
             .await;
 
         let (_done, final_dir) = engine.assert_published(&nzo_id);
-        assert_colliding_same_bin_outputs(case.label, &final_dir, c1, c2);
+        assert_colliding_same_bin_outputs(label, &final_dir, c1, c2);
 
-        if !case.unfetched.is_empty() {
+        if !unfetched.is_empty() {
             let reqs = srv.requested_mids();
-            for &fidx in case.unfetched {
+            for &fidx in unfetched {
                 for mid in &file_mids[fidx] {
                     assert!(
                         !reqs.contains(mid),
-                        "{}: intact set should not fetch recovery volume file[{fidx}] ({mid})",
-                        case.label
+                        "{label}: intact set should not fetch recovery volume file[{fidx}] ({mid})"
                     );
                 }
             }
         }
     }
 
-    // Extra adversarial check A (shared zero slice 1): BOTH `z1` and `z2` have distinct prefixes
-    // while sharing an identical all-zero 64 KiB slice 1.
+    // Extra adversarial check A (shared zero slice 1): BOTH `z1` and `z2` share an all-zero slice 1.
     {
         let mut z1_raw = deterministic_payload(0xF11D_A001, COLLIDING_FILE_LEN);
         let mut z2_raw = deterministic_payload(0xF11D_A002, COLLIDING_FILE_LEN);
@@ -647,10 +567,7 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
             COLLIDING_SLICE_SIZE as u64,
             &[(0, 8)],
         );
-        assert_ne!(
-            z1.set_id, z2.set_id,
-            "distinct prefixes must yield distinct set_ids"
-        );
+        assert_ne!(z1.set_id, z2.set_id);
 
         for (label, first_data, second_data) in [
             (
@@ -695,9 +612,7 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
         }
     }
 
-    // Extra adversarial check B (3-way collision): three distinct files (`c1`, `c2`, `c3`)
-    // protected by three independent PAR2 sets all targeting `same.bin`, obfuscated and each
-    // missing 1 segment -> must publish `same.bin`, `same.1.bin`, and `same.2.bin` byte-exact.
+    // Extra adversarial check B (3-way collision): `c1`, `c2`, `c3` all targeting `same.bin`.
     {
         let s3 = build_single_file_par2_set(
             0xF11D_0003,
@@ -750,14 +665,7 @@ async fn test_multiset_colliding_par2_target_filenames_s1_through_s10() {
                     .replace('\\', "/")
             })
             .collect();
-        assert_eq!(
-            rel_names,
-            vec![
-                "same.1.bin".to_string(),
-                "same.2.bin".to_string(),
-                "same.bin".to_string()
-            ]
-        );
+        assert_eq!(rel_names, vec!["same.1.bin", "same.2.bin", "same.bin"]);
         let mut actual_blobs: Vec<Vec<u8>> =
             files.iter().map(|p| std::fs::read(p).unwrap()).collect();
         actual_blobs.sort();
@@ -791,12 +699,9 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
     );
     assert_ne!(s1.data, s2.data);
 
-    let c1 = s1.data.as_slice();
-    let c2 = s2.data.as_slice();
-    let s1_idx = s1.par2_idx.as_slice();
-    let s1_vol = s1.par2_vols[0].as_slice();
-    let s2_idx = s2.par2_idx.as_slice();
-    let s2_vol = s2.par2_vols[0].as_slice();
+    let (c1, c2) = (s1.data.as_slice(), s2.data.as_slice());
+    let (s1_idx, s1_vol) = (s1.par2_idx.as_slice(), s1.par2_vols[0].as_slice());
+    let (s2_idx, s2_vol) = (s2.par2_idx.as_slice(), s2.par2_vols[0].as_slice());
 
     let two_same_data_first = [
         ("same.bin", c1),
@@ -815,32 +720,22 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
         ("s2.vol0+8.par2", s2_vol),
     ];
 
-    struct PauseCase<'a> {
-        label: &'a str,
-        entries: [(&'a str, &'a [u8]); 6],
-        /// `(work_dir_filename, byte_offset)` pairs to XOR-tamper while stopped between restart.
-        tampers: &'a [(&'a str, usize)],
-    }
-
-    let cases = [
-        PauseCase {
-            label: "p4_two_same_clean_restart",
-            entries: two_same_data_first,
-            tampers: &[],
-        },
-        PauseCase {
-            label: "p5_two_same_tamper_c1",
-            entries: two_same_data_first,
-            tampers: &[("same.bin", 1200)],
-        },
-        PauseCase {
-            label: "p6_two_same_tamper_c2",
-            entries: two_same_data_first,
-            tampers: &[("same.1.bin", 1200)],
-        },
-        PauseCase {
-            label: "p7_two_same_par2_first_tamper_both",
-            entries: [
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, [(&str, &[u8]); 6], &[(&str, usize)])] = &[
+        ("p4_two_same_clean_restart", two_same_data_first, &[]),
+        (
+            "p5_two_same_tamper_c1",
+            two_same_data_first,
+            &[("same.bin", 1200)],
+        ),
+        (
+            "p6_two_same_tamper_c2",
+            two_same_data_first,
+            &[("same.1.bin", 1200)],
+        ),
+        (
+            "p7_two_same_par2_first_tamper_both",
+            [
                 ("s1.par2", s1_idx),
                 ("s1.vol0+8.par2", s1_vol),
                 ("s2.par2", s2_idx),
@@ -848,29 +743,25 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
                 ("same.bin", c1),
                 ("same.bin", c2),
             ],
-            tampers: &[
+            &[
                 ("same.bin", 1200),
                 ("same.1.bin", 3 * COLLIDING_SLICE_SIZE + 100),
             ],
-        },
-        PauseCase {
-            label: "p8_one_two_clean_restart",
-            entries: one_two_data_first,
-            tampers: &[],
-        },
-        PauseCase {
-            label: "p9_one_two_tamper_c1",
-            entries: one_two_data_first,
-            tampers: &[("one.bin", 1200)],
-        },
-        PauseCase {
-            label: "p10_one_two_tamper_c2",
-            entries: one_two_data_first,
-            tampers: &[("two.bin", 1200)],
-        },
-        PauseCase {
-            label: "p10_one_two_par2_first_tamper_both",
-            entries: [
+        ),
+        ("p8_one_two_clean_restart", one_two_data_first, &[]),
+        (
+            "p9_one_two_tamper_c1",
+            one_two_data_first,
+            &[("one.bin", 1200)],
+        ),
+        (
+            "p10_one_two_tamper_c2",
+            one_two_data_first,
+            &[("two.bin", 1200)],
+        ),
+        (
+            "p10_one_two_par2_first_tamper_both",
+            [
                 ("s1.par2", s1_idx),
                 ("s1.vol0+8.par2", s1_vol),
                 ("s2.par2", s2_idx),
@@ -878,19 +769,18 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
                 ("one.bin", c1),
                 ("two.bin", c2),
             ],
-            tampers: &[
+            &[
                 ("one.bin", 1200),
                 ("two.bin", 3 * COLLIDING_SLICE_SIZE + 100),
             ],
-        },
+        ),
     ];
 
-    for case in cases {
-        let (nzb_xml, bodies, _file_mids) =
-            build_fixed_seg_nzb(case.label, &case.entries, COLLIDING_SEG_SIZE);
+    for &(label, ref entries, tampers) in cases {
+        let (nzb_xml, bodies, _file_mids) = build_fixed_seg_nzb(label, entries, COLLIDING_SEG_SIZE);
         let srv = MockNntpTestServer::spawn(bodies).await;
 
-        let data_dir = tmp.path().join(format!("data_{}", case.label));
+        let data_dir = tmp.path().join(format!("data_{label}"));
         let make_eng = || {
             TestEngine::at(&data_dir)
                 .default_pp(PostProcessLevel::Delete)
@@ -903,57 +793,48 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
                 .build()
         };
 
-        // Phase 1: pause post-processing, download the whole job into `pending_postproc`, and
-        // perform a clean shutdown.
         let (nzo_id, work_dir) = {
             let eng1 = make_eng();
             eng1.pause_pp();
             let nzo_id = eng1
                 .add_nzb_simple(
-                    &format!("{}.nzb", case.label),
+                    &format!("{label}.nzb"),
                     &nzb_xml,
-                    &format!("CollidingPP_{}", case.label),
+                    &format!("CollidingPP_{label}"),
                     PostProcessLevel::Delete,
                 )
                 .await;
             assert!(
                 eng1.download_next_job().await.unwrap(),
-                "{}: download_next_job must download job",
-                case.label
+                "{label}: download_next_job must download job"
             );
             let job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
             assert_eq!(
                 job.status,
                 JobStatus::Verifying,
-                "{}: job must wait in Verifying while PP is paused",
-                case.label
+                "{label}: job must wait in Verifying while PP is paused"
             );
-            let work_dir = job.work_dir;
-
             eng1.request_shutdown();
             eng1.wait_for_active_flush(Duration::from_secs(5)).await;
-            (nzo_id, work_dir)
+            (nzo_id, job.work_dir)
         };
 
-        // Optional on-disk tamper while engine is stopped.
-        for &(fname, off) in case.tampers {
+        for &(fname, off) in tampers {
             let target = work_dir.join(fname);
             let mut bytes = std::fs::read(&target)
-                .unwrap_or_else(|e| panic!("{}: expected {fname} in work_dir: {e}", case.label));
+                .unwrap_or_else(|e| panic!("{label}: expected {fname} in work_dir: {e}"));
             for b in &mut bytes[off..off + 32] {
                 *b ^= 0xFF;
             }
             std::fs::write(&target, &bytes).unwrap();
         }
 
-        // Phase 2: fresh engine restarts, runs `queue_repair`, and completes post-processing.
         let eng2 = make_eng();
         let rep = eng2.queue_repair().unwrap();
         assert_eq!(
             rep.resumed_postproc_ids,
             vec![nzo_id.clone()],
-            "{}: queue_repair must resume paused postproc job",
-            case.label
+            "{label}: queue_repair must resume paused postproc job"
         );
         assert_eq!(
             eng2.store.get_job(&nzo_id).unwrap().unwrap().status,
@@ -961,13 +842,11 @@ async fn test_multiset_colliding_par2_target_pause_pp_restart_and_tamper_p4_thro
         );
         assert!(
             eng2.run_until_idle().await.unwrap() > 0,
-            "{}: restarted engine must finish resumed postproc job",
-            case.label
+            "{label}: restarted engine must finish resumed postproc job"
         );
 
         let (_done, final_dir) = eng2.assert_published(&nzo_id);
-        assert_colliding_same_bin_outputs(case.label, &final_dir, c1, c2);
-
+        assert_colliding_same_bin_outputs(label, &final_dir, c1, c2);
         eng2.request_shutdown();
     }
 }

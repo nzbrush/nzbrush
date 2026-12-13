@@ -451,6 +451,228 @@ pub(in crate::engine) fn split_chunks(data: &[u8], parts: usize) -> Vec<&[u8]> {
     out
 }
 
+pub(in crate::engine) fn read_published_file(storage: &str, file_name: &str) -> Vec<u8> {
+    let p = Path::new(storage);
+    let target = if p.is_file() {
+        p.to_path_buf()
+    } else {
+        p.join(file_name)
+    };
+    std::fs::read(target).unwrap()
+}
+
+pub(in crate::engine) fn sorted_active_job_names(engine: &NzbEngine) -> Vec<String> {
+    let mut names: Vec<String> = engine
+        .store
+        .list_active_jobs()
+        .unwrap()
+        .into_iter()
+        .map(|j| j.name)
+        .collect();
+    names.sort();
+    names
+}
+
+pub(in crate::engine) fn synth_bytes(len: usize, mul: usize, add: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * mul + add) & 0xFF) as u8).collect()
+}
+
+pub(in crate::engine) fn wrap_nzb(password: Option<&str>, body: &str) -> String {
+    let head = match password {
+        Some(pw) => format!("  <head><meta type=\"password\">{pw}</meta></head>\n"),
+        None => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{head}{body}</nzb>"
+    )
+}
+
+pub(in crate::engine) fn single_file_frag(
+    filename: &str,
+    date: i64,
+    data: &[u8],
+    mid: &str,
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    build_multipart_file_xml_fragment(filename, date, &[(mid, data)], &[], articles)
+}
+
+pub(in crate::engine) fn chunked_file_frag(
+    filename: &str,
+    date: i64,
+    data: &[u8],
+    num_parts: usize,
+    mid_stem: &str,
+    skip_articles: &[usize],
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
+    let chunks = split_chunks(data, num_parts);
+    let mids: Vec<String> = (1..=num_parts)
+        .map(|i| format!("{prefix}-{i}@{domain}"))
+        .collect();
+    let parts: Vec<(&str, &[u8])> = mids
+        .iter()
+        .zip(chunks)
+        .map(|(m, c)| (m.as_str(), c))
+        .collect();
+    build_multipart_file_xml_fragment(filename, date, &parts, skip_articles, articles)
+}
+
+pub(in crate::engine) type ChunkedFileSpec<'a> = (&'a str, &'a [u8], usize, &'a str, &'a [usize]);
+
+pub(in crate::engine) fn chunked_files_body(
+    date: i64,
+    specs: &[ChunkedFileSpec<'_>],
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    let mut out = String::new();
+    for &(filename, data, num_parts, mid_stem, skip_articles) in specs {
+        out.push_str(&chunked_file_frag(
+            filename,
+            date,
+            data,
+            num_parts,
+            mid_stem,
+            skip_articles,
+            articles,
+        ));
+    }
+    out
+}
+
+pub(in crate::engine) fn chunked_files_nzb(
+    password: Option<&str>,
+    date: i64,
+    specs: &[ChunkedFileSpec<'_>],
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> String {
+    wrap_nzb(password, &chunked_files_body(date, specs, articles))
+}
+
+pub(in crate::engine) fn par2_set_frags(
+    par2_paths: &[PathBuf],
+    date: i64,
+    mid_stem: &str,
+    articles: &mut HashMap<String, Vec<u8>>,
+) -> (String, Vec<String>) {
+    let (prefix, domain) = mid_stem.split_once('@').expect("mid_stem must contain '@'");
+    let mut xml = String::new();
+    let mut names = Vec::with_capacity(par2_paths.len());
+    for (idx, p) in par2_paths.iter().enumerate() {
+        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
+        let raw = std::fs::read(p).unwrap();
+        let suffix = match idx {
+            0 => "idx".to_string(),
+            1 => "vol".to_string(),
+            n => format!("vol{n}"),
+        };
+        let mid = format!("{prefix}-{suffix}@{domain}");
+        xml.push_str(&single_file_frag(&fname, date, &raw, &mid, articles));
+        names.push(fname);
+    }
+    (xml, names)
+}
+
+pub(in crate::engine) fn make_rar5_vols(
+    dir: &Path,
+    inner_name: &str,
+    payload: &[u8],
+    vol_names: &[&str],
+) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
+    let names: Vec<String> = vol_names.iter().map(|&s| s.to_string()).collect();
+    let paths = nzbrush_core::archive::create_rar5_volumes(
+        &[(inner_name, payload)],
+        dir,
+        &names,
+        false,
+        None,
+    )
+    .unwrap();
+    let bytes = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    (paths, bytes)
+}
+
+pub(in crate::engine) fn make_rar4_vols(
+    dir: &Path,
+    inner_name: &str,
+    payload: &[u8],
+    vol_names: &[&str],
+    password: Option<&str>,
+) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
+    let names: Vec<String> = vol_names.iter().map(|&s| s.to_string()).collect();
+    let paths = nzbrush_core::archive::create_rar4_volumes_real(
+        &[(inner_name, payload)],
+        dir,
+        &names,
+        false,
+        password,
+    )
+    .unwrap();
+    let bytes = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    (paths, bytes)
+}
+
+pub(in crate::engine) struct SupplementalHarness {
+    pub(in crate::engine) srv: MockNntpTestServer,
+    pub(in crate::engine) eng: TestEngine,
+    pub(in crate::engine) orig_id: String,
+    pub(in crate::engine) work_dir: PathBuf,
+}
+
+impl SupplementalHarness {
+    pub(in crate::engine) async fn run_initial_failure(
+        articles: HashMap<String, Vec<u8>>,
+        nzb_name: &str,
+        orig_xml: &str,
+    ) -> Self {
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let eng = TestEngine::builder()
+            .server(&srv, 1)
+            .configure(|c| c.fail_hopeless_jobs = false)
+            .build();
+        let orig_id = eng
+            .add_nzb(nzb_name, orig_xml.as_bytes(), AddJobOptions::default())
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), eng.run_until_idle())
+            .await
+            .expect("initial failing attempt should finish")
+            .unwrap();
+        eng.assert_history_failed(&orig_id);
+        let work_dir = eng.job(&orig_id).work_dir;
+        srv.clear_requested_mids();
+        Self {
+            srv,
+            eng,
+            orig_id,
+            work_dir,
+        }
+    }
+
+    pub(in crate::engine) fn begin_retry(&self, sup_xml: &str) -> String {
+        self.eng
+            .retry_job(&self.orig_id, Some(sup_xml.as_bytes()), None)
+            .unwrap()
+            .started()
+            .expect("retry must start")
+            .to_string()
+    }
+
+    pub(in crate::engine) async fn finish_retry(&self, new_id: &str) -> HistoryRecord {
+        tokio::time::timeout(Duration::from_secs(10), self.eng.run_until_idle())
+            .await
+            .expect("retried attempt should finish")
+            .unwrap();
+        self.eng.assert_history_completed(new_id)
+    }
+
+    pub(in crate::engine) async fn retry_to_completed(&self, sup_xml: &str) -> HistoryRecord {
+        let new_id = self.begin_retry(sup_xml);
+        self.finish_retry(&new_id).await
+    }
+}
+
 pub(in crate::engine) fn read_published_single_file(storage: &str, expected_ext: &str) -> Vec<u8> {
     let storage_path = PathBuf::from(storage);
     let final_path = if storage_path.is_file() {

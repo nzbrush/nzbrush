@@ -18,16 +18,6 @@ fn stub_single_seg_nzb(filename: &str, mid: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn read_published_file(storage: &str, file_name: &str) -> Vec<u8> {
-    let p = Path::new(storage);
-    let target = if p.is_file() {
-        p.to_path_buf()
-    } else {
-        p.join(file_name)
-    };
-    std::fs::read(target).unwrap()
-}
-
 fn save_file_postproc_checkpoint(
     engine: &NzbEngine,
     nzo_id: &str,
@@ -196,29 +186,21 @@ async fn par2_finalize_io_flush_error_interrupts_without_zero_extending_corrupt_
     .unwrap();
 
     let mut articles = HashMap::new();
-    let mut frags = build_multipart_file_xml_fragment(
+    let mut frags = single_file_frag(
         "movie.mp4",
         1_700_000_000,
-        &[("data_1@iofault.test", &payload)],
-        &[],
+        &payload,
+        "data_1@iofault.test",
         &mut articles,
     );
-    for (idx, p) in par2_paths.iter().enumerate() {
-        let raw = std::fs::read(p).unwrap();
-        let fname = p.file_name().unwrap().to_str().unwrap();
-        let mid = format!("par_{idx}@iofault.test");
-        frags.push_str(&build_multipart_file_xml_fragment(
-            fname,
-            1_700_000_000,
-            &[(&mid, &raw)],
-            &[],
-            &mut articles,
-        ));
-    }
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{frags}</nzb>"
+    let (par_frags, _) = par2_set_frags(
+        &par2_paths,
+        1_700_000_000,
+        "par@iofault.test",
+        &mut articles,
     );
+    frags.push_str(&par_frags);
+    let xml = wrap_nzb(None, &frags);
 
     let srv = MockNntpTestServer::spawn(articles).await;
     let eng = TestEngine::at(tmp.path().join("data"))
@@ -317,18 +299,15 @@ async fn par2_fetch_propagates_disk_full_and_counts_distinct_verified_exponents(
             vol2_bytes.as_slice(),
         ),
     ] {
-        frags.push_str(&build_multipart_file_xml_fragment(
+        frags.push_str(&single_file_frag(
             fname,
             1_700_000_000,
-            &[(mid, raw)],
-            &[],
+            raw,
+            mid,
             &mut articles,
         ));
     }
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{frags}</nzb>"
-    );
+    let xml = wrap_nzb(None, &frags);
 
     let srv = MockNntpTestServer::spawn(articles).await;
     let eng = TestEngine::at(tmp.path().join("data"))
@@ -866,44 +845,44 @@ async fn force_category_unpauses_sqlite_state_and_sync_retry_gate_does_not_block
     assert!(!eng.retry_gate.lock().contains(&id_a));
 }
 
-#[tokio::test]
-async fn supplemental_retry_replaces_incompatible_source_without_mixing_bytes() {
-    // P1-01 Scenario A: original NZB (3 segments of 0x44, seg 2 returns 430) fails;
-    // retry with supplemental NZB (same filename `payload.bin`, 3 segments of 0x33,
-    // different Message-IDs, no PAR2) -> completes and final bytes on disk are all 0x33.
+async fn run_supplemental_payload_replacement_case(
+    nzb_name: &str,
+    domain: &str,
+    orig_byte: u8,
+    sup_data: &[u8],
+    sup_parts: usize,
+) {
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-
-    let orig_seg = [0x44u8; 128];
-    let orig_xml = build_multipart_file_nzb(
-        "payload.bin",
+    let orig_xml = chunked_files_nzb(
+        None,
         now - 600,
-        &[
-            ("orig-1@p101a.test", &orig_seg),
-            ("orig-2@p101a.test", &orig_seg),
-            ("orig-3@p101a.test", &orig_seg),
-        ],
-        &[1],
+        &[(
+            "payload.bin",
+            &vec![orig_byte; 384],
+            3,
+            &format!("orig@{domain}"),
+            &[1],
+        )],
         &mut articles,
     );
-
-    let sup_seg = [0x33u8; 128];
-    let sup_xml = build_multipart_file_nzb(
-        "payload.bin",
+    let sup_xml = chunked_files_nzb(
+        None,
         now - 120,
-        &[
-            ("sup-1@p101a.test", &sup_seg),
-            ("sup-2@p101a.test", &sup_seg),
-            ("sup-3@p101a.test", &sup_seg),
-        ],
-        &[],
+        &[(
+            "payload.bin",
+            sup_data,
+            sup_parts,
+            &format!("sup@{domain}"),
+            &[],
+        )],
         &mut articles,
     );
 
     let srv = MockNntpTestServer::spawn(articles).await;
     let eng = TestEngine::builder().server(&srv, 2).build();
 
-    let nzo_id = add_and_expect_failed(&eng, "p101a.nzb", &orig_xml).await;
+    let nzo_id = add_and_expect_failed(&eng, nzb_name, &orig_xml).await;
     let new_id = eng
         .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
         .unwrap()
@@ -911,61 +890,19 @@ async fn supplemental_retry_replaces_incompatible_source_without_mixing_bytes() 
         .expect("retry must start")
         .to_string();
     let hist = run_idle_expect_completed(&eng, &new_id).await;
-    assert_eq!(
-        read_published_file(&hist.storage, "payload.bin"),
-        vec![0x33u8; 384]
-    );
+    assert_eq!(read_published_file(&hist.storage, "payload.bin"), sup_data);
+}
+
+#[tokio::test]
+async fn supplemental_retry_replaces_incompatible_source_without_mixing_bytes() {
+    run_supplemental_payload_replacement_case("p101a.nzb", "p101a.test", 0x44, &[0x33u8; 384], 3)
+        .await;
 }
 
 #[tokio::test]
 async fn supplemental_retry_replaces_resegmented_file_without_overlap_conflict() {
-    // P1-01 Scenario B: original NZB (3x128, seg 2 returns 430) fails; retry with
-    // re-segmented supplemental NZB (2x192, different Message-IDs) -> completes cleanly
-    // with exact 384 bytes (no `Conflicting overlapping segment` error).
-    let mut articles = HashMap::new();
-    let now = Timestamp::now().as_second();
-
-    let orig_seg = [0x55u8; 128];
-    let orig_xml = build_multipart_file_nzb(
-        "payload.bin",
-        now - 600,
-        &[
-            ("orig3-1@p101b.test", &orig_seg),
-            ("orig3-2@p101b.test", &orig_seg),
-            ("orig3-3@p101b.test", &orig_seg),
-        ],
-        &[1],
-        &mut articles,
-    );
-
-    let sup_p1: Vec<u8> = (0u8..192).collect();
-    let sup_p2: Vec<u8> = (0u8..192).map(|b| b.wrapping_add(192)).collect();
-    let mut expected = sup_p1.clone();
-    expected.extend_from_slice(&sup_p2);
-
-    let sup_xml = build_multipart_file_nzb(
-        "payload.bin",
-        now - 120,
-        &[
-            ("sup2-1@p101b.test", &sup_p1),
-            ("sup2-2@p101b.test", &sup_p2),
-        ],
-        &[],
-        &mut articles,
-    );
-
-    let srv = MockNntpTestServer::spawn(articles).await;
-    let eng = TestEngine::builder().server(&srv, 2).build();
-
-    let nzo_id = add_and_expect_failed(&eng, "p101b.nzb", &orig_xml).await;
-    let new_id = eng
-        .retry_job(&nzo_id, Some(sup_xml.as_bytes()), None)
-        .unwrap()
-        .started()
-        .expect("retry must start")
-        .to_string();
-    let hist = run_idle_expect_completed(&eng, &new_id).await;
-    assert_eq!(read_published_file(&hist.storage, "payload.bin"), expected);
+    let expected: Vec<u8> = (0u16..384).map(|b| b as u8).collect();
+    run_supplemental_payload_replacement_case("p101b.nzb", "p101b.test", 0x55, &expected, 2).await;
 }
 
 #[tokio::test]
@@ -1030,30 +967,28 @@ async fn supplemental_retry_refreshes_post_date_for_retention_filter() {
 async fn retry_in_place_incompatible_supplemental_deletes_stale_file_before_downloadable() {
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
-
-    let orig_seg = [0x44u8; 128];
-    let orig_xml = build_multipart_file_nzb(
-        "payload.bin",
+    let orig_xml = chunked_files_nzb(
+        None,
         now - 600,
-        &[
-            ("orig-1@inplacerace.test", &orig_seg),
-            ("orig-2@inplacerace.test", &orig_seg),
-            ("orig-3@inplacerace.test", &orig_seg),
-        ],
-        &[1],
+        &[(
+            "payload.bin",
+            &[0x44u8; 384],
+            3,
+            "orig@inplacerace.test",
+            &[1],
+        )],
         &mut articles,
     );
-
-    let sup_seg = [0x33u8; 128];
-    let sup_xml = build_multipart_file_nzb(
-        "payload.bin",
+    let sup_xml = chunked_files_nzb(
+        None,
         now - 120,
-        &[
-            ("sup-1@inplacerace.test", &sup_seg),
-            ("sup-2@inplacerace.test", &sup_seg),
-            ("sup-3@inplacerace.test", &sup_seg),
-        ],
-        &[],
+        &[(
+            "payload.bin",
+            &[0x33u8; 384],
+            3,
+            "sup@inplacerace.test",
+            &[],
+        )],
         &mut articles,
     );
 
@@ -1155,45 +1090,32 @@ async fn supplemental_retry_multifile_reuses_completed_file_without_redownloadin
     let mut articles = HashMap::new();
     let now = Timestamp::now().as_second();
 
-    let ep1_chunks = [[0x11u8; 128], [0x12u8; 128], [0x13u8; 128]];
-    let ep2_chunks = [[0x21u8; 128], [0x22u8; 128], [0x23u8; 128]];
-    let expected_ep1: Vec<u8> = ep1_chunks.iter().flatten().copied().collect();
-    let expected_ep2: Vec<u8> = ep2_chunks.iter().flatten().copied().collect();
+    let expected_ep1: Vec<u8> = [[0x11u8; 128], [0x12u8; 128], [0x13u8; 128]]
+        .into_iter()
+        .flatten()
+        .collect();
+    let expected_ep2: Vec<u8> = [[0x21u8; 128], [0x22u8; 128], [0x23u8; 128]]
+        .into_iter()
+        .flatten()
+        .collect();
 
-    let orig_ep1 = [
-        ("orig-ep1-1@p301.test", ep1_chunks[0].as_slice()),
-        ("orig-ep1-2@p301.test", ep1_chunks[1].as_slice()),
-        ("orig-ep1-3@p301.test", ep1_chunks[2].as_slice()),
-    ];
-    let orig_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{}{}</nzb>",
-        build_multipart_file_xml_fragment("ep1.mkv", now - 600, &orig_ep1, &[], &mut articles),
-        build_multipart_file_xml_fragment(
-            "ep2.mkv",
-            now - 600,
-            &[
-                ("orig-ep2-1@p301.test", &ep2_chunks[0]),
-                ("orig-ep2-2@p301.test", &ep2_chunks[1]),
-                ("orig-ep2-3@p301.test", &ep2_chunks[2]),
-            ],
-            &[1],
-            &mut articles,
-        ),
+    let orig_xml = chunked_files_nzb(
+        None,
+        now - 600,
+        &[
+            ("ep1.mkv", &expected_ep1, 3, "orig-ep1@p301.test", &[]),
+            ("ep2.mkv", &expected_ep2, 3, "orig-ep2@p301.test", &[1]),
+        ],
+        &mut articles,
     );
-    let sup_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{}{}</nzb>",
-        build_multipart_file_xml_fragment("ep1.mkv", now - 120, &orig_ep1, &[], &mut articles),
-        build_multipart_file_xml_fragment(
-            "ep2.mkv",
-            now - 120,
-            &[
-                ("sup-ep2-1@p301.test", &ep2_chunks[0]),
-                ("sup-ep2-2@p301.test", &ep2_chunks[1]),
-                ("sup-ep2-3@p301.test", &ep2_chunks[2]),
-            ],
-            &[],
-            &mut articles,
-        ),
+    let sup_xml = chunked_files_nzb(
+        None,
+        now - 120,
+        &[
+            ("ep1.mkv", &expected_ep1, 3, "orig-ep1@p301.test", &[]),
+            ("ep2.mkv", &expected_ep2, 3, "sup-ep2@p301.test", &[]),
+        ],
+        &mut articles,
     );
 
     let srv = MockNntpTestServer::spawn(articles).await;
