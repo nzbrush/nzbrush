@@ -372,32 +372,95 @@ impl EnginePar2Fetcher {
                 let vol_name = batch_vols[meta.vol_idx].filename.as_str();
                 let wire_bytes = res.wire_bytes;
 
+                let mut record_seg = |srv: &str,
+                                      kind: &str,
+                                      wire: u64,
+                                      decoded_len: Option<usize>,
+                                      reason: Option<&str>,
+                                      debug_level: bool,
+                                      msg: &str| {
+                    let v_entry = vol_per_server[meta.vol_idx]
+                        .entry(srv.to_string())
+                        .or_default();
+                    let o_entry = acc.overall_per_server.entry(srv.to_string()).or_default();
+                    match kind {
+                        "ok" => {
+                            vol_segs_ok[meta.vol_idx] += 1;
+                            v_entry.ok += 1;
+                            o_entry.ok += 1;
+                        }
+                        "missing_430" => {
+                            vol_segs_missing[meta.vol_idx] += 1;
+                            v_entry.missing += 1;
+                            o_entry.missing += 1;
+                        }
+                        _ => {
+                            vol_segs_err[meta.vol_idx] += 1;
+                            v_entry.err += 1;
+                            o_entry.err += 1;
+                        }
+                    }
+                    v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire);
+                    o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire);
+                    if debug_level {
+                        tracing::debug!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = kind,
+                            reason = reason.unwrap_or(""),
+                            "{msg}"
+                        );
+                    } else if let Some(decoded_bytes) = decoded_len {
+                        tracing::trace!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            decoded_bytes,
+                            wire_bytes = wire,
+                            outcome = kind,
+                            "{msg}"
+                        );
+                    } else {
+                        tracing::trace!(
+                            component = "par2",
+                            nzo_id = %self.nzo_id,
+                            server = %srv,
+                            volume = %vol_name,
+                            seg = meta.seg_number,
+                            outcome = kind,
+                            reason = reason.unwrap_or(""),
+                            "{msg}"
+                        );
+                    }
+                };
+                let srv_or = |default: &str| {
+                    if res.provider_id.is_empty() {
+                        default.to_string()
+                    } else {
+                        res.provider_id.clone()
+                    }
+                };
+
                 if let Err(
                     NntpError::ConnectionLimit(ref reason)
                     | NntpError::TemporaryAuthUnavailable(ref reason)
                     | NntpError::ProviderDeferred(ref reason),
                 ) = res.outcome
                 {
-                    let srv = if res.provider_id.is_empty() {
-                        "NNTP provider".to_string()
-                    } else {
-                        res.provider_id.clone()
-                    };
-                    vol_segs_err[meta.vol_idx] += 1;
-                    vol_per_server[meta.vol_idx]
-                        .entry(srv.clone())
-                        .or_default()
-                        .err += 1;
-                    acc.overall_per_server.entry(srv.clone()).or_default().err += 1;
-                    tracing::trace!(
-                        component = "par2",
-                        nzo_id = %self.nzo_id,
-                        server = %srv,
-                        volume = %vol_name,
-                        seg = meta.seg_number,
-                        outcome = "provider_limit",
-                        reason = %reason,
-                        "PAR2 recovery segment deferred/limited"
+                    let srv = srv_or("NNTP provider");
+                    record_seg(
+                        &srv,
+                        "provider_limit",
+                        0,
+                        None,
+                        Some(reason),
+                        false,
+                        "PAR2 recovery segment deferred/limited",
                     );
                     let scope = self.pool.wait_scope_for_server_name(&srv);
                     if scope == ProviderWaitScope::JobOnly {
@@ -427,26 +490,15 @@ impl EnginePar2Fetcher {
                     break;
                 }
                 if let Err(NntpError::AuthFailed(ref reason)) = res.outcome {
-                    let srv = if res.provider_id.is_empty() {
-                        "NNTP provider".to_string()
-                    } else {
-                        res.provider_id.clone()
-                    };
-                    vol_segs_err[meta.vol_idx] += 1;
-                    vol_per_server[meta.vol_idx]
-                        .entry(srv.clone())
-                        .or_default()
-                        .err += 1;
-                    acc.overall_per_server.entry(srv.clone()).or_default().err += 1;
-                    tracing::trace!(
-                        component = "par2",
-                        nzo_id = %self.nzo_id,
-                        server = %srv,
-                        volume = %vol_name,
-                        seg = meta.seg_number,
-                        outcome = "auth_failed",
-                        reason = %reason,
-                        "PAR2 recovery segment auth failed"
+                    let srv = srv_or("NNTP provider");
+                    record_seg(
+                        &srv,
+                        "auth_failed",
+                        0,
+                        None,
+                        Some(reason),
+                        false,
+                        "PAR2 recovery segment auth failed",
                     );
                     stream_pause = Some(Par2FetchPause::AuthFailure(ProviderAuthFailure {
                         server_name: srv,
@@ -456,170 +508,63 @@ impl EnginePar2Fetcher {
                     break;
                 }
 
-                let primary_srv = res.provider_id.clone();
+                let srv_unknown = srv_or("unknown");
+                let srv_missing = srv_or("all_servers");
                 let decoded_frame: Option<YencFrame> = match (res.outcome, res.decoded) {
-                    (Ok(_), Some(Ok(frame))) => {
-                        let srv = if primary_srv.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            primary_srv
-                        };
-                        vol_segs_ok[meta.vol_idx] += 1;
-                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                        v_entry.ok += 1;
-                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
-                        o_entry.ok += 1;
-                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                        tracing::trace!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            decoded_bytes = frame.data.len(),
-                            wire_bytes,
-                            outcome = "ok",
-                            "PAR2 recovery segment fetched"
-                        );
-                        Some(frame)
-                    }
-                    (Ok(raw), None) => {
-                        let srv = if primary_srv.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            primary_srv
-                        };
-                        match decode_yenc(&raw) {
+                    (Ok(raw), predecoded) => {
+                        let pre = predecoded.is_some();
+                        match predecoded.unwrap_or_else(|| decode_yenc(&raw)) {
                             Ok(frame) => {
-                                vol_segs_ok[meta.vol_idx] += 1;
-                                let v_entry =
-                                    vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                                v_entry.ok += 1;
-                                v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                                let o_entry =
-                                    acc.overall_per_server.entry(srv.clone()).or_default();
-                                o_entry.ok += 1;
-                                o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                                tracing::trace!(
-                                    component = "par2",
-                                    nzo_id = %self.nzo_id,
-                                    server = %srv,
-                                    volume = %vol_name,
-                                    seg = meta.seg_number,
-                                    decoded_bytes = frame.data.len(),
+                                record_seg(
+                                    &srv_unknown,
+                                    "ok",
                                     wire_bytes,
-                                    outcome = "ok",
-                                    "PAR2 recovery segment fetched"
+                                    Some(frame.data.len()),
+                                    None,
+                                    false,
+                                    "PAR2 recovery segment fetched",
                                 );
                                 Some(frame)
                             }
                             Err(e) => {
-                                vol_segs_err[meta.vol_idx] += 1;
-                                let v_entry =
-                                    vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                                v_entry.err += 1;
-                                v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                                let o_entry =
-                                    acc.overall_per_server.entry(srv.clone()).or_default();
-                                o_entry.err += 1;
-                                o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                                tracing::trace!(
-                                    component = "par2",
-                                    nzo_id = %self.nzo_id,
-                                    server = %srv,
-                                    volume = %vol_name,
-                                    seg = meta.seg_number,
-                                    outcome = "yenc_error",
-                                    reason = %e,
-                                    "PAR2 recovery segment yEnc decode failed"
+                                record_seg(
+                                    &srv_unknown,
+                                    "yenc_error",
+                                    wire_bytes,
+                                    None,
+                                    Some(&e.to_string()),
+                                    pre,
+                                    "PAR2 recovery segment yEnc decode failed",
                                 );
                                 None
                             }
                         }
                     }
-                    (Ok(_), Some(Err(e))) => {
-                        let srv = if primary_srv.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            primary_srv
-                        };
-                        vol_segs_err[meta.vol_idx] += 1;
-                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                        v_entry.err += 1;
-                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
-                        o_entry.err += 1;
-                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                        tracing::debug!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "yenc_error",
-                            reason = %e,
-                            "PAR2 recovery segment yEnc decode failed"
-                        );
-                        None
-                    }
                     (Err(NntpError::CorruptPayload(reason)), _) => {
-                        let srv = if primary_srv.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            primary_srv
-                        };
-                        vol_segs_err[meta.vol_idx] += 1;
-                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                        v_entry.err += 1;
-                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
-                        o_entry.err += 1;
-                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                        tracing::debug!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "corrupt_payload",
-                            reason = %reason,
-                            "PAR2 recovery segment corrupt across all providers"
+                        record_seg(
+                            &srv_unknown,
+                            "corrupt_payload",
+                            wire_bytes,
+                            None,
+                            Some(&reason),
+                            true,
+                            "PAR2 recovery segment corrupt across all providers",
                         );
                         None
                     }
                     (Err(NntpError::ArticleNotFound), _) => {
-                        let srv = if primary_srv.is_empty() {
-                            "all_servers".to_string()
-                        } else {
-                            primary_srv
-                        };
-                        vol_segs_missing[meta.vol_idx] += 1;
-                        vol_per_server[meta.vol_idx]
-                            .entry(srv.clone())
-                            .or_default()
-                            .missing += 1;
-                        acc.overall_per_server
-                            .entry(srv.clone())
-                            .or_default()
-                            .missing += 1;
-                        tracing::trace!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "missing_430",
-                            "PAR2 recovery segment missing (430)"
+                        record_seg(
+                            &srv_missing,
+                            "missing_430",
+                            0,
+                            None,
+                            None,
+                            false,
+                            "PAR2 recovery segment missing (430)",
                         );
                         None
                     }
                     (Err(err), _) => {
-                        let srv = if primary_srv.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            primary_srv
-                        };
                         if matches!(
                             err,
                             NntpError::ConnectFailed(_)
@@ -630,29 +575,21 @@ impl EnginePar2Fetcher {
                                 | NntpError::ServiceUnavailable(_)
                         ) {
                             let warn_msg = match &err {
-                                NntpError::ConnectFailed(reason) if srv == "unknown" => {
+                                NntpError::ConnectFailed(reason) if srv_unknown == "unknown" => {
                                     format!("PAR2 recovery fetch error: {reason}")
                                 }
-                                _ => format!("PAR2 recovery fetch error on '{srv}': {err}"),
+                                _ => format!("PAR2 recovery fetch error on '{srv_unknown}': {err}"),
                             };
                             self.push_provider_warnings(std::slice::from_ref(&warn_msg));
                         }
-                        vol_segs_err[meta.vol_idx] += 1;
-                        let v_entry = vol_per_server[meta.vol_idx].entry(srv.clone()).or_default();
-                        v_entry.err += 1;
-                        v_entry.wire_bytes = v_entry.wire_bytes.saturating_add(wire_bytes);
-                        let o_entry = acc.overall_per_server.entry(srv.clone()).or_default();
-                        o_entry.err += 1;
-                        o_entry.wire_bytes = o_entry.wire_bytes.saturating_add(wire_bytes);
-                        tracing::trace!(
-                            component = "par2",
-                            nzo_id = %self.nzo_id,
-                            server = %srv,
-                            volume = %vol_name,
-                            seg = meta.seg_number,
-                            outcome = "error",
-                            reason = %err,
-                            "PAR2 recovery segment fetch error"
+                        record_seg(
+                            &srv_unknown,
+                            "error",
+                            wire_bytes,
+                            None,
+                            Some(&err.to_string()),
+                            false,
+                            "PAR2 recovery segment fetch error",
                         );
                         None
                     }

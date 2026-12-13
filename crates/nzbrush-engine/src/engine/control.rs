@@ -142,16 +142,18 @@ impl NzbEngine {
             } else {
                 "global"
             };
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                1,
+                "queue",
+                eff_reason,
                 tracing::info!(
                     component = "queue",
                     scope,
                     reason = %eff_reason,
                     "Global download queue paused"
-                );
-            } else {
-                self.record_log(1, "queue", eff_reason);
-            }
+                )
+            );
         }
         self.pool.disconnect_idle().await;
         if emit_notification {
@@ -207,7 +209,11 @@ impl NzbEngine {
         };
         self.stop_active_streams_global();
         if emit_log {
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                1,
+                "queue",
+                &eff_reason,
                 tracing::info!(
                     component = "queue",
                     scope = "global_timed",
@@ -215,10 +221,8 @@ impl NzbEngine {
                     preserved_existing,
                     reason = %eff_reason,
                     "Global download queue paused with timer"
-                );
-            } else {
-                self.record_log(1, "queue", &eff_reason);
-            }
+                )
+            );
         }
         self.pool.disconnect_idle().await;
         if emit_notification && !preserved_existing {
@@ -248,11 +252,13 @@ impl NzbEngine {
             if !job.warnings.iter().any(|existing| existing == w) {
                 job.warnings.push(w.clone());
                 let _ = self.store.record_warning("WARNING", w);
-                if self.logging_runtime.lock().is_some() {
-                    tracing::warn!(component = "nntp", nzo_id = %job.nzo_id, "{w}");
-                } else {
-                    self.record_log(0, "nntp", w);
-                }
+                emit_dual_log!(
+                    self,
+                    0,
+                    "nntp",
+                    w,
+                    tracing::warn!(component = "nntp", nzo_id = %job.nzo_id, "{w}")
+                );
                 self.recorded_provider_warnings.lock().insert(w.clone());
             }
         }
@@ -541,7 +547,11 @@ impl NzbEngine {
         }
         if tu.manual_resume_required {
             if is_new_event {
-                if self.logging_runtime.lock().is_some() {
+                emit_dual_log!(
+                    self,
+                    0,
+                    "queue",
+                    &msg,
                     tracing::warn!(
                         component = "queue",
                         nzo_id = %job.nzo_id,
@@ -551,10 +561,8 @@ impl NzbEngine {
                         restore_status = %restore_status.as_str(),
                         reason = %tu.reason,
                         "Paused global queue after repeated provider limits (manual resume required)"
-                    );
-                } else {
-                    self.record_log(0, "queue", &msg);
-                }
+                    )
+                );
             } else {
                 tracing::debug!(
                     component = "queue",
@@ -571,7 +579,11 @@ impl NzbEngine {
                 .await;
         } else {
             if is_new_event {
-                if self.logging_runtime.lock().is_some() {
+                emit_dual_log!(
+                    self,
+                    0,
+                    "queue",
+                    &msg,
                     tracing::warn!(
                         component = "queue",
                         nzo_id = %job.nzo_id,
@@ -582,10 +594,8 @@ impl NzbEngine {
                         restore_status = %restore_status.as_str(),
                         reason = %tu.reason,
                         "Temporarily paused global queue for provider backoff"
-                    );
-                } else {
-                    self.record_log(0, "queue", &msg);
-                }
+                    )
+                );
             } else {
                 tracing::debug!(
                     component = "queue",
@@ -636,7 +646,11 @@ impl NzbEngine {
             let _ = self.store.record_warning("WARNING", &msg);
         }
         if is_new_event {
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                0,
+                "queue",
+                &msg,
                 tracing::warn!(
                     component = "queue",
                     nzo_id = %job.nzo_id,
@@ -646,10 +660,8 @@ impl NzbEngine {
                     restore_status = %restore_status.as_str(),
                     reason = %af.reason,
                     "Paused global queue due to provider authentication failure"
-                );
-            } else {
-                self.record_log(0, "queue", &msg);
-            }
+                )
+            );
         } else {
             tracing::debug!(
                 component = "queue",
@@ -753,17 +765,19 @@ impl NzbEngine {
             (resumed, provider_expired)
         };
         if resumed {
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                1,
+                "queue",
+                "Timed pause expired; global download resumed",
                 tracing::info!(
                     component = "queue",
                     scope = "global_timed",
                     provider_expired,
                     reason = "timed_pause_expired",
                     "Timed pause expired; global download resumed"
-                );
-            } else {
-                self.record_log(1, "queue", "Timed pause expired; global download resumed");
-            }
+                )
+            );
         } else if provider_expired {
             tracing::debug!(
                 component = "queue",
@@ -865,7 +879,11 @@ impl NzbEngine {
         cleared_auth: bool,
         cleared_deferred: usize,
     ) {
-        if self.logging_runtime.lock().is_some() {
+        emit_dual_log!(
+            self,
+            1,
+            "queue",
+            "Global download queue resumed",
             tracing::info!(
                 component = "queue",
                 scope = "global",
@@ -873,10 +891,8 @@ impl NzbEngine {
                 cleared_auth,
                 cleared_deferred,
                 "Global download queue resumed"
-            );
-        } else {
-            self.record_log(1, "queue", "Global download queue resumed");
-        }
+            )
+        );
         self.notify_queue();
         let cfg = self.config_snapshot();
         self.notifier

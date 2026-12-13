@@ -136,12 +136,7 @@ pub(super) struct CleanFileResumeState {
     pub(super) assembler: Option<FileAssembler>,
     pub(super) ranges: Vec<(u64, u64)>,
     pub(super) verified_segment_count: usize,
-    pub(super) file_len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    ctime: Option<(i64, u32)>,
-    #[cfg(unix)]
-    dev_ino: Option<(u64, u64)>,
+    disk_sig: DiskFileSignature,
     pub(super) total_size: Option<u64>,
     pub(super) declared_crc32: Option<u32>,
     pub(super) has_unverified_part_crc: bool,
@@ -197,25 +192,32 @@ fn capture_disk_file_signature(path: &Path) -> Option<DiskFileSignature> {
     })
 }
 
-pub(super) fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) -> bool {
+fn verify_disk_signature(
+    path: &Path,
+    filename: &str,
+    expected: DiskFileSignature,
+    allow_unset_ctime: bool,
+    mismatch_label: &str,
+) -> bool {
     let Some(sig) = capture_disk_file_signature(path) else {
         tracing::debug!(
             component = "checkpoint",
-            file = %rec.filename,
-            expected_len = rec.file_len,
+            file = %filename,
+            expected_len = expected.file_len,
             reason = "missing_on_disk",
-            "Clean-restart checkpoint file signature mismatch"
+            "{mismatch_label}"
         );
         return false;
     };
-    let ctime_ok = match (rec.ctime_sec, rec.ctime_nsec) {
+    let ctime_ok = match (expected.ctime_sec, expected.ctime_nsec) {
         (Some(cs), Some(cn)) => sig.ctime_sec == Some(cs) && sig.ctime_nsec == Some(cn),
         (Some(cs), None) => sig.ctime_sec == Some(cs),
-        (None, _) => true,
+        (None, _) if allow_unset_ctime => true,
+        (None, _) => cfg!(not(unix)),
     };
-    let len_ok = sig.file_len == rec.file_len;
-    let mtime_ok = sig.mtime_sec == rec.mtime_sec && sig.mtime_nsec == rec.mtime_nsec;
-    let dev_ino_ok = sig.dev == rec.dev && sig.ino == rec.ino;
+    let len_ok = sig.file_len == expected.file_len;
+    let mtime_ok = sig.mtime_sec == expected.mtime_sec && sig.mtime_nsec == expected.mtime_nsec;
+    let dev_ino_ok = sig.dev == expected.dev && sig.ino == expected.ino;
     if len_ok && mtime_ok && ctime_ok && dev_ino_ok {
         return true;
     }
@@ -230,62 +232,47 @@ pub(super) fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) 
     };
     tracing::debug!(
         component = "checkpoint",
-        file = %rec.filename,
-        expected_len = rec.file_len,
+        file = %filename,
+        expected_len = expected.file_len,
         actual_len = sig.file_len,
         reason,
-        "Clean-restart checkpoint file signature mismatch"
+        "{mismatch_label}"
     );
     false
 }
 
-pub(super) fn cached_resume_matches_disk(path: &Path, cached: &CleanFileResumeState) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        tracing::debug!(
-            component = "checkpoint",
-            file = %cached.filename,
-            expected_len = cached.file_len,
-            reason = "missing_on_disk",
-            "In-memory clean-resume file signature mismatch"
-        );
-        return false;
-    };
-    let len_ok = meta.len() == cached.file_len;
-    let mtime_ok = meta.modified().ok() == cached.modified;
-    #[cfg(unix)]
-    let (ino_ok, ctime_ok) = {
-        use std::os::unix::fs::MetadataExt;
-        let ino_ok = cached.dev_ino == Some((meta.dev(), meta.ino()));
-        let ctime_ok = u32::try_from(meta.ctime_nsec())
-            .ok()
-            .map(|ns| cached.ctime == Some((meta.ctime(), ns)))
-            .unwrap_or(false);
-        (ino_ok, ctime_ok)
-    };
-    #[cfg(not(unix))]
-    let (ino_ok, ctime_ok) = (true, true);
+pub(super) fn disk_signature_matches(path: &Path, rec: &CleanRestartFileRecord) -> bool {
+    verify_disk_signature(
+        path,
+        &rec.filename,
+        DiskFileSignature {
+            file_len: rec.file_len,
+            mtime_sec: rec.mtime_sec,
+            mtime_nsec: rec.mtime_nsec,
+            ctime_sec: rec.ctime_sec,
+            ctime_nsec: rec.ctime_nsec,
+            dev: rec.dev,
+            ino: rec.ino,
+        },
+        true,
+        "Clean-restart checkpoint file signature mismatch",
+    )
+}
 
-    if len_ok && mtime_ok && ino_ok && ctime_ok {
-        return true;
-    }
-    let reason = if !len_ok {
-        "len_mismatch"
-    } else if !ino_ok {
-        "dev_ino_mismatch"
-    } else if !mtime_ok {
-        "mtime_mismatch"
-    } else {
-        "ctime_mismatch"
-    };
-    tracing::debug!(
-        component = "checkpoint",
-        file = %cached.filename,
-        expected_len = cached.file_len,
-        actual_len = meta.len(),
-        reason,
-        "In-memory clean-resume file signature mismatch"
-    );
-    false
+pub(super) fn cached_resume_matches_disk(path: &Path, cached: &CleanFileResumeState) -> bool {
+    verify_disk_signature(
+        path,
+        &cached.filename,
+        cached.disk_sig,
+        false,
+        "In-memory clean-resume file signature mismatch",
+    )
+}
+
+enum PostProcResumePrecheck {
+    CannotResume,
+    VerifyCheckpoint(nzbrush_core::state::PostProcCheckpoint),
+    VerifyLegacy(Vec<JobFileRecord>),
 }
 
 impl NzbEngine {
@@ -305,17 +292,13 @@ impl NzbEngine {
         let _ = self.store.clear_clean_restart_state(nzo_id);
     }
 
-    /// Check whether a paused/resumed job already has its verified post-processing inputs
-    /// intact on disk (either via a persisted `PostProcCheckpoint` or, for legacy jobs paused
-    /// prior to checkpoints, via on-disk PAR2 metadata verification) so it can resume directly
-    /// at `JobStatus::Verifying` without re-downloading articles.
-    pub(super) fn can_resume_in_postproc(&self, job: &JobRecord) -> Result<bool> {
+    fn precheck_postproc_resume(&self, job: &JobRecord) -> Result<PostProcResumePrecheck> {
         if self
             .paused_direct_unpack_cache
             .lock()
             .contains_key(&job.nzo_id)
         {
-            return Ok(false);
+            return Ok(PostProcResumePrecheck::CannotResume);
         }
         if job.published || !job.work_dir.is_dir() {
             tracing::debug!(
@@ -326,14 +309,26 @@ impl NzbEngine {
                 work_dir_exists = job.work_dir.is_dir(),
                 "Skipping postproc resume check"
             );
-            return Ok(false);
+            return Ok(PostProcResumePrecheck::CannotResume);
         }
         if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
-            let rep = verify_postproc_checkpoint_detailed(&job.work_dir, &cp);
+            return Ok(PostProcResumePrecheck::VerifyCheckpoint(cp));
+        }
+        Ok(PostProcResumePrecheck::VerifyLegacy(
+            self.store.get_job_files(&job.nzo_id)?,
+        ))
+    }
+
+    fn finalize_postproc_checkpoint_check(
+        &self,
+        nzo_id: &str,
+        rep: Option<postproc_verify::PostProcCheckpointVerification>,
+    ) -> bool {
+        if let Some(rep) = rep {
             if rep.valid {
                 tracing::info!(
                     component = "checkpoint",
-                    nzo_id = %job.nzo_id,
+                    nzo_id = %nzo_id,
                     decision = "resume_in_postproc",
                     source = "postproc_checkpoint",
                     stage = %rep.stage,
@@ -341,11 +336,11 @@ impl NzbEngine {
                     files_total = rep.files_total,
                     "Post-processing checkpoint verified; resuming directly into post-processing"
                 );
-                return Ok(true);
+                return true;
             }
             tracing::info!(
                 component = "checkpoint",
-                nzo_id = %job.nzo_id,
+                nzo_id = %nzo_id,
                 decision = "redownload",
                 source = "postproc_checkpoint",
                 stage = %rep.stage,
@@ -356,102 +351,69 @@ impl NzbEngine {
                 mismatches = ?rep.mismatches,
                 "Post-processing checkpoint invalid; clearing stale checkpoint and falling back to download"
             );
-            // Local files drifted or were deleted since checkpointing; drop the stale
-            // checkpoint so the normal download/repair flow can recover missing files.
-            let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
-            return Ok(false);
+        } else {
+            tracing::warn!(
+                component = "checkpoint",
+                nzo_id = %nzo_id,
+                decision = "redownload",
+                source = "postproc_checkpoint",
+                reason = "verify_task_failed",
+                "Post-processing checkpoint verification task failed; falling back to download"
+            );
         }
-        let job_files = self.store.get_job_files(&job.nzo_id)?;
-        Ok(verify_legacy_par2_postproc_resumable(
-            &self.store,
-            &job.work_dir,
-            job,
-            &job_files,
-        ))
+        // Local files drifted or were deleted since checkpointing; drop the stale
+        // checkpoint so the normal download/repair flow can recover missing files.
+        let _ = self.store.clear_postproc_checkpoint(nzo_id);
+        false
+    }
+
+    /// Check whether a paused/resumed job already has its verified post-processing inputs
+    /// intact on disk (either via a persisted `PostProcCheckpoint` or, for legacy jobs paused
+    /// prior to checkpoints, via on-disk PAR2 metadata verification) so it can resume directly
+    /// at `JobStatus::Verifying` without re-downloading articles.
+    pub(super) fn can_resume_in_postproc(&self, job: &JobRecord) -> Result<bool> {
+        match self.precheck_postproc_resume(job)? {
+            PostProcResumePrecheck::CannotResume => Ok(false),
+            PostProcResumePrecheck::VerifyCheckpoint(cp) => {
+                let rep = verify_postproc_checkpoint_detailed(&job.work_dir, &cp);
+                Ok(self.finalize_postproc_checkpoint_check(&job.nzo_id, Some(rep)))
+            }
+            PostProcResumePrecheck::VerifyLegacy(job_files) => Ok(
+                verify_legacy_par2_postproc_resumable(&self.store, &job.work_dir, job, &job_files),
+            ),
+        }
     }
 
     /// Async wrapper running on-disk post-processing checkpoint / PAR2 verification off the
     /// Tokio worker thread (used by `download_job_files`, `resume_job_async`, and `retry_job_async`).
     pub(super) async fn can_resume_in_postproc_async(&self, job: &JobRecord) -> Result<bool> {
-        if self
-            .paused_direct_unpack_cache
-            .lock()
-            .contains_key(&job.nzo_id)
-        {
-            return Ok(false);
-        }
-        if job.published || !job.work_dir.is_dir() {
-            tracing::debug!(
-                component = "checkpoint",
-                nzo_id = %job.nzo_id,
-                decision = "redownload",
-                published = job.published,
-                work_dir_exists = job.work_dir.is_dir(),
-                "Skipping postproc resume check"
-            );
-            return Ok(false);
-        }
-        if let Some(cp) = self.store.get_postproc_checkpoint(&job.nzo_id)? {
-            let work_dir = job.work_dir.clone();
-            let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
-            let rep = tokio::task::spawn_blocking(move || {
-                let _enter = span.enter();
-                verify_postproc_checkpoint_detailed(&work_dir, &cp)
-            })
-            .await
-            .ok();
-            if let Some(rep) = rep {
-                if rep.valid {
-                    tracing::info!(
-                        component = "checkpoint",
-                        nzo_id = %job.nzo_id,
-                        decision = "resume_in_postproc",
-                        source = "postproc_checkpoint",
-                        stage = %rep.stage,
-                        intact_files = rep.intact_count,
-                        files_total = rep.files_total,
-                        "Post-processing checkpoint verified; resuming directly into post-processing"
-                    );
-                    return Ok(true);
-                }
-                tracing::info!(
-                    component = "checkpoint",
-                    nzo_id = %job.nzo_id,
-                    decision = "redownload",
-                    source = "postproc_checkpoint",
-                    stage = %rep.stage,
-                    reason = rep.reason,
-                    intact_files = rep.intact_count,
-                    failed_files = rep.failed_count,
-                    files_total = rep.files_total,
-                    mismatches = ?rep.mismatches,
-                    "Post-processing checkpoint invalid; clearing stale checkpoint and falling back to download"
-                );
-            } else {
-                tracing::warn!(
-                    component = "checkpoint",
-                    nzo_id = %job.nzo_id,
-                    decision = "redownload",
-                    source = "postproc_checkpoint",
-                    reason = "verify_task_failed",
-                    "Post-processing checkpoint verification task failed; falling back to download"
-                );
+        match self.precheck_postproc_resume(job)? {
+            PostProcResumePrecheck::CannotResume => Ok(false),
+            PostProcResumePrecheck::VerifyCheckpoint(cp) => {
+                let work_dir = job.work_dir.clone();
+                let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+                let rep = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
+                    verify_postproc_checkpoint_detailed(&work_dir, &cp)
+                })
+                .await
+                .ok();
+                Ok(self.finalize_postproc_checkpoint_check(&job.nzo_id, rep))
             }
-            let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
-            return Ok(false);
+            PostProcResumePrecheck::VerifyLegacy(job_files) => {
+                let store = Arc::clone(&self.store);
+                let work_dir = job.work_dir.clone();
+                let job_snap = job.clone();
+                let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+                let valid = tokio::task::spawn_blocking(move || {
+                    let _enter = span.enter();
+                    verify_legacy_par2_postproc_resumable(&store, &work_dir, &job_snap, &job_files)
+                })
+                .await
+                .unwrap_or(false);
+                Ok(valid)
+            }
         }
-        let job_files = self.store.get_job_files(&job.nzo_id)?;
-        let store = Arc::clone(&self.store);
-        let work_dir = job.work_dir.clone();
-        let job_snap = job.clone();
-        let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
-        let valid = tokio::task::spawn_blocking(move || {
-            let _enter = span.enter();
-            verify_legacy_par2_postproc_resumable(&store, &work_dir, &job_snap, &job_files)
-        })
-        .await
-        .unwrap_or(false);
-        Ok(valid)
     }
 
     pub(super) fn save_paused_direct_unpack(
@@ -801,7 +763,7 @@ impl NzbEngine {
         let Some(checkpoint) = af.assembler.resume_checkpoint() else {
             return;
         };
-        let Ok(meta) = std::fs::metadata(&af.fpath) else {
+        let Some(disk_sig) = capture_disk_file_signature(&af.fpath) else {
             return;
         };
         let total_size = checkpoint.total_size.or(af.last_total_size);
@@ -824,20 +786,7 @@ impl NzbEngine {
                 assembler: keep_assembler,
                 ranges: checkpoint.ranges,
                 verified_segment_count: af.verified_segment_count,
-                file_len: meta.len(),
-                modified: meta.modified().ok(),
-                #[cfg(unix)]
-                ctime: {
-                    use std::os::unix::fs::MetadataExt;
-                    u32::try_from(meta.ctime_nsec())
-                        .ok()
-                        .map(|ns| (meta.ctime(), ns))
-                },
-                #[cfg(unix)]
-                dev_ino: {
-                    use std::os::unix::fs::MetadataExt;
-                    Some((meta.dev(), meta.ino()))
-                },
+                disk_sig,
                 total_size,
                 declared_crc32,
                 has_unverified_part_crc,
@@ -872,7 +821,7 @@ impl NzbEngine {
         let Some(checkpoint) = df.assembler.resume_checkpoint() else {
             return;
         };
-        let Ok(meta) = std::fs::metadata(&df.fpath) else {
+        let Some(disk_sig) = capture_disk_file_signature(&df.fpath) else {
             return;
         };
         let total_size = checkpoint.total_size.or(df.last_total_size);
@@ -884,20 +833,7 @@ impl NzbEngine {
                 assembler: None,
                 ranges: checkpoint.ranges,
                 verified_segment_count: df.verified_segment_count,
-                file_len: meta.len(),
-                modified: meta.modified().ok(),
-                #[cfg(unix)]
-                ctime: {
-                    use std::os::unix::fs::MetadataExt;
-                    u32::try_from(meta.ctime_nsec())
-                        .ok()
-                        .map(|ns| (meta.ctime(), ns))
-                },
-                #[cfg(unix)]
-                dev_ino: {
-                    use std::os::unix::fs::MetadataExt;
-                    Some((meta.dev(), meta.ino()))
-                },
+                disk_sig,
                 total_size,
                 declared_crc32,
                 has_unverified_part_crc: checkpoint.has_unverified_part_crc,
@@ -1016,22 +952,13 @@ impl NzbEngine {
                         component = "checkpoint",
                         nzo_id = %nzo_id,
                         file = %st.filename,
-                        expected_len = st.file_len,
+                        expected_len = st.disk_sig.file_len,
                         "Discarding in-memory clean-resume entry: file changed on disk while paused"
                     );
                     cleared_files.insert(st.filename);
                     continue;
                 }
-                let Some(sig) = capture_disk_file_signature(&fpath) else {
-                    tracing::warn!(
-                        component = "checkpoint",
-                        nzo_id = %nzo_id,
-                        file = %st.filename,
-                        "Discarding in-memory clean-resume entry: failed reading file metadata"
-                    );
-                    cleared_files.insert(st.filename);
-                    continue;
-                };
+                let sig = st.disk_sig;
                 if has_unverified_part_crc || declared_file_crc_conflicted {
                     crc_flags_by_idx.insert(
                         file_idx,

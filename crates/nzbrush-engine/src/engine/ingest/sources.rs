@@ -117,7 +117,8 @@ impl NzbEngine {
             .take_claimed_retries()
             .into_iter()
             .map(|retry| {
-                let guard = WatchActiveClaimGuard::new(&self.watch_scanner, retry.claim_path.clone());
+                let guard =
+                    WatchActiveClaimGuard::new(&self.watch_scanner, retry.claim_path.clone());
                 (retry, guard)
             })
             .collect();
@@ -224,7 +225,14 @@ impl NzbEngine {
                     filename,
                     subdir_category,
                     pre_read_meta,
-                } => (path.clone(), path, filename, subdir_category, pre_read_meta, None),
+                } => (
+                    path.clone(),
+                    path,
+                    filename,
+                    subdir_category,
+                    pre_read_meta,
+                    None,
+                ),
             };
 
         let safe_cand_filename = sanitize_log_filename(&filename);

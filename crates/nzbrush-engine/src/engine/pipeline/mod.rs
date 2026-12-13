@@ -29,6 +29,12 @@ pub(super) enum PreCheckOutcome {
     Interrupted,
 }
 
+enum ProviderPauseKind {
+    RequiredServer(RequiredServerFailure),
+    TemporaryLimit(TemporaryProviderUnavailable),
+    ProviderAuth(ProviderAuthFailure),
+}
+
 impl Drop for ExpiryDispatchGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -154,32 +160,166 @@ impl NzbEngine {
         newest_file_date.or_else(|| job.post_date.filter(|&d| d > 0 && d <= max_valid))
     }
 
-    async fn pause_for_required_server_failure(
+    fn sync_pool_server_stats(&self) {
+        for st in self.pool.all_stats() {
+            let _ = self.store.upsert_server_stats(&st);
+        }
+    }
+
+    fn clear_job_provider_deferral_state(&self, job: &mut JobRecord) {
+        Self::clear_transient_provider_job_warnings(job);
+        self.pp_provider_paused_jobs.lock().remove(&job.nzo_id);
+        self.deferred_jobs.lock().remove(&job.nzo_id);
+        self.deferred_job_rounds.lock().remove(&job.nzo_id);
+        self.wake_deferred_jobs_for_recovered_providers();
+        *self.last_provider_pause_key.lock() = None;
+    }
+
+    async fn pause_job_on_failure(
+        &self,
+        cfg: &Config,
+        job: &mut JobRecord,
+        raw_reason: &str,
+        (is_postproc, elapsed_secs): (bool, u64),
+        log_msg: &str,
+        disk_full_title: Option<&str>,
+    ) -> std::result::Result<String, (NzbError, String)> {
+        let clean = sanitize_error_paths_for_config(raw_reason, cfg);
+        job.status = JobStatus::Paused;
+        job.paused = true;
+        job.fail_message = clean.clone();
+        if let Err(e) = self.store.update_job_progress(job) {
+            return Err((e, clean));
+        }
+        if is_postproc {
+            tracing::warn!(
+                component = "pipeline",
+                nzo_id = %job.nzo_id,
+                outcome = "Paused",
+                name = %job.name,
+                reason = %clean,
+                postproc_secs = elapsed_secs,
+                "{log_msg}"
+            );
+        } else {
+            tracing::warn!(
+                component = "pipeline",
+                nzo_id = %job.nzo_id,
+                outcome = "Paused",
+                name = %job.name,
+                reason = %clean,
+                elapsed_secs,
+                "{log_msg}"
+            );
+        }
+        if let Some(title) = disk_full_title {
+            self.notifier
+                .dispatch(
+                    cfg,
+                    NotifyEvent::DiskFull,
+                    title,
+                    &clean,
+                    Some(&job.category),
+                    Some(&job.nzo_id),
+                )
+                .await;
+        }
+        Ok(clean)
+    }
+
+    async fn handle_provider_pause(
         &self,
         job: &mut JobRecord,
-        req_fail: RequiredServerFailure,
-        elapsed_secs: u64,
-        stage: &str,
-    ) -> Result<()> {
-        let msg = format!(
-            "Required server '{}' failed: {}",
-            req_fail.server_name, req_fail.reason
-        );
-        tracing::warn!(
-            component = "pipeline",
-            nzo_id = %job.nzo_id,
-            stage,
-            server = %req_fail.server_name,
-            reason = %req_fail.reason,
-            elapsed_secs,
-            "Download paused: required server failed"
-        );
-        job.status = JobStatus::Queued;
-        self.store.update_job_progress(job)?;
-        let _ = self.store.record_warning("WARNING", &msg);
-        self.provider_auth_paused.store(true, Ordering::SeqCst);
-        self.pause_global(Some(msg)).await;
-        Ok(())
+        kind: ProviderPauseKind,
+        stage: &'static str,
+        next_status: JobStatus,
+        download_secs: u64,
+        stage_elapsed_secs: u64,
+    ) -> Result<bool> {
+        let is_postproc = next_status == JobStatus::Verifying;
+        match kind {
+            ProviderPauseKind::RequiredServer(req_fail) => {
+                let msg = format!(
+                    "Required server '{}' failed: {}",
+                    req_fail.server_name, req_fail.reason
+                );
+                tracing::warn!(
+                    component = "pipeline",
+                    nzo_id = %job.nzo_id,
+                    stage,
+                    server = %req_fail.server_name,
+                    outcome = "Paused",
+                    reason = %req_fail.reason,
+                    elapsed_secs = stage_elapsed_secs,
+                    "Pipeline paused: required server failed"
+                );
+                if is_postproc {
+                    self.pp_provider_paused_jobs
+                        .lock()
+                        .insert(job.nzo_id.clone());
+                    job.paused = false;
+                }
+                job.status = next_status;
+                self.store.update_job_progress(job)?;
+                if !is_postproc {
+                    let _ = self.store.record_warning("WARNING", &msg);
+                }
+                self.provider_auth_paused.store(true, Ordering::SeqCst);
+                self.pause_global(Some(msg)).await;
+                Ok(false)
+            }
+            ProviderPauseKind::TemporaryLimit(tu) => {
+                let srv = tu.server_name.clone();
+                let reason = tu.reason.clone();
+                let backoff_secs = tu.retry_after_secs;
+                let scope = tu.scope;
+                let manual_resume = tu.manual_resume_required;
+                if is_postproc && scope == ProviderWaitScope::GlobalQueue {
+                    self.pp_provider_paused_jobs
+                        .lock()
+                        .insert(job.nzo_id.clone());
+                }
+                let failed = self
+                    .apply_provider_limit_pause(job, tu, next_status, download_secs)
+                    .await?;
+                tracing::warn!(
+                    component = "pipeline",
+                    nzo_id = %job.nzo_id,
+                    stage,
+                    server = %srv,
+                    outcome = if failed { "Failed" } else { "Paused" },
+                    reason = %reason,
+                    backoff_secs,
+                    scope = ?scope,
+                    manual_resume,
+                    exhausted_failed = failed,
+                    elapsed_secs = stage_elapsed_secs,
+                    "Pipeline deferred/paused due to temporary provider limit"
+                );
+                Ok(failed)
+            }
+            ProviderPauseKind::ProviderAuth(af) => {
+                let srv = af.server_name.clone();
+                let reason = af.reason.clone();
+                if is_postproc {
+                    self.pp_provider_paused_jobs
+                        .lock()
+                        .insert(job.nzo_id.clone());
+                }
+                self.apply_provider_auth_pause(job, af, next_status).await?;
+                tracing::warn!(
+                    component = "pipeline",
+                    nzo_id = %job.nzo_id,
+                    stage,
+                    server = %srv,
+                    outcome = "Paused",
+                    reason = %reason,
+                    elapsed_secs = stage_elapsed_secs,
+                    "Pipeline paused: provider authentication failed"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
@@ -522,42 +662,31 @@ impl NzbEngine {
                     return Ok(true);
                 }
                 PreCheckOutcome::RequiredServerFailed(req_fail) => {
-                    for st in self.pool.all_stats() {
-                        let _ = self.store.upsert_server_stats(&st);
-                    }
-                    self.pause_for_required_server_failure(
+                    self.sync_pool_server_stats();
+                    self.handle_provider_pause(
                         &mut job,
-                        req_fail,
-                        dl_start.elapsed().as_secs(),
+                        ProviderPauseKind::RequiredServer(req_fail),
                         "pre_check",
+                        JobStatus::Queued,
+                        0,
+                        dl_start.elapsed().as_secs(),
                     )
                     .await?;
                     return Ok(true);
                 }
                 PreCheckOutcome::RequiredDeferred(tu) => {
-                    for st in self.pool.all_stats() {
-                        let _ = self.store.upsert_server_stats(&st);
-                    }
-                    let srv = tu.server_name.clone();
-                    let reason = tu.reason.clone();
-                    let backoff_secs = tu.retry_after_secs;
-                    let scope = tu.scope;
-                    let manual_resume = tu.manual_resume_required;
-                    let failed = self
-                        .apply_provider_limit_pause(&mut job, tu, JobStatus::Queued, 0)
-                        .await?;
-                    tracing::warn!(
-                        component = "pipeline",
-                        nzo_id = %job.nzo_id,
-                        server = %srv,
-                        reason = %reason,
-                        backoff_secs,
-                        scope = ?scope,
-                        manual_resume,
-                        exhausted_failed = failed,
-                        "Pre-check deferred/paused due to required provider temporary limit"
-                    );
-                    if failed {
+                    self.sync_pool_server_stats();
+                    if self
+                        .handle_provider_pause(
+                            &mut job,
+                            ProviderPauseKind::TemporaryLimit(tu),
+                            "pre_check",
+                            JobStatus::Queued,
+                            0,
+                            dl_start.elapsed().as_secs(),
+                        )
+                        .await?
+                    {
                         drop(_guard);
                         self.check_idle_and_end_of_queue().await?;
                     }
@@ -612,9 +741,7 @@ impl NzbEngine {
             (dl_elapsed.as_millis() as u64).max(if dl_elapsed.is_zero() { 0 } else { 1 });
 
         // Sync live provider stats into SQLite (including on error paths).
-        for st in self.pool.all_stats() {
-            let _ = self.store.upsert_server_stats(&st);
-        }
+        self.sync_pool_server_stats();
 
         let is_job_removed = || {
             self.cancelled_jobs.lock().contains(&job.nzo_id)
@@ -654,11 +781,17 @@ impl NzbEngine {
             }
             Err(NzbError::DiskFull(msg)) => {
                 if !is_job_removed() {
-                    let clean = sanitize_error_paths_for_config(&msg, &cfg);
-                    job.status = JobStatus::Paused;
-                    job.paused = true;
-                    job.fail_message = clean.clone();
-                    if let Err(update_err) = self.store.update_job_progress(&job) {
+                    if let Err((update_err, clean)) = self
+                        .pause_job_on_failure(
+                            &cfg,
+                            &mut job,
+                            &msg,
+                            (false, download_time),
+                            "Download paused: disk full",
+                            Some("Disk Full"),
+                        )
+                        .await
+                    {
                         tracing::error!(
                             component = "pipeline",
                             nzo_id = %job.nzo_id,
@@ -668,24 +801,6 @@ impl NzbEngine {
                         );
                         return Err(NzbError::DiskFull(msg));
                     }
-                    tracing::warn!(
-                        component = "pipeline",
-                        nzo_id = %job.nzo_id,
-                        outcome = "Paused",
-                        reason = %clean,
-                        elapsed_secs = download_time,
-                        "Download paused: disk full"
-                    );
-                    self.notifier
-                        .dispatch(
-                            &cfg,
-                            NotifyEvent::DiskFull,
-                            "Disk Full",
-                            &clean,
-                            Some(&job.category),
-                            Some(&job.nzo_id),
-                        )
-                        .await;
                 }
                 drop(_guard);
                 self.check_idle_and_end_of_queue().await?;
@@ -693,28 +808,29 @@ impl NzbEngine {
             }
             Err(e) => {
                 if !is_job_removed() {
-                    let clean = sanitize_error_paths_for_config(&e.to_string(), &cfg);
-                    job.status = JobStatus::Paused;
-                    job.paused = true;
-                    job.fail_message = clean.clone();
-                    if let Err(update_err) = self.store.update_job_progress(&job) {
-                        tracing::error!(
-                            component = "pipeline",
-                            nzo_id = %job.nzo_id,
-                            error = %update_err,
-                            reason = %clean,
-                            "Failed to persist Paused state after download error"
-                        );
-                        return Err(e);
-                    }
-                    tracing::warn!(
-                        component = "pipeline",
-                        nzo_id = %job.nzo_id,
-                        outcome = "Paused",
-                        reason = %clean,
-                        elapsed_secs = download_time,
-                        "Download paused on recoverable error"
-                    );
+                    let clean = match self
+                        .pause_job_on_failure(
+                            &cfg,
+                            &mut job,
+                            &e.to_string(),
+                            (false, download_time),
+                            "Download paused on recoverable error",
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(clean) => clean,
+                        Err((update_err, clean)) => {
+                            tracing::error!(
+                                component = "pipeline",
+                                nzo_id = %job.nzo_id,
+                                error = %update_err,
+                                reason = %clean,
+                                "Failed to persist Paused state after download error"
+                            );
+                            return Err(e);
+                        }
+                    };
                     let _ = self.store.record_warning(
                         "WARNING",
                         &format!("Download paused for '{}': {clean}", job.name),
@@ -767,53 +883,44 @@ impl NzbEngine {
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
-                self.pause_for_required_server_failure(
+                self.handle_provider_pause(
                     &mut job,
-                    req_fail,
-                    download_time,
+                    ProviderPauseKind::RequiredServer(req_fail),
                     "download",
+                    JobStatus::Queued,
+                    download_time,
+                    download_time,
                 )
                 .await?;
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
-                let srv = tu.server_name.clone();
-                let reason = tu.reason.clone();
-                let backoff_secs = tu.retry_after_secs;
-                let scope = tu.scope;
-                let manual_resume = tu.manual_resume_required;
-                let failed = self
-                    .apply_provider_limit_pause(&mut job, tu, JobStatus::Queued, download_time)
-                    .await?;
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    server = %srv,
-                    reason = %reason,
-                    backoff_secs,
-                    scope = ?scope,
-                    manual_resume,
-                    exhausted_failed = failed,
-                    elapsed_secs = download_time,
-                    "Download deferred/paused due to temporary provider limit"
-                );
-                if failed {
+                if self
+                    .handle_provider_pause(
+                        &mut job,
+                        ProviderPauseKind::TemporaryLimit(tu),
+                        "download",
+                        JobStatus::Queued,
+                        download_time,
+                        download_time,
+                    )
+                    .await?
+                {
                     drop(_guard);
                     self.check_idle_and_end_of_queue().await?;
                 }
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByProviderAuth(af) => {
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    server = %af.server_name,
-                    reason = %af.reason,
-                    elapsed_secs = download_time,
-                    "Download paused: provider authentication failed"
-                );
-                self.apply_provider_auth_pause(&mut job, af, JobStatus::Queued)
-                    .await?;
+                self.handle_provider_pause(
+                    &mut job,
+                    ProviderPauseKind::ProviderAuth(af),
+                    "download",
+                    JobStatus::Queued,
+                    download_time,
+                    download_time,
+                )
+                .await?;
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByQuota(reason) => {
@@ -841,41 +948,29 @@ impl NzbEngine {
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByDiskFull(msg) => {
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    reason = %msg,
-                    elapsed_secs = download_time,
-                    "Download paused: disk full"
-                );
-                job.status = JobStatus::Paused;
-                job.paused = true;
-                job.fail_message = msg.clone();
-                self.store.update_job_progress(&job)?;
-                self.notifier
-                    .dispatch(
-                        &cfg,
-                        NotifyEvent::DiskFull,
-                        "Disk Full",
-                        &msg,
-                        Some(&job.category),
-                        Some(&job.nzo_id),
-                    )
-                    .await;
+                self.pause_job_on_failure(
+                    &cfg,
+                    &mut job,
+                    &msg,
+                    (false, download_time),
+                    "Download paused: disk full",
+                    Some("Disk Full"),
+                )
+                .await
+                .map_err(|(e, _)| e)?;
                 Ok(true)
             }
             DownloadPhaseOutcome::InterruptedForRecovery(msg) => {
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    reason = %msg,
-                    elapsed_secs = download_time,
-                    "Download interrupted for recovery"
-                );
-                job.status = JobStatus::Paused;
-                job.paused = true;
-                job.fail_message = msg;
-                self.store.update_job_progress(&job)?;
+                self.pause_job_on_failure(
+                    &cfg,
+                    &mut job,
+                    &msg,
+                    (false, download_time),
+                    "Download interrupted for recovery",
+                    None,
+                )
+                .await
+                .map_err(|(e, _)| e)?;
                 Ok(true)
             }
             DownloadPhaseOutcome::Failed(reason) => {
@@ -912,11 +1007,7 @@ impl NzbEngine {
                 let du_completed = direct_unpack_report.is_some();
                 let streaming_active = streaming_par2.has_registered_specs();
                 let streaming_slices = streaming_par2.streaming_verified_slices;
-                Self::clear_transient_provider_job_warnings(&mut job);
-                self.deferred_jobs.lock().remove(&job.nzo_id);
-                self.deferred_job_rounds.lock().remove(&job.nzo_id);
-                self.wake_deferred_jobs_for_recovered_providers();
-                *self.last_provider_pause_key.lock() = None;
+                self.clear_job_provider_deferral_state(&mut job);
                 self.pending_postproc.lock().insert(
                     job.nzo_id.clone(),
                     PendingPostProcData {
@@ -1269,27 +1360,43 @@ impl NzbEngine {
             return Ok(true);
         }
         match pp_outcome {
-            Ok(PostProcResult::Completed {
-                final_dir,
-                stages,
-                script_log,
-                perf: pp_perf,
-                ..
-            }) => {
+            Ok(
+                res @ (PostProcResult::Completed { .. } | PostProcResult::CompletedPartial { .. }),
+            ) => {
+                let (final_dir, partial_reason, stages, script_log, pp_perf) = match res {
+                    PostProcResult::Completed {
+                        final_dir,
+                        stages,
+                        script_log,
+                        perf,
+                        ..
+                    } => (final_dir, None, stages, script_log, perf),
+                    PostProcResult::CompletedPartial {
+                        final_dir,
+                        reason,
+                        stages,
+                        script_log,
+                        perf,
+                        ..
+                    } => (final_dir, Some(reason), stages, script_log, perf),
+                    _ => unreachable!(),
+                };
                 let pp_time = pp_start.elapsed().as_secs();
                 let db_t = Instant::now();
                 if let Some(ref sl) = script_log {
                     let _ = self.store.insert_script_log(sl);
                 }
-                Self::clear_transient_provider_job_warnings(&mut job);
-                self.pp_provider_paused_jobs.lock().remove(&job.nzo_id);
-                self.deferred_jobs.lock().remove(&job.nzo_id);
-                self.deferred_job_rounds.lock().remove(&job.nzo_id);
-                self.wake_deferred_jobs_for_recovered_providers();
-                *self.last_provider_pause_key.lock() = None;
+                let clean_reason =
+                    partial_reason.map(|r| sanitize_error_paths_for_config(&r, &pp_cfg));
+                if let Some(ref clean) = clean_reason {
+                    job.status = JobStatus::Failed;
+                    job.fail_message = clean.clone();
+                } else {
+                    self.clear_job_provider_deferral_state(&mut job);
+                    job.status = JobStatus::Completed;
+                }
                 job.final_dir = Some(final_dir.clone());
                 job.published = true;
-                job.status = JobStatus::Completed;
                 job.completed_at = Some(Timestamp::now().as_second());
                 job.stage_log.extend(stages);
                 self.refresh_user_editable_job_fields(&mut job);
@@ -1297,13 +1404,14 @@ impl NzbEngine {
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
                 let extra_db_us = duration_to_us(db_t.elapsed());
+                let is_completed = clean_reason.is_none();
                 let perf = perf_telemetry::build_job_perf_telemetry(
                     dl_perf.as_ref(),
                     &pp_perf,
                     supp_par2_us,
                     pp_start,
                     extra_db_us,
-                    true,
+                    is_completed,
                 );
                 self.record_history_entry_with_perf(
                     &job,
@@ -1311,102 +1419,65 @@ impl NzbEngine {
                     pp_time,
                     Some(perf.clone()),
                 )?;
-                self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
-                self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
-                perf_telemetry::log_postproc_completed(
-                    &job,
-                    &final_dir,
-                    download_time,
-                    pp_time,
-                    &perf,
-                );
-
-                self.notifier
-                    .dispatch(
-                        &pp_cfg,
-                        NotifyEvent::Complete,
-                        &format!("Completed: {}", job.name),
-                        &format!("Published to {}", final_dir.display()),
-                        Some(&job.category),
-                        Some(&job.nzo_id),
-                    )
-                    .await;
-            }
-            Ok(PostProcResult::CompletedPartial {
-                final_dir,
-                reason,
-                stages,
-                script_log,
-                perf: pp_perf,
-                ..
-            }) => {
-                let pp_time = pp_start.elapsed().as_secs();
-                let db_t = Instant::now();
-                if let Some(ref sl) = script_log {
-                    let _ = self.store.insert_script_log(sl);
+                if is_completed {
+                    self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
                 }
-                let clean_reason = sanitize_error_paths_for_config(&reason, &pp_cfg);
-                job.final_dir = Some(final_dir.clone());
-                job.published = true;
-                job.status = JobStatus::Failed;
-                job.fail_message = clean_reason.clone();
-                job.completed_at = Some(Timestamp::now().as_second());
-                job.stage_log.extend(stages);
-                self.refresh_user_editable_job_fields(&mut job);
-                self.store.update_job_progress(&job)?;
-                self.clear_clean_resume_cache_for_job(&job.nzo_id);
-                let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
-                let extra_db_us = duration_to_us(db_t.elapsed());
-                let perf = perf_telemetry::build_job_perf_telemetry(
-                    dl_perf.as_ref(),
-                    &pp_perf,
-                    supp_par2_us,
-                    pp_start,
-                    extra_db_us,
-                    false,
-                );
-                self.record_history_entry_with_perf(&job, download_time, pp_time, Some(perf))?;
                 self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    outcome = "Failed",
-                    partial = true,
-                    name = %job.name,
-                    reason = %clean_reason,
-                    storage = %final_dir.display(),
-                    download_secs = download_time,
-                    postproc_secs = pp_time,
-                    "Post-processing finished with partial/broken output"
-                );
-
-                self.notifier
-                    .dispatch(
-                        &pp_cfg,
-                        NotifyEvent::Failed,
-                        &format!("Partial/Broken: {}", job.name),
-                        &format!("{clean_reason} (published to {})", final_dir.display()),
-                        Some(&job.category),
-                        Some(&job.nzo_id),
-                    )
-                    .await;
+                if let Some(clean_reason) = clean_reason {
+                    tracing::warn!(
+                        component = "pipeline",
+                        nzo_id = %job.nzo_id,
+                        outcome = "Failed",
+                        partial = true,
+                        name = %job.name,
+                        reason = %clean_reason,
+                        storage = %final_dir.display(),
+                        download_secs = download_time,
+                        postproc_secs = pp_time,
+                        "Post-processing finished with partial/broken output"
+                    );
+                    self.notifier
+                        .dispatch(
+                            &pp_cfg,
+                            NotifyEvent::Failed,
+                            &format!("Partial/Broken: {}", job.name),
+                            &format!("{clean_reason} (published to {})", final_dir.display()),
+                            Some(&job.category),
+                            Some(&job.nzo_id),
+                        )
+                        .await;
+                } else {
+                    perf_telemetry::log_postproc_completed(
+                        &job,
+                        &final_dir,
+                        download_time,
+                        pp_time,
+                        &perf,
+                    );
+                    self.notifier
+                        .dispatch(
+                            &pp_cfg,
+                            NotifyEvent::Complete,
+                            &format!("Completed: {}", job.name),
+                            &format!("Published to {}", final_dir.display()),
+                            Some(&job.category),
+                            Some(&job.nzo_id),
+                        )
+                        .await;
+                }
             }
             Ok(PostProcResult::Paused { reason, stages }) => {
-                let clean_reason = sanitize_error_paths_for_config(&reason, &pp_cfg);
-                job.status = JobStatus::Paused;
-                job.paused = true;
-                job.fail_message = clean_reason.clone();
                 job.stage_log.extend(stages);
-                self.store.update_job_progress(&job)?;
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    outcome = "Paused",
-                    name = %job.name,
-                    reason = %clean_reason,
-                    postproc_secs = pp_start.elapsed().as_secs(),
-                    "Post-processing paused"
-                );
+                self.pause_job_on_failure(
+                    &pp_cfg,
+                    &mut job,
+                    &reason,
+                    (true, pp_start.elapsed().as_secs()),
+                    "Post-processing paused",
+                    None,
+                )
+                .await
+                .map_err(|(e, _)| e)?;
             }
             Ok(PostProcResult::Failed {
                 reason,
@@ -1447,81 +1518,21 @@ impl NzbEngine {
                             },
                         );
                     }
-                    let mut failed_exhausted = false;
-                    let pp_time = pp_start.elapsed().as_secs();
-                    match pause {
-                        Par2FetchPause::TemporaryLimit(tu) => {
-                            let srv = tu.server_name.clone();
-                            let reason = tu.reason.clone();
-                            let backoff_secs = tu.retry_after_secs;
-                            let scope = tu.scope;
-                            if tu.scope == ProviderWaitScope::GlobalQueue {
-                                self.pp_provider_paused_jobs
-                                    .lock()
-                                    .insert(job.nzo_id.clone());
-                            }
-                            failed_exhausted = self
-                                .apply_provider_limit_pause(
-                                    &mut job,
-                                    tu,
-                                    JobStatus::Verifying,
-                                    download_time,
-                                )
-                                .await?;
-                            tracing::warn!(
-                                component = "pipeline",
-                                nzo_id = %job.nzo_id,
-                                server = %srv,
-                                outcome = if failed_exhausted { "Failed" } else { "Paused" },
-                                reason = %reason,
-                                backoff_secs,
-                                scope = ?scope,
-                                postproc_secs = pp_time,
-                                "Post-processing deferred/paused during PAR2 recovery fetch"
-                            );
-                        }
-                        Par2FetchPause::AuthFailure(af) => {
-                            let srv = af.server_name.clone();
-                            let reason = af.reason.clone();
-                            self.pp_provider_paused_jobs
-                                .lock()
-                                .insert(job.nzo_id.clone());
-                            self.apply_provider_auth_pause(&mut job, af, JobStatus::Verifying)
-                                .await?;
-                            tracing::warn!(
-                                component = "pipeline",
-                                nzo_id = %job.nzo_id,
-                                server = %srv,
-                                outcome = "Paused",
-                                reason = %reason,
-                                postproc_secs = pp_time,
-                                "Post-processing paused during PAR2 recovery fetch: provider auth failed"
-                            );
-                        }
-                        Par2FetchPause::RequiredServer(req_fail) => {
-                            tracing::warn!(
-                                component = "pipeline",
-                                nzo_id = %job.nzo_id,
-                                server = %req_fail.server_name,
-                                outcome = "Paused",
-                                reason = %req_fail.reason,
-                                postproc_secs = pp_time,
-                                "Post-processing paused during PAR2 recovery fetch: required server failed"
-                            );
-                            self.pp_provider_paused_jobs
-                                .lock()
-                                .insert(job.nzo_id.clone());
-                            job.status = JobStatus::Verifying;
-                            job.paused = false;
-                            self.store.update_job_progress(&job)?;
-                            self.provider_auth_paused.store(true, Ordering::SeqCst);
-                            self.pause_global(Some(format!(
-                                "Required server '{}' failed: {}",
-                                req_fail.server_name, req_fail.reason
-                            )))
-                            .await;
-                        }
-                    }
+                    let kind = match pause {
+                        Par2FetchPause::TemporaryLimit(tu) => ProviderPauseKind::TemporaryLimit(tu),
+                        Par2FetchPause::AuthFailure(af) => ProviderPauseKind::ProviderAuth(af),
+                        Par2FetchPause::RequiredServer(rf) => ProviderPauseKind::RequiredServer(rf),
+                    };
+                    let failed_exhausted = self
+                        .handle_provider_pause(
+                            &mut job,
+                            kind,
+                            "postproc_par2_fetch",
+                            JobStatus::Verifying,
+                            download_time,
+                            pp_start.elapsed().as_secs(),
+                        )
+                        .await?;
                     drop(_guard);
                     if failed_exhausted {
                         self.check_idle_and_end_of_queue().await?;
@@ -1542,45 +1553,29 @@ impl NzbEngine {
                 return Ok(false);
             }
             Err(NzbError::DiskFull(msg)) => {
-                let clean = sanitize_error_paths_for_config(&msg, &pp_cfg);
-                job.status = JobStatus::Paused;
-                job.paused = true;
-                job.fail_message = clean.clone();
-                self.store.update_job_progress(&job)?;
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    outcome = "Paused",
-                    reason = %clean,
-                    postproc_secs = pp_start.elapsed().as_secs(),
-                    "Post-processing paused: destination disk full"
-                );
-                self.notifier
-                    .dispatch(
-                        &pp_cfg,
-                        NotifyEvent::DiskFull,
-                        "Complete Disk Full",
-                        &clean,
-                        Some(&job.category),
-                        Some(&job.nzo_id),
-                    )
-                    .await;
+                self.pause_job_on_failure(
+                    &pp_cfg,
+                    &mut job,
+                    &msg,
+                    (true, pp_start.elapsed().as_secs()),
+                    "Post-processing paused: destination disk full",
+                    Some("Complete Disk Full"),
+                )
+                .await
+                .map_err(|(e, _)| e)?;
             }
             Err(e) => {
                 // Recoverable fault (e.g., publish boundary fault): preserve job state!
-                let clean = sanitize_error_paths_for_config(&e.to_string(), &pp_cfg);
-                job.status = JobStatus::Paused;
-                job.paused = true;
-                job.fail_message = clean.clone();
-                self.store.update_job_progress(&job)?;
-                tracing::warn!(
-                    component = "pipeline",
-                    nzo_id = %job.nzo_id,
-                    outcome = "Paused",
-                    reason = %clean,
-                    postproc_secs = pp_start.elapsed().as_secs(),
-                    "Post-processing paused on recoverable error"
-                );
+                self.pause_job_on_failure(
+                    &pp_cfg,
+                    &mut job,
+                    &e.to_string(),
+                    (true, pp_start.elapsed().as_secs()),
+                    "Post-processing paused on recoverable error",
+                    None,
+                )
+                .await
+                .map_err(|(e, _)| e)?;
             }
         }
 
@@ -1654,6 +1649,89 @@ impl NzbEngine {
         Ok(())
     }
 
+    async fn sleep_until_shutdown(&self, dur: Duration) -> bool {
+        let shutdown = self.shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        if self.is_shutdown_requested() {
+            return true;
+        }
+        tokio::select! {
+            _ = shutdown => true,
+            _ = tokio::time::sleep(dur) => false,
+        }
+    }
+
+    async fn wait_notified_or_shutdown(
+        &self,
+        notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+        fallback: Duration,
+    ) -> bool {
+        let shutdown = self.shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        if self.is_shutdown_requested() {
+            return true;
+        }
+        tokio::select! {
+            _ = notified => false,
+            _ = shutdown => true,
+            _ = tokio::time::sleep(fallback) => false,
+        }
+    }
+
+    async fn run_queue_worker_loop(self: Arc<Self>, is_postproc: bool) {
+        let (worker, err_msg) = if is_postproc {
+            (
+                "postproc",
+                "Post-processing worker loop error; backing off before retry",
+            )
+        } else {
+            (
+                "download",
+                "Download worker loop error; backing off before retry",
+            )
+        };
+        loop {
+            if self.is_shutdown_requested() {
+                break;
+            }
+            self.check_timed_pause_expiry();
+            let notified = self.queue_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let step = if is_postproc {
+                self.postproc_next_job().await
+            } else {
+                self.download_next_job().await
+            };
+            match step {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if self
+                        .wait_notified_or_shutdown(notified, Duration::from_secs(1))
+                        .await
+                    {
+                        break;
+                    }
+                }
+                Err(ref err) => {
+                    let clean =
+                        sanitize_error_paths_for_config(&err.to_string(), &self.config_snapshot());
+                    tracing::warn!(
+                        component = "pipeline",
+                        worker,
+                        error = %clean,
+                        "{err_msg}"
+                    );
+                    if self.sleep_until_shutdown(Duration::from_millis(250)).await {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Spawn all 5 background daemon loops:
     /// 1. Concurrent download worker
     /// 2. Concurrent post-processing worker (runs in parallel while next job downloads!)
@@ -1666,109 +1744,9 @@ impl NzbEngine {
 
         let mut handles = Vec::new();
 
-        // 1. Download worker loop (event-driven idle wait with 1s safety fallback)
-        let dl_eng = self.clone();
-        handles.push(tokio::spawn(async move {
-            loop {
-                if dl_eng.is_shutdown_requested() {
-                    break;
-                }
-                dl_eng.check_timed_pause_expiry();
-                let notified = dl_eng.queue_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                match dl_eng.download_next_job().await {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        let shutdown = dl_eng.shutdown_notify.notified();
-                        tokio::pin!(shutdown);
-                        shutdown.as_mut().enable();
-                        if dl_eng.is_shutdown_requested() {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = notified => {}
-                            _ = shutdown => break,
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        }
-                    }
-                    Err(ref err) => {
-                        let clean = sanitize_error_paths_for_config(
-                            &err.to_string(),
-                            &dl_eng.config_snapshot(),
-                        );
-                        tracing::warn!(
-                            component = "pipeline",
-                            worker = "download",
-                            error = %clean,
-                            "Download worker loop error; backing off before retry"
-                        );
-                        let shutdown = dl_eng.shutdown_notify.notified();
-                        tokio::pin!(shutdown);
-                        shutdown.as_mut().enable();
-                        if dl_eng.is_shutdown_requested() {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = shutdown => break,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
-                    }
-                }
-            }
-        }));
-
-        // 2. Concurrent Post-Processing worker loop (event-driven idle wait with 1s safety fallback)
-        let pp_eng = self.clone();
-        handles.push(tokio::spawn(async move {
-            loop {
-                if pp_eng.is_shutdown_requested() {
-                    break;
-                }
-                pp_eng.check_timed_pause_expiry();
-                let notified = pp_eng.queue_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                match pp_eng.postproc_next_job().await {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        let shutdown = pp_eng.shutdown_notify.notified();
-                        tokio::pin!(shutdown);
-                        shutdown.as_mut().enable();
-                        if pp_eng.is_shutdown_requested() {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = notified => {}
-                            _ = shutdown => break,
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        }
-                    }
-                    Err(ref err) => {
-                        let clean = sanitize_error_paths_for_config(
-                            &err.to_string(),
-                            &pp_eng.config_snapshot(),
-                        );
-                        tracing::warn!(
-                            component = "pipeline",
-                            worker = "postproc",
-                            error = %clean,
-                            "Post-processing worker loop error; backing off before retry"
-                        );
-                        let shutdown = pp_eng.shutdown_notify.notified();
-                        tokio::pin!(shutdown);
-                        shutdown.as_mut().enable();
-                        if pp_eng.is_shutdown_requested() {
-                            break;
-                        }
-                        tokio::select! {
-                            _ = shutdown => break,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
-                    }
-                }
-            }
-        }));
+        // 1. Download & 2. Concurrent Post-Processing worker loops (event-driven idle wait with 1s fallback)
+        handles.push(tokio::spawn(self.clone().run_queue_worker_loop(false)));
+        handles.push(tokio::spawn(self.clone().run_queue_worker_loop(true)));
 
         // 3. Watch-folder loop
         let w_eng = self.clone();
@@ -1786,28 +1764,14 @@ impl NzbEngine {
                 };
                 if has_watch {
                     let _ = w_eng.scan_watch_dir(true).await;
-                    let shutdown = w_eng.shutdown_notify.notified();
-                    tokio::pin!(shutdown);
-                    shutdown.as_mut().enable();
-                    if w_eng.is_shutdown_requested() {
+                    if w_eng.sleep_until_shutdown(Duration::from_secs(secs)).await {
                         break;
                     }
-                    tokio::select! {
-                        _ = shutdown => break,
-                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
-                    }
-                } else {
-                    let shutdown = w_eng.shutdown_notify.notified();
-                    tokio::pin!(shutdown);
-                    shutdown.as_mut().enable();
-                    if w_eng.is_shutdown_requested() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = notified => {}
-                        _ = shutdown => break,
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
+                } else if w_eng
+                    .wait_notified_or_shutdown(notified, Duration::from_secs(5))
+                    .await
+                {
+                    break;
                 }
             }
         }));
@@ -1827,15 +1791,11 @@ impl NzbEngine {
                         .unwrap_or_else(|| c.rss_rate_mins.max(1) * 60)
                         .max(1)
                 };
-                let shutdown = rss_eng.shutdown_notify.notified();
-                tokio::pin!(shutdown);
-                shutdown.as_mut().enable();
-                if rss_eng.is_shutdown_requested() {
+                if rss_eng
+                    .sleep_until_shutdown(Duration::from_secs(interval_secs))
+                    .await
+                {
                     break;
-                }
-                tokio::select! {
-                    _ = shutdown => break,
-                    _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
                 }
                 let should_poll = {
                     let c = rss_eng.config.lock();
@@ -1894,29 +1854,17 @@ impl NzbEngine {
                         }
                     });
                 }
-                if has_schedules {
-                    let shutdown = sch_eng.shutdown_notify.notified();
-                    tokio::pin!(shutdown);
-                    shutdown.as_mut().enable();
-                    if sch_eng.is_shutdown_requested() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = shutdown => break,
-                        _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
-                    }
+                let stop = if has_schedules {
+                    sch_eng
+                        .sleep_until_shutdown(Duration::from_millis(poll_ms))
+                        .await
                 } else {
-                    let shutdown = sch_eng.shutdown_notify.notified();
-                    tokio::pin!(shutdown);
-                    shutdown.as_mut().enable();
-                    if sch_eng.is_shutdown_requested() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = notified => {}
-                        _ = shutdown => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
+                    sch_eng
+                        .wait_notified_or_shutdown(notified, Duration::from_secs(2))
+                        .await
+                };
+                if stop {
+                    break;
                 }
             }
         }));

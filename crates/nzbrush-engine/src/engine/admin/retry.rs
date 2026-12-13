@@ -42,6 +42,11 @@ fn run_retry_pre_cleanup_hook(nzo_id: &str) {
     }
 }
 
+enum RetryDispatch<'a> {
+    Handled(RetryOutcome),
+    NeedsInPlace(RetryGateGuard<'a>),
+}
+
 impl NzbEngine {
     #[cfg(test)]
     pub(crate) fn set_retry_pre_cleanup_hook(nzo_id: &str, hook: impl FnOnce() + Send + 'static) {
@@ -79,13 +84,13 @@ impl NzbEngine {
         })
     }
 
-    pub fn retry_job_with_filename(
-        self: &Arc<Self>,
-        nzo_id: &str,
+    fn prepare_retry_dispatch<'a>(
+        self: &'a Arc<Self>,
+        nzo_id: &'a str,
         supplemental_nzb: Option<(&str, &[u8])>,
-        new_password: Option<String>,
-    ) -> Result<RetryOutcome> {
-        let Some(_gate) = self.try_acquire_retry_gate(nzo_id) else {
+        new_password: &mut Option<String>,
+    ) -> Result<RetryDispatch<'a>> {
+        let Some(gate) = self.try_acquire_retry_gate(nzo_id) else {
             let reason = "A retry of this job is already starting";
             tracing::warn!(
                 component = "admin",
@@ -93,14 +98,16 @@ impl NzbEngine {
                 reason,
                 "Retry refused"
             );
-            return Ok(RetryOutcome::Refused(reason.into()));
+            return Ok(RetryDispatch::Handled(RetryOutcome::Refused(reason.into())));
         };
         if let Some(job) = self.store.get_job(nzo_id)? {
             return match job.status {
-                JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
-                JobStatus::Queued | JobStatus::Paused => {
-                    self.retry_in_place(nzo_id, supplemental_nzb, new_password)
-                }
+                JobStatus::Failed => Ok(RetryDispatch::Handled(self.retry_failed_job(
+                    &job,
+                    supplemental_nzb,
+                    new_password.take(),
+                )?)),
+                JobStatus::Queued | JobStatus::Paused => Ok(RetryDispatch::NeedsInPlace(gate)),
                 _ => {
                     let reason = format!("Job is {}, not a failed attempt", job.status.as_str());
                     tracing::warn!(
@@ -110,11 +117,27 @@ impl NzbEngine {
                         reason = %reason,
                         "Retry refused"
                     );
-                    Ok(RetryOutcome::Refused(reason))
+                    Ok(RetryDispatch::Handled(RetryOutcome::Refused(reason)))
                 }
             };
         }
-        self.retry_missing_job_fallback(nzo_id, new_password)
+        Ok(RetryDispatch::Handled(
+            self.retry_missing_job_fallback(nzo_id, new_password.take())?,
+        ))
+    }
+
+    pub fn retry_job_with_filename(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        supplemental_nzb: Option<(&str, &[u8])>,
+        mut new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        match self.prepare_retry_dispatch(nzo_id, supplemental_nzb, &mut new_password)? {
+            RetryDispatch::Handled(out) => Ok(out),
+            RetryDispatch::NeedsInPlace(_gate) => {
+                self.retry_in_place(nzo_id, supplemental_nzb, new_password)
+            }
+        }
     }
 
     /// Non-blocking async variant of [`Self::retry_job`] for Tokio handlers: offloads on-disk
@@ -141,39 +164,15 @@ impl NzbEngine {
         self: &Arc<Self>,
         nzo_id: &str,
         supplemental_nzb: Option<(&str, &[u8])>,
-        new_password: Option<String>,
+        mut new_password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let Some(_gate) = self.try_acquire_retry_gate(nzo_id) else {
-            let reason = "A retry of this job is already starting";
-            tracing::warn!(
-                component = "admin",
-                nzo_id = %nzo_id,
-                reason,
-                "Retry refused"
-            );
-            return Ok(RetryOutcome::Refused(reason.into()));
-        };
-        if let Some(job) = self.store.get_job(nzo_id)? {
-            return match job.status {
-                JobStatus::Failed => self.retry_failed_job(&job, supplemental_nzb, new_password),
-                JobStatus::Queued | JobStatus::Paused => {
-                    self.retry_in_place_async(nzo_id, supplemental_nzb, new_password)
-                        .await
-                }
-                _ => {
-                    let reason = format!("Job is {}, not a failed attempt", job.status.as_str());
-                    tracing::warn!(
-                        component = "admin",
-                        nzo_id = %nzo_id,
-                        status = %job.status.as_str(),
-                        reason = %reason,
-                        "Retry refused"
-                    );
-                    Ok(RetryOutcome::Refused(reason))
-                }
-            };
+        match self.prepare_retry_dispatch(nzo_id, supplemental_nzb, &mut new_password)? {
+            RetryDispatch::Handled(out) => Ok(out),
+            RetryDispatch::NeedsInPlace(_gate) => {
+                self.retry_in_place_async(nzo_id, supplemental_nzb, new_password)
+                    .await
+            }
         }
-        self.retry_missing_job_fallback(nzo_id, new_password)
     }
 
     fn retry_missing_job_fallback(
@@ -252,7 +251,14 @@ impl NzbEngine {
             })?;
             if fallback_pw.is_none() {
                 fallback_pw = extract_braced_password_after_cat_prefix(&entry.name)
-                    .or_else(|| parsed.document.meta.password.clone().filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        parsed
+                            .document
+                            .meta
+                            .password
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| {
                         parsed
                             .document
@@ -460,6 +466,26 @@ impl NzbEngine {
         Ok(RetryOutcome::Started(new_id))
     }
 
+    fn job_needing_postproc_resume_check(
+        &self,
+        nzo_id: &str,
+        has_supplemental_nzb: bool,
+    ) -> Result<Option<JobRecord>> {
+        if has_supplemental_nzb {
+            return Ok(None);
+        }
+        match self.store.get_job(nzo_id)? {
+            Some(job) if job.status == JobStatus::Paused && !job.published => {
+                if self.should_invalidate_unverified_checkpoint_for_retry(nzo_id)? {
+                    Ok(None)
+                } else {
+                    Ok(Some(job))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Resume a job that never left the queue (e.g. paused for a password) under its own ID.
     fn retry_in_place(
         &self,
@@ -467,20 +493,11 @@ impl NzbEngine {
         supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let resume_in_postproc = if supplemental_nzb.is_none() {
-            match self.store.get_job(nzo_id)? {
-                Some(job) if job.status == JobStatus::Paused && !job.published => {
-                    if self.should_invalidate_unverified_checkpoint_for_retry(nzo_id)? {
-                        false
-                    } else {
-                        self.can_resume_in_postproc(&job)?
-                    }
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let resume_in_postproc =
+            match self.job_needing_postproc_resume_check(nzo_id, supplemental_nzb.is_some())? {
+                Some(job) => self.can_resume_in_postproc(&job)?,
+                None => false,
+            };
         self.apply_retry_in_place(nzo_id, supplemental_nzb, new_password, resume_in_postproc)
     }
 
@@ -490,20 +507,11 @@ impl NzbEngine {
         supplemental_nzb: Option<(&str, &[u8])>,
         new_password: Option<String>,
     ) -> Result<RetryOutcome> {
-        let resume_in_postproc = if supplemental_nzb.is_none() {
-            match self.store.get_job(nzo_id)? {
-                Some(job) if job.status == JobStatus::Paused && !job.published => {
-                    if self.should_invalidate_unverified_checkpoint_for_retry(nzo_id)? {
-                        false
-                    } else {
-                        self.can_resume_in_postproc_async(&job).await?
-                    }
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let resume_in_postproc =
+            match self.job_needing_postproc_resume_check(nzo_id, supplemental_nzb.is_some())? {
+                Some(job) => self.can_resume_in_postproc_async(&job).await?,
+                None => false,
+            };
         #[cfg(test)]
         {
             let hook = self.retry_pre_apply_hook.lock().take();
@@ -550,11 +558,10 @@ impl NzbEngine {
                 }
             }
             let existing_job = self.store.get_job(nzo_id)?;
-            let (_added, replaced_filenames) = match self.store.merge_retry_nzb_in_place_detailed_tx(
-                nzo_id,
-                &doc,
-                new_password.as_deref(),
-            )? {
+            let (_added, replaced_filenames) = match self
+                .store
+                .merge_retry_nzb_in_place_detailed_tx(nzo_id, &doc, new_password.as_deref())?
+            {
                 Ok(outcome) => outcome,
                 Err(reason) => {
                     tracing::warn!(
@@ -686,19 +693,18 @@ impl NzbEngine {
             .map(|j| j.category.as_str())
             .unwrap_or(hist.category.as_str())
             .trim();
-        let explicit_category = (!prev_cat.is_empty()
-            && prev_cat != "*"
-            && !prev_cat.eq_ignore_ascii_case("Default"))
-        .then(|| prev_cat.to_string())
-        .or_else(|| {
-            source
-                .as_ref()
-                .and_then(|o| o.category.clone())
-                .filter(|c| {
-                    let t = c.trim();
-                    !t.is_empty() && t != "*" && !t.eq_ignore_ascii_case("Default")
-                })
-        });
+        let explicit_category =
+            (!prev_cat.is_empty() && prev_cat != "*" && !prev_cat.eq_ignore_ascii_case("Default"))
+                .then(|| prev_cat.to_string())
+                .or_else(|| {
+                    source
+                        .as_ref()
+                        .and_then(|o| o.category.clone())
+                        .filter(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && t != "*" && !t.eq_ignore_ascii_case("Default")
+                        })
+                });
         let effective_password = password
             .or_else(|| {
                 old_job

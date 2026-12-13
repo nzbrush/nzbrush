@@ -1,3 +1,13 @@
+macro_rules! emit_dual_log {
+    ($engine:expr, $level:expr, $component:literal, $fallback_msg:expr, $($tracing_stmt:tt)+) => {
+        if $engine.logging_runtime.lock().is_some() {
+            $($tracing_stmt)+
+        } else {
+            $engine.record_log($level, $component, $fallback_msg);
+        }
+    };
+}
+
 mod admin;
 mod checkpoint;
 mod control;
@@ -31,9 +41,9 @@ use nzbrush_core::archive::{
 };
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::{
-    redact_url_secrets, CategoryConfig, Config, DupAction, IndexerConfig, NotificationChannel,
-    NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction, ScheduleItem,
-    ServerConfig, SortingRule,
+    redact_url_secrets, redact_urls_in_text, CategoryConfig, Config, DupAction, IndexerConfig,
+    NotificationChannel, NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction,
+    ScheduleItem, ServerConfig, SortingRule,
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
@@ -1128,32 +1138,6 @@ impl NzbEngine {
             perf_telemetry: None,
         }
     }
-}
-
-fn redact_urls_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest
-        .find("http://")
-        .into_iter()
-        .chain(rest.find("https://"))
-        .chain(rest.find("socks5://"))
-        .chain(rest.find("socks5h://"))
-        .min()
-    {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        let end = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ',' | ';')
-            })
-            .unwrap_or(after.len());
-        let candidate = &after[..end];
-        out.push_str(&redact_url_secrets(candidate));
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Stop flags of one running post-processing worker. `stop` is what the PP stages and PAR2

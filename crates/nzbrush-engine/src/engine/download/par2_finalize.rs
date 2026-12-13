@@ -37,6 +37,32 @@ impl NzbEngine {
             .map(|hdr| check_rar_volume(fpath, Some(hdr)))
     }
 
+    async fn truncate_active_file(
+        disk_coord: &mut super::disk_write_coord::DiskWriteCoordinator,
+        af: &mut ActiveFileState,
+        active_files: Option<&mut HashMap<usize, ActiveFileState>>,
+        telemetry: &mut DownloadPipelineTelemetry,
+        authoritative_len: u64,
+    ) -> Result<()> {
+        let fidx = af.file.file_index;
+        let fpath = af.fpath.clone();
+        let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
+        disk_coord
+            .run_file_op(
+                DiskFileOp::Truncate {
+                    file_index: fidx,
+                    path: fpath,
+                    authoritative_len,
+                    prealloc_target,
+                },
+                Some(af),
+                active_files,
+                telemetry,
+            )
+            .await?;
+        Ok(())
+    }
+
     fn effective_truncate_prealloc(assembler: &FileAssembler) -> Option<u64> {
         if assembler.direct_write() || assembler.contiguous_verified_prefix() > 0 {
             assembler.preallocation_target()
@@ -300,22 +326,7 @@ impl NzbEngine {
 
         // Barrier prior in-flight batches for this file and truncate any post-EOF bytes on
         // `DiskWriter` before updating SQLite or running off-thread PAR2 disk backfill reads.
-        let fidx = af.file.file_index;
-        let fpath = af.fpath.clone();
-        let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
-        disk_coord
-            .run_file_op(
-                DiskFileOp::Truncate {
-                    file_index: fidx,
-                    path: fpath,
-                    authoritative_len: spec.length,
-                    prealloc_target,
-                },
-                Some(af),
-                None,
-                telemetry,
-            )
-            .await?;
+        Self::truncate_active_file(disk_coord, af, None, telemetry, spec.length).await?;
 
         NzbEngine::flush_segment_db_batches(
             store,
@@ -706,39 +717,14 @@ impl NzbEngine {
                         .map(|m| m.len())
                 }),
                 Ok(_) => None,
-                Err(NzbError::DiskFull(msg)) => {
-                    job.bytes_downloaded = job
-                        .bytes_downloaded
-                        .saturating_sub(af.accepted_unflushed_bytes);
-                    af.accepted_unflushed_bytes = 0;
-                    NzbEngine::flush_segment_db_batches(
-                        store,
-                        &job.nzo_id,
-                        af.file.file_index,
-                        &mut af.pending_db_verified,
-                        &mut af.pending_delta_bytes,
-                        &mut af.pending_db_states,
-                        &mut af.file_meta_dirty,
-                        af.last_total_size,
-                        af.last_declared_crc32,
-                        af.last_has_unverified_part_crc,
-                        af.last_declared_file_crc_conflicted,
-                    )?;
-                    streaming_par2.clear_file_state(&af.file.filename);
-                    let fidx = af.file.file_index;
-                    let _ = disk_coord
-                        .run_file_op(
-                            DiskFileOp::Close { file_index: fidx },
-                            Some(&mut af),
-                            Some(active_files),
-                            telemetry,
-                        )
-                        .await;
-                    af.assembler.close_open_file();
-                    return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
-                }
-                Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                Err(err @ (NzbError::DiskFull(_) | NzbError::Io(_) | NzbError::Storage(_))) => {
                     let fname = af.file.filename.clone();
+                    let outcome = match err {
+                        NzbError::DiskFull(msg) => DownloadPhaseOutcome::PausedByDiskFull(msg),
+                        e => DownloadPhaseOutcome::InterruptedForRecovery(format!(
+                            "Storage I/O error writing '{fname}': {e}"
+                        )),
+                    };
                     job.bytes_downloaded = job
                         .bytes_downloaded
                         .saturating_sub(af.accepted_unflushed_bytes);
@@ -767,9 +753,7 @@ impl NzbEngine {
                         )
                         .await;
                     af.assembler.close_open_file();
-                    return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
-                        "Storage I/O error writing '{fname}': {e}"
-                    ))));
+                    return Ok(Some(outcome));
                 }
                 Err(_) => None,
             }
@@ -795,47 +779,32 @@ impl NzbEngine {
         // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and
         // registration, and simultaneously detecting whether this file contains PAR2 recovery slices
         // (critical for obfuscated `<random>.par2` or extensionless PAR2 recovery volumes).
+        let known_par2 = af.detected_par2_payload || af.file.is_par2;
         let (mut is_par2_on_disk, mut loaded_par2_sets, file_has_recovery_slices) =
-            if af.detected_par2_payload || af.file.is_par2 {
-                if pre_check_file_len.is_some() {
-                    let p = af.fpath.clone();
-                    let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
-                    let (sets, has_recovery) = tokio::task::spawn_blocking(move || {
-                        let _enter = span.enter();
-                        let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
-                        let has_recovery = sets
-                            .as_ref()
-                            .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                            || file_has_par2_recovery_slices_with_scan(&p, true, true);
-                        (sets, has_recovery)
-                    })
-                    .await
-                    .unwrap_or((None, false));
-                    (true, sets, has_recovery)
-                } else {
-                    (true, None, false)
-                }
-            } else if pre_check_file_len.is_some() {
+            if pre_check_file_len.is_some() {
                 let p = af.fpath.clone();
                 let has_verified_prefix =
                     NzbEngine::assembler_has_flushed_verified_prefix(&af.assembler);
+                let deep_scan = known_par2 || !has_verified_prefix;
                 let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
                 tokio::task::spawn_blocking(move || {
                     let _enter = span.enter();
-                    if !NzbEngine::is_par2_file_on_disk(false, &p, has_verified_prefix) {
+                    if !known_par2
+                        && !NzbEngine::is_par2_file_on_disk(false, &p, has_verified_prefix)
+                    {
                         return (false, None, false);
                     }
                     let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
                     let has_recovery = sets
                         .as_ref()
                         .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                        || file_has_par2_recovery_slices_with_scan(&p, true, !has_verified_prefix);
+                        || file_has_par2_recovery_slices_with_scan(&p, true, deep_scan);
                     (true, sets, has_recovery)
                 })
                 .await
-                .unwrap_or((false, None, false))
+                .unwrap_or((known_par2, None, false))
             } else {
-                (false, None, false)
+                (known_par2, None, false)
             };
         let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         if is_par2_on_disk && af.counted_missing_data_segs > 0 {
@@ -860,22 +829,14 @@ impl NzbEngine {
                     .is_some_and(|sets| !sets.is_empty())
                 {
                     let _ = af.assembler.apply_authoritative_size_in_memory(contig);
-                    let fidx = af.file.file_index;
-                    let fpath = af.fpath.clone();
-                    let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
-                    disk_coord
-                        .run_file_op(
-                            DiskFileOp::Truncate {
-                                file_index: fidx,
-                                path: fpath,
-                                authoritative_len: contig,
-                                prealloc_target,
-                            },
-                            Some(&mut af),
-                            Some(active_files),
-                            telemetry,
-                        )
-                        .await?;
+                    Self::truncate_active_file(
+                        disk_coord,
+                        &mut af,
+                        Some(active_files),
+                        telemetry,
+                        contig,
+                    )
+                    .await?;
                 }
             }
         } else if !is_par2_on_disk && af.assembler.authoritative_size().is_none() {

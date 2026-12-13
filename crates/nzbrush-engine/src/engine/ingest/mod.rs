@@ -12,20 +12,21 @@ struct WatchContainerIngestOutcome {
 }
 
 impl NzbEngine {
-    /// Add one or more NZBs from raw bytes (raw `.nzb` or compressed container `.gz/.bz2/.zip/.rar/.7z`).
-    pub async fn add_nzb_bytes(
-        &self,
+    fn extract_and_log_container_entries<F>(
         filename: &str,
-        raw: &[u8],
-        opts: AddJobOptions,
-    ) -> Result<AddJobOutcome> {
-        let raw_len = raw.len();
-        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
+        raw_len: usize,
+        source_kind: &str,
+        extractor: F,
+    ) -> Result<Vec<nzbrush_core::nzb::ExtractedNzbEntry>>
+    where
+        F: FnOnce() -> Result<Vec<nzbrush_core::nzb::ExtractedNzbEntry>>,
+    {
+        let entries = extractor().inspect_err(|e| {
             tracing::warn!(
                 component = "ingest",
                 filename = %sanitize_log_filename(filename),
                 raw_bytes = raw_len,
-                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
+                source_kind = if source_kind.is_empty() { "upload" } else { source_kind },
                 error = %sanitize_log_filename(&e.to_string()),
                 "Failed extracting NZB from input/container"
             );
@@ -45,6 +46,22 @@ impl NzbEngine {
                 "Extracted NZB entries from container"
             );
         }
+        Ok(entries)
+    }
+
+    /// Add one or more NZBs from raw bytes (raw `.nzb` or compressed container `.gz/.bz2/.zip/.rar/.7z`).
+    pub async fn add_nzb_bytes(
+        &self,
+        filename: &str,
+        raw: &[u8],
+        opts: AddJobOptions,
+    ) -> Result<AddJobOutcome> {
+        let entries = Self::extract_and_log_container_entries(
+            filename,
+            raw.len(),
+            &opts.source_kind,
+            || extract_nzbs_from_container(filename, raw),
+        )?;
         self.ingest_extracted_nzb_entries(entries, opts).await
     }
 
@@ -62,32 +79,12 @@ impl NzbEngine {
     where
         F: FnMut(&HashSet<usize>, bool),
     {
-        let raw_len = raw.len();
-        let entries = extract_nzbs_from_container(filename, raw).inspect_err(|e| {
-            tracing::warn!(
-                component = "ingest",
-                filename = %sanitize_log_filename(filename),
-                raw_bytes = raw_len,
-                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
-                error = %sanitize_log_filename(&e.to_string()),
-                "Failed extracting NZB from input/container"
-            );
-        })?;
-        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
-            let extracted_names: Vec<String> = entries
-                .iter()
-                .take(20)
-                .map(|e| sanitize_log_filename(&e.name))
-                .collect();
-            tracing::debug!(
-                component = "ingest",
-                container = %sanitize_log_filename(filename),
-                raw_bytes = raw_len,
-                extracted_count = entries.len(),
-                extracted_names = ?extracted_names,
-                "Extracted NZB entries from container"
-            );
-        }
+        let entries = Self::extract_and_log_container_entries(
+            filename,
+            raw.len(),
+            &opts.source_kind,
+            || extract_nzbs_from_container(filename, raw),
+        )?;
 
         let is_multi_entry = entries.len() > 1;
         let mut outcome = WatchContainerIngestOutcome {
@@ -159,31 +156,10 @@ impl NzbEngine {
         opts: AddJobOptions,
     ) -> Result<AddJobOutcome> {
         let raw_len = raw.len();
-        let entries = extract_nzbs_from_container_owned(filename, raw).inspect_err(|e| {
-            tracing::warn!(
-                component = "ingest",
-                filename = %sanitize_log_filename(filename),
-                raw_bytes = raw_len,
-                source_kind = if opts.source_kind.is_empty() { "upload" } else { opts.source_kind.as_str() },
-                error = %sanitize_log_filename(&e.to_string()),
-                "Failed extracting NZB from input/container"
-            );
-        })?;
-        if entries.len() != 1 || entries.first().is_some_and(|e| e.name != filename) {
-            let extracted_names: Vec<String> = entries
-                .iter()
-                .take(20)
-                .map(|e| sanitize_log_filename(&e.name))
-                .collect();
-            tracing::debug!(
-                component = "ingest",
-                container = %sanitize_log_filename(filename),
-                raw_bytes = raw_len,
-                extracted_count = entries.len(),
-                extracted_names = ?extracted_names,
-                "Extracted NZB entries from container"
-            );
-        }
+        let entries =
+            Self::extract_and_log_container_entries(filename, raw_len, &opts.source_kind, || {
+                extract_nzbs_from_container_owned(filename, raw)
+            })?;
         self.ingest_extracted_nzb_entries(entries, opts).await
     }
 

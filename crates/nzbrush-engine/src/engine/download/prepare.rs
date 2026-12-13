@@ -854,6 +854,33 @@ impl NzbEngine {
         })))
     }
 
+    async fn apply_and_truncate_authoritative_size(
+        disk_coord: &mut super::disk_write_coord::DiskWriteCoordinator,
+        telemetry: &mut DownloadPipelineTelemetry,
+        assembler: &mut FileAssembler,
+        file_index: usize,
+        fpath: &Path,
+        auth_len: u64,
+    ) -> Result<nzbrush_core::storage::AuthoritativeSizeReport> {
+        let rep = assembler.apply_authoritative_size_in_memory(auth_len);
+        if fpath.is_file() {
+            disk_coord
+                .run_file_op(
+                    DiskFileOp::Truncate {
+                        file_index,
+                        path: fpath.to_path_buf(),
+                        authoritative_len: auth_len,
+                        prealloc_target: assembler.preallocation_target(),
+                    },
+                    None,
+                    None,
+                    telemetry,
+                )
+                .await?;
+        }
+        Ok(rep)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit_next_pending_file(
         &self,
@@ -916,14 +943,17 @@ impl NzbEngine {
         };
 
         let fpath = job.work_dir.join(&file.filename);
-        let mut assembler = FileAssembler::new(
-            fpath.clone(),
-            cfg.direct_write,
-            cfg.article_cache_limit_bytes,
-            self.limiter.metrics.clone(),
-        )
-        .with_declared_wire_bytes(file.declared_bytes)
-        .with_fault_probe(self.faults.storage_fault_probe());
+        let make_assembler = || {
+            FileAssembler::new(
+                fpath.clone(),
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+                self.limiter.metrics.clone(),
+            )
+            .with_declared_wire_bytes(file.declared_bytes)
+            .with_fault_probe(self.faults.storage_fault_probe())
+        };
+        let mut assembler = make_assembler();
 
         // Guard against edge-case migrated/resumed rows marked Verified without offset/len
         let mut raw_segments = self.store.get_file_segments(&job.nzo_id, file.file_index)?;
@@ -1009,6 +1039,30 @@ impl NzbEngine {
             let mut invalidated_bytes: u64 = 0;
 
             if untracked_verified.is_empty() {
+                let try_restore_clean_segments = |asm: &mut FileAssembler,
+                                                  ranges: &[(u64, u64)],
+                                                  total_size: Option<u64>,
+                                                  declared_crc32: Option<u32>,
+                                                  unverified: bool,
+                                                  conflicted: bool|
+                 -> bool {
+                    let skipped = asm.restore_verified_segments(persisted_verified.clone());
+                    if skipped.is_empty() && asm.overlap_conflict().is_none() {
+                        asm.mark_preexisting_ranges(ranges);
+                        asm.set_expected_meta(
+                            total_size.or(file.actual_total_size),
+                            declared_crc32.or(file.declared_crc32),
+                        );
+                        asm.restore_crc_flags(
+                            unverified || db_unverified,
+                            conflicted || db_conflicted,
+                        );
+                        true
+                    } else {
+                        *asm = make_assembler();
+                        false
+                    }
+                };
                 if let Some(mut cached) = cached_resume {
                     let meta_matches = persisted_verified.len() == cached.verified_segment_count
                         && cached_resume_matches_disk(&fpath, &cached);
@@ -1026,62 +1080,35 @@ impl NzbEngine {
                                 resume_mode = "clean_memory_cache";
                             }
                         }
-                        if !restored_clean {
-                            let skipped =
-                                assembler.restore_verified_segments(persisted_verified.clone());
-                            if skipped.is_empty() && assembler.overlap_conflict().is_none() {
-                                assembler.mark_preexisting_ranges(&cached.ranges);
-                                assembler.set_expected_meta(
-                                    cached.total_size.or(file.actual_total_size),
-                                    cached.declared_crc32.or(file.declared_crc32),
-                                );
-                                assembler.restore_crc_flags(
-                                    cached.has_unverified_part_crc || db_unverified,
-                                    cached.declared_file_crc_conflicted || db_conflicted,
-                                );
-                                restored_clean = true;
-                                resume_mode = "clean_memory_cache";
-                            } else {
-                                assembler = FileAssembler::new(
-                                    fpath.clone(),
-                                    cfg.direct_write,
-                                    cfg.article_cache_limit_bytes,
-                                    self.limiter.metrics.clone(),
-                                )
-                                .with_declared_wire_bytes(file.declared_bytes)
-                                .with_fault_probe(self.faults.storage_fault_probe());
-                            }
+                        if !restored_clean
+                            && try_restore_clean_segments(
+                                &mut assembler,
+                                &cached.ranges,
+                                cached.total_size,
+                                cached.declared_crc32,
+                                cached.has_unverified_part_crc,
+                                cached.declared_file_crc_conflicted,
+                            )
+                        {
+                            restored_clean = true;
+                            resume_mode = "clean_memory_cache";
                         }
                     }
                 } else if let Some(rec) = persisted_clean {
                     if !rec.completed
                         && persisted_verified.len() == rec.verified_segment_count
                         && disk_signature_matches(&fpath, &rec)
+                        && try_restore_clean_segments(
+                            &mut assembler,
+                            &rec.ranges,
+                            rec.total_size,
+                            rec.declared_crc32,
+                            clean_unverified,
+                            clean_conflicted,
+                        )
                     {
-                        let skipped =
-                            assembler.restore_verified_segments(persisted_verified.clone());
-                        if skipped.is_empty() && assembler.overlap_conflict().is_none() {
-                            assembler.mark_preexisting_ranges(&rec.ranges);
-                            assembler.set_expected_meta(
-                                rec.total_size.or(file.actual_total_size),
-                                rec.declared_crc32.or(file.declared_crc32),
-                            );
-                            assembler.restore_crc_flags(
-                                clean_unverified || db_unverified,
-                                clean_conflicted || db_conflicted,
-                            );
-                            restored_clean = true;
-                            resume_mode = "clean_restart_checkpoint";
-                        } else {
-                            assembler = FileAssembler::new(
-                                fpath.clone(),
-                                cfg.direct_write,
-                                cfg.article_cache_limit_bytes,
-                                self.limiter.metrics.clone(),
-                            )
-                            .with_declared_wire_bytes(file.declared_bytes)
-                            .with_fault_probe(self.faults.storage_fault_probe());
-                        }
+                        restored_clean = true;
+                        resume_mode = "clean_restart_checkpoint";
                     }
                 }
             }
@@ -1138,22 +1165,15 @@ impl NzbEngine {
 
             if let Some(ref spec) = matched_par2_spec {
                 let was_auth = assembler.authoritative_size() == Some(spec.length);
-                let resize_rep = assembler.apply_authoritative_size_in_memory(spec.length);
-                if fpath.is_file() {
-                    disk_coord
-                        .run_file_op(
-                            DiskFileOp::Truncate {
-                                file_index: file.file_index,
-                                path: fpath.clone(),
-                                authoritative_len: spec.length,
-                                prealloc_target: assembler.preallocation_target(),
-                            },
-                            None,
-                            None,
-                            telemetry,
-                        )
-                        .await?;
-                }
+                let resize_rep = Self::apply_and_truncate_authoritative_size(
+                    disk_coord,
+                    telemetry,
+                    &mut assembler,
+                    file.file_index,
+                    &fpath,
+                    spec.length,
+                )
+                .await?;
                 if !resize_rep.evicted_segments.is_empty() {
                     invalidated_segs.extend(resize_rep.evicted_segments.iter().copied());
                     invalidated_bytes = invalidated_bytes.saturating_add(resize_rep.evicted_bytes);
@@ -1228,22 +1248,15 @@ impl NzbEngine {
 
         if let Some(ref spec) = matched_par2_spec {
             if assembler.authoritative_size() != Some(spec.length) {
-                let _ = assembler.apply_authoritative_size_in_memory(spec.length);
-                if fpath.is_file() {
-                    disk_coord
-                        .run_file_op(
-                            DiskFileOp::Truncate {
-                                file_index: file.file_index,
-                                path: fpath.clone(),
-                                authoritative_len: spec.length,
-                                prealloc_target: assembler.preallocation_target(),
-                            },
-                            None,
-                            None,
-                            telemetry,
-                        )
-                        .await?;
-                }
+                let _ = Self::apply_and_truncate_authoritative_size(
+                    disk_coord,
+                    telemetry,
+                    &mut assembler,
+                    file.file_index,
+                    &fpath,
+                    spec.length,
+                )
+                .await?;
             }
             if file.actual_total_size != Some(spec.length) {
                 file.actual_total_size = Some(spec.length);

@@ -1,5 +1,6 @@
 use super::super::checkpoint::{
-    file_has_par2_recovery_slices_intact, DeferredTentativeFile, DownloadPhaseOutcome,
+    file_has_par2_recovery_slices_intact, ActiveFileState, DeferredTentativeFile,
+    DirectUnpackStats, DownloadPhaseOutcome,
 };
 use super::super::*;
 use super::{
@@ -7,7 +8,84 @@ use super::{
     DiskFileOp, DownloadTeardownState, TelemetryEvent,
 };
 
+fn close_all_assemblers(
+    active_files: &mut HashMap<usize, ActiveFileState>,
+    deferred_tentative: &mut [DeferredTentativeFile],
+) {
+    for af in active_files.values_mut() {
+        af.assembler.close_open_file();
+    }
+    for df in deferred_tentative {
+        df.assembler.close_open_file();
+    }
+}
+
 impl NzbEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn save_paused_download_parts(
+        &self,
+        job: &mut JobRecord,
+        cfg: &Config,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        deferred_tentative: &mut Vec<DeferredTentativeFile>,
+        streaming_par2: StreamingPar2Verifier,
+        mut direct_unpacker: Option<DirectUnpacker>,
+        next_du_order: usize,
+        completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+        du_stats: DirectUnpackStats,
+        check_user_pause: bool,
+    ) -> Result<()> {
+        self.save_clean_resume_state(
+            &job.nzo_id,
+            active_files,
+            deferred_tentative,
+            streaming_par2,
+            cfg.direct_write,
+            cfg.article_cache_limit_bytes,
+        );
+        self.save_paused_direct_unpack(
+            &job.nzo_id,
+            &mut direct_unpacker,
+            next_du_order,
+            completed_for_du,
+            cfg.flat_unpack,
+            du_stats,
+        );
+        if check_user_pause && self.paused_jobs.lock().contains(&job.nzo_id) {
+            job.paused = true;
+            job.status = JobStatus::Paused;
+        }
+        self.store.update_job_progress(job)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_paused_download_session(
+        &self,
+        job: &mut JobRecord,
+        cfg: &Config,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        deferred_tentative: &mut Vec<DeferredTentativeFile>,
+        streaming_par2: StreamingPar2Verifier,
+        mut du_session: DirectUnpackSession,
+        check_user_pause: bool,
+    ) -> Result<()> {
+        let (direct_unpacker, next_du_order, completed_for_du, du_stats) =
+            du_session.pause_and_into_parts().await;
+        self.save_paused_download_parts(
+            job,
+            cfg,
+            active_files,
+            deferred_tentative,
+            streaming_par2,
+            direct_unpacker,
+            next_du_order,
+            completed_for_du,
+            du_stats,
+            check_user_pause,
+        )
+    }
+
     pub(super) async fn complete_download_phase(
         &self,
         job: &mut JobRecord,
@@ -112,11 +190,8 @@ impl NzbEngine {
                     .bytes_downloaded
                     .saturating_sub(af.accepted_unflushed_bytes);
                 af.accepted_unflushed_bytes = 0;
-                af.assembler.close_open_file();
             }
-            for df in &mut deferred_tentative {
-                df.assembler.close_open_file();
-            }
+            close_all_assemblers(&mut active_files, &mut deferred_tentative);
         } else if disk_abort_active {
             let _ = disk_coord
                 .shutdown(
@@ -210,10 +285,92 @@ impl NzbEngine {
             }
             outcome
         };
-        if let Some(outcome) = early_outcome.map(explain_missing) {
-            let remaining_segs = segments_total
-                .saturating_sub(segments_ok)
-                .saturating_sub(segments_missing);
+        let remaining_segs = segments_total
+            .saturating_sub(segments_ok)
+            .saturating_sub(segments_missing);
+        let mut unfinished_stream_logged = false;
+        let exit_outcome = if let Some(early) = early_outcome {
+            Some(explain_missing(early))
+        } else if let Some(req_fail) = summary.required_failure {
+            Some(DownloadPhaseOutcome::PausedByRequiredServer(req_fail))
+        } else if let Some(temp_unavail) = summary.temporary_unavailable.or_else(|| {
+            deferred_job_only_fallback.map(|(srv, reason, success_epoch_at_failure)| {
+                let (retry_after_secs, manual_resume_required, wave_id) =
+                    self.pool.next_escalated_pause_for_server_name(&srv);
+                let scope = self.pool.wait_scope_for_server_name(&srv);
+                TemporaryProviderUnavailable {
+                    server_name: srv,
+                    reason,
+                    retry_after_secs,
+                    manual_resume_required,
+                    scope,
+                    wave_id,
+                    from_active_backoff: false,
+                    success_epoch_at_failure,
+                    single_retry_only: false,
+                }
+            })
+        }) {
+            Some(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
+                temp_unavail,
+            ))
+        } else if let Some(auth_fail) = summary.auth_failure {
+            Some(DownloadPhaseOutcome::PausedByProviderAuth(auth_fail))
+        } else if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+            Some(DownloadPhaseOutcome::Cancelled)
+        } else if self.is_shutdown_requested() {
+            Some(DownloadPhaseOutcome::PausedByShutdown)
+        } else if (control.is_stop_sending() || self.should_pause_download(job))
+            && has_unfinished_work_now
+        {
+            Some(DownloadPhaseOutcome::PausedByUser)
+        } else if !summary.cancelled_items.is_empty() {
+            // If all active providers died on terminal NNTP transport errors (with no required-server,
+            // temporary-backoff, auth, cancel, shutdown, or user pause), report the terminal transport
+            // failure directly rather than masking it behind 8 rounds of fake `'NNTP pool'` retries.
+            if let Some(fail_reason) = transport_failure.clone() {
+                Some(DownloadPhaseOutcome::Failed(fail_reason))
+            } else {
+                // Defensive safeguard: if the stream returned unfinished segments without an explicit
+                // pause, stop, or provider failure, preserve verified progress and schedule a bounded
+                // per-job retry rather than falsely finalizing pending segments as missing.
+                let msg = format!(
+                    "Download stream left {} segment(s) unfinished; retrying",
+                    summary.cancelled_items.len()
+                );
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %job.nzo_id,
+                    outcome = "paused_by_unfinished_stream",
+                    server = "NNTP pool",
+                    reason = %msg,
+                    completed_segs = segments_ok,
+                    remaining_segs = summary.cancelled_items.len(),
+                    "Download stream ended with unfinished segments; scheduling retry"
+                );
+                if !job.warnings.iter().any(|w| w == &msg) {
+                    job.warnings.push(msg.clone());
+                }
+                unfinished_stream_logged = true;
+                Some(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
+                    TemporaryProviderUnavailable {
+                        server_name: "NNTP pool".to_string(),
+                        reason: msg,
+                        retry_after_secs: 1,
+                        manual_resume_required: false,
+                        scope: ProviderWaitScope::JobOnly,
+                        wave_id: 0,
+                        from_active_backoff: false,
+                        success_epoch_at_failure: 0,
+                        single_retry_only: false,
+                    },
+                ))
+            }
+        } else {
+            None
+        };
+
+        if let Some(outcome) = exit_outcome {
             match &outcome {
                 DownloadPhaseOutcome::PausedByRequiredServer(rf) => {
                     tracing::warn!(
@@ -226,21 +383,43 @@ impl NzbEngine {
                         remaining_segs,
                         "Download paused due to required server failure"
                     );
+                    self.save_paused_download_session(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        streaming_par2,
+                        du_session,
+                        false,
+                    )
+                    .await?;
                 }
                 DownloadPhaseOutcome::PausedByTemporaryProviderLimit(tu) => {
-                    tracing::warn!(
-                        component = "download",
-                        nzo_id = %job.nzo_id,
-                        outcome = "paused_by_temporary_provider_limit",
-                        server = %tu.server_name,
-                        scope = ?tu.scope,
-                        retry_after_secs = tu.retry_after_secs,
-                        manual_resume_required = tu.manual_resume_required,
-                        reason = %tu.reason,
-                        completed_segs = segments_ok,
-                        remaining_segs,
-                        "Download paused/deferred due to temporary provider limit"
-                    );
+                    if !unfinished_stream_logged {
+                        tracing::warn!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            outcome = "paused_by_temporary_provider_limit",
+                            server = %tu.server_name,
+                            scope = ?tu.scope,
+                            retry_after_secs = tu.retry_after_secs,
+                            manual_resume_required = tu.manual_resume_required,
+                            reason = %tu.reason,
+                            completed_segs = segments_ok,
+                            remaining_segs,
+                            "Download paused/deferred due to temporary provider limit"
+                        );
+                    }
+                    self.save_paused_download_session(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        streaming_par2,
+                        du_session,
+                        false,
+                    )
+                    .await?;
                 }
                 DownloadPhaseOutcome::PausedByProviderAuth(af) => {
                     tracing::warn!(
@@ -253,6 +432,16 @@ impl NzbEngine {
                         remaining_segs,
                         "Download paused due to provider authentication failure"
                     );
+                    self.save_paused_download_session(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        streaming_par2,
+                        du_session,
+                        false,
+                    )
+                    .await?;
                 }
                 DownloadPhaseOutcome::PausedByQuota(reason) => {
                     tracing::warn!(
@@ -265,6 +454,76 @@ impl NzbEngine {
                         remaining_segs,
                         "Download paused due to global quota limit"
                     );
+                    self.save_paused_download_session(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        streaming_par2,
+                        du_session,
+                        false,
+                    )
+                    .await?;
+                }
+                DownloadPhaseOutcome::PausedByUser => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_user",
+                        server = "none",
+                        reason = "paused by user/queue/category",
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused"
+                    );
+                    self.save_paused_download_session(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        streaming_par2,
+                        du_session,
+                        true,
+                    )
+                    .await?;
+                }
+                DownloadPhaseOutcome::PausedByShutdown => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "paused_by_shutdown",
+                        server = "none",
+                        reason = "shutdown requested",
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download paused due to shutdown"
+                    );
+                    let _ = du_session.abort_and_shutdown().await;
+                    self.persist_clean_restart_checkpoint(
+                        job,
+                        &cfg,
+                        &mut active_files,
+                        &mut deferred_tentative,
+                        persisted_clean_files,
+                        persisted_clean_crc_flags,
+                        &mut streaming_par2,
+                    );
+                    self.store.update_job_progress(job)?;
+                }
+                DownloadPhaseOutcome::Cancelled => {
+                    tracing::warn!(
+                        component = "download",
+                        nzo_id = %job.nzo_id,
+                        outcome = "cancelled",
+                        server = "none",
+                        reason = "job cancelled",
+                        completed_segs = segments_ok,
+                        remaining_segs,
+                        "Download cancelled"
+                    );
+                    let _ = du_session.abort_and_shutdown().await;
+                    close_all_assemblers(&mut active_files, &mut deferred_tentative);
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 }
                 DownloadPhaseOutcome::PausedByDiskFull(msg) => {
                     tracing::warn!(
@@ -277,6 +536,10 @@ impl NzbEngine {
                         remaining_segs,
                         "Download paused due to disk full"
                     );
+                    let _ = du_session.abort_and_shutdown().await;
+                    close_all_assemblers(&mut active_files, &mut deferred_tentative);
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                    self.store.update_job_progress(job)?;
                 }
                 DownloadPhaseOutcome::InterruptedForRecovery(msg) => {
                     tracing::warn!(
@@ -289,20 +552,14 @@ impl NzbEngine {
                         remaining_segs,
                         "Download interrupted for storage recovery"
                     );
-                }
-                DownloadPhaseOutcome::Cancelled => {
-                    tracing::warn!(
-                        component = "download",
-                        nzo_id = %job.nzo_id,
-                        outcome = "cancelled",
-                        server = "none",
-                        reason = "job cancelled during download",
-                        completed_segs = segments_ok,
-                        remaining_segs,
-                        "Download cancelled"
-                    );
+                    let _ = du_session.abort_and_shutdown().await;
+                    close_all_assemblers(&mut active_files, &mut deferred_tentative);
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                    self.store.update_job_progress(job)?;
                 }
                 DownloadPhaseOutcome::Failed(reason) => {
+                    close_all_assemblers(&mut active_files, &mut deferred_tentative);
+                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
                     let du_final = du_session.abort_and_shutdown().await;
                     self.finalize_download_summary_and_stage(
                         job,
@@ -322,351 +579,13 @@ impl NzbEngine {
                         false,
                         &telemetry,
                     );
+                    self.store.update_job_progress(job)?;
                 }
-                DownloadPhaseOutcome::PausedByUser
-                | DownloadPhaseOutcome::PausedByShutdown
-                | DownloadPhaseOutcome::ReadyForPostProc { .. } => {}
-            }
-            match &outcome {
-                DownloadPhaseOutcome::PausedByRequiredServer(_)
-                | DownloadPhaseOutcome::PausedByTemporaryProviderLimit(_)
-                | DownloadPhaseOutcome::PausedByProviderAuth(_)
-                | DownloadPhaseOutcome::PausedByQuota(_) => {
-                    self.save_clean_resume_state(
-                        &job.nzo_id,
-                        &mut active_files,
-                        &mut deferred_tentative,
-                        streaming_par2,
-                        cfg.direct_write,
-                        cfg.article_cache_limit_bytes,
-                    );
-                    let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                        du_session.pause_and_into_parts().await;
-                    self.save_paused_direct_unpack(
-                        &job.nzo_id,
-                        &mut direct_unpacker,
-                        next_du_order,
-                        completed_for_du,
-                        cfg.flat_unpack,
-                        du_stats,
-                    );
-                }
-                _ => {
-                    let _ = du_session.abort_and_shutdown().await;
-                    for af in active_files.values_mut() {
-                        af.assembler.close_open_file();
-                    }
-                    for df in &mut deferred_tentative {
-                        df.assembler.close_open_file();
-                    }
-                    self.clear_clean_resume_cache_for_job(&job.nzo_id);
+                DownloadPhaseOutcome::ReadyForPostProc { .. } => {
+                    self.store.update_job_progress(job)?;
                 }
             }
-            self.store.update_job_progress(job)?;
             return Ok(outcome);
-        }
-
-        let remaining_segs = segments_total
-            .saturating_sub(segments_ok)
-            .saturating_sub(segments_missing);
-
-        if let Some(req_fail) = summary.required_failure {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_required_server",
-                server = %req_fail.server_name,
-                reason = %req_fail.reason,
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download paused due to required server failure"
-            );
-            self.save_clean_resume_state(
-                &job.nzo_id,
-                &mut active_files,
-                &mut deferred_tentative,
-                streaming_par2,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                du_session.pause_and_into_parts().await;
-            self.save_paused_direct_unpack(
-                &job.nzo_id,
-                &mut direct_unpacker,
-                next_du_order,
-                completed_for_du,
-                cfg.flat_unpack,
-                du_stats,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByRequiredServer(req_fail));
-        }
-
-        let final_temp_unavail = summary.temporary_unavailable.or_else(|| {
-            deferred_job_only_fallback.map(|(srv, reason, success_epoch_at_failure)| {
-                let (retry_after_secs, manual_resume_required, wave_id) =
-                    self.pool.next_escalated_pause_for_server_name(&srv);
-                let scope = self.pool.wait_scope_for_server_name(&srv);
-                TemporaryProviderUnavailable {
-                    server_name: srv,
-                    reason,
-                    retry_after_secs,
-                    manual_resume_required,
-                    scope,
-                    wave_id,
-                    from_active_backoff: false,
-                    success_epoch_at_failure,
-                    single_retry_only: false,
-                }
-            })
-        });
-        if let Some(temp_unavail) = final_temp_unavail {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_temporary_provider_limit",
-                server = %temp_unavail.server_name,
-                scope = ?temp_unavail.scope,
-                retry_after_secs = temp_unavail.retry_after_secs,
-                manual_resume_required = temp_unavail.manual_resume_required,
-                reason = %temp_unavail.reason,
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download paused/deferred due to temporary provider unavailability"
-            );
-            self.save_clean_resume_state(
-                &job.nzo_id,
-                &mut active_files,
-                &mut deferred_tentative,
-                streaming_par2,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                du_session.pause_and_into_parts().await;
-            self.save_paused_direct_unpack(
-                &job.nzo_id,
-                &mut direct_unpacker,
-                next_du_order,
-                completed_for_du,
-                cfg.flat_unpack,
-                du_stats,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
-                temp_unavail,
-            ));
-        }
-
-        if let Some(auth_fail) = summary.auth_failure {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_provider_auth",
-                server = %auth_fail.server_name,
-                reason = %auth_fail.reason,
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download paused due to provider authentication failure"
-            );
-            self.save_clean_resume_state(
-                &job.nzo_id,
-                &mut active_files,
-                &mut deferred_tentative,
-                streaming_par2,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                du_session.pause_and_into_parts().await;
-            self.save_paused_direct_unpack(
-                &job.nzo_id,
-                &mut direct_unpacker,
-                next_du_order,
-                completed_for_du,
-                cfg.flat_unpack,
-                du_stats,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByProviderAuth(auth_fail));
-        }
-
-        if self.cancelled_jobs.lock().contains(&job.nzo_id) {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "cancelled",
-                server = "none",
-                reason = "job cancelled",
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download cancelled"
-            );
-            let _ = du_session.abort_and_shutdown().await;
-            for af in active_files.values_mut() {
-                af.assembler.close_open_file();
-            }
-            for df in &mut deferred_tentative {
-                df.assembler.close_open_file();
-            }
-            self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            return Ok(DownloadPhaseOutcome::Cancelled);
-        }
-
-        if self.is_shutdown_requested() {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_shutdown",
-                server = "none",
-                reason = "shutdown requested",
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download paused due to shutdown"
-            );
-            let _ = du_session.abort_and_shutdown().await;
-            self.persist_clean_restart_checkpoint(
-                job,
-                &cfg,
-                &mut active_files,
-                &mut deferred_tentative,
-                persisted_clean_files,
-                persisted_clean_crc_flags,
-                &mut streaming_par2,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByShutdown);
-        }
-
-        let has_unfinished_work = !summary.cancelled_items.is_empty()
-            || !pending_files.is_empty()
-            || !active_files.is_empty()
-            || !ready_to_send_empty;
-        if (control.is_stop_sending() || self.should_pause_download(job)) && has_unfinished_work {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_user",
-                server = "none",
-                reason = "paused by user/queue/category",
-                completed_segs = segments_ok,
-                remaining_segs,
-                "Download paused"
-            );
-            self.save_clean_resume_state(
-                &job.nzo_id,
-                &mut active_files,
-                &mut deferred_tentative,
-                streaming_par2,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                du_session.pause_and_into_parts().await;
-            self.save_paused_direct_unpack(
-                &job.nzo_id,
-                &mut direct_unpacker,
-                next_du_order,
-                completed_for_du,
-                cfg.flat_unpack,
-                du_stats,
-            );
-            if self.paused_jobs.lock().contains(&job.nzo_id) {
-                job.paused = true;
-                job.status = JobStatus::Paused;
-            }
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByUser);
-        }
-
-        if !summary.cancelled_items.is_empty() {
-            // If all active providers died on terminal NNTP transport errors (with no required-server,
-            // temporary-backoff, auth, cancel, shutdown, or user pause), report the terminal transport
-            // failure directly rather than masking it behind 8 rounds of fake `'NNTP pool'` retries.
-            if let Some(fail_reason) = transport_failure {
-                for af in active_files.values_mut() {
-                    af.assembler.close_open_file();
-                }
-                for df in &mut deferred_tentative {
-                    df.assembler.close_open_file();
-                }
-                self.clear_clean_resume_cache_for_job(&job.nzo_id);
-                let du_final = du_session.abort_and_shutdown().await;
-                self.finalize_download_summary_and_stage(
-                    job,
-                    &cfg,
-                    dl_start,
-                    bytes_downloaded_at_start,
-                    segments_ok,
-                    segments_missing,
-                    segments_total,
-                    available_par2_slices_est,
-                    &per_server,
-                    &file_missing_segs,
-                    &streaming_par2,
-                    &du_final,
-                    false,
-                    Some(&fail_reason),
-                    false,
-                    &telemetry,
-                );
-                self.store.update_job_progress(job)?;
-                return Ok(DownloadPhaseOutcome::Failed(fail_reason));
-            }
-
-            // Defensive safeguard: if the stream returned unfinished segments without an explicit
-            // pause, stop, or provider failure, preserve verified progress and schedule a bounded
-            // per-job retry rather than falsely finalizing pending segments as missing.
-            let msg = format!(
-                "Download stream left {} segment(s) unfinished; retrying",
-                summary.cancelled_items.len()
-            );
-            tracing::warn!(
-                component = "download",
-                nzo_id = %job.nzo_id,
-                outcome = "paused_by_unfinished_stream",
-                server = "NNTP pool",
-                reason = %msg,
-                completed_segs = segments_ok,
-                remaining_segs = summary.cancelled_items.len(),
-                "Download stream ended with unfinished segments; scheduling retry"
-            );
-            if !job.warnings.iter().any(|w| w == &msg) {
-                job.warnings.push(msg.clone());
-            }
-            self.save_clean_resume_state(
-                &job.nzo_id,
-                &mut active_files,
-                &mut deferred_tentative,
-                streaming_par2,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
-                du_session.pause_and_into_parts().await;
-            self.save_paused_direct_unpack(
-                &job.nzo_id,
-                &mut direct_unpacker,
-                next_du_order,
-                completed_for_du,
-                cfg.flat_unpack,
-                du_stats,
-            );
-            self.store.update_job_progress(job)?;
-            return Ok(DownloadPhaseOutcome::PausedByTemporaryProviderLimit(
-                TemporaryProviderUnavailable {
-                    server_name: "NNTP pool".to_string(),
-                    reason: msg,
-                    retry_after_secs: 1,
-                    manual_resume_required: false,
-                    scope: ProviderWaitScope::JobOnly,
-                    wave_id: 0,
-                    from_active_backoff: false,
-                    success_epoch_at_failure: 0,
-                    single_retry_only: false,
-                },
-            ));
         }
 
         // Finalize any leftover active files (defensive fallback if all segments finished)
@@ -1022,7 +941,6 @@ impl NzbEngine {
                 return Ok(DownloadPhaseOutcome::PausedByShutdown);
             }
             DirectUnpackDrainOutcome::PausedByUser(paused) => {
-                let mut unpacker = paused.unpacker;
                 tracing::warn!(
                     component = "download",
                     nzo_id = %job.nzo_id,
@@ -1033,27 +951,18 @@ impl NzbEngine {
                     remaining_segs = 0u64,
                     "Download paused during Direct Unpack drain"
                 );
-                self.save_clean_resume_state(
-                    &job.nzo_id,
+                self.save_paused_download_parts(
+                    job,
+                    &cfg,
                     &mut active_files,
                     &mut deferred_tentative,
                     streaming_par2,
-                    cfg.direct_write,
-                    cfg.article_cache_limit_bytes,
-                );
-                self.save_paused_direct_unpack(
-                    &job.nzo_id,
-                    &mut unpacker,
+                    paused.unpacker,
                     paused.next_du_order,
                     paused.completed_for_du,
-                    cfg.flat_unpack,
                     paused.stats,
-                );
-                if self.paused_jobs.lock().contains(&job.nzo_id) {
-                    job.paused = true;
-                    job.status = JobStatus::Paused;
-                }
-                self.store.update_job_progress(job)?;
+                    true,
+                )?;
                 return Ok(DownloadPhaseOutcome::PausedByUser);
             }
             DirectUnpackDrainOutcome::Committed(final_state) => *final_state,

@@ -310,6 +310,87 @@ impl NzbEngine {
     /// post-processing worker holds (including one fetching PAR2 volumes, which the Queue
     /// lists as Fetching) is refused: it must be cancelled first so the worker never loses
     /// its files mid-stage.
+    fn refused_delete_report(
+        nzo_id: &str,
+        name: String,
+        del_files: bool,
+        reason: &str,
+    ) -> DeleteItemReport {
+        DeleteItemReport {
+            nzo_id: nzo_id.to_string(),
+            name,
+            record_removed: false,
+            files_requested: del_files,
+            files_deleted: false,
+            target_path: None,
+            file_error: Some(reason.to_string()),
+        }
+    }
+
+    fn delete_record_target_fs(
+        &self,
+        cfg: &Config,
+        nzo_id: &str,
+        target: Option<&Path>,
+        history_record_name: Option<&str>,
+    ) -> (bool, Option<String>) {
+        let Some(p) = target else {
+            let _ = self.sweep_target_fs_staging_for_job(cfg, nzo_id);
+            return (true, None);
+        };
+        let deletable_roots = deletable_roots_for_config(cfg);
+        let canon_admin = canonical_or_normalized(&cfg.admin_dir);
+        let canon_p = canonical_or_normalized(p);
+        let is_protected =
+            is_protected_root_dir(&canon_p, cfg) || canon_p.starts_with(&canon_admin);
+        let outcome = if is_protected {
+            Err(if history_record_name.is_some() {
+                format!(
+                    "Refused to delete protected root/category/admin directory '{}'",
+                    p.display()
+                )
+            } else {
+                "Refused to delete protected root or admin directory".into()
+            })
+        } else if !p.exists() {
+            Ok(())
+        } else if history_record_name.is_none()
+            && self.is_dir_shared_with_other_records(&canon_p, nzo_id)
+        {
+            Err(format!(
+                "Refused to delete working directory '{}' because another job or history record still references it",
+                p.display()
+            ))
+        } else if let Err(e) = assert_within_allowed_roots(p, &deletable_roots) {
+            Err(format!("Path safety check failed: {e}"))
+        } else if let Some(rec_name) = history_record_name {
+            if p.is_dir() {
+                let shared_with_other = self.is_dir_shared_with_other_records(&canon_p, nzo_id);
+                let job_owned_name = is_job_owned_directory(&canon_p, rec_name, nzo_id, cfg);
+                if shared_with_other || !job_owned_name {
+                    Err(format!(
+                        "Refused to recursively delete shared or non-job-specific directory '{}'",
+                        p.display()
+                    ))
+                } else {
+                    std::fs::remove_dir_all(p)
+                        .map_err(|e| format!("Failed to delete '{}': {e}", p.display()))
+                }
+            } else {
+                std::fs::remove_file(p)
+                    .map_err(|e| format!("Failed to delete '{}': {e}", p.display()))
+            }
+        } else {
+            std::fs::remove_dir_all(p)
+                .map_err(|e| format!("Failed to remove working directory '{}': {e}", p.display()))
+        };
+        let _ = self.sweep_target_fs_staging_for_job(cfg, nzo_id);
+        match outcome {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        }
+    }
+
     pub fn delete_job_detailed(&self, nzo_id: &str, del_files: bool) -> Result<DeleteItemReport> {
         if self.active_postproc_ids.lock().contains(nzo_id) {
             let name = self
@@ -317,25 +398,16 @@ impl NzbEngine {
                 .get_job(nzo_id)?
                 .map(|j| j.name)
                 .unwrap_or_default();
+            let reason = "Post-processing is running; cancel it before deleting";
             tracing::warn!(
                 component = "admin",
                 nzo_id = %nzo_id,
                 name = %sanitize_log_filename(&name),
                 del_files,
-                reason = "Post-processing is running; cancel it before deleting",
+                reason,
                 "Refused to delete job while post-processing is active"
             );
-            return Ok(DeleteItemReport {
-                nzo_id: nzo_id.to_string(),
-                name,
-                record_removed: false,
-                files_requested: del_files,
-                files_deleted: false,
-                target_path: None,
-                file_error: Some(
-                    "Post-processing is running; cancel it before deleting".to_string(),
-                ),
-            });
+            return Ok(Self::refused_delete_report(nzo_id, name, del_files, reason));
         }
         self.cancelled_jobs.lock().insert(nzo_id.to_string());
         if del_files {
@@ -351,82 +423,53 @@ impl NzbEngine {
         self.pending_postproc.lock().remove(nzo_id);
         self.clear_clean_resume_cache_for_job(nzo_id);
         let Some(job) = self.store.get_job(nzo_id)? else {
-            return Ok(DeleteItemReport {
-                nzo_id: nzo_id.to_string(),
-                name: String::new(),
-                record_removed: false,
-                files_requested: del_files,
-                files_deleted: false,
-                target_path: None,
-                file_error: Some("Job not found in queue".to_string()),
-            });
+            return Ok(Self::refused_delete_report(
+                nzo_id,
+                String::new(),
+                del_files,
+                "Job not found in queue",
+            ));
         };
         let existed = self.store.delete_job(nzo_id)?;
         let work_dir = job.work_dir.clone();
         let target_path = Some(work_dir.to_string_lossy().into_owned());
-        let mut files_deleted = false;
-        let mut file_error = None;
-
-        if del_files {
+        let (files_deleted, file_error) = if del_files {
             let cfg = self.config_snapshot();
-            let deletable_roots = deletable_roots_for_config(&cfg);
-            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
-            let canon_work = canonical_or_normalized(&work_dir);
-            let is_protected =
-                is_protected_root_dir(&canon_work, &cfg) || canon_work.starts_with(&canon_admin);
-            if is_protected {
-                file_error = Some("Refused to delete protected root or admin directory".into());
-            } else if !work_dir.exists() {
-                files_deleted = true;
-            } else if self.is_dir_shared_with_other_records(&canon_work, nzo_id) {
-                file_error = Some(format!(
-                    "Refused to delete working directory '{}' because another job or history record still references it",
-                    work_dir.display()
-                ));
-            } else if let Err(e) = assert_within_allowed_roots(&work_dir, &deletable_roots) {
-                file_error = Some(format!("Path safety check failed: {e}"));
-            } else {
-                match std::fs::remove_dir_all(&work_dir) {
-                    Ok(()) => files_deleted = true,
-                    Err(e) => {
-                        file_error = Some(format!(
-                            "Failed to remove working directory '{}': {e}",
-                            work_dir.display()
-                        ));
-                    }
-                }
-            }
-            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
-        }
+            self.delete_record_target_fs(&cfg, nzo_id, Some(&work_dir), None)
+        } else {
+            (false, None)
+        };
 
         let safe_job_name = sanitize_log_filename(&job.name);
         if let Some(ref err) = file_error {
             let safe_err = sanitize_log_filename(err);
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                0,
+                "queue",
+                &safe_err,
                 tracing::warn!(
                     component = "queue",
                     nzo_id = %nzo_id,
                     name = %safe_job_name,
                     del_files,
                     "{safe_err}"
-                );
-            } else {
-                self.record_log(0, "queue", &safe_err);
-            }
-        } else if self.logging_runtime.lock().is_some() {
-            tracing::info!(
-                component = "queue",
-                nzo_id = %nzo_id,
-                name = %safe_job_name,
-                del_files,
-                files_deleted,
-                "Deleted job from queue"
+                )
             );
         } else {
-            self.record_log(
+            emit_dual_log!(
+                self,
                 1,
                 "queue",
                 &format!("Deleted job '{safe_job_name}' (del_files={del_files})"),
+                tracing::info!(
+                    component = "queue",
+                    nzo_id = %nzo_id,
+                    name = %safe_job_name,
+                    del_files,
+                    files_deleted,
+                    "Deleted job from queue"
+                )
             );
         }
 
@@ -458,15 +501,12 @@ impl NzbEngine {
             return self.delete_job_detailed(nzo_id, del_files);
         }
         let Some(rec) = self.store.get_history_item(nzo_id)? else {
-            return Ok(DeleteItemReport {
-                nzo_id: nzo_id.to_string(),
-                name: String::new(),
-                record_removed: false,
-                files_requested: del_files,
-                files_deleted: false,
-                target_path: None,
-                file_error: Some("History entry not found".to_string()),
-            });
+            return Ok(Self::refused_delete_report(
+                nzo_id,
+                String::new(),
+                del_files,
+                "History entry not found",
+            ));
         };
         let removed = self.store.delete_history_item(nzo_id)?;
         let raw_target = if !rec.storage.trim().is_empty() {
@@ -479,78 +519,28 @@ impl NzbEngine {
         let target_path = raw_target
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        let mut files_deleted = false;
-        let mut file_error = None;
-
-        if del_files {
+        let (files_deleted, file_error) = if del_files {
             let cfg = self.config_snapshot();
-            let deletable_roots = deletable_roots_for_config(&cfg);
-            let canon_admin = canonical_or_normalized(&cfg.admin_dir);
-            match raw_target {
-                None => {
-                    files_deleted = true;
-                }
-                Some(ref p) => {
-                    let canon_p = canonical_or_normalized(p);
-                    let is_protected =
-                        is_protected_root_dir(&canon_p, &cfg) || canon_p.starts_with(&canon_admin);
-                    if is_protected {
-                        file_error = Some(format!(
-                            "Refused to delete protected root/category/admin directory '{}'",
-                            p.display()
-                        ));
-                    } else if !p.exists() {
-                        files_deleted = true;
-                    } else if let Err(e) = assert_within_allowed_roots(p, &deletable_roots) {
-                        file_error = Some(format!("Path safety check failed: {e}"));
-                    } else if p.is_dir() {
-                        // Refuse recursive removal if directory is shared with any other job/history entry
-                        // OR does not correspond to a job-owned subdirectory (e.g. omit_subdir `*` category dir).
-                        let shared_with_other =
-                            self.is_dir_shared_with_other_records(&canon_p, nzo_id);
-                        let job_owned_name =
-                            is_job_owned_directory(&canon_p, &rec.name, nzo_id, &cfg);
-                        if shared_with_other || !job_owned_name {
-                            file_error = Some(format!(
-                                "Refused to recursively delete shared or non-job-specific directory '{}'",
-                                p.display()
-                            ));
-                        } else {
-                            match std::fs::remove_dir_all(p) {
-                                Ok(()) => files_deleted = true,
-                                Err(e) => {
-                                    file_error =
-                                        Some(format!("Failed to delete '{}': {e}", p.display()));
-                                }
-                            }
-                        }
-                    } else {
-                        match std::fs::remove_file(p) {
-                            Ok(()) => files_deleted = true,
-                            Err(e) => {
-                                file_error =
-                                    Some(format!("Failed to delete '{}': {e}", p.display()));
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = self.sweep_target_fs_staging_for_job(&cfg, nzo_id);
-        }
+            self.delete_record_target_fs(&cfg, nzo_id, raw_target.as_deref(), Some(&rec.name))
+        } else {
+            (false, None)
+        };
 
         if let Some(ref err) = file_error {
             let safe_err = sanitize_log_filename(err);
-            if self.logging_runtime.lock().is_some() {
+            emit_dual_log!(
+                self,
+                0,
+                "history",
+                &safe_err,
                 tracing::warn!(
                     component = "history",
                     nzo_id = %nzo_id,
                     name = %sanitize_log_filename(&rec.name),
                     del_files,
                     "{safe_err}"
-                );
-            } else {
-                self.record_log(0, "history", &safe_err);
-            }
+                )
+            );
         }
 
         Ok(DeleteItemReport {
