@@ -1,10 +1,160 @@
 use super::*;
+use nzbrush_core::archive::create_rar5_volumes;
+use nzbrush_core::par2::{create_par2_set, load_par2_files};
+
+fn make_container_engine(srv: &MockNntpTestServer, serial: bool) -> TestEngine {
+    if serial {
+        TestEngine::with_serial_nntp(srv)
+    } else {
+        TestEngine::with_nntp(srv)
+    }
+}
+
+fn par2_short_sid(sid: &[u8; 16]) -> String {
+    format!("{:02x}{:02x}{:02x}{:02x}", sid[0], sid[1], sid[2], sid[3])
+}
+
+struct RepairedExtlessContainerCase<'a> {
+    tag: &'a str,
+    nzb_filename: &'a str,
+    job_name: &'a str,
+    serial: bool,
+    container_obf_name: &'a str,
+    container_bytes: &'a [u8],
+    drop_segs: &'a [usize],
+    outer_idx_entry: (&'a str, &'a [u8]),
+    outer_rec_entry: (&'a str, &'a [u8]),
+    expected_movie: &'a [u8],
+    absent_files: &'a [&'a str],
+}
+
+async fn assert_repaired_extensionless_container_case(case: RepairedExtlessContainerCase<'_>) {
+    assert!(case.container_bytes.chunks(8192).len() >= 4);
+    let (nzb_xml, bodies) = NzbFixtureBuilder::new(case.tag)
+        .add_file(
+            NzbFileSpec::new(case.container_obf_name, case.container_bytes, 8192)
+                .drop_articles(case.drop_segs),
+        )
+        .file(case.outer_idx_entry.0, case.outer_idx_entry.1, 16 * 1024)
+        .file(case.outer_rec_entry.0, case.outer_rec_entry.1, 16 * 1024)
+        .build()
+        .into_xml_and_bodies();
+
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = make_container_engine(&srv, case.serial);
+    let nzo_id = engine
+        .add_simple_and_run_idle(
+            case.nzb_filename,
+            &nzb_xml,
+            case.job_name,
+            PostProcessLevel::Delete,
+        )
+        .await;
+
+    let (_done, final_dir) = engine.assert_published(&nzo_id);
+    assert_eq!(
+        std::fs::read(final_dir.join("movie.mkv")).unwrap(),
+        case.expected_movie
+    );
+    for absent in case.absent_files {
+        assert!(!final_dir.join(absent).exists());
+    }
+}
+
+struct WipedInnerHeaderCase<'a> {
+    labels: [(&'a str, bool); 2],
+    job_prefix: &'a str,
+    container_obf_name: &'a str,
+    canonical_name: &'a str,
+    inner_vol_name: &'a str,
+    container_bytes: &'a [u8],
+    seg_sz: usize,
+    drop_segs: &'a [usize],
+    outer_idx: &'a [u8],
+    outer_vol: &'a [u8],
+    notes: &'a [u8],
+    extra: &'a [u8],
+    inner_sid: [u8; 16],
+    outer_sid: [u8; 16],
+}
+
+async fn assert_wiped_inner_header_container_cases(case: &WipedInnerHeaderCase<'_>) {
+    let inner_short = par2_short_sid(&case.inner_sid);
+    let outer_short = par2_short_sid(&case.outer_sid);
+
+    for (label, serial) in case.labels {
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new(label)
+            .add_file(
+                NzbFileSpec::new(case.container_obf_name, case.container_bytes, case.seg_sz)
+                    .drop_articles(case.drop_segs),
+            )
+            .file("z9x8c7v6", case.outer_idx, 16 * 1024)
+            .file("m5n6b7v8", case.outer_vol, 16 * 1024)
+            .build()
+            .into_xml_and_bodies();
+
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = make_container_engine(&srv, serial);
+        let nzo_id = engine
+            .add_simple_and_run_idle(
+                &format!("{label}.nzb"),
+                &nzb_xml,
+                &format!("{}_{label}", case.job_prefix),
+                PostProcessLevel::Delete,
+            )
+            .await;
+
+        let (done, final_dir) = engine.assert_published(&nzo_id);
+        assert_eq!(
+            std::fs::read(final_dir.join("notes.txt")).unwrap(),
+            case.notes
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join("extra.dat")).unwrap(),
+            case.extra
+        );
+        for absent in [
+            case.container_obf_name,
+            case.canonical_name,
+            "inner.par2",
+            case.inner_vol_name,
+            "z9x8c7v6",
+            "m5n6b7v8",
+        ] {
+            assert!(!final_dir.join(absent).exists());
+        }
+
+        let all_actions: Vec<&str> = done
+            .stage_log
+            .iter()
+            .flat_map(|s| s.actions.iter().map(String::as_str))
+            .collect();
+        assert!(
+            all_actions
+                .iter()
+                .any(|a| a.starts_with(&format!("PAR2 set {outer_short}:"))),
+            "{label}: expected outer PAR2 set {outer_short} verification in stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            !all_actions
+                .iter()
+                .any(|a| a.starts_with(&format!("PAR2 set {inner_short}:"))),
+            "{label}: stale heuristic inner PAR2 set {inner_short} must be skipped in outer Step 1: stage_log={:?}",
+            done.stage_log
+        );
+        assert!(
+            all_actions
+                .iter()
+                .any(|a| a.starts_with(&format!("Nested PAR2 set {inner_short}:"))),
+            "{label}: expected nested PAR2 set {inner_short} verification after unpack: stage_log={:?}",
+            done.stage_log
+        );
+    }
+}
 
 #[tokio::test]
 async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclassified() {
-    use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::par2::create_par2_set;
-
     let tmp = tempfile::tempdir().unwrap();
     let inner_dir = tmp.path().join("inner");
     let outer_dir = tmp.path().join("outer");
@@ -13,7 +163,7 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
 
     // Build a real multi-packet inner PAR2 volume covering `movie.mkv`, then align `movie.mkv` so
     // `nested.par2` sits at a 4-byte-aligned offset inside the `-m0` RAR5 archive.
-    let base_movie = test_deterministic_payload(0x0EC7_0001, 20 * 1024);
+    let base_movie = deterministic_payload(0x0EC7_0001, 20 * 1024);
     let base_movie_path = inner_dir.join("movie.mkv");
     std::fs::write(&base_movie_path, &base_movie).unwrap();
     let probe_par2 = create_par2_set(
@@ -42,7 +192,7 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
         .position(|w| w == b"PAR2\0PKT")
         .unwrap();
     let align_pad = (4 - (probe_off % 4)) % 4;
-    let movie = test_deterministic_payload(0x0EC7_0001, 20 * 1024 + align_pad);
+    let movie = deterministic_payload(0x0EC7_0001, 20 * 1024 + align_pad);
     std::fs::write(&base_movie_path, &movie).unwrap();
     let inner_par2_paths = create_par2_set(
         std::slice::from_ref(&base_movie_path),
@@ -57,7 +207,7 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
     // (1) Extensionless `.tar` containing `[movie.mkv, nested.par2]` missing seg 0 (and seg 0 + last)
     // WITH outer PAR2 -> outer PAR2 must repair & rename to `release.tar` without misclassifying it
     // as a PAR2 file.
-    let tar_bytes = build_ustar_fixture(&[
+    let tar_bytes = build_ustar_tar(&[
         ("movie.mkv", movie.as_slice()),
         ("nested.par2", inner_par2_rec.as_slice()),
     ]);
@@ -73,114 +223,53 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
     .unwrap();
     let outer_tar_idx = std::fs::read(&outer_tar_par2[0]).unwrap();
     let outer_tar_rec = std::fs::read(&outer_tar_par2[1]).unwrap();
+    let tar_last_seg = tar_bytes.len().div_ceil(8192) - 1;
 
     for (label, drop_last, serial) in [
         ("tar_seg0_serial", false, true),
         ("tar_seg0_last_parallel", true, false),
     ] {
-        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            &format!("ec_container_{label}"),
-            &[
-                ("t0a1r2b3", tar_bytes.as_slice(), 8192),
-                ("outer_tar.par2", outer_tar_idx.as_slice(), 16 * 1024),
-                (
-                    "outer_tar.vol00+10.par2",
-                    outer_tar_rec.as_slice(),
-                    16 * 1024,
-                ),
-            ],
-        );
-        assert!(file_mids[0].len() >= 4);
-        assert!(bodies.remove(&file_mids[0][0]).is_some());
-        if drop_last {
-            assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
-        }
-
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join(format!("data_{label}")),
-            port,
+        let drops: &[usize] = if drop_last { &[0, tar_last_seg] } else { &[0] };
+        assert_repaired_extensionless_container_case(RepairedExtlessContainerCase {
+            tag: &format!("ec_container_{label}"),
+            nzb_filename: &format!("{label}.nzb"),
+            job_name: &format!("EcContainer_{label}"),
             serial,
-        ))
-        .unwrap();
-        let nzo_id = engine
-            .add_nzb_bytes(
-                &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("EcContainer_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-
-        engine.run_until_idle().await.unwrap();
-
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "{label}: outer PAR2 must repair damaged extensionless .tar containing nested .par2: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.fail_message.is_empty());
-        let final_dir = done.final_dir.unwrap();
-        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), movie);
-        assert!(!final_dir.join("t0a1r2b3").exists());
-        assert!(!final_dir.join("release.tar").exists());
-        assert!(!final_dir.join("nested.par2").exists());
-        srv.abort();
+            container_obf_name: "t0a1r2b3",
+            container_bytes: &tar_bytes,
+            drop_segs: drops,
+            outer_idx_entry: ("outer_tar.par2", &outer_tar_idx),
+            outer_rec_entry: ("outer_tar.vol00+10.par2", &outer_tar_rec),
+            expected_movie: &movie,
+            absent_files: &["t0a1r2b3", "release.tar", "nested.par2"],
+        })
+        .await;
     }
 
     // (2) Extensionless `.tar` containing nested `.par2` missing seg 0 with NO outer PAR2 recovery
     // MUST fail with `"Download failed - Not on your server(s)"`.
     {
-        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            "ec_tar_seg0_no_par2",
-            &[("t0a1r2b3", tar_bytes.as_slice(), 8192)],
-        );
-        assert!(bodies.remove(&file_mids[0][0]).is_some());
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new("ec_tar_seg0_no_par2")
+            .add_file(NzbFileSpec::new("t0a1r2b3", &tar_bytes, 8192).drop_articles(&[0]))
+            .build()
+            .into_xml_and_bodies();
 
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join("data_tar_no_par2"),
-            port,
-            true,
-        ))
-        .unwrap();
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::with_serial_nntp(&srv);
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "ec_tar_seg0_no_par2.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("EcTarSeg0NoPar2".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "EcTarSeg0NoPar2",
+                PostProcessLevel::Delete,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let failed = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            failed.status,
-            JobStatus::Failed,
-            "extensionless .tar containing nested .par2 missing seg 0 without outer PAR2 must fail"
-        );
+        let failed = engine.assert_failed(&nzo_id);
         assert_eq!(
             failed.fail_message,
             "Download failed - Not on your server(s)"
         );
-        srv.abort();
     }
 
     // (3) Extensionless `-m0` stored RAR5 archive containing 4-byte-aligned `[movie.mkv, nested.par2]`
@@ -218,73 +307,31 @@ async fn test_extensionless_containers_with_nested_par2_missing_seg0_not_misclas
     .unwrap();
     let outer_rar_idx = std::fs::read(&outer_rar_par2[0]).unwrap();
     let outer_rar_rec = std::fs::read(&outer_rar_par2[1]).unwrap();
+    let rar_last_seg = rar_bytes.len().div_ceil(8192) - 1;
 
     for (label, serial) in [
         ("m0_rar5_seg0_last_serial", true),
         ("m0_rar5_seg0_last_parallel", false),
     ] {
-        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            &format!("ec_{label}"),
-            &[
-                ("r0a1r2m0", rar_bytes.as_slice(), 8192),
-                ("outer_rar.par2", outer_rar_idx.as_slice(), 16 * 1024),
-                (
-                    "outer_rar.vol00+10.par2",
-                    outer_rar_rec.as_slice(),
-                    16 * 1024,
-                ),
-            ],
-        );
-        assert!(file_mids[0].len() >= 4);
-        // Drop BOTH seg 0 AND seg last of the extensionless `-m0` RAR5 archive.
-        assert!(bodies.remove(&file_mids[0][0]).is_some());
-        assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
-
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join(format!("data_{label}")),
-            port,
+        assert_repaired_extensionless_container_case(RepairedExtlessContainerCase {
+            tag: &format!("ec_{label}"),
+            nzb_filename: &format!("{label}.nzb"),
+            job_name: &format!("Ec_{label}"),
             serial,
-        ))
-        .unwrap();
-        let nzo_id = engine
-            .add_nzb_bytes(
-                &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("Ec_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-
-        engine.run_until_idle().await.unwrap();
-
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "{label}: outer PAR2 must repair extensionless -m0 RAR5 missing seg 0 + last and unpack movie.mkv: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.fail_message.is_empty());
-        let final_dir = done.final_dir.unwrap();
-        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), movie);
-        assert!(!final_dir.join("r0a1r2m0").exists());
-        srv.abort();
+            container_obf_name: "r0a1r2m0",
+            container_bytes: &rar_bytes,
+            drop_segs: &[0, rar_last_seg],
+            outer_idx_entry: ("outer_rar.par2", &outer_rar_idx),
+            outer_rec_entry: ("outer_rar.vol00+10.par2", &outer_rar_rec),
+            expected_movie: &movie,
+            absent_files: &["r0a1r2m0"],
+        })
+        .await;
     }
 }
 
 #[tokio::test]
 async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_complete() {
-    use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::par2::{create_par2_set, load_par2_files};
-
     let tmp = tempfile::tempdir().unwrap();
 
     // =========================================================================
@@ -305,8 +352,8 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         std::fs::create_dir_all(&inner_dir).unwrap();
         std::fs::create_dir_all(&outer_dir).unwrap();
 
-        let notes = test_deterministic_payload(0x0EC3_A001, 4096);
-        let extra = test_deterministic_payload(0x0EC3_A002, 32 * 1024);
+        let notes = deterministic_payload(0x0EC3_A001, 4096);
+        let extra = deterministic_payload(0x0EC3_A002, 32 * 1024);
         let notes_path = inner_dir.join("notes.txt");
         let extra_path = inner_dir.join("extra.dat");
         std::fs::write(&notes_path, &notes).unwrap();
@@ -328,7 +375,7 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
             .next()
             .unwrap();
 
-        let tar_bytes = build_ustar_fixture(&[
+        let tar_bytes = build_ustar_tar(&[
             ("notes.txt", notes.as_slice()),
             ("extra.dat", extra.as_slice()),
             ("inner.par2", inner_idx.as_slice()),
@@ -367,10 +414,6 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
             .expect("must find canonical .tar name with inner_sid < outer_sid for Mode A");
         assert!(inner_sid < outer_sid);
 
-        // Locate the TAR header immediately before `inner.par2` and verify that
-        // dropping seg 0 + the interior 4096-byte segment covering both
-        // `inner.par2`'s and `inner.vol00+04.par2`'s TAR headers makes
-        // `is_par2_file_path` heuristically classify the damaged `.tar` as PAR2.
         let seg_sz = 4096usize;
         let inner_idx_off = tar_bytes
             .windows(inner_idx.len())
@@ -402,96 +445,23 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
             probe_inner.total_input_slices()
         );
 
-        for (label, serial) in [("mode_a_tar_serial", true), ("mode_a_tar_parallel", false)] {
-            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-                label,
-                &[
-                    ("t5y6u7i8", tar_bytes.as_slice(), seg_sz),
-                    ("z9x8c7v6", outer_idx.as_slice(), 16 * 1024),
-                    ("m5n6b7v8", outer_vol.as_slice(), 16 * 1024),
-                ],
-            );
-            assert!(bodies.remove(&file_mids[0][0]).is_some());
-            assert!(bodies.remove(&file_mids[0][interior_seg]).is_some());
-
-            let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-            let engine = NzbEngine::new(make_obf_par2_test_config(
-                &tmp.path().join(format!("data_{label}")),
-                port,
-                serial,
-            ))
-            .unwrap();
-            let nzo_id = engine
-                .add_nzb_bytes(
-                    &format!("{label}.nzb"),
-                    nzb_xml.as_bytes(),
-                    AddJobOptions {
-                        name: Some(format!("ModeA_{label}")),
-                        pp: Some(PostProcessLevel::Delete),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-                .nzo_ids[0]
-                .clone();
-
-            engine.run_until_idle().await.unwrap();
-
-            let done = engine.get_job(&nzo_id).unwrap().unwrap();
-            assert_eq!(
-                done.status,
-                JobStatus::Completed,
-                "{label}: outer PAR2 must repair & rename {canonical_tar_name} before skipping bogus inner set: fail_message={:?}, stage_log={:?}",
-                done.fail_message,
-                done.stage_log
-            );
-            assert!(done.fail_message.is_empty());
-            let final_dir = done.final_dir.unwrap();
-            assert_eq!(std::fs::read(final_dir.join("notes.txt")).unwrap(), notes);
-            assert_eq!(std::fs::read(final_dir.join("extra.dat")).unwrap(), extra);
-            assert!(!final_dir.join("t5y6u7i8").exists());
-            assert!(!final_dir.join(&canonical_tar_name).exists());
-            assert!(!final_dir.join("inner.par2").exists());
-            assert!(!final_dir.join("inner.vol00+04.par2").exists());
-            assert!(!final_dir.join("z9x8c7v6").exists());
-            assert!(!final_dir.join("m5n6b7v8").exists());
-            let inner_short = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                inner_sid[0], inner_sid[1], inner_sid[2], inner_sid[3]
-            );
-            let outer_short = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                outer_sid[0], outer_sid[1], outer_sid[2], outer_sid[3]
-            );
-            let all_actions: Vec<&str> = done
-                .stage_log
-                .iter()
-                .flat_map(|s| s.actions.iter().map(String::as_str))
-                .collect();
-            assert!(
-                all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("PAR2 set {outer_short}:"))),
-                "{label}: expected outer PAR2 set {outer_short} verification in stage_log={:?}",
-                done.stage_log
-            );
-            assert!(
-                !all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("PAR2 set {inner_short}:"))),
-                "{label}: stale heuristic inner PAR2 set {inner_short} must be skipped in outer Step 1: stage_log={:?}",
-                done.stage_log
-            );
-            assert!(
-                all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("Nested PAR2 set {inner_short}:"))),
-                "{label}: expected nested PAR2 set {inner_short} verification after unpack: stage_log={:?}",
-                done.stage_log
-            );
-            srv.abort();
-        }
+        assert_wiped_inner_header_container_cases(&WipedInnerHeaderCase {
+            labels: [("mode_a_tar_serial", true), ("mode_a_tar_parallel", false)],
+            job_prefix: "ModeA",
+            container_obf_name: "t5y6u7i8",
+            canonical_name: &canonical_tar_name,
+            inner_vol_name: "inner.vol00+04.par2",
+            container_bytes: &tar_bytes,
+            seg_sz,
+            drop_segs: &[0, interior_seg],
+            outer_idx: &outer_idx,
+            outer_vol: &outer_vol,
+            notes: &notes,
+            extra: &extra,
+            inner_sid,
+            outer_sid,
+        })
+        .await;
     }
 
     // =========================================================================
@@ -503,9 +473,6 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
     // segment (wiping `HEAD_ENDARC`) makes `is_par2_file_path` classify the
     // damaged RAR as a heuristic PAR2 file whose inner set is repairable
     // (`available_recovery_slices >= total_input_slices`).
-    // Without skipping/pruning stale heuristic sets after the outer set renames
-    // `r7t8y9u0 -> m0b_*.rar`, `repair_par2_set` opens `r7t8y9u0` -> ENOENT ->
-    // job enters `Paused`. With the fix, job MUST complete cleanly.
     // =========================================================================
     {
         let inner_dir = tmp.path().join("mode_b_inner");
@@ -514,20 +481,12 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         std::fs::create_dir_all(&outer_dir).unwrap();
 
         let seg_sz = 4096usize;
-        let notes = test_deterministic_payload(0x0EC3_B001, 4096);
+        let notes = deterministic_payload(0x0EC3_B001, 4096);
         let notes_path = inner_dir.join("notes.txt");
         let extra_path = inner_dir.join("extra.dat");
         std::fs::write(&notes_path, &notes).unwrap();
 
-        // Probe once to determine the exact `extra.dat` length (within 8193..=16000
-        // so `total_input_slices <= 5` and RAR5 vint header sizes stay constant)
-        // that simultaneously gives:
-        //   - 4-byte-aligned `inner.vol00+07.par2` offset inside the `-m0` RAR5
-        //   - `inner.par2` HEAD_FILE + body + `inner.vol00+07.par2` HEAD_FILE all
-        //     inside one interior 4096-byte segment
-        //   - a short trailing final segment (32..=72 bytes) wiping HEAD_ENDARC
-        //     while leaving Main/FileDesc/IFSC and >= 5 RecvSlic packets intact.
-        let probe_extra = test_deterministic_payload(0x0EC3_B002, 9216);
+        let probe_extra = deterministic_payload(0x0EC3_B002, 9216);
         std::fs::write(&extra_path, &probe_extra).unwrap();
         let probe_par2 = create_par2_set(
             &[notes_path.clone(), extra_path.clone()],
@@ -584,7 +543,7 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         }
         let extra_len = target_extra_len
             .expect("must find aligned extra.dat length for Mode B -m0 RAR5 fixture");
-        let extra = test_deterministic_payload(0x0EC3_B002, extra_len);
+        let extra = deterministic_payload(0x0EC3_B002, extra_len);
         std::fs::write(&extra_path, &extra).unwrap();
 
         let inner_par2_paths = create_par2_set(
@@ -603,8 +562,6 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
             .next()
             .unwrap();
 
-        // Pick a canonical `.rar` filename whose outer PAR2 `set_id` sorts
-        // BEFORE `inner_sid` (`outer_sid < inner_sid`) to exercise Mode B.
         let mut chosen_outer = None;
         for attempt in 0u32..128 {
             let candidate_name = format!("m0b_{attempt}.rar");
@@ -683,97 +640,23 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
             probe_inner.total_input_slices()
         );
 
-        for (label, serial) in [("mode_b_rar_serial", true), ("mode_b_rar_parallel", false)] {
-            let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-                label,
-                &[
-                    ("r7t8y9u0", rar_bytes.as_slice(), seg_sz),
-                    ("z9x8c7v6", outer_idx.as_slice(), 16 * 1024),
-                    ("m5n6b7v8", outer_vol.as_slice(), 16 * 1024),
-                ],
-            );
-            assert!(bodies.remove(&file_mids[0][0]).is_some());
-            assert!(bodies.remove(&file_mids[0][interior_seg]).is_some());
-            assert!(bodies.remove(file_mids[0].last().unwrap()).is_some());
-
-            let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-            let engine = NzbEngine::new(make_obf_par2_test_config(
-                &tmp.path().join(format!("data_{label}")),
-                port,
-                serial,
-            ))
-            .unwrap();
-            let nzo_id = engine
-                .add_nzb_bytes(
-                    &format!("{label}.nzb"),
-                    nzb_xml.as_bytes(),
-                    AddJobOptions {
-                        name: Some(format!("ModeB_{label}")),
-                        pp: Some(PostProcessLevel::Delete),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-                .nzo_ids[0]
-                .clone();
-
-            engine.run_until_idle().await.unwrap();
-
-            let done = engine.get_job(&nzo_id).unwrap().unwrap();
-            assert_eq!(
-                done.status,
-                JobStatus::Completed,
-                "{label}: outer PAR2 must repair & rename {canonical_rar_name} without ENOENT/Paused from stale inner set: fail_message={:?}, stage_log={:?}",
-                done.fail_message,
-                done.stage_log
-            );
-            assert!(done.fail_message.is_empty());
-            let final_dir = done.final_dir.unwrap();
-            assert_eq!(std::fs::read(final_dir.join("notes.txt")).unwrap(), notes);
-            assert_eq!(std::fs::read(final_dir.join("extra.dat")).unwrap(), extra);
-            assert!(!final_dir.join("r7t8y9u0").exists());
-            assert!(!final_dir.join(&canonical_rar_name).exists());
-            assert!(!final_dir.join("inner.par2").exists());
-            assert!(!final_dir.join("inner.vol00+07.par2").exists());
-            assert!(!final_dir.join("z9x8c7v6").exists());
-            assert!(!final_dir.join("m5n6b7v8").exists());
-            let inner_short = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                inner_sid[0], inner_sid[1], inner_sid[2], inner_sid[3]
-            );
-            let outer_short = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                outer_sid[0], outer_sid[1], outer_sid[2], outer_sid[3]
-            );
-            let all_actions: Vec<&str> = done
-                .stage_log
-                .iter()
-                .flat_map(|s| s.actions.iter().map(String::as_str))
-                .collect();
-            assert!(
-                all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("PAR2 set {outer_short}:"))),
-                "{label}: expected outer PAR2 set {outer_short} verification in stage_log={:?}",
-                done.stage_log
-            );
-            assert!(
-                !all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("PAR2 set {inner_short}:"))),
-                "{label}: stale heuristic inner PAR2 set {inner_short} must be skipped in outer Step 1: stage_log={:?}",
-                done.stage_log
-            );
-            assert!(
-                all_actions
-                    .iter()
-                    .any(|a| a.starts_with(&format!("Nested PAR2 set {inner_short}:"))),
-                "{label}: expected nested PAR2 set {inner_short} verification after unpack: stage_log={:?}",
-                done.stage_log
-            );
-            srv.abort();
-        }
+        assert_wiped_inner_header_container_cases(&WipedInnerHeaderCase {
+            labels: [("mode_b_rar_serial", true), ("mode_b_rar_parallel", false)],
+            job_prefix: "ModeB",
+            container_obf_name: "r7t8y9u0",
+            canonical_name: &canonical_rar_name,
+            inner_vol_name: "inner.vol00+07.par2",
+            container_bytes: &rar_bytes,
+            seg_sz,
+            drop_segs: &[0, interior_seg, last_seg],
+            outer_idx: &outer_idx,
+            outer_vol: &outer_vol,
+            notes: &notes,
+            extra: &extra,
+            inner_sid,
+            outer_sid,
+        })
+        .await;
     }
 
     // =========================================================================
@@ -788,7 +671,7 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         std::fs::create_dir_all(&inner_dir).unwrap();
         std::fs::create_dir_all(&outer_dir).unwrap();
 
-        let dummy_payload = test_deterministic_payload(0x0EC3_C001, 8192);
+        let dummy_payload = deterministic_payload(0x0EC3_C001, 8192);
         let dummy_path = inner_dir.join("inner_data.bin");
         std::fs::write(&dummy_path, &dummy_payload).unwrap();
         let inner_par2_paths = create_par2_set(
@@ -801,8 +684,6 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         .unwrap();
         let embedded_par2 = std::fs::read(&inner_par2_paths[1]).unwrap();
 
-        // Extensionless protected target starting with 64 zero bytes followed by
-        // a contiguous PAR2 packet chain so `is_par2_file_path` returns `true`.
         let mut zero_blob = vec![0u8; 64];
         zero_blob.extend_from_slice(&embedded_par2);
         let target_path = outer_dir.join("payload_blob");
@@ -823,48 +704,25 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         let outer_idx = std::fs::read(&outer_par2[0]).unwrap();
         let outer_vol = std::fs::read(&outer_par2[1]).unwrap();
 
-        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
-            "mode_c_publish",
-            &[
-                ("payload_blob", zero_blob.as_slice(), 4096),
-                ("outer_c.par2", outer_idx.as_slice(), 16 * 1024),
-                ("outer_c.vol00+04.par2", outer_vol.as_slice(), 16 * 1024),
-            ],
-        );
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new("mode_c_publish")
+            .file("payload_blob", &zero_blob, 4096)
+            .file("outer_c.par2", &outer_idx, 16 * 1024)
+            .file("outer_c.vol00+04.par2", &outer_vol, 16 * 1024)
+            .build()
+            .into_xml_and_bodies();
 
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join("data_mode_c"),
-            port,
-            true,
-        ))
-        .unwrap();
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::with_serial_nntp(&srv);
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "mode_c_publish.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("ModeCPublishGuard".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "ModeCPublishGuard",
+                PostProcessLevel::Delete,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "Mode C: protected zero-prefixed target must complete and be published: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        let final_dir = done.final_dir.unwrap();
+        let (_done, final_dir) = engine.assert_published(&nzo_id);
         assert_eq!(
             std::fs::read(final_dir.join("payload_blob")).unwrap(),
             zero_blob,
@@ -872,15 +730,11 @@ async fn test_obfuscated_containers_with_wiped_inner_par2_header_mode_a_b_c_comp
         );
         assert!(!final_dir.join("outer_c.par2").exists());
         assert!(!final_dir.join("outer_c.vol00+04.par2").exists());
-        srv.abort();
     }
 }
 
 #[tokio::test]
 async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_a = tmp.path().join("src_a");
     let src_b = tmp.path().join("src_b");
@@ -890,8 +744,9 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
     // Set A (primary `.par2` + recovery vol): protects `a_sparse.bin` (4 x 4 KiB slices)
     // where slice 1 (`[4096..8192)`) is an all-zero slice.
     let slice_sz = 4096usize;
-    let mut a_sparse = test_deterministic_payload(0x0A5A_0001, 4 * slice_sz);
+    let mut a_sparse = deterministic_payload(0x0A5A_0001, 4 * slice_sz);
     a_sparse[slice_sz..2 * slice_sz].fill(0);
+    let a_full_crc = crc32fast::hash(&a_sparse);
     let a_path = src_a.join("a_sparse.bin");
     std::fs::write(&a_path, &a_sparse).unwrap();
     let par2_a = create_par2_set(
@@ -905,11 +760,16 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
     let set_a_idx = std::fs::read(&par2_a[0]).unwrap();
     let set_a_vol = std::fs::read(&par2_a[1]).unwrap();
 
+    // Corrupt slice 1 (`[4096..8192)`) with non-zero bytes while preserving the original file CRC
+    // on the final segment so Phase 1 flags slice 1 damaged and Phase 2 matches it against `rec_b@0`.
+    let mut corrupt_a_sparse = a_sparse.clone();
+    corrupt_a_sparse[slice_sz..2 * slice_sz].fill(0xA5);
+
     // Set B (heuristic-only: NO offset-0 `.par2`, ONLY an obfuscated extensionless recovery
     // volume `rec_b` missing seg 0 of length 8192 >= Set A's slice_size so `[0..8192)` is all
     // zeros): protects `b_data.bin` (16 KiB, non-zero, 2 KiB segments so dropping 1 segment leaves
     // only a 2 KiB zero hole and `rec_b` is the sole 4 KiB zero donor in `work_dir`).
-    let b_data = test_deterministic_payload(0x0B5B_0002, 4 * slice_sz);
+    let b_data = deterministic_payload(0x0B5B_0002, 4 * slice_sz);
     assert!(
         !b_data.windows(slice_sz).any(|w| w.iter().all(|&b| b == 0)),
         "b_data must not accidentally contain a 4 KiB zero run"
@@ -927,8 +787,6 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
     let rec_b_bytes = std::fs::read(&par2_b[1]).unwrap();
     assert!(rec_b_bytes.len() > 24 * 1024);
 
-    // Sanity-check that `rec_b` missing seg 0 (8 KiB zero prefix) is heuristically classified as
-    // a PAR2 file (not primary).
     let mut probe_rec_b = rec_b_bytes.clone();
     probe_rec_b[0..8192].fill(0);
     let probe_rec_b_path = tmp.path().join("rec_b_probe");
@@ -943,81 +801,32 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
         ("obfuscated_a", "obf_a_sparse", false),
         ("obfuscated_a_missing_seg0", "zz_obf_a", true),
     ] {
-        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            &format!("zero_donor_{label}"),
-            &[
-                ("set_a.par2", set_a_idx.as_slice(), 16 * 1024),
-                ("set_a.vol00+04.par2", set_a_vol.as_slice(), 16 * 1024),
-                (a_nzb_name, a_sparse.as_slice(), slice_sz),
-                ("rec_b", rec_b_bytes.as_slice(), 8192),
-                ("b_data.bin", b_data.as_slice(), 2048),
-            ],
-        );
-
-        if drop_a_seg0 {
-            // Also drop seg 0 of `zz_obf_a` (breaking `hash_16k`) so Step 2b scans `rec_b`
-            // alphabetically before `zz_obf_a`.
-            assert!(bodies.remove(&file_mids[2][0]).is_some());
-        }
-
-        // Corrupt segment 1 (the all-zero slice `[4096..8192)`) of `a_sparse.bin` with valid yEnc
-        // non-zero bytes so Phase 1 flags slice 1 damaged and Phase 2 matches it against `rec_b@0`.
-        let corrupt_chunk = vec![0xA5u8; slice_sz];
-        let corrupt_yenc = encode_yenc(
-            &corrupt_chunk,
-            a_nzb_name,
-            128,
-            Some((
-                2,
-                4,
-                (slice_sz + 1) as u64,
-                (2 * slice_sz) as u64,
-                a_sparse.len() as u64,
-                None,
-            )),
-        );
-        bodies.insert(file_mids[2][1].clone(), corrupt_yenc);
-
-        // Drop seg 0 of `rec_b` so `[0..8192)` is zero-filled on disk (heuristic-only PAR2 volume).
-        assert!(bodies.remove(&file_mids[3][0]).is_some());
-        // Drop 1 segment (2 KiB) of `b_data.bin` so Set B MUST repair `b_data.bin`.
-        assert!(bodies.remove(&file_mids[4][2]).is_some());
-
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join(format!("data_{label}")),
-            port,
-            true,
-        ))
-        .unwrap();
-
-        let nzo_id = engine
-            .add_nzb_bytes(
-                &format!("zero_donor_{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("ZeroDonor_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+        let a_drops: &[usize] = if drop_a_seg0 { &[0] } else { &[] };
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new(&format!("zero_donor_{label}"))
+            .file("set_a.par2", &set_a_idx, 16 * 1024)
+            .file("set_a.vol00+04.par2", &set_a_vol, 16 * 1024)
+            .add_file(
+                NzbFileSpec::new(a_nzb_name, &corrupt_a_sparse, slice_sz)
+                    .last_part_file_crc(Some(a_full_crc))
+                    .drop_articles(a_drops),
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .add_file(NzbFileSpec::new("rec_b", &rec_b_bytes, 8192).drop_articles(&[0]))
+            .add_file(NzbFileSpec::new("b_data.bin", &b_data, 2048).drop_articles(&[2]))
+            .build()
+            .into_xml_and_bodies();
 
-        engine.run_until_idle().await.unwrap();
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::with_serial_nntp(&srv);
+        let nzo_id = engine
+            .add_simple_and_run_idle(
+                &format!("zero_donor_{label}.nzb"),
+                &nzb_xml,
+                &format!("ZeroDonor_{label}"),
+                PostProcessLevel::Delete,
+            )
+            .await;
 
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "{label}: both primary Set A and heuristic-only Set B must complete: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.fail_message.is_empty());
-        assert!(done.published);
+        let (done, final_dir) = engine.assert_published(&nzo_id);
         let all_actions: Vec<&str> = done
             .stage_log
             .iter()
@@ -1047,7 +856,6 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
             "{label}: expected heuristic-only Set B to repair b_data.bin, stage_log={:?}",
             done.stage_log
         );
-        let final_dir = done.final_dir.unwrap();
         assert_eq!(
             std::fs::read(final_dir.join("a_sparse.bin")).unwrap(),
             a_sparse,
@@ -1058,27 +866,21 @@ async fn test_primary_set_zero_slice_donor_does_not_prune_heuristic_set() {
             b_data,
             "{label}: b_data.bin must be repaired by heuristic-only Set B and published intact"
         );
-        assert!(
-            !final_dir.join("rec_b").exists(),
-            "{label}: heuristic PAR2 recovery volume rec_b must NOT be published under Delete PP"
-        );
-        assert!(!final_dir.join("set_a.par2").exists());
-        assert!(!final_dir.join("set_a.vol00+04.par2").exists());
-        srv.abort();
+        for absent in ["rec_b", "set_a.par2", "set_a.vol00+04.par2"] {
+            assert!(!final_dir.join(absent).exists());
+        }
     }
 }
 
 #[tokio::test]
 async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2_published_intact()
 {
-    use nzbrush_core::par2::create_par2_set;
-
     let tmp = tempfile::tempdir().unwrap();
     let inner_dir = tmp.path().join("inner_par2");
     std::fs::create_dir_all(&inner_dir).unwrap();
 
     // Build an embedded PAR2 set for an unrelated dummy file inside the disk image.
-    let dummy_payload = test_deterministic_payload(0x0E4E_1001, 8192);
+    let dummy_payload = deterministic_payload(0x0E4E_1001, 8192);
     let dummy_path = inner_dir.join("inner_secret.bin");
     std::fs::write(&dummy_path, &dummy_payload).unwrap();
     let inner_par2_paths = create_par2_set(
@@ -1091,17 +893,12 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
     .unwrap();
     let embedded_par2 = std::fs::read(&inner_par2_paths[1]).unwrap();
 
-    // Construct an extensionless binary image with:
-    // - 64 KiB leading zeros (NO ext4 / GPT / Btrfs / ISO / UDF signature!),
-    // - 8 KiB arbitrary non-FS binary data (4-byte aligned),
-    // - embedded valid PAR2 recovery volume bytes,
-    // - 4 KiB trailing zero padding.
-    // Standalone `is_par2_file_path` WILL classify this as heuristic PAR2 (proving the architectural
-    // intact-download bypass is what protects it!), while `is_primary_par2_file_path` returns false.
+    // Extensionless binary image with 64 KiB leading zeros (NO FS signature), 8 KiB non-FS data,
+    // embedded valid PAR2 recovery volume bytes, and 4 KiB trailing zeros.
     let mut raw_image = vec![0u8; 64 * 1024];
-    raw_image.extend_from_slice(&test_deterministic_payload(0x0E4E_2002, 8192));
+    raw_image.extend_from_slice(&deterministic_payload(0x0E4E_2002, 8192));
     raw_image.extend_from_slice(&embedded_par2);
-    raw_image.extend_from_slice(&vec![0u8; 4096]);
+    raw_image.resize(raw_image.len() + 4096, 0);
 
     let probe_path = tmp.path().join("raw_disk_blob_probe");
     std::fs::write(&probe_path, &raw_image).unwrap();
@@ -1114,51 +911,25 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
         "is_primary_par2_file_path must reject zero-prefixed raw_image"
     );
 
-    // =========================================================================
-    // Part A: 100%-intact extensionless zero-prefixed image with embedded PAR2
-    // and NO outer PAR2 set at all. Must complete with ZERO PAR2 verify/repair
-    // triggered and be published byte-for-byte intact under Delete PP.
-    // =========================================================================
+    // Part A: 100%-intact extensionless zero-prefixed image with embedded PAR2 and NO outer PAR2.
     {
-        let (nzb_xml, bodies, _file_mids) = build_multi_seg_nzb_fixture(
-            "intact_extless_zero_img",
-            &[("raw_disk_blob", raw_image.as_slice(), 16 * 1024)],
-        );
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new("intact_extless_zero_img")
+            .file("raw_disk_blob", &raw_image, 16 * 1024)
+            .build()
+            .into_xml_and_bodies();
 
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join("data_part_a"),
-            port,
-            true,
-        ))
-        .unwrap();
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::with_serial_nntp(&srv);
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "intact_extless_zero_img.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("IntactExtlessZeroImg".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "IntactExtlessZeroImg",
+                PostProcessLevel::Delete,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "Part A: intact extensionless zero-prefixed image must complete: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.fail_message.is_empty());
-        assert!(done.published);
+        let (done, final_dir) = engine.assert_published(&nzo_id);
         assert!(
             !done
                 .stage_log
@@ -1167,7 +938,6 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
             "Part A: ZERO PAR2 verify/repair must be triggered on an intact zero-prefixed image without outer PAR2, stage_log={:?}",
             done.stage_log
         );
-        let final_dir = done.final_dir.unwrap();
         assert_eq!(
             std::fs::read(final_dir.join("raw_disk_blob")).unwrap(),
             raw_image,
@@ -1177,23 +947,14 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
             !final_dir.join("inner_secret.bin").exists(),
             "Part A: embedded PAR2 must never be run to fabricate inner_secret.bin"
         );
-        srv.abort();
     }
 
-    // =========================================================================
-    // Part B: Same intact extensionless image alongside a REAL damaged data file
-    // (`real_data.bin`, missing 1 segment) AND a REAL extensionless PAR2 recovery
-    // volume (`extless_rec`, missing seg 0 -> zero-prefixed on disk!).
-    // Verifies that:
-    // 1. `extless_rec` (missing seg 0) IS still detected, repairs `real_data.bin`,
-    //    and is deleted under Delete PP.
-    // 2. `raw_disk_blob` (intact, 0 missing segs) is NOT misclassified as PAR2
-    //    and is published byte-for-byte intact alongside `real_data.bin`.
-    // =========================================================================
+    // Part B: Same intact extensionless image alongside a REAL damaged data file (`real_data.bin`,
+    // missing 1 segment) AND a REAL extensionless PAR2 recovery volume (`extless_rec`, missing seg 0).
     {
         let outer_dir = tmp.path().join("outer_real_par2");
         std::fs::create_dir_all(&outer_dir).unwrap();
-        let real_data = test_deterministic_payload(0x0E4E_3003, 16 * 1024);
+        let real_data = deterministic_payload(0x0E4E_3003, 16 * 1024);
         let real_data_path = outer_dir.join("real_data.bin");
         std::fs::write(&real_data_path, &real_data).unwrap();
         let real_par2 = create_par2_set(
@@ -1207,55 +968,25 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
         let extless_rec_bytes = std::fs::read(&real_par2[1]).unwrap();
         assert!(extless_rec_bytes.len() > 16 * 1024);
 
-        let (nzb_xml, mut bodies, file_mids) = build_multi_seg_nzb_fixture(
-            "mixed_intact_img_and_missing_seg0_par2",
-            &[
-                ("raw_disk_blob", raw_image.as_slice(), 16 * 1024),
-                ("real_data.bin", real_data.as_slice(), 4096),
-                ("extless_rec", extless_rec_bytes.as_slice(), 4096),
-            ],
-        );
+        let (nzb_xml, bodies) = NzbFixtureBuilder::new("mixed_intact_img_and_missing_seg0_par2")
+            .file("raw_disk_blob", &raw_image, 16 * 1024)
+            .add_file(NzbFileSpec::new("real_data.bin", &real_data, 4096).drop_articles(&[1]))
+            .add_file(NzbFileSpec::new("extless_rec", &extless_rec_bytes, 4096).drop_articles(&[0]))
+            .build()
+            .into_xml_and_bodies();
 
-        // Drop 1 segment of `real_data.bin` (requiring PAR2 repair).
-        assert!(bodies.remove(&file_mids[1][1]).is_some());
-        // Drop segment 0 of `extless_rec` (so it starts with 4 KiB zeros on disk).
-        assert!(bodies.remove(&file_mids[2][0]).is_some());
-
-        let (port, _requested, srv) = spawn_obf_par2_mock_nntp(bodies).await;
-        let engine = NzbEngine::new(make_obf_par2_test_config(
-            &tmp.path().join("data_part_b"),
-            port,
-            true,
-        ))
-        .unwrap();
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::with_serial_nntp(&srv);
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "mixed_intact_img_and_missing_seg0_par2.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("MixedIntactImgAndMissingSeg0Par2".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "MixedIntactImgAndMissingSeg0Par2",
+                PostProcessLevel::Delete,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "Part B: job with intact zero-prefixed image + damaged data + extensionless PAR2 missing seg 0 must complete: fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.fail_message.is_empty());
-        assert!(done.published);
-        let final_dir = done.final_dir.unwrap();
+        let (_done, final_dir) = engine.assert_published(&nzo_id);
         assert_eq!(
             std::fs::read(final_dir.join("real_data.bin")).unwrap(),
             real_data,
@@ -1274,6 +1005,5 @@ async fn test_intact_extensionless_zero_prefixed_non_fs_image_with_embedded_par2
             !final_dir.join("inner_secret.bin").exists(),
             "Part B: embedded PAR2 inside intact raw_disk_blob must never run"
         );
-        srv.abort();
     }
 }

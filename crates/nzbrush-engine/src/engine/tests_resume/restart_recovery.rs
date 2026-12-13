@@ -1,4 +1,34 @@
 use super::*;
+use nzbrush_core::par2::{
+    create_par2_set, load_par2_files, repair_par2_set_cancellable, verify_par2_set_cancellable,
+};
+
+fn build_par2_and_data_nzb(
+    tag: &str,
+    par2_paths: &[PathBuf],
+    data_name: &str,
+    data: &[u8],
+    seg_size: usize,
+    drop_articles: &[usize],
+) -> BuiltYencNzb {
+    let par2_files: Vec<(String, Vec<u8>)> = par2_paths
+        .iter()
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_string(),
+                std::fs::read(p).unwrap(),
+            )
+        })
+        .collect();
+    let mut builder = NzbFixtureBuilder::new(tag);
+    for (pname, pdata) in &par2_files {
+        builder = builder.file(pname, pdata, pdata.len().max(1));
+    }
+    builder
+        .add_file(NzbFileSpec::new(data_name, data, seg_size).drop_articles(drop_articles))
+        .build()
+        .into_parts()
+}
 
 #[test]
 fn test_engine_startup_cleans_stale_upload_tmp() {
@@ -20,12 +50,6 @@ fn test_engine_startup_cleans_stale_upload_tmp() {
 
 #[tokio::test]
 async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     // Helper that builds an unaligned PAR2 job (data 36 KiB, 6 segments x 6 KiB, slice 10 KiB)
     // and runs either:
     // - `graceful = true`: clean shutdown at segment 3 -> restart -> 0 data disk reads & reread=0B
@@ -55,194 +79,52 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
         )
         .unwrap();
 
-        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut nzb_files_xml = String::new();
-
-        // Include .par2 index and recovery volume in NZB
-        for (idx, p) in par2_paths.iter().enumerate() {
-            let pdata = std::fs::read(p).unwrap();
-            let pname = p.file_name().unwrap().to_str().unwrap();
-            let mid = format!("par2_{idx}@u5.test");
-            let yenc = encode_yenc(
-                &pdata,
-                pname,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    pdata.len() as u64,
-                    pdata.len() as u64,
-                    Some(crc32fast::hash(&pdata)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            nzb_files_xml.push_str(&format!(
-                "  <file poster=\"t@u5.test\" date=\"1700000000\" subject=\"u5 - &quot;{pname}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                pdata.len()
-            ));
-        }
-
-        // Build 6 segments for unaligned.bin (optionally tampering segment 2 with matching yEnc CRC)
         let mut wire_data = full_data.clone();
         if tamper_seg2 {
             for b in &mut wire_data[seg_len..seg_len + 64] {
                 *b ^= 0x5A;
             }
         }
-        let wire_crc = crc32fast::hash(&wire_data);
-        let mut data_seg_xml = String::new();
-        for s in 0..num_segs {
-            let start = s * seg_len;
-            let end = start + seg_len;
-            let mid = format!("dataseg{s}@u5.test");
-            let yenc = encode_yenc(
-                &wire_data[start..end],
-                "unaligned.bin",
-                128,
-                Some((
-                    (s + 1) as u32,
-                    num_segs as u32,
-                    (start + 1) as u64,
-                    end as u64,
-                    wire_data.len() as u64,
-                    if s + 1 == num_segs {
-                        Some(wire_crc)
-                    } else {
-                        None
-                    },
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            data_seg_xml.push_str(&format!(
-                "      <segment bytes=\"{seg_len}\" number=\"{}\">{mid}</segment>\n",
-                s + 1
-            ));
-        }
-        nzb_files_xml.push_str(&format!(
-            "  <file poster=\"t@u5.test\" date=\"1700000000\" subject=\"u5 - &quot;unaligned.bin&quot; yEnc (1/{num_segs})\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments>\n{data_seg_xml}    </segments>\n  </file>\n"
-        ));
-        let nzb_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
-        );
+        let (nzb_xml, bodies, file_mids) =
+            build_par2_and_data_nzb("u5", &par2_paths, "unaligned.bin", &wire_data, seg_len, &[]);
+        let gate_mid = file_mids.last().unwrap()[3].clone();
 
-        let arrived = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let hold_mid = Arc::new(Mutex::new(Some("<dataseg3@u5.test>".to_string())));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let srv = tokio::spawn({
-            let arrived = Arc::clone(&arrived);
-            let release = Arc::clone(&release);
-            let hold_mid = Arc::clone(&hold_mid);
-            let srv_bodies = Arc::clone(&srv_bodies);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let arrived = Arc::clone(&arrived);
-                    let release = Arc::clone(&release);
-                    let hold_mid = Arc::clone(&hold_mid);
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let mut br = BufReader::new(r);
-                        let _ = w.write_all(b"200 ready\r\n").await;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let trimmed = line.trim();
-                            let upper = trimmed.to_ascii_uppercase();
-                            if upper == "QUIT" {
-                                let _ = w.write_all(b"205 bye\r\n").await;
-                                break;
-                            } else if upper.starts_with("GROUP ") {
-                                let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                let mid =
-                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                                let should_hold = hold_mid.lock().as_deref() == Some(mid.as_str());
-                                if should_hold {
-                                    arrived.notify_one();
-                                    release.notified().await;
-                                }
-                                if let Some(raw) = srv_bodies.get(&mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(raw));
-                                    let _ = w.write_all(&resp).await;
-                                    let _ = w.flush().await;
-                                } else {
-                                    let _ = w.write_all(b"430 no such article\r\n").await;
-                                    let _ = w.flush().await;
-                                }
-                            } else {
-                                let _ = w.write_all(b"500 unknown\r\n").await;
-                            }
-                        }
-                    });
-                }
-            }
-        });
+        let srv = MockNntpTestServer::builder(bodies)
+            .gate_mid(gate_mid.clone())
+            .spawn()
+            .await;
 
         let data_dir = tmp.path().join("data");
-        let make_cfg = || {
-            let mut cfg = Config::with_base_dir(&data_dir);
-            cfg.articles_per_request = 1;
-            cfg.max_inflight_articles = 1;
-            cfg.direct_write = true;
-            cfg.par2_streaming_verify = true;
-            cfg.par2_full_md5_verify = false;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 1,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-            cfg
+        let open_eng = || {
+            TestEngine::at(&data_dir)
+                .serial_server(&srv)
+                .direct_write(true)
+                .configure(|c| {
+                    c.par2_streaming_verify = true;
+                    c.par2_full_md5_verify = false;
+                })
+                .build()
         };
 
         // Phase 1: start engine 1, download segments 0..=2, hold at segment 3, then shut down.
         let nzo_id = {
-            let eng1 = NzbEngine::new(make_cfg()).unwrap();
-            let add = eng1
-                .add_nzb_bytes("u5.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-                .await
-                .unwrap();
-            let nzo_id = add.nzo_ids[0].clone();
+            let eng1 = open_eng();
+            let nzo_id = eng1
+                .add_nzb("u5.nzb", &nzb_xml, AddJobOptions::default())
+                .await;
             let dl_task = tokio::spawn({
-                let eng1 = Arc::clone(&eng1);
+                let eng1 = Arc::clone(&*eng1);
                 async move {
                     let _ = eng1.process_next_job().await;
                 }
             });
 
-            tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&gate_mid))
                 .await
                 .expect("engine 1 must reach segment 3");
 
             eng1.request_shutdown();
-            *hold_mid.lock() = None;
-            release.notify_waiters();
+            srv.release_all();
             dl_task.await.unwrap();
             if !graceful {
                 // Simulate SIGKILL by removing clean-shutdown checkpoint records while leaving
@@ -253,20 +135,14 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
         };
 
         // Phase 2: fresh engine restarts on the same state directory and finishes the job.
-        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let eng2 = open_eng();
         let processed = eng2.run_until_idle().await.unwrap();
         assert!(
             processed > 0,
             "restarted engine must complete the queued job"
         );
 
-        let hist = eng2.store.list_history(false, false, None, None).unwrap();
-        let rec = hist
-            .iter()
-            .find(|h| h.nzo_id == nzo_id)
-            .expect("job must enter history");
-        assert_eq!(rec.status, "Completed");
-
+        let rec = eng2.assert_history_completed(&nzo_id);
         let delivered = std::fs::read(&rec.storage).unwrap();
         assert_eq!(
             delivered, full_data,
@@ -307,7 +183,6 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
         }
 
         eng2.request_shutdown();
-        srv.abort();
     }
 
     run_case(true, false).await;
@@ -317,12 +192,6 @@ async fn par2_restart_graceful_zero_reread_and_crash_single_pass_reconcile() {
 
 #[tokio::test]
 async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     async fn run_pp_case(tamper_while_stopped: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src");
@@ -345,153 +214,33 @@ async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
         )
         .unwrap();
 
-        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut nzb_files_xml = String::new();
-        for (idx, p) in par2_paths.iter().enumerate() {
-            let pdata = std::fs::read(p).unwrap();
-            let pname = p.file_name().unwrap().to_str().unwrap();
-            let mid = format!("pp_par2_{idx}@u6.test");
-            let yenc = encode_yenc(
-                &pdata,
-                pname,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    pdata.len() as u64,
-                    pdata.len() as u64,
-                    Some(crc32fast::hash(&pdata)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            nzb_files_xml.push_str(&format!(
-                "  <file poster=\"t@u6.test\" date=\"1700000000\" subject=\"u6 - &quot;{pname}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                pdata.len()
-            ));
-        }
-        let file_crc = crc32fast::hash(&full_data);
-        let mut data_seg_xml = String::new();
-        for s in 0..num_segs {
-            let start = s * seg_len;
-            let end = start + seg_len;
-            let mid = format!("pp_data_{s}@u6.test");
-            let yenc = encode_yenc(
-                &full_data[start..end],
-                "ppwait.bin",
-                128,
-                Some((
-                    (s + 1) as u32,
-                    num_segs as u32,
-                    (start + 1) as u64,
-                    end as u64,
-                    full_data.len() as u64,
-                    if s + 1 == num_segs {
-                        Some(file_crc)
-                    } else {
-                        None
-                    },
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            data_seg_xml.push_str(&format!(
-                "      <segment bytes=\"{seg_len}\" number=\"{}\">{mid}</segment>\n",
-                s + 1
-            ));
-        }
-        nzb_files_xml.push_str(&format!(
-            "  <file poster=\"t@u6.test\" date=\"1700000000\" subject=\"u6 - &quot;ppwait.bin&quot; yEnc (1/{num_segs})\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments>\n{data_seg_xml}    </segments>\n  </file>\n"
-        ));
-        let nzb_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let srv = tokio::spawn({
-            let srv_bodies = Arc::clone(&srv_bodies);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let mut br = BufReader::new(r);
-                        let _ = w.write_all(b"200 ready\r\n").await;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let trimmed = line.trim();
-                            let upper = trimmed.to_ascii_uppercase();
-                            if upper == "QUIT" {
-                                let _ = w.write_all(b"205 bye\r\n").await;
-                                break;
-                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
-                                if let Some(raw) = srv_bodies.get(mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(raw));
-                                    let _ = w.write_all(&resp).await;
-                                    let _ = w.flush().await;
-                                } else {
-                                    let _ = w.write_all(b"430 missing\r\n").await;
-                                    let _ = w.flush().await;
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        });
+        let (nzb_xml, bodies, _) =
+            build_par2_and_data_nzb("u6", &par2_paths, "ppwait.bin", &full_data, seg_len, &[]);
+        let srv = MockNntpTestServer::spawn(bodies).await;
 
         let data_dir = tmp.path().join("data");
-        let make_cfg = || {
-            let mut cfg = Config::with_base_dir(&data_dir);
-            cfg.direct_write = true;
-            cfg.par2_streaming_verify = true;
-            cfg.par2_full_md5_verify = false;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-            cfg
+        let open_eng = || {
+            TestEngine::at(&data_dir)
+                .server(&srv, 2)
+                .direct_write(true)
+                .configure(|c| {
+                    c.par2_streaming_verify = true;
+                    c.par2_full_md5_verify = false;
+                })
+                .build()
         };
 
         // Phase 1: pause post-processing, download entire job into `pending_postproc`, then shut down cleanly.
         let (nzo_id, work_dir) = {
-            let eng1 = NzbEngine::new(make_cfg()).unwrap();
+            let eng1 = open_eng();
             eng1.pause_pp();
-            let add = eng1
-                .add_nzb_bytes("u6.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-                .await
-                .unwrap();
-            let nzo_id = add.nzo_ids[0].clone();
+            let nzo_id = eng1
+                .add_nzb("u6.nzb", &nzb_xml, AddJobOptions::default())
+                .await;
             assert!(eng1.download_next_job().await.unwrap());
-            let job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
+            let job = eng1.job(&nzo_id);
             assert_eq!(job.status, JobStatus::Verifying);
-            let work_dir = job.work_dir.clone();
+            let work_dir = job.work_dir;
 
             eng1.request_shutdown();
             eng1.wait_for_active_flush(Duration::from_secs(2)).await;
@@ -510,21 +259,13 @@ async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
 
         // Phase 2: restart fresh engine; startup repair leaves the job waiting for
         // post-processing, whose worker restores the saved PAR2 state, and finish.
-        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let eng2 = open_eng();
         let rep = eng2.queue_repair().unwrap();
         assert_eq!(rep.resumed_postproc_ids, vec![nzo_id.clone()]);
-        assert_eq!(
-            eng2.store.get_job(&nzo_id).unwrap().unwrap().status,
-            JobStatus::Verifying
-        );
+        assert_eq!(eng2.job(&nzo_id).status, JobStatus::Verifying);
         assert!(eng2.run_until_idle().await.unwrap() > 0);
 
-        let hist = eng2.store.list_history(false, false, None, None).unwrap();
-        let rec = hist
-            .iter()
-            .find(|h| h.nzo_id == nzo_id)
-            .expect("job must enter history");
-        assert_eq!(rec.status, "Completed");
+        let rec = eng2.assert_history_completed(&nzo_id);
         assert_eq!(std::fs::read(&rec.storage).unwrap(), full_data);
 
         let par2_actions: Vec<&str> = rec
@@ -545,7 +286,6 @@ async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
         }
 
         eng2.request_shutdown();
-        srv.abort();
     }
 
     run_pp_case(false).await;
@@ -555,27 +295,16 @@ async fn pending_postproc_graceful_shutdown_zero_reread_and_tamper_detection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publish() {
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
     let scripts_dir = tmp.path().join("scripts");
     std::fs::create_dir_all(&src_dir).unwrap();
-    std::fs::create_dir_all(&scripts_dir).unwrap();
 
     let marker = tmp.path().join("busy.marker");
-    let script_path = scripts_dir.join("busy.sh");
-    std::fs::write(
-        &script_path,
-        format!("#!/bin/sh\ntouch '{}'\nsleep 15\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_script(
+        &scripts_dir.join("busy.sh"),
+        &format!("#!/bin/sh\ntouch '{}'\nsleep 15\n", marker.display()),
+    );
 
     let full_data: Vec<u8> = (0..24_576).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
     let orig_path = src_dir.join("ppbusy.bin");
@@ -589,149 +318,43 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
     )
     .unwrap();
 
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut nzb_files_xml = String::new();
-    for (idx, p) in par2_paths.iter().enumerate() {
-        let pdata = std::fs::read(p).unwrap();
-        let pname = p.file_name().unwrap().to_str().unwrap();
-        let mid = format!("ppb_par2_{idx}@u7.test");
-        let yenc = encode_yenc(
-            &pdata,
-            pname,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                pdata.len() as u64,
-                pdata.len() as u64,
-                Some(crc32fast::hash(&pdata)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        nzb_files_xml.push_str(&format!(
-            "  <file poster=\"t@u7.test\" date=\"1700000000\" subject=\"u7 - &quot;{pname}&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             </file>\n",
-            pdata.len()
-        ));
-    }
-    let mid_data = "ppb_data_0@u7.test";
-    let yenc_data = encode_yenc(
-        &full_data,
+    let (nzb_xml, bodies, _) = build_par2_and_data_nzb(
+        "u7",
+        &par2_paths,
         "ppbusy.bin",
-        128,
-        Some((
-            1,
-            1,
-            1,
-            full_data.len() as u64,
-            full_data.len() as u64,
-            Some(crc32fast::hash(&full_data)),
-        )),
+        &full_data,
+        full_data.len(),
+        &[],
     );
-    bodies.insert(format!("<{mid_data}>"), yenc_data);
-    nzb_files_xml.push_str(&format!(
-        "  <file poster=\"t@u7.test\" date=\"1700000000\" subject=\"u7 - &quot;ppbusy.bin&quot; yEnc (1/1)\">\n\
-         <groups><group>alt.binaries.test</group></groups>\n\
-         <segments><segment bytes=\"{}\" number=\"1\">{mid_data}</segment></segments>\n\
-         </file>\n",
-        full_data.len()
-    ));
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_files_xml}</nzb>"
-    );
-
-    let body_requests = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        let body_requests = Arc::clone(&body_requests);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                let body_requests = Arc::clone(&body_requests);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            body_requests.fetch_add(1, Ordering::SeqCst);
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
-                            if let Some(raw) = srv_bodies.get(mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"430 missing\r\n").await;
-                                let _ = w.flush().await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    });
+    let srv = MockNntpTestServer::spawn(bodies).await;
 
     let data_dir = tmp.path().join("data");
-    let make_cfg = || {
-        let mut cfg = Config::with_base_dir(&data_dir);
-        cfg.script_dir = Some(scripts_dir.clone());
-        cfg.direct_write = true;
-        cfg.par2_streaming_verify = true;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
-        cfg
+    let open_eng = || {
+        TestEngine::at(&data_dir)
+            .server(&srv, 2)
+            .direct_write(true)
+            .configure(|c| {
+                c.script_dir = Some(scripts_dir.clone());
+                c.par2_streaming_verify = true;
+            })
+            .build()
     };
 
     // Phase 1: run job with slow script; interrupt & abort worker while script is running.
     let nzo_id = {
-        let eng1 = NzbEngine::new(make_cfg()).unwrap();
-        let add = eng1
-            .add_nzb_bytes(
+        let eng1 = open_eng();
+        let nzo_id = eng1
+            .add_nzb(
                 "ppbusy_job.nzb",
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     script: Some("busy.sh".into()),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
+            .await;
         let worker = tokio::spawn({
-            let eng1 = Arc::clone(&eng1);
+            let eng1 = Arc::clone(&*eng1);
             async move {
                 let _ = eng1.process_next_job().await;
             }
@@ -744,7 +367,7 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
         }
         assert!(marker.exists(), "post-processing script must start");
 
-        let mid_job = eng1.store.get_job(&nzo_id).unwrap().unwrap();
+        let mid_job = eng1.job(&nzo_id);
         assert!(
             mid_job.published,
             "published flag must be persisted before script runs"
@@ -757,16 +380,16 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
         nzo_id
     };
 
-    let requests_before_restart = body_requests.load(Ordering::SeqCst);
+    let requests_before_restart = srv.body_calls();
     assert!(requests_before_restart > 0);
 
     // Phase 2: fresh engine restarts, runs queue_repair, and must finalize without re-downloading.
-    let eng2 = NzbEngine::new(make_cfg()).unwrap();
+    let eng2 = open_eng();
     let rep = eng2.queue_repair().unwrap();
     assert_eq!(rep.finalized_published_jobs, 1);
     assert_eq!(eng2.run_until_idle().await.unwrap(), 0);
     assert_eq!(
-        body_requests.load(Ordering::SeqCst),
+        srv.body_calls(),
         requests_before_restart,
         "restart after publish must issue zero NNTP re-download requests"
     );
@@ -777,8 +400,7 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
     assert_eq!(hist[0].status, "Completed");
     assert_eq!(std::fs::read(&hist[0].storage).unwrap(), full_data);
 
-    let complete_dir = data_dir.join("complete");
-    let entries: Vec<String> = std::fs::read_dir(&complete_dir)
+    let entries: Vec<String> = std::fs::read_dir(eng2.complete_dir())
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -790,7 +412,6 @@ async fn shutdown_during_postproc_script_does_not_redownload_or_duplicate_publis
     );
 
     eng2.request_shutdown();
-    srv.abort();
 }
 
 #[test]
@@ -877,12 +498,6 @@ fn test_parse_and_select_recovery_volume_batch() {
 
 #[tokio::test]
 async fn test_recovery_job_completes_before_large_concurrent_download() {
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -900,74 +515,8 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
     )
     .unwrap();
 
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut nzb_a_files = String::new();
-
-    for (idx, p) in par2_paths.iter().enumerate() {
-        let pdata = std::fs::read(p).unwrap();
-        let pname = p.file_name().unwrap().to_str().unwrap();
-        let mid = format!("joba_par2_{idx}@prio.test");
-        let yenc = encode_yenc(
-            &pdata,
-            pname,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                pdata.len() as u64,
-                pdata.len() as u64,
-                Some(crc32fast::hash(&pdata)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        nzb_a_files.push_str(&format!(
-            "  <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"joba - &quot;{pname}&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             </file>\n",
-            pdata.len()
-        ));
-    }
-
-    let mut segs_a_xml = String::new();
-    let seg_size_a = 8192usize;
-    let total_segs_a = data_a.len() / seg_size_a;
-    for s in 0..total_segs_a {
-        let start = s * seg_size_a;
-        let end = start + seg_size_a;
-        let mid = format!("joba_seg_{s}@prio.test");
-        if s != 3 {
-            let yenc = encode_yenc(
-                &data_a[start..end],
-                "payload_a.bin",
-                128,
-                Some((
-                    (s + 1) as u32,
-                    total_segs_a as u32,
-                    (start + 1) as u64,
-                    end as u64,
-                    data_a.len() as u64,
-                    Some(crc32fast::hash(&data_a)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-        }
-        segs_a_xml.push_str(&format!(
-            "      <segment bytes=\"{seg_size_a}\" number=\"{}\">{mid}</segment>\n",
-            s + 1
-        ));
-    }
-    nzb_a_files.push_str(&format!(
-        "  <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"joba - &quot;payload_a.bin&quot; yEnc (1/{total_segs_a})\">\n\
-         <groups><group>alt.binaries.test</group></groups>\n\
-         <segments>\n{segs_a_xml}    </segments>\n\
-         </file>\n"
-    ));
-    let nzb_a_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{nzb_a_files}</nzb>"
-    );
+    let (nzb_a_xml, mut bodies, _) =
+        build_par2_and_data_nzb("joba", &par2_paths, "payload_a.bin", &data_a, 8192, &[3]);
 
     // Job B: 80 segments (no PAR2) so downloading B takes noticeably longer than A's repair.
     let seg_size_b = 4096usize;
@@ -975,121 +524,31 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
     let data_b: Vec<u8> = (0..seg_size_b * total_segs_b)
         .map(|i| ((i * 19 + 5) & 0xFF) as u8)
         .collect();
-    let mut segs_b_xml = String::new();
-    for s in 0..total_segs_b {
-        let start = s * seg_size_b;
-        let end = start + seg_size_b;
-        let mid = format!("jobb_seg_{s}@prio.test");
-        let yenc = encode_yenc(
-            &data_b[start..end],
-            "payload_b.bin",
-            128,
-            Some((
-                (s + 1) as u32,
-                total_segs_b as u32,
-                (start + 1) as u64,
-                end as u64,
-                data_b.len() as u64,
-                Some(crc32fast::hash(&data_b)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        segs_b_xml.push_str(&format!(
-            "      <segment bytes=\"{seg_size_b}\" number=\"{}\">{mid}</segment>\n",
-            s + 1
-        ));
-    }
-    let nzb_b_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-         <file poster=\"t@prio.test\" date=\"1700000000\" subject=\"jobb - &quot;payload_b.bin&quot; yEnc (1/{total_segs_b})\">\n\
-         <groups><group>alt.binaries.test</group></groups>\n\
-         <segments>\n{segs_b_xml}    </segments>\n\
-         </file>\n\
-         </nzb>"
-    );
+    let (nzb_b_xml, bodies_b) = NzbFixtureBuilder::new("jobb")
+        .file("payload_b.bin", &data_b, seg_size_b)
+        .build()
+        .into_xml_and_bodies();
+    bodies.extend(bodies_b);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let _ = socket.set_nodelay(true);
-                let srv_bodies = Arc::clone(&srv_bodies);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("");
-                            if let Some(raw) = srv_bodies.get(mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"430 missing\r\n").await;
-                                let _ = w.flush().await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    });
+    let srv = MockNntpTestServer::builder(bodies)
+        .delay(Duration::from_millis(20))
+        .spawn()
+        .await;
 
-    let data_dir = tmp.path().join("data");
-    let mut cfg = Config::with_base_dir(&data_dir);
-    cfg.direct_write = true;
-    cfg.par2_streaming_verify = true;
-    cfg.servers = vec![ServerConfig {
-        name: "prio_sim".into(),
-        display_name: "prio_sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-    cfg.articles_per_request = 1;
-
-    let eng = NzbEngine::new(cfg).unwrap();
-    let add_a = eng
-        .add_nzb_bytes(
-            "repair_a.nzb",
-            nzb_a_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap();
-    let nzo_a = add_a.nzo_ids[0].clone();
-    let add_b = eng
-        .add_nzb_bytes("big_b.nzb", nzb_b_xml.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
-    let nzo_b = add_b.nzo_ids[0].clone();
+    let eng = TestEngine::at(tmp.path().join("data"))
+        .server(&srv, 2)
+        .direct_write(true)
+        .configure(|c| {
+            c.par2_streaming_verify = true;
+            c.articles_per_request = 1;
+        })
+        .build();
+    let nzo_a = eng
+        .add_nzb("repair_a.nzb", &nzb_a_xml, AddJobOptions::default())
+        .await;
+    let nzo_b = eng
+        .add_nzb("big_b.nzb", &nzb_b_xml, AddJobOptions::default())
+        .await;
 
     let loops = eng.spawn_background_loops();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1122,21 +581,14 @@ async fn test_recovery_job_completes_before_large_concurrent_download() {
         "repair job A must preempt B for recovery volumes and complete BEFORE B finishes"
     );
 
-    let hist = eng.store.list_history(false, false, None, None).unwrap();
-    let ha = hist.iter().find(|h| h.nzo_id == nzo_a).unwrap();
-    let hb = hist.iter().find(|h| h.nzo_id == nzo_b).unwrap();
-    assert_eq!(ha.status, "Completed");
-    assert_eq!(hb.status, "Completed");
+    let ha = eng.assert_history_completed(&nzo_a);
+    let hb = eng.assert_history_completed(&nzo_b);
     assert_eq!(std::fs::read(&ha.storage).unwrap(), data_a);
     assert_eq!(std::fs::read(&hb.storage).unwrap(), data_b);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_tokio_runtime_stays_responsive_during_par2_repair() {
-    use nzbrush_core::par2::{
-        create_par2_set, load_par2_files, repair_par2_set_cancellable, verify_par2_set_cancellable,
-    };
-
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();

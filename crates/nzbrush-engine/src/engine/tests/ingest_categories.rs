@@ -1,28 +1,117 @@
 use super::*;
+use nzbrush_core::config::{RssFilterAction, RssFilterRule};
+
+async fn wait_for_history_item(engine: &NzbEngine, nzo_id: &str) -> HistoryRecord {
+    for _ in 0..100 {
+        if let Some(h) = engine.store.get_history_item(nzo_id).unwrap() {
+            return h;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for history entry {nzo_id}");
+}
+
+async fn wait_for_job_where(
+    engine: &NzbEngine,
+    nzo_id: &str,
+    pred: impl Fn(&JobRecord) -> bool,
+) -> JobRecord {
+    for _ in 0..100 {
+        if let Some(j) = engine.store.get_job(nzo_id).unwrap().filter(&pred) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for job {nzo_id} to reach expected state");
+}
+
+fn make_category_nzb(meta_cats: &[&str], tag: &str) -> String {
+    meta_cats
+        .iter()
+        .fold(NzbFixtureBuilder::new(tag), |b, &c| b.meta("category", c))
+        .file("a.bin", &[0u8; 512], 512)
+        .build()
+        .into_xml_and_bodies()
+        .0
+}
+
+fn make_accept_all_feed(name: &str, uri: String) -> RssFeedConfig {
+    RssFeedConfig {
+        name: name.into(),
+        uri,
+        uris: vec![],
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: vec![RssFilterRule {
+            action: RssFilterAction::Accept,
+            pattern: "*".into(),
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            enabled: true,
+        }],
+        is_cart: false,
+        allow_duplicates: false,
+    }
+}
+
+fn build_corrupt_deflate_zip_bytes() -> Vec<u8> {
+    let entry_name = b"corrupt.nzb";
+    let corrupt_payload = [0xFFu8; 16];
+    let comp_size = corrupt_payload.len() as u32;
+    let uncomp_size = 64u32;
+    let crc32 = 0x1234_5678u32;
+    let name_len = entry_name.len() as u16;
+
+    let mut zip_bytes = Vec::new();
+    zip_bytes.extend_from_slice(b"PK\x03\x04");
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+    zip_bytes.extend_from_slice(&[0u8; 4]);
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(entry_name);
+    zip_bytes.extend_from_slice(&corrupt_payload);
+
+    let cd_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(b"PK\x01\x02");
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&[0u8; 4]);
+    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
+    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
+    zip_bytes.extend_from_slice(&[0u8; 16]);
+    zip_bytes.extend_from_slice(entry_name);
+    let cd_size = (zip_bytes.len() as u32) - cd_offset;
+
+    zip_bytes.extend_from_slice(b"PK\x05\x06");
+    zip_bytes.extend_from_slice(&[0u8; 4]);
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes
+}
 
 #[tokio::test]
 async fn enqueue_add_url_async_returns_immediately_on_silent_server_with_fetching_placeholder() {
-    use tokio::net::TcpListener;
+    let srv = MockHttpTestServer::silent().await;
+    let engine = TestEngine::builder().no_proxy_loopback().build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // Accept TCP connections and hold them silent without sending bytes.
-    let srv = tokio::spawn(async move {
-        let mut held = Vec::new();
-        loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
-            held.push(sock);
-        }
-    });
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let url = format!("http://127.0.0.1:{port}/slow.nzb?apikey=SilentSecret999");
+    let url = srv.url("/slow.nzb?apikey=SilentSecret999");
     let t0 = Instant::now();
     let nzo_id = engine
         .enqueue_add_url_async(url, AddJobOptions::default())
@@ -69,63 +158,30 @@ async fn enqueue_add_url_async_returns_immediately_on_silent_server_with_fetchin
     assert!(engine.store.get_job(&nzo_id).unwrap().is_none());
 
     engine.request_shutdown();
-    srv.abort();
 }
 
 #[tokio::test]
 async fn enqueue_add_url_async_404_and_malformed_nzb_record_redacted_failed_history() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let resp = if req.starts_with("GET /missing.nzb") {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string()
-                } else {
-                    let body = "<html>not a valid nzb</html>";
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.flush().await;
-            });
+    let srv = MockHttpTestServer::spawn(|req| {
+        if req.path().starts_with("/missing.nzb") {
+            MockHttpResponse::status("404 Not Found", "text/plain", "not found")
+        } else {
+            MockHttpResponse::ok("application/x-nzb", "<html>not a valid nzb</html>")
         }
-    });
+    })
+    .await;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::builder().no_proxy_loopback().build();
 
     // 1. HTTP 404 URL with secret query parameter
     let nzo_404 = engine
         .enqueue_add_url_async(
-            format!("http://127.0.0.1:{port}/missing.nzb?apikey=SecretKey404"),
+            srv.url("/missing.nzb?apikey=SecretKey404"),
             AddJobOptions::default(),
         )
         .unwrap();
 
-    let mut hist_404 = None;
-    for _ in 0..100 {
-        if let Some(h) = engine.store.get_history_item(&nzo_404).unwrap() {
-            hist_404 = Some(h);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let hist_404 = hist_404.expect("404 URL fetch must record Failed history entry");
+    let hist_404 = wait_for_history_item(&engine, &nzo_404).await;
     assert_eq!(hist_404.nzo_id, nzo_404);
     assert_eq!(hist_404.status, "Failed");
     assert!(
@@ -152,20 +208,12 @@ async fn enqueue_add_url_async_404_and_malformed_nzb_record_redacted_failed_hist
     // 2. HTTP 200 with malformed / empty NZB payload
     let nzo_bad = engine
         .enqueue_add_url_async(
-            format!("http://127.0.0.1:{port}/broken.nzb?apikey=SecretKeyBad"),
+            srv.url("/broken.nzb?apikey=SecretKeyBad"),
             AddJobOptions::default(),
         )
         .unwrap();
 
-    let mut hist_bad = None;
-    for _ in 0..100 {
-        if let Some(h) = engine.store.get_history_item(&nzo_bad).unwrap() {
-            hist_bad = Some(h);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let hist_bad = hist_bad.expect("malformed NZB fetch must record Failed history entry");
+    let hist_bad = wait_for_history_item(&engine, &nzo_bad).await;
     assert_eq!(hist_bad.nzo_id, nzo_bad);
     assert_eq!(hist_bad.status, "Failed");
     assert!(
@@ -193,82 +241,50 @@ async fn enqueue_add_url_async_404_and_malformed_nzb_record_redacted_failed_hist
     );
 
     engine.request_shutdown();
-    srv.abort();
 }
 
 #[tokio::test]
 async fn enqueue_add_url_async_valid_nzb_replaces_placeholder_under_same_nzo_id() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    let (valid_nzb, _) = NzbFixtureBuilder::new("asyncurl")
+        .file("movie.mkv", &[0u8; 1024], 512)
+        .build()
+        .into_xml_and_bodies();
+    let body_bytes = valid_nzb.into_bytes();
 
-    let valid_nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="poster@example.com" date="1700000000" subject="Release [1/1] - &quot;movie.mkv&quot; yEnc (1/2)">
-<groups><group>alt.binaries.test</group></groups>
-<segments>
-  <segment bytes="512" number="1">seg1@asyncurl.test</segment>
-  <segment bytes="512" number="2">seg2@asyncurl.test</segment>
-</segments>
-  </file>
-</nzb>"#;
-    let body_bytes = valid_nzb.as_bytes().to_vec();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let body = body_bytes.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Content-Type: application/x-nzb\r\n\
-                     Content-Disposition: attachment; filename=\"release.nzb\"\r\n\
-                     X-DNZB-Name: AsyncFetchedMovie\r\n\
-                     X-DNZB-Category: movies\r\n\
-                     X-DNZB-Password: HeaderPass123\r\n\
-                     Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
-        }
-    });
+    let srv = MockHttpTestServer::spawn(move |_| {
+        MockHttpResponse::with_headers(
+            "200 OK",
+            "Content-Disposition: attachment; filename=\"release.nzb\"\r\n\
+             X-DNZB-Name: AsyncFetchedMovie\r\n\
+             X-DNZB-Category: movies\r\n\
+             X-DNZB-Password: HeaderPass123\r\n",
+            "application/x-nzb",
+            body_bytes.clone(),
+        )
+    })
+    .await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    cfg.nzb_backup_dir = Some(tmp.path().join("backup"));
-    cfg.categories.push(CategoryConfig {
-        name: "movies".into(),
-        ..Default::default()
-    });
-    let engine = NzbEngine::new(cfg).unwrap();
+    let backup_dir = tmp.path().join("backup");
+    let engine = TestEngine::at(tmp.path().join("data"))
+        .no_proxy_loopback()
+        .configure(|cfg| {
+            cfg.nzb_backup_dir = Some(backup_dir.clone());
+            cfg.categories.push(CategoryConfig {
+                name: "movies".into(),
+                ..Default::default()
+            });
+        })
+        .build();
 
     let nzo_id = engine
         .enqueue_add_url_async(
-            format!("http://127.0.0.1:{port}/getnzb?id=42&apikey=ValidUrlSecret"),
+            srv.url("/getnzb?id=42&apikey=ValidUrlSecret"),
             AddJobOptions::default(),
         )
         .unwrap();
 
-    let mut populated = None;
-    for _ in 0..100 {
-        if let Some(j) = engine.store.get_job(&nzo_id).unwrap() {
-            if j.status == JobStatus::Queued {
-                populated = Some(j);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let populated = populated.expect("valid URL fetch must replace placeholder with Queued job");
+    let populated = wait_for_job_where(&engine, &nzo_id, |j| j.status == JobStatus::Queued).await;
     assert_eq!(populated.nzo_id, nzo_id);
     assert_eq!(populated.status, JobStatus::Queued);
     assert_eq!(populated.name, "AsyncFetchedMovie");
@@ -283,83 +299,43 @@ async fn enqueue_add_url_async_valid_nzb_replaces_placeholder_under_same_nzo_id(
     let segs = engine.store.get_file_segments(&nzo_id, 0).unwrap();
     assert_eq!(segs.len(), 2);
     assert!(
-        tmp.path()
-            .join("backup")
-            .join(format!("{nzo_id}.nzb"))
-            .is_file(),
+        backup_dir.join(format!("{nzo_id}.nzb")).is_file(),
         "NZB backup file must be written under the placeholder's nzo_id"
     );
 
     engine.request_shutdown();
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let nzb_body = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="a@b.c" date="1700000000" subject="recovered.bin (1/1)">
-<groups><group>alt.binaries.test</group></groups>
-<segments>
-  <segment bytes="512" number="1">rec-seg1@test</segment>
-</segments>
-  </file>
-</nzb>"#
-        .to_vec();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let nzb_body = make_watch_nzb("recovered", "rec-seg1");
     let seen_secret = Arc::new(AtomicBool::new(false));
     let seen_secret_srv = Arc::clone(&seen_secret);
-    let body_clone = nzb_body.clone();
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let body = body_clone.clone();
-            let flag = Arc::clone(&seen_secret_srv);
-            tokio::spawn(async move {
-                let mut req = [0u8; 4096];
-                let n = sock.read(&mut req).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req[..n]);
-                if req_str.contains("apikey=RestartSecret99") {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Content-Type: application/x-nzb\r\n\
-                     Content-Disposition: attachment; filename=\"recovered.nzb\"\r\n\
-                     Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
+    let srv = MockHttpTestServer::spawn(move |req| {
+        if req.raw().contains("apikey=RestartSecret99") {
+            seen_secret_srv.store(true, Ordering::SeqCst);
         }
-    });
+        MockHttpResponse::with_headers(
+            "200 OK",
+            "Content-Disposition: attachment; filename=\"recovered.nzb\"\r\n",
+            "application/x-nzb",
+            nzb_body.clone(),
+        )
+    })
+    .await;
 
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let make_cfg = || {
-        let mut cfg = Config::with_base_dir(data_dir.clone());
-        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-        cfg
-    };
 
     // Pre-populate SQLite with:
     // 1) A Fetching placeholder WITH pending_fetches raw URL (simulating restart/SIGKILL mid-fetch)
     // 2) A legacy Fetching placeholder WITHOUT pending_fetches row
-    let raw_url = format!("http://127.0.0.1:{port}/dl?id=7&apikey=RestartSecret99");
+    let raw_url = srv.url("/dl?id=7&apikey=RestartSecret99");
     let safe_url = redact_url_secrets(&raw_url);
     let nzo_recoverable = "NZBrush_nzo_recover_test_1".to_string();
     let nzo_legacy = "NZBrush_nzo_legacy_test_2".to_string();
     {
-        let eng1 = NzbEngine::new(make_cfg()).unwrap();
+        let eng1 = TestEngine::at(&data_dir).no_proxy_loopback().build();
         let make_ph = |id: &str, name: &str, paused: bool| JobRecord {
             nzo_id: id.into(),
             name: name.into(),
@@ -412,36 +388,13 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
     }
 
     // Restart fresh engine and run startup recovery
-    let eng2 = NzbEngine::new(make_cfg()).unwrap();
+    let eng2 = TestEngine::at(data_dir).no_proxy_loopback().build();
     eng2.recover_pending_fetches();
 
-    // Wait for recoverable job to become Paused (preserving paused=true) and legacy job to enter Failed history
-    let mut recovered_job = None;
-    let mut legacy_failed = false;
-    for _ in 0..100 {
-        if recovered_job.is_none() {
-            if let Some(j) = eng2.store.get_job(&nzo_recoverable).unwrap() {
-                if j.status != JobStatus::Fetching {
-                    recovered_job = Some(j);
-                }
-            }
-        }
-        if !legacy_failed {
-            let hist = eng2.store.list_history(false, true, None, None).unwrap();
-            if hist
-                .iter()
-                .any(|h| h.nzo_id == nzo_legacy && h.status == "Failed")
-            {
-                legacy_failed = true;
-            }
-        }
-        if recovered_job.is_some() && legacy_failed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let job =
+        wait_for_job_where(&eng2, &nzo_recoverable, |j| j.status != JobStatus::Fetching).await;
+    let legacy_hist = wait_for_history_item(&eng2, &nzo_legacy).await;
 
-    let job = recovered_job.expect("Fetching placeholder with stored URL must resume on restart");
     assert!(
         seen_secret.load(Ordering::SeqCst),
         "indexer must receive unredacted raw URL"
@@ -458,19 +411,23 @@ async fn test_recover_pending_fetches_resumes_and_cleans_legacy_placeholders() {
             .is_empty(),
         "no Fetching jobs or pending_fetches may remain after recovery"
     );
-    assert!(
-        legacy_failed,
+    assert_eq!(
+        legacy_hist.status, "Failed",
         "legacy Fetching job without raw URL must transition to Failed history"
     );
+    assert!(eng2
+        .store
+        .list_history(false, true, None, None)
+        .unwrap()
+        .iter()
+        .any(|h| h.nzo_id == nzo_legacy && h.status == "Failed"));
 
     eng2.request_shutdown();
-    srv.abort();
 }
 
 #[tokio::test]
 async fn queue_timer_cancellation_and_expiry_preserve_automatic_holds() {
-    let tmp = tempfile::tempdir().unwrap();
-    let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+    let engine = TestEngine::new_default();
     for hold in [&engine.quota_paused, &engine.provider_auth_paused] {
         hold.store(true, Ordering::SeqCst);
         engine.pause_global(Some("Automatic hold".into())).await;
@@ -508,8 +465,7 @@ async fn queue_timer_cancellation_and_expiry_preserve_automatic_holds() {
 
 #[tokio::test]
 async fn queue_timer_preserves_provider_retry_deadlines_and_deferred_jobs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let engine = NzbEngine::new(Config::with_base_dir(tmp.path())).unwrap();
+    let engine = TestEngine::new_default();
     let later = Timestamp::now() + jiff::SignedDuration::from_secs(300);
     *engine.provider_limit_backoff_until.lock() = Some(later);
     engine.pp_provider_paused_jobs.lock().insert("pp".into());
@@ -552,596 +508,316 @@ async fn queue_timer_preserves_provider_retry_deadlines_and_deferred_jobs() {
 
 #[tokio::test]
 async fn category_auto_matching_for_upload_and_url_headers_matches_sabnzbd() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    let nzb_movie_hier = make_category_nzb(&["MOVIE > HD"], "hier");
+    let nzb_multi_cat = make_category_nzb(&["Unmapped > Misc", "MOVIE > HD"], "multi");
+    let nzb_unmapped = make_category_nzb(&["Unmapped > Misc"], "unmapped");
 
-    let make_nzb = |meta_cats: &[&str], mid_suffix: &str| {
-        let mut head = String::new();
-        for c in meta_cats {
-            let escaped = c
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            head.push_str(&format!("    <meta type=\"category\">{escaped}</meta>\n"));
-        }
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-               <head>\n{head}  </head>\n\
-               <file poster=\"t@cat.test\" date=\"1700000000\" subject='Rel \"a.bin\" yEnc (1/1)'>\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"512\" number=\"1\">m-{mid_suffix}@cat.test</segment></segments>\n\
-               </file>\n\
-             </nzb>"
-        )
-    };
-
-    let nzb_movie_hier = make_nzb(&["MOVIE > HD"], "hier");
-    let nzb_multi_cat = make_nzb(&["Unmapped > Misc", "MOVIE > HD"], "multi");
-    let nzb_unmapped = make_nzb(&["Unmapped > Misc"], "unmapped");
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let body_unmapped = nzb_unmapped.clone().into_bytes();
+    let body_unmapped = nzb_unmapped.into_bytes();
     let body_movie = nzb_movie_hier.clone().into_bytes();
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let body_unmapped = body_unmapped.clone();
-            let body_movie = body_movie.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (disp_filename, extra_hdr, body) = match path {
-                    "/dnzb-movie" => (
-                        "item.nzb",
-                        "X-DNZB-Category: MOVIE > HD\r\n",
-                        body_unmapped,
-                    ),
-                    "/catid-movie" => ("item.nzb", "Category_ID: MOVIEHD\r\n", body_unmapped),
-                    "/unmapped-hdr-falls-through" => {
-                        ("item.nzb", "X-DNZB-Category: Other > Unknown\r\n", body_movie)
-                    }
-                    "/unmapped-hdr-to-default" => (
-                        "item.nzb",
-                        "X-DNZB-Category: Other > Unknown\r\n",
-                        body_unmapped,
-                    ),
-                    "/wire-catid-first" => (
-                        "item.nzb",
-                        "Category_ID: movies\r\nX-DNZB-Category: tv\r\n",
-                        body_unmapped,
-                    ),
-                    "/wire-dnzb-first" => (
-                        "item.nzb",
-                        "X-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
-                        body_unmapped,
-                    ),
-                    "/dup-catid-unrecognized-dnzb-tv" => (
-                        "item.nzb",
-                        "Category_ID: unrecognized\r\nX-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
-                        body_unmapped,
-                    ),
-                    "/hdr-beats-filename-prefix" => (
-                        "{{tv}}clip.nzb",
-                        "X-DNZB-Category: movies\r\n",
-                        body_unmapped,
-                    ),
-                    "/unmapped-hdr-falls-to-filename-prefix" => (
-                        "{{tv}}clip.nzb",
-                        "X-DNZB-Category: Unmapped\r\n",
-                        body_unmapped,
-                    ),
-                    _ => ("item.nzb", "", body_unmapped),
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Content-Type: application/x-nzb\r\n\
-                     Content-Disposition: attachment; filename=\"{disp_filename}\"\r\n\
-                     {extra_hdr}\
-                     Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
-        }
-    });
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    cfg.categories = vec![
-        CategoryConfig::default(),
-        CategoryConfig {
-            name: "movies".into(),
-            order: 0,
-            dir: "movies".into(),
-            groups: vec![],
-            ..Default::default()
-        },
-        CategoryConfig {
-            name: "movie".into(),
-            order: 1,
-            dir: "MOVIE".into(),
-            groups: vec![], // No explicit aliases — relies on SABnzbd prefix matching!
-            ..Default::default()
-        },
-        CategoryConfig {
-            name: "tv".into(),
-            order: 2,
-            dir: "tv".into(),
-            groups: vec![],
-            ..Default::default()
-        },
-    ];
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    // 1. Direct upload with `<meta type="category">MOVIE > HD</meta>` and empty `movie.groups`
-    let up1 = engine
-        .add_nzb_bytes(
-            "upload_hier.nzb",
-            nzb_movie_hier.as_bytes(),
-            AddJobOptions::default(),
+    let srv = MockHttpTestServer::spawn(move |req| {
+        let (disp_filename, extra_hdr, body) = match req.path() {
+            "/dnzb-movie" => (
+                "item.nzb",
+                "X-DNZB-Category: MOVIE > HD\r\n",
+                &body_unmapped,
+            ),
+            "/catid-movie" => ("item.nzb", "Category_ID: MOVIEHD\r\n", &body_unmapped),
+            "/unmapped-hdr-falls-through" => (
+                "item.nzb",
+                "X-DNZB-Category: Other > Unknown\r\n",
+                &body_movie,
+            ),
+            "/unmapped-hdr-to-default" => (
+                "item.nzb",
+                "X-DNZB-Category: Other > Unknown\r\n",
+                &body_unmapped,
+            ),
+            "/wire-catid-first" => (
+                "item.nzb",
+                "Category_ID: movies\r\nX-DNZB-Category: tv\r\n",
+                &body_unmapped,
+            ),
+            "/wire-dnzb-first" => (
+                "item.nzb",
+                "X-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
+                &body_unmapped,
+            ),
+            "/dup-catid-unrecognized-dnzb-tv" => (
+                "item.nzb",
+                "Category_ID: unrecognized\r\nX-DNZB-Category: tv\r\nCategory_ID: movies\r\n",
+                &body_unmapped,
+            ),
+            "/hdr-beats-filename-prefix" => (
+                "{{tv}}clip.nzb",
+                "X-DNZB-Category: movies\r\n",
+                &body_unmapped,
+            ),
+            "/unmapped-hdr-falls-to-filename-prefix" => (
+                "{{tv}}clip.nzb",
+                "X-DNZB-Category: Unmapped\r\n",
+                &body_unmapped,
+            ),
+            _ => ("item.nzb", "", &body_unmapped),
+        };
+        MockHttpResponse::with_headers(
+            "200 OK",
+            format!("Content-Disposition: attachment; filename=\"{disp_filename}\"\r\n{extra_hdr}"),
+            "application/x-nzb",
+            body.clone(),
         )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.get_job(&up1.nzo_ids[0]).unwrap().unwrap().category,
-        "movie"
-    );
+    })
+    .await;
 
-    // 2. Direct upload with multiple `<meta type="category">` tags takes first matching tag
-    let up2 = engine
-        .add_nzb_bytes(
-            "upload_multi.nzb",
-            nzb_multi_cat.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.get_job(&up2.nzo_ids[0]).unwrap().unwrap().category,
-        "movie"
-    );
+    let engine = TestEngine::builder()
+        .no_proxy_loopback()
+        .configure(|cfg| {
+            cfg.categories = vec![
+                CategoryConfig::default(),
+                CategoryConfig {
+                    name: "movies".into(),
+                    order: 0,
+                    dir: "movies".into(),
+                    groups: vec![],
+                    ..Default::default()
+                },
+                CategoryConfig {
+                    name: "movie".into(),
+                    order: 1,
+                    dir: "MOVIE".into(),
+                    groups: vec![], // No explicit aliases — relies on SABnzbd prefix matching!
+                    ..Default::default()
+                },
+                CategoryConfig {
+                    name: "tv".into(),
+                    order: 2,
+                    dir: "tv".into(),
+                    groups: vec![],
+                    ..Default::default()
+                },
+            ];
+        })
+        .build();
 
-    // 3. Direct upload with explicit `cat=*` / `cat=Default` stays `*`, whereas
-    //    `cat=None` (omitted or literal `"None"`) auto-categorizes from `<meta type="category">`.
-    let up3_star = engine
-        .add_nzb_bytes(
-            "upload_star.nzb",
-            nzb_movie_hier.as_bytes(),
-            AddJobOptions {
-                category: Some("*".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&up3_star.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "*"
-    );
-
-    let up3_default = engine
-        .add_nzb_bytes(
-            "upload_default.nzb",
-            nzb_movie_hier.as_bytes(),
-            AddJobOptions {
-                category: Some("Default".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&up3_default.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "*"
-    );
-
-    let up3_none_literal = engine
-        .add_nzb_bytes(
+    // 1–3. Direct upload category resolution subcases:
+    // - single hierarchical `<meta type="category">MOVIE > HD</meta>` with empty `movie.groups`
+    // - multiple `<meta type="category">` tags take first matching tag
+    // - explicit `cat=*` / `cat=Default` stay `*`, while literal `"None"` auto-categorizes
+    for (fname, xml, cat_opt, expected) in [
+        ("upload_hier.nzb", &nzb_movie_hier, None, "movie"),
+        ("upload_multi.nzb", &nzb_multi_cat, None, "movie"),
+        ("upload_star.nzb", &nzb_movie_hier, Some("*"), "*"),
+        ("upload_default.nzb", &nzb_movie_hier, Some("Default"), "*"),
+        (
             "upload_none_literal.nzb",
-            nzb_movie_hier.as_bytes(),
-            AddJobOptions {
-                category: Some("None".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&up3_none_literal.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "movie"
-    );
-
-    // 4. URL fetch with `cat=*` + `X-DNZB-Category: MOVIE > HD` resolves to `movie`,
-    //    while `cat=*` + unmapped `X-DNZB-Category` stays `*` (does NOT fall through to NZB `<meta>`).
-    let url1 = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/dnzb-movie"),
-            AddJobOptions {
-                name: Some("UrlDnzbMovie".into()),
-                category: Some("*".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine.get_job(&url1.nzo_ids[0]).unwrap().unwrap().category,
-        "movie"
-    );
-
-    let url1_unmapped_star = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-through"),
-            AddJobOptions {
-                name: Some("UrlUnmappedStar".into()),
-                category: Some("*".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url1_unmapped_star.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "*"
-    );
-
-    // Explicit `cat=Default` on URL fetch stays `*` even when the server returns a mapped
-    // `X-DNZB-Category` header (SABnzbd RC3 only allows header override on omitted cat or `*`).
-    let url1_explicit_default = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/hdr-beats-filename-prefix"),
-            AddJobOptions {
-                name: Some("UrlExplicitDefault".into()),
-                category: Some("Default".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url1_explicit_default.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "*"
-    );
+            &nzb_movie_hier,
+            Some("None"),
+            "movie",
+        ),
+    ] {
+        let nzo_id = engine
+            .add_nzb(
+                fname,
+                xml.as_bytes(),
+                AddJobOptions {
+                    category: cat_opt.map(Into::into),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            engine.job(&nzo_id).category,
+            expected,
+            "upload case {fname} (cat={cat_opt:?})"
+        );
+    }
 
     // 5. Async URL fetch with `Category_ID: MOVIEHD` resolves to `movie`
     let async_id = engine
         .enqueue_add_url_async(
-            format!("http://127.0.0.1:{port}/catid-movie"),
+            srv.url("/catid-movie"),
             AddJobOptions {
                 name: Some("AsyncCatIdMovie".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-    let mut async_job = None;
-    for _ in 0..100 {
-        if let Some(j) = engine.store.get_job(&async_id).unwrap() {
-            if j.status == JobStatus::Queued {
-                async_job = Some(j);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+    let async_job = wait_for_job_where(&engine, &async_id, |j| j.status == JobStatus::Queued).await;
+    assert_eq!(async_job.category, "movie");
+
+    // 4, 6–9. Synchronous URL fetch header precedence, wire order, duplicate header, and fallback subcases
+    struct UrlCatCase {
+        path: &'static str,
+        name: &'static str,
+        cat: Option<&'static str>,
+        rss_cat: Option<&'static str>,
+        expected: &'static str,
     }
-    assert_eq!(async_job.unwrap().category, "movie");
+    let url_cases = [
+        // 4. `cat=*` + mapped `X-DNZB-Category` -> `movie`; unmapped stays `*`; `cat=Default` stays `*`
+        UrlCatCase {
+            path: "/dnzb-movie",
+            name: "UrlDnzbMovie",
+            cat: Some("*"),
+            rss_cat: None,
+            expected: "movie",
+        },
+        UrlCatCase {
+            path: "/unmapped-hdr-falls-through",
+            name: "UrlUnmappedStar",
+            cat: Some("*"),
+            rss_cat: None,
+            expected: "*",
+        },
+        UrlCatCase {
+            path: "/hdr-beats-filename-prefix",
+            name: "UrlExplicitDefault",
+            cat: Some("Default"),
+            rss_cat: None,
+            expected: "*",
+        },
+        // 6. Unmapped header with omitted `cat` falls through to NZB `<meta>` (`movie`) or default (`*`)
+        UrlCatCase {
+            path: "/unmapped-hdr-falls-through",
+            name: "UrlFallthrough",
+            cat: None,
+            rss_cat: None,
+            expected: "movie",
+        },
+        UrlCatCase {
+            path: "/unmapped-hdr-to-default",
+            name: "UrlDefault",
+            cat: None,
+            rss_cat: None,
+            expected: "*",
+        },
+        // 7. RSS feed / rule category beats `X-DNZB-Category` header on URL fetch
+        UrlCatCase {
+            path: "/dnzb-movie",
+            name: "UrlRssWins",
+            cat: None,
+            rss_cat: Some("movies"),
+            expected: "movies",
+        },
+        // 8. Wire arrival order for `Category_ID` / `X-DNZB-Category` + first-value-per-header rule
+        UrlCatCase {
+            path: "/wire-catid-first",
+            name: "UrlWireCatIdFirst",
+            cat: None,
+            rss_cat: None,
+            expected: "movies",
+        },
+        UrlCatCase {
+            path: "/wire-dnzb-first",
+            name: "UrlWireDnzbFirst",
+            cat: None,
+            rss_cat: None,
+            expected: "tv",
+        },
+        UrlCatCase {
+            path: "/dup-catid-unrecognized-dnzb-tv",
+            name: "UrlDupHeaders",
+            cat: None,
+            rss_cat: None,
+            expected: "tv",
+        },
+        // 9. Matched header beats `{{cat}}` filename prefix; unmapped header falls through to `{{cat}}`
+        UrlCatCase {
+            path: "/hdr-beats-filename-prefix",
+            name: "UrlHdrBeatsPrefix",
+            cat: None,
+            rss_cat: None,
+            expected: "movies",
+        },
+        UrlCatCase {
+            path: "/unmapped-hdr-falls-to-filename-prefix",
+            name: "UrlUnmappedHdrPrefix",
+            cat: None,
+            rss_cat: None,
+            expected: "tv",
+        },
+    ];
 
-    // 6. Unmapped `X-DNZB-Category` falls through to NZB `<meta type="category">` (`movie`),
-    //    and when NZB is also unmapped, resolves to default `*` (never a phantom unknown cat!).
-    let url_ft = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-through"),
-            AddJobOptions {
-                name: Some("UrlFallthrough".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_ft.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "movie"
-    );
-
-    let url_def = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/unmapped-hdr-to-default"),
-            AddJobOptions {
-                name: Some("UrlDefault".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_def.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "*"
-    );
-
-    // 7. RSS feed / rule category beats `X-DNZB-Category` header on URL fetch!
-    let url_rss = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/dnzb-movie"),
-            AddJobOptions {
-                name: Some("UrlRssWins".into()),
-                rss_feed_cat: Some("movies".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_rss.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "movies"
-    );
-
-    // 8. URL fetch preserves HTTP response header wire arrival order for `Category_ID` / `X-DNZB-Category`.
-    let url_catid_first = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/wire-catid-first"),
-            AddJobOptions {
-                name: Some("UrlWireCatIdFirst".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_catid_first.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "movies"
-    );
-
-    let url_dnzb_first = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/wire-dnzb-first"),
-            AddJobOptions {
-                name: Some("UrlWireDnzbFirst".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_dnzb_first.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "tv"
-    );
-
-    // Duplicate response headers take only the first value per header name:
-    // `Category_ID: unrecognized`, `X-DNZB-Category: tv`, `Category_ID: movies` -> `tv`.
-    let url_dup_hdrs = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/dup-catid-unrecognized-dnzb-tv"),
-            AddJobOptions {
-                name: Some("UrlDupHeaders".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_dup_hdrs.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "tv"
-    );
-
-    // 9. Matched URL `X-DNZB-Category` takes precedence over `{{cat}}` filename prefix;
-    //    unmapped `X-DNZB-Category` falls through to `{{cat}}` filename prefix.
-    let url_hdr_beats_prefix = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/hdr-beats-filename-prefix"),
-            AddJobOptions {
-                name: Some("UrlHdrBeatsPrefix".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_hdr_beats_prefix.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "movies"
-    );
-
-    let url_unmapped_hdr_prefix = engine
-        .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/unmapped-hdr-falls-to-filename-prefix"),
-            AddJobOptions {
-                name: Some("UrlUnmappedHdrPrefix".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .get_job(&url_unmapped_hdr_prefix.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .category,
-        "tv"
-    );
-
-    srv.abort();
+    for c in url_cases {
+        let out = engine
+            .add_nzb_url(
+                &srv.url(c.path),
+                AddJobOptions {
+                    name: Some(c.name.into()),
+                    category: c.cat.map(Into::into),
+                    rss_feed_cat: c.rss_cat.map(Into::into),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.job(&out.nzo_ids[0]).category,
+            c.expected,
+            "URL case {} ({})",
+            c.name,
+            c.path
+        );
+    }
 }
 
 #[tokio::test]
 async fn rss_preview_matches_actual_enqueue_category_resolution() {
-    use nzbrush_core::config::{RssFilterAction, RssFilterRule};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    let nzb1 = make_category_nzb(&["Unmapped > Misc"], "rss-item1").into_bytes();
+    let nzb2 = make_category_nzb(&["Unmapped > Misc"], "rss-item2").into_bytes();
+    let srv_port = Arc::new(AtomicUsize::new(0));
+    let srv_port_cb = Arc::clone(&srv_port);
 
-    let make_nzb = |mid_suffix: &str| {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-               <head>\n    <meta type=\"category\">Unmapped &gt; Misc</meta>\n  </head>\n\
-               <file poster=\"t@rss.test\" date=\"1700000000\" subject='Rel \"a.bin\" yEnc (1/1)'>\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"512\" number=\"1\">rss-{mid_suffix}@rss.test</segment></segments>\n\
-               </file>\n\
-             </nzb>"
-        )
-    };
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let rss_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <rss version=\"2.0\">\n\
-           <channel>\n\
-             <title>Test Feed</title>\n\
-             <item>\n\
-               <title>Clip One 1080p</title>\n\
-               <guid>guid-item-1</guid>\n\
-               <link>http://127.0.0.1:{port}/nzb-1.nzb</link>\n\
-               <category>MOVIE &gt; HD</category>\n\
-             </item>\n\
-             <item>\n\
-               <title>Clip Two Misc</title>\n\
-               <guid>guid-item-2</guid>\n\
-               <link>http://127.0.0.1:{port}/nzb-2.nzb</link>\n\
-               <category>Unmapped &gt; Misc</category>\n\
-             </item>\n\
-           </channel>\n\
-         </rss>"
-    )
-    .into_bytes();
-    let nzb1 = make_nzb("item1").into_bytes();
-    let nzb2 = make_nzb("item2").into_bytes();
-
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let rss_xml = rss_xml.clone();
-            let nzb1 = nzb1.clone();
-            let nzb2 = nzb2.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (content_type, body) = match path {
-                    "/feed.xml" => ("application/rss+xml", rss_xml),
-                    "/nzb-1.nzb" => ("application/x-nzb", nzb1),
-                    "/nzb-2.nzb" => ("application/x-nzb", nzb2),
-                    _ => ("text/plain", b"not found".to_vec()),
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Content-Type: {content_type}\r\n\
-                     Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
+    let srv = MockHttpTestServer::spawn(move |req| match req.path() {
+        "/feed.xml" => {
+            let port = srv_port_cb.load(Ordering::SeqCst);
+            let rss_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <rss version=\"2.0\">\n\
+                   <channel>\n\
+                     <title>Test Feed</title>\n\
+                     <item>\n\
+                       <title>Clip One 1080p</title>\n\
+                       <guid>guid-item-1</guid>\n\
+                       <link>http://127.0.0.1:{port}/nzb-1.nzb</link>\n\
+                       <category>MOVIE &gt; HD</category>\n\
+                     </item>\n\
+                     <item>\n\
+                       <title>Clip Two Misc</title>\n\
+                       <guid>guid-item-2</guid>\n\
+                       <link>http://127.0.0.1:{port}/nzb-2.nzb</link>\n\
+                       <category>Unmapped &gt; Misc</category>\n\
+                     </item>\n\
+                   </channel>\n\
+                 </rss>"
+            );
+            MockHttpResponse::ok("application/rss+xml", rss_xml)
         }
-    });
+        "/nzb-1.nzb" => MockHttpResponse::ok("application/x-nzb", nzb1.clone()),
+        "/nzb-2.nzb" => MockHttpResponse::ok("application/x-nzb", nzb2.clone()),
+        _ => MockHttpResponse::ok("text/plain", "not found"),
+    })
+    .await;
+    srv_port.store(srv.port() as usize, Ordering::SeqCst);
 
-    let feed = RssFeedConfig {
-        name: "preview_parity".into(),
-        uri: format!("http://127.0.0.1:{port}/feed.xml"),
-        uris: vec![],
-        enabled: true,
-        category: None,
-        pp: None,
-        script: None,
-        priority: None,
-        filters: vec![RssFilterRule {
-            action: RssFilterAction::Accept,
-            pattern: "*".into(),
-            category: None,
-            pp: None,
-            script: None,
-            priority: None,
-            enabled: true,
-        }],
-        is_cart: false,
-        allow_duplicates: false,
-    };
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    cfg.categories = vec![
-        CategoryConfig::default(),
-        CategoryConfig {
-            name: "movie".into(),
-            order: 0,
-            dir: "MOVIE".into(),
-            pp: Some(PostProcessLevel::Repair),
-            priority: Some(Priority::High),
-            script: Some("notify-movie.sh".into()),
-            groups: vec![],
-        },
-    ];
-    cfg.rss_feeds = vec![feed.clone()];
-    let engine = NzbEngine::new(cfg).unwrap();
+    let feed = make_accept_all_feed("preview_parity", srv.url("/feed.xml"));
+    let engine = TestEngine::builder()
+        .no_proxy_loopback()
+        .configure(|cfg| {
+            cfg.categories = vec![
+                CategoryConfig::default(),
+                CategoryConfig {
+                    name: "movie".into(),
+                    order: 0,
+                    dir: "MOVIE".into(),
+                    pp: Some(PostProcessLevel::Repair),
+                    priority: Some(Priority::High),
+                    script: Some("notify-movie.sh".into()),
+                    groups: vec![],
+                },
+            ];
+            cfg.rss_feeds = vec![feed.clone()];
+        })
+        .build();
 
     let preview = engine.preview_rss_feed(&feed).await.unwrap();
     assert_eq!(preview.items.len(), 2);
@@ -1164,8 +840,8 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
 
     let poll = engine.poll_rss(true).await.unwrap();
     assert_eq!(poll.items_enqueued.len(), 2, "poll report: {poll:?}");
-    let job1 = engine.get_job(&poll.items_enqueued[0].2).unwrap().unwrap();
-    let job2 = engine.get_job(&poll.items_enqueued[1].2).unwrap().unwrap();
+    let job1 = engine.job(&poll.items_enqueued[0].2);
+    let job2 = engine.job(&poll.items_enqueued[1].2);
     assert_eq!(job1.name, "Clip One 1080p");
     assert_eq!(job1.category, "movie");
     assert_eq!(
@@ -1183,63 +859,6 @@ async fn rss_preview_matches_actual_enqueue_category_resolution() {
     );
     assert_eq!(job2.name, "Clip Two Misc");
     assert_eq!(job2.category, "*");
-
-    srv.abort();
-}
-
-fn build_corrupt_deflate_zip_bytes() -> Vec<u8> {
-    let entry_name = b"corrupt.nzb";
-    let corrupt_payload = [0xFFu8; 16];
-    let comp_size = corrupt_payload.len() as u32;
-    let uncomp_size = 64u32;
-    let crc32 = 0x1234_5678u32;
-    let name_len = entry_name.len() as u16;
-
-    let mut zip_bytes = Vec::new();
-    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
-    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
-    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(entry_name);
-    zip_bytes.extend_from_slice(&corrupt_payload);
-
-    let cd_offset = zip_bytes.len() as u32;
-    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
-    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&8u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&crc32.to_le_bytes());
-    zip_bytes.extend_from_slice(&comp_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&uncomp_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&name_len.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
-    zip_bytes.extend_from_slice(entry_name);
-    let cd_size = (zip_bytes.len() as u32) - cd_offset;
-
-    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes
 }
 
 #[tokio::test]
@@ -1250,9 +869,11 @@ async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_re
 
     // 1. Corrupt-deflate `.zip` fails once on the ingest pass and is cached as rejected
     //    across subsequent two-pass stability scans (no infinite retry loop).
-    let mut cfg = Config::with_base_dir(tmp.path().join("data1"));
-    cfg.watch_dir = Some(watch_dir.clone());
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::at(tmp.path().join("data1"))
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir.clone());
+        })
+        .build();
 
     let corrupt_zip_path = watch_dir.join("corrupt_deflate.zip");
     std::fs::write(&corrupt_zip_path, build_corrupt_deflate_zip_bytes()).unwrap();
@@ -1266,36 +887,29 @@ async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_re
     assert_eq!(scan2.failed_files[0].0, corrupt_zip_path);
     assert!(scan2.enqueued_jobs.is_empty());
 
-    let scan3 = engine.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan3.failed_files.is_empty() && scan3.skipped_in_progress.is_empty(),
-        "corrupt zip must stay cached as rejected on scan 3: {scan3:?}"
-    );
-    let scan4 = engine.scan_watch_dir(true).await.unwrap();
-    assert!(
-        scan4.failed_files.is_empty() && scan4.skipped_in_progress.is_empty(),
-        "corrupt zip must NOT retry on scan 4: {scan4:?}"
-    );
+    for scan_idx in 3..=4 {
+        let scan = engine.scan_watch_dir(true).await.unwrap();
+        assert!(
+            scan.failed_files.is_empty() && scan.skipped_in_progress.is_empty(),
+            "corrupt zip must stay cached as rejected on scan {scan_idx}: {scan:?}"
+        );
+    }
 
     // 2. Watch file failing `pre_script` with `NzbError::Config` (`pre_script = Some("missing.sh")`,
     //    unconfigured `script_dir`) is also cached as rejected and not retried forever until touched.
     let watch_dir2 = tmp.path().join("watch2");
     std::fs::create_dir_all(&watch_dir2).unwrap();
-    let mut cfg2 = Config::with_base_dir(tmp.path().join("data2"));
-    cfg2.watch_dir = Some(watch_dir2.clone());
-    cfg2.pre_script = Some("missing.sh".into());
-    cfg2.script_dir = None;
-    let engine2 = NzbEngine::new(cfg2).unwrap();
+    let engine2 = TestEngine::at(tmp.path().join("data2"))
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir2.clone());
+            cfg.pre_script = Some("missing.sh".into());
+            cfg.script_dir = None;
+        })
+        .build();
 
-    let valid_nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="p@test" date="1700000000" subject='"watch.bin" yEnc (1/1)'>
-    <groups><group>alt.binaries.test</group></groups>
-    <segments><segment bytes="512" number="1">watch-pre-err@test</segment></segments>
-  </file>
-</nzb>"#;
+    let valid_nzb = make_watch_nzb("watch", "watch-pre-err");
     let pre_err_path = watch_dir2.join("pre_script_cfg_err.nzb");
-    std::fs::write(&pre_err_path, valid_nzb).unwrap();
+    std::fs::write(&pre_err_path, &valid_nzb).unwrap();
 
     let p_scan1 = engine2.scan_watch_dir(true).await.unwrap();
     assert_eq!(p_scan1.skipped_in_progress, vec![pre_err_path.clone()]);
@@ -1306,21 +920,18 @@ async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_re
     assert_eq!(p_scan2.failed_files[0].0, pre_err_path);
     assert!(p_scan2.failed_files[0].1.contains("script_dir"));
 
-    let p_scan3 = engine2.scan_watch_dir(true).await.unwrap();
-    assert!(
-        p_scan3.failed_files.is_empty() && p_scan3.skipped_in_progress.is_empty(),
-        "pre_script Config error must stay cached on scan 3: {p_scan3:?}"
-    );
-    let p_scan4 = engine2.scan_watch_dir(true).await.unwrap();
-    assert!(
-        p_scan4.failed_files.is_empty() && p_scan4.skipped_in_progress.is_empty(),
-        "pre_script Config error must NOT retry on scan 4: {p_scan4:?}"
-    );
+    for scan_idx in 3..=4 {
+        let p_scan = engine2.scan_watch_dir(true).await.unwrap();
+        assert!(
+            p_scan.failed_files.is_empty() && p_scan.skipped_in_progress.is_empty(),
+            "pre_script Config error must stay cached on scan {scan_idx}: {p_scan:?}"
+        );
+    }
 
     // Touching/modifying the file on disk invalidates the rejection cache so it retries once.
-    let mut touched = valid_nzb.to_vec();
+    let mut touched = valid_nzb;
     touched.push(b'\n');
-    std::fs::write(&pre_err_path, &touched).unwrap();
+    std::fs::write(&pre_err_path, touched).unwrap();
 
     let p_scan5 = engine2.scan_watch_dir(true).await.unwrap();
     assert_eq!(p_scan5.skipped_in_progress, vec![pre_err_path.clone()]);
@@ -1334,48 +945,15 @@ async fn watch_scan_caches_corrupt_deflate_zip_and_pre_script_config_error_as_re
 
 #[tokio::test]
 async fn add_nzb_url_redacts_secrets_from_persisted_job_source_origin() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    let body = make_watch_nzb("sync", "sync-origin-redact");
+    let srv =
+        MockHttpTestServer::spawn(move |_| MockHttpResponse::ok("application/x-nzb", body.clone()))
+            .await;
 
-    let body = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="p@test" date="1700000000" subject='"sync.bin" yEnc (1/1)'>
-    <groups><group>alt.binaries.test</group></groups>
-    <segments><segment bytes="512" number="1">sync-origin-redact@test</segment></segments>
-  </file>
-</nzb>"#
-        .to_vec();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let body = body.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
-        }
-    });
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    let engine = NzbEngine::new(cfg).unwrap();
-
+    let engine = TestEngine::builder().no_proxy_loopback().build();
     let out = engine
         .add_nzb_url(
-            &format!("http://127.0.0.1:{port}/valid.nzb?apikey=SyncSecretKey777"),
+            &srv.url("/valid.nzb?apikey=SyncSecretKey777"),
             AddJobOptions {
                 source_kind: "rss".into(),
                 ..Default::default()
@@ -1384,7 +962,7 @@ async fn add_nzb_url_redacts_secrets_from_persisted_job_source_origin() {
         .await
         .unwrap();
     assert!(out.accepted);
-    let job = engine.get_job(&out.nzo_ids[0]).unwrap().unwrap();
+    let job = engine.job(&out.nzo_ids[0]);
     assert!(
         !job.source.origin.contains("SyncSecretKey777"),
         "sync add_nzb_url must redact API key in job.source.origin: {}",
@@ -1395,116 +973,24 @@ async fn add_nzb_url_redacts_secrets_from_persisted_job_source_origin() {
         "job.source.origin must preserve http:// URL prefix for script URL env var: {}",
         job.source.origin
     );
-
-    srv.abort();
-}
-
-fn make_watch_test_nzb(title: &str, seg_id: &str) -> Vec<u8> {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-           <head><meta type=\"title\">{title}</meta></head>\n\
-           <file poster=\"p@test\" date=\"1700000000\" subject='\"{title}.bin\" yEnc (1/1)'>\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"512\" number=\"1\">{seg_id}@watch.test</segment></segments>\n\
-           </file>\n\
-         </nzb>"
-    )
-    .into_bytes()
-}
-
-fn build_stored_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut zip_bytes = Vec::new();
-    let mut central_dir = Vec::new();
-
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let crc = crc32fast::hash(data);
-        let size = data.len() as u32;
-        let name_len = name_bytes.len() as u16;
-        let local_offset = zip_bytes.len() as u32;
-
-        // Local file header (stored / method 0)
-        zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
-        zip_bytes.extend_from_slice(&20u16.to_le_bytes());
-        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-        zip_bytes.extend_from_slice(&crc.to_le_bytes());
-        zip_bytes.extend_from_slice(&size.to_le_bytes());
-        zip_bytes.extend_from_slice(&size.to_le_bytes());
-        zip_bytes.extend_from_slice(&name_len.to_le_bytes());
-        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-        zip_bytes.extend_from_slice(name_bytes);
-        zip_bytes.extend_from_slice(data);
-
-        // Central directory header
-        central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
-        central_dir.extend_from_slice(&20u16.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
-        central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes());
-        central_dir.extend_from_slice(&0u32.to_le_bytes());
-        central_dir.extend_from_slice(&local_offset.to_le_bytes());
-        central_dir.extend_from_slice(name_bytes);
-    }
-
-    let cd_offset = zip_bytes.len() as u32;
-    let cd_size = central_dir.len() as u32;
-    let count = entries.len() as u16;
-    zip_bytes.extend_from_slice(&central_dir);
-
-    // End of central directory
-    zip_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes.extend_from_slice(&count.to_le_bytes());
-    zip_bytes.extend_from_slice(&count.to_le_bytes());
-    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
-    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
-    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
-    zip_bytes
-}
-
-#[cfg(unix)]
-struct RestoreDirMode(std::path::PathBuf);
-
-#[cfg(unix)]
-impl Drop for RestoreDirMode {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn watch_scan_readonly_dir_ingests_file_once_without_duplicates() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let watch_dir = tmp.path().join("watch_ro");
     std::fs::create_dir_all(&watch_dir).unwrap();
     let nzb_path = watch_dir.join("readonly.nzb");
-    std::fs::write(&nzb_path, make_watch_test_nzb("ReadOnlyJob", "ro-seg-1")).unwrap();
+    std::fs::write(&nzb_path, make_watch_nzb("ReadOnlyJob", "ro-seg-1")).unwrap();
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.watch_dir = Some(watch_dir.clone());
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::at(tmp.path().join("data"))
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir.clone());
+        })
+        .build();
 
-    std::fs::set_permissions(&watch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let _guard = RestoreDirMode(watch_dir.clone());
+    let _guard = RestoreDirModeOnDrop::set_read_only(&watch_dir);
 
     let mut total_enqueued = 0usize;
     let mut scan_reports = Vec::new();
@@ -1518,7 +1004,7 @@ async fn watch_scan_readonly_dir_ingests_file_once_without_duplicates() {
         total_enqueued, 1,
         "read-only watch file must be enqueued exactly once across 5 scans: {scan_reports:?}"
     );
-    assert_eq!(scan_reports[0].skipped_in_progress, vec![nzb_path.clone()]);
+    assert_eq!(scan_reports[0].skipped_in_progress, vec![nzb_path]);
     assert_eq!(scan_reports[1].enqueued_jobs.len(), 1);
     assert!(scan_reports[1].removed_files.is_empty());
     for (idx, rep) in scan_reports.iter().enumerate().skip(2) {
@@ -1536,42 +1022,41 @@ async fn watch_scan_readonly_dir_ingests_file_once_without_duplicates() {
 #[cfg(unix)]
 #[tokio::test]
 async fn watch_scan_atomic_claim_preserves_same_name_replacement_during_pre_script() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let watch_dir = tmp.path().join("watch");
     let script_dir = tmp.path().join("scripts");
     std::fs::create_dir_all(&watch_dir).unwrap();
-    std::fs::create_dir_all(&script_dir).unwrap();
 
     let staged_b = tmp.path().join("staged_job_b.nzb");
     let flag_file = tmp.path().join("replaced_once.flag");
-    std::fs::write(&staged_b, make_watch_test_nzb("JobB", "replace-seg-b")).unwrap();
+    std::fs::write(&staged_b, make_watch_nzb("JobB", "replace-seg-b")).unwrap();
 
-    let script_path = script_dir.join("replace_watch.sh");
-    let script_body = format!(
-        "#!/bin/sh\n\
-         if [ ! -f \"{flag}\" ]; then\n\
-           touch \"{flag}\"\n\
-           cp \"{staged}\" \"{watch}/.incoming_b.tmp\"\n\
-           mv \"{watch}/.incoming_b.tmp\" \"{watch}/download.nzb\"\n\
-         fi\n\
-         echo 1\n",
-        flag = flag_file.display(),
-        staged = staged_b.display(),
-        watch = watch_dir.display(),
+    write_executable_script(
+        &script_dir.join("replace_watch.sh"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ ! -f \"{flag}\" ]; then\n\
+               touch \"{flag}\"\n\
+               cp \"{staged}\" \"{watch}/.incoming_b.tmp\"\n\
+               mv \"{watch}/.incoming_b.tmp\" \"{watch}/download.nzb\"\n\
+             fi\n\
+             echo 1\n",
+            flag = flag_file.display(),
+            staged = staged_b.display(),
+            watch = watch_dir.display(),
+        ),
     );
-    std::fs::write(&script_path, script_body).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.watch_dir = Some(watch_dir.clone());
-    cfg.script_dir = Some(script_dir);
-    cfg.pre_script = Some("replace_watch.sh".into());
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::at(tmp.path().join("data"))
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir.clone());
+            cfg.script_dir = Some(script_dir);
+            cfg.pre_script = Some("replace_watch.sh".into());
+        })
+        .build();
 
     let nzb_path = watch_dir.join("download.nzb");
-    std::fs::write(&nzb_path, make_watch_test_nzb("JobA", "replace-seg-a")).unwrap();
+    std::fs::write(&nzb_path, make_watch_nzb("JobA", "replace-seg-a")).unwrap();
 
     let scan1 = engine.scan_watch_dir(true).await.unwrap();
     assert_eq!(scan1.skipped_in_progress, vec![nzb_path.clone()]);
@@ -1588,7 +1073,10 @@ async fn watch_scan_atomic_claim_preserves_same_name_replacement_during_pre_scri
 
     let scan4 = engine.scan_watch_dir(true).await.unwrap();
     assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4 report: {scan4:?}");
-    assert!(!nzb_path.exists(), "JobB file should be removed after ingest");
+    assert!(
+        !nzb_path.exists(),
+        "JobB file should be removed after ingest"
+    );
 
     let mut names: Vec<String> = engine
         .store
@@ -1611,49 +1099,54 @@ async fn watch_scan_retains_multi_nzb_container_on_partial_transient_failure_and
     let watch_dir = tmp.path().join("watch");
     let script_dir = tmp.path().join("scripts");
     std::fs::create_dir_all(&watch_dir).unwrap();
-    std::fs::create_dir_all(&script_dir).unwrap();
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    let download_dir = cfg.download_dir.clone();
+    let builder = TestEngine::at(tmp.path().join("data"));
+    let download_dir = builder.config_ref().download_dir.clone();
     std::fs::create_dir_all(&download_dir).unwrap();
-    let _dl_guard = RestoreDirMode(download_dir.clone());
+    let _dl_guard = RestoreDirModeOnDrop::guard(download_dir.clone());
 
     let seen_first = tmp.path().join("seen_first.flag");
     let locked_once = tmp.path().join("locked_once.flag");
-    let script_path = script_dir.join("flip_dl_ro.sh");
-    let script_body = format!(
-        "#!/bin/sh\n\
-         if [ ! -f \"{first}\" ]; then\n\
-           touch \"{first}\"\n\
-         elif [ ! -f \"{locked}\" ]; then\n\
-           touch \"{locked}\"\n\
-           chmod 0555 \"{dl}\"\n\
-         fi\n\
-         echo 1\n",
-        first = seen_first.display(),
-        locked = locked_once.display(),
-        dl = download_dir.display(),
+    write_executable_script(
+        &script_dir.join("flip_dl_ro.sh"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ ! -f \"{first}\" ]; then\n\
+               touch \"{first}\"\n\
+             elif [ ! -f \"{locked}\" ]; then\n\
+               touch \"{locked}\"\n\
+               chmod 0555 \"{dl}\"\n\
+             fi\n\
+             echo 1\n",
+            first = seen_first.display(),
+            locked = locked_once.display(),
+            dl = download_dir.display(),
+        ),
     );
-    std::fs::write(&script_path, script_body).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    cfg.watch_dir = Some(watch_dir.clone());
-    cfg.script_dir = Some(script_dir);
-    cfg.pre_script = Some("flip_dl_ro.sh".into());
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = builder
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir.clone());
+            cfg.script_dir = Some(script_dir);
+            cfg.pre_script = Some("flip_dl_ro.sh".into());
+        })
+        .build();
 
-    let nzb_a = make_watch_test_nzb("BatchAlpha", "batch-seg-a");
-    let nzb_b = make_watch_test_nzb("BatchBeta", "batch-seg-b");
-    let zip_bytes = build_stored_zip_bytes(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]);
+    let nzb_a = make_watch_nzb("BatchAlpha", "batch-seg-a");
+    let nzb_b = make_watch_nzb("BatchBeta", "batch-seg-b");
     let batch_zip = watch_dir.join("batch.zip");
-    std::fs::write(&batch_zip, zip_bytes).unwrap();
+    std::fs::write(
+        &batch_zip,
+        build_stored_zip(&[("a.nzb", &nzb_a), ("b.nzb", &nzb_b)]),
+    )
+    .unwrap();
 
     let scan1 = engine.scan_watch_dir(true).await.unwrap();
     assert_eq!(scan1.skipped_in_progress, vec![batch_zip.clone()]);
 
     let scan2 = engine.scan_watch_dir(true).await.unwrap();
     // Restore write permission immediately before asserting so subsequent scans and cleanup work.
-    std::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(
         scan2.enqueued_jobs.len(),
@@ -1678,7 +1171,10 @@ async fn watch_scan_retains_multi_nzb_container_on_partial_transient_failure_and
     assert_eq!(scan4.enqueued_jobs.len(), 1, "scan4 report: {scan4:?}");
     assert!(scan4.failed_files.is_empty(), "scan4 report: {scan4:?}");
     assert_eq!(scan4.removed_files, vec![batch_zip.clone()]);
-    assert!(!batch_zip.exists(), "batch.zip must be removed once complete");
+    assert!(
+        !batch_zip.exists(),
+        "batch.zip must be removed once complete"
+    );
 
     let mut names: Vec<String> = engine
         .store
@@ -1697,71 +1193,35 @@ async fn watch_scan_retains_multi_nzb_container_on_partial_transient_failure_and
 
 #[tokio::test]
 async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_seeds() {
-    use nzbrush_core::config::{RssFilterAction, RssFilterRule};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let empty_feed_state = Arc::new(parking_lot::Mutex::new((
-        200u16,
+    let empty_feed_state = Arc::new(Mutex::new((
+        "200 OK",
         r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>"#.to_string(),
     )));
-    let failed_feed_state = Arc::new(parking_lot::Mutex::new((
-        500u16,
+    let failed_feed_state = Arc::new(Mutex::new((
+        "500 Internal Server Error",
         "Internal Server Error".to_string(),
     )));
 
     let empty_srv = Arc::clone(&empty_feed_state);
     let failed_srv = Arc::clone(&failed_feed_state);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let empty_srv = Arc::clone(&empty_srv);
-            let failed_srv = Arc::clone(&failed_srv);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, content_type, body) = match path {
-                    "/empty.xml" => {
-                        let (st, xml) = empty_srv.lock().clone();
-                        (st, "application/rss+xml", xml.into_bytes())
-                    }
-                    "/failed.xml" => {
-                        let (st, xml) = failed_srv.lock().clone();
-                        (st, "application/rss+xml", xml.into_bytes())
-                    }
-                    p if p.starts_with("/nzb/") => {
-                        let id = p.trim_start_matches("/nzb/").trim_end_matches(".nzb");
-                        (200, "application/x-nzb", make_watch_test_nzb(id, id))
-                    }
-                    _ => (404, "text/plain", b"not found".to_vec()),
-                };
-                let status_text = match status {
-                    200 => "200 OK",
-                    500 => "500 Internal Server Error",
-                    _ => "404 Not Found",
-                };
-                let hdr = format!(
-                    "HTTP/1.1 {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.flush().await;
-            });
+    let srv = MockHttpTestServer::spawn(move |req| match req.path() {
+        "/empty.xml" => {
+            let (st, xml) = empty_srv.lock().clone();
+            MockHttpResponse::status(st, "application/rss+xml", xml)
         }
-    });
+        "/failed.xml" => {
+            let (st, xml) = failed_srv.lock().clone();
+            MockHttpResponse::status(st, "application/rss+xml", xml)
+        }
+        p if p.starts_with("/nzb/") => {
+            let id = p.trim_start_matches("/nzb/").trim_end_matches(".nzb");
+            MockHttpResponse::ok("application/x-nzb", make_watch_nzb(id, id))
+        }
+        _ => MockHttpResponse::status("404 Not Found", "text/plain", "not found"),
+    })
+    .await;
 
+    let port = srv.port();
     let make_rss_xml = |items: &[(&str, &str)]| {
         let mut xml = String::from(
             r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed</title>"#,
@@ -1775,39 +1235,19 @@ async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_see
         xml
     };
 
-    let accept_all = vec![RssFilterRule {
-        action: RssFilterAction::Accept,
-        pattern: "*".into(),
-        category: None,
-        pp: None,
-        script: None,
-        priority: None,
-        enabled: true,
-    }];
-
     // Case 1: valid empty first poll marks the feed initialized so Poll 2 enqueues E01 immediately.
     let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data1"));
-    cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
-    cfg.rss_feeds = vec![RssFeedConfig {
-        name: "empty_first".into(),
-        uri: format!("http://127.0.0.1:{port}/empty.xml"),
-        uris: vec![],
-        enabled: true,
-        category: None,
-        pp: None,
-        script: None,
-        priority: None,
-        filters: accept_all.clone(),
-        is_cart: false,
-        allow_duplicates: false,
-    }];
-    let engine1 = NzbEngine::new(cfg).unwrap();
+    let engine1 = TestEngine::at(tmp.path().join("data1"))
+        .no_proxy_loopback()
+        .configure(|cfg| {
+            cfg.rss_feeds = vec![make_accept_all_feed("empty_first", srv.url("/empty.xml"))];
+        })
+        .build();
 
     let p1 = engine1.poll_rss(false).await.unwrap();
     assert!(p1.items_enqueued.is_empty() && p1.feeds_failed.is_empty());
 
-    *empty_feed_state.lock() = (200, make_rss_xml(&[("e01", "Episode E01")]));
+    *empty_feed_state.lock() = ("200 OK", make_rss_xml(&[("e01", "Episode E01")]));
     let feed_cfg = engine1.config_snapshot().rss_feeds[0].clone();
     let preview = engine1.preview_rss_feed(&feed_cfg).await.unwrap();
     assert_eq!(preview.items.len(), 1);
@@ -1824,39 +1264,40 @@ async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_see
     assert_eq!(p2.items_enqueued[0].1, "Episode E01");
 
     let p3 = engine1.poll_rss(false).await.unwrap();
-    assert!(p3.items_enqueued.is_empty(), "E01 must not re-enqueue on poll 3: {p3:?}");
+    assert!(
+        p3.items_enqueued.is_empty(),
+        "E01 must not re-enqueue on poll 3: {p3:?}"
+    );
 
     *empty_feed_state.lock() = (
-        200,
+        "200 OK",
         make_rss_xml(&[("e01", "Episode E01"), ("e02", "Episode E02")]),
     );
     let p4 = engine1.poll_rss(false).await.unwrap();
-    assert_eq!(p4.items_enqueued.len(), 1, "E02 must enqueue on poll 4: {p4:?}");
+    assert_eq!(
+        p4.items_enqueued.len(),
+        1,
+        "E02 must enqueue on poll 4: {p4:?}"
+    );
     assert_eq!(p4.items_enqueued[0].1, "Episode E02");
 
     // Case 2: HTTP 500 on first poll must NOT mark feed initialized; Poll 2 still safely seeds E00.
-    let mut cfg2 = Config::with_base_dir(tmp.path().join("data2"));
-    cfg2.proxy.no_proxy = vec!["127.0.0.1".into()];
-    cfg2.rss_feeds = vec![RssFeedConfig {
-        name: "failed_first".into(),
-        uri: format!("http://127.0.0.1:{port}/failed.xml"),
-        uris: vec![],
-        enabled: true,
-        category: None,
-        pp: None,
-        script: None,
-        priority: None,
-        filters: accept_all,
-        is_cart: false,
-        allow_duplicates: false,
-    }];
-    let engine2 = NzbEngine::new(cfg2).unwrap();
+    let engine2 = TestEngine::at(tmp.path().join("data2"))
+        .no_proxy_loopback()
+        .configure(|cfg| {
+            cfg.rss_feeds = vec![make_accept_all_feed("failed_first", srv.url("/failed.xml"))];
+        })
+        .build();
 
     let f1 = engine2.poll_rss(false).await.unwrap();
-    assert_eq!(f1.feeds_failed.len(), 1, "poll 1 should fail with HTTP 500: {f1:?}");
+    assert_eq!(
+        f1.feeds_failed.len(),
+        1,
+        "poll 1 should fail with HTTP 500: {f1:?}"
+    );
     assert!(f1.items_enqueued.is_empty());
 
-    *failed_feed_state.lock() = (200, make_rss_xml(&[("f00", "Backlog E00")]));
+    *failed_feed_state.lock() = ("200 OK", make_rss_xml(&[("f00", "Backlog E00")]));
     let f2 = engine2.poll_rss(false).await.unwrap();
     assert!(
         f2.items_enqueued.is_empty() && f2.feeds_failed.is_empty(),
@@ -1864,14 +1305,16 @@ async fn rss_empty_first_poll_initializes_feed_while_failed_first_poll_still_see
     );
 
     *failed_feed_state.lock() = (
-        200,
+        "200 OK",
         make_rss_xml(&[("f00", "Backlog E00"), ("f01", "New E01")]),
     );
     let f3 = engine2.poll_rss(false).await.unwrap();
-    assert_eq!(f3.items_enqueued.len(), 1, "poll 3 must enqueue New E01: {f3:?}");
+    assert_eq!(
+        f3.items_enqueued.len(),
+        1,
+        "poll 3 must enqueue New E01: {f3:?}"
+    );
     assert_eq!(f3.items_enqueued[0].1, "New E01");
-
-    srv.abort();
 }
 
 #[tokio::test]
@@ -1888,13 +1331,19 @@ async fn watch_scan_recovers_orphaned_claim_files_after_restart() {
         watch_dir.join(".nzbrush_claim_fedcba9876543210fedcba9876543210_occupied.nzb");
     let newer_occupied = watch_dir.join("occupied.nzb");
 
-    std::fs::write(&orphan_unoccupied, make_watch_test_nzb("OrphanUnoccupied", "seg-u")).unwrap();
-    std::fs::write(&orphan_occupied, make_watch_test_nzb("OrphanOccupied", "seg-o1")).unwrap();
-    std::fs::write(&newer_occupied, make_watch_test_nzb("NewerOccupied", "seg-o2")).unwrap();
+    std::fs::write(
+        orphan_unoccupied,
+        make_watch_nzb("OrphanUnoccupied", "seg-u"),
+    )
+    .unwrap();
+    std::fs::write(orphan_occupied, make_watch_nzb("OrphanOccupied", "seg-o1")).unwrap();
+    std::fs::write(newer_occupied, make_watch_nzb("NewerOccupied", "seg-o2")).unwrap();
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.watch_dir = Some(watch_dir.clone());
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::at(tmp.path().join("data"))
+        .configure(|cfg| {
+            cfg.watch_dir = Some(watch_dir.clone());
+        })
+        .build();
 
     let report = engine.scan_watch_dir(false).await.unwrap();
     assert!(report.failed_files.is_empty(), "report: {report:?}");
@@ -1917,10 +1366,14 @@ async fn watch_scan_recovers_orphaned_claim_files_after_restart() {
         ]
     );
 
-    let leftover_claims: Vec<_> = std::fs::read_dir(&watch_dir)
+    let leftover_claims: Vec<_> = std::fs::read_dir(watch_dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".nzbrush_claim_"))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".nzbrush_claim_")
+        })
         .collect();
     assert!(
         leftover_claims.is_empty(),

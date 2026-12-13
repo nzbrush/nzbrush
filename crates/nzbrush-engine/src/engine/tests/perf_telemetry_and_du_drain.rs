@@ -2,144 +2,8 @@ use super::*;
 use crate::engine::download::DirectUnpackSession;
 use nzbrush_core::archive::{create_rar4_volumes_real, DirectUnpacker};
 use nzbrush_core::par2::create_par2_set;
-use nzbrush_core::yenc::encode_yenc;
-use nzbrush_nntp::protocol::dot_stuff_body;
 use std::sync::{Condvar, Mutex as StdMutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-
-type NzbFixture = (String, HashMap<String, Vec<u8>>, Vec<Vec<String>>);
-
-fn make_payload(len: usize, seed: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| ((i.wrapping_mul(37).wrapping_add(i >> 6).wrapping_add(seed)) & 0xFF) as u8)
-        .collect()
-}
-
-fn build_nzb_and_bodies(tag: &str, files: &[(&str, &[u8], usize)]) -> NzbFixture {
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut file_mids: Vec<Vec<String>> = Vec::with_capacity(files.len());
-    let mut nzb = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
-    );
-
-    for (fidx, (fname, data, seg_size)) in files.iter().enumerate() {
-        let chunk_sz = (*seg_size).max(1);
-        let chunks: Vec<&[u8]> = if data.is_empty() {
-            vec![&[]]
-        } else {
-            data.chunks(chunk_sz).collect()
-        };
-        let total_parts = chunks.len();
-        let total_len = data.len() as u64;
-        let mut mids = Vec::with_capacity(total_parts);
-        nzb.push_str(&format!(
-            "  <file poster=\"t@t\" date=\"1700000000\" subject=\"&quot;{fname}&quot; yEnc (1/{total_parts})\">\n\
-             \x20   <groups><group>alt.binaries.test</group></groups>\n\
-             \x20   <segments>\n"
-        ));
-        let mut offset = 1u64;
-        for (pidx, part_bytes) in chunks.into_iter().enumerate() {
-            let part_no = (pidx + 1) as u32;
-            let plen = part_bytes.len() as u64;
-            let end = offset + plen.saturating_sub(1);
-            let mid = format!("{tag}-f{fidx}-s{part_no}@test.local");
-            let wire_key = format!("<{mid}>");
-            let encoded = encode_yenc(
-                part_bytes,
-                fname,
-                128,
-                Some((
-                    part_no,
-                    total_parts as u32,
-                    offset,
-                    end,
-                    total_len,
-                    Some(crc32fast::hash(part_bytes)),
-                )),
-            );
-            bodies.insert(wire_key.clone(), encoded);
-            mids.push(wire_key);
-            nzb.push_str(&format!(
-                "      <segment bytes=\"{plen}\" number=\"{part_no}\">{mid}</segment>\n"
-            ));
-            offset += plen;
-        }
-        nzb.push_str("    </segments>\n  </file>\n");
-        file_mids.push(mids);
-    }
-    nzb.push_str("</nzb>\n");
-    (nzb, bodies, file_mids)
-}
-
-async fn spawn_mock_nntp_with_delays(
-    bodies: HashMap<String, Vec<u8>>,
-    delays: HashMap<String, Duration>,
-) -> (u16, tokio::task::JoinHandle<()>) {
-    let bodies = Arc::new(bodies);
-    let delays = Arc::new(delays);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv = tokio::spawn(async move {
-        while let Ok((sock, _)) = listener.accept().await {
-            let bmap = Arc::clone(&bodies);
-            let dmap = Arc::clone(&delays);
-            tokio::spawn(async move {
-                let (r, mut w) = sock.into_split();
-                let mut reader = BufReader::new(r);
-                let _ = w.write_all(b"200 sim ready\r\n").await;
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    let cmd = line.trim();
-                    if cmd.eq_ignore_ascii_case("QUIT") {
-                        let _ = w.write_all(b"205 bye\r\n").await;
-                        break;
-                    }
-                    if let Some(mid) = cmd
-                        .strip_prefix("BODY ")
-                        .or_else(|| cmd.strip_prefix("body "))
-                    {
-                        let mid = mid.trim();
-                        if let Some(delay) = dmap.get(mid).copied() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        if let Some(raw) = bmap.get(mid) {
-                            let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                            resp.extend_from_slice(&dot_stuff_body(raw));
-                            let _ = w.write_all(&resp).await;
-                        } else {
-                            let _ = w.write_all(b"430 missing\r\n").await;
-                        }
-                        let _ = w.flush().await;
-                    } else if cmd.starts_with("GROUP ") || cmd.starts_with("group ") {
-                        let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                        let _ = w.flush().await;
-                    }
-                    line.clear();
-                }
-            });
-        }
-    });
-    (port, srv)
-}
-
-fn make_engine_cfg(base_dir: &Path, port: u16, direct_unpack: bool) -> Config {
-    let mut cfg = Config::with_base_dir(base_dir);
-    cfg.direct_unpack = direct_unpack;
-    cfg.direct_write = true;
-    cfg.servers = vec![ServerConfig {
-        name: "perf_sim".into(),
-        display_name: "perf_sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 4,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-    cfg
-}
+use tracing::instrument::WithSubscriber;
 
 struct Gate {
     pair: (StdMutex<(bool, bool)>, Condvar),
@@ -174,73 +38,73 @@ impl Gate {
     }
 }
 
-#[derive(Default)]
-struct CompletionEventVisitor {
-    message: Option<String>,
-    fields: HashMap<String, String>,
+fn build_perf_engine(srv: &MockNntpTestServer, direct_unpack: bool) -> TestEngine {
+    TestEngine::builder()
+        .direct_unpack(direct_unpack)
+        .direct_write(true)
+        .server(srv, 4)
+        .build()
 }
 
-impl tracing::field::Visit for CompletionEventVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let rendered = format!("{value:?}");
-        if field.name() == "message" {
-            self.message = Some(rendered.trim_matches('"').to_string());
-        }
-        self.fields.insert(field.name().to_string(), rendered);
-    }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        }
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
+fn create_rar4_volumes_on_disk(
+    dir: &Path,
+    prefix: &str,
+    vol_count: usize,
+    entry: (&str, &[u8]),
+    password: Option<&str>,
+) -> (Vec<String>, Vec<PathBuf>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let vol_names: Vec<String> = (1..=vol_count)
+        .map(|i| format!("{prefix}.part{i}.rar"))
+        .collect();
+    let vol_paths = create_rar4_volumes_real(&[entry], dir, &vol_names, true, password).unwrap();
+    (vol_names, vol_paths)
 }
 
-#[derive(Clone)]
-struct CaptureCompletionSubscriber {
-    next_id: Arc<AtomicU64>,
-    events: Arc<Mutex<Vec<HashMap<String, String>>>>,
+fn make_rar4_and_par2_blobs(
+    prefix: &str,
+    vol_count: usize,
+    entry: (&str, &[u8]),
+    password: Option<&str>,
+    par2_blocks: Option<u32>,
+) -> Vec<(String, Vec<u8>)> {
+    let tmp = tempfile::tempdir().unwrap();
+    let (vol_names, vol_paths) =
+        create_rar4_volumes_on_disk(tmp.path(), prefix, vol_count, entry, password);
+    let mut blobs: Vec<(String, Vec<u8>)> = vol_names
+        .into_iter()
+        .zip(vol_paths.iter())
+        .map(|(name, path)| (name, std::fs::read(path).unwrap()))
+        .collect();
+    if let Some(blocks) = par2_blocks {
+        let par2_paths =
+            create_par2_set(&vol_paths, tmp.path(), prefix, 4096, &[(0, blocks)]).unwrap();
+        blobs.push((
+            format!("{prefix}.par2"),
+            std::fs::read(&par2_paths[0]).unwrap(),
+        ));
+        blobs.push((
+            format!("{prefix}.vol0+{blocks}.par2"),
+            std::fs::read(&par2_paths[1]).unwrap(),
+        ));
+    }
+    blobs
 }
 
-impl tracing::Subscriber for CaptureCompletionSubscriber {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-        true
+fn nzb_from_blobs(tag: &str, blobs: &[(String, Vec<u8>)], seg_size: usize) -> BuiltYencNzb {
+    let refs: Vec<(&str, &[u8], usize)> = blobs
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice(), seg_size))
+        .collect();
+    build_yenc_nzb(tag, &refs)
+}
+
+async fn wait_for_du_drain_gate(eng: &NzbEngine, nzo_id: &str, gate: &Gate, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(gate.has_arrived() && eng.local_unpack_jobs().contains(nzo_id)) {
+        assert!(Instant::now() < deadline, "{msg}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::TRACE)
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = CompletionEventVisitor::default();
-        event.record(&mut visitor);
-        if visitor
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("Post-processing completed"))
-        {
-            self.events.lock().push(visitor.fields);
-        }
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 fn find_any_unpack_temp_dirs(root: &Path) -> Vec<PathBuf> {
@@ -268,22 +132,14 @@ fn find_any_unpack_temp_dirs(root: &Path) -> Vec<PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_unpack_session_tracks_live_backlog_peaks_and_throughput_stats() {
     let tmp = tempfile::tempdir().unwrap();
-    let src_dir = tmp.path().join("vols");
-    std::fs::create_dir_all(&src_dir).unwrap();
-    let payload = make_payload(192 * 1024, 17);
-    let vol_names = vec![
-        "arc.part1.rar".to_string(),
-        "arc.part2.rar".to_string(),
-        "arc.part3.rar".to_string(),
-    ];
-    let vol_paths = create_rar4_volumes_real(
-        &[("movie.bin", payload.as_slice())],
-        &src_dir,
-        &vol_names,
-        true,
+    let payload = deterministic_payload(17, 192 * 1024);
+    let (vol_names, vol_paths) = create_rar4_volumes_on_disk(
+        &tmp.path().join("vols"),
+        "arc",
+        3,
+        ("movie.bin", &payload),
         Some("du-stats-pw"),
-    )
-    .unwrap();
+    );
     let sizes: Vec<u64> = vol_paths
         .iter()
         .map(|p| std::fs::metadata(p).unwrap().len())
@@ -348,106 +204,57 @@ async fn direct_unpack_session_tracks_live_backlog_peaks_and_throughput_stats() 
 
 #[tokio::test]
 async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_completion_log() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_dir = tmp.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-
-    let payload = make_payload(256 * 1024, 41);
-    let vol_names = vec![
-        "show.part1.rar".to_string(),
-        "show.part2.rar".to_string(),
-        "show.part3.rar".to_string(),
-        "show.part4.rar".to_string(),
-    ];
-    let vol_paths = create_rar4_volumes_real(
-        &[("show.bin", payload.as_slice())],
-        &src_dir,
-        &vol_names,
-        true,
+    let payload = deterministic_payload(41, 256 * 1024);
+    let blobs = make_rar4_and_par2_blobs(
+        "show",
+        4,
+        ("show.bin", &payload),
         Some("perf-pass"),
-    )
-    .unwrap();
-    let par2_paths = create_par2_set(&vol_paths, &src_dir, "show", 4096, &[(0, 12)]).unwrap();
-
-    let v0 = std::fs::read(&vol_paths[0]).unwrap();
-    let v1 = std::fs::read(&vol_paths[1]).unwrap();
-    let v2 = std::fs::read(&vol_paths[2]).unwrap();
-    let v3 = std::fs::read(&vol_paths[3]).unwrap();
-    let p_idx = std::fs::read(&par2_paths[0]).unwrap();
-    let p_rec = std::fs::read(&par2_paths[1]).unwrap();
-
-    let (nzb_a, bodies_a, _) = build_nzb_and_bodies(
-        "job_a",
-        &[
-            ("show.part1.rar", &v0, 16384),
-            ("show.part2.rar", &v1, 16384),
-            ("show.part3.rar", &v2, 16384),
-            ("show.part4.rar", &v3, 16384),
-            ("show.par2", &p_idx, 16384),
-            ("show.vol0+12.par2", &p_rec, 16384),
-        ],
+        Some(12),
     );
+    let (nzb_a, bodies_a, _) = nzb_from_blobs("job_a", &blobs, 16384);
+    let (nzb_b, mut bodies_b, mids_b) = nzb_from_blobs("job_b", &blobs, 8192);
 
-    let (nzb_b, mut bodies_b, mids_b) = build_nzb_and_bodies(
-        "job_b",
-        &[
-            ("show.part1.rar", &v0, 8192),
-            ("show.part2.rar", &v1, 8192),
-            ("show.part3.rar", &v2, 8192),
-            ("show.part4.rar", &v3, 8192),
-            ("show.par2", &p_idx, 8192),
-            ("show.vol0+12.par2", &p_rec, 8192),
-        ],
-    );
     // Damage one segment of `show.part2.rar` in Job B so postproc fetches `show.vol0+12.par2`,
     // repairs via PAR2, and runs regular postproc unpack.
     assert!(bodies_b.remove(&mids_b[1][0]).is_some());
-    let mut delays = HashMap::new();
-    delays.insert(mids_b[5][0].clone(), Duration::from_millis(75));
+    let delays = HashMap::from([(mids_b[5][0].clone(), Duration::from_millis(75))]);
 
     let mut all_bodies = bodies_a;
     all_bodies.extend(bodies_b);
-    let (port, srv) = spawn_mock_nntp_with_delays(all_bodies, delays).await;
+    let srv = MockNntpTestServer::builder(all_bodies)
+        .mid_delays(delays)
+        .spawn()
+        .await;
 
-    use tracing::instrument::WithSubscriber;
-
-    let captured_events: Arc<Mutex<Vec<HashMap<String, String>>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let subscriber = CaptureCompletionSubscriber {
-        next_id: Arc::new(AtomicU64::new(1)),
-        events: Arc::clone(&captured_events),
-    };
-    let _guard = tracing::subscriber::set_default(subscriber.clone());
+    let subscriber = CapturingTracingSubscriber::new();
+    let _guard = subscriber.set_default();
+    tracing::callsite::rebuild_interest_cache();
 
     // ── Job A: Healthy DirectUnpack + zero-reread Streaming PAR2 ──────────────
-    let data_a = tmp.path().join("data_a");
-    let eng_a = NzbEngine::new(make_engine_cfg(&data_a, port, true)).unwrap();
+    let eng_a = build_perf_engine(&srv, true);
     *eng_a.direct_unpack_after_volume_hook.lock() = Some(Arc::new(|_, idx| {
         if idx == 0 {
             std::thread::sleep(Duration::from_millis(30));
         }
     }));
     let id_a = eng_a
-        .add_nzb_bytes(
+        .add_nzb(
             "show{{perf-pass}}.nzb",
-            nzb_a.as_bytes(),
+            &nzb_a,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .await;
     eng_a
         .run_until_idle()
         .with_subscriber(subscriber.clone())
         .await
         .unwrap();
 
-    let hist_a = eng_a.get_history_item(&id_a).unwrap().expect("history A");
-    assert_eq!(hist_a.status, "Completed");
+    let hist_a = eng_a.assert_history_completed(&id_a);
     let perf_a = hist_a.perf_telemetry.clone().expect("perf_telemetry A");
     assert!(perf_a.last_article_received_ms.is_some());
     assert!(perf_a.time_to_complete_ms.unwrap() >= 1);
@@ -470,34 +277,29 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     assert!(perf_a.postproc_total_ms >= 1);
 
     // Re-open StateStore from disk to confirm full SQLite `perf_json` persistence round-trip.
-    let reopened = StateStore::open(data_a.join("admin/nzbrush_state.db")).unwrap();
+    let reopened = StateStore::open(eng_a.base_dir().join("admin/nzbrush_state.db")).unwrap();
     let disk_hist_a = reopened.get_history_item(&id_a).unwrap().unwrap();
     assert_eq!(disk_hist_a.perf_telemetry.as_ref(), Some(&perf_a));
 
     // ── Job B: Supplemental PAR2 download + PAR2 repair + regular unpack_ms ──
-    let data_b = tmp.path().join("data_b");
-    let eng_b = NzbEngine::new(make_engine_cfg(&data_b, port, false)).unwrap();
+    let eng_b = build_perf_engine(&srv, false);
     let id_b = eng_b
-        .add_nzb_bytes(
+        .add_nzb(
             "show_repair{{perf-pass}}.nzb",
-            nzb_b.as_bytes(),
+            &nzb_b,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .await;
     eng_b
         .run_until_idle()
         .with_subscriber(subscriber.clone())
         .await
         .unwrap();
 
-    let hist_b = eng_b.get_history_item(&id_b).unwrap().expect("history B");
-    assert_eq!(hist_b.status, "Completed");
+    let hist_b = eng_b.assert_history_completed(&id_b);
     assert_eq!(std::fs::read(&hist_b.storage).unwrap(), payload);
     let perf_b = hist_b.perf_telemetry.expect("perf_telemetry B");
     assert!(
@@ -520,7 +322,7 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     assert!(perf_b.publish_method.is_some());
 
     // Verify structured `Post-processing completed` tracing fields were emitted for both jobs.
-    let events = captured_events.lock().clone();
+    let events = subscriber.events_matching("Post-processing completed");
     assert_eq!(
         events.len(),
         2,
@@ -545,54 +347,22 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
             );
         }
     }
-
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_losslessly() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_dir = tmp.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-
-    let payload = make_payload(256 * 1024, 73);
-    let vol_names = vec![
-        "show.part1.rar".to_string(),
-        "show.part2.rar".to_string(),
-        "show.part3.rar".to_string(),
-        "show.part4.rar".to_string(),
-    ];
-    let vol_paths = create_rar4_volumes_real(
-        &[("episode.bin", payload.as_slice())],
-        &src_dir,
-        &vol_names,
-        true,
+    let payload = deterministic_payload(73, 256 * 1024);
+    let blobs = make_rar4_and_par2_blobs(
+        "show",
+        4,
+        ("episode.bin", &payload),
         Some("drain-pause-pw"),
-    )
-    .unwrap();
-    let par2_paths = create_par2_set(&vol_paths, &src_dir, "show", 4096, &[(0, 8)]).unwrap();
-
-    let v0 = std::fs::read(&vol_paths[0]).unwrap();
-    let v1 = std::fs::read(&vol_paths[1]).unwrap();
-    let v2 = std::fs::read(&vol_paths[2]).unwrap();
-    let v3 = std::fs::read(&vol_paths[3]).unwrap();
-    let p_idx = std::fs::read(&par2_paths[0]).unwrap();
-    let p_rec = std::fs::read(&par2_paths[1]).unwrap();
-
-    let (nzb, bodies, _) = build_nzb_and_bodies(
-        "du_drain_pause",
-        &[
-            ("show.part1.rar", &v0, 32768),
-            ("show.part2.rar", &v1, 32768),
-            ("show.part3.rar", &v2, 32768),
-            ("show.part4.rar", &v3, 32768),
-            ("show.par2", &p_idx, 32768),
-            ("show.vol0+8.par2", &p_rec, 32768),
-        ],
+        Some(8),
     );
-    let (port, srv) = spawn_mock_nntp_with_delays(bodies, HashMap::new()).await;
+    let (nzb, bodies, _) = nzb_from_blobs("du_drain_pause", &blobs, 32768);
+    let srv = MockNntpTestServer::spawn(bodies).await;
 
-    let eng = NzbEngine::new(make_engine_cfg(&tmp.path().join("data"), port, true)).unwrap();
+    let eng = build_perf_engine(&srv, true);
     // Note: `show.par2` (primary PAR2 index) is scheduled at `order_idx == 0`, so `show.part1.rar`
     // is `order_idx == 1`, leaving `show.part2.rar`..`show.part4.rar` (`2..=4`) queued behind it.
     let gate_after_part1 = Gate::new();
@@ -604,37 +374,28 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
     }));
 
     let nzo_id = eng
-        .add_nzb_bytes(
+        .add_nzb(
             "show{{drain-pause-pw}}.nzb",
-            nzb.as_bytes(),
+            &nzb,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .await;
 
-    let eng_dl = Arc::clone(&eng);
+    let eng_dl = Arc::<NzbEngine>::clone(&eng);
     let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await.unwrap() });
 
-    // Wait until NNTP download has reached 100% and entered `finish_and_commit_interruptible`
-    // (`local_unpack_jobs` contains `nzo_id`) while the DU worker is still parked after `part1.rar`
-    // with `part2.rar`..`part4.rar` queued in the backlog.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !(gate_after_part1.has_arrived() && eng.local_unpack_jobs().contains(&nzo_id)) {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for final DirectUnpack drain"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_du_drain_gate(
+        &eng,
+        &nzo_id,
+        &gate_after_part1,
+        "timed out waiting for final DirectUnpack drain",
+    )
+    .await;
 
     assert!(eng.pause_job(&nzo_id).unwrap());
-    // Let `finish_and_commit_interruptible` wake on `drain_interrupt_notify` and set
-    // `stop_immediately = true` before releasing the active volume gate.
     tokio::time::sleep(Duration::from_millis(5)).await;
     gate_after_part1.release();
 
@@ -642,7 +403,7 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
 
     // Job MUST remain cleanly `Paused` (never overwritten by `Completed` or `Verifying`),
     // and queued volumes 2..=4 must NOT have been unpacked after pause!
-    let paused_job = eng.get_job(&nzo_id).unwrap().expect("job still in queue");
+    let paused_job = eng.job(&nzo_id);
     assert_eq!(paused_job.status, JobStatus::Paused);
     assert!(paused_job.paused);
     assert!(eng.get_history_item(&nzo_id).unwrap().is_none());
@@ -669,56 +430,24 @@ async fn e2e_pause_during_direct_unpack_final_drain_stops_as_paused_and_resumes_
         .collect();
     assert_eq!(fed_total, vec![1, 2, 3, 4]);
 
-    let hist = eng
-        .get_history_item(&nzo_id)
-        .unwrap()
-        .expect("completed history");
-    assert_eq!(hist.status, "Completed");
+    let hist = eng.assert_history_completed(&nzo_id);
     assert_eq!(std::fs::read(&hist.storage).unwrap(), payload);
     let perf = hist.perf_telemetry.expect("perf_telemetry on resumed job");
     assert_eq!(perf.par2_reread_bytes, 0);
     assert!(perf.direct_unpack_ms >= 1);
     assert!(perf.direct_unpack_queued_peak_vols >= 3);
     assert!(perf.time_to_complete_ms.is_some());
-
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_pause_right_as_last_direct_unpack_volume_finishes_still_honors_pause() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_dir = tmp.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
+    let payload = deterministic_payload(91, 160 * 1024);
+    let blobs =
+        make_rar4_and_par2_blobs("last", 3, ("clip.bin", &payload), Some("last-vol-pw"), None);
+    let (nzb, bodies, _) = nzb_from_blobs("du_last_vol_pause", &blobs, 32768);
+    let srv = MockNntpTestServer::spawn(bodies).await;
 
-    let payload = make_payload(160 * 1024, 91);
-    let vol_names = vec![
-        "last.part1.rar".to_string(),
-        "last.part2.rar".to_string(),
-        "last.part3.rar".to_string(),
-    ];
-    let vol_paths = create_rar4_volumes_real(
-        &[("clip.bin", payload.as_slice())],
-        &src_dir,
-        &vol_names,
-        true,
-        Some("last-vol-pw"),
-    )
-    .unwrap();
-    let v0 = std::fs::read(&vol_paths[0]).unwrap();
-    let v1 = std::fs::read(&vol_paths[1]).unwrap();
-    let v2 = std::fs::read(&vol_paths[2]).unwrap();
-
-    let (nzb, bodies, _) = build_nzb_and_bodies(
-        "du_last_vol_pause",
-        &[
-            ("last.part1.rar", &v0, 32768),
-            ("last.part2.rar", &v1, 32768),
-            ("last.part3.rar", &v2, 32768),
-        ],
-    );
-    let (port, srv) = spawn_mock_nntp_with_delays(bodies, HashMap::new()).await;
-
-    let eng = NzbEngine::new(make_engine_cfg(&tmp.path().join("data"), port, true)).unwrap();
+    let eng = build_perf_engine(&srv, true);
     let gate_last = Gate::new();
     let gate_worker = Arc::clone(&gate_last);
     *eng.direct_unpack_after_volume_hook.lock() = Some(Arc::new(move |_, idx| {
@@ -728,34 +457,26 @@ async fn e2e_pause_right_as_last_direct_unpack_volume_finishes_still_honors_paus
     }));
 
     let nzo_id = eng
-        .add_nzb_bytes(
-            "last{{last-vol-pw}}.nzb",
-            nzb.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .add_nzb("last{{last-vol-pw}}.nzb", &nzb, AddJobOptions::default())
+        .await;
 
-    let eng_dl = Arc::clone(&eng);
+    let eng_dl = Arc::<NzbEngine>::clone(&eng);
     let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await.unwrap() });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !(gate_last.has_arrived() && eng.local_unpack_jobs().contains(&nzo_id)) {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for last volume drain"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_du_drain_gate(
+        &eng,
+        &nzo_id,
+        &gate_last,
+        "timed out waiting for last volume drain",
+    )
+    .await;
 
     // Pause right as the last volume finished `feed_volume` before `DrainBarrier` completes.
     assert!(eng.pause_job(&nzo_id).unwrap());
     gate_last.release();
     assert!(dl_task.await.unwrap());
 
-    let paused_job = eng.get_job(&nzo_id).unwrap().expect("job stays paused");
+    let paused_job = eng.job(&nzo_id);
     assert_eq!(paused_job.status, JobStatus::Paused);
     assert!(paused_job.paused);
     assert!(eng.get_history_item(&nzo_id).unwrap().is_none());
@@ -772,52 +493,24 @@ async fn e2e_pause_right_as_last_direct_unpack_volume_finishes_still_honors_paus
         .map(|(_, idx)| *idx)
         .collect();
     assert_eq!(fed_total, vec![0, 1, 2]);
-    let hist = eng.get_history_item(&nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed");
+    let hist = eng.assert_history_completed(&nzo_id);
     assert_eq!(std::fs::read(&hist.storage).unwrap(), payload);
-
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_dirs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_dir = tmp.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-
-    let payload = make_payload(256 * 1024, 109);
-    let vol_names = vec![
-        "cancel.part1.rar".to_string(),
-        "cancel.part2.rar".to_string(),
-        "cancel.part3.rar".to_string(),
-        "cancel.part4.rar".to_string(),
-    ];
-    let vol_paths = create_rar4_volumes_real(
-        &[("cancel.bin", payload.as_slice())],
-        &src_dir,
-        &vol_names,
-        true,
+    let payload = deterministic_payload(109, 256 * 1024);
+    let blobs = make_rar4_and_par2_blobs(
+        "cancel",
+        4,
+        ("cancel.bin", &payload),
         Some("drain-cancel-pw"),
-    )
-    .unwrap();
-    let v0 = std::fs::read(&vol_paths[0]).unwrap();
-    let v1 = std::fs::read(&vol_paths[1]).unwrap();
-    let v2 = std::fs::read(&vol_paths[2]).unwrap();
-    let v3 = std::fs::read(&vol_paths[3]).unwrap();
-
-    let (nzb, bodies, _) = build_nzb_and_bodies(
-        "du_drain_cancel",
-        &[
-            ("cancel.part1.rar", &v0, 32768),
-            ("cancel.part2.rar", &v1, 32768),
-            ("cancel.part3.rar", &v2, 32768),
-            ("cancel.part4.rar", &v3, 32768),
-        ],
+        None,
     );
-    let (port, srv) = spawn_mock_nntp_with_delays(bodies, HashMap::new()).await;
+    let (nzb, bodies, _) = nzb_from_blobs("du_drain_cancel", &blobs, 32768);
+    let srv = MockNntpTestServer::spawn(bodies).await;
 
-    let data_dir = tmp.path().join("data");
-    let eng = NzbEngine::new(make_engine_cfg(&data_dir, port, true)).unwrap();
+    let eng = build_perf_engine(&srv, true);
 
     for del_files in [true, false] {
         eng.direct_unpack_fed_log.lock().clear();
@@ -830,28 +523,24 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
         }));
 
         let nzo_id = eng
-            .add_nzb_bytes(
+            .add_nzb(
                 "cancel{{drain-cancel-pw}}.nzb",
-                nzb.as_bytes(),
+                &nzb,
                 AddJobOptions::default(),
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        let work_dir = eng.get_job(&nzo_id).unwrap().unwrap().work_dir;
+            .await;
+        let work_dir = eng.job(&nzo_id).work_dir;
 
-        let eng_dl = Arc::clone(&eng);
+        let eng_dl = Arc::<NzbEngine>::clone(&eng);
         let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await.unwrap() });
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !(gate_vol0.has_arrived() && eng.local_unpack_jobs().contains(&nzo_id)) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for final drain (del_files={del_files})"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_du_drain_gate(
+            &eng,
+            &nzo_id,
+            &gate_vol0,
+            &format!("timed out waiting for final drain (del_files={del_files})"),
+        )
+        .await;
 
         assert!(eng.delete_job(&nzo_id, del_files).unwrap());
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -871,7 +560,7 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
             .collect();
         assert_eq!(fed, vec![0], "queued volumes 1..=3 must abort immediately");
 
-        let lingering_unpack = find_any_unpack_temp_dirs(&data_dir);
+        let lingering_unpack = find_any_unpack_temp_dirs(eng.base_dir());
         assert!(
             lingering_unpack.is_empty(),
             "zero _UNPACK_ temp dirs may linger (del_files={del_files}): {lingering_unpack:?}"
@@ -884,20 +573,15 @@ async fn e2e_cancel_during_direct_unpack_final_drain_cleans_up_unpack_and_work_d
             );
         }
     }
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn e2e_trailing_failed_ignorable_nfo_request_separates_network_drain_from_last_article_received(
 ) {
-    use tracing::instrument::WithSubscriber;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let movie_bytes = make_payload(64 * 1024, 33); // 2 x 32 KiB valid segments
+    let movie_bytes = deterministic_payload(33, 64 * 1024); // 2 x 32 KiB valid segments
     let nfo_placeholder = b"release info companion".to_vec();
 
-    let (nzb, mut bodies, mids) = build_nzb_and_bodies(
+    let (nzb, mut bodies, mids) = build_yenc_nzb(
         "p3_04_trail",
         &[
             ("movie.mkv", &movie_bytes, 32 * 1024),
@@ -906,54 +590,48 @@ async fn e2e_trailing_failed_ignorable_nfo_request_separates_network_drain_from_
     );
     assert_eq!(mids[0].len(), 2);
     assert_eq!(mids[1].len(), 1);
-    // Remove `info.nfo` from server bodies so NNTP returns `430 missing` after a 380ms delay.
+    // Remove `info.nfo` from server bodies so NNTP returns `430` after a 380ms delay.
     let nfo_mid = mids[1][0].clone();
     assert!(bodies.remove(&nfo_mid).is_some());
-    let mut delays = HashMap::new();
-    delays.insert(nfo_mid, Duration::from_millis(380));
+    let delays = HashMap::from([(nfo_mid, Duration::from_millis(380))]);
 
-    let (port, srv) = spawn_mock_nntp_with_delays(bodies, delays).await;
+    let srv = MockNntpTestServer::builder(bodies)
+        .mid_delays(delays)
+        .spawn()
+        .await;
 
-    let captured_events: Arc<Mutex<Vec<HashMap<String, String>>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let subscriber = CaptureCompletionSubscriber {
-        next_id: Arc::new(AtomicU64::new(1)),
-        events: Arc::clone(&captured_events),
-    };
-    let _guard = tracing::subscriber::set_default(subscriber.clone());
+    let subscriber = CapturingTracingSubscriber::new();
+    let _guard = subscriber.set_default();
+    tracing::callsite::rebuild_interest_cache();
 
-    let data_dir = tmp.path().join("data");
-    let mut cfg = make_engine_cfg(&data_dir, port, true);
-    cfg.quick_check_ext_ignore = vec!["nfo".to_string()];
-    let eng = NzbEngine::new(cfg).unwrap();
+    let eng = TestEngine::builder()
+        .direct_unpack(true)
+        .direct_write(true)
+        .server(&srv, 4)
+        .configure(|cfg| cfg.quick_check_ext_ignore = vec!["nfo".to_string()])
+        .build();
 
     let nzo_id = eng
-        .add_nzb_bytes(
+        .add_nzb(
             "movie_with_missing_nfo.nzb",
-            nzb.as_bytes(),
+            &nzb,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .await;
 
     eng.run_until_idle()
-        .with_subscriber(subscriber)
+        .with_subscriber(subscriber.clone())
         .await
         .unwrap();
 
-    let hist = eng.get_history_item(&nzo_id).unwrap().expect("history");
-    assert_eq!(hist.status, "Completed");
-    let out_movie = if Path::new(&hist.storage).is_file() {
-        PathBuf::from(&hist.storage)
-    } else {
-        Path::new(&hist.storage).join("movie.mkv")
-    };
-    assert_eq!(std::fs::read(&out_movie).unwrap(), movie_bytes);
+    let hist = eng.assert_history_completed(&nzo_id);
+    assert_eq!(
+        read_published_single_file(&hist.storage, "mkv"),
+        movie_bytes
+    );
 
     let perf = hist.perf_telemetry.expect("perf_telemetry");
     let last_art_ms = perf
@@ -998,87 +676,65 @@ async fn e2e_trailing_failed_ignorable_nfo_request_separates_network_drain_from_
         "time_to_complete_ms ({ttc_local}) must reflect local processing excluding network_drain_ms (perf={perf:?})"
     );
 
-    let events = captured_events.lock().clone();
+    let events = subscriber.events_matching("Post-processing completed");
     assert_eq!(events.len(), 1);
     assert!(events[0].contains_key("last_request_finished_ms"));
     assert!(events[0].contains_key("network_drain_ms"));
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn e2e_plain_mkv_records_zero_direct_unpack_backlog_while_obfuscated_rar_unpacks_and_counts_backlog(
 ) {
-    let tmp = tempfile::tempdir().unwrap();
-
     // 1. Codex P3-05 reproduction: plain 1 MiB `movie.mkv` (no RAR archives) with `direct_unpack = true`
     //    MUST record `direct_unpack_queued_peak_vols == 0` and `direct_unpack_queued_peak_bytes == 0`!
-    let plain_mkv = make_payload(1024 * 1024, 57); // 1 MiB
+    let plain_mkv = deterministic_payload(57, 1024 * 1024); // 1 MiB
     let (nzb_plain, bodies_plain, _) =
-        build_nzb_and_bodies("p3_05_plain", &[("movie.mkv", &plain_mkv, 64 * 1024)]);
+        build_yenc_nzb("p3_05_plain", &[("movie.mkv", &plain_mkv, 64 * 1024)]);
 
     // 2. Obfuscated RAR4 volumes (`8f9e1a2b`, `7c6d5e4f` with RAR4 magic headers and no `.rar` extension)
     //    MUST be recognized from their RAR4 magic in RAM, counted in `direct_unpack_queued_peak_*`,
     //    and unpacked directly by `DirectUnpacker`!
-    let rar_src_dir = tmp.path().join("obf_rar_src");
-    std::fs::create_dir_all(&rar_src_dir).unwrap();
-    let rar_payload = make_payload(320 * 1024, 89);
-    let tmp_rar_names = vec![
-        "obfsrc.part1.rar".to_string(),
-        "obfsrc.part2.rar".to_string(),
-    ];
-    let rar_paths = create_rar4_volumes_real(
-        &[("unpacked_feature.mkv", rar_payload.as_slice())],
-        &rar_src_dir,
-        &tmp_rar_names,
-        true,
+    let rar_payload = deterministic_payload(89, 320 * 1024);
+    let rar_blobs = make_rar4_and_par2_blobs(
+        "obfsrc",
+        2,
+        ("unpacked_feature.mkv", &rar_payload),
         None,
-    )
-    .unwrap();
-    let obf_v0 = std::fs::read(&rar_paths[0]).unwrap();
-    let obf_v1 = std::fs::read(&rar_paths[1]).unwrap();
+        None,
+    );
+    let obf_v0 = &rar_blobs[0].1;
+    let obf_v1 = &rar_blobs[1].1;
     assert!(obf_v0.starts_with(b"Rar!\x1a\x07\x00"));
     assert!(obf_v1.starts_with(b"Rar!\x1a\x07\x00"));
 
-    let (nzb_obf, bodies_obf, _) = build_nzb_and_bodies(
+    let (nzb_obf, bodies_obf, _) = build_yenc_nzb(
         "p3_05_obf",
         &[
-            ("8f9e1a2b", &obf_v0, 32 * 1024),
-            ("7c6d5e4f", &obf_v1, 32 * 1024),
+            ("8f9e1a2b", obf_v0, 32 * 1024),
+            ("7c6d5e4f", obf_v1, 32 * 1024),
         ],
     );
 
     let mut all_bodies = bodies_plain;
     all_bodies.extend(bodies_obf);
-    let (port, srv) = spawn_mock_nntp_with_delays(all_bodies, HashMap::new()).await;
+    let srv = MockNntpTestServer::spawn(all_bodies).await;
 
     // Run Case 1: Plain `movie.mkv`
     {
-        let eng =
-            NzbEngine::new(make_engine_cfg(&tmp.path().join("data_plain"), port, true)).unwrap();
+        let eng = build_perf_engine(&srv, true);
         let id = eng
-            .add_nzb_bytes(
+            .add_and_run_idle(
                 "plain_movie.nzb",
-                nzb_plain.as_bytes(),
+                &nzb_plain,
                 AddJobOptions {
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        eng.run_until_idle().await.unwrap();
+            .await;
 
-        let hist = eng.get_history_item(&id).unwrap().expect("plain history");
-        assert_eq!(hist.status, "Completed");
-        let out_file = if Path::new(&hist.storage).is_file() {
-            PathBuf::from(&hist.storage)
-        } else {
-            Path::new(&hist.storage).join("movie.mkv")
-        };
-        assert_eq!(std::fs::read(&out_file).unwrap(), plain_mkv);
+        let hist = eng.assert_history_completed(&id);
+        assert_eq!(read_published_single_file(&hist.storage, "mkv"), plain_mkv);
         let perf = hist.perf_telemetry.expect("plain perf_telemetry");
         assert_eq!(
             perf.direct_unpack_queued_peak_vols, 0,
@@ -1093,31 +749,23 @@ async fn e2e_plain_mkv_records_zero_direct_unpack_backlog_while_obfuscated_rar_u
 
     // Run Case 2: Obfuscated RAR volumes (`8f9e1a2b`, `7c6d5e4f`)
     {
-        let eng =
-            NzbEngine::new(make_engine_cfg(&tmp.path().join("data_obf"), port, true)).unwrap();
+        let eng = build_perf_engine(&srv, true);
         let id = eng
-            .add_nzb_bytes(
+            .add_and_run_idle(
                 "obfuscated_rar.nzb",
-                nzb_obf.as_bytes(),
+                &nzb_obf,
                 AddJobOptions {
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        eng.run_until_idle().await.unwrap();
+            .await;
 
-        let hist = eng.get_history_item(&id).unwrap().expect("obf history");
-        assert_eq!(hist.status, "Completed");
-        let out_file = if Path::new(&hist.storage).is_file() {
-            PathBuf::from(&hist.storage)
-        } else {
-            Path::new(&hist.storage).join("unpacked_feature.mkv")
-        };
-        assert_eq!(std::fs::read(&out_file).unwrap(), rar_payload);
+        let hist = eng.assert_history_completed(&id);
+        assert_eq!(
+            read_published_single_file(&hist.storage, "mkv"),
+            rar_payload
+        );
         let perf = hist.perf_telemetry.expect("obf perf_telemetry");
         assert_eq!(
             perf.publish_method.as_deref(),
@@ -1133,6 +781,4 @@ async fn e2e_plain_mkv_records_zero_direct_unpack_backlog_while_obfuscated_rar_u
             "obfuscated RAR volumes must record direct_unpack_queued_peak_bytes > 0 (perf={perf:?})"
         );
     }
-
-    srv.abort();
 }

@@ -1,5 +1,31 @@
 use super::*;
 
+fn required_sim_server(srv: &MockNntpTestServer, name: &str, connections: usize) -> ServerConfig {
+    let mut cfg = srv.sim_server(name, 0, connections);
+    cfg.required = true;
+    cfg
+}
+
+fn build_dated_two_file_nzb(
+    tag: &str,
+    (name1, date1, payload1): (&str, i64, &[u8]),
+    (name2, date2, payload2): (&str, i64, &[u8]),
+) -> (String, HashMap<String, Vec<u8>>) {
+    NzbFixtureBuilder::new(tag)
+        .add_file(
+            NzbFileSpec::new(name1, payload1, payload1.len().max(1))
+                .date(date1)
+                .unframed_single_part(),
+        )
+        .add_file(
+            NzbFileSpec::new(name2, payload2, payload2.len().max(1))
+                .date(date2)
+                .unframed_single_part(),
+        )
+        .build()
+        .into_xml_and_bodies()
+}
+
 #[test]
 fn direct_unpack_progress_formats_known_and_unknown_set_sizes() {
     assert_eq!(format_direct_unpack_progress(0, Some(12)), None);
@@ -45,367 +71,140 @@ fn compute_download_pipeline_limits_scales_and_clamps_safely() {
     const MIB: usize = 1024 * 1024;
     const GIB: usize = 1024 * MIB;
 
+    let check = |conns, depth, max_inf, cache, work_cap, result_cap, budget, ready_queue_cap| {
+        assert_eq!(
+            compute_download_pipeline_limits(conns, depth, max_inf, cache),
+            DownloadPipelineLimits {
+                work_cap,
+                result_cap,
+                inflight_byte_budget: budget,
+                ready_queue_cap,
+            }
+        );
+    };
+
     // Single in-flight article preserves 32 MiB byte budget and small channel caps (no deadlock risk).
-    assert_eq!(
-        compute_download_pipeline_limits(1, 2, 1, 64 * MIB),
-        DownloadPipelineLimits {
-            work_cap: 4,
-            result_cap: 4,
-            inflight_byte_budget: INFLIGHT_BYTE_BUDGET,
-            ready_queue_cap: 8,
-        }
-    );
-    assert_eq!(
-        compute_download_pipeline_limits(1, 1, 1, 256 * MIB),
-        DownloadPipelineLimits {
-            work_cap: 4,
-            result_cap: 4,
-            inflight_byte_budget: INFLIGHT_BYTE_BUDGET,
-            ready_queue_cap: 8,
-        }
-    );
-
+    check(1, 2, 1, 64 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
+    check(1, 1, 1, 256 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
     // High-connection production pool (60 conns, depth 2, 256 max inflight, 64 MiB cache).
-    assert_eq!(
-        compute_download_pipeline_limits(60, 2, 256, 64 * MIB),
-        DownloadPipelineLimits {
-            work_cap: 120,
-            result_cap: 120,
-            inflight_byte_budget: 64 * MIB,
-            ready_queue_cap: 240,
-        }
-    );
-
+    check(60, 2, 256, 64 * MIB, 120, 120, 64 * MIB, 240);
     // Extreme config clamps safely so channel depth and in-flight RAM stay bounded.
-    assert_eq!(
-        compute_download_pipeline_limits(200, 8, 2048, GIB),
-        DownloadPipelineLimits {
-            work_cap: 256,
-            result_cap: 128,
-            inflight_byte_budget: 128 * MIB,
-            ready_queue_cap: 512,
-        }
-    );
-
+    check(200, 8, 2048, GIB, 256, 128, 128 * MIB, 512);
     // Tiny article cache retains backward-compatible 32 MiB minimum byte budget.
-    assert_eq!(
-        compute_download_pipeline_limits(60, 2, 256, 2 * MIB),
-        DownloadPipelineLimits {
-            work_cap: 120,
-            result_cap: 120,
-            inflight_byte_budget: 32 * MIB,
-            ready_queue_cap: 240,
-        }
-    );
-
+    check(60, 2, 256, 2 * MIB, 120, 120, 32 * MIB, 240);
     // Degenerate/overflowing inputs clamp cleanly without panicking.
-    assert_eq!(
-        compute_download_pipeline_limits(0, 0, 0, 0),
-        DownloadPipelineLimits {
-            work_cap: 4,
-            result_cap: 4,
-            inflight_byte_budget: 32 * MIB,
-            ready_queue_cap: 8,
-        }
-    );
-    assert_eq!(
-        compute_download_pipeline_limits(usize::MAX, 8, usize::MAX, usize::MAX),
-        DownloadPipelineLimits {
-            work_cap: 256,
-            result_cap: 128,
-            inflight_byte_budget: 128 * MIB,
-            ready_queue_cap: 512,
-        }
+    check(0, 0, 0, 0, 4, 4, 32 * MIB, 8);
+    check(
+        usize::MAX,
+        8,
+        usize::MAX,
+        usize::MAX,
+        256,
+        128,
+        128 * MIB,
+        512,
     );
 }
 
 #[tokio::test]
 async fn high_concurrency_download_and_single_inflight_complete_with_telemetry() {
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
-    struct EventFieldCollector(BTreeMap<String, String>);
-
-    impl tracing::field::Visit for EventFieldCollector {
-        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .insert(field.name().to_string(), format!("{value:?}"));
-        }
-    }
-
-    struct CaptureSubscriber {
-        events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
-    }
-
-    impl tracing::Subscriber for CaptureSubscriber {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut collector = EventFieldCollector(BTreeMap::new());
-            event.record(&mut collector);
-            self.events.lock().push(collector.0);
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    struct MultifileNzbFixture {
-        nzb_xml: String,
-        bodies: HashMap<String, Vec<u8>>,
-        expected_files: Vec<(String, Vec<u8>)>,
-    }
-
-    fn build_multifile_nzb(
-        prefix: &str,
-        num_files: usize,
-        parts_per_file: usize,
-        part_len: usize,
-    ) -> MultifileNzbFixture {
-        let mut bodies = HashMap::new();
-        let mut expected_files = Vec::with_capacity(num_files);
-        let mut files_xml = String::new();
-
-        for fidx in 0..num_files {
-            let fname = format!("{prefix}_{fidx:02}.bin");
-            let full_len = parts_per_file * part_len;
-            let full_data: Vec<u8> = (0..full_len)
-                .map(|i| (((i * 31) ^ (fidx * 97) ^ 0x5A) & 0xFF) as u8)
-                .collect();
-            let file_crc = crc32fast::hash(&full_data);
-            let mut seg_xml = String::new();
-
-            for p in 0..parts_per_file {
-                let start = p * part_len;
-                let end = start + part_len;
-                let mid = format!("{prefix}_f{fidx}_p{p}@engine.test");
-                let yenc = encode_yenc(
-                    &full_data[start..end],
-                    &fname,
-                    128,
-                    Some((
-                        (p + 1) as u32,
-                        parts_per_file as u32,
-                        (start + 1) as u64,
-                        end as u64,
-                        full_len as u64,
-                        if p + 1 == parts_per_file {
-                            Some(file_crc)
-                        } else {
-                            None
-                        },
-                    )),
-                );
-                bodies.insert(format!("<{mid}>"), yenc);
-                seg_xml.push_str(&format!(
-                    "      <segment bytes=\"{part_len}\" number=\"{}\">{mid}</segment>\n",
-                    p + 1
-                ));
-            }
-
-            files_xml.push_str(&format!(
-                "  <file poster=\"t\" date=\"1700000000\" subject=\"{prefix} [{}/{}] - &quot;{fname}&quot; yEnc (1/{parts_per_file})\">\n\
-                 \x20   <groups><group>alt.binaries.test</group></groups>\n\
-                 \x20   <segments>\n{seg_xml}    </segments>\n\
-                 \x20 </file>\n",
-                fidx + 1,
-                num_files
-            ));
-            expected_files.push((fname, full_data));
-        }
-
-        let nzb_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-        );
-        MultifileNzbFixture {
-            nzb_xml,
-            bodies,
-            expected_files,
-        }
-    }
-
-    async fn spawn_mock_nntp(
-        bodies: HashMap<String, Vec<u8>>,
-        delay_ms: u64,
-    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let conns_accepted = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let handle = tokio::spawn({
-            let conns_accepted = Arc::clone(&conns_accepted);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    conns_accepted.fetch_add(1, Ordering::SeqCst);
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let _ = w.write_all(b"200 Ready\r\n").await;
-                        let mut br = BufReader::new(r);
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let cmd = line.trim();
-                            if cmd.starts_with("QUIT") {
-                                let _ = w.write_all(b"205 Bye\r\n").await;
-                                break;
-                            } else if cmd.starts_with("GROUP ") {
-                                if w.write_all(b"211 0 0 0 alt.binaries.test\r\n")
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                let _ = w.flush().await;
-                            } else if let Some(mid) = cmd.strip_prefix("BODY ") {
-                                let mid = mid.trim().to_string();
-                                if delay_ms > 0 {
-                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                }
-                                if let Some(body) = srv_bodies.get(&mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(body));
-                                    if w.write_all(&resp).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = w.flush().await;
-                                } else {
-                                    let _ = w.write_all(b"430 Missing\r\n").await;
-                                    let _ = w.flush().await;
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        });
-        (port, conns_accepted, handle)
-    }
-
-    // ── Subcase 1: High-concurrency pool (16 conns, depth 2, 120 segments across 6 files) ──
-    let MultifileNzbFixture {
-        nzb_xml: nzb_hi,
-        bodies: bodies_hi,
-        expected_files: expected_hi,
-    } = build_multifile_nzb("hi", 6, 20, 4096);
-    let (port_hi, conns_hi, srv_hi) = spawn_mock_nntp(bodies_hi, 2).await;
-
-    let tmp_hi = tempfile::tempdir().unwrap();
-    let mut cfg_hi = Config::with_base_dir(tmp_hi.path().join("data"));
-    cfg_hi.articles_per_request = 2;
-    cfg_hi.max_inflight_articles = 256;
-    cfg_hi.article_cache_limit_bytes = 64 * 1024 * 1024;
-    cfg_hi.servers = vec![ServerConfig {
-        name: "s_hi".into(),
-        host: "127.0.0.1".into(),
-        port: port_hi,
-        connections: 16,
-        articles_per_request: Some(2),
-        ..Default::default()
-    }];
-    let engine_hi = NzbEngine::new(cfg_hi).unwrap();
-
-    let add_hi = engine_hi
-        .add_nzb_bytes(
-            "hi120.nzb",
-            nzb_hi.as_bytes(),
-            AddJobOptions {
-                name: Some("HighConcurrency120".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let nzo_hi = add_hi.nzo_ids[0].clone();
-
     // Keep a second live `Dispatch` registered in `tracing-core`'s global `DISPATCHERS` list while
     // our scoped subscriber is active so `has_just_one` stays `false` and concurrent test threads
     // running with `NoSubscriber` cannot cache `Interest::never()` on newly registered callsites.
-    let multi_dispatch_anchor = tracing::Dispatch::new(CaptureSubscriber {
-        events: Arc::new(Mutex::new(Vec::new())),
-    });
+    let multi_dispatch_anchor = tracing::Dispatch::new(CapturingTracingSubscriber::new());
     let _anchor_guard = tracing::dispatcher::set_default(&multi_dispatch_anchor);
 
-    let events_hi = Arc::new(Mutex::new(Vec::new()));
-    {
-        let _sub_guard = tracing::subscriber::set_default(CaptureSubscriber {
-            events: Arc::clone(&events_hi),
-        });
-        tracing::callsite::rebuild_interest_cache();
-        tokio::time::timeout(Duration::from_secs(30), engine_hi.run_until_idle())
-            .await
-            .expect("high-concurrency download must complete without deadlock")
-            .unwrap();
-    }
+    async fn run_telemetry_case(
+        prefix: &str,
+        (num_files, parts_per_file): (usize, usize),
+        delay_ms: u64,
+        depth: usize,
+        max_inflight: usize,
+        timeout_secs: u64,
+    ) -> (MockNntpTestServer, BTreeMap<String, String>) {
+        let part_len = 4096usize;
+        let expected_files: Vec<(String, Vec<u8>)> = (0..num_files)
+            .map(|fidx| {
+                let fname = format!("{prefix}_{fidx:02}.bin");
+                let data = deterministic_payload((1000 + fidx) as u64, parts_per_file * part_len);
+                (fname, data)
+            })
+            .collect();
+        let file_refs: Vec<(&str, &[u8], usize)> = expected_files
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice(), part_len))
+            .collect();
+        let (nzb_xml, bodies, _) = build_yenc_nzb(prefix, &file_refs);
 
-    let hist_hi = engine_hi.store.get_history_item(&nzo_hi).unwrap().unwrap();
-    assert_eq!(hist_hi.status, "Completed");
-    let out_hi = PathBuf::from(&hist_hi.path);
-    for (fname, expected) in &expected_hi {
-        assert_eq!(
-            &std::fs::read(out_hi.join(fname)).unwrap(),
-            expected,
-            "byte mismatch for {fname}"
-        );
-    }
-    assert!(
-        conns_hi.load(Ordering::SeqCst) >= 4,
-        "16-connection pool with 120 segments should fan out across multiple connections, got {}",
-        conns_hi.load(Ordering::SeqCst)
-    );
+        let srv = MockNntpTestServer::builder(bodies)
+            .delay(Duration::from_millis(delay_ms))
+            .spawn()
+            .await;
 
-    let captured_hi = events_hi.lock().clone();
-    let completed_hi = captured_hi
-        .iter()
-        .find(|e| {
-            e.get("component").map(String::as_str) == Some("download")
-                && e.get("message")
-                    .is_some_and(|m| m.contains("Download phase completed"))
-        })
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "missing 'Download phase completed' telemetry event; captured {} events: {:?}",
-                captured_hi.len(),
-                captured_hi
+        let engine = TestEngine::builder()
+            .server(&srv, 16)
+            .configure(|cfg| {
+                cfg.articles_per_request = depth;
+                cfg.max_inflight_articles = max_inflight;
+                cfg.article_cache_limit_bytes = 64 * 1024 * 1024;
+                cfg.servers[0].articles_per_request = Some(depth);
+            })
+            .build();
+
+        let nzo_id = engine
+            .add_nzb_simple(
+                &format!("{prefix}.nzb"),
+                &nzb_xml,
+                &format!("Job_{prefix}"),
+                PostProcessLevel::Download,
             )
-        });
+            .await;
+
+        let sub = CapturingTracingSubscriber::new();
+        {
+            let _sub_guard = sub.set_default();
+            tracing::callsite::rebuild_interest_cache();
+            tokio::time::timeout(Duration::from_secs(timeout_secs), engine.run_until_idle())
+                .await
+                .expect("download must complete without deadlock")
+                .unwrap();
+        }
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = PathBuf::from(&hist.path);
+        for (fname, expected) in &expected_files {
+            assert_eq!(
+                &std::fs::read(out_dir.join(fname)).unwrap(),
+                expected,
+                "byte mismatch for {fname}"
+            );
+        }
+
+        let captured = sub.events();
+        let completed = captured
+            .iter()
+            .find(|e| {
+                e.get("component").map(String::as_str) == Some("download")
+                    && e.get("message")
+                        .is_some_and(|m| m.contains("Download phase completed"))
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing 'Download phase completed' telemetry event for {prefix}; captured {} events: {captured:?}",
+                    captured.len()
+                )
+            });
+        (srv, completed)
+    }
+
+    // ── Subcase 1: High-concurrency pool (16 conns, depth 2, 120 segments across 6 files) ──
+    let (srv_hi, completed_hi) = run_telemetry_case("hi", (6, 20), 2, 2, 256, 30).await;
+    assert!(
+        srv_hi.connections_accepted() >= 4,
+        "16-connection pool with 120 segments should fan out across multiple connections, got {}",
+        srv_hi.connections_accepted()
+    );
     assert_eq!(
         completed_hi.get("effective_max_conns").map(String::as_str),
         Some("16")
@@ -461,88 +260,9 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
             "missing telemetry field '{key}' in {completed_hi:?}"
         );
     }
-    srv_hi.abort();
 
     // ── Subcase 2: max_inflight_articles = 1 completes cleanly without deadlock ──
-    let MultifileNzbFixture {
-        nzb_xml: nzb_one,
-        bodies: bodies_one,
-        expected_files: expected_one,
-    } = build_multifile_nzb("one", 2, 10, 4096);
-    let (port_one, _conns_one, srv_one) = spawn_mock_nntp(bodies_one, 0).await;
-
-    let tmp_one = tempfile::tempdir().unwrap();
-    let mut cfg_one = Config::with_base_dir(tmp_one.path().join("data"));
-    cfg_one.articles_per_request = 1;
-    cfg_one.max_inflight_articles = 1;
-    cfg_one.article_cache_limit_bytes = 64 * 1024 * 1024;
-    cfg_one.servers = vec![ServerConfig {
-        name: "s_one".into(),
-        host: "127.0.0.1".into(),
-        port: port_one,
-        connections: 16,
-        articles_per_request: Some(1),
-        ..Default::default()
-    }];
-    let engine_one = NzbEngine::new(cfg_one).unwrap();
-
-    let add_one = engine_one
-        .add_nzb_bytes(
-            "one20.nzb",
-            nzb_one.as_bytes(),
-            AddJobOptions {
-                name: Some("SingleInflight20".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let nzo_one = add_one.nzo_ids[0].clone();
-
-    let events_one = Arc::new(Mutex::new(Vec::new()));
-    {
-        let _sub_guard = tracing::subscriber::set_default(CaptureSubscriber {
-            events: Arc::clone(&events_one),
-        });
-        tracing::callsite::rebuild_interest_cache();
-        tokio::time::timeout(Duration::from_secs(15), engine_one.run_until_idle())
-            .await
-            .expect("max_inflight_articles=1 download must complete without deadlock")
-            .unwrap();
-    }
-
-    let hist_one = engine_one
-        .store
-        .get_history_item(&nzo_one)
-        .unwrap()
-        .unwrap();
-    assert_eq!(hist_one.status, "Completed");
-    let out_one = PathBuf::from(&hist_one.path);
-    for (fname, expected) in &expected_one {
-        assert_eq!(
-            &std::fs::read(out_one.join(fname)).unwrap(),
-            expected,
-            "byte mismatch for {fname}"
-        );
-    }
-
-    let captured_one = events_one.lock().clone();
-    let completed_one = captured_one
-        .iter()
-        .find(|e| {
-            e.get("component").map(String::as_str) == Some("download")
-                && e.get("message")
-                    .is_some_and(|m| m.contains("Download phase completed"))
-        })
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "missing 'Download phase completed' telemetry event for max_inflight=1; captured {} events: {:?}",
-                captured_one.len(),
-                captured_one
-            )
-        });
+    let (_srv_one, completed_one) = run_telemetry_case("one", (2, 10), 0, 1, 1, 15).await;
     assert_eq!(
         completed_one.get("effective_max_conns").map(String::as_str),
         Some("1")
@@ -576,7 +296,6 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
             .map(String::as_str),
         Some("20")
     );
-    srv_one.abort();
 }
 
 #[tokio::test]
@@ -585,30 +304,23 @@ async fn queue_repair_target_fs_sweep_isolates_foreign_instances_and_busy_jobs()
     let shared_complete = tmp.path().join("shared_nas_complete");
     std::fs::create_dir_all(&shared_complete).unwrap();
 
-    let mut cfg_a = Config::with_base_dir(tmp.path().join("instance_a"));
-    cfg_a.complete_dir = shared_complete.clone();
-    cfg_a.allowed_root_dirs.push(shared_complete.clone());
-    let eng_a = NzbEngine::new(cfg_a).unwrap();
-
-    let mut cfg_b = Config::with_base_dir(tmp.path().join("instance_b"));
-    cfg_b.complete_dir = shared_complete.clone();
-    cfg_b.allowed_root_dirs.push(shared_complete.clone());
-    let eng_b = NzbEngine::new(cfg_b).unwrap();
+    let make_instance = || {
+        let sc = shared_complete.clone();
+        TestEngine::builder()
+            .configure(move |cfg| {
+                cfg.complete_dir = sc.clone();
+                cfg.allowed_root_dirs.push(sc);
+            })
+            .build()
+    };
+    let eng_a = make_instance();
+    let eng_b = make_instance();
 
     // Create a job in Instance A's StateStore and a staging dir on the shared NAS mount.
-    let nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="p" date="1700000000" subject="sample.bin (1/1)">
-    <groups><group>alt.binaries.test</group></groups>
-    <segments><segment bytes="100" number="1">seg1@test</segment></segments>
-  </file>
-</nzb>"#;
+    let (nzb_xml, _) = build_single_yenc_nzb("shared_a", "sample.bin", &[b'x'; 100]);
     let nzo_a = eng_a
-        .add_nzb_bytes("shared_job_a.nzb", nzb, AddJobOptions::default())
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
+        .add_nzb("shared_job_a.nzb", &nzb_xml, AddJobOptions::default())
+        .await;
     let safe_a = nzbrush_core::nzb::sanitize_filename(&nzo_a);
     let unpack_a = shared_complete.join(format!(".nzbrush_unpack_{safe_a}"));
     let publish_a = shared_complete.join(format!(".nzbrush_publish_{safe_a}"));
@@ -664,188 +376,25 @@ async fn queue_repair_target_fs_sweep_isolates_foreign_instances_and_busy_jobs()
     assert!(!unpack_a.exists());
 }
 
-#[derive(Clone, Copy)]
-enum PreCheckStatMode {
-    Ok223,
-    DropConnection,
-    Reply(&'static str),
-    Missing430,
-}
-
-async fn spawn_pipeline_mock_nntp(
-    bodies: HashMap<String, Vec<u8>>,
-    stat_mode: PreCheckStatMode,
-) -> (
-    u16,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
-    let stat_calls = Arc::new(AtomicUsize::new(0));
-    let body_calls = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let handle = tokio::spawn({
-        let stat_calls = Arc::clone(&stat_calls);
-        let body_calls = Arc::clone(&body_calls);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                let stat_calls = Arc::clone(&stat_calls);
-                let body_calls = Arc::clone(&body_calls);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    if w.write_all(b"200 Ready\r\n").await.is_err() {
-                        return;
-                    }
-                    let _ = w.flush().await;
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let cmd = line.trim();
-                        if cmd.starts_with("QUIT") {
-                            let _ = w.write_all(b"205 Bye\r\n").await;
-                            break;
-                        } else if cmd.starts_with("GROUP ") {
-                            if w.write_all(b"211 0 0 0 alt.binaries.test\r\n")
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            let _ = w.flush().await;
-                        } else if let Some(mid) = cmd.strip_prefix("STAT ") {
-                            stat_calls.fetch_add(1, Ordering::SeqCst);
-                            let mid = mid.trim();
-                            match stat_mode {
-                                PreCheckStatMode::DropConnection => {
-                                    // Abruptly close TCP connection before sending any reply.
-                                    break;
-                                }
-                                PreCheckStatMode::Reply(resp) => {
-                                    let _ = w.write_all(resp.as_bytes()).await;
-                                    let _ = w.flush().await;
-                                    break;
-                                }
-                                PreCheckStatMode::Missing430 => {
-                                    if w.write_all(b"430 Missing\r\n").await.is_err() {
-                                        break;
-                                    }
-                                    let _ = w.flush().await;
-                                }
-                                PreCheckStatMode::Ok223 => {
-                                    let resp = if srv_bodies.contains_key(mid) {
-                                        format!("223 0 {mid}\r\n")
-                                    } else {
-                                        "430 Missing\r\n".to_string()
-                                    };
-                                    if w.write_all(resp.as_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = w.flush().await;
-                                }
-                            }
-                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
-                            body_calls.fetch_add(1, Ordering::SeqCst);
-                            let mid = mid.trim();
-                            if let Some(body) = srv_bodies.get(mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(body));
-                                if w.write_all(&resp).await.is_err() {
-                                    break;
-                                }
-                                let _ = w.flush().await;
-                            } else {
-                                if w.write_all(b"430 Missing\r\n").await.is_err() {
-                                    break;
-                                }
-                                let _ = w.flush().await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    });
-    (port, stat_calls, body_calls, handle)
-}
-
-fn build_single_file_yenc_nzb(
-    prefix: &str,
-    filename: &str,
-    payload: &[u8],
-) -> (String, HashMap<String, Vec<u8>>) {
-    use nzbrush_core::yenc::encode_yenc;
-
-    let mid = format!("{prefix}_seg1@engine.test");
-    let yenc = encode_yenc(payload, filename, 128, None);
-    let mut bodies = HashMap::new();
-    bodies.insert(format!("<{mid}>"), yenc);
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-         \x20 <file poster=\"t\" date=\"1700000000\" subject=\"{prefix} [1/1] - &quot;{filename}&quot; yEnc (1/1)\">\n\
-         \x20   <groups><group>alt.binaries.test</group></groups>\n\
-         \x20   <segments>\n\
-         \x20     <segment bytes=\"{}\" number=\"1\">{mid}</segment>\n\
-         \x20   </segments>\n\
-         \x20 </file>\n\
-         </nzb>",
-        payload.len()
-    );
-    (nzb_xml, bodies)
-}
-
 #[tokio::test]
 async fn download_storage_io_error_pauses_job_and_recovers_on_resume() {
-    let payload = b"storage-io-error-recovery-payload-0123456789".to_vec();
-    let (nzb_xml, bodies) = build_single_file_yenc_nzb("ioerr", "sample.bin", &payload);
-    let (port, _stat_calls, _body_calls, srv) =
-        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+    let payload = b"storage-io-error-recovery-payload-0123456789";
+    let (nzb_xml, bodies) = build_single_yenc_nzb("ioerr", "sample.bin", payload);
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let engine = TestEngine::builder().server(&srv, 2).build();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.servers = vec![ServerConfig {
-        name: "s_io".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        ..Default::default()
-    }];
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let add = engine
-        .add_nzb_bytes(
+    let nzo_id = engine
+        .add_nzb_simple(
             "ioerr.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("StorageIoErrJob".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            &nzb_xml,
+            "StorageIoErrJob",
+            PostProcessLevel::Download,
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
+        .await;
 
     // Replace job.work_dir with a blocking regular file so `create_dir_all(&job.work_dir)`
     // inside `prepare_download_phase` fails deterministically (even if tests run as root).
-    let work_dir = engine.store.get_job(&nzo_id).unwrap().unwrap().work_dir;
+    let work_dir = engine.job(&nzo_id).work_dir;
     std::fs::remove_dir_all(&work_dir).unwrap();
     std::fs::write(&work_dir, b"blocking-regular-file").unwrap();
 
@@ -854,7 +403,7 @@ async fn download_storage_io_error_pauses_job_and_recovers_on_resume() {
         "download_next_job must handle recoverable I/O errors cleanly and return Ok(true)"
     );
 
-    let persisted = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let persisted = engine.job(&nzo_id);
     assert_eq!(
         persisted.status,
         JobStatus::Paused,
@@ -880,151 +429,107 @@ async fn download_storage_io_error_pauses_job_and_recovers_on_resume() {
         engine.resume_job(&nzo_id).unwrap(),
         "resume_job must succeed for a Paused job"
     );
-    let resumed = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let resumed = engine.job(&nzo_id);
     assert_eq!(resumed.status, JobStatus::Queued);
     assert!(!resumed.paused);
 
     engine.run_until_idle().await.unwrap();
 
-    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed");
+    let hist = engine.assert_history_completed(&nzo_id);
     assert_eq!(
         std::fs::read(PathBuf::from(&hist.path).join("sample.bin")).unwrap(),
         payload
     );
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn pre_check_defers_on_stat_transport_error_and_still_fails_on_genuine_430() {
-    let payload = b"pre-check-defer-vs-430-payload-9876543210".to_vec();
+    let payload = b"pre-check-defer-vs-430-payload-9876543210";
 
     // 1) Transport disconnect and transient protocol error on STAT must defer to main download
     //    (without marking pre_check_done or failing a no-PAR2 job).
     for (label, mode) in [
-        ("drop_on_stat", PreCheckStatMode::DropConnection),
+        ("drop_on_stat", MockStatMode::DropConnection),
         (
             "503_on_stat",
-            PreCheckStatMode::Reply("503 Server busy\r\n"),
+            MockStatMode::ReplyAndClose("503 Server busy\r\n"),
         ),
     ] {
-        let (nzb_xml, bodies) = build_single_file_yenc_nzb(label, "payload.bin", &payload);
-        let (port, stat_calls, body_calls, srv) = spawn_pipeline_mock_nntp(bodies, mode).await;
+        let (nzb_xml, bodies) = build_single_yenc_nzb(label, "payload.bin", payload);
+        let srv = MockNntpTestServer::builder(bodies)
+            .stat_mode(mode)
+            .spawn()
+            .await;
+        let engine = TestEngine::builder()
+            .pre_check(true)
+            .server(&srv, 2)
+            .build();
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-        cfg.pre_check = true;
-        cfg.servers = vec![ServerConfig {
-            name: format!("s_{label}"),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            ..Default::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
-
-        let add = engine
-            .add_nzb_bytes(
+        let nzo_id = engine
+            .add_simple_and_run_idle(
                 &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("PreCheck_{label}")),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                &format!("PreCheck_{label}"),
+                PostProcessLevel::Download,
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
+        assert!(srv.stat_calls() >= 1, "{label}: pre-check must issue STAT");
         assert!(
-            stat_calls.load(Ordering::SeqCst) >= 1,
-            "{label}: pre-check must issue STAT"
-        );
-        assert!(
-            body_calls.load(Ordering::SeqCst) >= 1,
+            srv.body_calls() >= 1,
             "{label}: deferred pre-check must proceed to main BODY download"
         );
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            job.status,
-            JobStatus::Completed,
-            "{label}: job must complete cleanly after STAT error deferral (fail={})",
-            job.fail_message
-        );
+        let job = engine.assert_completed(&nzo_id);
         assert!(
             !job.pre_check_done,
             "{label}: deferred pre-check must not set pre_check_done=true"
         );
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-        assert_eq!(hist.status, "Completed");
+        let hist = engine.assert_history_completed(&nzo_id);
         assert_eq!(
             std::fs::read(PathBuf::from(&hist.path).join("payload.bin")).unwrap(),
             payload
         );
-
-        srv.abort();
     }
 
     // 2) Genuine 430 on all sampled non-recovery files of a no-PAR2 job must still fail early.
-    let (nzb_xml, bodies) = build_single_file_yenc_nzb("missing430", "missing.bin", &payload);
-    let (port, stat_calls, body_calls, srv) =
-        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Missing430).await;
+    let (nzb_xml, bodies) = build_single_yenc_nzb("missing430", "missing.bin", payload);
+    let srv = MockNntpTestServer::builder(bodies)
+        .stat_mode(MockStatMode::Missing430)
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .pre_check(true)
+        .server(&srv, 2)
+        .build();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.pre_check = true;
-    cfg.servers = vec![ServerConfig {
-        name: "s_430".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        ..Default::default()
-    }];
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let add = engine
-        .add_nzb_bytes(
+    let nzo_id = engine
+        .add_simple_and_run_idle(
             "missing430.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("PreCheck_Missing430".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            &nzb_xml,
+            "PreCheck_Missing430",
+            PostProcessLevel::Download,
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
+        .await;
 
-    engine.run_until_idle().await.unwrap();
-
-    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.stat_calls(), 1);
     assert_eq!(
-        body_calls.load(Ordering::SeqCst),
+        srv.body_calls(),
         0,
         "genuine 430 pre-check failure must abort before fetching BODY"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(job.status, JobStatus::Failed);
+    let job = engine.assert_failed(&nzo_id);
     assert!(job.pre_check_done);
-    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Failed");
+    let hist = engine.assert_history_failed(&nzo_id);
     assert!(
         hist.fail_message.contains("Pre-check"),
         "expected Pre-check failure message, got {:?}",
         hist.fail_message
     );
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn pre_check_required_server_quota_502_pauses_globally_without_touching_backup() {
-    let payload = b"required-precheck-502-payload-0123456789".to_vec();
+    let payload = b"required-precheck-502-payload-0123456789";
 
     // Test both without a backup server and with a healthy backup server.
     for with_backup in [false, true] {
@@ -1033,67 +538,41 @@ async fn pre_check_required_server_quota_502_pauses_globally_without_touching_ba
         } else {
             "req_502_solo"
         };
-        let (nzb_xml, bodies) = build_single_file_yenc_nzb(label, "req.bin", &payload);
-        let (primary_port, primary_stat, primary_body, primary_srv) = spawn_pipeline_mock_nntp(
-            bodies.clone(),
-            PreCheckStatMode::Reply("502 Download quota limit exceeded\r\n"),
-        )
-        .await;
+        let (nzb_xml, bodies) = build_single_yenc_nzb(label, "req.bin", payload);
+        let primary_srv = MockNntpTestServer::builder(bodies.clone())
+            .stat_mode(MockStatMode::ReplyAndClose(
+                "502 Download quota limit exceeded\r\n",
+            ))
+            .spawn()
+            .await;
 
-        let mut servers = vec![ServerConfig {
-            name: "req_primary".into(),
-            host: "127.0.0.1".into(),
-            port: primary_port,
-            priority: 0,
-            connections: 1,
-            required: true,
-            ..Default::default()
-        }];
+        let mut builder = TestEngine::builder()
+            .pre_check(true)
+            .add_server(required_sim_server(&primary_srv, "req_primary", 1));
 
-        let backup = if with_backup {
-            let (bport, bstat, bbody, bsrv) =
-                spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
-            servers.push(ServerConfig {
-                name: "backup_fill".into(),
-                host: "127.0.0.1".into(),
-                port: bport,
-                priority: 1,
-                connections: 1,
-                required: false,
-                ..Default::default()
-            });
-            Some((bstat, bbody, bsrv))
+        let backup_srv = if with_backup {
+            let bsrv = MockNntpTestServer::spawn(bodies).await;
+            builder = builder.add_server(bsrv.sim_server("backup_fill", 1, 1));
+            Some(bsrv)
         } else {
             None
         };
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-        cfg.pre_check = true;
-        cfg.servers = servers;
-        let engine = NzbEngine::new(cfg).unwrap();
-
-        let add = engine
-            .add_nzb_bytes(
+        let engine = builder.build();
+        let nzo_id = engine
+            .add_simple_and_run_idle(
                 &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("ReqPreCheck_{label}")),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                &format!("ReqPreCheck_{label}"),
+                PostProcessLevel::Download,
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-
-        engine.run_until_idle().await.unwrap();
+            .await;
 
         assert!(
             engine.is_global_paused(),
             "{label}: required server 502 during pre-check must pause global queue"
         );
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        let job = engine.job(&nzo_id);
         assert_eq!(
             job.status,
             JobStatus::Queued,
@@ -1103,443 +582,255 @@ async fn pre_check_required_server_quota_502_pauses_globally_without_touching_ba
             !job.pre_check_done,
             "{label}: pre_check_done must stay false when required server fails pre-check"
         );
-        assert_eq!(primary_stat.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_srv.stat_calls(), 1);
         assert_eq!(
-            primary_body.load(Ordering::SeqCst),
+            primary_srv.body_calls(),
             0,
             "{label}: must not proceed to BODY download after required pre-check failure"
         );
-        if let Some((bstat, bbody, bsrv)) = backup {
+        if let Some(bsrv) = backup_srv {
             assert_eq!(
-                bstat.load(Ordering::SeqCst),
+                bsrv.stat_calls(),
                 0,
                 "{label}: backup server must receive 0 STAT requests"
             );
             assert_eq!(
-                bbody.load(Ordering::SeqCst),
+                bsrv.body_calls(),
                 0,
                 "{label}: backup server must receive 0 BODY requests"
             );
-            bsrv.abort();
         }
-        primary_srv.abort();
     }
 }
 
 #[tokio::test]
 async fn pre_check_required_server_transient_stat_drop_defers_without_pause_or_backup() {
-    let payload = b"required-precheck-transient-drop-payload-9876543210".to_vec();
-    let (nzb_xml, bodies) = build_single_file_yenc_nzb("req_stat_drop", "req_drop.bin", &payload);
+    let payload = b"required-precheck-transient-drop-payload-9876543210";
+    let (nzb_xml, bodies) = build_single_yenc_nzb("req_stat_drop", "req_drop.bin", payload);
 
-    let (primary_port, primary_stat, primary_body, primary_srv) =
-        spawn_pipeline_mock_nntp(bodies.clone(), PreCheckStatMode::DropConnection).await;
-    let (backup_port, backup_stat, backup_body, backup_srv) =
-        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+    let primary_srv = MockNntpTestServer::builder(bodies.clone())
+        .stat_mode(MockStatMode::DropConnection)
+        .spawn()
+        .await;
+    let backup_srv = MockNntpTestServer::spawn(bodies).await;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.pre_check = true;
-    cfg.servers = vec![
-        ServerConfig {
-            name: "req_primary".into(),
-            host: "127.0.0.1".into(),
-            port: primary_port,
-            priority: 0,
-            connections: 1,
-            required: true,
-            ..Default::default()
-        },
-        ServerConfig {
-            name: "backup_fill".into(),
-            host: "127.0.0.1".into(),
-            port: backup_port,
-            priority: 1,
-            connections: 1,
-            required: false,
-            ..Default::default()
-        },
-    ];
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::builder()
+        .pre_check(true)
+        .add_server(required_sim_server(&primary_srv, "req_primary", 1))
+        .add_server(backup_srv.sim_server("backup_fill", 1, 1))
+        .build();
 
-    let add = engine
-        .add_nzb_bytes(
+    let nzo_id = engine
+        .add_simple_and_run_idle(
             "req_stat_drop.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("ReqPreCheck_TransientDrop".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            &nzb_xml,
+            "ReqPreCheck_TransientDrop",
+            PostProcessLevel::Download,
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-
-    engine.run_until_idle().await.unwrap();
+        .await;
 
     assert!(
         !engine.is_global_paused(),
         "transient STAT connection drop on required primary must NOT trigger global pause"
     );
-    assert_eq!(primary_stat.load(Ordering::SeqCst), 1);
+    assert_eq!(primary_srv.stat_calls(), 1);
     assert_eq!(
-        primary_body.load(Ordering::SeqCst),
+        primary_srv.body_calls(),
         1,
         "deferred pre-check must proceed to primary BODY download"
     );
     assert_eq!(
-        backup_stat.load(Ordering::SeqCst),
+        backup_srv.stat_calls(),
         0,
         "backup server must receive 0 STAT requests"
     );
     assert_eq!(
-        backup_body.load(Ordering::SeqCst),
+        backup_srv.body_calls(),
         0,
         "backup server must receive 0 BODY requests"
     );
-    let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(
-        job.status,
-        JobStatus::Completed,
-        "job must complete cleanly after transient STAT drop deferral (fail={})",
-        job.fail_message
-    );
+    let job = engine.assert_completed(&nzo_id);
     assert!(
         !job.pre_check_done,
         "deferred pre-check must not mark pre_check_done=true"
     );
-    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed");
+    let hist = engine.assert_history_completed(&nzo_id);
     assert_eq!(
         std::fs::read(PathBuf::from(&hist.path).join("req_drop.bin")).unwrap(),
         payload
     );
-
-    primary_srv.abort();
-    backup_srv.abort();
 }
 
 #[tokio::test]
 async fn provider_quota_reset_baseline_persists_and_manual_resume_recovers_remote_502() {
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     // Part A: Single server with local quota_bytes = 1000.
     // Job 1 (~1100B) completes -> Job 2 fails with 0 NNTP requests -> engine.reset_quota() ->
     // Job 3 downloads and completes while lifetime bytes_total increases and quota_baseline_bytes persists.
     {
         let payload = vec![b'Q'; 1100];
-        let (nzb1, bodies1) = build_single_file_yenc_nzb("qjob1", "file1.bin", &payload);
-        let (nzb2, bodies2) = build_single_file_yenc_nzb("qjob2", "file2.bin", &payload);
-        let (nzb3, bodies3) = build_single_file_yenc_nzb("qjob3", "file3.bin", &payload);
-        let mut all_bodies = HashMap::new();
-        all_bodies.extend(bodies1);
+        let (nzb1, bodies1) = build_single_yenc_nzb("qjob1", "file1.bin", &payload);
+        let (nzb2, bodies2) = build_single_yenc_nzb("qjob2", "file2.bin", &payload);
+        let (nzb3, bodies3) = build_single_yenc_nzb("qjob3", "file3.bin", &payload);
+        let mut all_bodies = bodies1;
         all_bodies.extend(bodies2);
         all_bodies.extend(bodies3);
 
-        let (port, _stat_calls, body_calls, srv) =
-            spawn_pipeline_mock_nntp(all_bodies, PreCheckStatMode::Ok223).await;
-
+        let srv = MockNntpTestServer::spawn(all_bodies).await;
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
-        let mut cfg = Config::with_base_dir(data_dir.clone());
-        cfg.pre_check = false;
-        cfg.servers = vec![ServerConfig {
-            name: "quota_srv".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 1,
-            quota_bytes: 1000,
-            ..Default::default()
-        }];
-        let engine = NzbEngine::new(cfg.clone()).unwrap();
+        let open_quota_engine = || {
+            let mut srv_cfg = srv.sim_server("quota_srv", 0, 1);
+            srv_cfg.quota_bytes = 1000;
+            TestEngine::at(&data_dir)
+                .pre_check(false)
+                .add_server(srv_cfg)
+                .build()
+        };
+        let engine = open_quota_engine();
 
         // Job 1 downloads and completes, exceeding quota_bytes (1000).
         let j1 = engine
-            .add_nzb_bytes(
-                "q1.nzb",
-                nzb1.as_bytes(),
-                AddJobOptions {
-                    name: Some("QuotaJob1".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        engine.run_until_idle().await.unwrap();
-        assert_eq!(
-            engine.store.get_history_item(&j1).unwrap().unwrap().status,
-            "Completed"
-        );
-        assert_eq!(body_calls.load(Ordering::SeqCst), 1);
+            .add_simple_and_run_idle("q1.nzb", &nzb1, "QuotaJob1", PostProcessLevel::Download)
+            .await;
+        engine.assert_history_completed(&j1);
+        assert_eq!(srv.body_calls(), 1);
 
-        let stats_after_j1 = engine.store.list_server_stats().unwrap();
-        let s1 = stats_after_j1
-            .iter()
-            .find(|s| s.server_name == "quota_srv")
-            .unwrap();
+        let quota_stat = |eng: &TestEngine| {
+            eng.store
+                .list_server_stats()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.server_name == "quota_srv")
+                .unwrap()
+        };
+        let s1 = quota_stat(&engine);
         let total_after_j1 = s1.bytes_total;
         assert!(total_after_j1 >= 1000);
         assert_eq!(s1.quota_baseline_bytes, 0);
 
         // Job 2 must fail with 0 NNTP requests because local quota is exhausted.
         let j2 = engine
-            .add_nzb_bytes(
-                "q2.nzb",
-                nzb2.as_bytes(),
-                AddJobOptions {
-                    name: Some("QuotaJob2".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        engine.run_until_idle().await.unwrap();
+            .add_simple_and_run_idle("q2.nzb", &nzb2, "QuotaJob2", PostProcessLevel::Download)
+            .await;
+        engine.assert_history_failed(&j2);
         assert_eq!(
-            engine.store.get_history_item(&j2).unwrap().unwrap().status,
-            "Failed"
-        );
-        assert_eq!(
-            body_calls.load(Ordering::SeqCst),
+            srv.body_calls(),
             1,
             "second job must fail with 0 additional NNTP BODY requests when local quota is exceeded"
         );
 
         // Reset quota: persists quota_baseline_bytes = bytes_total without wiping lifetime bytes_total.
         engine.reset_quota();
-        let stats_after_reset = engine.store.list_server_stats().unwrap();
-        let s_reset = stats_after_reset
-            .iter()
-            .find(|s| s.server_name == "quota_srv")
-            .unwrap();
+        let s_reset = quota_stat(&engine);
         assert_eq!(s_reset.bytes_total, total_after_j1);
         assert_eq!(s_reset.quota_baseline_bytes, total_after_j1);
 
         // Re-instantiate engine from the same SQLite DB to verify quota_baseline_bytes survives restart!
         drop(engine);
-        let engine2 = NzbEngine::new(cfg).unwrap();
+        let engine2 = open_quota_engine();
         let j3 = engine2
-            .add_nzb_bytes(
-                "q3.nzb",
-                nzb3.as_bytes(),
-                AddJobOptions {
-                    name: Some("QuotaJob3".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        engine2.run_until_idle().await.unwrap();
-        let h3 = engine2.store.get_history_item(&j3).unwrap().unwrap();
-        assert_eq!(h3.status, "Completed");
-        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
+            .add_simple_and_run_idle("q3.nzb", &nzb3, "QuotaJob3", PostProcessLevel::Download)
+            .await;
+        let h3 = engine2.assert_history_completed(&j3);
+        assert_eq!(srv.body_calls(), 2);
         assert_eq!(
             std::fs::read(PathBuf::from(&h3.path).join("file3.bin")).unwrap(),
             payload
         );
 
-        let stats_after_j3 = engine2.store.list_server_stats().unwrap();
-        let s3 = stats_after_j3
-            .iter()
-            .find(|s| s.server_name == "quota_srv")
-            .unwrap();
+        let s3 = quota_stat(&engine2);
         assert!(
             s3.bytes_total > total_after_j1,
             "lifetime bytes_total must increase rather than being wiped"
         );
         assert_eq!(s3.quota_baseline_bytes, total_after_j1);
-
-        srv.abort();
     }
 
     // Part B: Remote 502 quota exhaustion pauses queue; after remote server recovers,
     //         manual `engine.resume_global().await` clears remote quota lock and job completes!
     {
-        let payload = b"remote-502-recovery-payload-0123456789".to_vec();
-        let (nzb_xml, bodies) = build_single_file_yenc_nzb("rem502", "recovered.bin", &payload);
+        let payload = b"remote-502-recovery-payload-0123456789";
+        let (nzb_xml, bodies) = build_single_yenc_nzb("rem502", "recovered.bin", payload);
         let fail_502 = Arc::new(AtomicBool::new(true));
         let fail_502_srv = Arc::clone(&fail_502);
-        let srv_bodies = Arc::new(bodies);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let fail = Arc::clone(&fail_502_srv);
-                let bodies = Arc::clone(&srv_bodies);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let _ = w.write_all(b"200 Ready\r\n").await;
-                    let _ = w.flush().await;
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
-                        let cmd = line.trim().to_string();
-                        line.clear();
-                        if cmd.starts_with("QUIT") {
-                            let _ = w.write_all(b"205 Bye\r\n").await;
-                            break;
-                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
-                            let mid = mid.trim();
-                            if fail.load(Ordering::SeqCst) {
-                                let _ = w.write_all(b"502 Download quota limit exceeded\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            } else if let Some(body) = bodies.get(mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(body));
-                                let _ = w.write_all(&resp).await;
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"430 Missing\r\n").await;
-                                let _ = w.flush().await;
-                            }
-                        }
-                    }
-                });
-            }
-        });
+        let srv = MockNntpTestServer::builder(bodies)
+            .on_command(move |ctx| {
+                if ctx.cmd_upper().starts_with("BODY ") && fail_502_srv.load(Ordering::SeqCst) {
+                    MockNntpHookOutcome::ReplyAndClose(
+                        b"502 Download quota limit exceeded\r\n".to_vec(),
+                    )
+                } else {
+                    MockNntpHookOutcome::Continue
+                }
+            })
+            .spawn()
+            .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-        cfg.pre_check = false;
-        cfg.servers = vec![ServerConfig {
-            name: "remote_req".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 1,
-            required: true,
-            ..Default::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
+        let engine = TestEngine::builder()
+            .pre_check(false)
+            .add_server(required_sim_server(&srv, "remote_req", 1))
+            .build();
 
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "rem502.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("Remote502Job".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "Remote502Job",
+                PostProcessLevel::Download,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
         assert!(engine.is_global_paused());
-        assert_eq!(
-            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
-            JobStatus::Queued
-        );
+        assert_eq!(engine.job(&nzo_id).status, JobStatus::Queued);
 
         // Remote server recovers -> manual resume allows controlled probe -> job completes!
         fail_502.store(false, Ordering::SeqCst);
         engine.resume_global().await;
         engine.run_until_idle().await.unwrap();
 
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-        assert_eq!(hist.status, "Completed");
+        let hist = engine.assert_history_completed(&nzo_id);
         assert_eq!(
             std::fs::read(PathBuf::from(&hist.path).join("recovered.bin")).unwrap(),
             payload
         );
-
-        srv.abort();
     }
 }
 
 #[tokio::test]
 async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_force() {
-    use nzbrush_core::yenc::encode_yenc;
-
-    fn build_two_file_nzb(
-        prefix: &str,
-        date1: i64,
-        date2: i64,
-        payload1: &[u8],
-        payload2: &[u8],
-    ) -> (String, HashMap<String, Vec<u8>>) {
-        let mid1 = format!("{prefix}_f1@engine.test");
-        let mid2 = format!("{prefix}_f2@engine.test");
-        let mut bodies = HashMap::new();
-        bodies.insert(format!("<{mid1}>"), encode_yenc(payload1, "f1.bin", 128, None));
-        bodies.insert(format!("<{mid2}>"), encode_yenc(payload2, "f2.bin", 128, None));
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-             \x20 <file poster=\"t\" date=\"{date1}\" subject=\"{prefix} [1/2] - &quot;f1.bin&quot; yEnc (1/1)\">\n\
-             \x20   <groups><group>alt.binaries.test</group></groups>\n\
-             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid1}</segment></segments>\n\
-             \x20 </file>\n\
-             \x20 <file poster=\"t\" date=\"{date2}\" subject=\"{prefix} [2/2] - &quot;f2.bin&quot; yEnc (1/1)\">\n\
-             \x20   <groups><group>alt.binaries.test</group></groups>\n\
-             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid2}</segment></segments>\n\
-             \x20 </file>\n\
-             </nzb>",
-            payload1.len(),
-            payload2.len(),
-        );
-        (xml, bodies)
-    }
-
     let now = Timestamp::now().as_second();
     let two_hours_ago = now - 2 * 3600;
     let two_mins_ago = now - 120;
     let bogus_future = now + 86_400 * 30;
-    let p1 = b"propagation-file-1-payload".to_vec();
-    let p2 = b"propagation-file-2-payload".to_vec();
+    let p1 = b"propagation-file-1-payload";
+    let p2 = b"propagation-file-2-payload";
 
     // 1. File 1 posted 2h ago, File 2 posted 2m ago with propagation_delay_mins = 60:
     //    job.post_date still shows oldest (2h ago), but download is deferred with 0 NNTP requests!
     {
-        let (nzb_xml, bodies) =
-            build_two_file_nzb("prop_recent", two_hours_ago, two_mins_ago, &p1, &p2);
-        let (port, stat_calls, body_calls, srv) =
-            spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-        cfg.propagation_delay_mins = 60;
-        cfg.servers = vec![ServerConfig {
-            name: "prop_srv".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 1,
-            ..Default::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
+        let (nzb_xml, bodies) = build_dated_two_file_nzb(
+            "prop_recent",
+            ("f1.bin", two_hours_ago, p1),
+            ("f2.bin", two_mins_ago, p2),
+        );
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .server(&srv, 1)
+            .configure(|cfg| cfg.propagation_delay_mins = 60)
+            .build();
 
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_nzb_simple(
                 "prop_recent.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("PropRecent".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "PropRecent",
+                PostProcessLevel::Download,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
-            job.post_date,
+            engine.job(&nzo_id).post_date,
             Some(two_hours_ago),
             "job.post_date must preserve oldest_post_date for UI display"
         );
@@ -1547,256 +838,89 @@ async fn propagation_delay_uses_newest_valid_non_future_file_date_and_respects_f
             !engine.download_next_job().await.unwrap(),
             "job with newest file posted 2m ago must be deferred under 60m propagation delay"
         );
-        assert_eq!(
-            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
-            JobStatus::Queued
-        );
-        assert_eq!(stat_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(body_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.job(&nzo_id).status, JobStatus::Queued);
+        assert_eq!(srv.stat_calls(), 0);
+        assert_eq!(srv.body_calls(), 0);
 
         // Priority::Force must bypass propagation delay and complete immediately!
-        engine.change_job_priority(&nzo_id, Priority::Force).unwrap();
+        engine
+            .change_job_priority(&nzo_id, Priority::Force)
+            .unwrap();
         engine.run_until_idle().await.unwrap();
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-        assert_eq!(hist.status, "Completed");
-        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
-
-        srv.abort();
+        engine.assert_history_completed(&nzo_id);
+        assert_eq!(srv.body_calls(), 2);
     }
 
     // 2. File 1 posted 2h ago, File 2 has bogus future timestamp (+30d):
     //    must ignore the bogus future timestamp and download normally (not stalled forever)!
     {
-        let (nzb_xml, bodies) =
-            build_two_file_nzb("prop_future", two_hours_ago, bogus_future, &p1, &p2);
-        let (port, _stat_calls, body_calls, srv) =
-            spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-        cfg.propagation_delay_mins = 60;
-        cfg.servers = vec![ServerConfig {
-            name: "prop_future_srv".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 1,
-            ..Default::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
+        let (nzb_xml, bodies) = build_dated_two_file_nzb(
+            "prop_future",
+            ("f1.bin", two_hours_ago, p1),
+            ("f2.bin", bogus_future, p2),
+        );
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .server(&srv, 1)
+            .configure(|cfg| cfg.propagation_delay_mins = 60)
+            .build();
 
         let nzo_id = engine
-            .add_nzb_bytes(
+            .add_simple_and_run_idle(
                 "prop_future.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions {
-                    name: Some("PropFuture".into()),
-                    pp: Some(PostProcessLevel::Download),
-                    ..Default::default()
-                },
+                &nzb_xml,
+                "PropFuture",
+                PostProcessLevel::Download,
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-        let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            hist.status, "Completed",
-            "bogus +30d future timestamp must not stall job under propagation_delay_mins"
-        );
-        assert_eq!(body_calls.load(Ordering::SeqCst), 2);
-
-        srv.abort();
+        engine.assert_history_completed(&nzo_id);
+        assert_eq!(srv.body_calls(), 2);
     }
 }
 
 #[tokio::test]
 async fn pre_check_required_server_connection_limit_502_defers_and_recovers_without_backup() {
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     // Build a 3-segment single-file NZB so we can verify primary serves ALL 3 BODY requests.
-    let part_len = 64usize;
-    let total_parts = 3usize;
-    let full_len = part_len * total_parts;
-    let payload: Vec<u8> = (0..full_len)
-        .map(|i| (((i * 29) ^ 0xA5) & 0xFF) as u8)
-        .collect();
-    let file_crc = crc32fast::hash(&payload);
     let fname = "req_limit_recover.bin";
-    let mut bodies = HashMap::new();
-    let mut seg_xml = String::new();
-    for p in 0..total_parts {
-        let start = p * part_len;
-        let end = start + part_len;
-        let mid = format!("req_p101_seg{}@engine.test", p + 1);
-        let yenc = encode_yenc(
-            &payload[start..end],
-            fname,
-            128,
-            Some((
-                (p + 1) as u32,
-                total_parts as u32,
-                (start + 1) as u64,
-                end as u64,
-                full_len as u64,
-                if p + 1 == total_parts {
-                    Some(file_crc)
-                } else {
-                    None
-                },
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        seg_xml.push_str(&format!(
-            "      <segment bytes=\"{part_len}\" number=\"{}\">{mid}</segment>\n",
-            p + 1
-        ));
-    }
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-         \x20 <file poster=\"t\" date=\"1700000000\" subject=\"req_p101 [1/1] - &quot;{fname}&quot; yEnc (1/{total_parts})\">\n\
-         \x20   <groups><group>alt.binaries.test</group></groups>\n\
-         \x20   <segments>\n{seg_xml}    </segments>\n\
-         \x20 </file>\n\
-         </nzb>"
-    );
+    let payload = deterministic_payload(101, 64 * 3);
+    let (nzb_xml, bodies, _) = build_yenc_nzb("req_p101", &[(fname, &payload, 64)]);
 
-    // Required primary rejects the first connection's STAT with `502 Too many connections`,
+    // Required primary rejects the first connection's auth with `502 Too many connections`,
     // then serves STAT + all 3 BODY commands cleanly on subsequent connections.
-    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let primary_port = primary_listener.local_addr().unwrap().port();
-    let primary_conns = Arc::new(AtomicUsize::new(0));
-    let primary_stat = Arc::new(AtomicUsize::new(0));
-    let primary_body = Arc::new(AtomicUsize::new(0));
-    let primary_srv = tokio::spawn({
-        let bodies = Arc::new(bodies.clone());
-        let conns = Arc::clone(&primary_conns);
-        let stat_calls = Arc::clone(&primary_stat);
-        let body_calls = Arc::clone(&primary_body);
-        async move {
-            while let Ok((socket, _)) = primary_listener.accept().await {
-                let conn_idx = conns.fetch_add(1, Ordering::SeqCst);
-                let bodies = Arc::clone(&bodies);
-                let stat_calls = Arc::clone(&stat_calls);
-                let body_calls = Arc::clone(&body_calls);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    if w.write_all(b"200 Primary Ready\r\n").await.is_err() {
-                        return;
-                    }
-                    let _ = w.flush().await;
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let cmd = line.trim();
-                        if cmd.starts_with("QUIT") {
-                            let _ = w.write_all(b"205 Bye\r\n").await;
-                            break;
-                        } else if cmd.starts_with("AUTHINFO USER ") {
-                            let _ = w.write_all(b"381 Pass required\r\n").await;
-                            let _ = w.flush().await;
-                        } else if cmd.starts_with("AUTHINFO PASS ") {
-                            if conn_idx == 0 {
-                                let _ = w.write_all(b"502 Too many connections\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            }
-                            let _ = w.write_all(b"281 Auth ok\r\n").await;
-                            let _ = w.flush().await;
-                        } else if cmd.starts_with("GROUP ") {
-                            let _ = w.write_all(b"211 0 0 0 alt.binaries.test\r\n").await;
-                            let _ = w.flush().await;
-                        } else if let Some(mid) = cmd.strip_prefix("STAT ") {
-                            stat_calls.fetch_add(1, Ordering::SeqCst);
-                            let mid = mid.trim();
-                            let resp = if bodies.contains_key(mid) {
-                                format!("223 0 {mid}\r\n")
-                            } else {
-                                "430 Missing\r\n".to_string()
-                            };
-                            if w.write_all(resp.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            let _ = w.flush().await;
-                        } else if let Some(mid) = cmd.strip_prefix("BODY ") {
-                            body_calls.fetch_add(1, Ordering::SeqCst);
-                            let mid = mid.trim();
-                            if let Some(body) = bodies.get(mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(body));
-                                if w.write_all(&resp).await.is_err() {
-                                    break;
-                                }
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"430 Missing\r\n").await;
-                                let _ = w.flush().await;
-                            }
-                        }
-                    }
-                });
+    let primary_srv = MockNntpTestServer::builder(bodies.clone())
+        .on_command(|ctx| {
+            if ctx.conn_idx() == 0 && ctx.cmd_upper().starts_with("AUTHINFO PASS ") {
+                MockNntpHookOutcome::ReplyAndClose(b"502 Too many connections\r\n".to_vec())
+            } else {
+                MockNntpHookOutcome::Continue
             }
-        }
-    });
+        })
+        .spawn()
+        .await;
+    let backup_srv = MockNntpTestServer::spawn(bodies).await;
 
-    let (backup_port, backup_stat, backup_body, backup_srv) =
-        spawn_pipeline_mock_nntp(bodies, PreCheckStatMode::Ok223).await;
+    let mut primary_cfg = required_sim_server(&primary_srv, "req_primary", 2);
+    primary_cfg.username = "u".into();
+    primary_cfg.password = "p".into();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.pre_check = true;
-    cfg.servers = vec![
-        ServerConfig {
-            name: "req_primary".into(),
-            host: "127.0.0.1".into(),
-            port: primary_port,
-            username: "u".into(),
-            password: "p".into(),
-            priority: 0,
-            connections: 2,
-            required: true,
-            ..Default::default()
-        },
-        ServerConfig {
-            name: "backup_block".into(),
-            host: "127.0.0.1".into(),
-            port: backup_port,
-            priority: 1,
-            connections: 2,
-            required: false,
-            ..Default::default()
-        },
-    ];
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::builder()
+        .pre_check(true)
+        .add_server(primary_cfg)
+        .add_server(backup_srv.sim_server("backup_block", 1, 2))
+        .build();
     engine
         .pool
         .set_connection_limit_backoff_base(Duration::from_millis(100));
 
-    let add = engine
-        .add_nzb_bytes(
+    let nzo_id = engine
+        .add_nzb_simple(
             "req_p101.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("ReqPreCheck_Limit502".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            &nzb_xml,
+            "ReqPreCheck_Limit502",
+            PostProcessLevel::Download,
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
+        .await;
 
     // 1. First download_next_job(): required primary hits `502 Too many connections` during
     //    pre-check auth -> defers via timed auto-retry global pause (`Queued`, 0 backup requests).
@@ -1809,21 +933,21 @@ async fn pre_check_required_server_connection_limit_502_defers_and_recovers_with
         !engine.provider_auth_paused.load(Ordering::SeqCst),
         "502 connection limit must NOT trigger permanent manual auth pause"
     );
-    let job_mid = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    let job_mid = engine.job(&nzo_id);
     assert_eq!(job_mid.status, JobStatus::Queued);
     assert!(!job_mid.paused);
     assert!(
         !job_mid.pre_check_done,
         "deferred pre-check must not mark pre_check_done=true"
     );
-    assert_eq!(primary_body.load(Ordering::SeqCst), 0);
-    assert_eq!(backup_stat.load(Ordering::SeqCst), 0);
-    assert_eq!(backup_body.load(Ordering::SeqCst), 0);
+    assert_eq!(primary_srv.body_calls(), 0);
+    assert_eq!(backup_srv.stat_calls(), 0);
+    assert_eq!(backup_srv.body_calls(), 0);
 
     // While timed pause is active, download_next_job() must not touch backup either.
     assert!(!engine.download_next_job().await.unwrap());
-    assert_eq!(backup_stat.load(Ordering::SeqCst), 0);
-    assert_eq!(backup_body.load(Ordering::SeqCst), 0);
+    assert_eq!(backup_srv.stat_calls(), 0);
+    assert_eq!(backup_srv.body_calls(), 0);
 
     // 2. Sleep past timed auto-retry expiry, auto-resume, and complete download + postproc.
     tokio::time::sleep(Duration::from_millis(1150)).await;
@@ -1836,81 +960,61 @@ async fn pre_check_required_server_connection_limit_502_defers_and_recovers_with
     assert!(engine.download_next_job().await.unwrap());
     engine.postproc_next_job().await.unwrap();
 
-    let job_done = engine.store.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(
-        job_done.status,
-        JobStatus::Completed,
-        "job must complete cleanly after required backoff expires (fail={})",
-        job_done.fail_message
-    );
+    let job_done = engine.assert_completed(&nzo_id);
     assert!(job_done.pre_check_done);
     assert_eq!(
-        primary_body.load(Ordering::SeqCst),
+        primary_srv.body_calls(),
         3,
         "required primary must serve all 3 BODY requests"
     );
     assert!(
-        primary_stat.load(Ordering::SeqCst) >= 1,
+        primary_srv.stat_calls() >= 1,
         "required primary must pass pre-check STAT after recovery"
     );
     assert_eq!(
-        backup_stat.load(Ordering::SeqCst),
+        backup_srv.stat_calls(),
         0,
         "backup server must receive 0 STAT requests"
     );
     assert_eq!(
-        backup_body.load(Ordering::SeqCst),
+        backup_srv.body_calls(),
         0,
         "backup server must receive 0 BODY requests"
     );
-    let hist = engine.store.get_history_item(&nzo_id).unwrap().unwrap();
-    assert_eq!(hist.status, "Completed");
+    let hist = engine.assert_history_completed(&nzo_id);
     assert_eq!(
         std::fs::read(PathBuf::from(&hist.path).join(fname)).unwrap(),
         payload
     );
-
-    primary_srv.abort();
-    backup_srv.abort();
 }
 
 #[tokio::test]
 async fn propagation_delay_cache_invalidation_epoch_restore_and_error_fallback() {
     let now = Timestamp::now().as_second();
     let (two_hours_ago, two_mins_ago) = (now - 2 * 3600, now - 120);
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-         \x20 <file poster=\"t\" date=\"{two_hours_ago}\" subject=\"pc [1/2] - &quot;old.bin&quot; yEnc (1/1)\">\n\
-         \x20   <groups><group>alt.binaries.test</group></groups>\n\
-         \x20   <segments><segment bytes=\"32\" number=\"1\">pc_f1@engine.test</segment></segments>\n\
-         \x20 </file>\n\
-         \x20 <file poster=\"t\" date=\"{two_mins_ago}\" subject=\"pc [2/2] - &quot;new.bin&quot; yEnc (1/1)\">\n\
-         \x20   <groups><group>alt.binaries.test</group></groups>\n\
-         \x20   <segments><segment bytes=\"32\" number=\"1\">pc_f2@engine.test</segment></segments>\n\
-         \x20 </file>\n\
-         </nzb>"
+    let (nzb_xml, _) = build_dated_two_file_nzb(
+        "pc",
+        ("old.bin", two_hours_ago, &[b'a'; 32]),
+        ("new.bin", two_mins_ago, &[b'b'; 32]),
     );
 
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.propagation_delay_mins = 60;
-    let engine = NzbEngine::new(cfg).unwrap();
+    let engine = TestEngine::builder()
+        .configure(|cfg| cfg.propagation_delay_mins = 60)
+        .build();
     let nzo_id = engine
-        .add_nzb_bytes(
+        .add_nzb_simple(
             "prop_cache.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("PropCache".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            &nzb_xml,
+            "PropCache",
+            PostProcessLevel::Download,
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    let has_cached = || engine.propagation_post_date_cache.lock().contains_key(&nzo_id);
+        .await;
+    let has_cached = || {
+        engine
+            .propagation_post_date_cache
+            .lock()
+            .contains_key(&nzo_id)
+    };
     let epoch = || engine.propagation_post_date_epoch.load(Ordering::Acquire);
     let pick_id = || {
         engine
@@ -1918,7 +1022,7 @@ async fn propagation_delay_cache_invalidation_epoch_restore_and_error_fallback()
             .unwrap()
             .map(|j| j.nzo_id)
     };
-    let backup_path = tmp.path().join("before_delete.db");
+    let backup_path = engine.root_dir().join("before_delete.db");
     engine.backup_state_db(&backup_path).unwrap();
 
     // 1. Newest file (2m ago) defers the job and populates propagation_post_date_cache.
@@ -1944,7 +1048,10 @@ async fn propagation_delay_cache_invalidation_epoch_restore_and_error_fallback()
 
     // 4. Epoch prevents concurrent stale backfill when delete_job_file races after get_job_files.
     engine.propagation_post_date_cache.lock().clear();
-    let (eng_hook, fired) = (Arc::clone(&engine), Arc::new(AtomicBool::new(false)));
+    let (eng_hook, fired) = (
+        Arc::<NzbEngine>::clone(&engine),
+        Arc::new(AtomicBool::new(false)),
+    );
     let fired_hook = Arc::clone(&fired);
     *engine.propagation_post_date_post_query_hook.lock() = Some(Arc::new(move |id: &str| {
         if !fired_hook.swap(true, Ordering::AcqRel) {

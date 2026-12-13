@@ -1,14 +1,45 @@
 use super::*;
+use nzbrush_core::archive::{create_7z_volumes, create_rar4_volumes_real};
+use nzbrush_core::config::EncryptedArchivePolicy;
+use nzbrush_core::par2::create_par2_set;
+
+fn read_named_files(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
+    paths
+        .iter()
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_string(),
+                std::fs::read(p).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn build_named_files_nzb(
+    tag: &str,
+    entries: &[(String, Vec<u8>)],
+) -> (String, HashMap<String, Vec<u8>>) {
+    let mut builder = NzbFixtureBuilder::new(tag);
+    for (name, raw) in entries {
+        builder = builder.file(name, raw, raw.len().max(1));
+    }
+    builder.build().into_xml_and_bodies()
+}
+
+fn engine_for_7z(
+    data_dir: impl Into<PathBuf>,
+    srv: &MockNntpTestServer,
+    policy: EncryptedArchivePolicy,
+) -> TestEngine {
+    TestEngine::at(data_dir)
+        .default_pp(PostProcessLevel::Delete)
+        .server(srv, 2)
+        .configure(|c| c.pause_on_pwrar = policy)
+        .build()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on_shutdown() {
-    use nzbrush_core::archive::create_rar4_volumes_real;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src_vols");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -30,127 +61,46 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     )
     .unwrap();
 
-    // Build yEnc articles (1 segment per volume) and an NZB referencing all 3 volumes.
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut nzb = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
-    for (idx, (vname, vpath)) in vol_names.iter().zip(&vol_paths).enumerate() {
-        let vbytes = std::fs::read(vpath).unwrap();
-        let mid = format!("du-vol-{idx}@test.local");
-        let encoded = encode_yenc(
-            &vbytes,
-            vname,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                vbytes.len() as u64,
-                vbytes.len() as u64,
-                Some(crc32fast::hash(&vbytes)),
-            )),
+    let vol_raws: Vec<Vec<u8>> = vol_paths
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    let mut builder = NzbFixtureBuilder::new("du");
+    for (vname, vbytes) in vol_names.iter().zip(&vol_raws) {
+        builder = builder.add_file(
+            NzbFileSpec::new(vname, vbytes, vbytes.len().max(1))
+                .subject(format!("\"{vname}\" yEnc (1/1)")),
         );
-        bodies.insert(format!("<{mid}>"), encoded);
-        nzb.push_str(&format!(
-            "  <file poster=\"t@t\" date=\"1700000000\" subject=\"&quot;{vname}&quot; yEnc (1/1)\">\n\
-             \x20   <groups><group>alt.binaries.test</group></groups>\n\
-             \x20   <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             \x20 </file>\n",
-            vbytes.len()
-        ));
     }
-    nzb.push_str("</nzb>\n");
+    let (nzb, bodies, file_mids) = builder.build().into_parts();
+    let vol0_mid = file_mids[0][0].clone();
+    let vol1_mid = file_mids[1][0].clone();
 
     // Gate release of volume 2 so we deterministically pause AFTER volume 1 is unpacked by DU.
-    let gate_open = Arc::new(AtomicBool::new(false));
-    let vol1_served = Arc::new(AtomicUsize::new(0));
-    let bodies = Arc::new(bodies);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::clone(&bodies);
-    let srv_gate = Arc::clone(&gate_open);
-    let srv_v1 = Arc::clone(&vol1_served);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
-            let bmap = Arc::clone(&srv_bodies);
-            let gate = Arc::clone(&srv_gate);
-            let v1 = Arc::clone(&srv_v1);
-            tokio::spawn(async move {
-                let (r, mut w) = sock.into_split();
-                let mut reader = BufReader::new(r);
-                let _ = w.write_all(b"200 sim ready\r\n").await;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = reader.read_line(&mut line).await else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    let cmd = line.trim();
-                    if cmd.eq_ignore_ascii_case("QUIT") {
-                        let _ = w.write_all(b"205 bye\r\n").await;
-                        break;
-                    }
-                    if let Some(mid) = cmd
-                        .strip_prefix("BODY ")
-                        .or_else(|| cmd.strip_prefix("body "))
-                    {
-                        let mid = mid.trim();
-                        if mid == "<du-vol-1@test.local>" {
-                            while !gate.load(Ordering::Acquire) {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        }
-                        if let Some(raw) = bmap.get(mid) {
-                            let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                            resp.extend_from_slice(&dot_stuff_body(raw));
-                            let _ = w.write_all(&resp).await;
-                            let _ = w.flush().await;
-                            if mid == "<du-vol-0@test.local>" {
-                                v1.fetch_add(1, Ordering::Release);
-                            }
-                        } else {
-                            let _ = w.write_all(b"430 missing\r\n").await;
-                            let _ = w.flush().await;
-                        }
-                    }
-                }
-            });
-        }
-    });
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid(vol1_mid.clone())
+        .spawn()
+        .await;
 
-    let data_dir = tmp.path().join("data");
-    let mut cfg = Config::with_base_dir(&data_dir);
-    cfg.direct_unpack = true;
-    cfg.direct_write = true;
-    cfg.servers = vec![ServerConfig {
-        name: "du_sim".into(),
-        display_name: "du_sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 1,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-    cfg.articles_per_request = 1;
+    let eng = TestEngine::at(tmp.path().join("data"))
+        .direct_unpack(true)
+        .direct_write(true)
+        .server(&srv, 1)
+        .configure(|c| c.articles_per_request = 1)
+        .build();
 
-    let eng = NzbEngine::new(cfg).unwrap();
-    let add = eng
-        .add_nzb_bytes("du_pause.nzb", nzb.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-    let job_rec = eng.store.get_job(&nzo_id).unwrap().unwrap();
-    let unpack_dir = job_rec.work_dir.join(format!("_UNPACK_{nzo_id}"));
+    let nzo_id = eng
+        .add_nzb("du_pause.nzb", &nzb, AddJobOptions::default())
+        .await;
+    let unpack_dir = eng.job(&nzo_id).work_dir.join(format!("_UNPACK_{nzo_id}"));
     let staged_movie = unpack_dir.join("movie.bin");
 
     let loops = eng.spawn_background_loops();
+
+    tokio::time::timeout(Duration::from_secs(10), srv.wait_until_served(&vol0_mid, 1))
+        .await
+        .expect("volume 1 must be served");
+    assert_eq!(srv.served_count_for(&vol0_mid), 1);
 
     // Wait until Direct Unpack has extracted volume 1 into `_UNPACK_<nzo_id>/movie.bin`.
     let wait_du = Instant::now() + Duration::from_secs(10);
@@ -173,7 +123,7 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     // Pause the job while volume 2 is gated; then release the gate so the single in-flight
     // volume 2 completes immediately while volume 3 is not fetched, settling into Paused.
     assert!(eng.pause_job(&nzo_id).unwrap());
-    gate_open.store(true, Ordering::Release);
+    srv.release_all();
     let wait_pause = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_pause {
         if let Ok(Some(j)) = eng.store.get_job(&nzo_id) {
@@ -243,20 +193,16 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     }
 
     // Second check: pausing and then gracefully shutting down MUST clean up `_UNPACK_`!
-    gate_open.store(false, Ordering::Release);
-    let add2 = eng
-        .add_nzb_bytes(
-            "du_pause_shut.nzb",
-            nzb.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap();
-    let nzo2 = add2.nzo_ids[0].clone();
-    let job2 = eng.store.get_job(&nzo2).unwrap().unwrap();
-    let unpack_dir2 = job2.work_dir.join(format!("_UNPACK_{nzo2}"));
+    srv.gate_mid(vol1_mid);
+    let nzo2 = eng
+        .add_nzb("du_pause_shut.nzb", &nzb, AddJobOptions::default())
+        .await;
+    let unpack_dir2 = eng.job(&nzo2).work_dir.join(format!("_UNPACK_{nzo2}"));
     let staged2 = unpack_dir2.join("movie.bin");
 
+    tokio::time::timeout(Duration::from_secs(10), srv.wait_until_served(&vol0_mid, 2))
+        .await
+        .expect("second job volume 1 must be served");
     let wait_du2 = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_du2 {
         if staged2.is_file() && std::fs::metadata(&staged2).map(|m| m.len()).unwrap_or(0) > 0 {
@@ -266,7 +212,7 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
     }
     assert!(staged2.is_file());
     assert!(eng.pause_job(&nzo2).unwrap());
-    gate_open.store(true, Ordering::Release);
+    srv.release_all();
     let wait_pause2 = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_pause2 {
         if eng.paused_direct_unpack_cache.lock().contains_key(&nzo2) {
@@ -289,28 +235,10 @@ async fn test_direct_unpack_preserves_progress_across_pause_resume_and_cleans_on
 
 #[tokio::test]
 async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
-    let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
-        let mut s = seed;
-        (0..len)
-            .map(|_| {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (s >> 33) as u8
-            })
-            .collect()
-    };
-    let payload_a = gen_bytes(0xCAFE_0001, 16_384);
-    let payload_b = gen_bytes(0xCAFE_0002, 8_192);
+    let payload_a = deterministic_payload(0xCAFE_0001, 16_384);
+    let payload_b = deterministic_payload(0xCAFE_0002, 8_192);
 
     let vols = create_7z_volumes(
         &[("movie.bin", &payload_a), ("subs.srt", &payload_b)],
@@ -323,118 +251,21 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
     .unwrap();
     assert!(vols.len() >= 4, "need >= 4 volumes, got {}", vols.len());
 
-    let build_nzb_and_bodies = |subset: &[PathBuf], tag: &str| {
-        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut files_xml = String::new();
-        for (idx, vp) in subset.iter().enumerate() {
-            let raw = std::fs::read(vp).unwrap();
-            let fname = vp.file_name().unwrap().to_str().unwrap();
-            let mid = format!("{tag}_v{idx}@7z.test");
-            let yenc = encode_yenc(
-                &raw,
-                fname,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    raw.len() as u64,
-                    raw.len() as u64,
-                    Some(crc32fast::hash(&raw)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            files_xml.push_str(&format!(
-                "  <file poster=\"t@7z.test\" date=\"1700000000\" subject=\"{tag} - &quot;{fname}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                raw.len()
-            ));
-        }
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-        );
-        (xml, bodies)
-    };
-
-    let (nzb_pp3, mut all_bodies) = build_nzb_and_bodies(&vols, "pp3");
-    let (nzb_pp2, b2) = build_nzb_and_bodies(&vols, "pp2");
-    let (nzb_trunc, b3) = build_nzb_and_bodies(&vols[..vols.len() - 1], "trunc");
+    let vol_entries = read_named_files(&vols);
+    let (nzb_pp3, mut all_bodies) = build_named_files_nzb("pp3", &vol_entries);
+    let (nzb_pp2, b2) = build_named_files_nzb("pp2", &vol_entries);
+    let (nzb_trunc, b3) = build_named_files_nzb("trunc", &vol_entries[..vol_entries.len() - 1]);
     all_bodies.extend(b2);
     all_bodies.extend(b3);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(all_bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("GROUP ") {
-                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                            if let Some(raw) = srv_bodies.get(&mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                            } else {
-                                let _ = w.write_all(b"430 no such article\r\n").await;
-                            }
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"500 unknown\r\n").await;
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-    let eng = NzbEngine::new(cfg).unwrap();
+    let srv = MockNntpTestServer::spawn(all_bodies).await;
+    let eng = engine_for_7z(tmp.path().join("data"), &srv, EncryptedArchivePolicy::Pause);
 
     // 1. PP=3 (Delete): publishes extracted files only; NO `.7z.001..N` volumes published.
     let id_pp3 = eng
-        .add_nzb_bytes(
+        .add_and_run_idle(
             "film_pp3.nzb",
-            nzb_pp3.as_bytes(),
+            &nzb_pp3,
             AddJobOptions {
                 name: Some("Film_PP3".into()),
                 password: Some("Correct7zSecret#99".into()),
@@ -442,14 +273,8 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    eng.run_until_idle().await.unwrap();
-    let j_pp3 = eng.get_job(&id_pp3).unwrap().unwrap();
-    assert_eq!(j_pp3.status, JobStatus::Completed);
-    let dir_pp3 = j_pp3.final_dir.unwrap();
+        .await;
+    let (_, dir_pp3) = eng.assert_published(&id_pp3);
     assert_eq!(std::fs::read(dir_pp3.join("movie.bin")).unwrap(), payload_a);
     assert_eq!(std::fs::read(dir_pp3.join("subs.srt")).unwrap(), payload_b);
     for vp in &vols {
@@ -463,9 +288,9 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
 
     // 2. PP=2 (Unpack): publishes extracted files AND keeps all `.7z.001..N` volumes.
     let id_pp2 = eng
-        .add_nzb_bytes(
+        .add_and_run_idle(
             "film_pp2.nzb",
-            nzb_pp2.as_bytes(),
+            &nzb_pp2,
             AddJobOptions {
                 name: Some("Film_PP2".into()),
                 password: Some("Correct7zSecret#99".into()),
@@ -473,14 +298,8 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    eng.run_until_idle().await.unwrap();
-    let j_pp2 = eng.get_job(&id_pp2).unwrap().unwrap();
-    assert_eq!(j_pp2.status, JobStatus::Completed);
-    let dir_pp2 = j_pp2.final_dir.unwrap();
+        .await;
+    let (_, dir_pp2) = eng.assert_published(&id_pp2);
     assert_eq!(std::fs::read(dir_pp2.join("movie.bin")).unwrap(), payload_a);
     assert_eq!(std::fs::read(dir_pp2.join("subs.srt")).unwrap(), payload_b);
     for vp in &vols {
@@ -495,9 +314,9 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
     // 3. Truncated tail (missing last volume) WITH password and pause_on_pwrar=Pause:
     //    must FAIL as truncated/corrupt, NEVER pause waiting for a password!
     let id_trunc = eng
-        .add_nzb_bytes(
+        .add_and_run_idle(
             "film_trunc.nzb",
-            nzb_trunc.as_bytes(),
+            &nzb_trunc,
             AddJobOptions {
                 name: Some("Film_Trunc".into()),
                 password: Some("Correct7zSecret#99".into()),
@@ -505,38 +324,17 @@ async fn sevenz_multivolume_pp2_pp3_and_error_classification() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    eng.run_until_idle().await.unwrap();
-    let j_trunc = eng.get_job(&id_trunc).unwrap().unwrap();
-    assert_eq!(
-        j_trunc.status,
-        JobStatus::Failed,
-        "truncated 7z tail must fail, not pause as WrongPassword (fail_message={:?})",
-        j_trunc.fail_message
-    );
+        .await;
+    let j_trunc = eng.assert_failed(&id_trunc);
     assert!(
         j_trunc.fail_message.contains("truncated") || j_trunc.fail_message.contains("incomplete"),
         "expected truncation reason, got {:?}",
         j_trunc.fail_message
     );
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     enum ResumeMode {
         WithCheckpoint,
         RetryInPlaceWithCheckpoint,
@@ -548,19 +346,8 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
     async fn run_case(mode: ResumeMode) {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src");
-        let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
-            let mut s = seed;
-            (0..len)
-                .map(|_| {
-                    s = s
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    (s >> 33) as u8
-                })
-                .collect()
-        };
-        let payload_a = gen_bytes(0xDEAD_0001, 16_384);
-        let payload_b = gen_bytes(0xDEAD_0002, 8_192);
+        let payload_a = deterministic_payload(0xDEAD_0001, 16_384);
+        let payload_b = deterministic_payload(0xDEAD_0002, 8_192);
 
         let real_pw = "RealArchivePass#2026";
         let wrong_pw = "WrongArchivePass#0000";
@@ -577,154 +364,27 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
 
         let par2_paths = create_par2_set(&vols, &src_dir, "release", 2048, &[(0, 2)]).unwrap();
 
-        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut files_xml = String::new();
-
-        // Include PAR2 index (and recovery volume) with canonical `.par2` names.
-        for (idx, p) in par2_paths.iter().enumerate() {
-            let raw = std::fs::read(p).unwrap();
-            let pname = p.file_name().unwrap().to_str().unwrap();
-            let mid = format!("par2_{idx}@resume7z.test");
-            let yenc = encode_yenc(
-                &raw,
-                pname,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    raw.len() as u64,
-                    raw.len() as u64,
-                    Some(crc32fast::hash(&raw)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            files_xml.push_str(&format!(
-                "  <file poster=\"t@resume7z.test\" date=\"1700000000\" subject=\"rel - &quot;{pname}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                raw.len()
-            ));
-        }
-
-        // Publish the 4 `.7z.001..004` volumes under OBFUSCATED names in the NZB so PAR2
-        // must rename them on disk during post-processing while SQLite `job_files` still holds
-        // the old obfuscated filenames!
+        // Include PAR2 files with canonical names, plus `.7z.001..N` volumes under obfuscated
+        // names so PAR2 renames them on disk during post-processing.
+        let mut entries = read_named_files(&par2_paths);
         for (idx, vp) in vols.iter().enumerate() {
-            let raw = std::fs::read(vp).unwrap();
-            let obf_name = format!("obf_{:04}.dat", idx + 1);
-            let mid = format!("data_{idx}@resume7z.test");
-            let yenc = encode_yenc(
-                &raw,
-                &obf_name,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    raw.len() as u64,
-                    raw.len() as u64,
-                    Some(crc32fast::hash(&raw)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            files_xml.push_str(&format!(
-                "  <file poster=\"t@resume7z.test\" date=\"1700000000\" subject=\"rel - &quot;{obf_name}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                raw.len()
+            entries.push((
+                format!("obf_{:04}.dat", idx + 1),
+                std::fs::read(vp).unwrap(),
             ));
         }
-
-        let nzb_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-        );
-
-        let body_requests = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let srv = tokio::spawn({
-            let srv_bodies = Arc::clone(&srv_bodies);
-            let body_requests = Arc::clone(&body_requests);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    let body_requests = Arc::clone(&body_requests);
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let mut br = BufReader::new(r);
-                        let _ = w.write_all(b"200 ready\r\n").await;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let trimmed = line.trim();
-                            let upper = trimmed.to_ascii_uppercase();
-                            if upper == "QUIT" {
-                                let _ = w.write_all(b"205 bye\r\n").await;
-                                break;
-                            } else if upper.starts_with("GROUP ") {
-                                let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                body_requests.fetch_add(1, Ordering::SeqCst);
-                                let mid =
-                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                                if let Some(raw) = srv_bodies.get(&mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(raw));
-                                    let _ = w.write_all(&resp).await;
-                                } else {
-                                    let _ = w.write_all(b"430 no such article\r\n").await;
-                                }
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"500 unknown\r\n").await;
-                            }
-                        }
-                    });
-                }
-            }
-        });
-
+        let (nzb_xml, bodies) = build_named_files_nzb("rel", &entries);
+        let srv = MockNntpTestServer::spawn(bodies).await;
         let data_dir = tmp.path().join("data");
-        let make_cfg = || {
-            let mut cfg = Config::with_base_dir(&data_dir);
-            cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-            cfg.default_pp = PostProcessLevel::Delete;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-            cfg
-        };
 
         // Phase 1: Download obfuscated volumes -> PAR2 renames to `release.7z.001..N` ->
         // unpack hits wrong password and pauses!
         let (nzo_id, work_dir) = {
-            let eng1 = NzbEngine::new(make_cfg()).unwrap();
-            let add = eng1
-                .add_nzb_bytes(
+            let eng1 = engine_for_7z(&data_dir, &srv, EncryptedArchivePolicy::Pause);
+            let nzo_id = eng1
+                .add_and_run_idle(
                     "obf_release.nzb",
-                    nzb_xml.as_bytes(),
+                    &nzb_xml,
                     AddJobOptions {
                         name: Some("ObfRelease".into()),
                         password: Some(wrong_pw.into()),
@@ -732,12 +392,9 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
                         ..Default::default()
                     },
                 )
-                .await
-                .unwrap();
-            let nzo_id = add.nzo_ids[0].clone();
-            eng1.run_until_idle().await.unwrap();
+                .await;
 
-            let paused = eng1.get_job(&nzo_id).unwrap().unwrap();
+            let paused = eng1.job(&nzo_id);
             assert_eq!(paused.status, JobStatus::Paused);
             assert!(
                 !paused.fail_message.contains(wrong_pw),
@@ -749,8 +406,6 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
                 "fail_message should record password source: {:?}",
                 paused.fail_message
             );
-            // Verify PAR2 renamed obfuscated files to canonical `.7z.001..N` on disk, synced
-            // `job_files` to the canonical names, and persisted a post-processing checkpoint.
             assert!(paused.work_dir.join("release.7z.001").is_file());
             assert!(!paused.work_dir.join("obf_0001.dat").exists());
             assert!(
@@ -775,8 +430,6 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
             match mode {
                 ResumeMode::WithCheckpoint | ResumeMode::RetryInPlaceWithCheckpoint => {}
                 ResumeMode::LegacyWithoutCheckpoint => {
-                    // Simulate a job paused BEFORE this upgrade (no postproc checkpoint row,
-                    // and `job_files` still holding the original obfuscated filenames).
                     eng1.store.clear_postproc_checkpoint(&nzo_id).unwrap();
                     for idx in 0..vols.len() {
                         let canon = format!("release.7z.{:03}", idx + 1);
@@ -790,13 +443,9 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
                         .is_none());
                 }
                 ResumeMode::MissingLocalVolumeFallback => {
-                    // Delete one local `.7z` volume while `job_files` has canonical names:
-                    // fallback should re-fetch ONLY that 1 missing volume.
                     std::fs::remove_file(paused.work_dir.join("release.7z.002")).unwrap();
                 }
                 ResumeMode::LegacyMissingLocalVolumeFallback => {
-                    // Simulate a pre-upgrade paused job whose DB still has obfuscated names AND
-                    // one local canonical volume was deleted before resume.
                     eng1.store.clear_postproc_checkpoint(&nzo_id).unwrap();
                     for idx in 0..vols.len() {
                         let canon = format!("release.7z.{:03}", idx + 1);
@@ -809,28 +458,24 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
             (nzo_id, paused.work_dir)
         };
 
-        let fetches_before_restart = body_requests.load(Ordering::SeqCst);
+        let fetches_before_restart = srv.body_calls();
         assert!(fetches_before_restart > 0);
 
         // Phase 2: Fresh engine instance (service restart) -> supply correct password & resume!
-        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let eng2 = engine_for_7z(&data_dir, &srv, EncryptedArchivePolicy::Pause);
         let _ = eng2.queue_repair();
         match mode {
-            ResumeMode::RetryInPlaceWithCheckpoint => {
-                match eng2
-                    .retry_job_async(&nzo_id, None, Some(real_pw.into()))
-                    .await
-                    .unwrap()
-                {
-                    RetryOutcome::Started(retry_id) => {
-                        assert_eq!(
-                            retry_id, nzo_id,
-                            "in-place retry of paused job must keep the same nzo_id"
-                        );
-                    }
-                    other => panic!("expected RetryOutcome::Started, got {other:?}"),
-                }
-            }
+            ResumeMode::RetryInPlaceWithCheckpoint => match eng2
+                .retry_job_async(&nzo_id, None, Some(real_pw.into()))
+                .await
+                .unwrap()
+            {
+                RetryOutcome::Started(retry_id) => assert_eq!(
+                    retry_id, nzo_id,
+                    "in-place retry of paused job must keep the same nzo_id"
+                ),
+                other => panic!("expected RetryOutcome::Started, got {other:?}"),
+            },
             ResumeMode::WithCheckpoint | ResumeMode::LegacyMissingLocalVolumeFallback => {
                 eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
                     .unwrap();
@@ -843,40 +488,27 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
             }
         }
 
-        let after_resume = eng2.get_job(&nzo_id).unwrap().unwrap();
+        let after_resume = eng2.job(&nzo_id);
         match mode {
             ResumeMode::WithCheckpoint
             | ResumeMode::RetryInPlaceWithCheckpoint
-            | ResumeMode::LegacyWithoutCheckpoint => {
-                assert_eq!(
-                    after_resume.status,
-                    JobStatus::Verifying,
-                    "intact postproc job must resume directly to Verifying"
-                );
-            }
+            | ResumeMode::LegacyWithoutCheckpoint => assert_eq!(
+                after_resume.status,
+                JobStatus::Verifying,
+                "intact postproc job must resume directly to Verifying"
+            ),
             ResumeMode::MissingLocalVolumeFallback
-            | ResumeMode::LegacyMissingLocalVolumeFallback => {
-                assert_eq!(
-                    after_resume.status,
-                    JobStatus::Queued,
-                    "missing local volume must fall back to Queued download recovery"
-                );
-            }
+            | ResumeMode::LegacyMissingLocalVolumeFallback => assert_eq!(
+                after_resume.status,
+                JobStatus::Queued,
+                "missing local volume must fall back to Queued download recovery"
+            ),
         }
 
         eng2.run_until_idle().await.unwrap();
 
-        let done = eng2.get_job(&nzo_id).unwrap().unwrap();
+        let (done, final_dir) = eng2.assert_published(&nzo_id);
         assert_eq!(done.nzo_id, nzo_id, "job ID must stay unchanged on resume");
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "unexpected job status {:?}, fail_message={:?}, stage_log={:?}",
-            done.status,
-            done.fail_message,
-            done.stage_log
-        );
-        assert!(done.published);
         assert!(
             eng2.store
                 .get_postproc_checkpoint(&nzo_id)
@@ -885,28 +517,23 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
             "postproc checkpoint must be cleared once job completes"
         );
 
-        let fetches_after_resume = body_requests.load(Ordering::SeqCst);
+        let fetches_after_resume = srv.body_calls();
         match mode {
             ResumeMode::WithCheckpoint
             | ResumeMode::RetryInPlaceWithCheckpoint
-            | ResumeMode::LegacyWithoutCheckpoint => {
-                assert_eq!(
-                    fetches_after_resume, fetches_before_restart,
-                    "in-place postproc resume must issue ZERO NNTP data requests"
-                );
-            }
+            | ResumeMode::LegacyWithoutCheckpoint => assert_eq!(
+                fetches_after_resume, fetches_before_restart,
+                "in-place postproc resume must issue ZERO NNTP data requests"
+            ),
             ResumeMode::MissingLocalVolumeFallback
-            | ResumeMode::LegacyMissingLocalVolumeFallback => {
-                assert_eq!(
-                    fetches_after_resume,
-                    fetches_before_restart + 1,
-                    "synced/reconciled job_files must re-fetch ONLY the 1 missing local volume"
-                );
-            }
+            | ResumeMode::LegacyMissingLocalVolumeFallback => assert_eq!(
+                fetches_after_resume,
+                fetches_before_restart + 1,
+                "synced/reconciled job_files must re-fetch ONLY the 1 missing local volume"
+            ),
         }
 
         // Published exactly once, with exact payloads and no leftover `.7z.001..N` volumes.
-        let final_dir = done.final_dir.unwrap();
         assert_eq!(
             std::fs::read(final_dir.join("video.mkv")).unwrap(),
             payload_a
@@ -916,10 +543,9 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
             payload_b
         );
         for vp in &vols {
-            let name = vp.file_name().unwrap();
-            assert!(!final_dir.join(name).exists());
+            assert!(!final_dir.join(vp.file_name().unwrap()).exists());
         }
-        let complete_entries: Vec<PathBuf> = std::fs::read_dir(data_dir.join("complete"))
+        let complete_entries: Vec<PathBuf> = std::fs::read_dir(eng2.complete_dir())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
@@ -945,24 +571,9 @@ async fn par2_rename_unpack_pause_restart_resumes_in_place_without_nntp() {
 
 #[tokio::test]
 async fn sevenz_recursive_nested_multivolume_unpack() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::PostProcessLevel;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let inner_dir = tmp.path().join("inner_src");
-    let mut seed: u64 = 0xCAFE_1234_5678_9ABC;
-    let inner_payload: Vec<u8> = (0..18_000)
-        .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) as u8
-        })
-        .collect();
+    let inner_payload = deterministic_payload(0xCAFE_1234_5678_9ABC, 18_000);
     let pw = "Nested7zPass#2026";
     let inner_vols = create_7z_volumes(
         &[("nested_movie.mkv", &inner_payload)],
@@ -975,15 +586,7 @@ async fn sevenz_recursive_nested_multivolume_unpack() {
     .unwrap();
     assert!(inner_vols.len() >= 4);
 
-    let inner_entries_owned: Vec<(String, Vec<u8>)> = inner_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_str().unwrap().to_string(),
-                std::fs::read(p).unwrap(),
-            )
-        })
-        .collect();
+    let inner_entries_owned = read_named_files(&inner_vols);
     let inner_entries: Vec<(&str, &[u8])> = inner_entries_owned
         .iter()
         .map(|(n, b)| (n.as_str(), b.as_slice()))
@@ -994,104 +597,21 @@ async fn sevenz_recursive_nested_multivolume_unpack() {
     let outer_vols =
         create_7z_volumes(&inner_entries, &outer_dir, "outer", 0, None, false).unwrap();
     let outer_raw = std::fs::read(&outer_vols[0]).unwrap();
-    let mid = "outer_0@nested7z.test";
-    let yenc = encode_yenc(
-        &outer_raw,
-        "outer.7z",
-        128,
-        Some((
-            1,
-            1,
-            1,
-            outer_raw.len() as u64,
-            outer_raw.len() as u64,
-            Some(crc32fast::hash(&outer_raw)),
-        )),
-    );
-    let mut bodies = HashMap::new();
-    bodies.insert(format!("<{mid}>"), yenc);
+    let (nzb_xml, bodies) = NzbFixtureBuilder::new("nested")
+        .file("outer.7z", &outer_raw, outer_raw.len().max(1))
+        .build()
+        .into_xml_and_bodies();
 
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
-           <file poster=\"t@nested7z.test\" date=\"1700000000\" subject=\"nested - &quot;outer.7z&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-           </file>\n\
-         </nzb>",
-        outer_raw.len()
-    );
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let eng = TestEngine::at(tmp.path().join("data"))
+        .server(&srv, 2)
+        .configure(|c| c.recursive_unpack = true)
+        .build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("GROUP ") {
-                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                            if let Some(raw) = srv_bodies.get(&mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                            } else {
-                                let _ = w.write_all(b"430 no such article\r\n").await;
-                            }
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"500 unknown\r\n").await;
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    let data_dir = tmp.path().join("data");
-    let mut cfg = Config::with_base_dir(&data_dir);
-    cfg.recursive_unpack = true;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-
-    let eng = NzbEngine::new(cfg).unwrap();
-    let add = eng
-        .add_nzb_bytes(
+    let nzo_id = eng
+        .add_and_run_idle(
             "nested_7z.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 name: Some("Nested7z".into()),
                 password: Some(pw.into()),
@@ -1099,18 +619,8 @@ async fn sevenz_recursive_nested_multivolume_unpack() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    eng.run_until_idle().await.unwrap();
-
-    let done = eng.get_job(&add.nzo_ids[0]).unwrap().unwrap();
-    assert_eq!(
-        done.status,
-        JobStatus::Completed,
-        "fail_message={:?}",
-        done.fail_message
-    );
-    let final_dir = done.final_dir.unwrap();
+        .await;
+    let (_, final_dir) = eng.assert_published(&nzo_id);
     assert_eq!(
         std::fs::read(final_dir.join("nested_movie.mkv")).unwrap(),
         inner_payload
@@ -1122,18 +632,14 @@ async fn sevenz_recursive_nested_multivolume_unpack() {
             "nested 7z source volume {name} must be deleted after recursive unpack"
         );
     }
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_password_fallback_to_nzb_meta_when_filename_password_is_wrong() {
-    use nzbrush_core::config::EncryptedArchivePolicy;
-
     let tmp = tempfile::tempdir().unwrap();
-    let payload = test_deterministic_payload(0x7001_0001, 10_240);
+    let payload = deterministic_payload(0x7001_0001, 10_240);
     let real_pw = "RealMetaPass#7";
-    let (_, nzb_xml, port, srv) = spawn_7z_password_fixture(
+    let (_, nzb_xml, srv) = spawn_7z_password_fixture(
         &tmp.path().join("src"),
         "metafb",
         &[("movie.mkv", &payload)],
@@ -1144,56 +650,34 @@ async fn test_password_fallback_to_nzb_meta_when_filename_password_is_wrong() {
     )
     .await;
 
-    let cfg = make_7z_test_config(
-        &tmp.path().join("data"),
-        port,
-        EncryptedArchivePolicy::Pause,
-    );
-    let eng = NzbEngine::new(cfg).unwrap();
-    let add = eng
-        .add_nzb_bytes(
+    let eng = engine_for_7z(tmp.path().join("data"), &srv, EncryptedArchivePolicy::Pause);
+    let nzo_id = eng
+        .add_nzb(
             "Release{{WrongFilenamePass}}.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-    let initial = eng.get_job(&nzo_id).unwrap().unwrap();
+        .await;
     assert_eq!(
-        initial.password.as_deref(),
+        eng.job(&nzo_id).password.as_deref(),
         Some("WrongFilenamePass"),
         "higher-precedence filename password should populate job.password initially"
     );
 
     eng.run_until_idle().await.unwrap();
-
-    let done = eng.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(
-        done.status,
-        JobStatus::Completed,
-        "fail_message={:?}, stage_log={:?}",
-        done.fail_message,
-        done.stage_log
-    );
-    assert!(done.published);
-    let final_dir = done.final_dir.unwrap();
+    let (_, final_dir) = eng.assert_published(&nzo_id);
     assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
-    use nzbrush_core::config::EncryptedArchivePolicy;
-
     let tmp = tempfile::tempdir().unwrap();
-    let payload = test_deterministic_payload(0x7002_0002, 10_240);
+    let payload = deterministic_payload(0x7002_0002, 10_240);
     let header_pw = "HeaderSurvivesRestart#9";
-    let (_, nzb_xml, port, srv) = spawn_7z_password_fixture(
+    let (_, nzb_xml, srv) = spawn_7z_password_fixture(
         &tmp.path().join("src"),
         "hdrpw",
         &[("movie.mkv", &payload)],
@@ -1206,16 +690,11 @@ async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
 
     let data_dir = tmp.path().join("data");
     let nzo_id = {
-        let eng1 = NzbEngine::new(make_7z_test_config(
-            &data_dir,
-            port,
-            EncryptedArchivePolicy::Pause,
-        ))
-        .unwrap();
-        let add = eng1
-            .add_nzb_bytes(
+        let eng1 = engine_for_7z(&data_dir, &srv, EncryptedArchivePolicy::Pause);
+        let nzo_id = eng1
+            .add_nzb(
                 "Release{{WrongFilenamePass}}.nzb",
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     indexer_header_pw: Some(header_pw.into()),
                     priority: Some(Priority::Paused),
@@ -1223,10 +702,8 @@ async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-        let initial = eng1.get_job(&nzo_id).unwrap().unwrap();
+            .await;
+        let initial = eng1.job(&nzo_id);
         assert_eq!(initial.status, JobStatus::Paused);
         assert_eq!(initial.password.as_deref(), Some("WrongFilenamePass"));
         assert_eq!(
@@ -1240,12 +717,7 @@ async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
     };
 
     // Brand-new engine instance backed by the same StateStore (empty in-memory HashMap).
-    let eng2 = NzbEngine::new(make_7z_test_config(
-        &data_dir,
-        port,
-        EncryptedArchivePolicy::Pause,
-    ))
-    .unwrap();
+    let eng2 = engine_for_7z(&data_dir, &srv, EncryptedArchivePolicy::Pause);
     let _ = eng2.queue_repair();
     assert!(
         eng2.indexer_passwords.lock().is_empty(),
@@ -1255,134 +727,71 @@ async fn test_indexer_header_password_persists_across_restart_and_falls_back() {
     assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
     eng2.run_until_idle().await.unwrap();
 
-    let done = eng2.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(
-        done.status,
-        JobStatus::Completed,
-        "fail_message={:?}, stage_log={:?}",
-        done.fail_message,
-        done.stage_log
-    );
-    assert!(done.published);
-    let final_dir = done.final_dir.unwrap();
+    let (_, final_dir) = eng2.assert_published(&nzo_id);
     assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn test_whitespace_padded_password_extracts_end_to_end() {
-    use nzbrush_core::config::EncryptedArchivePolicy;
-
     let tmp = tempfile::tempdir().unwrap();
     let padded_pw = " pad secret ";
 
-    // 1. Whitespace-padded password delivered via NZB `<meta type="password">`.
-    let payload_meta = test_deterministic_payload(0x7003_0001, 10_240);
-    let (_, nzb_meta, port_meta, srv_meta) = spawn_7z_password_fixture(
-        &tmp.path().join("src_meta"),
-        "padmeta",
-        &[("movie.mkv", &payload_meta)],
-        4096,
-        Some(padded_pw),
-        true,
-        Some(padded_pw),
-    )
-    .await;
-    let eng_meta = NzbEngine::new(make_7z_test_config(
-        &tmp.path().join("data_meta"),
-        port_meta,
-        EncryptedArchivePolicy::Pause,
-    ))
-    .unwrap();
-    let nzo_meta = eng_meta
-        .add_nzb_bytes(
+    for (seed, stem, nzb_name, meta_pw, manual_pw) in [
+        (
+            0x7003_0001,
+            "padmeta",
             "PaddedMeta.nzb",
-            nzb_meta.as_bytes(),
-            AddJobOptions {
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    eng_meta.run_until_idle().await.unwrap();
-    let done_meta = eng_meta.get_job(&nzo_meta).unwrap().unwrap();
-    assert_eq!(
-        done_meta.status,
-        JobStatus::Completed,
-        "meta padded pw failed: fail_message={:?}, stage_log={:?}",
-        done_meta.fail_message,
-        done_meta.stage_log
-    );
-    assert!(done_meta.published);
-    assert_eq!(
-        std::fs::read(done_meta.final_dir.unwrap().join("movie.mkv")).unwrap(),
-        payload_meta
-    );
-    srv_meta.abort();
-
-    // 2. Whitespace-padded password delivered via manual `AddJobOptions.password`.
-    let payload_manual = test_deterministic_payload(0x7003_0002, 10_240);
-    let (_, nzb_manual, port_manual, srv_manual) = spawn_7z_password_fixture(
-        &tmp.path().join("src_manual"),
-        "padmanual",
-        &[("movie.mkv", &payload_manual)],
-        4096,
-        Some(padded_pw),
-        true,
-        None,
-    )
-    .await;
-    let eng_manual = NzbEngine::new(make_7z_test_config(
-        &tmp.path().join("data_manual"),
-        port_manual,
-        EncryptedArchivePolicy::Pause,
-    ))
-    .unwrap();
-    let nzo_manual = eng_manual
-        .add_nzb_bytes(
+            Some(padded_pw),
+            None,
+        ),
+        (
+            0x7003_0002,
+            "padmanual",
             "PaddedManual.nzb",
-            nzb_manual.as_bytes(),
-            AddJobOptions {
-                password: Some(padded_pw.into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            None,
+            Some(padded_pw),
+        ),
+    ] {
+        let payload = deterministic_payload(seed, 10_240);
+        let (_, nzb_xml, srv) = spawn_7z_password_fixture(
+            &tmp.path().join(format!("src_{stem}")),
+            stem,
+            &[("movie.mkv", &payload)],
+            4096,
+            Some(padded_pw),
+            true,
+            meta_pw,
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    eng_manual.run_until_idle().await.unwrap();
-    let done_manual = eng_manual.get_job(&nzo_manual).unwrap().unwrap();
-    assert_eq!(
-        done_manual.status,
-        JobStatus::Completed,
-        "manual padded pw failed: fail_message={:?}, stage_log={:?}",
-        done_manual.fail_message,
-        done_manual.stage_log
-    );
-    assert!(done_manual.published);
-    assert_eq!(
-        std::fs::read(done_manual.final_dir.unwrap().join("movie.mkv")).unwrap(),
-        payload_manual
-    );
-    srv_manual.abort();
+        .await;
+        let eng = engine_for_7z(
+            tmp.path().join(format!("data_{stem}")),
+            &srv,
+            EncryptedArchivePolicy::Pause,
+        );
+        let nzo_id = eng
+            .add_and_run_idle(
+                nzb_name,
+                &nzb_xml,
+                AddJobOptions {
+                    password: manual_pw.map(str::to_string),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let (_, final_dir) = eng.assert_published(&nzo_id);
+        assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
+    }
 }
 
 #[tokio::test]
 async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives() {
-    use nzbrush_core::config::EncryptedArchivePolicy;
-
     let real_pw = "DeleteSafeReal#42";
     let wrong_pw = "DeleteSafeWrong#00";
 
     for encrypt_header in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let payload = test_deterministic_payload(
+        let payload = deterministic_payload(
             if encrypt_header {
                 0x7004_0002
             } else {
@@ -1395,7 +804,7 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
         } else {
             "delsafe_plain_hdr"
         };
-        let (vols, nzb_xml, port, srv) = spawn_7z_password_fixture(
+        let (vols, nzb_xml, srv) = spawn_7z_password_fixture(
             &tmp.path().join("src"),
             stem,
             &[("movie.mkv", &payload)],
@@ -1417,37 +826,30 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
 
         // 1. Delete mode + Ignore policy + keep_broken_archives=true with wrong password:
         //    must FAIL without publishing anything or deleting source `.7z.*` archives.
-        let data_ignore = tmp.path().join("data_ignore");
-        let mut cfg_ignore =
-            make_7z_test_config(&data_ignore, port, EncryptedArchivePolicy::Ignore);
-        cfg_ignore.keep_broken_archives = true;
-        let complete_ignore = cfg_ignore.complete_dir.clone();
-        let eng_ignore = NzbEngine::new(cfg_ignore).unwrap();
+        let eng_ignore = TestEngine::at(tmp.path().join("data_ignore"))
+            .default_pp(PostProcessLevel::Delete)
+            .server(&srv, 2)
+            .configure(|c| {
+                c.pause_on_pwrar = EncryptedArchivePolicy::Ignore;
+                c.keep_broken_archives = true;
+            })
+            .build();
         let id_ignore = eng_ignore
-            .add_nzb_bytes(
+            .add_and_run_idle(
                 &format!("{stem}_ignore.nzb"),
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     password: Some(wrong_pw.into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        eng_ignore.run_until_idle().await.unwrap();
-        let failed = eng_ignore.get_job(&id_ignore).unwrap().unwrap();
-        assert_eq!(
-            failed.status,
-            JobStatus::Failed,
-            "encrypt_header={encrypt_header}: wrong password must fail under Ignore policy"
-        );
+            .await;
+        let failed = eng_ignore.assert_failed(&id_ignore);
         assert!(!failed.published);
         assert!(failed.final_dir.is_none());
         assert!(
-            std::fs::read_dir(&complete_ignore)
+            std::fs::read_dir(eng_ignore.complete_dir())
                 .unwrap()
                 .next()
                 .is_none(),
@@ -1472,26 +874,23 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
 
         // 2. Delete mode + Pause policy with wrong password:
         //    must PAUSE with all source volumes intact, then recover cleanly once given real_pw.
-        let data_pause = tmp.path().join("data_pause");
-        let cfg_pause = make_7z_test_config(&data_pause, port, EncryptedArchivePolicy::Pause);
-        let complete_pause = cfg_pause.complete_dir.clone();
-        let eng_pause = NzbEngine::new(cfg_pause).unwrap();
+        let eng_pause = engine_for_7z(
+            tmp.path().join("data_pause"),
+            &srv,
+            EncryptedArchivePolicy::Pause,
+        );
         let id_pause = eng_pause
-            .add_nzb_bytes(
+            .add_and_run_idle(
                 &format!("{stem}_pause.nzb"),
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     password: Some(wrong_pw.into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        eng_pause.run_until_idle().await.unwrap();
-        let paused = eng_pause.get_job(&id_pause).unwrap().unwrap();
+            .await;
+        let paused = eng_pause.job(&id_pause);
         assert_eq!(
             paused.status,
             JobStatus::Paused,
@@ -1500,7 +899,10 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
         assert!(!paused.published);
         assert!(paused.final_dir.is_none());
         assert!(
-            std::fs::read_dir(&complete_pause).unwrap().next().is_none(),
+            std::fs::read_dir(eng_pause.complete_dir())
+                .unwrap()
+                .next()
+                .is_none(),
             "complete_dir must stay empty while paused on wrong password"
         );
         for (name, bytes) in &orig_vols {
@@ -1518,15 +920,7 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
             .unwrap();
         assert!(eng_pause.resume_job_async(&id_pause).await.unwrap());
         eng_pause.run_until_idle().await.unwrap();
-        let done = eng_pause.get_job(&id_pause).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "encrypt_header={encrypt_header}: resume with real_pw failed: fail_message={:?}",
-            done.fail_message
-        );
-        assert!(done.published);
-        let final_dir = done.final_dir.unwrap();
+        let (_, final_dir) = eng_pause.assert_published(&id_pause);
         assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
         for (name, _) in &orig_vols {
             assert!(
@@ -1535,7 +929,5 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
                 name.to_string_lossy()
             );
         }
-
-        srv.abort();
     }
 }

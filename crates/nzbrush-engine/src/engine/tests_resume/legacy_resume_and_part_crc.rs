@@ -1,31 +1,47 @@
 use super::*;
+use nzbrush_core::archive::create_7z_volumes;
+use nzbrush_core::config::EncryptedArchivePolicy;
+use nzbrush_core::par2::{compute_file_prefix_16k_md5, create_par2_set};
+use nzbrush_core::state::{PostProcCheckpoint, PostProcCheckpointFile};
+use nzbrush_core::yenc::encode_yenc;
+
+fn read_named_files(paths: &[PathBuf]) -> Vec<(String, Vec<u8>)> {
+    paths
+        .iter()
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_string(),
+                std::fs::read(p).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn build_named_files_nzb(
+    tag: &str,
+    entries: &[(String, Vec<u8>)],
+) -> (String, HashMap<String, Vec<u8>>) {
+    let mut builder = NzbFixtureBuilder::new(tag);
+    for (name, raw) in entries {
+        builder = builder.file(name, raw, raw.len().max(1));
+    }
+    builder.build().into_xml_and_bodies()
+}
+
+fn open_paused_pw_engine(data_dir: &Path, srv: &MockNntpTestServer) -> TestEngine {
+    TestEngine::at(data_dir)
+        .default_pp(PostProcessLevel::Delete)
+        .server(srv, 2)
+        .configure(|c| c.pause_on_pwrar = EncryptedArchivePolicy::Pause)
+        .build()
+}
 
 #[tokio::test]
 async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
-    let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
-        let mut s = seed;
-        (0..len)
-            .map(|_| {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (s >> 33) as u8
-            })
-            .collect()
-    };
-    let payload_a = gen_bytes(0xBEEF_0001, 16_384);
-    let payload_b = gen_bytes(0xBEEF_0002, 8_192);
+    let payload_a = deterministic_payload(0xBEEF_0001, 16_384);
+    let payload_b = deterministic_payload(0xBEEF_0002, 8_192);
 
     let real_pw = "RealExtrasPass#2026";
     let wrong_pw = "WrongExtrasPass#0000";
@@ -67,173 +83,29 @@ async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
     extras_bytes.resize(base_par2_len.max(extras_bytes.len()), b'X');
     assert_eq!(extras_bytes.len(), base_par2_len);
 
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut files_xml = String::new();
-
-    for (idx, p) in par2_paths.iter().chain(meta_par2_paths.iter()).enumerate() {
-        let raw = std::fs::read(p).unwrap();
-        let pname = p.file_name().unwrap().to_str().unwrap();
-        let mid = format!("par2_{idx}@extras7z.test");
-        let yenc = encode_yenc(
-            &raw,
-            pname,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                raw.len() as u64,
-                raw.len() as u64,
-                Some(crc32fast::hash(&raw)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        files_xml.push_str(&format!(
-            "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;{pname}&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             </file>\n",
-            raw.len()
-        ));
-    }
-
+    let mut entries = read_named_files(&par2_paths);
+    entries.extend(read_named_files(&meta_par2_paths));
     // Publish the 7z volumes under obfuscated names so PAR2 renames them on disk.
     for (idx, vp) in vols.iter().enumerate() {
-        let raw = std::fs::read(vp).unwrap();
-        let obf_name = format!("obf_{:04}.dat", idx + 1);
-        let mid = format!("data_{idx}@extras7z.test");
-        let yenc = encode_yenc(
-            &raw,
-            &obf_name,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                raw.len() as u64,
-                raw.len() as u64,
-                Some(crc32fast::hash(&raw)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        files_xml.push_str(&format!(
-            "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;{obf_name}&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             </file>\n",
-            raw.len()
+        entries.push((
+            format!("obf_{:04}.dat", idx + 1),
+            std::fs::read(vp).unwrap(),
         ));
     }
-
     // Unprotected companion file `extras.txt` (not covered by any PAR2 set).
-    let extras_mid = "extras_0@extras7z.test";
-    let extras_yenc = encode_yenc(
-        &extras_bytes,
-        "extras.txt",
-        128,
-        Some((
-            1,
-            1,
-            1,
-            extras_bytes.len() as u64,
-            extras_bytes.len() as u64,
-            Some(crc32fast::hash(&extras_bytes)),
-        )),
-    );
-    bodies.insert(format!("<{extras_mid}>"), extras_yenc);
-    files_xml.push_str(&format!(
-        "  <file poster=\"t@extras7z.test\" date=\"1700000000\" subject=\"rel - &quot;extras.txt&quot; yEnc (1/1)\">\n\
-         <groups><group>alt.binaries.test</group></groups>\n\
-         <segments><segment bytes=\"{}\" number=\"1\">{extras_mid}</segment></segments>\n\
-         </file>\n",
-        extras_bytes.len()
-    ));
+    entries.push(("extras.txt".into(), extras_bytes.clone()));
 
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-    );
-
-    let body_requests = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        let body_requests = Arc::clone(&body_requests);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                let body_requests = Arc::clone(&body_requests);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("GROUP ") {
-                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            body_requests.fetch_add(1, Ordering::SeqCst);
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                            if let Some(raw) = srv_bodies.get(&mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                            } else {
-                                let _ = w.write_all(b"430 no such article\r\n").await;
-                            }
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"500 unknown\r\n").await;
-                        }
-                    }
-                });
-            }
-        }
-    });
-
+    let (nzb_xml, bodies) = build_named_files_nzb("rel", &entries);
+    let srv = MockNntpTestServer::spawn(bodies).await;
     let data_dir = tmp.path().join("data");
-    let make_cfg = || {
-        let mut cfg = Config::with_base_dir(&data_dir);
-        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-        cfg.default_pp = PostProcessLevel::Delete;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
-        cfg
-    };
 
     // Phase 1: Download everything -> PAR2 renames obfuscated 7z volumes -> pause on wrong password.
     let nzo_id = {
-        let eng1 = NzbEngine::new(make_cfg()).unwrap();
-        let add = eng1
-            .add_nzb_bytes(
+        let eng1 = open_paused_pw_engine(&data_dir, &srv);
+        let nzo_id = eng1
+            .add_and_run_idle(
                 "obf_with_extras.nzb",
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     name: Some("ObfWithExtras".into()),
                     password: Some(wrong_pw.into()),
@@ -241,12 +113,9 @@ async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-        eng1.run_until_idle().await.unwrap();
+            .await;
 
-        let paused = eng1.get_job(&nzo_id).unwrap().unwrap();
+        let paused = eng1.job(&nzo_id);
         assert_eq!(paused.status, JobStatus::Paused);
         assert!(paused.work_dir.join("release.7z.001").is_file());
         assert!(paused.work_dir.join("extras.txt").is_file());
@@ -263,43 +132,29 @@ async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
         nzo_id
     };
 
-    let fetches_before = body_requests.load(Ordering::SeqCst);
+    let fetches_before = srv.body_calls();
     assert!(fetches_before > 0);
 
     // Phase 2: Fresh engine -> supply correct password and resume via `resume_job_async`.
-    let eng2 = NzbEngine::new(make_cfg()).unwrap();
+    let eng2 = open_paused_pw_engine(&data_dir, &srv);
     let _ = eng2.queue_repair();
     eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
         .unwrap();
     assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
-
-    let after_resume = eng2.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
-        after_resume.status,
+        eng2.job(&nzo_id).status,
         JobStatus::Queued,
         "missing unprotected extras.txt must NOT jump directly to Verifying"
     );
 
     eng2.run_until_idle().await.unwrap();
+    let (_, final_dir) = eng2.assert_published(&nzo_id);
 
-    let done = eng2.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
-        done.status,
-        JobStatus::Completed,
-        "fail_message={:?}, stage_log={:?}",
-        done.fail_message,
-        done.stage_log
-    );
-    assert!(done.published);
-
-    let fetches_after = body_requests.load(Ordering::SeqCst);
-    assert_eq!(
-        fetches_after,
+        srv.body_calls(),
         fetches_before + 1,
         "must re-fetch ONLY the 1 missing unprotected file (extras.txt), not the intact PAR2-renamed 7z volumes"
     );
-
-    let final_dir = done.final_dir.unwrap();
     assert_eq!(
         std::fs::read(final_dir.join("video.mkv")).unwrap(),
         payload_a
@@ -312,15 +167,10 @@ async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
         std::fs::read(final_dir.join("extras.txt")).unwrap(),
         extras_bytes
     );
-
-    srv.abort();
 }
 
 #[test]
 fn postproc_checkpoint_validates_known_stages() {
-    use nzbrush_core::par2::compute_file_prefix_16k_md5;
-    use nzbrush_core::state::{PostProcCheckpoint, PostProcCheckpointFile};
-
     let tmp = tempfile::tempdir().unwrap();
     let fpath = tmp.path().join("sample.7z.001");
     std::fs::write(&fpath, b"checkpoint payload bytes").unwrap();
@@ -359,25 +209,9 @@ fn postproc_checkpoint_validates_known_stages() {
 
 #[tokio::test]
 async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_history() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
-    let mut seed: u64 = 0x1122_3344_5566_7788;
-    let payload: Vec<u8> = (0..12_288)
-        .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) as u8
-        })
-        .collect();
+    let payload = deterministic_payload(0x1122_3344_5566_7788, 12_288);
     let real_pw = "ConcurrentRacePass#1";
     let wrong_pw = "ConcurrentRaceWrong#0";
     let vols = create_7z_volumes(
@@ -391,110 +225,16 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
     .unwrap();
     let par2_paths = create_par2_set(&vols, &src_dir, "race", 2048, &[]).unwrap();
 
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut files_xml = String::new();
-    for (idx, p) in par2_paths.iter().chain(vols.iter()).enumerate() {
-        let raw = std::fs::read(p).unwrap();
-        let fname = p.file_name().unwrap().to_str().unwrap();
-        let mid = format!("race_{idx}@concurrent.test");
-        let yenc = encode_yenc(
-            &raw,
-            fname,
-            128,
-            Some((
-                1,
-                1,
-                1,
-                raw.len() as u64,
-                raw.len() as u64,
-                Some(crc32fast::hash(&raw)),
-            )),
-        );
-        bodies.insert(format!("<{mid}>"), yenc);
-        files_xml.push_str(&format!(
-            "  <file poster=\"t@concurrent.test\" date=\"1700000000\" subject=\"race - &quot;{fname}&quot; yEnc (1/1)\">\n\
-             <groups><group>alt.binaries.test</group></groups>\n\
-             <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-             </file>\n",
-            raw.len()
-        ));
-    }
-    let nzb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-    );
+    let mut entries = read_named_files(&par2_paths);
+    entries.extend(read_named_files(&vols));
+    let (nzb_xml, bodies) = build_named_files_nzb("race", &entries);
+    let srv = MockNntpTestServer::spawn(bodies).await;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv_bodies = Arc::new(bodies);
-    let srv = tokio::spawn({
-        let srv_bodies = Arc::clone(&srv_bodies);
-        async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_bodies = Arc::clone(&srv_bodies);
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut br = BufReader::new(r);
-                    let _ = w.write_all(b"200 ready\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        let Ok(n) = br.read_line(&mut line).await else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim();
-                        let upper = trimmed.to_ascii_uppercase();
-                        if upper == "QUIT" {
-                            let _ = w.write_all(b"205 bye\r\n").await;
-                            break;
-                        } else if upper.starts_with("GROUP ") {
-                            let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                        } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                            let mid = trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                            if let Some(raw) = srv_bodies.get(&mid) {
-                                let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                resp.extend_from_slice(&dot_stuff_body(raw));
-                                let _ = w.write_all(&resp).await;
-                            } else {
-                                let _ = w.write_all(b"430 no such article\r\n").await;
-                            }
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"500 unknown\r\n").await;
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    let data_dir = tmp.path().join("data");
-    let mut cfg = Config::with_base_dir(&data_dir);
-    cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-    cfg.default_pp = PostProcessLevel::Delete;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 2,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-
-    let eng = NzbEngine::new(cfg).unwrap();
-    let add = eng
-        .add_nzb_bytes(
+    let eng = open_paused_pw_engine(&tmp.path().join("data"), &srv);
+    let nzo_id = eng
+        .add_and_run_idle(
             "race.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 name: Some("RaceRelease".into()),
                 password: Some(wrong_pw.into()),
@@ -502,21 +242,15 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-    eng.run_until_idle().await.unwrap();
-    assert_eq!(
-        eng.get_job(&nzo_id).unwrap().unwrap().status,
-        JobStatus::Paused
-    );
+        .await;
+    assert_eq!(eng.job(&nzo_id).status, JobStatus::Paused);
 
     // Pause concurrent `retry_job_async` right after its async disk verification completes,
     // then race `resume_job_async` + full publish to `Completed` before releasing Retry!
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     *eng.retry_pre_apply_hook.lock() = Some(Arc::clone(&barrier));
     let retry_task = tokio::spawn({
-        let eng = Arc::clone(&eng);
+        let eng = Arc::clone(&*eng);
         let nzo_id = nzo_id.clone();
         async move {
             eng.retry_job_async(&nzo_id, None, Some(real_pw.into()))
@@ -542,10 +276,7 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
     assert!(eng.resume_job_async(&nzo_id).await.unwrap());
     eng.run_until_idle().await.unwrap();
 
-    let completed = eng.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(completed.status, JobStatus::Completed);
-    assert!(completed.published);
-    let final_dir = completed.final_dir.clone().unwrap();
+    let (_, final_dir) = eng.assert_published(&nzo_id);
     assert_eq!(std::fs::read(final_dir.join("movie.mkv")).unwrap(), payload);
     assert_eq!(eng.list_history(false, false, None, None).unwrap().len(), 1);
 
@@ -558,9 +289,7 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
     );
 
     // Job MUST remain Completed + published and its History entry MUST remain intact!
-    let after = eng.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(after.status, JobStatus::Completed);
-    assert!(after.published);
+    eng.assert_published(&nzo_id);
     let history = eng.list_history(false, false, None, None).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].nzo_id, nzo_id);
@@ -572,31 +301,14 @@ async fn concurrent_retry_while_resume_completes_does_not_requeue_or_delete_hist
         .store
         .reset_missing_segments_for_retry(&nzo_id, None)
         .is_err());
-    let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
+    let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
     assert!(eng.store.merge_retry_nzb(&nzo_id, &parsed).is_err());
-    assert_eq!(
-        eng.get_job(&nzo_id).unwrap().unwrap().status,
-        JobStatus::Completed
-    );
-    assert!(eng.get_job(&nzo_id).unwrap().unwrap().published);
+    eng.assert_published(&nzo_id);
     assert_eq!(eng.list_history(false, false, None, None).unwrap().len(), 1);
-
-    srv.abort();
 }
 
 #[tokio::test]
 async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substitute() {
-    use nzbrush_core::archive::create_7z_volumes;
-    use nzbrush_core::config::{EncryptedArchivePolicy, PostProcessLevel};
-    use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     enum MissingPar2Case {
         MissingIndexWithCorruptFile,
         SubstitutedBySameSetRecoveryVolume,
@@ -606,20 +318,9 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src");
         std::fs::create_dir_all(&src_dir).unwrap();
-        let gen_bytes = |seed: u64, len: usize| -> Vec<u8> {
-            let mut s = seed;
-            (0..len)
-                .map(|_| {
-                    s = s
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    (s >> 33) as u8
-                })
-                .collect()
-        };
 
-        let archive_payload = gen_bytes(0xAAAA_0001, 10_000);
-        let file_b_orig = gen_bytes(0xBBBB_0002, 24_576); // > 16 KiB so we can corrupt past 16 KiB too
+        let archive_payload = deterministic_payload(0xAAAA_0001, 10_000);
+        let file_b_orig = deterministic_payload(0xBBBB_0002, 24_576); // > 16 KiB so we can corrupt past 16 KiB too
         let real_pw = "TwoPar2Pass#2026";
         let wrong_pw = "TwoPar2Wrong#0000";
 
@@ -646,125 +347,23 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
         )
         .unwrap();
 
-        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut files_xml = String::new();
         let mut all_paths: Vec<PathBuf> = Vec::new();
         all_paths.extend(par2_a.iter().cloned());
         all_paths.extend(par2_b.iter().cloned());
         all_paths.extend(vols_a.iter().cloned());
-        all_paths.push(file_b_path.clone());
+        all_paths.push(file_b_path);
 
-        for (idx, p) in all_paths.iter().enumerate() {
-            let raw = std::fs::read(p).unwrap();
-            let fname = p.file_name().unwrap().to_str().unwrap();
-            let mid = format!("twopar_{idx}@par2miss.test");
-            let yenc = encode_yenc(
-                &raw,
-                fname,
-                128,
-                Some((
-                    1,
-                    1,
-                    1,
-                    raw.len() as u64,
-                    raw.len() as u64,
-                    Some(crc32fast::hash(&raw)),
-                )),
-            );
-            bodies.insert(format!("<{mid}>"), yenc);
-            files_xml.push_str(&format!(
-                "  <file poster=\"t@par2miss.test\" date=\"1700000000\" subject=\"twopar - &quot;{fname}&quot; yEnc (1/1)\">\n\
-                 <groups><group>alt.binaries.test</group></groups>\n\
-                 <segments><segment bytes=\"{}\" number=\"1\">{mid}</segment></segments>\n\
-                 </file>\n",
-                raw.len()
-            ));
-        }
-        let nzb_xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
-        );
-
-        let body_requests = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let srv = tokio::spawn({
-            let srv_bodies = Arc::clone(&srv_bodies);
-            let body_requests = Arc::clone(&body_requests);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    let body_requests = Arc::clone(&body_requests);
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let mut br = BufReader::new(r);
-                        let _ = w.write_all(b"200 ready\r\n").await;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let trimmed = line.trim();
-                            let upper = trimmed.to_ascii_uppercase();
-                            if upper == "QUIT" {
-                                let _ = w.write_all(b"205 bye\r\n").await;
-                                break;
-                            } else if upper.starts_with("GROUP ") {
-                                let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                body_requests.fetch_add(1, Ordering::SeqCst);
-                                let mid =
-                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                                if let Some(raw) = srv_bodies.get(&mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(raw));
-                                    let _ = w.write_all(&resp).await;
-                                } else {
-                                    let _ = w.write_all(b"430 no such article\r\n").await;
-                                }
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"500 unknown\r\n").await;
-                            }
-                        }
-                    });
-                }
-            }
-        });
-
+        let entries = read_named_files(&all_paths);
+        let (nzb_xml, bodies) = build_named_files_nzb("twopar", &entries);
+        let srv = MockNntpTestServer::spawn(bodies).await;
         let data_dir = tmp.path().join("data");
-        let make_cfg = || {
-            let mut cfg = Config::with_base_dir(&data_dir);
-            cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-            cfg.default_pp = PostProcessLevel::Delete;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-            cfg
-        };
 
         let nzo_id = {
-            let eng1 = NzbEngine::new(make_cfg()).unwrap();
-            let add = eng1
-                .add_nzb_bytes(
+            let eng1 = open_paused_pw_engine(&data_dir, &srv);
+            let nzo_id = eng1
+                .add_and_run_idle(
                     "two_par2.nzb",
-                    nzb_xml.as_bytes(),
+                    &nzb_xml,
                     AddJobOptions {
                         name: Some("TwoPar2Release".into()),
                         password: Some(wrong_pw.into()),
@@ -772,11 +371,8 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
                         ..Default::default()
                     },
                 )
-                .await
-                .unwrap();
-            let nzo_id = add.nzo_ids[0].clone();
-            eng1.run_until_idle().await.unwrap();
-            let paused = eng1.get_job(&nzo_id).unwrap().unwrap();
+                .await;
+            let paused = eng1.job(&nzo_id);
             assert_eq!(paused.status, JobStatus::Paused);
 
             // Simulate legacy paused job without checkpoint.
@@ -792,7 +388,6 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
                     for b in &mut corrupt_b[..64] {
                         *b ^= 0xFF;
                     }
-                    std::fs::write(paused.work_dir.join("companion_b.bin"), &corrupt_b).unwrap();
                 }
                 MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
                     // Place Set B's same-set recovery volume on disk as a metadata substitute,
@@ -801,52 +396,40 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
                         .iter()
                         .find(|p| p.file_name().unwrap().to_str().unwrap().contains(".vol"))
                         .unwrap();
-                    let rec_name = rec_src.file_name().unwrap();
-                    std::fs::copy(rec_src, paused.work_dir.join(rec_name)).unwrap();
+                    std::fs::copy(rec_src, paused.work_dir.join(rec_src.file_name().unwrap()))
+                        .unwrap();
                     for b in &mut corrupt_b[18_000..18_064] {
                         *b ^= 0xAA;
                     }
-                    std::fs::write(paused.work_dir.join("companion_b.bin"), &corrupt_b).unwrap();
                 }
             }
+            std::fs::write(paused.work_dir.join("companion_b.bin"), &corrupt_b).unwrap();
             nzo_id
         };
 
-        let fetches_before = body_requests.load(Ordering::SeqCst);
-        let eng2 = NzbEngine::new(make_cfg()).unwrap();
+        let fetches_before = srv.body_calls();
+        let eng2 = open_paused_pw_engine(&data_dir, &srv);
         let _ = eng2.queue_repair();
         eng2.change_job_options(&nzo_id, None, None, None, Some(real_pw.into()))
             .unwrap();
         assert!(eng2.resume_job_async(&nzo_id).await.unwrap());
 
-        let after_resume = eng2.get_job(&nzo_id).unwrap().unwrap();
+        let after_resume = eng2.job(&nzo_id);
         match case {
-            MissingPar2Case::MissingIndexWithCorruptFile => {
-                assert_eq!(
-                    after_resume.status,
-                    JobStatus::Queued,
-                    "missing required PAR2 index with no same-set metadata substitute must fall back to Queued"
-                );
-            }
-            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
-                assert_eq!(
-                    after_resume.status,
-                    JobStatus::Verifying,
-                    "same-set PAR2 volume with complete metadata should substitute for missing base index"
-                );
-            }
+            MissingPar2Case::MissingIndexWithCorruptFile => assert_eq!(
+                after_resume.status,
+                JobStatus::Queued,
+                "missing required PAR2 index with no same-set metadata substitute must fall back to Queued"
+            ),
+            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => assert_eq!(
+                after_resume.status,
+                JobStatus::Verifying,
+                "same-set PAR2 volume with complete metadata should substitute for missing base index"
+            ),
         }
 
         eng2.run_until_idle().await.unwrap();
-        let done = eng2.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(
-            done.status,
-            JobStatus::Completed,
-            "fail_message={:?}, stage_log={:?}",
-            done.fail_message,
-            done.stage_log
-        );
-        let final_dir = done.final_dir.unwrap();
+        let (_, final_dir) = eng2.assert_published(&nzo_id);
         assert_eq!(
             std::fs::read(final_dir.join("video.mkv")).unwrap(),
             archive_payload
@@ -858,23 +441,17 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
             "corrupted companion_b.bin must NEVER be published unverified/unrepaired"
         );
 
-        let fetches_after = body_requests.load(Ordering::SeqCst);
+        let fetches_after = srv.body_calls();
         match case {
-            MissingPar2Case::MissingIndexWithCorruptFile => {
-                assert!(
-                    fetches_after > fetches_before,
-                    "missing set_b.par2 must trigger re-download before verify/repair"
-                );
-            }
-            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => {
-                assert_eq!(
-                    fetches_after, fetches_before,
-                    "same-set recovery volume on disk should verify and repair with zero extra NNTP fetches"
-                );
-            }
+            MissingPar2Case::MissingIndexWithCorruptFile => assert!(
+                fetches_after > fetches_before,
+                "missing set_b.par2 must trigger re-download before verify/repair"
+            ),
+            MissingPar2Case::SubstitutedBySameSetRecoveryVolume => assert_eq!(
+                fetches_after, fetches_before,
+                "same-set recovery volume on disk should verify and repair with zero extra NNTP fetches"
+            ),
         }
-
-        srv.abort();
     }
 
     run_case(MissingPar2Case::MissingIndexWithCorruptFile).await;
@@ -883,11 +460,6 @@ async fn legacy_resume_re_fetches_missing_par2_index_and_allows_same_set_substit
 
 #[tokio::test]
 async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement() {
-    use nzbrush_core::yenc::encode_yenc;
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
     const SEG_LEN: usize = 4096;
     const NUM_SEGS: usize = 6;
 
@@ -958,88 +530,21 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
         out
     };
 
-    // Spawn a mock NNTP server that optionally pauses on `initial_hold_mid` using race-free
-    // `watch` channels until the caller releases it.
-    async fn spawn_gated_mock_nntp(
-        bodies: HashMap<String, Vec<u8>>,
-        initial_hold_mid: Option<String>,
-    ) -> (
-        u16,
-        tokio::sync::watch::Receiver<bool>,
-        tokio::sync::watch::Sender<bool>,
-        Arc<Mutex<Option<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv_bodies = Arc::new(bodies);
-        let hold_mid = Arc::new(Mutex::new(initial_hold_mid));
-        let (arrived_tx, arrived_rx) = tokio::sync::watch::channel(false);
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-
-        let handle = tokio::spawn({
-            let srv_bodies = Arc::clone(&srv_bodies);
-            let hold_mid = Arc::clone(&hold_mid);
-            async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let srv_bodies = Arc::clone(&srv_bodies);
-                    let hold_mid = Arc::clone(&hold_mid);
-                    let arrived_tx = arrived_tx.clone();
-                    let release_rx = release_rx.clone();
-                    tokio::spawn(async move {
-                        let (r, mut w) = socket.into_split();
-                        let mut br = BufReader::new(r);
-                        let _ = w.write_all(b"200 ready\r\n").await;
-                        let _ = w.flush().await;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            let Ok(n) = br.read_line(&mut line).await else {
-                                break;
-                            };
-                            if n == 0 {
-                                break;
-                            }
-                            let trimmed = line.trim();
-                            let upper = trimmed.to_ascii_uppercase();
-                            if upper == "QUIT" {
-                                let _ = w.write_all(b"205 bye\r\n").await;
-                                let _ = w.flush().await;
-                                break;
-                            } else if upper.starts_with("GROUP ") {
-                                let _ = w.write_all(b"211 1 1 1 alt.binaries.test\r\n").await;
-                                let _ = w.flush().await;
-                            } else if upper.starts_with("BODY ") || upper.starts_with("ARTICLE ") {
-                                let mid =
-                                    trimmed.split_whitespace().nth(1).unwrap_or("").to_string();
-                                let should_hold = hold_mid.lock().as_deref() == Some(mid.as_str());
-                                if should_hold {
-                                    let _ = arrived_tx.send(true);
-                                    let mut rx = release_rx.clone();
-                                    let _ = rx.wait_for(|&open| open).await;
-                                }
-                                if let Some(raw) = srv_bodies.get(&mid) {
-                                    let mut resp = format!("222 0 {mid}\r\n").into_bytes();
-                                    resp.extend_from_slice(&dot_stuff_body(raw));
-                                    let _ = w.write_all(&resp).await;
-                                } else {
-                                    let _ = w.write_all(b"430 no such article\r\n").await;
-                                }
-                                let _ = w.flush().await;
-                            } else {
-                                let _ = w.write_all(b"500 unknown\r\n").await;
-                                let _ = w.flush().await;
-                            }
-                        }
-                    });
-                }
-            }
-        });
-
-        (port, arrived_rx, release_tx, hold_mid, handle)
+    fn assert_persisted_mid_download(tag: &str, eng: &TestEngine, nzo_id: &str) {
+        let verified = eng.store.get_verified_segments_for_file(nzo_id, 0).unwrap();
+        assert!(
+            verified.len() >= 3 && verified.len() < NUM_SEGS,
+            "{tag}: expected 3..{NUM_SEGS} persisted segments before resume, got {}",
+            verified.len()
+        );
+        assert!(
+            verified.iter().any(|s| s.seg_number == 1),
+            "{tag}: seg 0 (part 1) must be persisted before interruption"
+        );
+        assert!(
+            !verified.iter().any(|s| s.seg_number == NUM_SEGS as u32),
+            "{tag}: final seg (part {NUM_SEGS}) must not finish before resume"
+        );
     }
 
     async fn run_case(
@@ -1053,103 +558,73 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
-        let initial_hold = match path {
-            ResumePath::NoRestart => None,
-            _ => Some(gate_mid.to_string()),
+        let srv = if matches!(path, ResumePath::NoRestart) {
+            MockNntpTestServer::spawn(bodies).await
+        } else {
+            MockNntpTestServer::builder(bodies)
+                .gate_mid(gate_mid)
+                .spawn()
+                .await
         };
-        let (port, mut arrived_rx, release_tx, hold_mid, srv) =
-            spawn_gated_mock_nntp(bodies, initial_hold).await;
-
-        let make_cfg = || {
-            let mut cfg = make_obf_par2_test_config(&data_dir, port, true);
-            cfg.direct_write = true;
-            cfg.direct_unpack = false;
-            cfg
+        let open_eng = || {
+            TestEngine::at(&data_dir)
+                .default_pp(PostProcessLevel::Delete)
+                .serial_server(&srv)
+                .direct_write(true)
+                .direct_unpack(false)
+                .build()
         };
-        let complete_dir = make_cfg().complete_dir;
 
-        let done = match path {
+        let (done, complete_dir) = match path {
             ResumePath::NoRestart => {
-                let eng = NzbEngine::new(make_cfg()).unwrap();
+                let eng = open_eng();
                 let nzo_id = eng
-                    .add_nzb_bytes(
+                    .add_simple_and_run_idle(
                         &format!("{tag}.nzb"),
-                        nzb_xml.as_bytes(),
-                        AddJobOptions {
-                            name: Some(format!("Case_{tag}")),
-                            pp: Some(PostProcessLevel::Delete),
-                            ..Default::default()
-                        },
+                        nzb_xml,
+                        &format!("Case_{tag}"),
+                        PostProcessLevel::Delete,
                     )
-                    .await
-                    .unwrap()
-                    .nzo_ids[0]
-                    .clone();
-                eng.run_until_idle().await.unwrap();
-                let done = eng.get_job(&nzo_id).unwrap().unwrap();
+                    .await;
+                let done = eng.job(&nzo_id);
+                let complete_dir = eng.complete_dir().to_path_buf();
                 eng.request_shutdown();
-                done
+                (done, complete_dir)
             }
             ResumePath::GracefulRestart | ResumePath::CrashReconcile => {
                 let is_graceful = matches!(path, ResumePath::GracefulRestart);
                 let nzo_id = {
-                    let eng1 = NzbEngine::new(make_cfg()).unwrap();
+                    let eng1 = open_eng();
                     let nzo_id = eng1
-                        .add_nzb_bytes(
+                        .add_nzb_simple(
                             &format!("{tag}.nzb"),
-                            nzb_xml.as_bytes(),
-                            AddJobOptions {
-                                name: Some(format!("Case_{tag}")),
-                                pp: Some(PostProcessLevel::Delete),
-                                ..Default::default()
-                            },
+                            nzb_xml,
+                            &format!("Case_{tag}"),
+                            PostProcessLevel::Delete,
                         )
-                        .await
-                        .unwrap()
-                        .nzo_ids[0]
-                        .clone();
+                        .await;
                     let dl_task = tokio::spawn({
-                        let eng1 = Arc::clone(&eng1);
+                        let eng1 = Arc::clone(&*eng1);
                         async move {
                             let _ = eng1.process_next_job().await;
                         }
                     });
 
-                    tokio::time::timeout(Duration::from_secs(5), arrived_rx.wait_for(|&hit| hit))
+                    tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(gate_mid))
                         .await
-                        .unwrap_or_else(|_| panic!("{tag}: engine 1 must reach gated seg 3"))
-                        .unwrap();
+                        .unwrap_or_else(|_| panic!("{tag}: engine 1 must reach gated seg 3"));
 
                     eng1.request_shutdown();
-                    *hold_mid.lock() = None;
-                    let _ = release_tx.send(true);
+                    srv.release_all();
                     dl_task.await.unwrap();
 
-                    let mid_job = eng1.get_job(&nzo_id).unwrap().unwrap();
+                    let mid_job = eng1.job(&nzo_id);
                     assert!(
                         !matches!(mid_job.status, JobStatus::Completed | JobStatus::Failed),
                         "{tag}: job must remain incomplete after mid-download shutdown, got {:?}",
                         mid_job.status
                     );
-                    let verified_before = eng1
-                        .store
-                        .get_verified_segments_for_file(&nzo_id, 0)
-                        .unwrap();
-                    assert!(
-                        verified_before.len() >= 3 && verified_before.len() < NUM_SEGS,
-                        "{tag}: expected 3..{NUM_SEGS} persisted segments before restart, got {}",
-                        verified_before.len()
-                    );
-                    assert!(
-                        verified_before.iter().any(|s| s.seg_number == 1),
-                        "{tag}: seg 0 (part 1) must be persisted before shutdown"
-                    );
-                    assert!(
-                        !verified_before
-                            .iter()
-                            .any(|s| s.seg_number == NUM_SEGS as u32),
-                        "{tag}: final seg (part {NUM_SEGS}) must not finish before restart"
-                    );
+                    assert_persisted_mid_download(tag, &eng1, &nzo_id);
 
                     // Verify `clean_restart_files` persisted a partial checkpoint row for `x.bin`.
                     let (clean_files, par2_snap) =
@@ -1164,26 +639,23 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
                         "{tag}: expected persisted clean_restart_files checkpoint row for x.bin, got {clean_files:?}"
                     );
                     if is_graceful {
-                        // Restore the exact checkpoint records for the fresh restarted engine.
                         let recs: Vec<_> = clean_files.into_values().collect();
                         eng1.store
                             .save_clean_restart_state(&nzo_id, &recs, par2_snap.as_deref())
                             .unwrap();
                     } else {
-                        // Simulate SIGKILL: leave `clean_restart_files` cleared so the fresh
-                        // engine must recover via `disk_reconcile`.
                         eng1.store.clear_clean_restart_state(&nzo_id).unwrap();
                     }
                     nzo_id
                 };
 
-                let eng2 = NzbEngine::new(make_cfg()).unwrap();
+                let eng2 = open_eng();
                 let processed = eng2.run_until_idle().await.unwrap();
                 assert!(
                     processed > 0,
                     "{tag}: restarted engine must process the queued job"
                 );
-                let done = eng2.get_job(&nzo_id).unwrap().unwrap();
+                let done = eng2.job(&nzo_id);
                 let reads = eng2
                     .limiter
                     .metrics
@@ -1200,79 +672,51 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
                         "{tag}: crash recovery must take disk_reconcile path reading persisted segments; got {reads}"
                     );
                 }
+                let complete_dir = eng2.complete_dir().to_path_buf();
                 eng2.request_shutdown();
-                done
+                (done, complete_dir)
             }
             ResumePath::ConfigChangeDirectWrite | ResumePath::ConfigChangeCacheLimit => {
-                let eng = NzbEngine::new(make_cfg()).unwrap();
+                let eng = open_eng();
                 let nzo_id = eng
-                    .add_nzb_bytes(
+                    .add_nzb_simple(
                         &format!("{tag}.nzb"),
-                        nzb_xml.as_bytes(),
-                        AddJobOptions {
-                            name: Some(format!("Case_{tag}")),
-                            pp: Some(PostProcessLevel::Delete),
-                            ..Default::default()
-                        },
+                        nzb_xml,
+                        &format!("Case_{tag}"),
+                        PostProcessLevel::Delete,
                     )
-                    .await
-                    .unwrap()
-                    .nzo_ids[0]
-                    .clone();
+                    .await;
                 let dl_task = tokio::spawn({
-                    let eng = Arc::clone(&eng);
+                    let eng = Arc::clone(&*eng);
                     async move {
                         let _ = eng.process_next_job().await;
                     }
                 });
 
-                tokio::time::timeout(Duration::from_secs(5), arrived_rx.wait_for(|&hit| hit))
+                tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(gate_mid))
                     .await
-                    .unwrap_or_else(|_| panic!("{tag}: engine must reach gated seg 3"))
-                    .unwrap();
+                    .unwrap_or_else(|_| panic!("{tag}: engine must reach gated seg 3"));
 
                 assert!(
                     eng.pause_job(&nzo_id).unwrap(),
                     "{tag}: pause_job must succeed while download is active"
                 );
-                *hold_mid.lock() = None;
-                let _ = release_tx.send(true);
+                srv.release_all();
                 dl_task.await.unwrap();
 
-                let paused_job = eng.get_job(&nzo_id).unwrap().unwrap();
                 assert_eq!(
-                    paused_job.status,
+                    eng.job(&nzo_id).status,
                     JobStatus::Paused,
                     "{tag}: job must settle into Paused before config change"
                 );
-                let verified_before = eng
-                    .store
-                    .get_verified_segments_for_file(&nzo_id, 0)
-                    .unwrap();
-                assert!(
-                    verified_before.len() >= 3 && verified_before.len() < NUM_SEGS,
-                    "{tag}: expected 3..{NUM_SEGS} persisted segments before resume, got {}",
-                    verified_before.len()
-                );
-                assert!(
-                    verified_before.iter().any(|s| s.seg_number == 1),
-                    "{tag}: seg 0 (part 1) must be persisted before pause"
-                );
-                assert!(
-                    !verified_before
-                        .iter()
-                        .any(|s| s.seg_number == NUM_SEGS as u32),
-                    "{tag}: final seg (part {NUM_SEGS}) must not finish before resume"
-                );
+                assert_persisted_mid_download(tag, &eng, &nzo_id);
 
                 // Mutate `direct_write` or `article_cache_limit_bytes` so in-process resume
                 // takes the `clean_memory_cache` assembler-rebuild fallback instead of reusing
                 // the cached `FileAssembler` instance directly.
                 match path {
                     ResumePath::ConfigChangeDirectWrite => {
-                        eng.update_config(|c| {
-                            c.direct_write = !c.direct_write;
-                        });
+                        eng.update_config(|c| c.direct_write = !c.direct_write);
                     }
                     ResumePath::ConfigChangeCacheLimit => {
                         eng.update_config(|c| {
@@ -1292,14 +736,15 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
                     processed > 0,
                     "{tag}: resumed engine must finish the paused job"
                 );
-                let done = eng.get_job(&nzo_id).unwrap().unwrap();
+                let done = eng.job(&nzo_id);
                 let reads = eng.limiter.metrics.total_bytes_read.load(Ordering::Relaxed);
                 assert_eq!(
                     reads, 0,
                     "{tag}: config-change resume must use clean_memory_cache with 0 disk reads"
                 );
+                let complete_dir = eng.complete_dir().to_path_buf();
                 eng.request_shutdown();
-                done
+                (done, complete_dir)
             }
         };
 
@@ -1353,18 +798,16 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
                 "{tag} ({path:?}): complete_dir must stay empty on integrity failure"
             );
         }
-
-        srv.abort();
     }
 
-    let x_data = test_deterministic_payload(0x5232_0020, NUM_SEGS * SEG_LEN);
+    let x_data = deterministic_payload(0x5232_0020, NUM_SEGS * SEG_LEN);
     let x_crc = crc32fast::hash(&x_data);
 
     // Helper: build the corrupt-seg0 (1 bit flipped + `pcrc32=` stripped) 6-segment fixture.
     // Segs 1..4 have valid `pcrc32=`; seg 5 has valid `pcrc32=` + true whole-file `crc32=`.
     let build_corrupt_seg0_no_pcrc = |tag: &str| {
         let (nzb_xml, mut bodies, file_mids) =
-            build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
+            build_yenc_nzb(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
         assert_eq!(file_mids[0].len(), NUM_SEGS);
         let mut corrupt_seg0 = x_data[..SEG_LEN].to_vec();
         corrupt_seg0[17] ^= 0x01;
@@ -1374,54 +817,12 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
         (nzb_xml, bodies, file_mids[0][3].clone())
     };
 
-    // Subcase 1: No restart (baseline control) -> MUST FAIL, !published, complete_dir empty.
-    {
-        let (nzb_xml, bodies, gate_mid) = build_corrupt_seg0_no_pcrc("r20p3_sub1_baseline");
-        run_case(
-            "r20p3_sub1_baseline",
-            &nzb_xml,
-            bodies,
-            &gate_mid,
-            ResumePath::NoRestart,
-            false,
-            &x_data,
-        )
-        .await;
-    }
-
-    // Subcase 2: Graceful shutdown + restart (`clean_restart_checkpoint`) -> MUST FAIL.
-    {
-        let (nzb_xml, bodies, gate_mid) = build_corrupt_seg0_no_pcrc("r20p3_sub2_graceful");
-        run_case(
-            "r20p3_sub2_graceful",
-            &nzb_xml,
-            bodies,
-            &gate_mid,
-            ResumePath::GracefulRestart,
-            false,
-            &x_data,
-        )
-        .await;
-    }
-
-    // Subcase 3: Crash recovery (`disk_reconcile`, `clean_restart_files` cleared) -> MUST FAIL.
-    {
-        let (nzb_xml, bodies, gate_mid) = build_corrupt_seg0_no_pcrc("r20p3_sub3_crash");
-        run_case(
-            "r20p3_sub3_crash",
-            &nzb_xml,
-            bodies,
-            &gate_mid,
-            ResumePath::CrashReconcile,
-            false,
-            &x_data,
-        )
-        .await;
-    }
-
-    // Subcase 4: In-process config-change resume (`clean_memory_cache` after `direct_write`
-    // and `article_cache_limit_bytes` changes) -> MUST FAIL.
+    // Subcases 1..=4: baseline, graceful restart, crash reconcile, and in-process config-change
+    // resumes (`direct_write` and `article_cache_limit_bytes`) -> MUST FAIL without publishing.
     for (tag, path) in [
+        ("r20p3_sub1_baseline", ResumePath::NoRestart),
+        ("r20p3_sub2_graceful", ResumePath::GracefulRestart),
+        ("r20p3_sub3_crash", ResumePath::CrashReconcile),
         ("r20p3_sub4_cfg_dw", ResumePath::ConfigChangeDirectWrite),
         ("r20p3_sub4_cfg_cache", ResumePath::ConfigChangeCacheLimit),
     ] {
@@ -1440,17 +841,15 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
         ),
     ] {
         let (nzb_xml, mut bodies, file_mids) =
-            build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
+            build_yenc_nzb(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
         assert_eq!(file_mids[0].len(), NUM_SEGS);
         let seg0_yenc =
             make_custom_file_crc_yenc(&x_data[..SEG_LEN], x_data.len(), "x.bin", 0, NUM_SEGS, None);
         bodies.insert(file_mids[0][0].clone(), strip_yend_pcrc32(&seg0_yenc));
-        let gate_mid = file_mids[0][3].clone();
-        run_case(tag, &nzb_xml, bodies, &gate_mid, path, true, &x_data).await;
+        run_case(tag, &nzb_xml, bodies, &file_mids[0][3], path, true, &x_data).await;
     }
 
-    // Subcase 6: Positive controls across graceful & crash restart (and config-change resume):
-    // (a) `z_pc1`: all 6 segments have valid `pcrc32=` and conflicting per-part `crc32=<part_crc>`.
+    // Subcase 6a: `z_pc1` — all 6 segments have valid `pcrc32=` and conflicting per-part `crc32=`.
     for (tag, path) in [
         ("r20p3_sub6_zpc1_graceful", ResumePath::GracefulRestart),
         ("r20p3_sub6_zpc1_crash", ResumePath::CrashReconcile),
@@ -1460,11 +859,10 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
         ),
     ] {
         let (nzb_xml, mut bodies, file_mids) =
-            build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
+            build_yenc_nzb(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
         assert_eq!(file_mids[0].len(), NUM_SEGS);
         for (sidx, mid) in file_mids[0].iter().enumerate() {
             let chunk = &x_data[sidx * SEG_LEN..(sidx + 1) * SEG_LEN];
-            let part_crc = crc32fast::hash(chunk);
             bodies.insert(
                 mid.clone(),
                 make_custom_file_crc_yenc(
@@ -1473,15 +871,14 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
                     "x.bin",
                     sidx,
                     NUM_SEGS,
-                    Some(part_crc),
+                    Some(crc32fast::hash(chunk)),
                 ),
             );
         }
-        let gate_mid = file_mids[0][3].clone();
-        run_case(tag, &nzb_xml, bodies, &gate_mid, path, true, &x_data).await;
+        run_case(tag, &nzb_xml, bodies, &file_mids[0][3], path, true, &x_data).await;
     }
 
-    // (b) `y_bcrc`: all 6 segments have valid `pcrc32=`, final seg 5 has wrong `crc32=`.
+    // Subcase 6b: `y_bcrc` — all 6 segments have valid `pcrc32=`, final seg 5 has wrong `crc32=`.
     for (tag, path) in [
         ("r20p3_sub6_ybcrc_graceful", ResumePath::GracefulRestart),
         ("r20p3_sub6_ybcrc_crash", ResumePath::CrashReconcile),
@@ -1490,84 +887,60 @@ async fn test_restart_and_config_change_preserve_unverified_part_crc_enforcement
             ResumePath::ConfigChangeDirectWrite,
         ),
     ] {
-        let (nzb_xml, mut bodies, file_mids) =
-            build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
+        let (nzb_xml, bodies, file_mids) = NzbFixtureBuilder::new(tag)
+            .add_file(
+                NzbFileSpec::new("x.bin", &x_data, SEG_LEN)
+                    .last_part_file_crc(Some(x_crc ^ 0xA5A5_5A5A)),
+            )
+            .build()
+            .into_parts();
         assert_eq!(file_mids[0].len(), NUM_SEGS);
-        let last_idx = NUM_SEGS - 1;
-        let bogus_crc = x_crc ^ 0xA5A5_5A5A;
-        bodies.insert(
-            file_mids[0][last_idx].clone(),
-            make_custom_file_crc_yenc(
-                &x_data[last_idx * SEG_LEN..],
-                x_data.len(),
-                "x.bin",
-                last_idx,
-                NUM_SEGS,
-                Some(bogus_crc),
-            ),
-        );
-        let gate_mid = file_mids[0][3].clone();
-        run_case(tag, &nzb_xml, bodies, &gate_mid, path, true, &x_data).await;
+        run_case(tag, &nzb_xml, bodies, &file_mids[0][3], path, true, &x_data).await;
     }
 
-    // (c) `declared_file_crc_conflicted` preservation across restart/config-change:
+    // Subcase 6c: `declared_file_crc_conflicted` preservation across restart/config-change:
     // seg 0 is intact with missing `pcrc32=` and `crc32=<part0_crc>`, seg 1 has valid `pcrc32=`
     // and conflicting `crc32=<part1_crc>` (conflict occurs BEFORE shutdown/pause), and segs 2..5
-    // have valid `pcrc32=` with `crc32=` omitted. Preserving `declared_file_crc_conflicted`
-    // prevents a false mismatch against the stale conflicting `part1_crc` at finalize.
-    {
-        let part0_crc = crc32fast::hash(&x_data[..SEG_LEN]);
-        let part1_crc = crc32fast::hash(&x_data[SEG_LEN..2 * SEG_LEN]);
-        assert_ne!(part0_crc, part1_crc);
-        assert_ne!(part1_crc, x_crc);
+    // have valid `pcrc32=` with `crc32=` omitted.
+    let part0_crc = crc32fast::hash(&x_data[..SEG_LEN]);
+    let part1_crc = crc32fast::hash(&x_data[SEG_LEN..2 * SEG_LEN]);
+    assert_ne!(part0_crc, part1_crc);
+    assert_ne!(part1_crc, x_crc);
 
-        for (tag, path) in [
-            ("r20p3_sub6_conflict_base", ResumePath::NoRestart),
-            ("r20p3_sub6_conflict_graceful", ResumePath::GracefulRestart),
-            ("r20p3_sub6_conflict_crash", ResumePath::CrashReconcile),
-            (
-                "r20p3_sub6_conflict_cfg_dw",
-                ResumePath::ConfigChangeDirectWrite,
-            ),
-        ] {
-            let (nzb_xml, mut bodies, file_mids) =
-                build_multi_seg_nzb_fixture(tag, &[("x.bin", x_data.as_slice(), SEG_LEN)]);
-            assert_eq!(file_mids[0].len(), NUM_SEGS);
-            let seg0_yenc = make_custom_file_crc_yenc(
-                &x_data[..SEG_LEN],
+    for (tag, path) in [
+        ("r20p3_sub6_conflict_base", ResumePath::NoRestart),
+        ("r20p3_sub6_conflict_graceful", ResumePath::GracefulRestart),
+        ("r20p3_sub6_conflict_crash", ResumePath::CrashReconcile),
+        (
+            "r20p3_sub6_conflict_cfg_dw",
+            ResumePath::ConfigChangeDirectWrite,
+        ),
+    ] {
+        let (nzb_xml, mut bodies, file_mids) = NzbFixtureBuilder::new(tag)
+            .add_file(NzbFileSpec::new("x.bin", &x_data, SEG_LEN).last_part_file_crc(None))
+            .build()
+            .into_parts();
+        assert_eq!(file_mids[0].len(), NUM_SEGS);
+        let seg0_yenc = make_custom_file_crc_yenc(
+            &x_data[..SEG_LEN],
+            x_data.len(),
+            "x.bin",
+            0,
+            NUM_SEGS,
+            Some(part0_crc),
+        );
+        bodies.insert(file_mids[0][0].clone(), strip_yend_pcrc32(&seg0_yenc));
+        bodies.insert(
+            file_mids[0][1].clone(),
+            make_custom_file_crc_yenc(
+                &x_data[SEG_LEN..2 * SEG_LEN],
                 x_data.len(),
                 "x.bin",
-                0,
+                1,
                 NUM_SEGS,
-                Some(part0_crc),
-            );
-            bodies.insert(file_mids[0][0].clone(), strip_yend_pcrc32(&seg0_yenc));
-            bodies.insert(
-                file_mids[0][1].clone(),
-                make_custom_file_crc_yenc(
-                    &x_data[SEG_LEN..2 * SEG_LEN],
-                    x_data.len(),
-                    "x.bin",
-                    1,
-                    NUM_SEGS,
-                    Some(part1_crc),
-                ),
-            );
-            // Omit `crc32=` on final seg 5 so any conflict must be preserved from segs 0..1.
-            let last_idx = NUM_SEGS - 1;
-            bodies.insert(
-                file_mids[0][last_idx].clone(),
-                make_custom_file_crc_yenc(
-                    &x_data[last_idx * SEG_LEN..],
-                    x_data.len(),
-                    "x.bin",
-                    last_idx,
-                    NUM_SEGS,
-                    None,
-                ),
-            );
-            let gate_mid = file_mids[0][3].clone();
-            run_case(tag, &nzb_xml, bodies, &gate_mid, path, true, &x_data).await;
-        }
+                Some(part1_crc),
+            ),
+        );
+        run_case(tag, &nzb_xml, bodies, &file_mids[0][3], path, true, &x_data).await;
     }
 }
