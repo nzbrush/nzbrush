@@ -1,43 +1,158 @@
+use super::super::super::checkpoint::DirectUnpackStats;
+use super::super::super::ingest::sanitize_log_filename;
 use super::super::super::*;
-use super::super::DirectUnpackTracker;
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::engine) struct DirectUnpackStats {
-    pub(in crate::engine) active_unpack_us: u64,
-    pub(in crate::engine) queued_peak_vols: usize,
-    pub(in crate::engine) queued_peak_bytes: u64,
-    pub(in crate::engine) unpacked_bytes: u64,
+pub(super) struct DirectUnpackTracker {
+    pub(super) enabled: bool,
+    pub(super) total_vols: usize,
+    logged_started: bool,
+    logged_aborted: bool,
+    #[cfg(test)]
+    pub(super) aborted_on: Option<(usize, String, String)>,
+    #[cfg(not(test))]
+    aborted_on: Option<(usize, String, String)>,
 }
 
-impl DirectUnpackStats {
-    pub(in crate::engine) fn direct_unpack_ms(self) -> u64 {
-        if self.active_unpack_us == 0 {
-            0
-        } else {
-            (self.active_unpack_us / 1000).max(1)
+impl DirectUnpackTracker {
+    pub(super) fn new(enabled: bool, total_vols: usize) -> Self {
+        Self {
+            enabled,
+            total_vols,
+            logged_started: false,
+            logged_aborted: false,
+            aborted_on: None,
         }
     }
 
-    pub(in crate::engine) fn bytes_per_sec(self) -> u64 {
-        let ms = self.direct_unpack_ms();
-        if ms > 0 && self.unpacked_bytes > 0 {
-            self.unpacked_bytes.saturating_mul(1000) / ms.max(1)
-        } else {
-            0
+    pub(super) fn mark_resumed_from_pause(&mut self, nzo_id: &str, first_vol: &str) {
+        tracing::debug!(
+            component = "download",
+            nzo_id = %nzo_id,
+            first_vol = %sanitize_log_filename(first_vol),
+            total_vols = self.total_vols,
+            resumed_from_pause = true,
+            "Direct Unpack started (resumed from paused session)"
+        );
+        self.logged_started = true;
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        nzo_id: &str,
+        direct_unpacker: &Option<DirectUnpacker>,
+        trigger_filename: &str,
+    ) {
+        let Some(du) = direct_unpacker.as_ref() else {
+            return;
+        };
+        let safe_trigger = sanitize_log_filename(trigger_filename);
+        if !self.logged_started && du.is_started() {
+            self.logged_started = true;
+            tracing::debug!(
+                component = "download",
+                nzo_id = %nzo_id,
+                first_vol = %safe_trigger,
+                total_vols = self.total_vols,
+                resumed_from_pause = false,
+                "Direct Unpack started"
+            );
+        }
+        if !self.logged_aborted && du.is_aborted() {
+            self.logged_aborted = true;
+            let reason = du.abort_reason().unwrap_or("unknown").to_string();
+            let relevant = self.logged_started
+                || self.total_vols > 0
+                || reason.contains("Direct Unpack")
+                || reason.contains("RAR")
+                || reason.contains("password")
+                || reason.contains("encrypted");
+            if relevant {
+                let vol_index = du.consumed_volume_count();
+                let safe_reason = sanitize_log_filename(&reason);
+                self.aborted_on = Some((vol_index, safe_trigger.clone(), safe_reason.clone()));
+                tracing::warn!(
+                    component = "download",
+                    nzo_id = %nzo_id,
+                    vol_index,
+                    filename = %safe_trigger,
+                    reason = %safe_reason,
+                    "Direct Unpack aborted mid-download; falling back to post-processing unpack"
+                );
+            }
         }
     }
 }
 
+#[cfg(test)]
 pub(in crate::engine) struct DirectUnpackFinalState {
     pub(in crate::engine) was_started: bool,
     pub(in crate::engine) was_aborted: bool,
-    pub(in crate::engine::download) abort_reason: Option<String>,
+    pub(super) abort_reason: Option<String>,
     pub(in crate::engine::download) report: Option<ExtractReport>,
-    pub(in crate::engine::download) tracker: DirectUnpackTracker,
+    pub(super) tracker: DirectUnpackTracker,
     pub(in crate::engine) stats: DirectUnpackStats,
-    pub(in crate::engine) drain_ms: u64,
+    pub(in crate::engine::download) drain_ms: u64,
+}
+
+#[cfg(not(test))]
+pub(in crate::engine::download) struct DirectUnpackFinalState {
+    pub(super) was_started: bool,
+    pub(super) was_aborted: bool,
+    pub(super) abort_reason: Option<String>,
+    pub(in crate::engine::download) report: Option<ExtractReport>,
+    pub(super) tracker: DirectUnpackTracker,
+    pub(in crate::engine::download) stats: DirectUnpackStats,
+    pub(in crate::engine::download) drain_ms: u64,
+}
+
+impl DirectUnpackFinalState {
+    pub(in crate::engine::download) fn format_summary(
+        &self,
+        include_report: bool,
+    ) -> (String, Option<String>) {
+        if !self.tracker.enabled {
+            return ("disabled".to_string(), None);
+        }
+        if include_report {
+            if let Some(ref rep) = self.report {
+                let n = rep.extracted_files.len();
+                let noun = if n == 1 { "file" } else { "files" };
+                return (
+                    format!("completed(extracted={n})"),
+                    Some(format!("Direct Unpack: completed ({n} {noun})")),
+                );
+            }
+        }
+        if let Some((_, ref fname, ref reason)) = self.tracker.aborted_on {
+            return (
+                format!("aborted(reason={reason})"),
+                Some(format!(
+                    "Direct Unpack: aborted on {fname} ({reason}), falling back to post-processing"
+                )),
+            );
+        }
+        if self.was_aborted && (self.was_started || self.tracker.total_vols > 0) {
+            let reason = self.abort_reason.as_deref().unwrap_or("unknown");
+            return (
+                format!("aborted(reason={reason})"),
+                Some(format!(
+                    "Direct Unpack: aborted ({reason}), falling back to post-processing"
+                )),
+            );
+        }
+        if self.was_started {
+            return (
+                "aborted(reason=incomplete archive volumes)".to_string(),
+                Some(
+                    "Direct Unpack: aborted (incomplete archive volumes), falling back to post-processing"
+                        .to_string(),
+                ),
+            );
+        }
+        ("not_applicable".to_string(), None)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -797,7 +912,7 @@ mod tests {
                 assert!(Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let (paused_du, _, _, _, _) = session.pause_and_into_parts().await;
+            let (paused_du, _, _, _) = session.pause_and_into_parts().await;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 engine.await_direct_unpack_worker_exit(id),

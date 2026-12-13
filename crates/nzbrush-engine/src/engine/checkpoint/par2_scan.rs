@@ -8,7 +8,7 @@ const PAR2_TYPE_RECV_SLIC: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 /// Walks 64-byte packet headers using `seek` (skipping multi-MB slice bodies), returning `true`
 /// on the first in-bounds `RecvSlic` header (`pkt_len >= 68`). Falls back to `load_par2_files`
 /// only when a partial/damaged PAR2 file needs interior magic rescanning.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(in crate::engine) fn file_has_par2_recovery_slices(path: &Path) -> bool {
     file_has_par2_recovery_slices_intact(path, false)
 }

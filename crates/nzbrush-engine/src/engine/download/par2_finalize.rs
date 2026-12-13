@@ -4,8 +4,8 @@ use super::super::checkpoint::{
 };
 use super::super::*;
 use super::{
-    disk_write_coord::DiskWriteCoordinator, DirectUnpackSession, DownloadPipelineTelemetry,
-    TelemetryEvent,
+    check_rar_volume, DirectUnpackSession, DirectUnpackVolume, DiskFileOp, DiskFileOpResult,
+    DiskWriteCoordinator, DownloadPipelineTelemetry, TelemetryEvent,
 };
 use nzbrush_core::storage::FileAssembler;
 
@@ -34,7 +34,7 @@ impl NzbEngine {
     fn assembler_rar_volume_hint(assembler: &FileAssembler, fpath: &Path) -> Option<bool> {
         assembler
             .cached_verified_prefix(8)
-            .map(|hdr| super::is_rar_volume_header(fpath, hdr))
+            .map(|hdr| check_rar_volume(fpath, Some(hdr)))
     }
 
     fn effective_truncate_prealloc(assembler: &FileAssembler) -> Option<u64> {
@@ -304,12 +304,15 @@ impl NzbEngine {
         let fpath = af.fpath.clone();
         let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
         disk_coord
-            .truncate_file(
-                fidx,
-                fpath,
-                spec.length,
-                prealloc_target,
+            .run_file_op(
+                DiskFileOp::Truncate {
+                    file_index: fidx,
+                    path: fpath,
+                    authoritative_len: spec.length,
+                    prealloc_target,
+                },
                 Some(af),
+                None,
                 telemetry,
             )
             .await?;
@@ -438,7 +441,14 @@ impl NzbEngine {
                 }
             }
         }
-        disk_coord.drain_deferred_flushes(active_files);
+        let _ = disk_coord
+            .run_file_op(
+                DiskFileOp::DrainDeferred,
+                None,
+                Some(active_files),
+                telemetry,
+            )
+            .await;
 
         let mut drained = std::mem::take(deferred_tentative).into_iter();
         let mut still_deferred = Vec::new();
@@ -464,16 +474,18 @@ impl NzbEngine {
 
             let rep = df.assembler.apply_authoritative_size_in_memory(spec.length);
             disk_coord
-                .truncate_file(
-                    df.file.file_index,
-                    df.fpath.clone(),
-                    spec.length,
-                    NzbEngine::effective_truncate_prealloc(&df.assembler),
+                .run_file_op(
+                    DiskFileOp::Truncate {
+                        file_index: df.file.file_index,
+                        path: df.fpath.clone(),
+                        authoritative_len: spec.length,
+                        prealloc_target: NzbEngine::effective_truncate_prealloc(&df.assembler),
+                    },
                     None,
+                    Some(active_files),
                     telemetry,
                 )
                 .await?;
-            disk_coord.drain_deferred_flushes(active_files);
             if !rep.evicted_segments.is_empty() {
                 df.verified_segment_count = df
                     .verified_segment_count
@@ -510,30 +522,35 @@ impl NzbEngine {
             }
             let staged_fin = match df.assembler.prepare_staged_finalize() {
                 Ok(plan) => match disk_coord
-                    .finalize_file(
-                        df.file.file_index,
-                        df.file.filename.clone(),
-                        df.fpath.clone(),
-                        plan.total_size,
-                        plan.prealloc_target,
-                        plan.need_disk_crc32,
+                    .run_file_op(
+                        DiskFileOp::Finalize {
+                            file_index: df.file.file_index,
+                            filename: df.file.filename.clone(),
+                            path: df.fpath.clone(),
+                            total_size: plan.total_size,
+                            prealloc_target: plan.prealloc_target,
+                            need_disk_crc32: plan.need_disk_crc32,
+                        },
                         None,
+                        Some(active_files),
                         telemetry,
                     )
                     .await
                 {
-                    Ok(disk_res) => {
+                    Ok(DiskFileOpResult::Finalized(disk_res)) => {
                         if disk_res.did_write_op {
                             telemetry.record(TelemetryEvent::DiskWriteOp(disk_res.elapsed));
                         }
                         df.assembler
                             .complete_staged_finalize(plan, disk_res.disk_crc32)
                     }
+                    Ok(_) => Err(NzbError::Storage(
+                        "Unexpected disk writer outcome for FinalizeFile".into(),
+                    )),
                     Err(e) => Err(e),
                 },
                 Err(e) => Err(e),
             };
-            disk_coord.drain_deferred_flushes(active_files);
 
             match staged_fin {
                 Ok(_fin) => {
@@ -550,18 +567,18 @@ impl NzbEngine {
                         NzbEngine::assembler_rar_volume_hint(&df.assembler, &df.fpath);
                     if rar_hint.is_none() && du_session.is_enabled() {
                         let p = df.fpath.clone();
-                        rar_hint = tokio::task::spawn_blocking(move || {
-                            super::probe_rar_volume_on_disk(&p)
-                        })
-                        .await
-                        .ok();
+                        rar_hint = tokio::task::spawn_blocking(move || check_rar_volume(&p, None))
+                            .await
+                            .ok();
                     }
-                    du_session.record_completed_volume_with_hint(
+                    du_session.record_volume(
                         df.order_idx,
                         &df.file.filename,
-                        Some(df.fpath),
-                        known_len,
-                        rar_hint,
+                        DirectUnpackVolume::Completed {
+                            path: df.fpath,
+                            known_bytes: known_len,
+                            is_rar_hint: rar_hint,
+                        },
                     );
                 }
                 Err(NzbError::DiskFull(msg)) => {
@@ -599,24 +616,28 @@ impl NzbEngine {
                         false,
                     )?;
                     if df.fpath.exists() {
-                        disk_coord
-                            .set_file_len_and_close(
-                                df.file.file_index,
-                                df.fpath.clone(),
-                                spec.length,
-                                false,
+                        let _ = disk_coord
+                            .run_file_op(
+                                DiskFileOp::SetLenAndClose {
+                                    file_index: df.file.file_index,
+                                    path: df.fpath.clone(),
+                                    target_len: spec.length,
+                                    only_if_shorter: false,
+                                },
                                 None,
+                                Some(active_files),
                                 telemetry,
                             )
                             .await;
-                        disk_coord.drain_deferred_flushes(active_files);
                         streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
                     }
-                    du_session.abort(
-                        "Incomplete/corrupt volume requires PAR2 repair",
+                    du_session.record_volume(
+                        df.order_idx,
                         &df.file.filename,
+                        DirectUnpackVolume::Failed {
+                            abort_reason: Some("Incomplete/corrupt volume requires PAR2 repair"),
+                        },
                     );
-                    du_session.record_completed_volume(df.order_idx, &df.file.filename, None);
                     if !(par2_verify_enabled && has_par2_recovery)
                         && !(had_overlap && full_auth_verify)
                     {
@@ -669,17 +690,22 @@ impl NzbEngine {
             })
         } else {
             let flush_res = disk_coord
-                .flush_active_file_to_disk(&mut af, telemetry)
+                .run_file_op(
+                    DiskFileOp::FlushActive,
+                    Some(&mut af),
+                    Some(active_files),
+                    telemetry,
+                )
                 .await;
-            disk_coord.drain_deferred_flushes(active_files);
             match flush_res {
-                Ok(opt_len) => opt_len.or_else(|| {
+                Ok(DiskFileOpResult::Flushed(opt_len)) => opt_len.or_else(|| {
                     af.fpath
                         .metadata()
                         .ok()
                         .filter(|m| m.is_file())
                         .map(|m| m.len())
                 }),
+                Ok(_) => None,
                 Err(NzbError::DiskFull(msg)) => {
                     job.bytes_downloaded = job
                         .bytes_downloaded
@@ -699,10 +725,15 @@ impl NzbEngine {
                         af.last_declared_file_crc_conflicted,
                     )?;
                     streaming_par2.clear_file_state(&af.file.filename);
-                    disk_coord
-                        .close_file(af.file.file_index, Some(&mut af), telemetry)
+                    let fidx = af.file.file_index;
+                    let _ = disk_coord
+                        .run_file_op(
+                            DiskFileOp::Close { file_index: fidx },
+                            Some(&mut af),
+                            Some(active_files),
+                            telemetry,
+                        )
                         .await;
-                    disk_coord.drain_deferred_flushes(active_files);
                     af.assembler.close_open_file();
                     return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
                 }
@@ -726,10 +757,15 @@ impl NzbEngine {
                         af.last_declared_file_crc_conflicted,
                     )?;
                     streaming_par2.clear_file_state(&fname);
-                    disk_coord
-                        .close_file(af.file.file_index, Some(&mut af), telemetry)
+                    let fidx = af.file.file_index;
+                    let _ = disk_coord
+                        .run_file_op(
+                            DiskFileOp::Close { file_index: fidx },
+                            Some(&mut af),
+                            Some(active_files),
+                            telemetry,
+                        )
                         .await;
-                    disk_coord.drain_deferred_flushes(active_files);
                     af.assembler.close_open_file();
                     return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
                         "Storage I/O error writing '{fname}': {e}"
@@ -828,16 +864,18 @@ impl NzbEngine {
                     let fpath = af.fpath.clone();
                     let prealloc_target = NzbEngine::effective_truncate_prealloc(&af.assembler);
                     disk_coord
-                        .truncate_file(
-                            fidx,
-                            fpath,
-                            contig,
-                            prealloc_target,
+                        .run_file_op(
+                            DiskFileOp::Truncate {
+                                file_index: fidx,
+                                path: fpath,
+                                authoritative_len: contig,
+                                prealloc_target,
+                            },
                             Some(&mut af),
+                            Some(active_files),
                             telemetry,
                         )
                         .await?;
-                    disk_coord.drain_deferred_flushes(active_files);
                 }
             }
         } else if !is_par2_on_disk && af.assembler.authoritative_size().is_none() {
@@ -868,7 +906,14 @@ impl NzbEngine {
                     metrics,
                 )
                 .await?;
-                disk_coord.drain_deferred_flushes(active_files);
+                let _ = disk_coord
+                    .run_file_op(
+                        DiskFileOp::DrainDeferred,
+                        None,
+                        Some(active_files),
+                        telemetry,
+                    )
+                    .await;
             }
         }
 
@@ -879,10 +924,15 @@ impl NzbEngine {
                 || af.assembler.overlap_conflict().is_some())
             && has_more_files
         {
-            disk_coord
-                .close_file(af.file.file_index, Some(&mut af), telemetry)
+            let fidx = af.file.file_index;
+            let _ = disk_coord
+                .run_file_op(
+                    DiskFileOp::Close { file_index: fidx },
+                    Some(&mut af),
+                    Some(active_files),
+                    telemetry,
+                )
                 .await;
-            disk_coord.drain_deferred_flushes(active_files);
             af.assembler.close_open_file();
             deferred_tentative.push(DeferredTentativeFile {
                 order_idx: af.order_idx,
@@ -947,31 +997,36 @@ impl NzbEngine {
                 let fname = af.file.filename.clone();
                 let fpath = af.fpath.clone();
                 match disk_coord
-                    .finalize_file(
-                        fidx,
-                        fname,
-                        fpath,
-                        plan.total_size,
-                        plan.prealloc_target,
-                        plan.need_disk_crc32,
+                    .run_file_op(
+                        DiskFileOp::Finalize {
+                            file_index: fidx,
+                            filename: fname,
+                            path: fpath,
+                            total_size: plan.total_size,
+                            prealloc_target: plan.prealloc_target,
+                            need_disk_crc32: plan.need_disk_crc32,
+                        },
                         Some(&mut af),
+                        Some(active_files),
                         telemetry,
                     )
                     .await
                 {
-                    Ok(disk_res) => {
+                    Ok(DiskFileOpResult::Finalized(disk_res)) => {
                         if disk_res.did_write_op {
                             telemetry.record(TelemetryEvent::DiskWriteOp(disk_res.elapsed));
                         }
                         af.assembler
                             .complete_staged_finalize(plan, disk_res.disk_crc32)
                     }
+                    Ok(_) => Err(NzbError::Storage(
+                        "Unexpected disk writer outcome for FinalizeFile".into(),
+                    )),
                     Err(e) => Err(e),
                 }
             }
             Err(e) => Err(e),
         };
-        disk_coord.drain_deferred_flushes(active_files);
 
         match staged_fin {
             Ok(_fin) => {
@@ -1011,36 +1066,47 @@ impl NzbEngine {
                 };
                 if rar_hint.is_none() && du_session.is_enabled() {
                     let p = af.fpath.clone();
-                    rar_hint =
-                        tokio::task::spawn_blocking(move || super::probe_rar_volume_on_disk(&p))
-                            .await
-                            .ok();
+                    rar_hint = tokio::task::spawn_blocking(move || check_rar_volume(&p, None))
+                        .await
+                        .ok();
                 }
-                du_session.record_completed_volume_with_hint(
+                du_session.record_volume(
                     af.order_idx,
                     &af.file.filename,
-                    Some(af.fpath),
-                    known_len,
-                    rar_hint,
+                    DirectUnpackVolume::Completed {
+                        path: af.fpath,
+                        known_bytes: known_len,
+                        is_rar_hint: rar_hint,
+                    },
                 );
                 Ok(None)
             }
             Err(NzbError::DiskFull(msg)) => {
                 streaming_par2.clear_file_state(&af.file.filename);
-                disk_coord
-                    .close_file(af.file.file_index, Some(&mut af), telemetry)
+                let fidx = af.file.file_index;
+                let _ = disk_coord
+                    .run_file_op(
+                        DiskFileOp::Close { file_index: fidx },
+                        Some(&mut af),
+                        Some(active_files),
+                        telemetry,
+                    )
                     .await;
-                disk_coord.drain_deferred_flushes(active_files);
                 af.assembler.close_open_file();
                 Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)))
             }
             Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
                 let fname = af.file.filename.clone();
                 streaming_par2.clear_file_state(&fname);
-                disk_coord
-                    .close_file(af.file.file_index, Some(&mut af), telemetry)
+                let fidx = af.file.file_index;
+                let _ = disk_coord
+                    .run_file_op(
+                        DiskFileOp::Close { file_index: fidx },
+                        Some(&mut af),
+                        Some(active_files),
+                        telemetry,
+                    )
                     .await;
-                disk_coord.drain_deferred_flushes(active_files);
                 af.assembler.close_open_file();
                 Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(format!(
                     "Storage I/O error writing '{fname}': {e}"
@@ -1052,26 +1118,41 @@ impl NzbEngine {
                 let had_pending_before_err_flush = af.assembler.cached_bytes() > 0;
                 if had_pending_before_err_flush {
                     match disk_coord
-                        .flush_active_file_to_disk(&mut af, telemetry)
+                        .run_file_op(
+                            DiskFileOp::FlushActive,
+                            Some(&mut af),
+                            Some(active_files),
+                            telemetry,
+                        )
                         .await
                     {
                         Ok(_) => {}
                         Err(NzbError::DiskFull(msg)) => {
                             streaming_par2.clear_file_state(&af.file.filename);
-                            disk_coord
-                                .close_file(af.file.file_index, Some(&mut af), telemetry)
+                            let fidx = af.file.file_index;
+                            let _ = disk_coord
+                                .run_file_op(
+                                    DiskFileOp::Close { file_index: fidx },
+                                    Some(&mut af),
+                                    Some(active_files),
+                                    telemetry,
+                                )
                                 .await;
-                            disk_coord.drain_deferred_flushes(active_files);
                             af.assembler.close_open_file();
                             return Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)));
                         }
                         Err(io_err @ NzbError::Io(_)) | Err(io_err @ NzbError::Storage(_)) => {
                             let fname = af.file.filename.clone();
                             streaming_par2.clear_file_state(&fname);
-                            disk_coord
-                                .close_file(af.file.file_index, Some(&mut af), telemetry)
+                            let fidx = af.file.file_index;
+                            let _ = disk_coord
+                                .run_file_op(
+                                    DiskFileOp::Close { file_index: fidx },
+                                    Some(&mut af),
+                                    Some(active_files),
+                                    telemetry,
+                                )
                                 .await;
-                            disk_coord.drain_deferred_flushes(active_files);
                             af.assembler.close_open_file();
                             return Ok(Some(DownloadPhaseOutcome::InterruptedForRecovery(
                                 format!("Storage I/O error writing '{fname}': {io_err}"),
@@ -1079,12 +1160,16 @@ impl NzbEngine {
                         }
                         Err(_) => {}
                     }
-                    disk_coord.drain_deferred_flushes(active_files);
                 }
-                disk_coord
-                    .close_file(af.file.file_index, Some(&mut af), telemetry)
+                let fidx = af.file.file_index;
+                let _ = disk_coord
+                    .run_file_op(
+                        DiskFileOp::Close { file_index: fidx },
+                        Some(&mut af),
+                        Some(active_files),
+                        telemetry,
+                    )
                     .await;
-                disk_coord.drain_deferred_flushes(active_files);
                 af.assembler.close_open_file();
 
                 let post_flush_file_len = af
@@ -1181,50 +1266,53 @@ impl NzbEngine {
                         if af.fpath.exists() {
                             let fidx = af.file.file_index;
                             let fpath = af.fpath.clone();
-                            disk_coord
-                                .set_file_len_and_close(
-                                    fidx,
-                                    fpath,
-                                    auth_total,
-                                    false,
+                            let _ = disk_coord
+                                .run_file_op(
+                                    DiskFileOp::SetLenAndClose {
+                                        file_index: fidx,
+                                        path: fpath,
+                                        target_len: auth_total,
+                                        only_if_shorter: false,
+                                    },
                                     Some(&mut af),
+                                    Some(active_files),
                                     telemetry,
                                 )
                                 .await;
-                            disk_coord.drain_deferred_flushes(active_files);
                         }
                     } else if !had_tentative_conflict {
                         if let Some(total) = af.assembler.total_size() {
                             if af.fpath.exists() {
                                 let fidx = af.file.file_index;
                                 let fpath = af.fpath.clone();
-                                disk_coord
-                                    .set_file_len_and_close(
-                                        fidx,
-                                        fpath,
-                                        total,
-                                        true,
+                                let _ = disk_coord
+                                    .run_file_op(
+                                        DiskFileOp::SetLenAndClose {
+                                            file_index: fidx,
+                                            path: fpath,
+                                            target_len: total,
+                                            only_if_shorter: true,
+                                        },
                                         Some(&mut af),
+                                        Some(active_files),
                                         telemetry,
                                     )
                                     .await;
-                                disk_coord.drain_deferred_flushes(active_files);
                             }
                         }
                     }
                     streaming_par2.record_file_disk_signature(&af.file.filename, &af.fpath);
                 }
-                if !is_par2_on_disk
+                let abort_reason = (!is_par2_on_disk
                     && (!is_ignorable_aux
                         || nzbrush_core::archive::parse_rar_volume_name(&af.file.filename)
-                            .is_some())
-                {
-                    du_session.abort(
-                        "Incomplete/corrupt volume requires PAR2 repair",
-                        &af.file.filename,
-                    );
-                }
-                du_session.record_completed_volume(af.order_idx, &af.file.filename, None);
+                            .is_some()))
+                .then_some("Incomplete/corrupt volume requires PAR2 repair");
+                du_session.record_volume(
+                    af.order_idx,
+                    &af.file.filename,
+                    DirectUnpackVolume::Failed { abort_reason },
+                );
 
                 // Per-file check: an unprotected file with conflicting yEnc sizes or conflicting
                 // overlapping segments fails immediately unless THIS file itself is missing its
@@ -1281,5 +1369,126 @@ impl NzbEngine {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_barriered_active_file(
+        &self,
+        job: &mut JobRecord,
+        cfg: &Config,
+        mut af: ActiveFileState,
+        flushed_len: Option<u64>,
+        has_more_pending_files: bool,
+        par2_pending_files: &mut usize,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        deferred_tentative: &mut Vec<DeferredTentativeFile>,
+        streaming_par2: &mut StreamingPar2Verifier,
+        du_session: &mut DirectUnpackSession,
+        disk_coord: &mut DiskWriteCoordinator,
+        telemetry: &mut DownloadPipelineTelemetry,
+        missing_data_segments: &mut usize,
+        has_confirmed_recovery: &mut bool,
+        uninspected_recovery_candidates: &mut HashSet<usize>,
+        dedup_sibling_indices: &HashSet<usize>,
+        ignorable_aux_indices: &HashSet<usize>,
+        segments_missing: &mut u64,
+        file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
+        file_total_segs: &HashMap<usize, (String, u64)>,
+    ) -> Result<Option<DownloadPhaseOutcome>> {
+        let file_idx = af.file.file_index;
+        if af.deferred_segments > 0 {
+            let db_flush_started = Instant::now();
+            let db_flush_res = NzbEngine::flush_segment_db_batches(
+                &self.store,
+                &job.nzo_id,
+                file_idx,
+                &mut af.pending_db_verified,
+                &mut af.pending_delta_bytes,
+                &mut af.pending_db_states,
+                &mut af.file_meta_dirty,
+                af.last_total_size,
+                af.last_declared_crc32,
+                af.last_has_unverified_part_crc,
+                af.last_declared_file_crc_conflicted,
+            );
+            telemetry.record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
+            db_flush_res?;
+            let is_par2 = af.file.is_par2;
+            self.save_clean_resume_state_for_file(
+                &job.nzo_id,
+                file_idx,
+                af,
+                cfg.direct_write,
+                cfg.article_cache_limit_bytes,
+            );
+            if is_par2 {
+                *par2_pending_files = par2_pending_files.saturating_sub(1);
+            }
+            return Ok(None);
+        }
+
+        if af.file.is_par2 {
+            *par2_pending_files = par2_pending_files.saturating_sub(1);
+        }
+        let has_more_files = has_more_pending_files || !active_files.is_empty();
+        let af_idx = af.file.file_index;
+        let af_name = af.file.filename.clone();
+        let af_is_par2 = af.file.is_par2;
+        let af_verified = af.verified_segment_count;
+        let af_size = af.assembler.total_size().or(af.last_total_size);
+        let af_crc = af
+            .assembler
+            .declared_file_crc32()
+            .or(af.last_declared_crc32);
+        let missing_before = *missing_data_segments;
+        let finalize_started = Instant::now();
+        let fin_res = NzbEngine::finalize_or_defer_active_file(
+            &self.store,
+            job,
+            cfg,
+            af,
+            Some(flushed_len),
+            active_files,
+            deferred_tentative,
+            streaming_par2,
+            du_session,
+            disk_coord,
+            telemetry,
+            missing_data_segments,
+            &self.limiter.metrics,
+            has_confirmed_recovery,
+            uninspected_recovery_candidates,
+            has_more_files,
+            dedup_sibling_indices.contains(&af_idx),
+            ignorable_aux_indices.contains(&af_idx),
+        )
+        .await;
+        telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
+        let fin_res = fin_res?;
+        let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
+        if missing_delta > 0 {
+            *segments_missing = segments_missing.saturating_add(missing_delta);
+            NzbEngine::record_file_missing(
+                file_missing_segs,
+                file_total_segs,
+                af_idx,
+                &af_name,
+                missing_delta,
+            );
+        }
+        NzbEngine::log_file_completed(
+            &job.nzo_id,
+            af_idx,
+            &af_name,
+            af_is_par2,
+            af_size,
+            af_crc,
+            af_verified,
+            file_missing_segs
+                .get(&af_idx)
+                .map(|(_, m, _)| *m)
+                .unwrap_or(0),
+        );
+        Ok(fin_res)
     }
 }

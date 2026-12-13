@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::download::{DirectUnpackSession, DirectUnpackTracker};
+use crate::engine::download::DirectUnpackSession;
 use nzbrush_core::archive::{create_rar4_volumes_real, DirectUnpacker};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::yenc::encode_yenc;
@@ -295,9 +295,7 @@ async fn direct_unpack_session_tracks_live_backlog_peaks_and_throughput_stats() 
     let unpack_dir = tmp.path().join("_UNPACK_stats");
     let du =
         DirectUnpacker::with_password_strings(unpack_dir, false, vec!["du-stats-pw".to_string()]);
-    let tracker = DirectUnpackTracker::new(true, 3);
-    let mut session =
-        DirectUnpackSession::new("nzo-stats", Some(du), tracker, 0, BTreeMap::new(), None);
+    let mut session = DirectUnpackSession::new_for_test("nzo-stats", Some(du), true, 3);
     session.install_engine_test_hooks(
         "nzo-stats",
         Some(Arc::new(move |_, idx| {

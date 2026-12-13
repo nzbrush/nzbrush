@@ -33,25 +33,6 @@ pub(in crate::engine) fn take_job_disk_io_test_snapshot(
     JOB_DISK_IO_TEST_SNAPSHOTS.lock().remove(nzo_id)
 }
 
-/// Unconditionally clears `ProviderPool::set_downstream_backpressure(false)` when
-/// `download_job_files_inner` exits via any path (completion, pause, cancel, error, or unwind).
-pub(super) struct DownstreamBackpressureGuard<'a> {
-    pool: &'a ProviderPool,
-}
-
-impl<'a> DownstreamBackpressureGuard<'a> {
-    pub(super) fn new(pool: &'a ProviderPool) -> Self {
-        pool.set_downstream_backpressure(false);
-        Self { pool }
-    }
-}
-
-impl Drop for DownstreamBackpressureGuard<'_> {
-    fn drop(&mut self) {
-        self.pool.set_downstream_backpressure(false);
-    }
-}
-
 struct DeferredFileFlush {
     file_index: usize,
     written_runs: Vec<(u64, u64)>,
@@ -68,6 +49,48 @@ pub(super) enum DiskEventStep {
     },
     OtherOpCompleted,
     FatalError(DownloadPhaseOutcome),
+}
+
+type ReadyFinalizeList = Vec<(u64, usize, Option<u64>)>;
+
+pub(super) struct DiskQueueBudget {
+    pub(super) has_pending_work: bool,
+    pub(super) can_accept_decode: bool,
+    pub(super) can_dispatch_work: bool,
+}
+
+pub(super) enum DiskFileOp {
+    DrainDeferred,
+    FlushActive,
+    Truncate {
+        file_index: usize,
+        path: PathBuf,
+        authoritative_len: u64,
+        prealloc_target: Option<u64>,
+    },
+    SetLenAndClose {
+        file_index: usize,
+        path: PathBuf,
+        target_len: u64,
+        only_if_shorter: bool,
+    },
+    Close {
+        file_index: usize,
+    },
+    Finalize {
+        file_index: usize,
+        filename: String,
+        path: PathBuf,
+        total_size: u64,
+        prealloc_target: Option<u64>,
+        need_disk_crc32: bool,
+    },
+}
+
+pub(super) enum DiskFileOpResult {
+    Done,
+    Flushed(Option<u64>),
+    Finalized(DiskFinalizeResult),
 }
 
 /// Async coordinator bridging `stream_loop` / `par2_finalize` / `summary` with the dedicated
@@ -170,36 +193,48 @@ impl DiskWriteCoordinator {
     }
 
     #[inline]
-    pub(super) fn observe_active_file_count(&mut self, active_count: usize) {
+    fn observe_active_file_count(&mut self, active_count: usize) {
         if active_count > self.peak_active_files {
             self.peak_active_files = active_count;
         }
     }
 
-    #[inline]
-    pub(super) fn queued_bytes(&self) -> usize {
-        self.queued_bytes
+    pub(super) fn poll_step(
+        &mut self,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        cfg: &Config,
+        open_handles_capacity: usize,
+    ) -> std::result::Result<(ReadyFinalizeList, usize), DownloadPhaseOutcome> {
+        self.drain_deferred_flushes(active_files);
+        self.observe_active_file_count(active_files.len());
+        if let Some(err_out) = self.latched_error.take() {
+            return Err(err_out);
+        }
+        let ready = self.ready_finalize_files.drain(..).collect();
+        let max_active = self.max_active_files(cfg, open_handles_capacity);
+        Ok((ready, max_active))
     }
 
-    #[inline]
-    pub(super) fn queue_cap_bytes(&self) -> usize {
-        self.queue_cap_bytes
+    pub(super) fn queue_budget(
+        &self,
+        in_flight_budget_bytes: usize,
+        inflight_byte_budget: usize,
+        awaiting_fail_fast_finalize: bool,
+    ) -> DiskQueueBudget {
+        let has_pending_work = self.pending_batches > 0 || self.pending_ops > 0;
+        let can_accept_decode = self.queued_bytes < self.queue_cap_bytes;
+        let can_dispatch_work = !awaiting_fail_fast_finalize
+            && can_accept_decode
+            && in_flight_budget_bytes.saturating_add(self.queued_bytes)
+                <= inflight_byte_budget.saturating_mul(2);
+        DiskQueueBudget {
+            has_pending_work,
+            can_accept_decode,
+            can_dispatch_work,
+        }
     }
 
-    #[inline]
-    pub(super) fn has_pending_work(&self) -> bool {
-        self.pending_batches > 0 || self.pending_ops > 0
-    }
-
-    pub(super) fn take_latched_error(&mut self) -> Option<DownloadPhaseOutcome> {
-        self.latched_error.take()
-    }
-
-    pub(super) fn pop_ready_finalize_file(&mut self) -> Option<(u64, usize, Option<u64>)> {
-        self.ready_finalize_files.pop_front()
-    }
-
-    pub(super) fn max_active_files(&self, cfg: &Config, open_handles_capacity: usize) -> usize {
+    fn max_active_files(&self, cfg: &Config, open_handles_capacity: usize) -> usize {
         self.write_latency_monitor
             .current_params()
             .max_active_files
@@ -208,7 +243,7 @@ impl DiskWriteCoordinator {
             .max(1)
     }
 
-    pub(super) fn flush_and_spill_bytes(
+    fn flush_and_spill_bytes(
         &self,
         cfg: &Config,
         caching_files: usize,
@@ -259,7 +294,7 @@ impl DiskWriteCoordinator {
         self.pool.set_downstream_backpressure(false);
     }
 
-    pub(super) fn enqueue_write_batch(&mut self, batch: DiskWriteBatch) -> Result<()> {
+    fn enqueue_write_batch(&mut self, batch: DiskWriteBatch) -> Result<()> {
         let Some(ref writer) = self.writer else {
             return Err(NzbError::Storage("Disk writer already shut down".into()));
         };
@@ -277,7 +312,7 @@ impl DiskWriteCoordinator {
 
     /// Enqueue any remaining buffered segments for `af` followed by a non-blocking `FlushBarrier`
     /// so `stream_loop` continues receiving NNTP traffic while `DiskWriter` drains prior writes.
-    pub(super) fn enqueue_file_end_barrier(&mut self, af: &mut ActiveFileState) -> Result<()> {
+    fn enqueue_file_end_barrier(&mut self, af: &mut ActiveFileState) -> Result<()> {
         if af.awaiting_finalize_op.is_some() {
             return Ok(());
         }
@@ -301,8 +336,99 @@ impl DiskWriteCoordinator {
         Ok(())
     }
 
-    pub(super) async fn recv_event(&mut self) -> Option<DiskWriteEvent> {
-        self.event_rx.recv().await
+    /// Flush per-file threshold batches, enqueue end-of-file barrier when `remaining_segments == 0`,
+    /// and enforce the global indirect-write RAM cap across `active_files`.
+    pub(super) fn flush_assembler_batches(
+        &mut self,
+        file_idx: usize,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        cfg: &Config,
+        caching_files_if_accepted: Option<usize>,
+        inflight_byte_budget: usize,
+        finalize_if_complete: bool,
+    ) -> Result<()> {
+        self.observe_active_file_count(active_files.len());
+        let thresholds = caching_files_if_accepted
+            .map(|caching| self.flush_and_spill_bytes(cfg, caching, inflight_byte_budget));
+        if let Some(af) = active_files.get_mut(&file_idx) {
+            if let Some((flush_bytes, spill_bytes)) = thresholds {
+                if af.assembler.cached_bytes() >= flush_bytes.min(spill_bytes) {
+                    if let Some(batch) = af.assembler.take_flush_batch(
+                        af.file.file_index,
+                        &af.file.filename,
+                        flush_bytes,
+                        spill_bytes,
+                    ) {
+                        self.enqueue_write_batch(batch)?;
+                    }
+                }
+            }
+            if finalize_if_complete && af.remaining_segments == 0 {
+                self.enqueue_file_end_barrier(af)?;
+            }
+        }
+        if finalize_if_complete && !cfg.direct_write && active_files.len() > 1 {
+            let global_cache_limit = cfg.article_cache_limit_bytes.max(64 * 1024);
+            let mut total_cached: usize = active_files
+                .values()
+                .map(|a| a.assembler.cached_bytes())
+                .sum();
+            if total_cached >= global_cache_limit {
+                let mut fidxs: Vec<usize> = active_files.keys().copied().collect();
+                fidxs.sort_unstable();
+                for fidx in &fidxs {
+                    if total_cached < global_cache_limit {
+                        break;
+                    }
+                    if let Some(a) = active_files.get_mut(fidx) {
+                        if a.awaiting_finalize_op.is_none() {
+                            if let Some(batch) = a.assembler.take_sequential_flush_batch(
+                                a.file.file_index,
+                                &a.file.filename,
+                                1,
+                            ) {
+                                total_cached = total_cached.saturating_sub(batch.total_bytes);
+                                self.enqueue_write_batch(batch)?;
+                            }
+                        }
+                    }
+                }
+                while total_cached >= global_cache_limit {
+                    let Some(victim_idx) = active_files
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.awaiting_finalize_op.is_none() && a.assembler.cached_bytes() > 0
+                        })
+                        .max_by_key(|(idx, a)| (a.assembler.cached_bytes(), *idx))
+                        .map(|(&idx, _)| idx)
+                    else {
+                        break;
+                    };
+                    let Some(a) = active_files.get_mut(&victim_idx) else {
+                        break;
+                    };
+                    let Some(batch) = a
+                        .assembler
+                        .take_all_flush_batch(a.file.file_index, &a.file.filename)
+                    else {
+                        break;
+                    };
+                    total_cached = total_cached.saturating_sub(batch.total_bytes);
+                    self.enqueue_write_batch(batch)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn next_event_step(
+        &mut self,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        telemetry: &mut DownloadPipelineTelemetry,
+    ) -> Option<DiskEventStep> {
+        let ev = self.event_rx.recv().await?;
+        self.observe_active_file_count(active_files.len());
+        Some(self.handle_stream_event(ev, active_files, telemetry))
     }
 
     fn apply_flush_to_active_file(
@@ -335,10 +461,7 @@ impl DiskWriteCoordinator {
         }
     }
 
-    pub(super) fn drain_deferred_flushes(
-        &mut self,
-        active_files: &mut HashMap<usize, ActiveFileState>,
-    ) {
+    fn drain_deferred_flushes(&mut self, active_files: &mut HashMap<usize, ActiveFileState>) {
         while let Some(df) = self.deferred_flushes.pop_front() {
             if let Some(af) = active_files.get_mut(&df.file_index) {
                 Self::apply_flush_to_active_file(af, &df.written_runs, df.verified_segs);
@@ -346,7 +469,7 @@ impl DiskWriteCoordinator {
         }
     }
 
-    pub(super) fn handle_stream_event(
+    fn handle_stream_event(
         &mut self,
         ev: DiskWriteEvent,
         active_files: &mut HashMap<usize, ActiveFileState>,
@@ -487,148 +610,168 @@ impl DiskWriteCoordinator {
         ))
     }
 
-    pub(super) async fn flush_active_file_to_disk(
+    pub(super) async fn run_file_op(
         &mut self,
-        af: &mut ActiveFileState,
+        op: DiskFileOp,
+        mut focused_af: Option<&mut ActiveFileState>,
+        active_files: Option<&mut HashMap<usize, ActiveFileState>>,
         telemetry: &mut DownloadPipelineTelemetry,
-    ) -> Result<Option<u64>> {
-        if let Some(batch) = af
-            .assembler
-            .take_all_flush_batch(af.file.file_index, &af.file.filename)
-        {
-            self.enqueue_write_batch(batch)?;
-        }
-        let op_id = self.alloc_op_id();
-        let Some(ref writer) = self.writer else {
-            return Err(NzbError::Storage("Disk writer already shut down".into()));
-        };
-        writer.send(DiskWriteCommand::FlushBarrier {
-            op_id,
-            file_index: af.file.file_index,
-            close_handle: false,
-        })?;
-        self.pending_ops += 1;
-        match self.wait_for_op(op_id, Some(af), telemetry).await? {
-            DiskOpOutcome::Flushed { file_len, .. } => Ok(file_len),
-            _ => Ok(None),
-        }
-    }
-
-    pub(super) async fn truncate_file(
-        &mut self,
-        file_index: usize,
-        path: PathBuf,
-        authoritative_len: u64,
-        prealloc_target: Option<u64>,
-        focused_af: Option<&mut ActiveFileState>,
-        telemetry: &mut DownloadPipelineTelemetry,
-    ) -> Result<()> {
-        let op_id = self.alloc_op_id();
-        let Some(ref writer) = self.writer else {
-            return Err(NzbError::Storage("Disk writer already shut down".into()));
-        };
-        writer.send(DiskWriteCommand::TruncateFile {
-            op_id,
-            file_index,
-            path,
-            authoritative_len,
-            prealloc_target,
-        })?;
-        self.pending_ops += 1;
-        match self.wait_for_op(op_id, focused_af, telemetry).await? {
-            DiskOpOutcome::Truncated(res) => res,
-            _ => Ok(()),
-        }
-    }
-
-    pub(super) async fn set_file_len_and_close(
-        &mut self,
-        file_index: usize,
-        path: PathBuf,
-        target_len: u64,
-        only_if_shorter: bool,
-        focused_af: Option<&mut ActiveFileState>,
-        telemetry: &mut DownloadPipelineTelemetry,
-    ) {
-        let op_id = self.alloc_op_id();
-        let Some(ref writer) = self.writer else {
-            return;
-        };
-        if writer
-            .send(DiskWriteCommand::SetFileLenAndClose {
-                op_id,
+    ) -> Result<DiskFileOpResult> {
+        let res = match op {
+            DiskFileOp::DrainDeferred => Ok(DiskFileOpResult::Done),
+            DiskFileOp::FlushActive => {
+                let Some(af) = focused_af.as_deref_mut() else {
+                    return Err(NzbError::Storage(
+                        "FlushActive requires focused ActiveFileState".into(),
+                    ));
+                };
+                if let Some(batch) = af
+                    .assembler
+                    .take_all_flush_batch(af.file.file_index, &af.file.filename)
+                {
+                    self.enqueue_write_batch(batch)?;
+                }
+                let file_index = af.file.file_index;
+                let op_id = self.alloc_op_id();
+                let Some(ref writer) = self.writer else {
+                    return Err(NzbError::Storage("Disk writer already shut down".into()));
+                };
+                writer.send(DiskWriteCommand::FlushBarrier {
+                    op_id,
+                    file_index,
+                    close_handle: false,
+                })?;
+                self.pending_ops += 1;
+                match self.wait_for_op(op_id, focused_af, telemetry).await {
+                    Ok(DiskOpOutcome::Flushed { file_len, .. }) => {
+                        Ok(DiskFileOpResult::Flushed(file_len))
+                    }
+                    Ok(_) => Ok(DiskFileOpResult::Flushed(None)),
+                    Err(e) => Err(e),
+                }
+            }
+            DiskFileOp::Truncate {
+                file_index,
+                path,
+                authoritative_len,
+                prealloc_target,
+            } => {
+                let op_id = self.alloc_op_id();
+                let Some(ref writer) = self.writer else {
+                    return Err(NzbError::Storage("Disk writer already shut down".into()));
+                };
+                writer.send(DiskWriteCommand::TruncateFile {
+                    op_id,
+                    file_index,
+                    path,
+                    authoritative_len,
+                    prealloc_target,
+                })?;
+                self.pending_ops += 1;
+                match self.wait_for_op(op_id, focused_af, telemetry).await {
+                    Ok(DiskOpOutcome::Truncated(inner)) => inner.map(|()| DiskFileOpResult::Done),
+                    Ok(_) => Ok(DiskFileOpResult::Done),
+                    Err(e) => Err(e),
+                }
+            }
+            DiskFileOp::SetLenAndClose {
                 file_index,
                 path,
                 target_len,
                 only_if_shorter,
-            })
-            .is_ok()
-        {
-            self.pending_ops += 1;
-            let _ = self.wait_for_op(op_id, focused_af, telemetry).await;
-        }
-    }
-
-    pub(super) async fn close_file(
-        &mut self,
-        file_index: usize,
-        focused_af: Option<&mut ActiveFileState>,
-        telemetry: &mut DownloadPipelineTelemetry,
-    ) {
-        let op_id = self.alloc_op_id();
-        let Some(ref writer) = self.writer else {
-            return;
-        };
-        if writer
-            .send(DiskWriteCommand::CloseFile {
-                op_id: Some(op_id),
+            } => {
+                let op_id = self.alloc_op_id();
+                if let Some(ref writer) = self.writer {
+                    if writer
+                        .send(DiskWriteCommand::SetFileLenAndClose {
+                            op_id,
+                            file_index,
+                            path,
+                            target_len,
+                            only_if_shorter,
+                        })
+                        .is_ok()
+                    {
+                        self.pending_ops += 1;
+                        let _ = self.wait_for_op(op_id, focused_af, telemetry).await;
+                    }
+                }
+                Ok(DiskFileOpResult::Done)
+            }
+            DiskFileOp::Close { file_index } => {
+                let op_id = self.alloc_op_id();
+                if let Some(ref writer) = self.writer {
+                    if writer
+                        .send(DiskWriteCommand::CloseFile {
+                            op_id: Some(op_id),
+                            file_index,
+                        })
+                        .is_ok()
+                    {
+                        self.pending_ops += 1;
+                        let _ = self.wait_for_op(op_id, focused_af, telemetry).await;
+                    }
+                }
+                Ok(DiskFileOpResult::Done)
+            }
+            DiskFileOp::Finalize {
                 file_index,
-            })
-            .is_ok()
-        {
-            self.pending_ops += 1;
-            let _ = self.wait_for_op(op_id, focused_af, telemetry).await;
+                filename,
+                path,
+                total_size,
+                prealloc_target,
+                need_disk_crc32,
+            } => {
+                let op_id = self.alloc_op_id();
+                let Some(ref writer) = self.writer else {
+                    return Err(NzbError::Storage("Disk writer already shut down".into()));
+                };
+                writer.send(DiskWriteCommand::FinalizeFile {
+                    op_id,
+                    file_index,
+                    filename,
+                    path,
+                    total_size,
+                    prealloc_target,
+                    need_disk_crc32,
+                })?;
+                self.pending_ops += 1;
+                match self.wait_for_op(op_id, focused_af, telemetry).await {
+                    Ok(DiskOpOutcome::Finalized(inner)) => inner.map(DiskFileOpResult::Finalized),
+                    Ok(_) => Err(NzbError::Storage(
+                        "Unexpected disk writer outcome for FinalizeFile".into(),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Some(active) = active_files {
+            self.drain_deferred_flushes(active);
         }
+        res
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finalize_file(
+    pub(super) async fn shutdown(
         &mut self,
-        file_index: usize,
-        filename: String,
-        path: PathBuf,
-        total_size: u64,
-        prealloc_target: Option<u64>,
-        need_disk_crc32: bool,
-        focused_af: Option<&mut ActiveFileState>,
+        abort: bool,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        deferred_tentative: &mut [DeferredTentativeFile],
         telemetry: &mut DownloadPipelineTelemetry,
-    ) -> Result<DiskFinalizeResult> {
-        let op_id = self.alloc_op_id();
-        let Some(ref writer) = self.writer else {
-            return Err(NzbError::Storage("Disk writer already shut down".into()));
-        };
-        writer.send(DiskWriteCommand::FinalizeFile {
-            op_id,
-            file_index,
-            filename,
-            path,
-            total_size,
-            prealloc_target,
-            need_disk_crc32,
-        })?;
-        self.pending_ops += 1;
-        match self.wait_for_op(op_id, focused_af, telemetry).await? {
-            DiskOpOutcome::Finalized(res) => res,
-            _ => Err(NzbError::Storage(
-                "Unexpected disk writer outcome for FinalizeFile".into(),
-            )),
+    ) -> Option<DownloadPhaseOutcome> {
+        self.observe_active_file_count(active_files.len());
+        if abort {
+            self.abort_and_join(active_files, telemetry).await;
+            None
+        } else {
+            self.drain_and_shutdown(active_files, deferred_tentative, telemetry)
+                .await
         }
     }
 
     /// Flush all remaining cached segments across `active_files` and `deferred_tentative` through
     /// `DiskWriter`, drain every completion event, close all open file handles, and join the
     /// worker OS thread cleanly (used on Pause, Shutdown, and normal teardown).
-    pub(super) async fn drain_and_shutdown(
+    async fn drain_and_shutdown(
         &mut self,
         active_files: &mut HashMap<usize, ActiveFileState>,
         deferred_tentative: &mut [DeferredTentativeFile],
@@ -735,7 +878,7 @@ impl DiskWriteCoordinator {
     /// Immediately abort unstarted queued write batches (returning pooled buffers to
     /// `ARTICLE_BUF_POOL`), close all open file descriptors, and await OS thread termination
     /// before returning (used on Cancel and after fatal DiskFull / Storage I/O errors).
-    pub(super) async fn abort_and_join(
+    async fn abort_and_join(
         &mut self,
         active_files: &mut HashMap<usize, ActiveFileState>,
         telemetry: &mut DownloadPipelineTelemetry,
@@ -799,128 +942,5 @@ fn clone_err(err: &NzbError) -> NzbError {
     match err {
         NzbError::DiskFull(msg) => NzbError::DiskFull(msg.clone()),
         other => NzbError::Storage(other.to_string()),
-    }
-}
-
-impl NzbEngine {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn complete_barriered_active_file(
-        &self,
-        job: &mut JobRecord,
-        cfg: &Config,
-        mut af: ActiveFileState,
-        flushed_len: Option<u64>,
-        has_more_pending_files: bool,
-        par2_pending_files: &mut usize,
-        active_files: &mut HashMap<usize, ActiveFileState>,
-        deferred_tentative: &mut Vec<DeferredTentativeFile>,
-        streaming_par2: &mut StreamingPar2Verifier,
-        du_session: &mut super::DirectUnpackSession,
-        disk_coord: &mut DiskWriteCoordinator,
-        telemetry: &mut DownloadPipelineTelemetry,
-        missing_data_segments: &mut usize,
-        has_confirmed_recovery: &mut bool,
-        uninspected_recovery_candidates: &mut HashSet<usize>,
-        dedup_sibling_indices: &HashSet<usize>,
-        ignorable_aux_indices: &HashSet<usize>,
-        segments_missing: &mut u64,
-        file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
-        file_total_segs: &HashMap<usize, (String, u64)>,
-    ) -> Result<Option<DownloadPhaseOutcome>> {
-        let file_idx = af.file.file_index;
-        if af.deferred_segments > 0 {
-            let db_flush_started = Instant::now();
-            let db_flush_res = NzbEngine::flush_segment_db_batches(
-                &self.store,
-                &job.nzo_id,
-                file_idx,
-                &mut af.pending_db_verified,
-                &mut af.pending_delta_bytes,
-                &mut af.pending_db_states,
-                &mut af.file_meta_dirty,
-                af.last_total_size,
-                af.last_declared_crc32,
-                af.last_has_unverified_part_crc,
-                af.last_declared_file_crc_conflicted,
-            );
-            telemetry.record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
-            db_flush_res?;
-            let is_par2 = af.file.is_par2;
-            self.save_clean_resume_state_for_file(
-                &job.nzo_id,
-                file_idx,
-                af,
-                cfg.direct_write,
-                cfg.article_cache_limit_bytes,
-            );
-            if is_par2 {
-                *par2_pending_files = par2_pending_files.saturating_sub(1);
-            }
-            return Ok(None);
-        }
-
-        if af.file.is_par2 {
-            *par2_pending_files = par2_pending_files.saturating_sub(1);
-        }
-        let has_more_files = has_more_pending_files || !active_files.is_empty();
-        let af_idx = af.file.file_index;
-        let af_name = af.file.filename.clone();
-        let af_is_par2 = af.file.is_par2;
-        let af_verified = af.verified_segment_count;
-        let af_size = af.assembler.total_size().or(af.last_total_size);
-        let af_crc = af
-            .assembler
-            .declared_file_crc32()
-            .or(af.last_declared_crc32);
-        let missing_before = *missing_data_segments;
-        let finalize_started = Instant::now();
-        let fin_res = NzbEngine::finalize_or_defer_active_file(
-            &self.store,
-            job,
-            cfg,
-            af,
-            Some(flushed_len),
-            active_files,
-            deferred_tentative,
-            streaming_par2,
-            du_session,
-            disk_coord,
-            telemetry,
-            missing_data_segments,
-            &self.limiter.metrics,
-            has_confirmed_recovery,
-            uninspected_recovery_candidates,
-            has_more_files,
-            dedup_sibling_indices.contains(&af_idx),
-            ignorable_aux_indices.contains(&af_idx),
-        )
-        .await;
-        telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
-        let fin_res = fin_res?;
-        let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
-        if missing_delta > 0 {
-            *segments_missing = segments_missing.saturating_add(missing_delta);
-            NzbEngine::record_file_missing(
-                file_missing_segs,
-                file_total_segs,
-                af_idx,
-                &af_name,
-                missing_delta,
-            );
-        }
-        NzbEngine::log_file_completed(
-            &job.nzo_id,
-            af_idx,
-            &af_name,
-            af_is_par2,
-            af_size,
-            af_crc,
-            af_verified,
-            file_missing_segs
-                .get(&af_idx)
-                .map(|(_, m, _)| *m)
-                .unwrap_or(0),
-        );
-        Ok(fin_res)
     }
 }

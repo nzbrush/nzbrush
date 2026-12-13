@@ -6,11 +6,50 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
-    compute_download_pipeline_limits, DirectUnpackDrainOutcome, DirectUnpackDrainPoll,
-    DirectUnpackSession, DirectUnpackStats, DirectUnpackTracker, DownloadPipelineTelemetry,
-    DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta, ServerDownloadStats,
-    TelemetryEvent,
+    check_rar_volume, DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackSession,
+    DirectUnpackStats, DirectUnpackVolume, DiskFileOp, DownloadPipelineLimits,
+    DownloadPipelineTelemetry, DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta,
+    ServerDownloadStats, TelemetryEvent, INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET,
 };
+
+#[cfg(test)]
+pub(in crate::engine) fn compute_download_pipeline_limits(
+    effective_max_conns: usize,
+    effective_depth: usize,
+    max_inflight: usize,
+    article_cache_limit_bytes: usize,
+) -> DownloadPipelineLimits {
+    compute_download_pipeline_limits_inner(
+        effective_max_conns,
+        effective_depth,
+        max_inflight,
+        article_cache_limit_bytes,
+    )
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn compute_download_pipeline_limits_inner(
+    effective_max_conns: usize,
+    effective_depth: usize,
+    max_inflight: usize,
+    article_cache_limit_bytes: usize,
+) -> DownloadPipelineLimits {
+    let pipeline_slots = effective_max_conns.saturating_mul(effective_depth);
+    let result_cap = pipeline_slots.clamp(4, 128);
+    let work_cap = pipeline_slots.clamp(4, 256);
+    let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 512);
+    let inflight_byte_budget = if max_inflight <= 1 {
+        INFLIGHT_BYTE_BUDGET
+    } else {
+        article_cache_limit_bytes.clamp(INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET)
+    };
+    DownloadPipelineLimits {
+        work_cap,
+        result_cap,
+        inflight_byte_budget,
+        ready_queue_cap,
+    }
+}
 
 /// Leading bytes of a completed on-disk data file, read off the async worker so phase start never
 /// blocks a Tokio thread on per-file disk I/O or MD5 hashing.
@@ -89,7 +128,7 @@ impl NzbEngine {
             std::io::Read::read_exact(&mut f, &mut buf).ok()?;
         }
         let starts_with_par2_magic = buf.len() >= 8 && &buf[..8] == b"PAR2\0PKT";
-        let is_rar_volume = super::is_rar_volume_header(fpath, &buf);
+        let is_rar_volume = check_rar_volume(fpath, Some(&buf));
         let digest_16k = StreamingPar2Verifier::compute_prefix_16k_md5(&buf);
         if digest_16k.is_some() {
             buf = Vec::new();
@@ -311,24 +350,22 @@ impl NzbEngine {
                 .filter(|f| !f.deleted && !f.is_par2 && !f.is_par2_recovery)
                 .map(|f| f.filename.as_str()),
         );
-        let mut du_tracker =
-            DirectUnpackTracker::new(direct_unpacker.is_some(), du_total_vols.unwrap_or(0));
-        if du_resumed_from_pause {
-            let first_vol = ordered_files
+        let resumed_first_vol = du_resumed_from_pause.then(|| {
+            ordered_files
                 .iter()
                 .find(|f| !f.is_par2)
                 .map(|f| f.filename.as_str())
-                .unwrap_or("unknown");
-            du_tracker.mark_resumed_from_pause(&job.nzo_id, first_vol);
-        }
-        let mut du_session = DirectUnpackSession::new_with_prior_stats(
+                .unwrap_or("unknown")
+        });
+        let (mut du_session, du_progress) = DirectUnpackSession::spawn(
             &job.nzo_id,
             direct_unpacker,
-            du_tracker,
+            du_total_vols,
+            resumed_first_vol,
             next_du_order,
             completed_for_du,
             prior_du_stats,
-            Some(&self.direct_unpack_progress),
+            &self.direct_unpack_progress,
         );
         #[cfg(test)]
         du_session.install_engine_test_hooks(
@@ -337,17 +374,6 @@ impl NzbEngine {
             self.direct_unpack_after_volume_hook.lock().clone(),
             Arc::clone(&self.direct_unpack_fed_log),
         );
-        let du_progress = du_session.progress_handle().map(|handle| {
-            self.direct_unpack_progress
-                .lock()
-                .entry(job.nzo_id.clone())
-                .or_default()
-                .live = Some((handle, du_total_vols));
-            DirectUnpackProgressGuard {
-                map: &self.direct_unpack_progress,
-                nzo_id: job.nzo_id.clone(),
-            }
-        });
 
         // Always register any `.par2` metadata packets already present in `work_dir` once off-thread
         // (skipping `RecvSlic` bodies via `seek`) before inspecting or admitting data files.
@@ -387,16 +413,20 @@ impl NzbEngine {
                 "Resuming directly in post-processing from verified disk state"
             );
             self.clear_clean_resume_cache_for_job(&job.nzo_id);
-            let du_final = du_session
-                .finish_and_commit(&self.local_unpack_ids, &job.nzo_id)
-                .await;
-            let (du_log_summary, _) = NzbEngine::format_direct_unpack_summary(
-                &du_final.tracker,
-                du_final.was_started,
-                du_final.was_aborted,
-                du_final.abort_reason.as_deref(),
-                du_final.report.as_ref(),
-            );
+            let du_final = match du_session
+                .finish_and_commit_interruptible(
+                    &self.local_unpack_ids,
+                    &job.nzo_id,
+                    &self.shutdown_notify,
+                    &self.drain_interrupt_notify,
+                    || DirectUnpackDrainPoll::Continue,
+                )
+                .await
+            {
+                DirectUnpackDrainOutcome::Committed(st) => *st,
+                _ => unreachable!("uninterruptible poll always returns Committed"),
+            };
+            let (du_log_summary, _) = du_final.format_summary(true);
             let skipped_perf = DownloadPipelineTelemetry::default().build_perf_snapshot(
                 dl_start,
                 Instant::now(),
@@ -503,8 +533,7 @@ impl NzbEngine {
             }
         }
         let mut resumed_rar_hints: HashMap<usize, bool> = HashMap::new();
-        if du_session.is_enabled() {
-            let du_start_order = du_session.next_du_order();
+        if let Some(du_start_order) = du_session.prepare_resume_scan() {
             let rar_targets: Vec<(usize, PathBuf)> = ordered_files
                 .iter()
                 .enumerate()
@@ -520,7 +549,7 @@ impl NzbEngine {
                 resumed_rar_hints = tokio::task::spawn_blocking(move || {
                     rar_targets
                         .into_iter()
-                        .map(|(order_idx, p)| (order_idx, super::probe_rar_volume_on_disk(&p)))
+                        .map(|(order_idx, p)| (order_idx, check_rar_volume(&p, None)))
                         .collect()
                 })
                 .await
@@ -541,7 +570,6 @@ impl NzbEngine {
         let per_server: BTreeMap<String, ServerDownloadStats> = BTreeMap::new();
         let mut pending_files: VecDeque<(usize, JobFileRecord)> = VecDeque::new();
         let mut completed_recovery_candidates: Vec<PathBuf> = Vec::new();
-        du_session.clear_pending_completed_cache();
         let seg_summaries = self.store.get_job_file_segment_summaries(&job.nzo_id)?;
         let mut meta_updates: Vec<(usize, Option<u64>, Option<u32>, bool)> = Vec::new();
         for (order_idx, mut file) in ordered_files.into_iter().enumerate() {
@@ -601,7 +629,7 @@ impl NzbEngine {
                     file_total_segs
                         .insert(file.file_index, (file.filename.clone(), file_seg_count));
                     files_resumed += 1;
-                    if order_idx >= du_session.next_du_order() {
+                    if order_idx >= next_du_order {
                         let rar_hint = if file.is_par2 {
                             Some(false)
                         } else {
@@ -610,12 +638,14 @@ impl NzbEngine {
                                 .map(|p| p.is_rar_volume)
                                 .or_else(|| resumed_rar_hints.get(&order_idx).copied())
                         };
-                        du_session.record_completed_volume_with_hint(
+                        du_session.record_volume(
                             order_idx,
                             &file.filename,
-                            Some(fpath),
-                            disk_len,
-                            rar_hint,
+                            DirectUnpackVolume::Completed {
+                                path: fpath,
+                                known_bytes: disk_len,
+                                is_rar_hint: rar_hint,
+                            },
                         );
                     }
                     continue;
@@ -686,7 +716,7 @@ impl NzbEngine {
             max_conns_concurrency.min(max_inflight).max(1)
         };
         let effective_depth = cfg.articles_per_request.max(1);
-        let pipeline_limits = compute_download_pipeline_limits(
+        let pipeline_limits = compute_download_pipeline_limits_inner(
             effective_max_conns,
             effective_depth,
             max_inflight,
@@ -776,11 +806,8 @@ impl NzbEngine {
                         &per_server,
                         &file_missing_segs,
                         &streaming_par2,
-                        &du_final.tracker,
-                        du_final.was_started,
-                        du_final.was_aborted,
-                        du_final.abort_reason.as_deref(),
-                        du_final.report.as_ref(),
+                        &du_final,
+                        true,
                         None,
                         true,
                         &telemetry,
@@ -1114,11 +1141,14 @@ impl NzbEngine {
                 let resize_rep = assembler.apply_authoritative_size_in_memory(spec.length);
                 if fpath.is_file() {
                     disk_coord
-                        .truncate_file(
-                            file.file_index,
-                            fpath.clone(),
-                            spec.length,
-                            assembler.preallocation_target(),
+                        .run_file_op(
+                            DiskFileOp::Truncate {
+                                file_index: file.file_index,
+                                path: fpath.clone(),
+                                authoritative_len: spec.length,
+                                prealloc_target: assembler.preallocation_target(),
+                            },
+                            None,
                             None,
                             telemetry,
                         )
@@ -1201,11 +1231,14 @@ impl NzbEngine {
                 let _ = assembler.apply_authoritative_size_in_memory(spec.length);
                 if fpath.is_file() {
                     disk_coord
-                        .truncate_file(
-                            file.file_index,
-                            fpath.clone(),
-                            spec.length,
-                            assembler.preallocation_target(),
+                        .run_file_op(
+                            DiskFileOp::Truncate {
+                                file_index: file.file_index,
+                                path: fpath.clone(),
+                                authoritative_len: spec.length,
+                                prealloc_target: assembler.preallocation_target(),
+                            },
+                            None,
                             None,
                             telemetry,
                         )
@@ -1395,7 +1428,6 @@ impl NzbEngine {
                 overlap_reject_count: 0,
             },
         );
-        disk_coord.observe_active_file_count(active_files.len());
         Ok(None)
     }
 }

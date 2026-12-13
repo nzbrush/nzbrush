@@ -1,45 +1,9 @@
+use super::super::checkpoint::DownloadPerfSnapshot;
 use super::super::*;
 use crate::postproc::PostProcPerfSnapshot;
 use nzbrush_core::state::JobPerfTelemetry;
 
-#[inline]
-pub(in crate::engine) fn duration_to_us(d: Duration) -> u64 {
-    if d.is_zero() {
-        0
-    } else {
-        u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1)
-    }
-}
-
-#[inline]
-pub(in crate::engine) fn us_to_ms_ceil_nonzero(us: u64) -> u64 {
-    if us == 0 {
-        0
-    } else {
-        (us / 1000).max(1)
-    }
-}
-
-/// Millisecond performance snapshot captured during the download phase (including DirectUnpack).
-#[derive(Debug, Clone)]
-pub(in crate::engine) struct DownloadPerfSnapshot {
-    pub(in crate::engine) last_article_received_ms: Option<u64>,
-    pub(in crate::engine) last_request_finished_ms: Option<u64>,
-    pub(in crate::engine) network_drain_ms: u64,
-    pub(in crate::engine) network_drain_us: u64,
-    pub(in crate::engine) local_tail_started_at: Instant,
-    pub(in crate::engine) download_drain_ms: u64,
-    pub(in crate::engine) disk_write_wait_ms: u64,
-    pub(in crate::engine) disk_write_p95_ms: u64,
-    pub(in crate::engine) db_flush_us: u64,
-    pub(in crate::engine) direct_unpack_ms: u64,
-    pub(in crate::engine) direct_unpack_drain_ms: u64,
-    pub(in crate::engine) direct_unpack_queued_peak_vols: usize,
-    pub(in crate::engine) direct_unpack_queued_peak_bytes: u64,
-    pub(in crate::engine) direct_unpack_bytes_per_sec: u64,
-}
-
-pub(in crate::engine) fn build_job_perf_telemetry(
+pub(super) fn build_job_perf_telemetry(
     dl_perf: Option<&DownloadPerfSnapshot>,
     pp_perf: &PostProcPerfSnapshot,
     supplemental_par2_download_us: u64,

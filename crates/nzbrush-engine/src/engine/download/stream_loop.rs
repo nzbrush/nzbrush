@@ -5,10 +5,118 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
-    CorruptWarnTracker, DiskEventStep, DiskWriteCoordinator, DownloadPrepOutcome,
-    DownloadTeardownState, DownstreamBackpressureGuard, PreparedDownload, SegmentDispatchSlab,
-    StreamingPar2Work, TelemetryEvent,
+    DiskEventStep, DiskQueueBudget, DiskWriteCoordinator, DownloadPrepOutcome,
+    DownloadTeardownState, PreparedDownload, SegmentDispatchSlab, StreamingPar2Work,
+    TelemetryEvent,
 };
+
+struct DownstreamBackpressureGuard<'a> {
+    pool: &'a ProviderPool,
+}
+
+impl<'a> DownstreamBackpressureGuard<'a> {
+    fn new(pool: &'a ProviderPool) -> Self {
+        pool.set_downstream_backpressure(false);
+        Self { pool }
+    }
+}
+
+impl Drop for DownstreamBackpressureGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.set_downstream_backpressure(false);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct CorruptWarnTracker {
+    nzo_id: String,
+    logged: usize,
+    suppressed: usize,
+}
+
+#[cfg(not(test))]
+struct CorruptWarnTracker {
+    nzo_id: String,
+    logged: usize,
+    suppressed: usize,
+}
+
+impl CorruptWarnTracker {
+    #[cfg(test)]
+    pub(super) const MAX_WARN_LOGS: usize = 5;
+    #[cfg(not(test))]
+    const MAX_WARN_LOGS: usize = 5;
+
+    #[cfg(test)]
+    pub(super) fn new(nzo_id: String) -> Self {
+        Self {
+            nzo_id,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn new(nzo_id: String) -> Self {
+        Self {
+            nzo_id,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn allow_warn(&mut self) -> bool {
+        if self.logged < Self::MAX_WARN_LOGS {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    #[cfg(not(test))]
+    fn allow_warn(&mut self) -> bool {
+        if self.logged < Self::MAX_WARN_LOGS {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn emit_suppressed_summary(&mut self) {
+        self.emit_suppressed_summary_inner();
+    }
+
+    #[cfg(not(test))]
+    fn emit_suppressed_summary(&mut self) {
+        self.emit_suppressed_summary_inner();
+    }
+
+    fn emit_suppressed_summary_inner(&mut self) {
+        if self.suppressed > 0 {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %self.nzo_id,
+                logged = self.logged,
+                suppressed = self.suppressed,
+                total_corrupt_events = self.logged + self.suppressed,
+                "Suppressed additional per-segment corrupt payload warnings during download"
+            );
+            self.suppressed = 0;
+        }
+    }
+}
+
+impl Drop for CorruptWarnTracker {
+    fn drop(&mut self) {
+        self.emit_suppressed_summary_inner();
+    }
+}
 
 impl NzbEngine {
     pub(in crate::engine) async fn download_job_files(
@@ -136,7 +244,7 @@ impl NzbEngine {
             self.clean_par2_cache
                 .lock()
                 .insert(job.nzo_id.clone(), streaming_par2);
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -244,7 +352,6 @@ impl NzbEngine {
             self.limiter.metrics.clone(),
             self.faults.storage_fault_probe(),
         )?;
-        let disk_write_queue_cap_bytes = disk_coord.queue_cap_bytes();
 
         let mut par2_pending_files: usize = pending_files.iter().filter(|(_, f)| f.is_par2).count();
 
@@ -292,19 +399,21 @@ impl NzbEngine {
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            disk_coord.drain_deferred_flushes(&mut active_files);
-            if let Some(err_out) = disk_coord.take_latched_error() {
-                control.request_abort();
-                work_tx.take();
-                for (work, _) in ready_to_send.drain(..) {
-                    dispatch_meta.remove(work.item.id);
-                }
-                early_outcome = Some(err_out);
-                break;
-            }
-            while let Some((done_op_id, done_fidx, flushed_len)) =
-                disk_coord.pop_ready_finalize_file()
-            {
+            let open_handles_cap = self.open_handles_capacity.load(Ordering::Acquire);
+            let (ready_finalize, max_active_files) =
+                match disk_coord.poll_step(&mut active_files, &cfg, open_handles_cap) {
+                    Ok(step) => step,
+                    Err(err_out) => {
+                        control.request_abort();
+                        work_tx.take();
+                        for (work, _) in ready_to_send.drain(..) {
+                            dispatch_meta.remove(work.item.id);
+                        }
+                        early_outcome = Some(err_out);
+                        break;
+                    }
+                };
+            for (done_op_id, done_fidx, flushed_len) in ready_finalize {
                 if active_files
                     .get(&done_fidx)
                     .is_some_and(|af| af.awaiting_finalize_op == Some(done_op_id))
@@ -370,8 +479,7 @@ impl NzbEngine {
                 // 2. Admit next files lazily while keeping `active_files` bounded by adaptive
                 //    `max_active_files` (6 on HDD, up to 32 on SSD) and never blocking on a permit
                 //    while `active_files` already has in-flight work.
-                let open_handles_cap = self.open_handles_capacity.load(Ordering::Acquire);
-                while active_files.len() < disk_coord.max_active_files(&cfg, open_handles_cap)
+                while active_files.len() < max_active_files
                     && (active_files.is_empty() || self.open_handles_sem.available_permits() > 0)
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
@@ -436,11 +544,13 @@ impl NzbEngine {
                     && active_files
                         .values()
                         .any(|af| af.awaiting_finalize_op.is_some());
-                let disk_queued_now = disk_coord.queued_bytes();
-                let disk_budget_ok = !awaiting_fail_fast_finalize
-                    && disk_queued_now < disk_write_queue_cap_bytes
-                    && in_flight_budget_bytes.saturating_add(disk_queued_now)
-                        <= pipeline_limits.inflight_byte_budget.saturating_mul(2);
+                let disk_budget_ok = disk_coord
+                    .queue_budget(
+                        in_flight_budget_bytes,
+                        pipeline_limits.inflight_byte_budget,
+                        awaiting_fail_fast_finalize,
+                    )
+                    .can_dispatch_work;
                 if let Some(ref tx) = work_tx {
                     while let Some(&(_, next_budget)) = ready_to_send.front() {
                         let within_budget = disk_budget_ok
@@ -487,34 +597,35 @@ impl NzbEngine {
                 }
             }
 
-            if rx_closed && decode_tasks.is_empty() && !disk_coord.has_pending_work() {
-                break;
-            }
-
-            enum StepEvent {
-                DiskWrite(nzbrush_core::storage::DiskWriteEvent),
-                Received(Option<FetchWorkResult>),
-                Decoded(std::result::Result<DecodeTaskOutput, tokio::task::JoinError>),
-                CanFeed,
-                Tick,
-            }
-
-            let has_disk_work = disk_coord.has_pending_work();
-            let disk_queued_for_wait = disk_coord.queued_bytes();
-            let can_recv = !rx_closed
-                && decode_tasks.len() < decode_limit
-                && disk_queued_for_wait < disk_write_queue_cap_bytes;
-            let has_decodes = !decode_tasks.is_empty();
             let awaiting_fail_fast_for_wait = missing_data_segments > 0
                 && !(can_repair
                     && (has_confirmed_recovery || !uninspected_recovery_candidates.is_empty()))
                 && active_files
                     .values()
                     .any(|af| af.awaiting_finalize_op.is_some());
-            let disk_ok_for_wait = !awaiting_fail_fast_for_wait
-                && disk_queued_for_wait < disk_write_queue_cap_bytes
-                && in_flight_budget_bytes.saturating_add(disk_queued_for_wait)
-                    <= pipeline_limits.inflight_byte_budget.saturating_mul(2);
+            let DiskQueueBudget {
+                has_pending_work: has_disk_work,
+                can_accept_decode,
+                can_dispatch_work: disk_ok_for_wait,
+            } = disk_coord.queue_budget(
+                in_flight_budget_bytes,
+                pipeline_limits.inflight_byte_budget,
+                awaiting_fail_fast_for_wait,
+            );
+            if rx_closed && decode_tasks.is_empty() && !has_disk_work {
+                break;
+            }
+
+            enum StepEvent {
+                DiskWrite(DiskEventStep),
+                Received(Option<FetchWorkResult>),
+                Decoded(std::result::Result<DecodeTaskOutput, tokio::task::JoinError>),
+                CanFeed,
+                Tick,
+            }
+
+            let can_recv = !rx_closed && decode_tasks.len() < decode_limit && can_accept_decode;
+            let has_decodes = !decode_tasks.is_empty();
             let can_feed_wait = !control.is_stop_sending()
                 && work_tx.is_some()
                 && disk_ok_for_wait
@@ -528,9 +639,9 @@ impl NzbEngine {
             let select_started = Instant::now();
             let event = tokio::select! {
                 biased;
-                disk_ev = disk_coord.recv_event(), if has_disk_work => {
-                    match disk_ev {
-                        Some(ev) => StepEvent::DiskWrite(ev),
+                disk_step = disk_coord.next_event_step(&mut active_files, &mut telemetry), if has_disk_work => {
+                    match disk_step {
+                        Some(step) => StepEvent::DiskWrite(step),
                         None => StepEvent::Tick,
                     }
                 }
@@ -563,92 +674,88 @@ impl NzbEngine {
             let mut ready_decoded = None;
 
             match event {
-                StepEvent::DiskWrite(disk_ev) => {
-                    match disk_coord.handle_stream_event(disk_ev, &mut active_files, &mut telemetry)
-                    {
-                        DiskEventStep::BatchFlushed { file_index } => {
-                            stats_dirty_segs += 1;
-                            let should_flush = active_files.get(&file_index).is_some_and(|af| {
-                                af.remaining_segments > 0
-                                    && af.awaiting_finalize_op.is_none()
-                                    && (af.pending_db_verified.len() >= DB_BATCH_SIZE
-                                        || af.pending_db_states.len() >= DB_BATCH_SIZE
-                                        || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL)
-                            });
-                            if should_flush {
-                                if let Some(af) = active_files.get_mut(&file_index) {
-                                    let db_flush_started = Instant::now();
-                                    let db_flush_res = NzbEngine::flush_segment_db_batches(
-                                        &self.store,
-                                        &job.nzo_id,
-                                        af.file.file_index,
-                                        &mut af.pending_db_verified,
-                                        &mut af.pending_delta_bytes,
-                                        &mut af.pending_db_states,
-                                        &mut af.file_meta_dirty,
-                                        af.last_total_size,
-                                        af.last_declared_crc32,
-                                        af.last_has_unverified_part_crc,
-                                        af.last_declared_file_crc_conflicted,
-                                    );
-                                    telemetry.record(TelemetryEvent::DbFlush(
-                                        db_flush_started.elapsed(),
-                                    ));
-                                    db_flush_res?;
-                                }
-                                last_db_flush = Instant::now();
-                                if stats_dirty_segs >= DB_BATCH_SIZE {
-                                    stats_dirty_segs = 0;
-                                    for st in self.pool.all_stats() {
-                                        let _ = self.store.upsert_server_stats(&st);
-                                    }
+                StepEvent::DiskWrite(disk_step) => match disk_step {
+                    DiskEventStep::BatchFlushed { file_index } => {
+                        stats_dirty_segs += 1;
+                        let should_flush = active_files.get(&file_index).is_some_and(|af| {
+                            af.remaining_segments > 0
+                                && af.awaiting_finalize_op.is_none()
+                                && (af.pending_db_verified.len() >= DB_BATCH_SIZE
+                                    || af.pending_db_states.len() >= DB_BATCH_SIZE
+                                    || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL)
+                        });
+                        if should_flush {
+                            if let Some(af) = active_files.get_mut(&file_index) {
+                                let db_flush_started = Instant::now();
+                                let db_flush_res = NzbEngine::flush_segment_db_batches(
+                                    &self.store,
+                                    &job.nzo_id,
+                                    af.file.file_index,
+                                    &mut af.pending_db_verified,
+                                    &mut af.pending_delta_bytes,
+                                    &mut af.pending_db_states,
+                                    &mut af.file_meta_dirty,
+                                    af.last_total_size,
+                                    af.last_declared_crc32,
+                                    af.last_has_unverified_part_crc,
+                                    af.last_declared_file_crc_conflicted,
+                                );
+                                telemetry
+                                    .record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
+                                db_flush_res?;
+                            }
+                            last_db_flush = Instant::now();
+                            if stats_dirty_segs >= DB_BATCH_SIZE {
+                                stats_dirty_segs = 0;
+                                for st in self.pool.all_stats() {
+                                    let _ = self.store.upsert_server_stats(&st);
                                 }
                             }
-                        }
-                        DiskEventStep::ReadyToFinalize {
-                            file_index,
-                            flushed_len,
-                        } => {
-                            if let Some(af) = active_files.remove(&file_index) {
-                                if let Some(fail_out) = self
-                                    .complete_barriered_active_file(
-                                        job,
-                                        &cfg,
-                                        af,
-                                        flushed_len,
-                                        !pending_files.is_empty(),
-                                        &mut par2_pending_files,
-                                        &mut active_files,
-                                        &mut deferred_tentative,
-                                        &mut streaming_par2,
-                                        &mut du_session,
-                                        &mut disk_coord,
-                                        &mut telemetry,
-                                        &mut missing_data_segments,
-                                        &mut has_confirmed_recovery,
-                                        &mut uninspected_recovery_candidates,
-                                        &dedup_sibling_indices,
-                                        &ignorable_aux_indices,
-                                        &mut segments_missing,
-                                        &mut file_missing_segs,
-                                        &file_total_segs,
-                                    )
-                                    .await?
-                                {
-                                    control.request_abort();
-                                    early_outcome = Some(fail_out);
-                                    break;
-                                }
-                            }
-                        }
-                        DiskEventStep::OtherOpCompleted => {}
-                        DiskEventStep::FatalError(fail_out) => {
-                            control.request_abort();
-                            early_outcome = Some(fail_out);
-                            break;
                         }
                     }
-                }
+                    DiskEventStep::ReadyToFinalize {
+                        file_index,
+                        flushed_len,
+                    } => {
+                        if let Some(af) = active_files.remove(&file_index) {
+                            if let Some(fail_out) = self
+                                .complete_barriered_active_file(
+                                    job,
+                                    &cfg,
+                                    af,
+                                    flushed_len,
+                                    !pending_files.is_empty(),
+                                    &mut par2_pending_files,
+                                    &mut active_files,
+                                    &mut deferred_tentative,
+                                    &mut streaming_par2,
+                                    &mut du_session,
+                                    &mut disk_coord,
+                                    &mut telemetry,
+                                    &mut missing_data_segments,
+                                    &mut has_confirmed_recovery,
+                                    &mut uninspected_recovery_candidates,
+                                    &dedup_sibling_indices,
+                                    &ignorable_aux_indices,
+                                    &mut segments_missing,
+                                    &mut file_missing_segs,
+                                    &file_total_segs,
+                                )
+                                .await?
+                            {
+                                control.request_abort();
+                                early_outcome = Some(fail_out);
+                                break;
+                            }
+                        }
+                    }
+                    DiskEventStep::OtherOpCompleted => {}
+                    DiskEventStep::FatalError(fail_out) => {
+                        control.request_abort();
+                        early_outcome = Some(fail_out);
+                        break;
+                    }
+                },
                 StepEvent::CanFeed => {
                     // Loop top will immediately try_send the front of `ready_to_send`.
                 }
@@ -834,9 +941,14 @@ impl NzbEngine {
                                         finished_deferred_file = af.remaining_segments == 0;
                                     }
                                     if finished_deferred_file {
-                                        if let Some(af) = active_files.get_mut(&file_idx) {
-                                            disk_coord.enqueue_file_end_barrier(af)?;
-                                        }
+                                        disk_coord.flush_assembler_batches(
+                                            file_idx,
+                                            &mut active_files,
+                                            &cfg,
+                                            None,
+                                            pipeline_limits.inflight_byte_budget,
+                                            true,
+                                        )?;
                                     }
                                     continue;
                                 }
@@ -994,17 +1106,27 @@ impl NzbEngine {
                                 missing_data_segments += 1;
                             }
                             if finished_file {
-                                if let Some(af) = active_files.get_mut(&file_idx) {
-                                    disk_coord.enqueue_file_end_barrier(af)?;
-                                }
+                                disk_coord.flush_assembler_batches(
+                                    file_idx,
+                                    &mut active_files,
+                                    &cfg,
+                                    None,
+                                    pipeline_limits.inflight_byte_budget,
+                                    true,
+                                )?;
                             }
                         }
                     }
                 }
                 StepEvent::Decoded(Err(join_err)) => {
                     control.request_abort();
-                    disk_coord
-                        .abort_and_join(&mut active_files, &mut telemetry)
+                    let _ = disk_coord
+                        .shutdown(
+                            true,
+                            &mut active_files,
+                            &mut deferred_tentative,
+                            &mut telemetry,
+                        )
                         .await;
                     return Err(NzbError::Storage(format!(
                         "yEnc decode worker panicked: {join_err}"
@@ -1128,8 +1250,12 @@ impl NzbEngine {
                     .get(&file_idx)
                     .is_some_and(|af| af.assembler.cached_bytes() > 0);
                 let mut should_flush_db = false;
+                let mut accepted_caching_now = None;
+                let mut stop_for_quota = false;
+                let mut active_file_present = false;
 
                 if let Some(af) = active_files.get_mut(&file_idx) {
+                    active_file_present = true;
                     match final_decoded {
                         Ok(frame) => {
                             let decoded_len = frame.data.len() as u64;
@@ -1310,36 +1436,10 @@ impl NzbEngine {
                                         }
                                     }
 
-                                    // Offload sequential-preferred (4 MiB SSD / 12 MiB HDD) or
-                                    // globally-bounded spill batches asynchronously to `DiskWriter`.
-                                    let caching_now =
-                                        (pre_caching_files + usize::from(!pre_had_cache)).max(1);
-                                    let (flush_bytes, spill_bytes) = disk_coord
-                                        .flush_and_spill_bytes(
-                                            &cfg,
-                                            caching_now,
-                                            pipeline_limits.inflight_byte_budget,
-                                        );
-                                    if af.assembler.cached_bytes() >= flush_bytes.min(spill_bytes) {
-                                        if let Some(batch) = af.assembler.take_flush_batch(
-                                            af.file.file_index,
-                                            &af.file.filename,
-                                            flush_bytes,
-                                            spill_bytes,
-                                        ) {
-                                            disk_coord.enqueue_write_batch(batch)?;
-                                        }
-                                    }
-
-                                    if quota_exceeded {
-                                        control.request_abort();
-                                        early_outcome =
-                                            Some(DownloadPhaseOutcome::PausedByQuota(format!(
-                                                "Global download quota ({} bytes) reached",
-                                                cfg.quota_size_bytes
-                                            )));
-                                        break;
-                                    }
+                                    accepted_caching_now = Some(
+                                        (pre_caching_files + usize::from(!pre_had_cache)).max(1),
+                                    );
+                                    stop_for_quota = quota_exceeded;
                                 }
                                 Err(NzbError::Integrity(e)) => {
                                     if cfg.par2_streaming_verify && !af.file.is_par2 {
@@ -1425,72 +1525,33 @@ impl NzbEngine {
                         }
                     }
 
-                    af.remaining_segments = af.remaining_segments.saturating_sub(1);
-                    if af.remaining_segments == 0 {
-                        disk_coord.enqueue_file_end_barrier(af)?;
-                    } else {
-                        should_flush_db = af.pending_db_verified.len() >= DB_BATCH_SIZE
-                            || af.pending_db_states.len() >= DB_BATCH_SIZE
-                            || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL;
+                    if !stop_for_quota {
+                        af.remaining_segments = af.remaining_segments.saturating_sub(1);
+                        if af.remaining_segments > 0 {
+                            should_flush_db = af.pending_db_verified.len() >= DB_BATCH_SIZE
+                                || af.pending_db_states.len() >= DB_BATCH_SIZE
+                                || last_db_flush.elapsed() >= DB_FLUSH_INTERVAL;
+                        }
                     }
                 }
 
-                // In `direct_write = false` mode, keep global RAM buffered across concurrent
-                // active files bounded by `article_cache_limit_bytes`: drain any ready sequential
-                // prefixes first, and emergency-spill the largest cached file only if out-of-order
-                // assembly buffers across active files still exceed the global limit.
-                if !cfg.direct_write && active_files.len() > 1 {
-                    let global_cache_limit = cfg.article_cache_limit_bytes.max(64 * 1024);
-                    let mut total_cached: usize = active_files
-                        .values()
-                        .map(|a| a.assembler.cached_bytes())
-                        .sum();
-                    if total_cached >= global_cache_limit {
-                        let mut fidxs: Vec<usize> = active_files.keys().copied().collect();
-                        fidxs.sort_unstable();
-                        for fidx in &fidxs {
-                            if total_cached < global_cache_limit {
-                                break;
-                            }
-                            if let Some(a) = active_files.get_mut(fidx) {
-                                if a.awaiting_finalize_op.is_none() {
-                                    if let Some(batch) = a.assembler.take_sequential_flush_batch(
-                                        a.file.file_index,
-                                        &a.file.filename,
-                                        1,
-                                    ) {
-                                        total_cached =
-                                            total_cached.saturating_sub(batch.total_bytes);
-                                        disk_coord.enqueue_write_batch(batch)?;
-                                    }
-                                }
-                            }
-                        }
-                        while total_cached >= global_cache_limit {
-                            let Some(victim_idx) = active_files
-                                .iter()
-                                .filter(|(_, a)| {
-                                    a.awaiting_finalize_op.is_none()
-                                        && a.assembler.cached_bytes() > 0
-                                })
-                                .max_by_key(|(idx, a)| (a.assembler.cached_bytes(), *idx))
-                                .map(|(&idx, _)| idx)
-                            else {
-                                break;
-                            };
-                            let Some(a) = active_files.get_mut(&victim_idx) else {
-                                break;
-                            };
-                            let Some(batch) = a
-                                .assembler
-                                .take_all_flush_batch(a.file.file_index, &a.file.filename)
-                            else {
-                                break;
-                            };
-                            total_cached = total_cached.saturating_sub(batch.total_bytes);
-                            disk_coord.enqueue_write_batch(batch)?;
-                        }
-                    }
+                if active_file_present {
+                    disk_coord.flush_assembler_batches(
+                        file_idx,
+                        &mut active_files,
+                        &cfg,
+                        accepted_caching_now,
+                        pipeline_limits.inflight_byte_budget,
+                        !stop_for_quota,
+                    )?;
+                }
+                if stop_for_quota {
+                    control.request_abort();
+                    early_outcome = Some(DownloadPhaseOutcome::PausedByQuota(format!(
+                        "Global download quota ({} bytes) reached",
+                        cfg.quota_size_bytes
+                    )));
+                    break;
                 }
 
                 if should_flush_db {

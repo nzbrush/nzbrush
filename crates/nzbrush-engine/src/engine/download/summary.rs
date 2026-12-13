@@ -3,8 +3,8 @@ use super::super::checkpoint::{
 };
 use super::super::*;
 use super::{
-    DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackSession, DownloadTeardownState,
-    TelemetryEvent,
+    DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackSession, DirectUnpackVolume,
+    DiskFileOp, DownloadTeardownState, TelemetryEvent,
 };
 
 impl NzbEngine {
@@ -99,8 +99,13 @@ impl NzbEngine {
                 && has_unfinished_work_now);
 
         if is_cancelled {
-            disk_coord
-                .abort_and_join(&mut active_files, &mut telemetry)
+            let _ = disk_coord
+                .shutdown(
+                    true,
+                    &mut active_files,
+                    &mut deferred_tentative,
+                    &mut telemetry,
+                )
                 .await;
             for af in active_files.values_mut() {
                 job.bytes_downloaded = job
@@ -113,12 +118,22 @@ impl NzbEngine {
                 df.assembler.close_open_file();
             }
         } else if disk_abort_active {
-            disk_coord
-                .abort_and_join(&mut active_files, &mut telemetry)
+            let _ = disk_coord
+                .shutdown(
+                    true,
+                    &mut active_files,
+                    &mut deferred_tentative,
+                    &mut telemetry,
+                )
                 .await;
         } else if will_exit_before_finalize {
             if let Some(drain_err) = disk_coord
-                .drain_and_shutdown(&mut active_files, &mut deferred_tentative, &mut telemetry)
+                .shutdown(
+                    false,
+                    &mut active_files,
+                    &mut deferred_tentative,
+                    &mut telemetry,
+                )
                 .await
             {
                 disk_abort_active = true;
@@ -133,7 +148,14 @@ impl NzbEngine {
                 }
             }
         } else {
-            disk_coord.drain_deferred_flushes(&mut active_files);
+            let _ = disk_coord
+                .run_file_op(
+                    DiskFileOp::DrainDeferred,
+                    None,
+                    Some(&mut active_files),
+                    &mut telemetry,
+                )
+                .await;
         }
 
         if !is_cancelled {
@@ -294,11 +316,8 @@ impl NzbEngine {
                         &per_server,
                         &file_missing_segs,
                         &streaming_par2,
-                        &du_final.tracker,
-                        du_final.was_started,
-                        du_final.was_aborted,
-                        du_final.abort_reason.as_deref(),
-                        None,
+                        &du_final,
+                        false,
                         Some(reason.as_str()),
                         false,
                         &telemetry,
@@ -321,13 +340,8 @@ impl NzbEngine {
                         cfg.direct_write,
                         cfg.article_cache_limit_bytes,
                     );
-                    let (
-                        mut direct_unpacker,
-                        _du_tracker,
-                        next_du_order,
-                        completed_for_du,
-                        du_stats,
-                    ) = du_session.pause_and_into_parts().await;
+                    let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
+                        du_session.pause_and_into_parts().await;
                     self.save_paused_direct_unpack(
                         &job.nzo_id,
                         &mut direct_unpacker,
@@ -375,7 +389,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -429,7 +443,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -464,7 +478,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -548,7 +562,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -591,11 +605,8 @@ impl NzbEngine {
                     &per_server,
                     &file_missing_segs,
                     &streaming_par2,
-                    &du_final.tracker,
-                    du_final.was_started,
-                    du_final.was_aborted,
-                    du_final.abort_reason.as_deref(),
-                    None,
+                    &du_final,
+                    false,
                     Some(&fail_reason),
                     false,
                     &telemetry,
@@ -632,7 +643,7 @@ impl NzbEngine {
                 cfg.direct_write,
                 cfg.article_cache_limit_bytes,
             );
-            let (mut direct_unpacker, _du_tracker, next_du_order, completed_for_du, du_stats) =
+            let (mut direct_unpacker, next_du_order, completed_for_du, du_stats) =
                 du_session.pause_and_into_parts().await;
             self.save_paused_direct_unpack(
                 &job.nzo_id,
@@ -722,23 +733,19 @@ impl NzbEngine {
                         .unwrap_or(0),
                 );
                 if let Some(fail_out) = fin_res.map(explain_missing) {
-                    if matches!(
+                    let abort_disk = matches!(
                         fail_out,
                         DownloadPhaseOutcome::PausedByDiskFull(_)
                             | DownloadPhaseOutcome::InterruptedForRecovery(_)
-                    ) {
-                        disk_coord
-                            .abort_and_join(&mut active_files, &mut telemetry)
-                            .await;
-                    } else {
-                        let _ = disk_coord
-                            .drain_and_shutdown(
-                                &mut active_files,
-                                &mut deferred_tentative,
-                                &mut telemetry,
-                            )
-                            .await;
-                    }
+                    );
+                    let _ = disk_coord
+                        .shutdown(
+                            abort_disk,
+                            &mut active_files,
+                            &mut deferred_tentative,
+                            &mut telemetry,
+                        )
+                        .await;
                     let du_final = du_session.abort_and_shutdown().await;
                     if let DownloadPhaseOutcome::Failed(ref reason) = fail_out {
                         self.finalize_download_summary_and_stage(
@@ -753,11 +760,8 @@ impl NzbEngine {
                             &per_server,
                             &file_missing_segs,
                             &streaming_par2,
-                            &du_final.tracker,
-                            du_final.was_started,
-                            du_final.was_aborted,
-                            du_final.abort_reason.as_deref(),
-                            None,
+                            &du_final,
+                            false,
                             Some(reason.as_str()),
                             false,
                             &telemetry,
@@ -771,7 +775,12 @@ impl NzbEngine {
         }
 
         if let Some(drain_err) = disk_coord
-            .drain_and_shutdown(&mut active_files, &mut deferred_tentative, &mut telemetry)
+            .shutdown(
+                false,
+                &mut active_files,
+                &mut deferred_tentative,
+                &mut telemetry,
+            )
             .await
         {
             let _ = du_session.abort_and_shutdown().await;
@@ -904,11 +913,8 @@ impl NzbEngine {
                     &per_server,
                     &file_missing_segs,
                     &streaming_par2,
-                    &du_final.tracker,
-                    du_final.was_started,
-                    du_final.was_aborted,
-                    du_final.abort_reason.as_deref(),
-                    None,
+                    &du_final,
+                    false,
                     Some(reason.as_str()),
                     false,
                     &telemetry,
@@ -947,11 +953,8 @@ impl NzbEngine {
                 &per_server,
                 &file_missing_segs,
                 &streaming_par2,
-                &du_final.tracker,
-                du_final.was_started,
-                du_final.was_aborted,
-                du_final.abort_reason.as_deref(),
-                None,
+                &du_final,
+                false,
                 Some(&fail_reason),
                 false,
                 &telemetry,
@@ -1069,11 +1072,8 @@ impl NzbEngine {
             &per_server,
             &file_missing_segs,
             &streaming_par2,
-            &du_final.tracker,
-            du_final.was_started,
-            du_final.was_aborted,
-            du_final.abort_reason.as_deref(),
-            du_final.report.as_ref(),
+            &du_final,
+            true,
             None,
             false,
             &telemetry,
@@ -1114,11 +1114,13 @@ impl NzbEngine {
                 "File '{}' verification failed without matching PAR2: {reason}",
                 df.file.filename
             ));
-            du_session.abort(
-                "Conflicting yEnc file assembly without matching PAR2",
+            du_session.record_volume(
+                df.order_idx,
                 &df.file.filename,
+                DirectUnpackVolume::Failed {
+                    abort_reason: Some("Conflicting yEnc file assembly without matching PAR2"),
+                },
             );
-            du_session.record_completed_volume(df.order_idx, &df.file.filename, None);
             let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
             let file_missing_hash16k_prefix =
                 df.assembler.contiguous_verified_prefix() < 16384 && df.verified_segment_count > 0;

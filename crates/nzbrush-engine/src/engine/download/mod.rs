@@ -5,9 +5,8 @@ mod prepare;
 mod stream_loop;
 mod summary;
 
-pub(in crate::engine) use direct_unpack_worker::DirectUnpackStats;
 use direct_unpack_worker::{
-    is_rar_volume_header, probe_rar_volume_on_disk, DirectUnpackDrainOutcome, DirectUnpackDrainPoll,
+    check_rar_volume, DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackVolume,
 };
 #[cfg(test)]
 pub(in crate::engine) use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
@@ -18,16 +17,29 @@ use direct_unpack_worker::{DirectUnpackFinalState, DirectUnpackSession};
 pub(in crate::engine) use disk_write_coord::{
     take_job_disk_io_test_snapshot, JobDiskIoTestSnapshot,
 };
-use disk_write_coord::{DiskEventStep, DiskWriteCoordinator, DownstreamBackpressureGuard};
+use disk_write_coord::{
+    DiskEventStep, DiskFileOp, DiskFileOpResult, DiskQueueBudget, DiskWriteCoordinator,
+};
+#[cfg(test)]
+pub(super) use prepare::compute_download_pipeline_limits;
+#[cfg(test)]
+use stream_loop::CorruptWarnTracker;
 
-use super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
+use super::checkpoint::{
+    ActiveFileState, DeferredTentativeFile, DirectUnpackStats, DownloadPerfSnapshot,
+    DownloadPhaseOutcome,
+};
 use super::ingest::sanitize_log_filename;
 use super::*;
 
+#[cfg(test)]
 pub(super) const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
+#[cfg(not(test))]
+const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
 const ARTICLES_MISSING: &str = "Download failed - Not on your server(s)";
 const MAX_INFLIGHT_BYTE_BUDGET: usize = 128 * 1024 * 1024; // 128 MiB ceiling
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DownloadPipelineLimits {
     pub(super) work_cap: usize,
@@ -36,27 +48,13 @@ pub(super) struct DownloadPipelineLimits {
     pub(super) ready_queue_cap: usize,
 }
 
-pub(super) fn compute_download_pipeline_limits(
-    effective_max_conns: usize,
-    effective_depth: usize,
-    max_inflight: usize,
-    article_cache_limit_bytes: usize,
-) -> DownloadPipelineLimits {
-    let pipeline_slots = effective_max_conns.saturating_mul(effective_depth);
-    let result_cap = pipeline_slots.clamp(4, 128);
-    let work_cap = pipeline_slots.clamp(4, 256);
-    let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 512);
-    let inflight_byte_budget = if max_inflight <= 1 {
-        INFLIGHT_BYTE_BUDGET
-    } else {
-        article_cache_limit_bytes.clamp(INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET)
-    };
-    DownloadPipelineLimits {
-        work_cap,
-        result_cap,
-        inflight_byte_budget,
-        ready_queue_cap,
-    }
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DownloadPipelineLimits {
+    work_cap: usize,
+    result_cap: usize,
+    inflight_byte_budget: usize,
+    ready_queue_cap: usize,
 }
 
 enum TelemetryEvent {
@@ -244,9 +242,7 @@ impl DownloadPipelineTelemetry {
         dl_start: Instant,
         dl_done: Instant,
         du_final: &DirectUnpackFinalState,
-    ) -> super::pipeline::perf_telemetry::DownloadPerfSnapshot {
-        use super::pipeline::perf_telemetry::{duration_to_us, us_to_ms_ceil_nonzero};
-
+    ) -> DownloadPerfSnapshot {
         let last_article_received_ms = self.last_primary_article_at.map(|t| {
             let d = t.saturating_duration_since(dl_start);
             (d.as_millis() as u64).max(u64::from(!d.is_zero()))
@@ -279,7 +275,15 @@ impl DownloadPipelineTelemetry {
         let download_drain_ms = post_request_tail_ms.saturating_sub(direct_unpack_drain_ms);
         let disk_write_us = self.write_seg_us.saturating_add(self.file_finalize_us);
 
-        super::pipeline::perf_telemetry::DownloadPerfSnapshot {
+        let direct_unpack_ms = us_to_ms_ceil_nonzero(du_final.stats.active_unpack_us);
+        let direct_unpack_bytes_per_sec =
+            if direct_unpack_ms > 0 && du_final.stats.unpacked_bytes > 0 {
+                du_final.stats.unpacked_bytes.saturating_mul(1000) / direct_unpack_ms
+            } else {
+                0
+            };
+
+        DownloadPerfSnapshot {
             last_article_received_ms,
             last_request_finished_ms,
             network_drain_ms,
@@ -289,11 +293,11 @@ impl DownloadPipelineTelemetry {
             disk_write_wait_ms: us_to_ms_ceil_nonzero(disk_write_us),
             disk_write_p95_ms: self.disk_write_hist.p95_ms(),
             db_flush_us: self.db_flush_us,
-            direct_unpack_ms: du_final.stats.direct_unpack_ms(),
+            direct_unpack_ms,
             direct_unpack_drain_ms,
             direct_unpack_queued_peak_vols: du_final.stats.queued_peak_vols,
             direct_unpack_queued_peak_bytes: du_final.stats.queued_peak_bytes,
-            direct_unpack_bytes_per_sec: du_final.stats.bytes_per_sec(),
+            direct_unpack_bytes_per_sec,
         }
     }
 }
@@ -517,11 +521,8 @@ impl NzbEngine {
         per_server: &BTreeMap<String, ServerDownloadStats>,
         file_missing_segs: &BTreeMap<usize, (String, u64, u64)>,
         streaming_par2: &StreamingPar2Verifier,
-        du_tracker: &DirectUnpackTracker,
-        du_was_started: bool,
-        du_was_aborted: bool,
-        du_abort_reason: Option<&str>,
-        du_report: Option<&ExtractReport>,
+        du_final: &DirectUnpackFinalState,
+        include_du_report: bool,
         failed_reason: Option<&str>,
         preserve_existing_stage_if_present: bool,
         telemetry: &DownloadPipelineTelemetry,
@@ -621,13 +622,7 @@ impl NzbEngine {
             );
         }
 
-        let (du_log_summary, du_stage_line) = NzbEngine::format_direct_unpack_summary(
-            du_tracker,
-            du_was_started,
-            du_was_aborted,
-            du_abort_reason,
-            du_report,
-        );
+        let (du_log_summary, du_stage_line) = du_final.format_summary(include_du_report);
         let per_server_log = NzbEngine::format_per_server_log(per_server);
 
         tracing::info!(
@@ -835,53 +830,6 @@ impl NzbEngine {
         parts.join(", ")
     }
 
-    fn format_direct_unpack_summary(
-        du_tracker: &DirectUnpackTracker,
-        du_was_started: bool,
-        du_was_aborted: bool,
-        du_abort_reason: Option<&str>,
-        du_report: Option<&ExtractReport>,
-    ) -> (String, Option<String>) {
-        if !du_tracker.enabled {
-            return ("disabled".to_string(), None);
-        }
-        if let Some(rep) = du_report {
-            let n = rep.extracted_files.len();
-            let noun = if n == 1 { "file" } else { "files" };
-            return (
-                format!("completed(extracted={n})"),
-                Some(format!("Direct Unpack: completed ({n} {noun})")),
-            );
-        }
-        if let Some((_, ref fname, ref reason)) = du_tracker.aborted_on {
-            return (
-                format!("aborted(reason={reason})"),
-                Some(format!(
-                    "Direct Unpack: aborted on {fname} ({reason}), falling back to post-processing"
-                )),
-            );
-        }
-        if du_was_aborted && (du_was_started || du_tracker.total_vols > 0) {
-            let reason = du_abort_reason.unwrap_or("unknown");
-            return (
-                format!("aborted(reason={reason})"),
-                Some(format!(
-                    "Direct Unpack: aborted ({reason}), falling back to post-processing"
-                )),
-            );
-        }
-        if du_was_started {
-            return (
-            "aborted(reason=incomplete archive volumes)".to_string(),
-            Some(
-                "Direct Unpack: aborted (incomplete archive volumes), falling back to post-processing"
-                    .to_string(),
-            ),
-        );
-        }
-        ("not_applicable".to_string(), None)
-    }
-
     fn estimate_available_par2_slices(all_files: &[JobFileRecord]) -> usize {
         let mut total = 0usize;
         for f in all_files {
@@ -921,84 +869,6 @@ struct ServerDownloadStats {
     missing: u64,
     err: u64,
     bytes: u64,
-}
-
-pub(in crate::engine) struct DirectUnpackTracker {
-    enabled: bool,
-    total_vols: usize,
-    logged_started: bool,
-    logged_aborted: bool,
-    aborted_on: Option<(usize, String, String)>,
-}
-
-impl DirectUnpackTracker {
-    pub(in crate::engine) fn new(enabled: bool, total_vols: usize) -> Self {
-        Self {
-            enabled,
-            total_vols,
-            logged_started: false,
-            logged_aborted: false,
-            aborted_on: None,
-        }
-    }
-
-    fn mark_resumed_from_pause(&mut self, nzo_id: &str, first_vol: &str) {
-        tracing::debug!(
-            component = "download",
-            nzo_id = %nzo_id,
-            first_vol = %sanitize_log_filename(first_vol),
-            total_vols = self.total_vols,
-            resumed_from_pause = true,
-            "Direct Unpack started (resumed from paused session)"
-        );
-        self.logged_started = true;
-    }
-
-    fn observe(
-        &mut self,
-        nzo_id: &str,
-        direct_unpacker: &Option<DirectUnpacker>,
-        trigger_filename: &str,
-    ) {
-        let Some(du) = direct_unpacker.as_ref() else {
-            return;
-        };
-        let safe_trigger = sanitize_log_filename(trigger_filename);
-        if !self.logged_started && du.is_started() {
-            self.logged_started = true;
-            tracing::debug!(
-                component = "download",
-                nzo_id = %nzo_id,
-                first_vol = %safe_trigger,
-                total_vols = self.total_vols,
-                resumed_from_pause = false,
-                "Direct Unpack started"
-            );
-        }
-        if !self.logged_aborted && du.is_aborted() {
-            self.logged_aborted = true;
-            let reason = du.abort_reason().unwrap_or("unknown").to_string();
-            let relevant = self.logged_started
-                || self.total_vols > 0
-                || reason.contains("Direct Unpack")
-                || reason.contains("RAR")
-                || reason.contains("password")
-                || reason.contains("encrypted");
-            if relevant {
-                let vol_index = du.consumed_volume_count();
-                let safe_reason = sanitize_log_filename(&reason);
-                self.aborted_on = Some((vol_index, safe_trigger.clone(), safe_reason.clone()));
-                tracing::warn!(
-                    component = "download",
-                    nzo_id = %nzo_id,
-                    vol_index,
-                    filename = %safe_trigger,
-                    reason = %safe_reason,
-                    "Direct Unpack aborted mid-download; falling back to post-processing unpack"
-                );
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1068,64 +938,16 @@ impl SegmentDispatchSlab {
         meta
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     fn len(&self) -> usize {
         self.live_len
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     fn slot_capacity(&self) -> usize {
         self.slots.len()
-    }
-}
-
-struct CorruptWarnTracker {
-    nzo_id: String,
-    logged: usize,
-    suppressed: usize,
-}
-
-impl CorruptWarnTracker {
-    const MAX_WARN_LOGS: usize = 5;
-
-    fn new(nzo_id: String) -> Self {
-        Self {
-            nzo_id,
-            logged: 0,
-            suppressed: 0,
-        }
-    }
-
-    fn allow_warn(&mut self) -> bool {
-        if self.logged < Self::MAX_WARN_LOGS {
-            self.logged += 1;
-            true
-        } else {
-            self.suppressed += 1;
-            false
-        }
-    }
-
-    fn emit_suppressed_summary(&mut self) {
-        if self.suppressed > 0 {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %self.nzo_id,
-                logged = self.logged,
-                suppressed = self.suppressed,
-                total_corrupt_events = self.logged + self.suppressed,
-                "Suppressed additional per-segment corrupt payload warnings during download"
-            );
-            self.suppressed = 0;
-        }
-    }
-}
-
-impl Drop for CorruptWarnTracker {
-    fn drop(&mut self) {
-        self.emit_suppressed_summary();
     }
 }
 

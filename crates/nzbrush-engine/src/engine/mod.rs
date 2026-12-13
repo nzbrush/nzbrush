@@ -248,6 +248,24 @@ pub struct EngineDiagnostics {
     pub expiry_warnings: Vec<String>,
 }
 
+#[inline]
+fn duration_to_us(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        u64::try_from(d.as_micros()).unwrap_or(u64::MAX).max(1)
+    }
+}
+
+#[inline]
+fn us_to_ms_ceil_nonzero(us: u64) -> u64 {
+    if us == 0 {
+        0
+    } else {
+        (us / 1000).max(1)
+    }
+}
+
 /// Hand-off payload passed from Download worker to concurrent Post-Processing worker.
 pub(super) struct PendingPostProcData {
     streaming_par2: Arc<StreamingPar2Verifier>,
@@ -255,7 +273,7 @@ pub(super) struct PendingPostProcData {
     download_time: u64,
     download_duration_ms: u64,
     bytes_tried: u64,
-    dl_perf: Option<pipeline::perf_telemetry::DownloadPerfSnapshot>,
+    dl_perf: Option<checkpoint::DownloadPerfSnapshot>,
 }
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
@@ -293,7 +311,7 @@ pub(super) struct PausedDirectUnpackState {
     completed_for_du: BTreeMap<usize, Option<PathBuf>>,
     flat_unpack: bool,
     unpack_dir: PathBuf,
-    stats: download::DirectUnpackStats,
+    stats: checkpoint::DirectUnpackStats,
 }
 
 #[derive(Debug, Clone)]

@@ -1,55 +1,68 @@
 mod tracker;
 
+#[cfg(test)]
+pub(in crate::engine) use tracker::DirectUnpackFinalState;
+#[cfg(not(test))]
+pub(in crate::engine::download) use tracker::DirectUnpackFinalState;
 pub(in crate::engine::download) use tracker::{
     DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackPausedDrain,
 };
-pub(in crate::engine) use tracker::{DirectUnpackFinalState, DirectUnpackStats};
 
+use super::super::checkpoint::DirectUnpackStats;
 use super::super::*;
-use super::DirectUnpackTracker;
 #[cfg(test)]
 use tracker::EngineFedLog;
 use tracker::{
-    run_direct_unpack_worker, ActiveWorker, BarrierExitGuard, PausedWorkerExit, ShutdownMode,
-    WorkerCommand, WorkerExit, WorkerShared,
+    run_direct_unpack_worker, ActiveWorker, BarrierExitGuard, DirectUnpackTracker,
+    PausedWorkerExit, ShutdownMode, WorkerCommand, WorkerExit, WorkerShared,
 };
 
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 
-/// Returns `true` if `path` (given its leading `header` bytes) is a RAR4 or RAR5 data volume
-/// eligible for `DirectUnpacker`, matching `nzbrush_core::archive::detect_archive_format`'s
-/// RAR4/RAR5 rules without disk I/O when `header` comes from `FileAssembler`'s RAM prefix cache.
-pub(in crate::engine::download) fn is_rar_volume_header(path: &Path, header: &[u8]) -> bool {
+/// Returns `true` if `path` is a RAR4 or RAR5 data volume eligible for `DirectUnpacker`, using
+/// `header_hint` in RAM when available or reading up to 8 leading bytes from disk when `None`.
+pub(in crate::engine::download) fn check_rar_volume(
+    path: &Path,
+    header_hint: Option<&[u8]>,
+) -> bool {
     if nzbrush_core::rar_recovery::is_rar_rev_file(path)
         || nzbrush_core::archive::is_7z_continuation_volume(path)
         || nzbrush_core::archive::parse_zip_volume_path(path).is_some()
     {
         return false;
     }
-    (header.len() >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00")
-        || (header.len() >= 7 && &header[..7] == b"Rar!\x1a\x07\x00")
+    let check_magic = |hdr: &[u8]| {
+        (hdr.len() >= 8 && &hdr[..8] == b"Rar!\x1a\x07\x01\x00")
+            || (hdr.len() >= 7 && &hdr[..7] == b"Rar!\x1a\x07\x00")
+    };
+    if let Some(hdr) = header_hint {
+        check_magic(hdr)
+    } else {
+        let mut buf = [0u8; 8];
+        let n = std::fs::File::open(path)
+            .ok()
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut buf).ok())
+            .unwrap_or(0);
+        check_magic(&buf[..n])
+    }
 }
 
-pub(in crate::engine::download) fn probe_rar_volume_on_disk(path: &Path) -> bool {
-    if nzbrush_core::rar_recovery::is_rar_rev_file(path)
-        || nzbrush_core::archive::is_7z_continuation_volume(path)
-        || nzbrush_core::archive::parse_zip_volume_path(path).is_some()
-    {
-        return false;
-    }
-    let mut header = [0u8; 8];
-    let n = std::fs::File::open(path)
-        .ok()
-        .and_then(|mut f| std::io::Read::read(&mut f, &mut header).ok())
-        .unwrap_or(0);
-    (n >= 8 && &header[..8] == b"Rar!\x1a\x07\x01\x00")
-        || (n >= 7 && &header[..7] == b"Rar!\x1a\x07\x00")
+pub(in crate::engine::download) enum DirectUnpackVolume {
+    Completed {
+        path: PathBuf,
+        known_bytes: Option<u64>,
+        is_rar_hint: Option<bool>,
+    },
+    Failed {
+        abort_reason: Option<&'static str>,
+    },
 }
 
 /// Asynchronous coordinator offloading `DirectUnpacker` disk probes, RAR4/RAR5 header parsing,
 /// AES decryption, LZ/Huffman decompression, and `_UNPACK_<id>` writes/cleanup onto a dedicated
 /// background OS thread per active download session so NNTP socket consumption never stalls.
+#[cfg(test)]
 pub(in crate::engine) struct DirectUnpackSession {
     enabled: bool,
     total_vols: usize,
@@ -62,9 +75,39 @@ pub(in crate::engine) struct DirectUnpackSession {
     worker: Option<ActiveWorker>,
 }
 
+#[cfg(not(test))]
+pub(in crate::engine::download) struct DirectUnpackSession {
+    enabled: bool,
+    total_vols: usize,
+    next_du_order: usize,
+    completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+    completed_sizes: HashMap<usize, u64>,
+    trigger_filenames: HashMap<usize, String>,
+    disabled_tracker: Option<DirectUnpackTracker>,
+    fallback_stats: DirectUnpackStats,
+    worker: Option<ActiveWorker>,
+}
+
 impl DirectUnpackSession {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::engine) fn new(
+    #[cfg(test)]
+    pub(in crate::engine) fn new_for_test(
+        nzo_id: &str,
+        direct_unpacker: Option<DirectUnpacker>,
+        enabled: bool,
+        total_vols: usize,
+    ) -> Self {
+        Self::new(
+            nzo_id,
+            direct_unpacker,
+            DirectUnpackTracker::new(enabled, total_vols),
+            0,
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn new(
         nzo_id: &str,
         direct_unpacker: Option<DirectUnpacker>,
         du_tracker: DirectUnpackTracker,
@@ -83,7 +126,46 @@ impl DirectUnpackSession {
         )
     }
 
-    pub(super) fn new_with_prior_stats(
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::download) fn spawn<'a>(
+        nzo_id: &str,
+        direct_unpacker: Option<DirectUnpacker>,
+        du_total_vols: Option<usize>,
+        resumed_first_vol: Option<&str>,
+        next_du_order: usize,
+        completed_for_du: BTreeMap<usize, Option<PathBuf>>,
+        prior_stats: DirectUnpackStats,
+        progress_map: &'a DirectUnpackProgressMap,
+    ) -> (Self, Option<DirectUnpackProgressGuard<'a>>) {
+        let mut du_tracker =
+            DirectUnpackTracker::new(direct_unpacker.is_some(), du_total_vols.unwrap_or(0));
+        if let Some(first_vol) = resumed_first_vol {
+            du_tracker.mark_resumed_from_pause(nzo_id, first_vol);
+        }
+        let session = Self::new_with_prior_stats(
+            nzo_id,
+            direct_unpacker,
+            du_tracker,
+            next_du_order,
+            completed_for_du,
+            prior_stats,
+            Some(progress_map),
+        );
+        let guard = session.progress_handle().map(|handle| {
+            progress_map
+                .lock()
+                .entry(nzo_id.to_string())
+                .or_default()
+                .live = Some((handle, du_total_vols));
+            DirectUnpackProgressGuard {
+                map: progress_map,
+                nzo_id: nzo_id.to_string(),
+            }
+        });
+        (session, guard)
+    }
+
+    fn new_with_prior_stats(
         nzo_id: &str,
         direct_unpacker: Option<DirectUnpacker>,
         du_tracker: DirectUnpackTracker,
@@ -269,25 +351,27 @@ impl DirectUnpackSession {
         }
     }
 
-    pub(super) fn is_enabled(&self) -> bool {
+    pub(in crate::engine::download) fn is_enabled(&self) -> bool {
         self.worker.is_some()
     }
 
-    pub(super) fn progress_handle(&self) -> Option<Arc<AtomicUsize>> {
+    fn progress_handle(&self) -> Option<Arc<AtomicUsize>> {
         self.worker.as_ref().map(|w| Arc::clone(&w.progress))
     }
 
-    pub(super) fn next_du_order(&self) -> usize {
+    #[cfg(test)]
+    fn next_du_order(&self) -> usize {
         self.next_du_order
     }
 
-    pub(super) fn clear_pending_completed_cache(&mut self) {
+    pub(in crate::engine::download) fn prepare_resume_scan(&mut self) -> Option<usize> {
         self.completed_for_du.clear();
         self.completed_sizes.clear();
         self.trigger_filenames.clear();
+        self.is_enabled().then_some(self.next_du_order)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::engine) fn queued_backlog(&self) -> (usize, u64) {
         match self.worker.as_ref() {
             Some(w) => (
@@ -298,7 +382,43 @@ impl DirectUnpackSession {
         }
     }
 
-    pub(super) fn record_completed_volume(
+    pub(in crate::engine::download) fn record_volume(
+        &mut self,
+        order_idx: usize,
+        trigger_filename: &str,
+        volume: DirectUnpackVolume,
+    ) {
+        match volume {
+            DirectUnpackVolume::Completed {
+                path,
+                known_bytes,
+                is_rar_hint,
+            } => {
+                self.record_completed_volume_with_hint(
+                    order_idx,
+                    trigger_filename,
+                    Some(path),
+                    known_bytes,
+                    is_rar_hint,
+                );
+            }
+            DirectUnpackVolume::Failed { abort_reason } => {
+                if let Some(reason) = abort_reason {
+                    self.abort(reason, trigger_filename);
+                }
+                self.record_completed_volume_with_hint(
+                    order_idx,
+                    trigger_filename,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_completed_volume(
         &mut self,
         order_idx: usize,
         trigger_filename: &str,
@@ -307,10 +427,7 @@ impl DirectUnpackSession {
         self.record_completed_volume_with_hint(order_idx, trigger_filename, path, None, None);
     }
 
-    /// Record a completed (`Some(fpath)`) or failed/incomplete (`None`) volume at `order_idx` and
-    /// immediately dispatch any newly contiguous volumes starting at `next_du_order` to the
-    /// background worker thread.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::engine) fn record_completed_volume_with_size(
         &mut self,
         order_idx: usize,
@@ -327,13 +444,7 @@ impl DirectUnpackSession {
         );
     }
 
-    /// Record a completed file at `order_idx` with an optional pre-verified RAR4/RAR5 magic hint
-    /// from `FileAssembler`'s in-memory prefix cache. Non-RAR files advance `next_du_order` as
-    /// `path: None, byte_len: 0` so non-archive files (e.g. `.mkv`, `.nfo`, `.par2`, `.zip`, `.7z`)
-    /// never inflate `direct_unpack_queued_peak_vols` / `direct_unpack_queued_peak_bytes` or open
-    /// files unnecessarily on the DirectUnpack worker thread, while obfuscated RAR volumes with
-    /// RAR4/RAR5 headers still enqueue and unpack normally.
-    pub(in crate::engine) fn record_completed_volume_with_hint(
+    fn record_completed_volume_with_hint(
         &mut self,
         order_idx: usize,
         trigger_filename: &str,
@@ -349,7 +460,7 @@ impl DirectUnpackSession {
             Some(fpath) => {
                 let is_rar = is_rar_hint.unwrap_or_else(|| {
                     if is_enabled {
-                        probe_rar_volume_on_disk(&fpath)
+                        check_rar_volume(&fpath, None)
                     } else {
                         false
                     }
@@ -378,7 +489,7 @@ impl DirectUnpackSession {
     }
 
     /// Pop all contiguous entries starting at `next_du_order` and enqueue them onto the worker.
-    pub(super) fn drain_ready(&mut self) {
+    fn drain_ready(&mut self) {
         while let Some(path) = self.completed_for_du.remove(&self.next_du_order) {
             let order_idx = self.next_du_order;
             self.next_du_order += 1;
@@ -429,7 +540,7 @@ impl DirectUnpackSession {
     /// Enqueue a file-scoped mid-download Direct Unpack abort (`trigger_filename`) onto the worker
     /// thread so only the affected RAR set is poisoned and cleaned up while sibling RAR sets keep
     /// unpacking.
-    pub(super) fn abort(&mut self, reason: &str, trigger_filename: &str) {
+    fn abort(&mut self, reason: &str, trigger_filename: &str) {
         let Some(ref worker) = self.worker else {
             return;
         };
@@ -450,7 +561,20 @@ impl DirectUnpackSession {
     /// Gracefully pause Direct Unpack: finishes only the single volume currently mid-`feed_volume`
     /// (if any), skips unstarted queued volumes, flushes active extracted files on the worker
     /// thread, and restores unconsumed items into `(next_du_order, completed_for_du)` for resume.
-    pub(super) async fn pause_and_into_parts(
+    pub(in crate::engine::download) async fn pause_and_into_parts(
+        &mut self,
+    ) -> (
+        Option<DirectUnpacker>,
+        usize,
+        BTreeMap<usize, Option<PathBuf>>,
+        DirectUnpackStats,
+    ) {
+        let (unpacker, _tracker, next_order, completed, stats) =
+            self.pause_and_into_parts_with_tracker().await;
+        (unpacker, next_order, completed, stats)
+    }
+
+    async fn pause_and_into_parts_with_tracker(
         &mut self,
     ) -> (
         Option<DirectUnpacker>,
@@ -556,7 +680,16 @@ impl DirectUnpackSession {
 
     /// Drain all remaining queued volumes and call `DirectUnpacker::finish_preserving_set_slots()`
     /// on the worker thread while registering `nzo_id` in `local_unpack_ids` during the final wait.
+    #[cfg(test)]
     pub(in crate::engine) async fn finish_and_commit(
+        &mut self,
+        local_unpack_ids: &Mutex<HashSet<String>>,
+        nzo_id: &str,
+    ) -> DirectUnpackFinalState {
+        self.finish_and_commit_now(local_unpack_ids, nzo_id).await
+    }
+
+    async fn finish_and_commit_now(
         &mut self,
         local_unpack_ids: &Mutex<HashSet<String>>,
         nzo_id: &str,
@@ -615,7 +748,7 @@ impl DirectUnpackSession {
                 return DirectUnpackDrainOutcome::PausedByShutdown;
             }
             DirectUnpackDrainPoll::Pause => {
-                let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                let (unpacker, next_du_order, completed_for_du, stats) =
                     self.pause_and_into_parts().await;
                 return DirectUnpackDrainOutcome::PausedByUser(Box::new(DirectUnpackPausedDrain {
                     unpacker,
@@ -629,7 +762,7 @@ impl DirectUnpackSession {
 
         let Some(ref worker_ref) = self.worker else {
             return DirectUnpackDrainOutcome::Committed(Box::new(
-                self.finish_and_commit(local_unpack_ids, nzo_id).await,
+                self.finish_and_commit_now(local_unpack_ids, nzo_id).await,
             ));
         };
 
@@ -679,7 +812,7 @@ impl DirectUnpackSession {
                     }
                     DirectUnpackDrainPoll::Pause => {
                         drop(_activity);
-                        let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                        let (unpacker, next_du_order, completed_for_du, stats) =
                             self.pause_and_into_parts().await;
                         return DirectUnpackDrainOutcome::PausedByUser(Box::new(
                             DirectUnpackPausedDrain {
@@ -707,7 +840,7 @@ impl DirectUnpackSession {
             }
             DirectUnpackDrainPoll::Pause => {
                 drop(_activity);
-                let (unpacker, _tracker, next_du_order, completed_for_du, stats) =
+                let (unpacker, next_du_order, completed_for_du, stats) =
                     self.pause_and_into_parts().await;
                 return DirectUnpackDrainOutcome::PausedByUser(Box::new(DirectUnpackPausedDrain {
                     unpacker,
@@ -721,7 +854,7 @@ impl DirectUnpackSession {
 
         let Some(worker) = self.worker.take() else {
             return DirectUnpackDrainOutcome::Committed(Box::new(
-                self.finish_and_commit(local_unpack_ids, nzo_id).await,
+                self.finish_and_commit_now(local_unpack_ids, nzo_id).await,
             ));
         };
         DirectUnpackDrainOutcome::Committed(Box::new(
@@ -1036,7 +1169,7 @@ mod tests {
         });
 
         let (paused_du, paused_tracker, next_du_order, completed_for_du, paused_stats) =
-            session1.pause_and_into_parts().await;
+            session1.pause_and_into_parts_with_tracker().await;
         release_hook.await.unwrap();
 
         assert_eq!(*shared1.test_fed_orders.lock(), vec![0]);

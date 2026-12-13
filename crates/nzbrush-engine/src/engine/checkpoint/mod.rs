@@ -68,6 +68,49 @@ pub(super) struct DeferredTentativeFile {
     pub(super) overlap_reject_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DirectUnpackStats {
+    pub(super) active_unpack_us: u64,
+    pub(super) queued_peak_vols: usize,
+    pub(super) queued_peak_bytes: u64,
+    pub(super) unpacked_bytes: u64,
+}
+
+#[cfg(test)]
+impl DirectUnpackStats {
+    pub(super) fn direct_unpack_ms(self) -> u64 {
+        us_to_ms_ceil_nonzero(self.active_unpack_us)
+    }
+
+    pub(super) fn bytes_per_sec(self) -> u64 {
+        let ms = self.direct_unpack_ms();
+        if ms > 0 && self.unpacked_bytes > 0 {
+            self.unpacked_bytes.saturating_mul(1000) / ms.max(1)
+        } else {
+            0
+        }
+    }
+}
+
+/// Millisecond performance snapshot captured during the download phase (including DirectUnpack).
+#[derive(Debug, Clone)]
+pub(super) struct DownloadPerfSnapshot {
+    pub(super) last_article_received_ms: Option<u64>,
+    pub(super) last_request_finished_ms: Option<u64>,
+    pub(super) network_drain_ms: u64,
+    pub(super) network_drain_us: u64,
+    pub(super) local_tail_started_at: Instant,
+    pub(super) download_drain_ms: u64,
+    pub(super) disk_write_wait_ms: u64,
+    pub(super) disk_write_p95_ms: u64,
+    pub(super) db_flush_us: u64,
+    pub(super) direct_unpack_ms: u64,
+    pub(super) direct_unpack_drain_ms: u64,
+    pub(super) direct_unpack_queued_peak_vols: usize,
+    pub(super) direct_unpack_queued_peak_bytes: u64,
+    pub(super) direct_unpack_bytes_per_sec: u64,
+}
+
 pub(super) enum DownloadPhaseOutcome {
     Cancelled,
     PausedByUser,
@@ -83,7 +126,7 @@ pub(super) enum DownloadPhaseOutcome {
         streaming_par2: Box<StreamingPar2Verifier>,
         direct_unpack_report: Option<Box<nzbrush_core::archive::ExtractReport>>,
         bytes_tried: u64,
-        dl_perf: Box<super::pipeline::perf_telemetry::DownloadPerfSnapshot>,
+        dl_perf: Box<DownloadPerfSnapshot>,
     },
 }
 
@@ -418,7 +461,7 @@ impl NzbEngine {
         next_du_order: usize,
         completed_for_du: BTreeMap<usize, Option<PathBuf>>,
         flat_unpack: bool,
-        stats: super::download::DirectUnpackStats,
+        stats: DirectUnpackStats,
     ) {
         if self.is_shutdown_requested() || self.cancelled_jobs.lock().contains(nzo_id) {
             drop(direct_unpacker.take());

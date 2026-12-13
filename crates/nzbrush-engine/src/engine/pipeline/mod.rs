@@ -1,6 +1,6 @@
 mod par2_fetch;
 mod par2_select;
-pub(in crate::engine) mod perf_telemetry;
+mod perf_telemetry;
 
 use super::checkpoint::{disk_signature_matches, DownloadPhaseOutcome};
 use super::*;
@@ -1296,7 +1296,7 @@ impl NzbEngine {
                 self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
-                let extra_db_us = perf_telemetry::duration_to_us(db_t.elapsed());
+                let extra_db_us = duration_to_us(db_t.elapsed());
                 let perf = perf_telemetry::build_job_perf_telemetry(
                     dl_perf.as_ref(),
                     &pp_perf,
@@ -1305,7 +1305,12 @@ impl NzbEngine {
                     extra_db_us,
                     true,
                 );
-                self.record_history_entry_with_perf(&job, download_time, pp_time, Some(perf.clone()))?;
+                self.record_history_entry_with_perf(
+                    &job,
+                    download_time,
+                    pp_time,
+                    Some(perf.clone()),
+                )?;
                 self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
                 self.processed_since_idle.fetch_add(1, Ordering::SeqCst);
                 perf_telemetry::log_postproc_completed(
@@ -1351,7 +1356,7 @@ impl NzbEngine {
                 self.store.update_job_progress(&job)?;
                 self.clear_clean_resume_cache_for_job(&job.nzo_id);
                 let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
-                let extra_db_us = perf_telemetry::duration_to_us(db_t.elapsed());
+                let extra_db_us = duration_to_us(db_t.elapsed());
                 let perf = perf_telemetry::build_job_perf_telemetry(
                     dl_perf.as_ref(),
                     &pp_perf,
