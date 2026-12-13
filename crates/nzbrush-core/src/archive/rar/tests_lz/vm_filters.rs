@@ -410,9 +410,8 @@ fn test_rar4_vm_general_bytecode_opcodes_static_and_persistent_global_data() {
         Some(&0x10u32.to_le_bytes()),
     );
     vm.add_vm_code(fb0, &desc0, 0, 0, 4096, 4095).unwrap();
-    let mut flt0 = vm.prg_stack[0].take().unwrap();
     vm.set_memory_from_circular(input, 0, input.len(), input.len());
-    let (off0, len0) = vm.execute_stack_filter(&mut flt0, 0).unwrap();
+    let (off0, len0) = vm.execute_queued_filter_for_test(0, 0).unwrap();
     assert_eq!((off0, len0), (0, input.len()));
     // Expected key for exec 0: counter(0x10) + witness(42) + exec_count(0) = 58
     let want0: Vec<u8> = input.iter().map(|&b| b ^ 58).collect();
@@ -421,9 +420,8 @@ fn test_rar4_vm_general_bytecode_opcodes_static_and_persistent_global_data() {
     // Execution 1 (reuse filter 0 without 0x08 -> inherits persisted counter 0x10 + 5 = 0x15, ExecCount = 1!):
     let (fb1, desc1) = build_vm_descriptor(None, 0, None, &[], None, None);
     vm.add_vm_code(fb1, &desc1, 0, 0, 4096, 4095).unwrap();
-    let mut flt1 = vm.prg_stack[1].take().unwrap();
     vm.set_memory_from_circular(input, 0, input.len(), input.len());
-    let (off1, len1) = vm.execute_stack_filter(&mut flt1, 16).unwrap();
+    let (off1, len1) = vm.execute_queued_filter_for_test(1, 16).unwrap();
     assert_eq!((off1, len1), (0, input.len()));
     // Expected key for exec 1: persisted_counter(0x15 = 21) + witness(42) + exec_count(1) = 64
     let want1: Vec<u8> = input.iter().map(|&b| b ^ 64).collect();
@@ -505,8 +503,7 @@ fn test_rar4_vm_safety_bounds_and_step_limit() {
     let mut vm = RarVmEngine::new();
     let (fb, desc) = build_vm_descriptor(Some(0), 0, Some(8), &[], Some(&loop_code), None);
     vm.add_vm_code(fb, &desc, 0, 0, 4096, 4095).unwrap();
-    let mut flt = vm.prg_stack[0].take().unwrap();
-    let err = vm.execute_stack_filter(&mut flt, 0).unwrap_err();
+    let err = vm.execute_queued_filter_for_test(0, 0).unwrap_err();
     assert!(
         err.to_string().contains("step limit"),
         "expected step limit error, got {err}"
@@ -529,8 +526,7 @@ fn test_rar4_vm_safety_bounds_and_step_limit() {
     let mut vm2 = RarVmEngine::new();
     let (fb2, desc2) = build_vm_descriptor(Some(0), 0, Some(8), &[], Some(&safe_code), None);
     vm2.add_vm_code(fb2, &desc2, 0, 0, 4096, 4095).unwrap();
-    let mut flt2 = vm2.prg_stack[0].take().unwrap();
-    let (off, len) = vm2.execute_stack_filter(&mut flt2, 0).unwrap();
+    let (off, len) = vm2.execute_queued_filter_for_test(0, 0).unwrap();
     assert_eq!((off, len), (0, 8));
     // Verify wrapping write landed at bytes [0x3FFFE, 0x3FFFF, 0, 1]
     assert_eq!(vm2.mem[VM_MEMSIZE - 2], 0x44);

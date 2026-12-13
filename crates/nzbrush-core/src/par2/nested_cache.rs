@@ -288,6 +288,10 @@ struct SetVerifierEntry {
 }
 
 impl SetVerifierEntry {
+    fn has_registered_specs(&self) -> bool {
+        self.verifier.has_registered_specs()
+    }
+
     fn bind_key_to_disk_path(&mut self, key: String, disk_path: PathBuf) {
         if let Some(prev_path) = self.key_to_disk_path.insert(key.clone(), disk_path.clone()) {
             if prev_path == disk_path {
@@ -331,6 +335,384 @@ impl SetVerifierEntry {
                 self.verifier.invalidate_file(&k);
             }
         }
+    }
+
+    fn sync_from_set(&mut self, norm_dir: &Path, set: &Par2Set) {
+        if set.slice_size == 0 {
+            return;
+        }
+        self.verifier.register_set(set);
+        for fid in &set.recovery_file_ids {
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            let csums = match set.checksums.get(fid) {
+                Some(c) => c.clone(),
+                None if desc.length == 0 => Vec::new(),
+                None => continue,
+            };
+            self.specs_by_fid.entry(*fid).or_insert_with(|| {
+                Arc::new(Par2FileSpec {
+                    set_id: set.set_id,
+                    file_id: *fid,
+                    length: desc.length,
+                    slice_size: set.slice_size,
+                    checksums: csums,
+                })
+            });
+            let Ok(target) = safe_par2_target_path(norm_dir, &desc.filename) else {
+                continue;
+            };
+            let norm_target = normalize_lexical_path(&target);
+            if self.ambiguous_targets.contains(&norm_target) {
+                continue;
+            }
+            match self.canonical_targets.get(&norm_target) {
+                Some((_, prev_fid)) if prev_fid != fid => {
+                    self.canonical_targets.remove(&norm_target);
+                    self.ambiguous_targets.insert(norm_target);
+                }
+                Some(_) => {}
+                None => {
+                    self.canonical_targets
+                        .insert(norm_target, (desc.filename.clone(), *fid));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_stream_target(
+        &self,
+        dir: &Path,
+        sid: [u8; 16],
+        set: &Par2Set,
+        norm_logical: &Path,
+        prefix: &[u8],
+        prefix_md5: [u8; 16],
+        exact_len_if_short: Option<u64>,
+    ) -> Option<SequentialPar2SliceVerifier> {
+        if let Some((desc_name, fid)) = self.canonical_targets.get(norm_logical) {
+            if let Some(spec) = self.specs_by_fid.get(fid) {
+                return Some(SequentialPar2SliceVerifier::new(
+                    dir.to_path_buf(),
+                    sid,
+                    true,
+                    desc_name.clone(),
+                    Arc::clone(spec),
+                ));
+            }
+        }
+
+        // Obfuscated / misnamed member matching via `hash_16k`.
+        let matched_fid = if prefix.len() >= 16_384 {
+            if prefix_md5 == zero_16k_md5() {
+                None
+            } else {
+                let mut found: Option<[u8; 16]> = None;
+                for fid in &set.recovery_file_ids {
+                    if let Some(desc) = set.files.get(fid) {
+                        if desc.length >= 16_384 && desc.hash_16k == prefix_md5 {
+                            if found.is_some() {
+                                found = None;
+                                break;
+                            }
+                            found = Some(*fid);
+                        }
+                    }
+                }
+                found
+            }
+        } else if let Some(exact_len) = exact_len_if_short {
+            if exact_len >= 16_384
+                || prefix.len() as u64 != exact_len
+                || is_all_zero_md5(exact_len, prefix_md5)
+            {
+                None
+            } else {
+                let mut found: Option<[u8; 16]> = None;
+                for fid in &set.recovery_file_ids {
+                    if let Some(desc) = set.files.get(fid) {
+                        if desc.length == exact_len && desc.hash_16k == prefix_md5 {
+                            if found.is_some() {
+                                found = None;
+                                break;
+                            }
+                            found = Some(*fid);
+                        }
+                    }
+                }
+                found
+            }
+        } else {
+            None
+        };
+
+        let fid = matched_fid?;
+        let spec = self.specs_by_fid.get(&fid)?;
+        Some(SequentialPar2SliceVerifier::new(
+            dir.to_path_buf(),
+            sid,
+            false,
+            String::new(),
+            Arc::clone(spec),
+        ))
+    }
+
+    fn apply_completed_match(
+        &mut self,
+        norm_disk_path: &Path,
+        prefix: &[u8],
+        prefix_16k_md5: [u8; 16],
+        total_bytes: u64,
+        exact_short: Option<u64>,
+        item: CompletedStreamMatch,
+    ) -> Option<DiskVerifiedFileRecord> {
+        let verifier_key = if item.is_canonical {
+            item.canonical_desc_name
+        } else {
+            let rel = norm_disk_path.strip_prefix(&item.dir).ok()?;
+            let rel_name = rel.to_string_lossy().replace('\\', "/");
+            if rel_name.is_empty() {
+                return None;
+            }
+            self.remove_key_mapping(&rel_name);
+            self.verifier.invalidate_file(&rel_name);
+            let bound_spec = self
+                .verifier
+                .try_bind_by_prefix(&rel_name, prefix, exact_short)?;
+            if bound_spec.file_id != item.spec.file_id {
+                self.verifier.invalidate_file(&rel_name);
+                return None;
+            }
+            rel_name
+        };
+
+        if item.is_canonical {
+            self.verifier.clear_file_state(&verifier_key);
+        }
+        self.verifier
+            .record_verified_slices_with_mode(&verifier_key, &item.verdicts, true);
+        self.verifier
+            .record_file_disk_signature(&verifier_key, norm_disk_path);
+        self.bind_key_to_disk_path(verifier_key, norm_disk_path.to_path_buf());
+
+        if item.spec.slice_size > 0 && total_bytes == item.spec.length {
+            let num_slices = item.spec.length.div_ceil(item.spec.slice_size) as usize;
+            if item.verdicts.len() == num_slices && item.verdicts.iter().all(|&(_, ok)| ok) {
+                return Some(DiskVerifiedFileRecord {
+                    slice_size: item.spec.slice_size,
+                    file_len: item.spec.length,
+                    hash_16k: prefix_16k_md5,
+                    checksums: item.spec.checksums.clone(),
+                    full_md5_verified: true,
+                });
+            }
+        }
+        None
+    }
+
+    fn seed_verified_files(
+        &mut self,
+        norm_dir: &Path,
+        set: &Par2Set,
+        verified_files_by_path: &HashMap<PathBuf, DiskVerifiedFileRecord>,
+    ) {
+        for fid in &set.recovery_file_ids {
+            let Some(desc) = set.files.get(fid) else {
+                continue;
+            };
+            let Some(csums) = set.checksums.get(fid) else {
+                continue;
+            };
+            let num_slices = desc.length.div_ceil(set.slice_size) as usize;
+            if num_slices == 0 || csums.len() < num_slices {
+                continue;
+            }
+
+            // 1. Canonical path match in `verified_files_by_path`.
+            if let Ok(canon_target) = safe_par2_target_path(norm_dir, &desc.filename) {
+                let norm_canon = normalize_lexical_path(&canon_target);
+                if !self.key_to_disk_path.contains_key(&desc.filename) {
+                    if let Some(rec) = verified_files_by_path.get(&norm_canon) {
+                        if rec.slice_size == set.slice_size
+                            && rec.file_len == desc.length
+                            && rec.hash_16k == desc.hash_16k
+                            && rec.checksums.as_slice() == csums.as_slice()
+                        {
+                            let verdicts: Vec<(usize, bool)> =
+                                (0..num_slices).map(|i| (i, true)).collect();
+                            self.verifier.record_verified_slices_with_mode(
+                                &desc.filename,
+                                &verdicts,
+                                rec.full_md5_verified,
+                            );
+                            self.verifier
+                                .record_file_disk_signature(&desc.filename, &norm_canon);
+                            self.bind_key_to_disk_path(desc.filename.clone(), norm_canon);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 2. Unambiguous obfuscated / extra file match inside `norm_dir`.
+            if is_all_zero_md5(desc.length, desc.hash_16k) {
+                continue;
+            }
+            let matching_paths: Vec<(PathBuf, bool)> = verified_files_by_path
+                .iter()
+                .filter_map(|(vpath, rec)| {
+                    let rel = vpath.strip_prefix(norm_dir).ok()?;
+                    if rel.as_os_str().is_empty()
+                        || self.canonical_targets.contains_key(vpath)
+                        || self.ambiguous_targets.contains(vpath)
+                    {
+                        return None;
+                    }
+                    (rec.slice_size == set.slice_size
+                        && rec.file_len == desc.length
+                        && rec.hash_16k == desc.hash_16k
+                        && rec.checksums.as_slice() == csums.as_slice())
+                    .then(|| (vpath.clone(), rec.full_md5_verified))
+                })
+                .collect();
+            if matching_paths.len() == 1 {
+                let (vpath, full_md5) = &matching_paths[0];
+                let Ok(rel) = vpath.strip_prefix(norm_dir) else {
+                    continue;
+                };
+                let rel_name = rel.to_string_lossy().replace('\\', "/");
+                if rel_name.is_empty() || self.key_to_disk_path.contains_key(&rel_name) {
+                    continue;
+                }
+                let bound = if desc.length >= 16_384 {
+                    self.verifier
+                        .try_bind_by_digest_16k(&rel_name, desc.hash_16k)
+                } else {
+                    None
+                };
+                if bound.is_some_and(|s| s.file_id == *fid) {
+                    let verdicts: Vec<(usize, bool)> = (0..num_slices).map(|i| (i, true)).collect();
+                    self.verifier
+                        .record_verified_slices_with_mode(&rel_name, &verdicts, *full_md5);
+                    self.verifier.record_file_disk_signature(&rel_name, vpath);
+                    self.bind_key_to_disk_path(rel_name, vpath.clone());
+                }
+            }
+        }
+    }
+
+    fn checkout_validated_verifier(
+        &mut self,
+        norm_dir: &Path,
+        set: &Par2Set,
+        verified_files_by_path: &HashMap<PathBuf, DiskVerifiedFileRecord>,
+        guards_by_path: &HashMap<PathBuf, VerifiedDiskFileGuard>,
+    ) -> (StreamingPar2Verifier, Vec<PathBuf>) {
+        self.sync_from_set(norm_dir, set);
+        if set.slice_size > 0 && !verified_files_by_path.is_empty() {
+            self.seed_verified_files(norm_dir, set, verified_files_by_path);
+        }
+
+        let mut invalid_paths: Vec<PathBuf> = Vec::new();
+        let pairs: Vec<(String, PathBuf)> = self
+            .key_to_disk_path
+            .iter()
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
+        for (vkey, dpath) in pairs {
+            let valid = guards_by_path
+                .get(&dpath)
+                .is_some_and(|g| g.validate_on_disk(&dpath));
+            if valid {
+                self.verifier.record_file_disk_signature(&vkey, &dpath);
+            } else {
+                self.remove_key_mapping(&vkey);
+                self.verifier.invalidate_file(&vkey);
+                invalid_paths.push(dpath);
+            }
+        }
+
+        (std::mem::take(&mut self.verifier), invalid_paths)
+    }
+
+    fn checkin_after_verify(
+        &mut self,
+        norm_dir: &Path,
+        set: &Par2Set,
+        verifier: StreamingPar2Verifier,
+        bound_keys: impl IntoIterator<Item = (String, PathBuf)>,
+    ) {
+        self.verifier = verifier;
+        self.sync_from_set(norm_dir, set);
+        for (vkey, dpath) in bound_keys {
+            self.bind_key_to_disk_path(vkey, dpath);
+        }
+    }
+
+    fn bind_canonical_after_rename(&mut self, norm_dst: &Path, rec: &DiskVerifiedFileRecord) {
+        let Some((desc_name, fid)) = self.canonical_targets.get(norm_dst).cloned() else {
+            return;
+        };
+        let Some(spec) = self.specs_by_fid.get(&fid) else {
+            return;
+        };
+        if spec.slice_size == rec.slice_size
+            && spec.length == rec.file_len
+            && spec.checksums.as_slice() == rec.checksums.as_slice()
+        {
+            let num_slices = spec.length.div_ceil(spec.slice_size.max(1)) as usize;
+            let verdicts: Vec<(usize, bool)> = (0..num_slices).map(|i| (i, true)).collect();
+            self.verifier.clear_file_state(&desc_name);
+            self.verifier.record_verified_slices_with_mode(
+                &desc_name,
+                &verdicts,
+                rec.full_md5_verified,
+            );
+            self.verifier
+                .record_file_disk_signature(&desc_name, norm_dst);
+            self.bind_key_to_disk_path(desc_name, norm_dst.to_path_buf());
+        }
+    }
+
+    fn record_repaired_file(
+        &mut self,
+        norm_dir: &Path,
+        set: &Par2Set,
+        filename: &str,
+        num_slices: usize,
+        norm_target: PathBuf,
+    ) {
+        self.sync_from_set(norm_dir, set);
+        let verdicts: Vec<(usize, bool)> = (0..num_slices).map(|i| (i, true)).collect();
+        self.verifier
+            .record_verified_slices_with_mode(filename, &verdicts, true);
+        self.verifier
+            .record_file_disk_signature(filename, &norm_target);
+        self.bind_key_to_disk_path(filename.to_string(), norm_target);
+    }
+
+    #[cfg(test)]
+    fn assert_inverse_index_consistent(&self) -> usize {
+        let mut total_inverse_keys = 0usize;
+        for (dpath, keys) in &self.disk_path_to_keys {
+            assert!(!keys.is_empty(), "empty Vec leaked in disk_path_to_keys");
+            for k in keys {
+                assert_eq!(
+                    self.key_to_disk_path.get(k),
+                    Some(dpath),
+                    "disk_path_to_keys[{dpath:?}] -> {k} missing from key_to_disk_path"
+                );
+                total_inverse_keys += 1;
+            }
+        }
+        assert_eq!(
+            total_inverse_keys,
+            self.key_to_disk_path.len(),
+            "inverse index key count mismatch"
+        );
+        total_inverse_keys
     }
 }
 
@@ -437,7 +819,7 @@ impl NestedPar2Cache {
     pub fn has_registered_sets(&self) -> bool {
         self.verifiers
             .values()
-            .any(|e| e.verifier.has_registered_specs())
+            .any(SetVerifierEntry::has_registered_specs)
     }
 
     /// Parse PAR2 metadata packets from `bytes` and register all complete file specs for `dir`.
@@ -503,51 +885,6 @@ impl NestedPar2Cache {
         registered
     }
 
-    fn sync_set_verifier_entry(norm_dir: &Path, set: &Par2Set, entry: &mut SetVerifierEntry) {
-        if set.slice_size == 0 {
-            return;
-        }
-        entry.verifier.register_set(set);
-        for fid in &set.recovery_file_ids {
-            let Some(desc) = set.files.get(fid) else {
-                continue;
-            };
-            let csums = match set.checksums.get(fid) {
-                Some(c) => c.clone(),
-                None if desc.length == 0 => Vec::new(),
-                None => continue,
-            };
-            entry.specs_by_fid.entry(*fid).or_insert_with(|| {
-                Arc::new(Par2FileSpec {
-                    set_id: set.set_id,
-                    file_id: *fid,
-                    length: desc.length,
-                    slice_size: set.slice_size,
-                    checksums: csums,
-                })
-            });
-            let Ok(target) = safe_par2_target_path(norm_dir, &desc.filename) else {
-                continue;
-            };
-            let norm_target = normalize_lexical_path(&target);
-            if entry.ambiguous_targets.contains(&norm_target) {
-                continue;
-            }
-            match entry.canonical_targets.get(&norm_target) {
-                Some((_, prev_fid)) if prev_fid != fid => {
-                    entry.canonical_targets.remove(&norm_target);
-                    entry.ambiguous_targets.insert(norm_target);
-                }
-                Some(_) => {}
-                None => {
-                    entry
-                        .canonical_targets
-                        .insert(norm_target, (desc.filename.clone(), *fid));
-                }
-            }
-        }
-    }
-
     fn merge_incoming_sets(
         &mut self,
         norm_dir: PathBuf,
@@ -590,7 +927,7 @@ impl NestedPar2Cache {
             };
             if merged.slice_size > 0 {
                 let entry = self.verifiers.entry((norm_dir.clone(), sid)).or_default();
-                Self::sync_set_verifier_entry(&norm_dir, merged, entry);
+                entry.sync_from_set(&norm_dir, merged);
                 active_sets += 1;
             }
         }
@@ -626,73 +963,16 @@ impl NestedPar2Cache {
                 let Some(entry) = self.verifiers.get(&(dir.clone(), *sid)) else {
                     continue;
                 };
-                if let Some((desc_name, fid)) = entry.canonical_targets.get(&norm_logical) {
-                    if let Some(spec) = entry.specs_by_fid.get(fid) {
-                        out.push(SequentialPar2SliceVerifier::new(
-                            dir.clone(),
-                            *sid,
-                            true,
-                            desc_name.clone(),
-                            Arc::clone(spec),
-                        ));
-                        continue;
-                    }
-                }
-
-                // Obfuscated / misnamed member matching via `hash_16k`.
-                let matched_fid = if prefix.len() >= 16_384 {
-                    if prefix_md5 == zero_16k_md5() {
-                        None
-                    } else {
-                        let mut found: Option<[u8; 16]> = None;
-                        for fid in &set.recovery_file_ids {
-                            if let Some(desc) = set.files.get(fid) {
-                                if desc.length >= 16_384 && desc.hash_16k == prefix_md5 {
-                                    if found.is_some() {
-                                        found = None;
-                                        break;
-                                    }
-                                    found = Some(*fid);
-                                }
-                            }
-                        }
-                        found
-                    }
-                } else if let Some(exact_len) = exact_len_if_short {
-                    if exact_len >= 16_384
-                        || prefix.len() as u64 != exact_len
-                        || is_all_zero_md5(exact_len, prefix_md5)
-                    {
-                        None
-                    } else {
-                        let mut found: Option<[u8; 16]> = None;
-                        for fid in &set.recovery_file_ids {
-                            if let Some(desc) = set.files.get(fid) {
-                                if desc.length == exact_len && desc.hash_16k == prefix_md5 {
-                                    if found.is_some() {
-                                        found = None;
-                                        break;
-                                    }
-                                    found = Some(*fid);
-                                }
-                            }
-                        }
-                        found
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(fid) = matched_fid {
-                    if let Some(spec) = entry.specs_by_fid.get(&fid) {
-                        out.push(SequentialPar2SliceVerifier::new(
-                            dir.clone(),
-                            *sid,
-                            false,
-                            String::new(),
-                            Arc::clone(spec),
-                        ));
-                    }
+                if let Some(matcher) = entry.match_stream_target(
+                    dir,
+                    *sid,
+                    set,
+                    &norm_logical,
+                    prefix,
+                    prefix_md5,
+                    exact_len_if_short,
+                ) {
+                    out.push(matcher);
                 }
             }
         }
@@ -768,57 +1048,16 @@ impl NestedPar2Cache {
             let Some(entry) = self.verifiers.get_mut(&(item.dir.clone(), item.set_id)) else {
                 continue;
             };
-            let verifier_key = if item.is_canonical {
-                item.canonical_desc_name.clone()
-            } else {
-                let Ok(rel) = norm_disk_path.strip_prefix(&item.dir) else {
-                    continue;
-                };
-                let rel_name = rel.to_string_lossy().replace('\\', "/");
-                if rel_name.is_empty() {
-                    continue;
-                }
-                entry.remove_key_mapping(&rel_name);
-                entry.verifier.invalidate_file(&rel_name);
-                let Some(bound_spec) =
-                    entry
-                        .verifier
-                        .try_bind_by_prefix(&rel_name, prefix, exact_short)
-                else {
-                    continue;
-                };
-                if bound_spec.file_id != item.spec.file_id {
-                    entry.verifier.invalidate_file(&rel_name);
-                    continue;
-                }
-                rel_name
-            };
-
-            if item.is_canonical {
-                entry.verifier.clear_file_state(&verifier_key);
-            }
-            entry
-                .verifier
-                .record_verified_slices_with_mode(&verifier_key, &item.verdicts, true);
-            entry
-                .verifier
-                .record_file_disk_signature(&verifier_key, norm_disk_path);
-            entry.bind_key_to_disk_path(verifier_key, norm_disk_path.to_path_buf());
-
-            if item.spec.slice_size > 0 && total_bytes == item.spec.length {
-                let num_slices = item.spec.length.div_ceil(item.spec.slice_size) as usize;
-                if item.verdicts.len() == num_slices && item.verdicts.iter().all(|&(_, ok)| ok) {
-                    self.verified_files_by_path.insert(
-                        norm_disk_path.to_path_buf(),
-                        DiskVerifiedFileRecord {
-                            slice_size: item.spec.slice_size,
-                            file_len: item.spec.length,
-                            hash_16k: prefix_16k_md5,
-                            checksums: item.spec.checksums.clone(),
-                            full_md5_verified: true,
-                        },
-                    );
-                }
+            if let Some(verified_rec) = entry.apply_completed_match(
+                norm_disk_path,
+                prefix,
+                prefix_16k_md5,
+                total_bytes,
+                exact_short,
+                item,
+            ) {
+                self.verified_files_by_path
+                    .insert(norm_disk_path.to_path_buf(), verified_rec);
             }
         }
         if !saved_completed.is_empty() {
@@ -920,109 +1159,6 @@ impl NestedPar2Cache {
         }
     }
 
-    /// Seed `(norm_dir, set)` from `verified_files_by_path` for any intact files inside `norm_dir`
-    /// that were previously verified (either during extraction of a sibling set or from disk in an
-    /// earlier round) before this `set`'s metadata was registered.
-    fn seed_from_verified_files(&mut self, norm_dir: &Path, set: &Par2Set) {
-        if set.slice_size == 0 || self.verified_files_by_path.is_empty() {
-            return;
-        }
-        let Some(entry) = self
-            .verifiers
-            .get_mut(&(norm_dir.to_path_buf(), set.set_id))
-        else {
-            return;
-        };
-
-        for fid in &set.recovery_file_ids {
-            let Some(desc) = set.files.get(fid) else {
-                continue;
-            };
-            let Some(csums) = set.checksums.get(fid) else {
-                continue;
-            };
-            let num_slices = desc.length.div_ceil(set.slice_size) as usize;
-            if num_slices == 0 || csums.len() < num_slices {
-                continue;
-            }
-
-            // 1. Canonical path match in `verified_files_by_path`.
-            if let Ok(canon_target) = safe_par2_target_path(norm_dir, &desc.filename) {
-                let norm_canon = normalize_lexical_path(&canon_target);
-                if !entry.key_to_disk_path.contains_key(&desc.filename) {
-                    if let Some(rec) = self.verified_files_by_path.get(&norm_canon) {
-                        if rec.slice_size == set.slice_size
-                            && rec.file_len == desc.length
-                            && rec.hash_16k == desc.hash_16k
-                            && rec.checksums.as_slice() == csums.as_slice()
-                        {
-                            let verdicts: Vec<(usize, bool)> =
-                                (0..num_slices).map(|i| (i, true)).collect();
-                            entry.verifier.record_verified_slices_with_mode(
-                                &desc.filename,
-                                &verdicts,
-                                rec.full_md5_verified,
-                            );
-                            entry
-                                .verifier
-                                .record_file_disk_signature(&desc.filename, &norm_canon);
-                            entry.bind_key_to_disk_path(desc.filename.clone(), norm_canon);
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            // 2. Unambiguous obfuscated / extra file match inside `norm_dir`.
-            if is_all_zero_md5(desc.length, desc.hash_16k) {
-                continue;
-            }
-            let matching_paths: Vec<(PathBuf, bool)> = self
-                .verified_files_by_path
-                .iter()
-                .filter_map(|(vpath, rec)| {
-                    let rel = vpath.strip_prefix(norm_dir).ok()?;
-                    if rel.as_os_str().is_empty()
-                        || entry.canonical_targets.contains_key(vpath)
-                        || entry.ambiguous_targets.contains(vpath)
-                    {
-                        return None;
-                    }
-                    (rec.slice_size == set.slice_size
-                        && rec.file_len == desc.length
-                        && rec.hash_16k == desc.hash_16k
-                        && rec.checksums.as_slice() == csums.as_slice())
-                    .then(|| (vpath.clone(), rec.full_md5_verified))
-                })
-                .collect();
-            if matching_paths.len() == 1 {
-                let (vpath, full_md5) = &matching_paths[0];
-                let Ok(rel) = vpath.strip_prefix(norm_dir) else {
-                    continue;
-                };
-                let rel_name = rel.to_string_lossy().replace('\\', "/");
-                if rel_name.is_empty() || entry.key_to_disk_path.contains_key(&rel_name) {
-                    continue;
-                }
-                let bound = if desc.length >= 16_384 {
-                    entry
-                        .verifier
-                        .try_bind_by_digest_16k(&rel_name, desc.hash_16k)
-                } else {
-                    None
-                };
-                if bound.is_some_and(|s| s.file_id == *fid) {
-                    let verdicts: Vec<(usize, bool)> = (0..num_slices).map(|i| (i, true)).collect();
-                    entry
-                        .verifier
-                        .record_verified_slices_with_mode(&rel_name, &verdicts, *full_md5);
-                    entry.verifier.record_file_disk_signature(&rel_name, vpath);
-                    entry.bind_key_to_disk_path(rel_name, vpath.clone());
-                }
-            }
-        }
-    }
-
     /// Validate all cached [`VerifiedDiskFileGuard`]s for `(dir, set)` (checking metadata +
     /// reading the first `min(16384, file_len)` bytes from disk), invalidate any mutated/replaced
     /// file, and temporarily check out the set's [`StreamingPar2Verifier`] for lock-free
@@ -1033,44 +1169,22 @@ impl NestedPar2Cache {
         set: &Par2Set,
     ) -> StreamingPar2Verifier {
         let norm_dir = normalize_lexical_path(dir);
-        {
+        let (verifier, invalid_paths) = {
             let entry = self
                 .verifiers
                 .entry((norm_dir.clone(), set.set_id))
                 .or_default();
-            Self::sync_set_verifier_entry(&norm_dir, set, entry);
-        }
-        self.seed_from_verified_files(&norm_dir, set);
-
-        let mut invalid_paths: Vec<PathBuf> = Vec::new();
-        if let Some(entry) = self.verifiers.get_mut(&(norm_dir.clone(), set.set_id)) {
-            let pairs: Vec<(String, PathBuf)> = entry
-                .key_to_disk_path
-                .iter()
-                .map(|(k, p)| (k.clone(), p.clone()))
-                .collect();
-            for (vkey, dpath) in pairs {
-                let valid = self
-                    .guards_by_path
-                    .get(&dpath)
-                    .is_some_and(|g| g.validate_on_disk(&dpath));
-                if valid {
-                    entry.verifier.record_file_disk_signature(&vkey, &dpath);
-                } else {
-                    entry.remove_key_mapping(&vkey);
-                    entry.verifier.invalidate_file(&vkey);
-                    invalid_paths.push(dpath);
-                }
-            }
-        }
+            entry.checkout_validated_verifier(
+                &norm_dir,
+                set,
+                &self.verified_files_by_path,
+                &self.guards_by_path,
+            )
+        };
         for p in invalid_paths {
             self.invalidate_norm_path(&p);
         }
-
-        self.verifiers
-            .get_mut(&(norm_dir, set.set_id))
-            .map(|e| std::mem::take(&mut e.verifier))
-            .unwrap_or_default()
+        verifier
     }
 
     /// Return a checked-out [`StreamingPar2Verifier`] after `verify_par2_set` completes and record
@@ -1181,17 +1295,17 @@ impl NestedPar2Cache {
             }
         }
 
+        let mut bound_keys: Vec<(String, PathBuf)> = Vec::with_capacity(newly_guarded.len());
+        for (vkey, dpath, guard, rec) in newly_guarded {
+            bound_keys.push((vkey, dpath.clone()));
+            self.guards_by_path.insert(dpath.clone(), guard);
+            self.verified_files_by_path.insert(dpath, rec);
+        }
         let entry = self
             .verifiers
             .entry((norm_dir.clone(), set.set_id))
             .or_default();
-        entry.verifier = verifier;
-        Self::sync_set_verifier_entry(&norm_dir, set, entry);
-        for (vkey, dpath, guard, rec) in newly_guarded {
-            entry.bind_key_to_disk_path(vkey, dpath.clone());
-            self.guards_by_path.insert(dpath.clone(), guard);
-            self.verified_files_by_path.insert(dpath, rec);
-        }
+        entry.checkin_after_verify(&norm_dir, set, verifier, bound_keys);
     }
 
     /// Update guards and cached slice bindings after `repair_par2_set` atomically renames an
@@ -1233,30 +1347,7 @@ impl NestedPar2Cache {
         if let Some(rec) = prev_rec {
             if rec.file_len == guard.file_len && rec.hash_16k == guard.prefix_16k_md5 {
                 for entry in self.verifiers.values_mut() {
-                    if let Some((desc_name, fid)) = entry.canonical_targets.get(&norm_dst).cloned()
-                    {
-                        if let Some(spec) = entry.specs_by_fid.get(&fid) {
-                            if spec.slice_size == rec.slice_size
-                                && spec.length == rec.file_len
-                                && spec.checksums.as_slice() == rec.checksums.as_slice()
-                            {
-                                let num_slices =
-                                    spec.length.div_ceil(spec.slice_size.max(1)) as usize;
-                                let verdicts: Vec<(usize, bool)> =
-                                    (0..num_slices).map(|i| (i, true)).collect();
-                                entry.verifier.clear_file_state(&desc_name);
-                                entry.verifier.record_verified_slices_with_mode(
-                                    &desc_name,
-                                    &verdicts,
-                                    rec.full_md5_verified,
-                                );
-                                entry
-                                    .verifier
-                                    .record_file_disk_signature(&desc_name, &norm_dst);
-                                entry.bind_key_to_disk_path(desc_name, norm_dst.clone());
-                            }
-                        }
-                    }
+                    entry.bind_canonical_after_rename(&norm_dst, &rec);
                 }
                 self.verified_files_by_path.insert(norm_dst, rec);
             }
@@ -1317,15 +1408,7 @@ impl NestedPar2Cache {
             .verifiers
             .entry((norm_dir.clone(), set.set_id))
             .or_default();
-        Self::sync_set_verifier_entry(&norm_dir, set, entry);
-        let verdicts: Vec<(usize, bool)> = (0..num_slices).map(|i| (i, true)).collect();
-        entry
-            .verifier
-            .record_verified_slices_with_mode(&desc.filename, &verdicts, true);
-        entry
-            .verifier
-            .record_file_disk_signature(&desc.filename, &norm_target);
-        entry.bind_key_to_disk_path(desc.filename.clone(), norm_target);
+        entry.record_repaired_file(&norm_dir, set, &desc.filename, num_slices, norm_target);
     }
 }
 
@@ -1337,23 +1420,7 @@ mod tests {
 
     fn assert_inverse_index_consistent(cache: &NestedPar2Cache) {
         for entry in cache.verifiers.values() {
-            let mut total_inverse_keys = 0usize;
-            for (dpath, keys) in &entry.disk_path_to_keys {
-                assert!(!keys.is_empty(), "empty Vec leaked in disk_path_to_keys");
-                for k in keys {
-                    assert_eq!(
-                        entry.key_to_disk_path.get(k),
-                        Some(dpath),
-                        "disk_path_to_keys[{dpath:?}] -> {k} missing from key_to_disk_path"
-                    );
-                    total_inverse_keys += 1;
-                }
-            }
-            assert_eq!(
-                total_inverse_keys,
-                entry.key_to_disk_path.len(),
-                "inverse index key count mismatch"
-            );
+            entry.assert_inverse_index_consistent();
         }
     }
 
@@ -1400,8 +1467,7 @@ mod tests {
                 .values()
                 .next()
                 .unwrap()
-                .key_to_disk_path
-                .len(),
+                .assert_inverse_index_consistent(),
             count
         );
 
@@ -1446,8 +1512,7 @@ mod tests {
         }
         assert_inverse_index_consistent(&cache);
         for entry in cache.verifiers.values() {
-            assert!(entry.key_to_disk_path.is_empty());
-            assert!(entry.disk_path_to_keys.is_empty());
+            assert_eq!(entry.assert_inverse_index_consistent(), 0);
         }
     }
 }

@@ -326,6 +326,23 @@ pub(super) fn sequential_slice_group_len(slice_size: usize) -> usize {
     md5_lanes::group_width().min((8 * 1024 * 1024) / slice_size.max(1))
 }
 
+/// Best-effort OS page-cache sequential read-ahead hint (`POSIX_FADV_SEQUENTIAL` on Linux;
+/// safe no-op on other platforms). Kept local to `par2` so `par2` does not depend on `storage`.
+#[inline]
+pub(super) fn advise_sequential_file(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a live open descriptor for the duration of the call, and
+        // `posix_fadvise` is a pure kernel page-cache advisory syscall.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
 /// Positioned file reader abstracting lock-free `pread` on Unix and `seek + read_exact` elsewhere.
 pub(super) struct PositionedReader<'a> {
     #[cfg(unix)]

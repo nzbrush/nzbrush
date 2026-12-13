@@ -44,19 +44,19 @@ struct TlsRarDecodeObserver;
 
 impl RarDecodeWriteObserver for TlsRarDecodeObserver {
     fn on_attempt_start(&mut self, target: &Path) {
-        crate::archive::io_helpers::notify_rar_attempt_start(target);
+        crate::archive::extract_observer::notify_rar_attempt_start(target);
     }
 
     fn on_write_chunk(&mut self, chunk: &[u8]) {
-        crate::archive::io_helpers::notify_rar_write_chunk(chunk);
+        crate::archive::extract_observer::notify_rar_write_chunk(chunk);
     }
 
     fn on_verified_complete(&mut self, target: &Path) {
-        crate::archive::io_helpers::notify_rar_verified_complete(target);
+        crate::archive::extract_observer::notify_rar_verified_complete(target);
     }
 
     fn on_abort(&mut self, target: &Path) {
-        crate::archive::io_helpers::invalidate_extract_observer_path(target);
+        crate::archive::extract_observer::invalidate_extract_observer_path(target);
     }
 }
 
@@ -140,6 +140,17 @@ impl<'a, 'o, W: Write> CrcCountingWriter<'a, 'o, W> {
             self.hasher.finalize(),
             self.blake2sp.map(|b| b.finalize()),
         ))
+    }
+
+    /// Consume the writer on a decode error path, flushing any buffered partial output when
+    /// `allow_keep_broken` is enabled and `> 0` bytes have already been emitted.
+    fn try_flush_partial(mut self, allow_keep_broken: bool) -> bool {
+        if allow_keep_broken && self.written > 0 {
+            let _ = self.inner.flush();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -406,7 +417,7 @@ pub(crate) fn decode_rar_file_to_file_confirmed(
 ) -> std::result::Result<(), RarDecodeFailure> {
     let mut tls_obs = TlsRarDecodeObserver;
     let obs_opt: Option<&mut dyn RarDecodeWriteObserver> =
-        if crate::archive::io_helpers::is_extract_write_observer_active() {
+        if crate::archive::extract_observer::is_extract_write_observer_active() {
             Some(&mut tls_obs)
         } else {
             None
@@ -529,12 +540,9 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
                     let _ = std::fs::remove_file(target);
                     return Err(RarDecodeFailure::Cancelled);
                 }
-                if keep_broken && rar4_pw_verified && writer.written > 0 {
-                    let _ = writer.inner.flush();
-                    drop(writer);
+                if writer.try_flush_partial(keep_broken && rar4_pw_verified) {
                     return Err(RarDecodeFailure::PartialCorrupt(fault_msg));
                 }
-                drop(writer);
                 let _ = std::fs::remove_file(target);
                 return Err(RarDecodeFailure::Corrupt(fault_msg));
             }
@@ -600,16 +608,13 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
                         let _ = std::fs::remove_file(target);
                         return Err(RarDecodeFailure::Cancelled);
                     }
-                    if keep_broken && rar4_pw_verified && is_last_mode && writer.written > 0 {
-                        let _ = writer.inner.flush();
-                        drop(writer);
+                    if writer.try_flush_partial(keep_broken && rar4_pw_verified && is_last_mode) {
                         let msg = match e {
                             RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
                             _ => "RAR4 encrypted decode error".into(),
                         };
                         return Err(RarDecodeFailure::PartialCorrupt(msg));
                     }
-                    drop(writer);
                     let _ = std::fs::remove_file(target);
                     last_err = if rar4_pw_verified && matches!(e, RarDecodeFailure::WrongPassword) {
                         RarDecodeFailure::Corrupt("RAR4 encrypted decode error".into())
@@ -739,12 +744,9 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
             let _ = std::fs::remove_file(target);
             return Err(RarDecodeFailure::Cancelled);
         }
-        if keep_broken && (!spec.encrypted || rar5_pw_verified) && writer.written > 0 {
-            let _ = writer.inner.flush();
-            drop(writer);
+        if writer.try_flush_partial(keep_broken && (!spec.encrypted || rar5_pw_verified)) {
             return Err(RarDecodeFailure::PartialCorrupt(fault_msg));
         }
-        drop(writer);
         let _ = std::fs::remove_file(target);
         return Err(RarDecodeFailure::Corrupt(fault_msg));
     }
@@ -765,12 +767,9 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
             RarDecodeFailure::WrongPassword => "RAR5 decode error on encrypted stream".into(),
             RarDecodeFailure::Cancelled => unreachable!(),
         };
-        if keep_broken && writer.written > 0 {
-            let _ = writer.inner.flush();
-            drop(writer);
+        if writer.try_flush_partial(keep_broken) {
             return Err(RarDecodeFailure::PartialCorrupt(reason));
         }
-        drop(writer);
         let _ = std::fs::remove_file(target);
         return Err(RarDecodeFailure::Corrupt(reason));
     }

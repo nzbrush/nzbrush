@@ -15,8 +15,8 @@ use super::packets::{
     TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
 };
 use super::streaming::{
-    atomic_rename_file, compute_slice_checksum, par2_temp_path_for_target, safe_par2_target_path,
-    RepairMd5, TempFileGuard,
+    advise_sequential_file, atomic_rename_file, compute_slice_checksum, par2_temp_path_for_target,
+    safe_par2_target_path, RepairMd5, TempFileGuard,
 };
 use super::verify::{
     verify_file_md5_streaming, Par2FileVerifyStatus, Par2RepairReport, Par2VerifyReport,
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 /// Optional sequential read-ahead hint for open source files (`POSIX_FADV_SEQUENTIAL` on Linux).
 #[inline]
 fn advise_sequential_read(file: &File) {
-    let _ = crate::storage::advise_sequential(file);
+    advise_sequential_file(file);
 }
 
 /// Repair damaged or missing slices in a PAR2 set using GF(2^16) Reed-Solomon,
@@ -507,7 +507,10 @@ pub fn repair_par2_set_cancellable(
                     }
                     let t_sync = Instant::now();
                     if in_place {
-                        let f = OpenOptions::new().read(true).write(true).open(&target_path)?;
+                        let f = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&target_path)?;
                         f.set_len(desc.length)?;
                         f.sync_data()?;
                     } else {
@@ -1409,7 +1412,10 @@ pub fn repair_par2_set_cancellable(
                         return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
                     }
                     if in_place {
-                        let f = OpenOptions::new().read(true).write(true).open(&target_path)?;
+                        let f = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&target_path)?;
                         f.set_len(desc.length)?;
                         f.sync_data()?;
                         repaired_files_set.insert(desc.filename.clone());

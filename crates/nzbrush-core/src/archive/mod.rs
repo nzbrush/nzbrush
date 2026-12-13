@@ -1,3 +1,4 @@
+mod extract_observer;
 mod formats;
 mod io_helpers;
 pub mod rar;
@@ -8,12 +9,14 @@ mod sevenz;
 mod tests;
 mod zip_split;
 
+pub use extract_observer::{
+    register_unpack_par2_cache, with_nested_par2_extract_observer, ScopedUnpackPar2CacheGuard,
+};
 pub use io_helpers::{
-    detect_archive_format, parse_zip_volume_path, register_unpack_par2_cache,
-    resolve_password_candidates, safe_join_extract_path, strip_split_volume_dedup_suffix,
-    with_nested_par2_extract_observer, ArchiveFormat, DirectUnpackCompletedSet,
-    DirectUnpackMultiSetMeta, ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate,
-    ScopedUnpackPar2CacheGuard,
+    detect_archive_format, parse_zip_volume_path, resolve_password_candidates,
+    safe_join_extract_path, strip_split_volume_dedup_suffix, ArchiveFormat,
+    DirectUnpackCompletedSet, DirectUnpackMultiSetMeta, ExtractOptions, ExtractOutcome,
+    ExtractReport, PasswordCandidate,
 };
 pub(crate) use io_helpers::{is_appledouble, parse_z_split_volume_path};
 pub use rar::{create_rar4_volumes_real, create_rar5_volumes};
@@ -35,12 +38,10 @@ use crate::par2::{
     is_par2_filename, is_par2_recovery_filename, normalize_lexical_path, NestedPar2Cache,
 };
 use bzip2::read::BzDecoder;
+use extract_observer::{lookup_unpack_par2_cache, ExtractWriteObserverGuard};
 use flate2::read::GzDecoder;
 use formats::{extract_tar, extract_zip};
-use io_helpers::{
-    check_cancelled, is_cancelled, lookup_unpack_par2_cache, CancellableReader,
-    ExtractWriteObserverGuard,
-};
+use io_helpers::{check_cancelled, is_cancelled, CancellableReader};
 use rar_extract::{discover_rar_set_with_passwords, extract_rar_set_volumes};
 use sevenz::{extract_7z_volumes, MultiVolumeReader};
 use std::collections::HashSet;

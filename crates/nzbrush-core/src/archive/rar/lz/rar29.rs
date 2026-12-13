@@ -140,11 +140,7 @@ impl Rar29Decoder {
 
     #[inline]
     pub(super) fn has_any_next_window_filter(&self) -> bool {
-        self.vm
-            .prg_stack
-            .iter()
-            .flatten()
-            .any(|flt| flt.next_window)
+        self.vm.has_any_next_window_filter()
     }
 
     #[inline]

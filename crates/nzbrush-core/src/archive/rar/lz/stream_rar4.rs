@@ -42,6 +42,23 @@ impl<F> CallbackWriter<F> {
     fn take_err(&mut self, fallback: NzbError) -> NzbError {
         self.cb_err.take().unwrap_or(fallback)
     }
+
+    #[inline]
+    fn handle_step_err(
+        &mut self,
+        step_err: NzbError,
+        needs_more_input: bool,
+        output_failed: &mut bool,
+    ) -> Result<()> {
+        if let Some(cb_e) = self.cb_err.take() {
+            *output_failed = true;
+            return Err(cb_e);
+        }
+        if needs_more_input {
+            return Ok(());
+        }
+        Err(step_err)
+    }
 }
 
 impl<F: FnMut(&[u8]) -> Result<()>> Write for CallbackWriter<F> {
@@ -267,15 +284,13 @@ impl Rar4StreamDecoder {
                             return Ok(Rar4StreamStatus::FallbackPpmd);
                         }
                         Err(e) => {
-                            if let Some(cb_e) = writer.cb_err.take() {
-                                self.output_failed = true;
-                                return Err(cb_e);
-                            }
-                            if self.br.needs_more_input() {
-                                self.br.restore(mark);
-                                break;
-                            }
-                            return Err(e);
+                            writer.handle_step_err(
+                                e,
+                                self.br.needs_more_input(),
+                                &mut self.output_failed,
+                            )?;
+                            self.br.restore(mark);
+                            break;
                         }
                     }
                 }
@@ -338,15 +353,13 @@ impl Rar4StreamDecoder {
                         produced,
                         &mut writer,
                     ) {
-                        if let Some(cb_e) = writer.cb_err.take() {
-                            self.output_failed = true;
-                            return Err(cb_e);
-                        }
-                        if self.br.needs_more_input() {
-                            self.br.restore(mark);
-                            break;
-                        }
-                        return Err(e);
+                        writer.handle_step_err(
+                            e,
+                            self.br.needs_more_input(),
+                            &mut self.output_failed,
+                        )?;
+                        self.br.restore(mark);
+                        break;
                     }
                 }
 

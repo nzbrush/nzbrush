@@ -423,7 +423,7 @@ pub(crate) struct RarVmEngine {
     pub(crate) mem: Vec<u8>,
     filters: Vec<FilterTemplate>,
     old_filter_lengths: Vec<usize>,
-    pub(crate) prg_stack: Vec<Option<StackFilter>>,
+    prg_stack: Vec<Option<StackFilter>>,
     last_filter: usize,
 }
 
@@ -464,6 +464,11 @@ impl RarVmEngine {
     #[inline]
     pub(crate) fn has_pending_filters(&self) -> bool {
         !self.prg_stack.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_any_next_window_filter(&self) -> bool {
+        self.prg_stack.iter().flatten().any(|flt| flt.next_window)
     }
 
     /// Returns how many more bytes must enter the sliding window before the next active
@@ -864,6 +869,18 @@ impl RarVmEngine {
         }
 
         Ok((new_block_pos, new_block_size))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_queued_filter_for_test(
+        &mut self,
+        stack_idx: usize,
+        written_file_size: u64,
+    ) -> Result<(usize, usize)> {
+        let mut flt = self.prg_stack[stack_idx]
+            .take()
+            .expect("queued stack filter must exist at index");
+        self.execute_stack_filter(&mut flt, written_file_size)
     }
 }
 

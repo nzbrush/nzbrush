@@ -1,9 +1,10 @@
 //! RAR4 and RAR5 archive set extraction, alternate-volume fallback, and single-volume helpers.
 
+use super::super::extract_observer::invalidate_extract_observer_path;
 use super::super::io_helpers::{
-    check_cancelled, create_unique_rar_extract_file, invalidate_extract_observer_path,
-    is_cancelled, map_write_io_error, safe_join_extract_path, ArchiveFormat, ExtractOptions,
-    ExtractOutcome, ExtractReport, PasswordCandidate,
+    check_cancelled, create_unique_rar_extract_file, is_cancelled, map_write_io_error,
+    safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
+    PasswordCandidate,
 };
 use super::super::rar::{
     create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file_confirmed,
