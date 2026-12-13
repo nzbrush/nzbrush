@@ -1,8 +1,9 @@
 use super::packets::{Par2Set, Par2SliceChecksum};
 use super::streaming::{
     compute_slice_checksum, compute_slice_crc32, crc_bitmap_contains, crc_bitmap_set,
-    safe_par2_target_path, sequential_slice_group_len, verify_slice_group, Crc32Bitmap,
-    RollingCrc32, StreamingPar2Verifier,
+    read_file_prefix_16k_md5, safe_par2_target_path, sequential_slice_group_len,
+    verify_path_md5_streaming_inner, verify_slice_group, Crc32Bitmap, RollingCrc32,
+    StreamingPar2Verifier,
 };
 use super::verify_phase1::{Par2SliceLocation, Par2VerifyReport, Phase1DamagedCache};
 use crate::error::{NzbError, Result};
@@ -19,40 +20,14 @@ pub fn verify_file_md5_streaming(
     expected_len: u64,
     expected_md5: &[u8; 16],
 ) -> Result<(bool, u64)> {
-    let mut file = File::open(path)?;
-    let actual_len = file.metadata()?.len();
-    if actual_len != expected_len {
-        return Ok((false, 0));
-    }
-    let mut hasher = Md5::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut read_bytes = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        read_bytes += n as u64;
-    }
-    let actual_md5: [u8; 16] = hasher.finalize().into();
-    Ok((
-        actual_md5 == *expected_md5 && read_bytes == expected_len,
-        read_bytes,
-    ))
+    verify_path_md5_streaming_inner(path, expected_len, expected_md5, true)
 }
 
 /// Compute MD5 of the first `min(file_len, 16384)` bytes of `path`, returning `(hash_16k, file_len, bytes_read)`.
 fn compute_file_hash_16k(path: &Path) -> Result<([u8; 16], u64, u64)> {
-    let mut f = File::open(path)?;
-    let file_len = f.metadata()?.len();
-    let want = (file_len as usize).min(16_384);
-    let mut buf = [0u8; 16_384];
-    if want > 0 {
-        f.read_exact(&mut buf[..want])?;
-    }
-    let hash: [u8; 16] = Md5::digest(&buf[..want]).into();
-    Ok((hash, file_len, want as u64))
+    let (meta, hash) = read_file_prefix_16k_md5(path)?;
+    let file_len = meta.len();
+    Ok((hash, file_len, file_len.min(16_384)))
 }
 
 /// Enumerate non-canonical candidate source files inside `work_dir` (including safe subdirectories)
@@ -180,6 +155,98 @@ pub(super) struct SlidingScanContext<'a> {
     pub(super) cancel: Option<&'a AtomicBool>,
 }
 
+/// Shared `RollingCrc32` inner sliding-window scan kernel over `buf` (at `buf_file_off` in `source_path`).
+/// Returns `Ok(true)` when the scan stopped at `*cursor + w == buf.len()` with a live seeded window
+/// requiring a 1-byte refill roll across the next file chunk boundary.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scan_window_chunk_kernel(
+    buf: &[u8],
+    buf_file_off: u64,
+    source_path: &Path,
+    cursor: &mut usize,
+    seeded: &mut bool,
+    bytes_since_cancel: &mut usize,
+    roller: &mut RollingCrc32,
+    ctx: &mut SlidingScanContext<'_>,
+    last_match_end: &mut Option<u64>,
+) -> Result<bool> {
+    let w = ctx.slice_size;
+    while *cursor + w <= buf.len() {
+        if *bytes_since_cancel >= 256 * 1024 {
+            *bytes_since_cancel = 0;
+            if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+        }
+        if !*seeded {
+            roller.reset(&buf[*cursor..*cursor + w]);
+            *seeded = true;
+            *bytes_since_cancel += w;
+        }
+
+        let max_steps = (buf.len() - w - *cursor)
+            .min((256 * 1024usize).saturating_sub(*bytes_since_cancel).max(1));
+        if max_steps > 0 {
+            let outs = &buf[*cursor..*cursor + max_steps];
+            let ins = &buf[*cursor + w..*cursor + w + max_steps];
+            let mut step = 0usize;
+            while step < max_steps {
+                if crc_bitmap_contains(ctx.crc_bitmap, roller.value()) {
+                    break;
+                }
+                roller.roll(outs[step], ins[step]);
+                step += 1;
+            }
+            *cursor += step;
+            *bytes_since_cancel += step;
+        }
+
+        let crc = roller.value();
+        if crc_bitmap_contains(ctx.crc_bitmap, crc) {
+            if let Some(cands) = ctx.full_crc_map.get(&crc) {
+                if cands
+                    .iter()
+                    .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
+                {
+                    let md5: [u8; 16] = Md5::digest(&buf[*cursor..*cursor + w]).into();
+                    let mut matched_any = false;
+                    let file_off = buf_file_off + *cursor as u64;
+                    for &(fi, si, expected_md5) in cands {
+                        if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
+                            ctx.hits.push(SlidingScanHit {
+                                file_idx: fi,
+                                local_idx: si,
+                                source_path: source_path.to_path_buf(),
+                                byte_offset: file_off,
+                                byte_len: w,
+                            });
+                            matched_any = true;
+                        }
+                    }
+                    if matched_any {
+                        *last_match_end = Some(file_off + w as u64);
+                        if ctx.still_damaged.is_empty() {
+                            return Ok(false);
+                        }
+                        *cursor += w;
+                        *seeded = false;
+                        continue;
+                    }
+                }
+            }
+        }
+        if *cursor + w < buf.len() {
+            roller.roll(buf[*cursor], buf[*cursor + w]);
+            *cursor += 1;
+            *bytes_since_cancel += 1;
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Slide `RollingCrc32` across an in-memory buffer `data` starting at file offset `base_offset`.
 fn scan_buffer_sliding_window(
     data: &[u8],
@@ -196,79 +263,17 @@ fn scan_buffer_sliding_window(
     let mut cursor = 0usize;
     let mut seeded = false;
     let mut bytes_since_cancel = 0usize;
-
-    while cursor + w <= data.len() {
-        if bytes_since_cancel >= 256 * 1024 {
-            bytes_since_cancel = 0;
-            if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(NzbError::Cancelled);
-            }
-        }
-        if !seeded {
-            roller.reset(&data[cursor..cursor + w]);
-            seeded = true;
-            bytes_since_cancel += w;
-        }
-
-        let max_steps = (data.len() - w - cursor)
-            .min((256 * 1024usize).saturating_sub(bytes_since_cancel).max(1));
-        if max_steps > 0 {
-            let outs = &data[cursor..cursor + max_steps];
-            let ins = &data[cursor + w..cursor + w + max_steps];
-            let mut step = 0usize;
-            while step < max_steps {
-                if crc_bitmap_contains(ctx.crc_bitmap, roller.value()) {
-                    break;
-                }
-                roller.roll(outs[step], ins[step]);
-                step += 1;
-            }
-            cursor += step;
-            bytes_since_cancel += step;
-        }
-
-        let crc = roller.value();
-        if crc_bitmap_contains(ctx.crc_bitmap, crc) {
-            if let Some(cands) = ctx.full_crc_map.get(&crc) {
-                if cands
-                    .iter()
-                    .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
-                {
-                    let md5: [u8; 16] = Md5::digest(&data[cursor..cursor + w]).into();
-                    let mut matched_any = false;
-                    let file_off = base_offset + cursor as u64;
-                    for &(fi, si, expected_md5) in cands {
-                        if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
-                            ctx.hits.push(SlidingScanHit {
-                                file_idx: fi,
-                                local_idx: si,
-                                source_path: source_path.to_path_buf(),
-                                byte_offset: file_off,
-                                byte_len: w,
-                            });
-                            matched_any = true;
-                        }
-                    }
-                    if matched_any {
-                        *last_match_end = Some(file_off + w as u64);
-                        if ctx.still_damaged.is_empty() {
-                            return Ok(());
-                        }
-                        cursor += w;
-                        seeded = false;
-                        continue;
-                    }
-                }
-            }
-        }
-        if cursor + w < data.len() {
-            roller.roll(data[cursor], data[cursor + w]);
-            cursor += 1;
-            bytes_since_cancel += 1;
-        } else {
-            break;
-        }
-    }
+    let _ = scan_window_chunk_kernel(
+        data,
+        base_offset,
+        source_path,
+        &mut cursor,
+        &mut seeded,
+        &mut bytes_since_cancel,
+        roller,
+        ctx,
+        last_match_end,
+    )?;
     Ok(())
 }
 
@@ -359,7 +364,6 @@ pub(super) fn scan_file_range_sliding_window(
             }
 
             if need_refill_roll {
-                need_refill_roll = false;
                 if valid_len <= w {
                     break;
                 }
@@ -371,79 +375,17 @@ pub(super) fn scan_file_range_sliding_window(
             }
         }
 
-        while cursor + w <= valid_len {
-            if bytes_since_cancel >= 256 * 1024 {
-                bytes_since_cancel = 0;
-                if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(NzbError::Cancelled);
-                }
-            }
-            if !seeded {
-                roller.reset(&buf[cursor..cursor + w]);
-                seeded = true;
-                bytes_since_cancel += w;
-            }
-
-            let max_steps = (valid_len - w - cursor)
-                .min((256 * 1024usize).saturating_sub(bytes_since_cancel).max(1));
-            if max_steps > 0 {
-                let outs = &buf[cursor..cursor + max_steps];
-                let ins = &buf[cursor + w..cursor + w + max_steps];
-                let mut step = 0usize;
-                while step < max_steps {
-                    if crc_bitmap_contains(ctx.crc_bitmap, roller.value()) {
-                        break;
-                    }
-                    roller.roll(outs[step], ins[step]);
-                    step += 1;
-                }
-                cursor += step;
-                bytes_since_cancel += step;
-            }
-
-            let crc = roller.value();
-            if crc_bitmap_contains(ctx.crc_bitmap, crc) {
-                if let Some(cands) = ctx.full_crc_map.get(&crc) {
-                    if cands
-                        .iter()
-                        .any(|&(fi, si, _)| ctx.still_damaged.contains(&(fi, si)))
-                    {
-                        let md5: [u8; 16] = Md5::digest(&buf[cursor..cursor + w]).into();
-                        let mut matched_any = false;
-                        let file_off = buf_file_off + cursor as u64;
-                        for &(fi, si, expected_md5) in cands {
-                            if expected_md5 == md5 && ctx.still_damaged.remove(&(fi, si)) {
-                                ctx.hits.push(SlidingScanHit {
-                                    file_idx: fi,
-                                    local_idx: si,
-                                    source_path: path.to_path_buf(),
-                                    byte_offset: file_off,
-                                    byte_len: w,
-                                });
-                                matched_any = true;
-                            }
-                        }
-                        if matched_any {
-                            *last_match_end = Some(file_off + w as u64);
-                            if ctx.still_damaged.is_empty() {
-                                return Ok(());
-                            }
-                            cursor += w;
-                            seeded = false;
-                            continue;
-                        }
-                    }
-                }
-            }
-            if cursor + w < valid_len {
-                roller.roll(buf[cursor], buf[cursor + w]);
-                cursor += 1;
-                bytes_since_cancel += 1;
-            } else {
-                need_refill_roll = true;
-                break;
-            }
-        }
+        need_refill_roll = scan_window_chunk_kernel(
+            &buf[..valid_len],
+            buf_file_off,
+            path,
+            &mut cursor,
+            &mut seeded,
+            &mut bytes_since_cancel,
+            roller,
+            ctx,
+            last_match_end,
+        )?;
     }
 
     Ok(())
@@ -559,16 +501,7 @@ pub(super) fn verify_par2_set_phase2_inner(
         .iter()
         .any(|st| !st.unsafe_path && !st.damaged_slices.is_empty());
     if vrep.missing_or_damaged_slices == 0 || !has_safe_damage {
-        let has_unsafe = vrep.files.iter().any(|f| f.unsafe_path);
-        vrep.needs_repair = vrep.missing_or_damaged_slices > 0
-            || has_unsafe
-            || vrep
-                .files
-                .iter()
-                .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
-        vrep.repairable = !has_unsafe
-            && (!vrep.needs_repair
-                || vrep.available_recovery_slices >= vrep.missing_or_damaged_slices);
+        vrep.recompute_repair_flags();
         return Ok(());
     }
 
@@ -1500,16 +1433,7 @@ pub(super) fn verify_par2_set_phase2_inner(
         st.damaged_slices.dedup();
     }
 
-    vrep.available_recovery_slices = set.recovery_slices.len();
-    let has_unsafe = vrep.files.iter().any(|f| f.unsafe_path);
-    vrep.needs_repair = vrep.missing_or_damaged_slices > 0
-        || has_unsafe
-        || vrep
-            .files
-            .iter()
-            .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
-    vrep.repairable = !has_unsafe
-        && (!vrep.needs_repair || vrep.available_recovery_slices >= vrep.missing_or_damaged_slices);
+    vrep.recompute_repair_flags_for_set(set);
 
     Ok(())
 }

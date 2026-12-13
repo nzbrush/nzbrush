@@ -909,7 +909,11 @@ pub fn extract_nzb_meta_passwords(nzb_xml: &str) -> Vec<String> {
         }
     }
 
-    extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    extras.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut out = Vec::new();
     if let Some(pw) = primary {
@@ -964,17 +968,6 @@ pub fn extract_filename_from_subject(subject: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 fn sanitize_single_component_raw(name: &str) -> String {
@@ -1044,7 +1037,7 @@ pub fn sanitize_filename(name: &str) -> String {
     let (stem, suffix) = split_compound_suffix(&trimmed);
     let reserved = tag.len() + suffix.len();
     let stem_budget = MAX_FILENAME_BYTES.saturating_sub(reserved);
-    let trunc_stem = truncate_utf8_bytes(stem, stem_budget)
+    let trunc_stem = stem[..stem.floor_char_boundary(stem_budget)]
         .trim()
         .trim_end_matches('.');
     let out = if trunc_stem.is_empty() {
@@ -1072,7 +1065,7 @@ pub fn sanitize_dir_name(name: &str) -> String {
     if trimmed.len() <= MAX_DIR_COMPONENT_BYTES {
         return trimmed;
     }
-    let trunc = truncate_utf8_bytes(&trimmed, MAX_DIR_COMPONENT_BYTES)
+    let trunc = trimmed[..trimmed.floor_char_boundary(MAX_DIR_COMPONENT_BYTES)]
         .trim()
         .trim_matches('.');
     if trunc.is_empty() {

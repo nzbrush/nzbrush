@@ -181,60 +181,111 @@ pub(super) fn apply_par2_metadata_packet(
     }
 }
 
-/// Parse all PAR2 packets from a buffer and merge into sets keyed by `set_id`.
-pub fn parse_par2_bytes(data: &[u8], sets: &mut HashMap<[u8; 16], Par2Set>) -> Result<usize> {
+const SCAN_BUF_LEN: usize = 64 * 1024;
+const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
+pub(super) const STREAM_MD5_CHUNK_LEN: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+struct ParsedPacketHeader {
+    pos: u64,
+    pkt_len: u64,
+    expected_hash: [u8; 16],
+    set_id: [u8; 16],
+    pkt_type: [u8; 16],
+    hdr_len: usize,
+}
+
+impl ParsedPacketHeader {
+    #[inline]
+    fn parse(pos: u64, total_len: u64, hdr: &[u8], hdr_len: usize) -> Option<Self> {
+        if hdr_len < 64 || &hdr[0..8] != PAR2_MAGIC {
+            return None;
+        }
+        let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if pkt_len < 64 || pos.checked_add(pkt_len).is_none_or(|end| end > total_len) {
+            return None;
+        }
+        Some(Self {
+            pos,
+            pkt_len,
+            expected_hash: hdr[16..32].try_into().unwrap(),
+            set_id: hdr[32..48].try_into().unwrap(),
+            pkt_type: hdr[48..64].try_into().unwrap(),
+            hdr_len,
+        })
+    }
+}
+
+fn parse_par2_bytes_inner(
+    data: &[u8],
+    sets: &mut HashMap<[u8; 16], Par2Set>,
+    include_recovery_slices: bool,
+) -> usize {
     let mut pos = 0usize;
     let mut parsed_packets = 0usize;
+    let total_len = data.len() as u64;
 
     while pos + 64 <= data.len() {
-        // Scan for PAR2 magic
         if &data[pos..pos + 8] != PAR2_MAGIC {
             if let Some(rel) = find_magic(&data[pos + 1..]) {
                 pos += 1 + rel;
                 continue;
-            } else {
-                break;
             }
+            break;
         }
 
-        let pkt_len = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
-        if pkt_len < 64 || pos + pkt_len > data.len() {
+        let rem = &data[pos..];
+        let Some(hdr) = ParsedPacketHeader::parse(pos as u64, total_len, rem, rem.len().min(64))
+        else {
             pos += 8;
             continue;
-        }
-
-        let expected_hash: [u8; 16] = data[pos + 16..pos + 32].try_into().unwrap();
+        };
+        let pkt_len = hdr.pkt_len as usize;
         let actual_hash: [u8; 16] = Md5::digest(&data[pos + 32..pos + pkt_len]).into();
-        if actual_hash != expected_hash {
-            // Corrupted packet, skip ahead
+        if actual_hash != hdr.expected_hash {
             pos += 8;
             continue;
         }
 
-        let set_id: [u8; 16] = data[pos + 32..pos + 48].try_into().unwrap();
-        let pkt_type: [u8; 16] = data[pos + 48..pos + 64].try_into().unwrap();
         let body = &data[pos + 64..pos + pkt_len];
-
-        let entry = sets
-            .entry(set_id)
-            .or_insert_with(|| Par2Set::new_empty(set_id));
-
-        if &pkt_type == TYPE_RECV_SLIC && body.len() >= 4 {
-            let exponent = u32::from_le_bytes(body[0..4].try_into().unwrap());
-            let slice_data = body[4..].to_vec();
-            entry
-                .recovery_slices
-                .entry(exponent)
-                .or_insert_with(|| Par2RecoverySliceData::Inline(slice_data));
-            parsed_packets += 1;
-        } else if apply_par2_metadata_packet(entry, &pkt_type, body) {
-            parsed_packets += 1;
+        if &hdr.pkt_type == TYPE_RECV_SLIC {
+            if include_recovery_slices && body.len() >= 4 {
+                let exponent = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                let slice_data = body[4..].to_vec();
+                sets.entry(hdr.set_id)
+                    .or_insert_with(|| Par2Set::new_empty(hdr.set_id))
+                    .recovery_slices
+                    .entry(exponent)
+                    .or_insert_with(|| Par2RecoverySliceData::Inline(slice_data));
+                parsed_packets += 1;
+            }
+        } else {
+            let entry = sets
+                .entry(hdr.set_id)
+                .or_insert_with(|| Par2Set::new_empty(hdr.set_id));
+            if apply_par2_metadata_packet(entry, &hdr.pkt_type, body) {
+                parsed_packets += 1;
+            }
         }
 
         pos += pkt_len;
     }
 
-    Ok(parsed_packets)
+    parsed_packets
+}
+
+/// Parse all PAR2 packets from a buffer and merge into sets keyed by `set_id`.
+pub fn parse_par2_bytes(data: &[u8], sets: &mut HashMap<[u8; 16], Par2Set>) -> Result<usize> {
+    Ok(parse_par2_bytes_inner(data, sets, true))
+}
+
+/// Parse only PAR2 metadata packets (`Main`, `FileDesc`, `IFSC`, `Creator`) from `data`,
+/// verifying every packet's MD5 while skipping `RecvSlic` bodies without heap allocation.
+pub(super) fn parse_par2_metadata_bytes(
+    data: &[u8],
+    sets: &mut HashMap<[u8; 16], Par2Set>,
+) -> usize {
+    parse_par2_bytes_inner(data, sets, false)
 }
 
 /// Scan `file` forward starting at `start` for `PAR2_MAGIC` using a bounded rolling buffer.
@@ -281,6 +332,29 @@ fn find_next_par2_magic_in_file(
     Ok(None)
 }
 
+/// Compute MD5 over `file[start..start + len]` using a bounded reusable buffer and optional cancellation.
+pub(super) fn stream_md5_file_range_cancellable(
+    file: &mut File,
+    start: u64,
+    len: u64,
+    buf: &mut [u8],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<[u8; 16]> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut hasher = Md5::new();
+    let mut rem = len;
+    while rem > 0 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::error::NzbError::Cancelled);
+        }
+        let n = rem.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hasher.update(&buf[..n]);
+        rem -= n as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// Compute MD5 over `file[start..start + len]` using a bounded reusable buffer.
 fn stream_md5_file_range(
     file: &mut File,
@@ -288,16 +362,11 @@ fn stream_md5_file_range(
     len: u64,
     buf: &mut [u8],
 ) -> std::io::Result<[u8; 16]> {
-    file.seek(SeekFrom::Start(start))?;
-    let mut hasher = Md5::new();
-    let mut rem = len;
-    while rem > 0 {
-        let n = rem.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..n])?;
-        hasher.update(&buf[..n]);
-        rem -= n as u64;
+    match stream_md5_file_range_cancellable(file, start, len, buf, None) {
+        Ok(digest) => Ok(digest),
+        Err(crate::error::NzbError::Io(e)) => Err(e),
+        Err(_) => unreachable!("cancel is None"),
     }
-    Ok(hasher.finalize().into())
 }
 
 #[cfg(unix)]
@@ -519,6 +588,206 @@ fn is_known_metadata_packet_type(pkt_type: &[u8; 16]) -> bool {
         || pkt_type == TYPE_CREATOR
 }
 
+struct Par2ScanBuffers {
+    scan_buf: Vec<u8>,
+    meta_buf: Vec<u8>,
+    hdr: [u8; 80],
+}
+
+impl Par2ScanBuffers {
+    fn new() -> Self {
+        Self {
+            scan_buf: vec![0u8; SCAN_BUF_LEN],
+            meta_buf: Vec::new(),
+            hdr: [0u8; 80],
+        }
+    }
+}
+
+struct Par2FileScanner<'a> {
+    file: &'a mut File,
+    file_len: u64,
+    pos: u64,
+    range_end: u64,
+    at_packet_boundary: bool,
+    bufs: &'a mut Par2ScanBuffers,
+}
+
+impl<'a> Par2FileScanner<'a> {
+    fn new(
+        file: &'a mut File,
+        file_len: u64,
+        start: u64,
+        range_end: u64,
+        at_packet_boundary: bool,
+        bufs: &'a mut Par2ScanBuffers,
+    ) -> Self {
+        Self {
+            file,
+            file_len,
+            pos: start,
+            range_end,
+            at_packet_boundary,
+            bufs,
+        }
+    }
+
+    #[inline]
+    fn advance_past_packet(&mut self, hdr: &ParsedPacketHeader) {
+        self.pos = hdr.pos.saturating_add(hdr.pkt_len);
+        self.at_packet_boundary = true;
+    }
+
+    #[inline]
+    fn reject_packet(&mut self, hdr: &ParsedPacketHeader) {
+        self.pos = hdr.pos.saturating_add(8);
+        self.at_packet_boundary = false;
+    }
+
+    #[inline]
+    fn recv_slice_exponent(&self, hdr: &ParsedPacketHeader) -> Option<u32> {
+        (&hdr.pkt_type == TYPE_RECV_SLIC && hdr.pkt_len >= 68 && hdr.hdr_len >= 68)
+            .then(|| u32::from_le_bytes(self.bufs.hdr[64..68].try_into().unwrap()))
+    }
+
+    fn packet_end_lacks_valid_magic(&mut self, hdr: &ParsedPacketHeader) -> bool {
+        let end = hdr.pos + hdr.pkt_len;
+        if end >= self.file_len {
+            return false;
+        }
+        let mut next_magic = [0u8; 8];
+        end + 8 > self.file_len
+            || self
+                .file
+                .seek(SeekFrom::Start(end))
+                .and_then(|_| self.file.read_exact(&mut next_magic))
+                .is_err()
+            || &next_magic != PAR2_MAGIC
+    }
+
+    #[inline]
+    fn raw_hdr(&self) -> &[u8] {
+        &self.bufs.hdr
+    }
+
+    fn next_header(&mut self) -> std::io::Result<Option<ParsedPacketHeader>> {
+        while self.pos < self.range_end && self.pos + 64 <= self.file_len {
+            if !self.at_packet_boundary {
+                let Some(found) = find_next_par2_magic_in_file(
+                    self.file,
+                    self.pos,
+                    self.range_end,
+                    self.file_len,
+                    &mut self.bufs.scan_buf,
+                )?
+                else {
+                    return Ok(None);
+                };
+                self.pos = found;
+            }
+
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            let want = (self.file_len - self.pos).min(80) as usize;
+            self.file.read_exact(&mut self.bufs.hdr[..want])?;
+
+            if &self.bufs.hdr[0..8] != PAR2_MAGIC {
+                let Some(found) = find_next_par2_magic_in_file(
+                    self.file,
+                    self.pos + 1,
+                    self.range_end,
+                    self.file_len,
+                    &mut self.bufs.scan_buf,
+                )?
+                else {
+                    return Ok(None);
+                };
+                self.pos = found;
+                self.at_packet_boundary = true;
+                continue;
+            }
+
+            if let Some(parsed) =
+                ParsedPacketHeader::parse(self.pos, self.file_len, &self.bufs.hdr, want)
+            {
+                return Ok(Some(parsed));
+            }
+            self.pos = self.pos.saturating_add(8);
+            self.at_packet_boundary = false;
+        }
+        Ok(None)
+    }
+
+    fn read_verified_metadata_body(
+        &mut self,
+        hdr: &ParsedPacketHeader,
+    ) -> std::io::Result<Option<&[u8]>> {
+        let hash_len = (hdr.pkt_len - 32) as usize;
+        self.bufs.meta_buf.resize(hash_len, 0);
+        self.file.seek(SeekFrom::Start(hdr.pos + 32))?;
+        self.file.read_exact(&mut self.bufs.meta_buf)?;
+        let actual_hash: [u8; 16] = Md5::digest(&self.bufs.meta_buf).into();
+        if actual_hash != hdr.expected_hash {
+            self.reject_packet(hdr);
+            return Ok(None);
+        }
+        self.advance_past_packet(hdr);
+        Ok(Some(&self.bufs.meta_buf[32..]))
+    }
+
+    fn verify_packet_stream_md5(&mut self, hdr: &ParsedPacketHeader) -> std::io::Result<bool> {
+        let actual_hash = stream_md5_file_range(
+            self.file,
+            hdr.pos + 32,
+            hdr.pkt_len - 32,
+            &mut self.bufs.scan_buf,
+        )?;
+        if actual_hash != hdr.expected_hash {
+            self.reject_packet(hdr);
+            return Ok(false);
+        }
+        self.advance_past_packet(hdr);
+        Ok(true)
+    }
+    fn verify_and_apply_packet(
+        &mut self,
+        hdr: &ParsedPacketHeader,
+        path: &Path,
+        sets: &mut HashMap<[u8; 16], Par2Set>,
+        record_recv_slice: bool,
+    ) -> std::io::Result<bool> {
+        if is_known_metadata_packet_type(&hdr.pkt_type) && hdr.pkt_len <= MAX_DIRECT_META_PKT {
+            if let Some(body) = self.read_verified_metadata_body(hdr)? {
+                let entry = sets
+                    .entry(hdr.set_id)
+                    .or_insert_with(|| Par2Set::new_empty(hdr.set_id));
+                apply_par2_metadata_packet(entry, &hdr.pkt_type, body);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let recv_exp = record_recv_slice
+            .then(|| self.recv_slice_exponent(hdr))
+            .flatten();
+        if !self.verify_packet_stream_md5(hdr)? {
+            return Ok(false);
+        }
+        let entry = sets
+            .entry(hdr.set_id)
+            .or_insert_with(|| Par2Set::new_empty(hdr.set_id));
+        if let Some(exponent) = recv_exp {
+            entry
+                .recovery_slices
+                .entry(exponent)
+                .or_insert_with(|| Par2RecoverySliceData::File {
+                    path: path.to_path_buf(),
+                    offset: hdr.pos + 68,
+                    len: (hdr.pkt_len - 68) as usize,
+                });
+        }
+        Ok(true)
+    }
+}
+
 /// Stream-scan a single `.par2` file without loading the entire file into memory.
 /// Metadata packets are verified and parsed immediately; recovery slice packets are verified
 /// in parallel with bounded RAM and recorded as `Par2RecoverySliceData::File` entries.
@@ -533,112 +802,45 @@ fn load_par2_file_streaming(
     sets: &mut HashMap<[u8; 16], Par2Set>,
     verify_recovery_slices: bool,
 ) -> std::io::Result<bool> {
-    const SCAN_BUF_LEN: usize = 64 * 1024;
-    const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
-
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < 64 {
         return Ok(false);
     }
 
-    let mut scan_buf = vec![0u8; SCAN_BUF_LEN];
-    let mut meta_buf: Vec<u8> = Vec::new();
-    let mut hdr = [0u8; 68];
+    let mut bufs = Par2ScanBuffers::new();
     let mut recv_candidates: Vec<RecvSliceCandidate> = Vec::new();
-    // Metadata-only mode: whether any unverified `RecvSlic` skip was taken, whether one of those
-    // skips landed somewhere other than EOF / the next packet magic, and whether any metadata
-    // packet was accepted from this file.
     let mut skipped_recv_slices = false;
     let mut untrusted_skip = false;
     let mut accepted_metadata = false;
 
-    let mut pos = 0u64;
-    while pos + 64 <= file_len {
-        file.seek(SeekFrom::Start(pos))?;
-        let want = if pos + 68 <= file_len { 68 } else { 64 };
-        file.read_exact(&mut hdr[..want])?;
-
-        if &hdr[0..8] != PAR2_MAGIC {
-            match find_next_par2_magic_in_file(
-                &mut file,
-                pos + 1,
-                file_len,
-                file_len,
-                &mut scan_buf,
-            )? {
-                Some(found) => {
-                    pos = found;
-                    continue;
+    {
+        let mut scanner = Par2FileScanner::new(&mut file, file_len, 0, file_len, true, &mut bufs);
+        while let Some(hdr) = scanner.next_header()? {
+            if let Some(exponent) = scanner.recv_slice_exponent(&hdr) {
+                if verify_recovery_slices {
+                    if !sets
+                        .get(&hdr.set_id)
+                        .is_some_and(|s| s.recovery_slices.contains_key(&exponent))
+                    {
+                        recv_candidates.push((
+                            hdr.pos,
+                            hdr.pkt_len,
+                            hdr.set_id,
+                            exponent,
+                            hdr.expected_hash,
+                        ));
+                    }
+                } else {
+                    skipped_recv_slices = true;
+                    if !untrusted_skip && scanner.packet_end_lacks_valid_magic(&hdr) {
+                        untrusted_skip = true;
+                    }
                 }
-                None => break,
+                scanner.advance_past_packet(&hdr);
+            } else if scanner.verify_and_apply_packet(&hdr, path, sets, false)? {
+                accepted_metadata = true;
             }
-        }
-
-        let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        if pkt_len < 64 || pos.saturating_add(pkt_len) > file_len {
-            pos = pos.saturating_add(8);
-            continue;
-        }
-
-        let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-        let set_id: [u8; 16] = hdr[32..48].try_into().unwrap();
-        let pkt_type: [u8; 16] = hdr[48..64].try_into().unwrap();
-
-        if &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
-            if verify_recovery_slices {
-                let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-                let already_have = sets
-                    .get(&set_id)
-                    .is_some_and(|s| s.recovery_slices.contains_key(&exponent));
-                if !already_have {
-                    recv_candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
-                }
-            } else {
-                skipped_recv_slices = true;
-                let end = pos + pkt_len;
-                if !untrusted_skip && end < file_len {
-                    let mut next_magic = [0u8; 8];
-                    untrusted_skip = end + 8 > file_len
-                        || file
-                            .seek(SeekFrom::Start(end))
-                            .and_then(|_| file.read_exact(&mut next_magic))
-                            .is_err()
-                        || &next_magic != PAR2_MAGIC;
-                }
-            }
-            pos = pos.saturating_add(pkt_len);
-            continue;
-        }
-
-        if is_known_metadata_packet_type(&pkt_type) && pkt_len <= MAX_DIRECT_META_PKT {
-            let hash_len = (pkt_len - 32) as usize;
-            meta_buf.resize(hash_len, 0);
-            file.seek(SeekFrom::Start(pos + 32))?;
-            file.read_exact(&mut meta_buf)?;
-            let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
-            if actual_hash != expected_hash {
-                pos = pos.saturating_add(8);
-                continue;
-            }
-            let entry = sets
-                .entry(set_id)
-                .or_insert_with(|| Par2Set::new_empty(set_id));
-            apply_par2_metadata_packet(entry, &pkt_type, &meta_buf[32..]);
-            accepted_metadata = true;
-            pos = pos.saturating_add(pkt_len);
-        } else {
-            let actual_hash =
-                stream_md5_file_range(&mut file, pos + 32, pkt_len - 32, &mut scan_buf)?;
-            if actual_hash != expected_hash {
-                pos = pos.saturating_add(8);
-                continue;
-            }
-            let _ = sets
-                .entry(set_id)
-                .or_insert_with(|| Par2Set::new_empty(set_id));
-            accepted_metadata = true;
-            pos = pos.saturating_add(pkt_len);
         }
     }
 
@@ -648,10 +850,8 @@ fn load_par2_file_streaming(
 
     let (verified, failed) = verify_recovery_candidates_in_file(path, &mut file, &recv_candidates);
     for (vpos, vlen, set_id, exponent) in verified {
-        let entry = sets
-            .entry(set_id)
-            .or_insert_with(|| Par2Set::new_empty(set_id));
-        entry
+        sets.entry(set_id)
+            .or_insert_with(|| Par2Set::new_empty(set_id))
             .recovery_slices
             .entry(exponent)
             .or_insert_with(|| Par2RecoverySliceData::File {
@@ -661,65 +861,17 @@ fn load_par2_file_streaming(
             });
     }
 
-    // If any recovery candidate failed MD5, rescan its interior in case a bogus header
-    // had an in-bounds `pkt_len` that spanned over a genuine packet.
     for (fpos, flen) in failed {
-        let range_end = fpos.saturating_add(flen);
-        let mut cur = fpos.saturating_add(8);
-        while cur < range_end && cur + 64 <= file_len {
-            let Some(found) =
-                find_next_par2_magic_in_file(&mut file, cur, range_end, file_len, &mut scan_buf)?
-            else {
-                break;
-            };
-            file.seek(SeekFrom::Start(found))?;
-            let want = if found + 68 <= file_len { 68 } else { 64 };
-            file.read_exact(&mut hdr[..want])?;
-            let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            if pkt_len < 64 || found.saturating_add(pkt_len) > file_len {
-                cur = found.saturating_add(8);
-                continue;
-            }
-            let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-            let set_id: [u8; 16] = hdr[32..48].try_into().unwrap();
-            let pkt_type: [u8; 16] = hdr[48..64].try_into().unwrap();
-            if is_known_metadata_packet_type(&pkt_type) && pkt_len <= MAX_DIRECT_META_PKT {
-                let hash_len = (pkt_len - 32) as usize;
-                meta_buf.resize(hash_len, 0);
-                file.seek(SeekFrom::Start(found + 32))?;
-                file.read_exact(&mut meta_buf)?;
-                let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
-                if actual_hash != expected_hash {
-                    cur = found.saturating_add(8);
-                    continue;
-                }
-                let entry = sets
-                    .entry(set_id)
-                    .or_insert_with(|| Par2Set::new_empty(set_id));
-                apply_par2_metadata_packet(entry, &pkt_type, &meta_buf[32..]);
-                cur = found.saturating_add(pkt_len);
-            } else {
-                let actual_hash =
-                    stream_md5_file_range(&mut file, found + 32, pkt_len - 32, &mut scan_buf)?;
-                if actual_hash != expected_hash {
-                    cur = found.saturating_add(8);
-                    continue;
-                }
-                let entry = sets
-                    .entry(set_id)
-                    .or_insert_with(|| Par2Set::new_empty(set_id));
-                if &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
-                    let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-                    entry.recovery_slices.entry(exponent).or_insert_with(|| {
-                        Par2RecoverySliceData::File {
-                            path: path.to_path_buf(),
-                            offset: found + 68,
-                            len: (pkt_len - 68) as usize,
-                        }
-                    });
-                }
-                cur = found.saturating_add(pkt_len);
-            }
+        let mut scanner = Par2FileScanner::new(
+            &mut file,
+            file_len,
+            fpos.saturating_add(8),
+            fpos.saturating_add(flen),
+            false,
+            &mut bufs,
+        );
+        while let Some(hdr) = scanner.next_header()? {
+            scanner.verify_and_apply_packet(&hdr, path, sets, true)?;
         }
     }
 
@@ -775,29 +927,23 @@ pub fn count_recovery_slices_for_set(paths: &[PathBuf], target_set_id: [u8; 16])
         let mut hdr = [0u8; 68];
         let mut needs_fallback = false;
         while pos + 64 <= file_len {
-            if f.seek(SeekFrom::Start(pos)).is_err() {
-                needs_fallback = true;
-                break;
-            }
             let want = if pos + 68 <= file_len { 68 } else { 64 };
-            if f.read_exact(&mut hdr[..want]).is_err() {
+            if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr[..want]).is_err() {
                 needs_fallback = true;
                 break;
             }
-            if &hdr[0..8] != PAR2_MAGIC {
+            let Some(parsed) = ParsedPacketHeader::parse(pos, file_len, &hdr, want) else {
                 needs_fallback = true;
                 break;
-            }
-            let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            if pkt_len < 64 || pos.saturating_add(pkt_len) > file_len {
-                needs_fallback = true;
-                break;
-            }
-            if hdr[32..48] == target_set_id && &hdr[48..64] == TYPE_RECV_SLIC && pkt_len >= 68 {
+            };
+            if parsed.set_id == target_set_id
+                && &parsed.pkt_type == TYPE_RECV_SLIC
+                && parsed.pkt_len >= 68
+            {
                 let exp = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
                 exponents.insert(exp);
             }
-            pos = pos.saturating_add(pkt_len);
+            pos = pos.saturating_add(parsed.pkt_len);
         }
         if needs_fallback {
             if let Ok(sets) = load_par2_files(std::slice::from_ref(p)) {
@@ -861,13 +1007,9 @@ pub(super) fn load_recovery_slices_and_metadata_from_files(
     paths: &[PathBuf],
     merge_missing_metadata: bool,
 ) -> Result<(usize, bool)> {
-    const SCAN_BUF_LEN: usize = 64 * 1024;
-    const MAX_DIRECT_META_PKT: u64 = 16 * 1024 * 1024;
     let before = set.recovery_slices.len();
     let mut merged_structural_meta = false;
-    let mut scan_buf = vec![0u8; SCAN_BUF_LEN];
-    let mut meta_buf: Vec<u8> = Vec::new();
-    let mut hdr = [0u8; 80];
+    let mut bufs = Par2ScanBuffers::new();
 
     for p in paths {
         let Ok(mut file) = File::open(p) else {
@@ -882,72 +1024,50 @@ pub(super) fn load_recovery_slices_and_metadata_from_files(
         }
 
         let mut candidates: Vec<RecvSliceCandidate> = Vec::new();
-        let mut pos = 0u64;
-        while pos + 64 <= file_len {
-            if file.seek(SeekFrom::Start(pos)).is_err() {
-                break;
-            }
-            let want = (file_len - pos).min(80) as usize;
-            if file.read_exact(&mut hdr[..want]).is_err() {
-                break;
-            }
-            if &hdr[0..8] != PAR2_MAGIC {
-                match find_next_par2_magic_in_file(
-                    &mut file,
-                    pos + 1,
-                    file_len,
-                    file_len,
-                    &mut scan_buf,
-                ) {
-                    Ok(Some(found)) => {
-                        pos = found;
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-            let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            if pkt_len < 64 || pos.saturating_add(pkt_len) > file_len {
-                pos = pos.saturating_add(8);
-                continue;
-            }
-            let set_id: [u8; 16] = hdr[32..48].try_into().unwrap();
-            if set_id != set.set_id {
-                pos = pos.saturating_add(pkt_len);
-                continue;
-            }
-            let pkt_type: [u8; 16] = hdr[48..64].try_into().unwrap();
-            if &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
-                let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-                if !set.recovery_slices.contains_key(&exponent) {
-                    let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-                    candidates.push((pos, pkt_len, set_id, exponent, expected_hash));
-                }
-            } else if merge_missing_metadata
-                && is_known_metadata_packet_type(&pkt_type)
-                && pkt_len <= MAX_DIRECT_META_PKT
-                && set_missing_metadata_packet(set, &pkt_type, &hdr, want)
-            {
-                let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-                let hash_len = (pkt_len - 32) as usize;
-                meta_buf.resize(hash_len, 0);
-                if file.seek(SeekFrom::Start(pos + 32)).is_err()
-                    || file.read_exact(&mut meta_buf).is_err()
-                {
-                    break;
-                }
-                let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
-                if actual_hash != expected_hash {
-                    pos = pos.saturating_add(8);
+        {
+            let mut scanner =
+                Par2FileScanner::new(&mut file, file_len, 0, file_len, true, &mut bufs);
+            while let Ok(Some(hdr)) = scanner.next_header() {
+                if hdr.set_id != set.set_id {
+                    scanner.advance_past_packet(&hdr);
                     continue;
                 }
-                if apply_par2_metadata_packet(set, &pkt_type, &meta_buf[32..])
-                    && &pkt_type != TYPE_CREATOR
+                if let Some(exponent) = scanner.recv_slice_exponent(&hdr) {
+                    if !set.recovery_slices.contains_key(&exponent) {
+                        candidates.push((
+                            hdr.pos,
+                            hdr.pkt_len,
+                            hdr.set_id,
+                            exponent,
+                            hdr.expected_hash,
+                        ));
+                    }
+                    scanner.advance_past_packet(&hdr);
+                } else if merge_missing_metadata
+                    && is_known_metadata_packet_type(&hdr.pkt_type)
+                    && hdr.pkt_len <= MAX_DIRECT_META_PKT
+                    && set_missing_metadata_packet(
+                        set,
+                        &hdr.pkt_type,
+                        scanner.raw_hdr(),
+                        hdr.hdr_len,
+                    )
                 {
-                    merged_structural_meta = true;
+                    match scanner.read_verified_metadata_body(&hdr) {
+                        Ok(Some(body)) => {
+                            if apply_par2_metadata_packet(set, &hdr.pkt_type, body)
+                                && &hdr.pkt_type != TYPE_CREATOR
+                            {
+                                merged_structural_meta = true;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                } else {
+                    scanner.advance_past_packet(&hdr);
                 }
             }
-            pos = pos.saturating_add(pkt_len);
         }
 
         if candidates.is_empty() {
@@ -967,80 +1087,54 @@ pub(super) fn load_recovery_slices_and_metadata_from_files(
 
         // Rescan interiors of any failed recovery packets in case a bogus header hid valid packets.
         for (fpos, flen) in failed {
-            let range_end = fpos.saturating_add(flen);
-            let mut cur = fpos.saturating_add(8);
-            while cur < range_end && cur + 64 <= file_len {
-                let Ok(Some(found)) = find_next_par2_magic_in_file(
-                    &mut file,
-                    cur,
-                    range_end,
-                    file_len,
-                    &mut scan_buf,
-                ) else {
-                    break;
-                };
-                if file.seek(SeekFrom::Start(found)).is_err() {
-                    break;
-                }
-                let want = (file_len - found).min(80) as usize;
-                if file.read_exact(&mut hdr[..want]).is_err() {
-                    break;
-                }
-                let pkt_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-                if pkt_len < 64 || found.saturating_add(pkt_len) > file_len {
-                    cur = found.saturating_add(8);
-                    continue;
-                }
-                let set_id: [u8; 16] = hdr[32..48].try_into().unwrap();
-                let pkt_type: [u8; 16] = hdr[48..64].try_into().unwrap();
-                if set_id == set.set_id && &pkt_type == TYPE_RECV_SLIC && pkt_len >= 68 {
-                    let exponent = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
-                    let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-                    if !set.recovery_slices.contains_key(&exponent) {
-                        if let Ok(actual) = stream_md5_file_range(
-                            &mut file,
-                            found + 32,
-                            pkt_len - 32,
-                            &mut scan_buf,
-                        ) {
-                            if actual == expected_hash {
-                                set.recovery_slices.entry(exponent).or_insert_with(|| {
-                                    Par2RecoverySliceData::File {
-                                        path: p.clone(),
-                                        offset: found + 68,
-                                        len: (pkt_len - 68) as usize,
-                                    }
-                                });
-                                cur = found.saturating_add(pkt_len);
-                                continue;
-                            }
-                        }
-                    }
-                } else if merge_missing_metadata
-                    && set_id == set.set_id
-                    && is_known_metadata_packet_type(&pkt_type)
-                    && pkt_len <= MAX_DIRECT_META_PKT
-                    && set_missing_metadata_packet(set, &pkt_type, &hdr, want)
-                {
-                    let expected_hash: [u8; 16] = hdr[16..32].try_into().unwrap();
-                    let hash_len = (pkt_len - 32) as usize;
-                    meta_buf.resize(hash_len, 0);
-                    if file.seek(SeekFrom::Start(found + 32)).is_ok()
-                        && file.read_exact(&mut meta_buf).is_ok()
-                    {
-                        let actual_hash: [u8; 16] = Md5::digest(&meta_buf).into();
-                        if actual_hash == expected_hash {
-                            if apply_par2_metadata_packet(set, &pkt_type, &meta_buf[32..])
-                                && &pkt_type != TYPE_CREATOR
-                            {
-                                merged_structural_meta = true;
-                            }
-                            cur = found.saturating_add(pkt_len);
+            let mut scanner = Par2FileScanner::new(
+                &mut file,
+                file_len,
+                fpos.saturating_add(8),
+                fpos.saturating_add(flen),
+                false,
+                &mut bufs,
+            );
+            while let Ok(Some(hdr)) = scanner.next_header() {
+                if hdr.set_id == set.set_id {
+                    if let Some(exponent) = scanner.recv_slice_exponent(&hdr) {
+                        if !set.recovery_slices.contains_key(&exponent)
+                            && scanner.verify_packet_stream_md5(&hdr).unwrap_or(false)
+                        {
+                            set.recovery_slices.entry(exponent).or_insert_with(|| {
+                                Par2RecoverySliceData::File {
+                                    path: p.clone(),
+                                    offset: hdr.pos + 68,
+                                    len: (hdr.pkt_len - 68) as usize,
+                                }
+                            });
                             continue;
                         }
+                    } else if merge_missing_metadata
+                        && is_known_metadata_packet_type(&hdr.pkt_type)
+                        && hdr.pkt_len <= MAX_DIRECT_META_PKT
+                        && set_missing_metadata_packet(
+                            set,
+                            &hdr.pkt_type,
+                            scanner.raw_hdr(),
+                            hdr.hdr_len,
+                        )
+                    {
+                        match scanner.read_verified_metadata_body(&hdr) {
+                            Ok(Some(body)) => {
+                                if apply_par2_metadata_packet(set, &hdr.pkt_type, body)
+                                    && &hdr.pkt_type != TYPE_CREATOR
+                                {
+                                    merged_structural_meta = true;
+                                }
+                                continue;
+                            }
+                            Ok(None) => continue,
+                            Err(_) => {}
+                        }
                     }
                 }
-                cur = found.saturating_add(8);
+                scanner.reject_packet(&hdr);
             }
         }
     }

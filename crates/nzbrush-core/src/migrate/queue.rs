@@ -7,26 +7,37 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Supports raw `Vec<HistoryRecord>`, `{"slots": [...]}`, and `{"history": {"slots": [...]}}`.
-pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result<usize> {
-    let val: serde_json::Value = serde_json::from_str(json_text)
-        .map_err(|e| crate::error::NzbError::Parse(format!("Invalid history JSON: {e}")))?;
+fn parse_legacy_slots_json(json_text: &str, kind_lower: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(json_text)
+        .map_err(|e| crate::error::NzbError::Parse(format!("Invalid {kind_lower} JSON: {e}")))
+}
 
-    let items: &[serde_json::Value] = if let Some(arr) = val.as_array() {
-        arr.as_slice()
+fn unwrap_legacy_slots<'a>(
+    val: &'a serde_json::Value,
+    envelope_key: &str,
+    kind_title: &str,
+) -> Result<&'a [serde_json::Value]> {
+    if let Some(arr) = val.as_array() {
+        Ok(arr.as_slice())
     } else if let Some(arr) = val
-        .get("history")
-        .and_then(|h| h.get("slots"))
+        .get(envelope_key)
+        .and_then(|obj| obj.get("slots"))
         .and_then(|s| s.as_array())
     {
-        arr.as_slice()
+        Ok(arr.as_slice())
     } else if let Some(arr) = val.get("slots").and_then(|s| s.as_array()) {
-        arr.as_slice()
+        Ok(arr.as_slice())
     } else {
-        return Err(crate::error::NzbError::Parse(
-            "History JSON must be an array or object with 'slots' / 'history.slots'".into(),
-        ));
-    };
+        Err(crate::error::NzbError::Parse(format!(
+            "{kind_title} JSON must be an array or object with 'slots' / '{envelope_key}.slots'"
+        )))
+    }
+}
+
+/// Supports raw `Vec<HistoryRecord>`, `{"slots": [...]}`, and `{"history": {"slots": [...]}}`.
+pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result<usize> {
+    let val = parse_legacy_slots_json(json_text, "history")?;
+    let items = unwrap_legacy_slots(&val, "history", "History")?;
 
     let mut count = 0usize;
     for item in items {
@@ -164,24 +175,8 @@ pub fn import_legacy_queue_json_detailed(
     json_text: &str,
     legacy_download_dir: Option<&Path>,
 ) -> Result<(usize, usize, Vec<String>)> {
-    let val: serde_json::Value = serde_json::from_str(json_text)
-        .map_err(|e| crate::error::NzbError::Parse(format!("Invalid queue JSON: {e}")))?;
-
-    let items: &[serde_json::Value] = if let Some(arr) = val.as_array() {
-        arr.as_slice()
-    } else if let Some(arr) = val
-        .get("queue")
-        .and_then(|q| q.get("slots"))
-        .and_then(|s| s.as_array())
-    {
-        arr.as_slice()
-    } else if let Some(arr) = val.get("slots").and_then(|s| s.as_array()) {
-        arr.as_slice()
-    } else {
-        return Err(crate::error::NzbError::Parse(
-            "Queue JSON must be an array or object with 'slots' / 'queue.slots'".into(),
-        ));
-    };
+    let val = parse_legacy_slots_json(json_text, "queue")?;
+    let items = unwrap_legacy_slots(&val, "queue", "Queue")?;
 
     std::fs::create_dir_all(download_dir)?;
     let mut count = 0usize;
@@ -374,19 +369,9 @@ fn find_legacy_job_dir(
 
 fn locate_legacy_nzb_in_dir(job_dir: &Path) -> Option<NzbDocument> {
     // 1. Check nested `__ADMIN__` subdirectory first (standard legacy layout: `<job>/__ADMIN__/*.nzb.gz`)
-    if let Ok(rd) = std::fs::read_dir(job_dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("__admin__")
-            {
-                if let Some(doc) = find_and_parse_nzb_in_flat_dir(&p) {
-                    return Some(doc);
-                }
-            }
+    for admin_dir in super::find_admin_subdirs(job_dir) {
+        if let Some(doc) = find_and_parse_nzb_in_flat_dir(&admin_dir) {
+            return Some(doc);
         }
     }
     // 2. Fallback to top-level `.nzb.gz` or `.nzb` directly in `<job_dir>`
@@ -511,18 +496,7 @@ struct LegacyJobProgress {
 }
 
 fn find_legacy_admin_file(job_dir: &Path, suffix: &str) -> Option<PathBuf> {
-    let admin_dir = std::fs::read_dir(job_dir).ok()?.flatten().find_map(|e| {
-        let p = e.path();
-        if p.is_dir()
-            && e.file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case("__admin__")
-        {
-            Some(p)
-        } else {
-            None
-        }
-    })?;
+    let admin_dir = super::find_admin_subdirs(job_dir).into_iter().next()?;
     let suffix_lower = suffix.to_ascii_lowercase();
     let mut matches: Vec<PathBuf> = std::fs::read_dir(admin_dir)
         .ok()?
@@ -724,6 +698,29 @@ fn read_disk_chunk_crc32(file: &mut std::fs::File, offset: u64, len: u64) -> Opt
     Some(hasher.finalize())
 }
 
+fn verify_legacy_article_on_disk(
+    art: &LegacyArticleProgress,
+    disk_file: &mut std::fs::File,
+    disk_len: u64,
+) -> Option<(u64, u64, u32)> {
+    if art.failed || !(art.on_disk || art.decoded) {
+        return None;
+    }
+    let (off, len) = (art.data_begin?, art.data_size?);
+    if off.saturating_add(len) > disk_len {
+        return None;
+    }
+    let actual_crc = read_disk_chunk_crc32(disk_file, off, len)?;
+    if let Some(expected_crc) = art.crc32 {
+        if actual_crc != expected_crc {
+            return None;
+        }
+    } else if !art.on_disk {
+        return None;
+    }
+    Some((off, len, actual_crc))
+}
+
 fn mark_finished_file_from_disk(
     store: &StateStore,
     nzo_id: &str,
@@ -736,7 +733,6 @@ fn mark_finished_file_from_disk(
     if disk_len == 0 || nzb_file.segments.is_empty() {
         return Ok(false);
     }
-    // If `file_size` is explicitly recorded on the finished entry, on-disk length must match.
     if let Some(expected_fs) = lf.file_size.filter(|&s| s > 0) {
         if disk_len != expected_fs {
             return Ok(false);
@@ -746,8 +742,6 @@ fn mark_finished_file_from_disk(
         return Ok(false);
     };
 
-    // When `decodetable` is present, verify every segment against recorded offsets and on-disk CRC32s.
-    // Never fall back to fabricating offsets if decodetable verification fails.
     if !lf.decodetable.is_empty() {
         let dt_map: HashMap<&str, &LegacyArticleProgress> = lf
             .decodetable
@@ -755,51 +749,21 @@ fn mark_finished_file_from_disk(
             .map(|a| (a.message_id.as_str(), a))
             .collect();
         let mut exact_records = Vec::with_capacity(nzb_file.segments.len());
-        let mut all_valid = true;
         for seg in &nzb_file.segments {
             let mid = normalize_mid(&seg.message_id);
-            match dt_map.get(mid) {
-                Some(art)
-                    if !art.failed
-                        && (art.on_disk || art.decoded)
-                        && art.data_begin.is_some()
-                        && art.data_size.is_some() =>
-                {
-                    let off = art.data_begin.unwrap();
-                    let len = art.data_size.unwrap();
-                    if off.saturating_add(len) > disk_len {
-                        all_valid = false;
-                        break;
-                    }
-                    let Some(actual_crc) = read_disk_chunk_crc32(&mut disk_file, off, len) else {
-                        all_valid = false;
-                        break;
-                    };
-                    if let Some(expected_crc) = art.crc32 {
-                        if actual_crc != expected_crc {
-                            all_valid = false;
-                            break;
-                        }
-                    } else if !art.on_disk {
-                        all_valid = false;
-                        break;
-                    }
-                    exact_records.push((seg.number, off, len, actual_crc));
-                }
-                _ => {
-                    all_valid = false;
-                    break;
-                }
-            }
+            let Some((off, len, actual_crc)) = dt_map
+                .get(mid)
+                .and_then(|art| verify_legacy_article_on_disk(art, &mut disk_file, disk_len))
+            else {
+                return Ok(false);
+            };
+            exact_records.push((seg.number, off, len, actual_crc));
         }
-        if all_valid && exact_records.len() == nzb_file.segments.len() {
-            for (seg_num, off, len, crc) in exact_records {
-                store.mark_segment_verified(nzo_id, file_index, seg_num, off, len, crc)?;
-            }
-            store.update_job_file_meta(nzo_id, file_index, Some(disk_len), None, true)?;
-            return Ok(true);
+        for (seg_num, off, len, crc) in exact_records {
+            store.mark_segment_verified(nzo_id, file_index, seg_num, off, len, crc)?;
         }
-        return Ok(false);
+        store.update_job_file_meta(nzo_id, file_index, Some(disk_len), None, true)?;
+        return Ok(true);
     }
 
     // Finished entry has no `decodetable`: require an explicit matching size (`file_size` or `bytes`)
@@ -922,30 +886,12 @@ fn reconcile_migrated_job_progress(
 
         for seg in &nzb_file.segments {
             let mid = normalize_mid(&seg.message_id);
-            let Some(art) = dt_by_mid
+            let Some((begin, size, actual_crc)) = dt_by_mid
                 .get(mid)
-                .copied()
-                .filter(|a| (a.on_disk || a.decoded) && !a.failed)
+                .and_then(|art| verify_legacy_article_on_disk(art, &mut disk_file, disk_len))
             else {
                 continue;
             };
-            let (Some(begin), Some(size)) = (art.data_begin, art.data_size) else {
-                continue;
-            };
-            if begin.saturating_add(size) > disk_len {
-                continue;
-            }
-            let Some(actual_crc) = read_disk_chunk_crc32(&mut disk_file, begin, size) else {
-                continue;
-            };
-            if let Some(expected_crc) = art.crc32 {
-                if actual_crc != expected_crc {
-                    continue;
-                }
-            } else if !art.on_disk {
-                continue;
-            }
-
             store.mark_segment_verified(nzo_id, fidx, seg.number, begin, size, actual_crc)?;
             verified_segs += 1;
             file_verified_bytes += seg.bytes;

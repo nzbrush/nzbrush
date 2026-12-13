@@ -51,25 +51,8 @@ pub use verify::{
 /// Compute `(file_len, md5_of_first_16k)` for `path` (using all bytes when `file_len < 16384`),
 /// matching the PAR2 `hash_16k` definition.
 pub fn compute_file_prefix_16k_md5(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16])> {
-    use md5::{Digest, Md5};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let len = meta.len();
-    let want = len.min(16_384) as usize;
-    let mut buf = vec![0u8; want];
-    if want > 0 {
-        file.read_exact(&mut buf)?;
-    }
-    let digest: [u8; 16] = Md5::digest(&buf).into();
-    Ok((len, digest))
+    let (meta, digest) = streaming::read_file_prefix_16k_md5(path)?;
+    Ok((meta.len(), digest))
 }
 
 #[cfg(test)]

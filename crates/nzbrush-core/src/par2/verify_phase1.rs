@@ -1,14 +1,13 @@
 use super::packets::{Par2FileDesc, Par2Set, Par2SliceChecksum};
 use super::streaming::{
-    advise_sequential_file, compute_slice_checksum, compute_slice_crc32, max_md5_group_width,
-    safe_par2_target_path, verify_slice_group_at, PositionedReader, StreamingPar2Verifier,
+    advise_sequential_file, compute_slice_checksum, compute_slice_crc32, hash_open_file_prefix_md5,
+    max_md5_group_width, safe_par2_target_path, verify_slice_group_at, PositionedReader,
+    StreamingPar2Verifier,
 };
 use crate::error::{NzbError, Result};
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -56,6 +55,52 @@ pub struct Par2VerifyReport {
     pub files: Vec<Par2FileVerifyStatus>,
     #[serde(default)]
     pub full_md5_verified: bool,
+}
+
+impl Par2FileVerifyStatus {
+    fn missing(filename: String, total_slices: usize, unsafe_path: bool) -> Self {
+        Self {
+            filename,
+            present: false,
+            total_slices,
+            valid_slices: 0,
+            damaged_slices: (0..total_slices).collect(),
+            verified_without_reread: false,
+            matched_source_path: None,
+            relocated_slices: BTreeMap::new(),
+            needs_reconstruction: false,
+            unsafe_path,
+            ignored: false,
+        }
+    }
+}
+
+impl Par2VerifyReport {
+    pub(super) fn non_ignored_needs_reconstruction(&self) -> bool {
+        self.files
+            .iter()
+            .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)))
+    }
+
+    pub(super) fn update_repairable(&mut self) {
+        let has_unsafe = self.files.iter().any(|f| f.unsafe_path);
+        self.repairable = !has_unsafe
+            && (!self.needs_repair
+                || self.available_recovery_slices >= self.missing_or_damaged_slices);
+    }
+
+    pub(super) fn recompute_repair_flags(&mut self) {
+        let has_unsafe = self.files.iter().any(|f| f.unsafe_path);
+        self.needs_repair = self.missing_or_damaged_slices > 0
+            || has_unsafe
+            || self.non_ignored_needs_reconstruction();
+        self.update_repairable();
+    }
+
+    pub(super) fn recompute_repair_flags_for_set(&mut self, set: &Par2Set) {
+        self.available_recovery_slices = set.recovery_slices.len();
+        self.recompute_repair_flags();
+    }
 }
 
 pub(super) type Phase1DamagedCache = HashMap<(usize, usize), Vec<u8>>;
@@ -272,37 +317,21 @@ pub(super) fn verify_par2_set_phase1_inner(
 
         let Ok(fpath) = safe_par2_target_path(work_dir, &desc.filename) else {
             missing_or_damaged += num_slices;
-            file_statuses.push(Some(Par2FileVerifyStatus {
-                filename: desc.filename.clone(),
-                present: false,
-                total_slices: num_slices,
-                valid_slices: 0,
-                damaged_slices: (0..num_slices).collect(),
-                verified_without_reread: false,
-                matched_source_path: None,
-                relocated_slices: BTreeMap::new(),
-                needs_reconstruction: false,
-                unsafe_path: true,
-                ignored: false,
-            }));
+            file_statuses.push(Some(Par2FileVerifyStatus::missing(
+                desc.filename.clone(),
+                num_slices,
+                true,
+            )));
             continue;
         };
 
         if !fpath.is_file() {
             missing_or_damaged += num_slices;
-            file_statuses.push(Some(Par2FileVerifyStatus {
-                filename: desc.filename.clone(),
-                present: false,
-                total_slices: num_slices,
-                valid_slices: 0,
-                damaged_slices: (0..num_slices).collect(),
-                verified_without_reread: false,
-                matched_source_path: None,
-                relocated_slices: BTreeMap::new(),
-                needs_reconstruction: false,
-                unsafe_path: false,
-                ignored: false,
-            }));
+            file_statuses.push(Some(Par2FileVerifyStatus::missing(
+                desc.filename.clone(),
+                num_slices,
+                false,
+            )));
             continue;
         }
 
@@ -600,21 +629,9 @@ pub(super) fn verify_par2_set_phase1_inner(
             let mut needs_reconstruction = false;
             if df.expected.is_none() && df.num_slices > 0 {
                 if df.file_len >= df.desc.length {
-                    let mut md5 = Md5::new();
-                    let mut stream_buf = vec![0u8; 256 * 1024];
-                    df.open_file.seek(SeekFrom::Start(0))?;
-                    let mut left = df.desc.length;
-                    while left > 0 {
-                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            return Err(NzbError::Cancelled);
-                        }
-                        let n = (left as usize).min(stream_buf.len());
-                        df.open_file.read_exact(&mut stream_buf[..n])?;
-                        file_reread_bytes += n as u64;
-                        md5.update(&stream_buf[..n]);
-                        left -= n as u64;
-                    }
-                    let actual_full: [u8; 16] = md5.finalize().into();
+                    let actual_full =
+                        hash_open_file_prefix_md5(&mut df.open_file, df.desc.length, cancel)?;
+                    file_reread_bytes += df.desc.length;
                     if actual_full == df.desc.hash_full {
                         ok_cnt = df.num_slices;
                         damaged.clear();
@@ -630,21 +647,9 @@ pub(super) fn verify_par2_set_phase1_inner(
                     damaged = (0..df.num_slices).collect();
                 }
             } else if df.file_len > df.desc.length && damaged.is_empty() {
-                let mut md5 = Md5::new();
-                let mut stream_buf = vec![0u8; 256 * 1024];
-                df.open_file.seek(SeekFrom::Start(0))?;
-                let mut left = df.desc.length;
-                while left > 0 {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(NzbError::Cancelled);
-                    }
-                    let n = (left as usize).min(stream_buf.len());
-                    df.open_file.read_exact(&mut stream_buf[..n])?;
-                    file_reread_bytes += n as u64;
-                    md5.update(&stream_buf[..n]);
-                    left -= n as u64;
-                }
-                let actual_full: [u8; 16] = md5.finalize().into();
+                let actual_full =
+                    hash_open_file_prefix_md5(&mut df.open_file, df.desc.length, cancel)?;
+                file_reread_bytes += df.desc.length;
                 if actual_full != df.desc.hash_full && df.num_slices > 0 {
                     damaged.push(df.num_slices - 1);
                     ok_cnt = ok_cnt.saturating_sub(1);
@@ -673,29 +678,19 @@ pub(super) fn verify_par2_set_phase1_inner(
     }
 
     let file_statuses: Vec<Par2FileVerifyStatus> = file_statuses.into_iter().flatten().collect();
-    let available_recovery_slices = set.recovery_slices.len();
-    let has_unsafe = file_statuses.iter().any(|f| f.unsafe_path);
-    let needs_repair = missing_or_damaged > 0
-        || has_unsafe
-        || file_statuses
-            .iter()
-            .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
-    let repairable =
-        !has_unsafe && (!needs_repair || available_recovery_slices >= missing_or_damaged);
+    let mut report = Par2VerifyReport {
+        set_id: set.set_id_hex(),
+        total_slices,
+        valid_slices,
+        missing_or_damaged_slices: missing_or_damaged,
+        available_recovery_slices: 0,
+        repairable: false,
+        needs_repair: false,
+        disk_reread_bytes,
+        files: file_statuses,
+        full_md5_verified: full_md5_verify,
+    };
+    report.recompute_repair_flags_for_set(set);
 
-    Ok((
-        Par2VerifyReport {
-            set_id: set.set_id_hex(),
-            total_slices,
-            valid_slices,
-            missing_or_damaged_slices: missing_or_damaged,
-            available_recovery_slices,
-            repairable,
-            needs_repair,
-            disk_reread_bytes,
-            files: file_statuses,
-            full_md5_verified: full_md5_verify,
-        },
-        phase1_damaged_cache,
-    ))
+    Ok((report, phase1_damaged_cache))
 }

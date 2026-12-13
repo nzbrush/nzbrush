@@ -1,6 +1,6 @@
 use super::sql::{
-    db_err, normalize_message_id, normalized_filename_key, query_rows, row_to_job_file,
-    ExistingSegmentInfo, JOB_FILE_SELECT_COLS,
+    db_err, leaf_has_ext_in, normalize_message_id, normalized_filename_key, query_rows,
+    row_to_job_file, trimmed_filename_leaf, ExistingSegmentInfo, JOB_FILE_SELECT_COLS,
 };
 use super::{JobFileRecord, JobSource, SegmentState};
 use crate::error::Result;
@@ -41,35 +41,13 @@ const SIDECAR_EXTS: &[&str] = &[
 /// Returns `true` for common non-payload sidecar files (NFO, SFV, subtitles, artwork, checksums)
 /// whose bare stem (e.g. `movie` from `movie.nfo`) must not evict `movie.par2` via stem matching.
 pub(super) fn is_sidecar_filename(filename: &str) -> bool {
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
-    let Some((stem, ext)) = leaf.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && SIDECAR_EXTS
-            .iter()
-            .any(|known| ext.eq_ignore_ascii_case(known))
+    leaf_has_ext_in(filename, SIDECAR_EXTS)
 }
 
 /// Returns `true` for deliverable archive-backed package formats (comics, ebooks, mobile/JVM/Office
 /// bundles) that are delivered as standalone files and must never be grouped as multi-volume archives.
 pub(super) fn is_deliverable_package_filename(filename: &str) -> bool {
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
-    let Some((stem, ext)) = leaf.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && DELIVERABLE_PACKAGE_EXTS
-            .iter()
-            .any(|known| ext.eq_ignore_ascii_case(known))
+    leaf_has_ext_in(filename, DELIVERABLE_PACKAGE_EXTS)
 }
 
 fn is_obfuscated_archive_candidate_filename(filename: &str) -> bool {
@@ -79,23 +57,15 @@ fn is_obfuscated_archive_candidate_filename(filename: &str) -> bool {
     {
         return false;
     }
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
-    if leaf.is_empty() {
-        return false;
-    }
-    let Some((stem, ext)) = leaf.rsplit_once('.') else {
-        return true;
-    };
-    if stem.is_empty() || ext.is_empty() {
-        return true;
-    }
-    !KNOWN_NON_ARCHIVE_EXTS
-        .iter()
-        .any(|known| ext.eq_ignore_ascii_case(known))
+    let leaf = trimmed_filename_leaf(filename);
+    !leaf.is_empty() && !leaf_has_ext_in(leaf, KNOWN_NON_ARCHIVE_EXTS)
+}
+
+fn normalized_full_and_leaf_keys(filename: &str) -> [String; 2] {
+    [
+        normalized_filename_key(filename),
+        normalized_filename_key(trimmed_filename_leaf(filename)),
+    ]
 }
 
 /// Canonical archive volume identity normalizing zero-padded volume numbers and case.
@@ -166,11 +136,7 @@ pub(super) fn archive_member_key(filename: &str) -> ArchiveMemberKey {
     if is_deliverable_package_filename(filename) {
         return exact();
     }
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
+    let leaf = trimmed_filename_leaf(filename);
     if leaf.is_empty() {
         return exact();
     }
@@ -288,36 +254,8 @@ pub(super) fn archive_set_stem(filename: &str) -> Option<String> {
 /// Extract the lowercase PAR2 set stem from a basename, stripping `.par2` and any
 /// trailing `.vol<digits>+<digits>` or `.vol<digits>-<digits>` recovery volume suffix.
 pub(super) fn par2_set_stem(filename: &str) -> Option<String> {
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
-    if leaf.is_empty() {
-        return None;
-    }
-    let lower = leaf.to_lowercase();
-    let without_par2 = lower.strip_suffix(".par2")?;
-    if without_par2.is_empty() {
-        return None;
-    }
-    if let Some((base, vol_part)) = without_par2.rsplit_once(".vol") {
-        if !base.is_empty() {
-            let valid_vol = vol_part
-                .split_once('+')
-                .or_else(|| vol_part.split_once('-'))
-                .is_some_and(|(a, b)| {
-                    !a.is_empty()
-                        && !b.is_empty()
-                        && a.bytes().all(|c| c.is_ascii_digit())
-                        && b.bytes().all(|c| c.is_ascii_digit())
-                });
-            if valid_vol {
-                return Some(base.to_string());
-            }
-        }
-    }
-    Some(without_par2.to_string())
+    let leaf_lower = trimmed_filename_leaf(filename).to_lowercase();
+    crate::par2::par2_base_stem(&leaf_lower)
 }
 
 fn par2_matches_named_stem(par2_filename: &str, archive_stem: &str) -> bool {
@@ -467,13 +405,7 @@ pub(super) fn scan_retry_disk_context(
                             .push(set_id);
                         let prot = ctx.set_id_to_protected.entry(set_id).or_default();
                         for fd in par2_set.files.values() {
-                            prot.insert(normalized_filename_key(&fd.filename));
-                            let leaf = fd
-                                .filename
-                                .rsplit(['/', '\\'])
-                                .next()
-                                .unwrap_or(&fd.filename);
-                            prot.insert(normalized_filename_key(leaf));
+                            prot.extend(normalized_full_and_leaf_keys(&fd.filename));
                         }
                     }
                 }
@@ -584,16 +516,7 @@ pub(super) fn plan_archive_group_evictions(
                 && disk_ctx.has_archive_magic(ef.file_index)
                 && is_obfuscated_archive_candidate_filename(&ef.filename)
         })
-        .flat_map(|ef| {
-            let full = normalized_filename_key(&ef.filename);
-            let leaf = normalized_filename_key(
-                ef.filename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&ef.filename),
-            );
-            [full, leaf]
-        })
+        .flat_map(|ef| normalized_full_and_leaf_keys(&ef.filename))
         .collect();
     let mut archive_par2_sets: Vec<[u8; 16]> = disk_ctx
         .set_id_to_protected
@@ -615,13 +538,7 @@ pub(super) fn plan_archive_group_evictions(
         if is_deliverable_package_filename(&ef.filename) {
             continue;
         }
-        let norm_key = normalized_filename_key(&ef.filename);
-        let leaf_key = normalized_filename_key(
-            ef.filename
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&ef.filename),
-        );
+        let [norm_key, leaf_key] = normalized_full_and_leaf_keys(&ef.filename);
         let group_id = if let Some(stem) = archive_set_stem(&ef.filename) {
             Some(ArchiveGroupId::Named(stem))
         } else if is_obfuscated_archive_candidate_filename(&ef.filename) {
@@ -708,13 +625,7 @@ pub(super) fn plan_archive_group_evictions(
         // over shared on-disk set_id and par2_set_stem.
         let mut e_keys: HashSet<String> = HashSet::with_capacity(e_files.len() * 2);
         for ef in e_files {
-            e_keys.insert(normalized_filename_key(&ef.filename));
-            let leaf = ef
-                .filename
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&ef.filename);
-            e_keys.insert(normalized_filename_key(leaf));
+            e_keys.extend(normalized_full_and_leaf_keys(&ef.filename));
         }
 
         let mut p_old_fidxs: HashSet<usize> = HashSet::new();
@@ -848,11 +759,7 @@ pub(super) fn record_replaced_non_par2(
     if !full.is_empty() {
         names.insert(full);
     }
-    let leaf = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(filename)
-        .trim();
+    let leaf = trimmed_filename_leaf(filename);
     let leaf_lower = leaf.to_lowercase();
     if leaf_lower.is_empty() {
         return;

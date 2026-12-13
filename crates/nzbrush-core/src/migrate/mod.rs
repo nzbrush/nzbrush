@@ -142,83 +142,106 @@ pub fn import_legacy_ini_with_context(
     }
 
     // Apply [misc]
-    if let Some(v) = misc.get("download_dir").filter(|s| !s.is_empty()) {
-        cfg.download_dir = PathBuf::from(v);
-        report.imported_keys.push("download_dir".into());
-    }
-    if let Some(v) = misc.get("complete_dir").filter(|s| !s.is_empty()) {
-        cfg.complete_dir = PathBuf::from(v);
-        report.imported_keys.push("complete_dir".into());
-    }
-    if let Some(v) = misc.get("dirscan_dir").filter(|s| !s.is_empty()) {
-        cfg.watch_dir = Some(PathBuf::from(v));
-        report.imported_keys.push("watch_dir".into());
-    }
-    if let Some(v) = misc.get("script_dir").filter(|s| !s.is_empty()) {
-        cfg.script_dir = Some(PathBuf::from(v));
-        report.imported_keys.push("script_dir".into());
-    }
-    if let Some(v) = misc.get("api_key").filter(|s| !s.is_empty()) {
-        cfg.api_key = v.clone();
-        report.redacted_secrets_count += 1;
-        report.imported_keys.push("api_key (redacted)".into());
-    }
-    if let Some(v) = misc.get("nzb_key").filter(|s| !s.is_empty()) {
-        cfg.nzb_key = v.clone();
-        report.redacted_secrets_count += 1;
-        report.imported_keys.push("nzb_key (redacted)".into());
-    }
-    if let Some(v) = misc.get("socks5_proxy_url").filter(|s| !s.is_empty()) {
-        cfg.proxy.socks5_url = Some(v.clone());
-        report.redacted_secrets_count += 1;
-        report
-            .imported_keys
-            .push("socks5_proxy_url (redacted)".into());
-    }
-    if let Some(v) = misc.get("url_base") {
-        cfg.url_base = v.clone();
-        report.imported_keys.push("url_base".into());
-    }
-    if let Some(v) = misc.get("port").and_then(|s| s.parse::<u16>().ok()) {
-        cfg.port = v;
-        report.imported_keys.push("port".into());
-    }
-    if let Some(v) = misc.get("direct_unpack") {
-        cfg.direct_unpack = parse_ini_bool(v);
-        report.imported_keys.push("direct_unpack".into());
-    }
-    if let Some(v) = misc.get("allow_incomplete_nzb") {
-        cfg.allow_incomplete_nzb = parse_ini_bool(v);
-        report.imported_keys.push("allow_incomplete_nzb".into());
-    }
-    if let Some(v) = misc.get("rss_rate").and_then(|s| s.parse::<u64>().ok()) {
-        cfg.rss_rate_mins = v.max(1);
-        report.imported_keys.push("rss_rate_mins".into());
-    }
-    if let Some(v) = misc.get("bandwidth_max").filter(|s| !s.is_empty()) {
-        let max_bps = parse_size_or_bps(v);
-        cfg.bandwidth_max_bps = max_bps;
-        report.imported_keys.push("bandwidth_max_bps".into());
-    }
-    if let Some(v) = misc
-        .get("bandwidth_perc")
-        .and_then(|s| s.parse::<u8>().ok())
-    {
-        let pct = v.min(100);
-        cfg.speedlimit_percent = Some(pct);
-        if cfg.bandwidth_max_bps > 0 && pct > 0 {
-            cfg.bandwidth_limit_bps = ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+    type MiscSetter = fn(&str, &mut Config) -> bool;
+    for (ini_key, report_key, require_non_empty, setter) in [
+        (
+            "download_dir",
+            "download_dir",
+            true,
+            (|v, c| {
+                c.download_dir = PathBuf::from(v);
+                true
+            }) as MiscSetter,
+        ),
+        ("complete_dir", "complete_dir", true, |v, c| {
+            c.complete_dir = PathBuf::from(v);
+            true
+        }),
+        ("dirscan_dir", "watch_dir", true, |v, c| {
+            c.watch_dir = Some(PathBuf::from(v));
+            true
+        }),
+        ("script_dir", "script_dir", true, |v, c| {
+            c.script_dir = Some(PathBuf::from(v));
+            true
+        }),
+        ("url_base", "url_base", false, |v, c| {
+            c.url_base = v.to_string();
+            true
+        }),
+        ("port", "port", false, |v, c| {
+            v.parse::<u16>().map(|p| c.port = p).is_ok()
+        }),
+        ("direct_unpack", "direct_unpack", false, |v, c| {
+            c.direct_unpack = parse_ini_bool(v);
+            true
+        }),
+        (
+            "allow_incomplete_nzb",
+            "allow_incomplete_nzb",
+            false,
+            |v, c| {
+                c.allow_incomplete_nzb = parse_ini_bool(v);
+                true
+            },
+        ),
+        ("rss_rate", "rss_rate_mins", false, |v, c| {
+            v.parse::<u64>().map(|r| c.rss_rate_mins = r.max(1)).is_ok()
+        }),
+        ("bandwidth_max", "bandwidth_max_bps", true, |v, c| {
+            c.bandwidth_max_bps = parse_size_or_bps(v);
+            true
+        }),
+        ("bandwidth_perc", "speedlimit_percent", false, |v, c| {
+            let Ok(raw_pct) = v.parse::<u8>() else {
+                return false;
+            };
+            let pct = raw_pct.min(100);
+            c.speedlimit_percent = Some(pct);
+            if c.bandwidth_max_bps > 0 && pct > 0 {
+                c.bandwidth_limit_bps = ((c.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+            }
+            true
+        }),
+        (
+            "script_env_prefixes",
+            "script_env_prefixes",
+            true,
+            |v, c| {
+                let explicit: Vec<String> = v
+                    .split(',')
+                    .filter_map(normalize_script_env_prefix)
+                    .collect();
+                !explicit.is_empty() && {
+                    apply_legacy_script_env_prefixes(c, &explicit);
+                    true
+                }
+            },
+        ),
+    ] {
+        if let Some(v) = misc
+            .get(ini_key)
+            .filter(|s| !require_non_empty || !s.is_empty())
+        {
+            if setter(v, &mut cfg) {
+                report.imported_keys.push(report_key.into());
+            }
         }
-        report.imported_keys.push("speedlimit_percent".into());
     }
-    if let Some(v) = misc.get("script_env_prefixes").filter(|s| !s.is_empty()) {
-        let explicit: Vec<String> = v
-            .split(',')
-            .filter_map(normalize_script_env_prefix)
-            .collect();
-        if !explicit.is_empty() {
-            apply_legacy_script_env_prefixes(&mut cfg, &explicit);
-            report.imported_keys.push("script_env_prefixes".into());
+    for (ini_key, setter) in [
+        (
+            "api_key",
+            (|v: &str, c: &mut Config| c.api_key = v.to_string()) as fn(&str, &mut Config),
+        ),
+        ("nzb_key", |v, c| c.nzb_key = v.to_string()),
+        ("socks5_proxy_url", |v, c| {
+            c.proxy.socks5_url = Some(v.to_string())
+        }),
+    ] {
+        if let Some(v) = misc.get(ini_key).filter(|s| !s.is_empty()) {
+            setter(v, &mut cfg);
+            report.redacted_secrets_count += 1;
+            report.imported_keys.push(format!("{ini_key} (redacted)"));
         }
     }
     if let Some(v) = nscript
@@ -231,12 +254,21 @@ pub fn import_legacy_ini_with_context(
         report.imported_keys.push("nscript_parameters".into());
     }
 
+    let mut push_notification =
+        |name: &str, kind: NotificationChannelKind, events: Vec<NotifyEvent>| {
+            cfg.notifications.push(NotificationChannel {
+                name: name.into(),
+                enabled: true,
+                kind,
+                events,
+                categories: vec![],
+            });
+            report.imported_notifications.push(name.into());
+        };
+
     // Apply email notification settings from [misc]
-    if misc.get("email_endjob").map(|v| v != "0").unwrap_or(false)
-        || misc
-            .get("email_server")
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
+    if misc.get("email_endjob").is_some_and(|v| v != "0")
+        || misc.get("email_server").is_some_and(|s| !s.is_empty())
     {
         if let Some(srv) = misc.get("email_server").filter(|s| !s.is_empty()) {
             let (host, port) = srv
@@ -247,26 +279,18 @@ pub fn import_legacy_ini_with_context(
             if !pw.is_empty() {
                 report.redacted_secrets_count += 1;
             }
-            let to: Vec<String> = misc
+            let to = misc
                 .get("email_to")
-                .map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
+                .map(|s| split_comma_trimmed(s))
                 .unwrap_or_default();
-            let tls_mode = if port == 465 {
-                SmtpTlsMode::ImplicitTls
-            } else if port == 587 {
-                SmtpTlsMode::StartTls
-            } else {
-                SmtpTlsMode::Plain
+            let tls_mode = match port {
+                465 => SmtpTlsMode::ImplicitTls,
+                587 => SmtpTlsMode::StartTls,
+                _ => SmtpTlsMode::Plain,
             };
-            cfg.notifications.push(NotificationChannel {
-                name: "email".into(),
-                enabled: true,
-                kind: NotificationChannelKind::Smtp {
+            push_notification(
+                "email",
+                NotificationChannelKind::Smtp {
                     host,
                     port,
                     username: misc.get("email_account").cloned().unwrap_or_default(),
@@ -277,84 +301,42 @@ pub fn import_legacy_ini_with_context(
                     tls_mode,
                     custom_ca_pem: None,
                 },
-                events: vec![NotifyEvent::Complete, NotifyEvent::Failed],
-                categories: vec![],
-            });
-            report.imported_notifications.push("email".into());
+                vec![NotifyEvent::Complete, NotifyEvent::Failed],
+            );
         }
     }
 
-    // Apply [apprise]
-    if apprise
-        .get("apprise_enable")
-        .map(|v| parse_ini_bool(v))
-        .unwrap_or(false)
-    {
-        let urls: Vec<String> = apprise
+    // Apply [apprise], [nscript], [ncenter]
+    if ini_bool(&apprise, "apprise_enable", false) {
+        let urls = apprise
             .get("apprise_urls")
-            .map(|s| {
-                s.split(',')
-                    .map(|u| u.trim().to_string())
-                    .filter(|u| !u.is_empty())
-                    .collect()
-            })
+            .map(|s| split_comma_trimmed(s))
             .unwrap_or_default();
         if !urls.is_empty() {
             report.redacted_secrets_count += urls.len();
-            cfg.notifications.push(NotificationChannel {
-                name: "apprise".into(),
-                enabled: true,
-                kind: NotificationChannelKind::Apprise { urls },
-                events: vec![],
-                categories: vec![],
-            });
-            report.imported_notifications.push("apprise".into());
+            push_notification("apprise", NotificationChannelKind::Apprise { urls }, vec![]);
         }
     }
-
-    // Apply [nscript]
-    if nscript
-        .get("nscript_enable")
-        .map(|v| parse_ini_bool(v))
-        .unwrap_or(false)
-    {
+    if ini_bool(&nscript, "nscript_enable", false) {
         if let Some(sc) = nscript
             .get("nscript_script")
             .filter(|s| !s.is_empty() && *s != "None")
         {
-            cfg.notifications.push(NotificationChannel {
-                name: "nscript".into(),
-                enabled: true,
-                kind: NotificationChannelKind::Script {
+            push_notification(
+                "nscript",
+                NotificationChannelKind::Script {
                     script_name: sc.clone(),
                 },
-                events: vec![],
-                categories: vec![],
-            });
-            report.imported_notifications.push("nscript".into());
+                vec![],
+            );
         }
     }
-
-    // Apply [ncenter]
-    if ncenter
-        .get("ncenter_enable")
-        .map(|v| parse_ini_bool(v))
-        .unwrap_or(false)
-    {
-        cfg.notifications.push(NotificationChannel {
-            name: "desktop".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Desktop,
-            events: vec![],
-            categories: vec![],
-        });
-        report.imported_notifications.push("desktop".into());
+    if ini_bool(&ncenter, "ncenter_enable", false) {
+        push_notification("desktop", NotificationChannelKind::Desktop, vec![]);
     }
 
     // Apply [servers]
-    let mut server_names: Vec<String> = servers.keys().cloned().collect();
-    server_names.sort();
-    for sname in server_names {
+    for sname in sorted_keys(&servers) {
         let map = &servers[&sname];
         let mut sc = ServerConfig {
             name: sname.clone(),
@@ -363,18 +345,12 @@ pub fn import_legacy_ini_with_context(
                 .cloned()
                 .unwrap_or_else(|| sname.clone()),
             host: map.get("host").cloned().unwrap_or_default(),
-            port: map.get("port").and_then(|s| s.parse().ok()).unwrap_or(119),
+            port: ini_parsed(map, "port", 119),
             username: map.get("username").cloned().unwrap_or_default(),
             password: map.get("password").cloned().unwrap_or_default(),
-            connections: map
-                .get("connections")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(4),
-            timeout_secs: map
-                .get("timeout")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(60),
-            ssl: map.get("ssl").map(|v| parse_ini_bool(v)).unwrap_or(false),
+            connections: ini_parsed(map, "connections", 4),
+            timeout_secs: ini_parsed(map, "timeout", 60),
+            ssl: ini_bool(map, "ssl", false),
             ssl_verify: match map.get("ssl_verify").and_then(|s| s.parse::<u8>().ok()) {
                 Some(0) => TlsVerifyLevel::Disabled,
                 Some(1) => TlsVerifyLevel::Minimal,
@@ -382,27 +358,12 @@ pub fn import_legacy_ini_with_context(
                 _ => TlsVerifyLevel::Medium,
             },
             ssl_ciphers: map.get("ssl_ciphers").cloned().unwrap_or_default(),
-            retention_days: map
-                .get("retention")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            priority: map
-                .get("priority")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            enabled: map.get("enable").map(|v| parse_ini_bool(v)).unwrap_or(true),
-            required: map
-                .get("required")
-                .map(|v| parse_ini_bool(v))
-                .unwrap_or(false),
-            optional: map
-                .get("optional")
-                .map(|v| parse_ini_bool(v))
-                .unwrap_or(false),
-            send_group: map
-                .get("send_group")
-                .map(|v| parse_ini_bool(v))
-                .unwrap_or(false),
+            retention_days: ini_parsed(map, "retention", 0),
+            priority: ini_parsed(map, "priority", 0),
+            enabled: ini_bool(map, "enable", true),
+            required: ini_bool(map, "required", false),
+            optional: ini_bool(map, "optional", false),
+            send_group: ini_bool(map, "send_group", false),
             notes: map.get("notes").cloned().unwrap_or_default(),
             expire_date: map.get("expire_date").cloned().filter(|s| !s.is_empty()),
             ..ServerConfig::default()
@@ -423,38 +384,23 @@ pub fn import_legacy_ini_with_context(
     // Apply [categories]
     if !categories.is_empty() {
         cfg.categories.clear();
-        let mut cnames: Vec<String> = categories.keys().cloned().collect();
-        cnames.sort();
-        for cname in cnames {
+        for cname in sorted_keys(&categories) {
             let map = &categories[&cname];
-            let pp = map
-                .get("pp")
-                .and_then(|s| s.parse::<i32>().ok())
-                .and_then(PostProcessLevel::from_i32);
-            let priority = map
-                .get("priority")
-                .and_then(|s| s.parse::<i32>().ok())
-                .and_then(Priority::from_i32);
             let groups = map
                 .get("newzbin")
                 .or_else(|| map.get("groups"))
-                .map(|s| {
-                    s.split(',')
-                        .map(|g| g.trim().to_string())
-                        .filter(|g| !g.is_empty())
-                        .collect()
-                })
+                .map(|s| split_comma_trimmed(s))
                 .unwrap_or_default();
             cfg.categories.push(CategoryConfig {
                 name: cname.clone(),
-                order: map.get("order").and_then(|s| s.parse().ok()).unwrap_or(0),
-                pp,
+                order: ini_parsed(map, "order", 0),
+                pp: ini_i32_enum(map, "pp", PostProcessLevel::from_i32),
                 script: map
                     .get("script")
                     .cloned()
                     .filter(|s| !s.is_empty() && s != "None"),
                 dir: map.get("dir").cloned().unwrap_or_default(),
-                priority,
+                priority: ini_i32_enum(map, "priority", Priority::from_i32),
                 groups,
             });
             report.imported_categories.push(cname);
@@ -462,9 +408,7 @@ pub fn import_legacy_ini_with_context(
     }
 
     // Apply [rss]
-    let mut feed_names: Vec<String> = rss_feeds.keys().cloned().collect();
-    feed_names.sort();
-    for fname in feed_names {
+    for fname in sorted_keys(&rss_feeds) {
         let map = &rss_feeds[&fname];
         let uri = map.get("uri").cloned().unwrap_or_default();
         if uri.is_empty() {
@@ -473,41 +417,33 @@ pub fn import_legacy_ini_with_context(
                 .push(format!("RSS feed '{fname}' missing URI; skipped"));
             continue;
         }
-        let mut filters = Vec::new();
-        if let Some(flines) = rss_filters.get(&fname) {
-            for fl in flines {
-                if let Some(rule) = parse_legacy_rss_filter(fl) {
-                    filters.push(rule);
-                }
-            }
-        }
+        let filters = rss_filters
+            .get(&fname)
+            .map(|flines| {
+                flines
+                    .iter()
+                    .filter_map(|fl| parse_legacy_rss_filter(fl))
+                    .collect()
+            })
+            .unwrap_or_default();
         cfg.rss_feeds.push(RssFeedConfig {
             name: fname.clone(),
             uri,
             uris: Vec::new(),
-            enabled: map.get("enable").map(|v| parse_ini_bool(v)).unwrap_or(true),
+            enabled: ini_bool(map, "enable", true),
             category: map
                 .get("cat")
                 .cloned()
                 .filter(|s| !s.is_empty() && s != "*"),
-            pp: map
-                .get("pp")
-                .and_then(|s| s.parse::<i32>().ok())
-                .and_then(PostProcessLevel::from_i32),
+            pp: ini_i32_enum(map, "pp", PostProcessLevel::from_i32),
             script: map
                 .get("script")
                 .cloned()
                 .filter(|s| !s.is_empty() && s != "Default"),
-            priority: map
-                .get("priority")
-                .and_then(|s| s.parse::<i32>().ok())
-                .and_then(Priority::from_i32),
+            priority: ini_i32_enum(map, "priority", Priority::from_i32),
             filters,
-            is_cart: map.get("cart").map(|v| parse_ini_bool(v)).unwrap_or(false),
-            allow_duplicates: map
-                .get("allow_duplicates")
-                .map(|v| parse_ini_bool(v))
-                .unwrap_or(false),
+            is_cart: ini_bool(map, "cart", false),
+            allow_duplicates: ini_bool(map, "allow_duplicates", false),
         });
         report.imported_rss_feeds.push(fname);
     }
@@ -599,6 +535,34 @@ fn collect_prefixes_from_admin_dir(admin_dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+fn split_comma_trimmed(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub(super) fn is_admin_dir(path: &Path) -> bool {
+    path.is_dir()
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("__admin__"))
+}
+
+pub(super) fn find_admin_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_admin_dir(p))
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn derive_prefixes_from_legacy_download_dir(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if !dir.is_dir() {
@@ -615,27 +579,10 @@ fn derive_prefixes_from_legacy_download_dir(dir: &Path) -> Vec<String> {
     subdirs.sort();
 
     for sub in subdirs {
-        let name = sub
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.eq_ignore_ascii_case("__admin__") {
+        if is_admin_dir(&sub) {
             collect_prefixes_from_admin_dir(&sub, &mut out);
-            continue;
-        }
-        if let Ok(job_rd) = std::fs::read_dir(&sub) {
-            let mut admin_dirs: Vec<PathBuf> = job_rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("__admin__"))
-                            .unwrap_or(false)
-                })
-                .collect();
-            admin_dirs.sort();
-            for ad in admin_dirs {
+        } else {
+            for ad in find_admin_subdirs(&sub) {
                 collect_prefixes_from_admin_dir(&ad, &mut out);
             }
         }
@@ -731,40 +678,36 @@ fn parse_legacy_rss_filter(line: &str) -> Option<RssFilterRule> {
     if parts.len() < 5 {
         return None;
     }
+    let build_rule = |action: RssFilterAction,
+                      pattern: &str,
+                      script_tok: &str,
+                      prio_tok: Option<&str>| RssFilterRule {
+        action,
+        pattern: pattern.to_string(),
+        category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
+        pp: parts[1]
+            .parse::<i32>()
+            .ok()
+            .and_then(PostProcessLevel::from_i32),
+        script: (!script_tok.is_empty() && script_tok != "Default").then(|| script_tok.to_string()),
+        priority: prio_tok
+            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(Priority::from_i32),
+        enabled: parts.get(6).is_none_or(|s| parse_ini_bool(s)),
+    };
     // Layout A (compact): `cat, pp, script, action, pattern [, priority, enabled]`
     if let Some(action) = parse_rss_action_token(parts[3]) {
-        return Some(RssFilterRule {
+        return Some(build_rule(
             action,
-            pattern: parts[4].to_string(),
-            category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
-            pp: parts[1]
-                .parse::<i32>()
-                .ok()
-                .and_then(PostProcessLevel::from_i32),
-            script: (!parts[2].is_empty() && parts[2] != "Default").then(|| parts[2].to_string()),
-            priority: parts
-                .get(5)
-                .and_then(|s| s.parse::<i32>().ok())
-                .and_then(Priority::from_i32),
-            enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
-        });
+            parts[4],
+            parts[2],
+            parts.get(5).copied(),
+        ));
     }
     // Layout B (extended INI): `cat, pp, priority, script, action, pattern [, enabled, ...]`
     if parts.len() >= 6 {
         if let Some(action) = parse_rss_action_token(parts[4]) {
-            return Some(RssFilterRule {
-                action,
-                pattern: parts[5].to_string(),
-                category: (!parts[0].is_empty() && parts[0] != "*").then(|| parts[0].to_string()),
-                pp: parts[1]
-                    .parse::<i32>()
-                    .ok()
-                    .and_then(PostProcessLevel::from_i32),
-                priority: parts[2].parse::<i32>().ok().and_then(Priority::from_i32),
-                script: (!parts[3].is_empty() && parts[3] != "Default")
-                    .then(|| parts[3].to_string()),
-                enabled: parts.get(6).map(|s| parse_ini_bool(s)).unwrap_or(true),
-            });
+            return Some(build_rule(action, parts[5], parts[3], Some(parts[2])));
         }
     }
     None
@@ -909,56 +852,66 @@ fn parse_legacy_schedule(idx: usize, line: &str, bandwidth_max_bps: u64) -> Opti
         return None;
     }
 
-    // Format A (5+ tokens): `<enabled> <minute> <hour> <days> <action> [arg...]`
-    // e.g. `1 33 3 1234567 pause` or `0 15 22 12345 speedlimit 2M`
-    if parts.len() >= 5 && (parts[0] == "0" || parts[0] == "1") {
-        let arg = if parts.len() > 5 {
-            parts[5..].join(" ")
+    let parse_tail = |enabled: bool, tail: &[&str]| -> Option<ScheduleItem> {
+        let minute: u8 = tail[0].parse().ok()?;
+        let hour: u8 = tail[1].parse().ok()?;
+        if minute > 59 || hour > 23 {
+            return None;
+        }
+        let days = parse_schedule_days(tail[2])?;
+        let arg = if tail.len() > 4 {
+            tail[4..].join(" ")
         } else {
             String::new()
         };
-        if let Some(action) = parse_legacy_schedule_action(parts[4], &arg, bandwidth_max_bps) {
-            if let (Ok(minute), Ok(hour)) = (parts[1].parse::<u8>(), parts[2].parse::<u8>()) {
-                if minute <= 59 && hour <= 23 {
-                    if let Some(days) = parse_schedule_days(parts[3]) {
-                        return Some(ScheduleItem {
-                            id: format!("migrated_{idx}"),
-                            enabled: parts[0] != "0",
-                            days,
-                            hour,
-                            minute,
-                            priority: idx as i32,
-                            action,
-                        });
-                    }
-                }
-            }
+        let action = parse_legacy_schedule_action(tail[3], &arg, bandwidth_max_bps)?;
+        Some(ScheduleItem {
+            id: format!("migrated_{idx}"),
+            enabled,
+            days,
+            hour,
+            minute,
+            priority: idx as i32,
+            action,
+        })
+    };
+
+    // Format A (5+ tokens): `<enabled> <minute> <hour> <days> <action> [arg...]`
+    if parts.len() >= 5 && (parts[0] == "0" || parts[0] == "1") {
+        if let Some(item) = parse_tail(parts[0] != "0", &parts[1..]) {
+            return Some(item);
         }
     }
-
     // Format B (4+ tokens): `<minute> <hour> <days> <action> [arg...]`
-    // e.g. `0 23 * speedlimit 500K` or `30 8 12345 pause`
-    let minute: u8 = parts[0].parse().ok()?;
-    let hour: u8 = parts[1].parse().ok()?;
-    if minute > 59 || hour > 23 {
-        return None;
-    }
-    let days = parse_schedule_days(parts[2])?;
-    let arg = if parts.len() > 4 {
-        parts[4..].join(" ")
-    } else {
-        String::new()
-    };
-    let action = parse_legacy_schedule_action(parts[3], &arg, bandwidth_max_bps)?;
-    Some(ScheduleItem {
-        id: format!("migrated_{idx}"),
-        enabled: true,
-        days,
-        hour,
-        minute,
-        priority: idx as i32,
-        action,
-    })
+    parse_tail(true, &parts)
+}
+
+fn sorted_keys<V>(map: &std::collections::HashMap<String, V>) -> Vec<String> {
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+fn ini_bool(map: &std::collections::HashMap<String, String>, key: &str, default: bool) -> bool {
+    map.get(key).map_or(default, |v| parse_ini_bool(v))
+}
+
+fn ini_parsed<T: std::str::FromStr>(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+    default: T,
+) -> T {
+    map.get(key).and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+fn ini_i32_enum<T>(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+    from_i32: fn(i32) -> Option<T>,
+) -> Option<T> {
+    map.get(key)
+        .and_then(|s| s.parse::<i32>().ok())
+        .and_then(from_i32)
 }
 
 fn parse_ini_bool(s: &str) -> bool {

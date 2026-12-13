@@ -11,19 +11,19 @@ use super::gf16::{
 };
 use super::md5_lanes;
 use super::packets::{
-    Par2RecoverySliceData, Par2Set, Par2SliceChecksum, PAR2_MAGIC, TYPE_CREATOR, TYPE_FILEDESC,
-    TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
+    Par2FileDesc, Par2RecoverySliceData, Par2Set, Par2SliceChecksum, PAR2_MAGIC, TYPE_CREATOR,
+    TYPE_FILEDESC, TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
 };
 use super::streaming::{
     advise_sequential_file, atomic_rename_file, compute_slice_checksum, par2_temp_path_for_target,
-    safe_par2_target_path, RepairMd5, TempFileGuard,
+    safe_par2_target_path, verify_path_md5_streaming_inner, RepairMd5, TempFileGuard,
 };
 use super::verify::{
     verify_file_md5_streaming, Par2FileVerifyStatus, Par2RepairReport, Par2VerifyReport,
 };
 use crate::error::{NzbError, Result};
 use md5::{Digest, Md5};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -102,24 +102,234 @@ fn verify_prefix_md5_streaming(
     prefix_len: u64,
     expected_md5: &[u8; 16],
 ) -> Result<(bool, u64)> {
-    let mut file = File::open(path)?;
-    advise_sequential_read(&file);
-    if file.metadata()?.len() < prefix_len {
-        return Ok((false, 0));
+    verify_path_md5_streaming_inner(path, prefix_len, expected_md5, false)
+}
+
+struct GlobalSlice {
+    file_id: [u8; 16],
+    filename: String,
+    file_len: u64,
+    local_idx: usize,
+    valid: bool,
+    source_path: PathBuf,
+    source_offset: u64,
+}
+
+fn create_staging_temp_file(
+    target_path: &Path,
+    work_dir: &Path,
+    temp_guard: &mut TempFileGuard,
+    write_dur: Option<&mut Duration>,
+) -> Result<(PathBuf, File)> {
+    let tmp_path = par2_temp_path_for_target(target_path, work_dir);
+    if let Some(parent) = tmp_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    let mut hasher = Md5::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut left = prefix_len;
-    let mut read_bytes = 0u64;
-    while left > 0 {
-        let want = (left as usize).min(buf.len());
-        file.read_exact(&mut buf[..want])?;
-        hasher.update(&buf[..want]);
-        left -= want as u64;
-        read_bytes += want as u64;
+    temp_guard.track(tmp_path.clone());
+    let t_open = Instant::now();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp_path)?;
+    if let Some(dur) = write_dur {
+        *dur += t_open.elapsed();
     }
-    let actual: [u8; 16] = hasher.finalize().into();
-    Ok((actual == *expected_md5, read_bytes))
+    Ok((tmp_path, file))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_valid_file_slices(
+    fid: &[u8; 16],
+    slice_size: u64,
+    global_slices: &[GlobalSlice],
+    open_ro_files: &mut HashMap<PathBuf, (File, u64)>,
+    dst_file: &mut File,
+    mut dst_pos: Option<u64>,
+    copy_buf: &mut [u8],
+    mut full_md5: Option<&mut Md5>,
+    read_dur: &mut Duration,
+    write_dur: &mut Duration,
+    disk_read_bytes: &mut u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    for gs in global_slices
+        .iter()
+        .filter(|g| g.file_id == *fid && g.valid)
+    {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NzbError::Cancelled);
+        }
+        let canonical_off = (gs.local_idx as u64) * slice_size;
+        let want_len = gs.file_len.saturating_sub(canonical_off).min(slice_size) as usize;
+        let t_r_open = Instant::now();
+        let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
+            Some(entry) => entry,
+            None => {
+                let f = File::open(&gs.source_path)?;
+                advise_sequential_read(&f);
+                open_ro_files.insert(gs.source_path.clone(), (f, 0));
+                open_ro_files.get_mut(&gs.source_path).unwrap()
+            }
+        };
+        if *src_pos != gs.source_offset {
+            if let Err(e) = src_file.seek(SeekFrom::Start(gs.source_offset)) {
+                *src_pos = u64::MAX;
+                return Err(e.into());
+            }
+            *src_pos = gs.source_offset;
+        }
+        *read_dur += t_r_open.elapsed();
+        if dst_pos != Some(canonical_off) {
+            let t_w_seek = Instant::now();
+            dst_file.seek(SeekFrom::Start(canonical_off))?;
+            *write_dur += t_w_seek.elapsed();
+            dst_pos = Some(canonical_off);
+        }
+        let mut rem = want_len;
+        while rem > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            let chunk = rem.min(copy_buf.len());
+            let t_r = Instant::now();
+            if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
+                *src_pos = u64::MAX;
+                return Err(e.into());
+            }
+            *src_pos = src_pos.saturating_add(chunk as u64);
+            *read_dur += t_r.elapsed();
+            let t_w = Instant::now();
+            dst_file.write_all(&copy_buf[..chunk])?;
+            *write_dur += t_w.elapsed();
+            if let Some(pos) = dst_pos.as_mut() {
+                *pos = pos.saturating_add(chunk as u64);
+            }
+            if let Some(hasher) = full_md5.as_deref_mut() {
+                hasher.update(&copy_buf[..chunk]);
+            }
+            *disk_read_bytes += chunk as u64;
+            rem -= chunk;
+        }
+    }
+    Ok(())
+}
+
+/// Truncate an oversized intact canonical file on disk (either `in_place` via `set_len` or by
+/// staging a truncated copy into its sibling temp file and marking it in `reconstruct_files`).
+#[allow(clippy::too_many_arguments)]
+fn maybe_truncate_oversized_canonical_file(
+    work_dir: &Path,
+    desc: &Par2FileDesc,
+    in_place: bool,
+    temp_guard: &mut TempFileGuard,
+    reconstruct_files: &mut HashSet<String>,
+    repaired_files_set: &mut BTreeSet<String>,
+    copy_buf: &mut [u8],
+    disk_read_bytes: &mut u64,
+    sync_dur: &mut Duration,
+) -> Result<()> {
+    let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+    if !std::fs::metadata(&target_path).is_ok_and(|meta| meta.is_file() && meta.len() > desc.length)
+    {
+        return Ok(());
+    }
+    let (ok, read_b) = verify_prefix_md5_streaming(&target_path, desc.length, &desc.hash_full)?;
+    *disk_read_bytes += read_b;
+    if !ok {
+        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
+    }
+    let t_sync = Instant::now();
+    if in_place {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target_path)?;
+        f.set_len(desc.length)?;
+        f.sync_data()?;
+    } else {
+        let (_, mut dst) = create_staging_temp_file(&target_path, work_dir, temp_guard, None)?;
+        let mut src = File::open(&target_path)?;
+        advise_sequential_read(&src);
+        let mut left = desc.length;
+        while left > 0 {
+            let chunk = (left as usize).min(copy_buf.len());
+            src.read_exact(&mut copy_buf[..chunk])?;
+            dst.write_all(&copy_buf[..chunk])?;
+            *disk_read_bytes += chunk as u64;
+            left -= chunk as u64;
+        }
+        dst.set_len(desc.length)?;
+        dst.sync_data()?;
+        reconstruct_files.insert(desc.filename.clone());
+    }
+    *sync_dur += t_sync.elapsed();
+    repaired_files_set.insert(desc.filename.clone());
+    Ok(())
+}
+
+type FinalizedRepairOutcome = (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>, bool);
+
+/// Atomically move verified staging temp files and zero-copy renamed files onto their canonical
+/// target paths, then remove consumed extra/obfuscated source files.
+#[allow(clippy::too_many_arguments)]
+fn finalize_repaired_targets_and_cleanup(
+    set: &Par2Set,
+    work_dir: &Path,
+    canonical_paths: &HashSet<PathBuf>,
+    reconstruct_files: &HashSet<String>,
+    zero_copy_renames: &HashMap<String, (PathBuf, PathBuf)>,
+    consumed_extra_sources: &mut BTreeSet<PathBuf>,
+    repaired_files_set: &mut BTreeSet<String>,
+    temp_guard: &mut TempFileGuard,
+) -> Result<FinalizedRepairOutcome> {
+    temp_guard.defuse();
+    let mut protected_targets: Vec<PathBuf> = canonical_paths.iter().cloned().collect();
+    let mut applied_zero_copy_renames: Vec<(PathBuf, PathBuf)> =
+        Vec::with_capacity(zero_copy_renames.len());
+    let mut overwrote_distinct_target = false;
+
+    for fid in &set.recovery_file_ids {
+        let Some(desc) = set.files.get(fid) else {
+            continue;
+        };
+        if reconstruct_files.contains(&desc.filename) {
+            let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
+            let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
+            atomic_rename_file(&tmp_path, &target_path, work_dir)?;
+            protected_targets.push(target_path);
+            repaired_files_set.insert(desc.filename.clone());
+        } else if let Some((src_path, target_path)) = zero_copy_renames.get(&desc.filename) {
+            if std::fs::symlink_metadata(target_path).is_ok()
+                && !paths_refer_to_same_file_or_eq(src_path, target_path)
+            {
+                overwrote_distinct_target = true;
+            }
+            atomic_rename_file(src_path, target_path, work_dir)?;
+            consumed_extra_sources.remove(src_path);
+            protected_targets.push(target_path.clone());
+            applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
+            repaired_files_set.insert(desc.filename.clone());
+        }
+    }
+
+    let mut removed_extra_sources = Vec::new();
+    for extra in consumed_extra_sources.iter() {
+        if !protected_targets
+            .iter()
+            .any(|target| paths_refer_to_same_file_or_eq(extra, target))
+            && std::fs::remove_file(extra).is_ok()
+        {
+            removed_extra_sources.push(extra.clone());
+        }
+    }
+
+    Ok((
+        applied_zero_copy_renames,
+        removed_extra_sources,
+        overwrote_distinct_target,
+    ))
 }
 
 /// Repair damaged or missing slices in a PAR2 set with L1-tiled split-planar SIMD GF(2^16)
@@ -181,15 +391,6 @@ pub fn repair_par2_set_cancellable(
     };
     let mem_budget = (max_memory_mb.max(1)) * 1024 * 1024;
 
-    struct GlobalSlice {
-        file_id: [u8; 16],
-        filename: String,
-        file_len: u64,
-        local_idx: usize,
-        valid: bool,
-        source_path: PathBuf,
-        source_offset: u64,
-    }
     let mut global_slices = Vec::new();
     let status_map: HashMap<&str, &Par2FileVerifyStatus> = verify
         .files
@@ -197,9 +398,8 @@ pub fn repair_par2_set_cancellable(
         .map(|f| (f.filename.as_str(), f))
         .collect();
 
-    let mut reconstruct_files: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut consumed_extra_sources: std::collections::BTreeSet<PathBuf> =
-        std::collections::BTreeSet::new();
+    let mut reconstruct_files: HashSet<String> = HashSet::new();
+    let mut consumed_extra_sources: BTreeSet<PathBuf> = BTreeSet::new();
 
     for st in &verify.files {
         if st.ignored {
@@ -354,12 +554,13 @@ pub fn repair_par2_set_cancellable(
     if m == 0 {
         let mut temp_guard = TempFileGuard::new();
         let mut open_ro_files: HashMap<PathBuf, (File, u64)> = HashMap::new();
-        let mut pending_renames: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        let mut repaired_files_set = BTreeSet::new();
         let mut copy_buf = vec![0u8; 256 * 1024];
         let mut disk_read_bytes = 0u64;
         let mut read_dur = Duration::ZERO;
         let mut write_dur = Duration::ZERO;
         let mut sync_dur = Duration::ZERO;
+        let had_byte_copy = !reconstruct_files.is_empty();
 
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
@@ -372,78 +573,27 @@ pub fn repair_par2_set_cancellable(
                 return Err(NzbError::Cancelled);
             }
             let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
-            let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
-            if let Some(parent) = tmp_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            temp_guard.track(tmp_path.clone());
-
-            let t_w_open = Instant::now();
-            let mut tmp_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&tmp_path)?;
-            let mut tmp_pos = 0u64;
-            write_dur += t_w_open.elapsed();
+            let (_, mut tmp_file) = create_staging_temp_file(
+                &target_path,
+                work_dir,
+                &mut temp_guard,
+                Some(&mut write_dur),
+            )?;
             let mut full_md5 = Md5::new();
-
-            for gs in global_slices.iter().filter(|g| g.file_id == *fid) {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(NzbError::Cancelled);
-                }
-                let canonical_off = (gs.local_idx as u64) * set.slice_size;
-                let want_len = gs
-                    .file_len
-                    .saturating_sub(canonical_off)
-                    .min(set.slice_size) as usize;
-                let t_r_open = Instant::now();
-                let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
-                    Some(entry) => entry,
-                    None => {
-                        let f = File::open(&gs.source_path)?;
-                        advise_sequential_read(&f);
-                        open_ro_files.insert(gs.source_path.clone(), (f, 0));
-                        open_ro_files.get_mut(&gs.source_path).unwrap()
-                    }
-                };
-                if *src_pos != gs.source_offset {
-                    if let Err(e) = src_file.seek(SeekFrom::Start(gs.source_offset)) {
-                        *src_pos = u64::MAX;
-                        return Err(e.into());
-                    }
-                    *src_pos = gs.source_offset;
-                }
-                read_dur += t_r_open.elapsed();
-                if tmp_pos != canonical_off {
-                    let t_w_seek = Instant::now();
-                    tmp_file.seek(SeekFrom::Start(canonical_off))?;
-                    tmp_pos = canonical_off;
-                    write_dur += t_w_seek.elapsed();
-                }
-                let mut rem = want_len;
-                while rem > 0 {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(NzbError::Cancelled);
-                    }
-                    let chunk = rem.min(copy_buf.len());
-                    let t_r = Instant::now();
-                    if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
-                        *src_pos = u64::MAX;
-                        return Err(e.into());
-                    }
-                    *src_pos = src_pos.saturating_add(chunk as u64);
-                    read_dur += t_r.elapsed();
-                    let t_w = Instant::now();
-                    tmp_file.write_all(&copy_buf[..chunk])?;
-                    tmp_pos = tmp_pos.saturating_add(chunk as u64);
-                    write_dur += t_w.elapsed();
-                    full_md5.update(&copy_buf[..chunk]);
-                    disk_read_bytes += chunk as u64;
-                    rem -= chunk;
-                }
-            }
+            copy_valid_file_slices(
+                fid,
+                set.slice_size,
+                &global_slices,
+                &mut open_ro_files,
+                &mut tmp_file,
+                Some(0),
+                &mut copy_buf,
+                Some(&mut full_md5),
+                &mut read_dur,
+                &mut write_dur,
+                &mut disk_read_bytes,
+                cancel,
+            )?;
 
             let t_sync = Instant::now();
             tmp_file.set_len(desc.length)?;
@@ -455,106 +605,52 @@ pub fn repair_par2_set_cancellable(
             if actual_full != desc.hash_full {
                 return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
             }
-            pending_renames.push((tmp_path, target_path, desc.filename.clone()));
+            repaired_files_set.insert(desc.filename.clone());
         }
 
         drop(open_ro_files);
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(NzbError::Cancelled);
         }
-        temp_guard.defuse();
-        let had_byte_copy = !pending_renames.is_empty();
-        let mut protected_targets: Vec<PathBuf> = canonical_paths.iter().cloned().collect();
-        let mut repaired_files =
-            Vec::with_capacity(pending_renames.len() + zero_copy_renames.len());
-        let mut applied_zero_copy_renames: Vec<(PathBuf, PathBuf)> =
-            Vec::with_capacity(zero_copy_renames.len());
-        let mut overwrote_distinct_target = false;
-        for (tmp_path, target_path, filename) in pending_renames {
-            atomic_rename_file(&tmp_path, &target_path, work_dir)?;
-            protected_targets.push(target_path);
-            repaired_files.push(filename);
-        }
+
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
                 continue;
             };
-            if let Some((src_path, target_path)) = zero_copy_renames.get(&desc.filename) {
-                if std::fs::symlink_metadata(target_path).is_ok()
-                    && !paths_refer_to_same_file_or_eq(src_path, target_path)
-                {
-                    overwrote_distinct_target = true;
-                }
-                atomic_rename_file(src_path, target_path, work_dir)?;
-                consumed_extra_sources.remove(src_path);
-                protected_targets.push(target_path.clone());
-                applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
-                repaired_files.push(desc.filename.clone());
-            } else if !reconstruct_files.contains(&desc.filename)
+            if !reconstruct_files.contains(&desc.filename)
+                && !zero_copy_renames.contains_key(&desc.filename)
                 && !status_map
                     .get(desc.filename.as_str())
                     .is_some_and(|st| st.ignored || st.unsafe_path)
             {
-                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
-                if std::fs::metadata(&target_path)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() > desc.length)
-                {
-                    let (ok, read_b) =
-                        verify_prefix_md5_streaming(&target_path, desc.length, &desc.hash_full)?;
-                    disk_read_bytes += read_b;
-                    if !ok {
-                        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
-                    }
-                    let t_sync = Instant::now();
-                    if in_place {
-                        let f = OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&target_path)?;
-                        f.set_len(desc.length)?;
-                        f.sync_data()?;
-                    } else {
-                        let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
-                        let mut src = File::open(&target_path)?;
-                        advise_sequential_read(&src);
-                        let mut dst = OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .write(true)
-                            .open(&tmp_path)?;
-                        let mut left = desc.length;
-                        while left > 0 {
-                            let chunk = (left as usize).min(copy_buf.len());
-                            src.read_exact(&mut copy_buf[..chunk])?;
-                            dst.write_all(&copy_buf[..chunk])?;
-                            disk_read_bytes += chunk as u64;
-                            left -= chunk as u64;
-                        }
-                        dst.set_len(desc.length)?;
-                        dst.sync_data()?;
-                        drop(dst);
-                        atomic_rename_file(&tmp_path, &target_path, work_dir)?;
-                    }
-                    sync_dur += t_sync.elapsed();
-                    protected_targets.push(target_path);
-                    repaired_files.push(desc.filename.clone());
-                }
+                maybe_truncate_oversized_canonical_file(
+                    work_dir,
+                    desc,
+                    in_place,
+                    &mut temp_guard,
+                    &mut reconstruct_files,
+                    &mut repaired_files_set,
+                    &mut copy_buf,
+                    &mut disk_read_bytes,
+                    &mut sync_dur,
+                )?;
             }
         }
-        repaired_files.sort();
-        let mut removed_extra_sources = Vec::new();
-        for extra in &consumed_extra_sources {
-            if !protected_targets
-                .iter()
-                .any(|target| paths_refer_to_same_file_or_eq(extra, target))
-                && std::fs::remove_file(extra).is_ok()
-            {
-                removed_extra_sources.push(extra.clone());
-            }
-        }
-        let deleted_extra_sources = !removed_extra_sources.is_empty();
+
+        let (applied_zero_copy_renames, removed_extra_sources, overwrote_distinct_target) =
+            finalize_repaired_targets_and_cleanup(
+                set,
+                work_dir,
+                &canonical_paths,
+                &reconstruct_files,
+                &zero_copy_renames,
+                &mut consumed_extra_sources,
+                &mut repaired_files_set,
+                &mut temp_guard,
+            )?;
+        let repaired_files: Vec<String> = repaired_files_set.into_iter().collect();
         let all_zero_copy_renames = !had_byte_copy
-            && !deleted_extra_sources
+            && removed_extra_sources.is_empty()
             && !overwrote_distinct_target
             && disk_read_bytes == 0
             && applied_zero_copy_renames.len() == repaired_files.len();
@@ -1237,17 +1333,7 @@ pub fn repair_par2_set_cancellable(
                 None => {
                     let fpath = safe_par2_target_path(work_dir, &gs.filename)?;
                     let f = if reconstruct_files.contains(&gs.filename) {
-                        let tmp_path = par2_temp_path_for_target(&fpath, work_dir);
-                        if let Some(parent) = tmp_path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        temp_guard.track(tmp_path.clone());
-                        OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .read(true)
-                            .write(true)
-                            .open(&tmp_path)?
+                        create_staging_temp_file(&fpath, work_dir, &mut temp_guard, None)?.1
                     } else {
                         if let Some(parent) = fpath.parent() {
                             std::fs::create_dir_all(parent)?;
@@ -1296,8 +1382,8 @@ pub fn repair_par2_set_cancellable(
 
     // For files requiring atomic reconstruction (renamed, missing, or byte-shifted), copy all
     // their valid slices from `(source_path, source_offset)` into the sibling staging temp file.
+    let mut copy_buf = vec![0u8; 256 * 1024];
     if !reconstruct_files.is_empty() {
-        let mut copy_buf = vec![0u8; 256 * 1024];
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
                 continue;
@@ -1312,76 +1398,30 @@ pub fn repair_par2_set_cancellable(
                 Some(f) => f,
                 None => {
                     let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
-                    let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
-                    if let Some(parent) = tmp_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    temp_guard.track(tmp_path.clone());
-                    let t_w_open = Instant::now();
-                    let f = OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .read(true)
-                        .write(true)
-                        .open(&tmp_path)?;
-                    write_dur += t_w_open.elapsed();
+                    let (_, f) = create_staging_temp_file(
+                        &target_path,
+                        work_dir,
+                        &mut temp_guard,
+                        Some(&mut write_dur),
+                    )?;
                     rw_files.insert(desc.filename.clone(), f);
                     rw_files.get_mut(&desc.filename).unwrap()
                 }
             };
-            for gs in global_slices
-                .iter()
-                .filter(|g| g.file_id == *fid && g.valid)
-            {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(NzbError::Cancelled);
-                }
-                let canonical_off = (gs.local_idx as u64) * set.slice_size;
-                let want_len = gs
-                    .file_len
-                    .saturating_sub(canonical_off)
-                    .min(set.slice_size) as usize;
-                let t_r_open = Instant::now();
-                let (src_file, src_pos) = match open_ro_files.get_mut(&gs.source_path) {
-                    Some(entry) => entry,
-                    None => {
-                        let f = File::open(&gs.source_path)?;
-                        advise_sequential_read(&f);
-                        open_ro_files.insert(gs.source_path.clone(), (f, 0));
-                        open_ro_files.get_mut(&gs.source_path).unwrap()
-                    }
-                };
-                if *src_pos != gs.source_offset {
-                    if let Err(e) = src_file.seek(SeekFrom::Start(gs.source_offset)) {
-                        *src_pos = u64::MAX;
-                        return Err(e.into());
-                    }
-                    *src_pos = gs.source_offset;
-                }
-                read_dur += t_r_open.elapsed();
-                let t_w_seek = Instant::now();
-                dst_file.seek(SeekFrom::Start(canonical_off))?;
-                write_dur += t_w_seek.elapsed();
-                let mut rem = want_len;
-                while rem > 0 {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(NzbError::Cancelled);
-                    }
-                    let chunk = rem.min(copy_buf.len());
-                    let t_r = Instant::now();
-                    if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
-                        *src_pos = u64::MAX;
-                        return Err(e.into());
-                    }
-                    *src_pos = src_pos.saturating_add(chunk as u64);
-                    read_dur += t_r.elapsed();
-                    let t_w = Instant::now();
-                    dst_file.write_all(&copy_buf[..chunk])?;
-                    write_dur += t_w.elapsed();
-                    disk_read_bytes += chunk as u64;
-                    rem -= chunk;
-                }
-            }
+            copy_valid_file_slices(
+                fid,
+                set.slice_size,
+                &global_slices,
+                &mut open_ro_files,
+                dst_file,
+                None,
+                &mut copy_buf,
+                None,
+                &mut read_dur,
+                &mut write_dur,
+                &mut disk_read_bytes,
+                cancel,
+            )?;
             repaired_files_set.insert(desc.filename.clone());
         }
     }
@@ -1389,68 +1429,33 @@ pub fn repair_par2_set_cancellable(
 
     // Ensure exact target lengths & flush (including truncating any oversized intact canonical
     // files that were not already part of `rw_files`, `reconstruct_files`, or `zero_copy_renames`).
-    let t_sync = Instant::now();
     for fid in &set.recovery_file_ids {
         if let Some(desc) = set.files.get(fid) {
             if let Some(f) = rw_files.get_mut(&desc.filename) {
+                let t_sync = Instant::now();
                 f.set_len(desc.length)?;
                 f.sync_data()?;
+                sync_dur += t_sync.elapsed();
             } else if !reconstruct_files.contains(&desc.filename)
                 && !zero_copy_renames.contains_key(&desc.filename)
                 && !status_map
                     .get(desc.filename.as_str())
                     .is_some_and(|st| st.ignored || st.unsafe_path)
             {
-                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
-                if std::fs::metadata(&target_path)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() > desc.length)
-                {
-                    let (ok, read_b) =
-                        verify_prefix_md5_streaming(&target_path, desc.length, &desc.hash_full)?;
-                    disk_read_bytes += read_b;
-                    if !ok {
-                        return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
-                    }
-                    if in_place {
-                        let f = OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&target_path)?;
-                        f.set_len(desc.length)?;
-                        f.sync_data()?;
-                        repaired_files_set.insert(desc.filename.clone());
-                    } else {
-                        let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
-                        if let Some(parent) = tmp_path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        temp_guard.track(tmp_path.clone());
-                        let mut src = File::open(&target_path)?;
-                        advise_sequential_read(&src);
-                        let mut dst = OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .write(true)
-                            .open(&tmp_path)?;
-                        let mut copy_buf = vec![0u8; 256 * 1024];
-                        let mut left = desc.length;
-                        while left > 0 {
-                            let chunk = (left as usize).min(copy_buf.len());
-                            src.read_exact(&mut copy_buf[..chunk])?;
-                            dst.write_all(&copy_buf[..chunk])?;
-                            disk_read_bytes += chunk as u64;
-                            left -= chunk as u64;
-                        }
-                        dst.set_len(desc.length)?;
-                        dst.sync_data()?;
-                        reconstruct_files.insert(desc.filename.clone());
-                        repaired_files_set.insert(desc.filename.clone());
-                    }
-                }
+                maybe_truncate_oversized_canonical_file(
+                    work_dir,
+                    desc,
+                    in_place,
+                    &mut temp_guard,
+                    &mut reconstruct_files,
+                    &mut repaired_files_set,
+                    &mut copy_buf,
+                    &mut disk_read_bytes,
+                    &mut sync_dur,
+                )?;
             }
         }
     }
-    sync_dur += t_sync.elapsed();
     drop(rw_files);
 
     // Post-repair verification:
@@ -1524,41 +1529,17 @@ pub fn repair_par2_set_cancellable(
         return Err(NzbError::Par2("Post-repair MD5 verification failed".into()));
     }
 
-    // Atomically move verified staging temp files and zero-copy renamed files onto their
-    // canonical target paths.
-    temp_guard.defuse();
-    let mut protected_targets: Vec<PathBuf> = canonical_paths.iter().cloned().collect();
-    let mut applied_zero_copy_renames: Vec<(PathBuf, PathBuf)> =
-        Vec::with_capacity(zero_copy_renames.len());
-    for fid in &set.recovery_file_ids {
-        if let Some(desc) = set.files.get(fid) {
-            if reconstruct_files.contains(&desc.filename) {
-                let target_path = safe_par2_target_path(work_dir, &desc.filename)?;
-                let tmp_path = par2_temp_path_for_target(&target_path, work_dir);
-                atomic_rename_file(&tmp_path, &target_path, work_dir)?;
-                protected_targets.push(target_path);
-            } else if let Some((src_path, target_path)) = zero_copy_renames.get(&desc.filename) {
-                atomic_rename_file(src_path, target_path, work_dir)?;
-                consumed_extra_sources.remove(src_path);
-                protected_targets.push(target_path.clone());
-                applied_zero_copy_renames.push((src_path.clone(), target_path.clone()));
-                repaired_files_set.insert(desc.filename.clone());
-            }
-        }
-    }
-
-    // Only after all target files are successfully written & verified, remove consumed extra files
-    // (never deleting any path that equals or aliases a protected target file).
-    let mut removed_extra_sources = Vec::new();
-    for extra in &consumed_extra_sources {
-        if !protected_targets
-            .iter()
-            .any(|target| paths_refer_to_same_file_or_eq(extra, target))
-            && std::fs::remove_file(extra).is_ok()
-        {
-            removed_extra_sources.push(extra.clone());
-        }
-    }
+    let (applied_zero_copy_renames, removed_extra_sources, _) =
+        finalize_repaired_targets_and_cleanup(
+            set,
+            work_dir,
+            &canonical_paths,
+            &reconstruct_files,
+            &zero_copy_renames,
+            &mut consumed_extra_sources,
+            &mut repaired_files_set,
+            &mut temp_guard,
+        )?;
 
     Ok(Par2RepairReport {
         set_id: set.set_id_hex(),

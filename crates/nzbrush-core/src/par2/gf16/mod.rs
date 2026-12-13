@@ -149,74 +149,133 @@ pub(super) fn build_nibble_table(coeff: u16) -> Gf16NibbleTable {
     Gf16NibbleTable::new(lo, hi)
 }
 
+macro_rules! min_len {
+    ($first:expr $(, $rest:expr)+ $(,)?) => {
+        $first $(.min($rest.len()))+
+    };
+}
+
+/// Multi-architecture SIMD dispatch + scalar tail loop for planar/byte-plane GF(2^16) kernels.
+macro_rules! dispatch_planar_simd {
+    (
+        words = $words:ident,
+        neon = $neon_expr:expr,
+        x86 = $x86_block:block,
+        scalar($i:ident) = $scalar_body:block
+    ) => {{
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let mut $i = if $words >= 16 && crate::simd::neon() {
+            // SAFETY: NEON support verified via the shared SIMD dispatch; slice lengths bounded by `words`.
+            unsafe { $neon_expr }
+        } else {
+            0
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut $i = $x86_block;
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            target_arch = "x86_64"
+        )))]
+        let mut $i = 0usize;
+        while $i < $words {
+            $scalar_body
+            $i += 1;
+        }
+    }};
+    (
+        words = $words:ident,
+        gfni512 = $gfni512_expr:expr,
+        gfni256($done:ident) = $gfni256_expr:expr,
+        scalar($i:ident) = $scalar_body:block
+    ) => {{
+        #[cfg(target_arch = "x86_64")]
+        let mut $i = {
+            let caps = crate::simd::caps();
+            let mut $done = 0usize;
+            if $words >= 64 && caps.avx512() && caps.gfni() {
+                // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
+                $done = unsafe { $gfni512_expr };
+            }
+            if $words - $done >= 32 && caps.gfni() {
+                // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
+                $done += unsafe { $gfni256_expr };
+            }
+            $done
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut $i = 0usize;
+        while $i < $words {
+            $scalar_body
+            $i += 1;
+        }
+    }};
+}
+
+#[inline(always)]
+fn gf_xor_nibble_word(
+    dst_lo: &mut u8,
+    dst_hi: &mut u8,
+    tbl: &Gf16NibbleTable,
+    (a, b, c, d): (usize, usize, usize, usize),
+) {
+    *dst_lo ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
+    *dst_hi ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
+}
+
+#[inline(always)]
+fn byte_nibbles(lo: u8, hi: u8) -> (usize, usize, usize, usize) {
+    (
+        (lo & 0x0F) as usize,
+        (lo >> 4) as usize,
+        (hi & 0x0F) as usize,
+        (hi >> 4) as usize,
+    )
+}
+
 /// Deinterleave little-endian 16-bit words in `src` into separate `lo` and `hi` byte planes.
 #[inline]
 pub(super) fn deinterleave_slice(src: &[u8], lo: &mut [u8], hi: &mut [u8]) {
-    let words = (src.len() / 2).min(lo.len()).min(hi.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; slice lengths bounded by `words`.
-        unsafe { neon_simd::deinterleave(src, lo, hi, words) }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        if words >= 32 && crate::simd::x86_avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::deinterleave_avx2(src, lo, hi, words) }
-        } else if words >= 16 && crate::simd::x86_ssse3() {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::deinterleave_ssse3(src, lo, hi, words) }
-        } else {
-            unsafe { x86_simd::deinterleave_sse2(src, lo, hi, words) }
+    let words = min_len!(src.len() / 2, lo, hi);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::deinterleave(src, lo, hi, words),
+        x86 = {
+            if words >= 32 && crate::simd::x86_avx2() {
+                unsafe { x86_simd::deinterleave_avx2(src, lo, hi, words) }
+            } else if words >= 16 && crate::simd::x86_ssse3() {
+                unsafe { x86_simd::deinterleave_ssse3(src, lo, hi, words) }
+            } else {
+                unsafe { x86_simd::deinterleave_sse2(src, lo, hi, words) }
+            }
+        },
+        scalar(i) = {
+            lo[i] = src[i * 2];
+            hi[i] = src[i * 2 + 1];
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        lo[i] = src[i * 2];
-        hi[i] = src[i * 2 + 1];
-        i += 1;
-    }
+    );
 }
 
 /// Interleave separate `lo` and `hi` byte planes back into little-endian 16-bit words in `dst`.
 #[inline]
 pub(super) fn interleave_slice(lo: &[u8], hi: &[u8], dst: &mut [u8]) {
-    let words = (dst.len() / 2).min(lo.len()).min(hi.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; slice lengths bounded by `words`.
-        unsafe { neon_simd::interleave(lo, hi, dst, words) }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        if words >= 32 && crate::simd::x86_avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::interleave_avx2(lo, hi, dst, words) }
-        } else if words >= 16 {
-            // SAFETY: SSE2 is baseline on x86-64. All planes contain at least `words` entries.
-            unsafe { x86_simd::interleave_sse2(lo, hi, dst, words) }
-        } else {
-            0
+    let words = min_len!(dst.len() / 2, lo, hi);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::interleave(lo, hi, dst, words),
+        x86 = {
+            if words >= 32 && crate::simd::x86_avx2() {
+                unsafe { x86_simd::interleave_avx2(lo, hi, dst, words) }
+            } else if words >= 16 {
+                unsafe { x86_simd::interleave_sse2(lo, hi, dst, words) }
+            } else {
+                0
+            }
+        },
+        scalar(i) = {
+            dst[i * 2] = lo[i];
+            dst[i * 2 + 1] = hi[i];
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        dst[i * 2] = lo[i];
-        dst[i * 2 + 1] = hi[i];
-        i += 1;
-    }
+    );
 }
 
 /// Extract 4 nibble planes `(n0, n1, n2, n3)` from interleaved little-endian 16-bit words in `src`.
@@ -228,44 +287,27 @@ pub(super) fn split_interleaved_to_nibbles(
     n2: &mut [u8],
     n3: &mut [u8],
 ) {
-    let words = (src.len() / 2)
-        .min(n0.len())
-        .min(n1.len())
-        .min(n2.len())
-        .min(n3.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; all buffers hold >= `words` bytes.
-        unsafe { neon_simd::split_interleaved(src, n0, n1, n2, n3, words) }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        if words >= 32 && crate::simd::x86_avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::split_interleaved_avx2(src, n0, n1, n2, n3, words) }
-        } else if words >= 16 && crate::simd::x86_ssse3() {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::split_interleaved_ssse3(src, n0, n1, n2, n3, words) }
-        } else {
-            unsafe { x86_simd::split_interleaved_sse2(src, [n0, n1, n2, n3], words) }
+    let words = min_len!(src.len() / 2, n0, n1, n2, n3);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::split_interleaved(src, n0, n1, n2, n3, words),
+        x86 = {
+            if words >= 32 && crate::simd::x86_avx2() {
+                unsafe { x86_simd::split_interleaved_avx2(src, n0, n1, n2, n3, words) }
+            } else if words >= 16 && crate::simd::x86_ssse3() {
+                unsafe { x86_simd::split_interleaved_ssse3(src, n0, n1, n2, n3, words) }
+            } else {
+                unsafe { x86_simd::split_interleaved_sse2(src, [n0, n1, n2, n3], words) }
+            }
+        },
+        scalar(i) = {
+            let (a, b, c, d) = byte_nibbles(src[i * 2], src[i * 2 + 1]);
+            n0[i] = a as u8;
+            n1[i] = b as u8;
+            n2[i] = c as u8;
+            n3[i] = d as u8;
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        let lo = src[i * 2];
-        let hi = src[i * 2 + 1];
-        n0[i] = lo & 0x0F;
-        n1[i] = lo >> 4;
-        n2[i] = hi & 0x0F;
-        n3[i] = hi >> 4;
-        i += 1;
-    }
+    );
 }
 
 /// Extract 4 nibble planes `(n0, n1, n2, n3)` from already split-planar `(lo, hi)` byte slices.
@@ -278,46 +320,27 @@ pub(super) fn split_planar_to_nibbles(
     n2: &mut [u8],
     n3: &mut [u8],
 ) {
-    let words = lo
-        .len()
-        .min(hi.len())
-        .min(n0.len())
-        .min(n1.len())
-        .min(n2.len())
-        .min(n3.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; all buffers hold >= `words` bytes.
-        unsafe { neon_simd::split_planar(lo, hi, n0, n1, n2, n3, words) }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        if words >= 32 && crate::simd::x86_avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe { x86_simd::split_planar_avx2(lo, hi, n0, n1, n2, n3, words) }
-        } else if words >= 16 {
-            // SAFETY: SSE2 is baseline on x86-64. All planes contain at least `words` entries.
-            unsafe { x86_simd::split_planar_sse2(lo, hi, n0, n1, n2, n3, words) }
-        } else {
-            0
+    let words = min_len!(lo.len(), hi, n0, n1, n2, n3);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::split_planar(lo, hi, n0, n1, n2, n3, words),
+        x86 = {
+            if words >= 32 && crate::simd::x86_avx2() {
+                unsafe { x86_simd::split_planar_avx2(lo, hi, n0, n1, n2, n3, words) }
+            } else if words >= 16 {
+                unsafe { x86_simd::split_planar_sse2(lo, hi, n0, n1, n2, n3, words) }
+            } else {
+                0
+            }
+        },
+        scalar(i) = {
+            let (a, b, c, d) = byte_nibbles(lo[i], hi[i]);
+            n0[i] = a as u8;
+            n1[i] = b as u8;
+            n2[i] = c as u8;
+            n3[i] = d as u8;
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        let l = lo[i];
-        let h = hi[i];
-        n0[i] = l & 0x0F;
-        n1[i] = l >> 4;
-        n2[i] = h & 0x0F;
-        n3[i] = h >> 4;
-        i += 1;
-    }
+    );
 }
 
 /// Accumulate `dst += src * coeff` on split-planar `(dst_lo, dst_hi)` from pre-extracted nibble
@@ -332,70 +355,56 @@ pub(super) fn gf_mul_add_planar_1out(
     n3: &[u8],
     tbl: &Gf16NibbleTable,
 ) {
-    let words = dst_lo
-        .len()
-        .min(dst_hi.len())
-        .min(n0.len())
-        .min(n1.len())
-        .min(n2.len())
-        .min(n3.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; slice lengths bounded by `words`.
-        unsafe { neon_simd::gf_mul_add_planar_1out(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words) }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        let caps = crate::simd::caps();
-        if words >= 64 && caps.avx512() {
-            // SAFETY: AVX-512 F/BW/VL (+GFNI) verified via the shared SIMD dispatch; slice
-            // lengths bounded by `words`.
-            unsafe {
-                if caps.gfni() {
-                    x86_simd::gf_mul_add_planar_1out_gfni512(
-                        dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
-                    )
-                } else {
-                    x86_simd::gf_mul_add_planar_1out_avx512(
+    let words = min_len!(dst_lo.len(), dst_hi, n0, n1, n2, n3);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::gf_mul_add_planar_1out(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words),
+        x86 = {
+            let caps = crate::simd::caps();
+            if words >= 64 && caps.avx512() {
+                unsafe {
+                    if caps.gfni() {
+                        x86_simd::gf_mul_add_planar_1out_gfni512(
+                            dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                        )
+                    } else {
+                        x86_simd::gf_mul_add_planar_1out_avx512(
+                            dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                        )
+                    }
+                }
+            } else if words >= 32 && caps.gfni() {
+                unsafe {
+                    x86_simd::gf_mul_add_planar_1out_gfni256(
                         dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
                     )
                 }
+            } else if words >= 32 && caps.avx2() {
+                unsafe {
+                    x86_simd::gf_mul_add_planar_1out_avx2(
+                        dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                    )
+                }
+            } else if words >= 16 && caps.ssse3() {
+                unsafe {
+                    x86_simd::gf_mul_add_planar_1out_ssse3(
+                        dst_lo, dst_hi, n0, n1, n2, n3, tbl, words,
+                    )
+                }
+            } else {
+                x86_simd::gf_add_sse2(dst_lo, dst_hi, [n0, n1, n2, n3], tbl, words)
             }
-        } else if words >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; lengths bounded by `words`.
-            unsafe {
-                x86_simd::gf_mul_add_planar_1out_gfni256(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
-            }
-        } else if words >= 32 && caps.avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe {
-                x86_simd::gf_mul_add_planar_1out_avx2(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
-            }
-        } else if words >= 16 && caps.ssse3() {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe {
-                x86_simd::gf_mul_add_planar_1out_ssse3(dst_lo, dst_hi, n0, n1, n2, n3, tbl, words)
-            }
-        } else {
-            x86_simd::gf_add_sse2(dst_lo, dst_hi, [n0, n1, n2, n3], tbl, words)
+        },
+        scalar(i) = {
+            let nibs = (
+                n0[i] as usize,
+                n1[i] as usize,
+                n2[i] as usize,
+                n3[i] as usize,
+            );
+            gf_xor_nibble_word(&mut dst_lo[i], &mut dst_hi[i], tbl, nibs);
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        let a = n0[i] as usize;
-        let b = n1[i] as usize;
-        let c = n2[i] as usize;
-        let d = n3[i] as usize;
-        dst_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
-        dst_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
-        i += 1;
-    }
+    );
 }
 
 /// Fused 2-output split-planar GF(2^16) multiply-add: shares a single load of `(n0, n1, n2, n3)`
@@ -415,107 +424,78 @@ pub(super) fn gf_mul_add_planar_2out(
     tbl0: &Gf16NibbleTable,
     tbl1: &Gf16NibbleTable,
 ) {
-    let words = dst0_lo
-        .len()
-        .min(dst0_hi.len())
-        .min(dst1_lo.len())
-        .min(dst1_hi.len())
-        .min(n0.len())
-        .min(n1.len())
-        .min(n2.len())
-        .min(n3.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    let mut i = if words >= 16 && crate::simd::neon() {
-        // SAFETY: NEON support verified via the shared SIMD dispatch; slice lengths bounded by `words`.
-        unsafe {
-            neon_simd::gf_mul_add_planar_2out(
-                dst0_lo, dst0_hi, dst1_lo, dst1_hi, n0, n1, n2, n3, tbl0, tbl1, words,
-            )
-        }
-    } else {
-        0
-    };
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        // AVX-512 (32 zmm) and GFNI (8 matrices) keep both outputs in registers and fuse them.
-        // The 16-register AVX2/SSSE3 paths instead run two zero-spill 1-output passes over
-        // L1-resident nibble planes rather than spilling half of the 16 lookup tables.
-        let caps = crate::simd::caps();
-        if words >= 64 && caps.avx512() {
-            // SAFETY: AVX-512 F/BW/VL (+GFNI) verified via the shared SIMD dispatch; 32 zmm
-            // registers hold both tables, so the two outputs share one pass over the planes.
-            unsafe {
-                if caps.gfni() {
-                    x86_simd::gf_mul_add_planar_2out_gfni512(
-                        [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
-                        [n0, n1, n2, n3],
-                        [tbl0, tbl1],
-                        words,
-                    )
-                } else {
-                    x86_simd::gf_mul_add_planar_2out_avx512(
+    let words = min_len!(dst0_lo.len(), dst0_hi, dst1_lo, dst1_hi, n0, n1, n2, n3);
+    dispatch_planar_simd!(
+        words = words,
+        neon = neon_simd::gf_mul_add_planar_2out(
+            dst0_lo, dst0_hi, dst1_lo, dst1_hi, n0, n1, n2, n3, tbl0, tbl1, words,
+        ),
+        x86 = {
+            let caps = crate::simd::caps();
+            if words >= 64 && caps.avx512() {
+                unsafe {
+                    if caps.gfni() {
+                        x86_simd::gf_mul_add_planar_2out_gfni512(
+                            [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
+                            [n0, n1, n2, n3],
+                            [tbl0, tbl1],
+                            words,
+                        )
+                    } else {
+                        x86_simd::gf_mul_add_planar_2out_avx512(
+                            [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
+                            [n0, n1, n2, n3],
+                            [tbl0, tbl1],
+                            words,
+                        )
+                    }
+                }
+            } else if words >= 32 && caps.gfni() {
+                unsafe {
+                    x86_simd::gf_mul_add_planar_2out_gfni256(
                         [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
                         [n0, n1, n2, n3],
                         [tbl0, tbl1],
                         words,
                     )
                 }
+            } else if words >= 32 && caps.avx2() {
+                unsafe {
+                    let n = x86_simd::gf_mul_add_planar_1out_avx2(
+                        dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
+                    );
+                    x86_simd::gf_mul_add_planar_1out_avx2(
+                        dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
+                    );
+                    n
+                }
+            } else if words >= 16 && caps.ssse3() {
+                unsafe {
+                    let n = x86_simd::gf_mul_add_planar_1out_ssse3(
+                        dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
+                    );
+                    x86_simd::gf_mul_add_planar_1out_ssse3(
+                        dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
+                    );
+                    n
+                }
+            } else {
+                let planes = [n0, n1, n2, n3];
+                x86_simd::gf_add_sse2(dst0_lo, dst0_hi, planes, tbl0, words);
+                x86_simd::gf_add_sse2(dst1_lo, dst1_hi, planes, tbl1, words)
             }
-        } else if words >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; the 8 matrices fit in
-            // registers, so both outputs share one pass.
-            unsafe {
-                x86_simd::gf_mul_add_planar_2out_gfni256(
-                    [dst0_lo, dst0_hi, dst1_lo, dst1_hi],
-                    [n0, n1, n2, n3],
-                    [tbl0, tbl1],
-                    words,
-                )
-            }
-        } else if words >= 32 && caps.avx2() {
-            // SAFETY: AVX2 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe {
-                let n = x86_simd::gf_mul_add_planar_1out_avx2(
-                    dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
-                );
-                x86_simd::gf_mul_add_planar_1out_avx2(
-                    dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
-                );
-                n
-            }
-        } else if words >= 16 && caps.ssse3() {
-            // SAFETY: SSSE3 support verified via runtime feature detection; slice lengths bounded by `words`.
-            unsafe {
-                let n = x86_simd::gf_mul_add_planar_1out_ssse3(
-                    dst0_lo, dst0_hi, n0, n1, n2, n3, tbl0, words,
-                );
-                x86_simd::gf_mul_add_planar_1out_ssse3(
-                    dst1_lo, dst1_hi, n0, n1, n2, n3, tbl1, words,
-                );
-                n
-            }
-        } else {
-            let planes = [n0, n1, n2, n3];
-            x86_simd::gf_add_sse2(dst0_lo, dst0_hi, planes, tbl0, words);
-            x86_simd::gf_add_sse2(dst1_lo, dst1_hi, planes, tbl1, words)
+        },
+        scalar(i) = {
+            let nibs = (
+                n0[i] as usize,
+                n1[i] as usize,
+                n2[i] as usize,
+                n3[i] as usize,
+            );
+            gf_xor_nibble_word(&mut dst0_lo[i], &mut dst0_hi[i], tbl0, nibs);
+            gf_xor_nibble_word(&mut dst1_lo[i], &mut dst1_hi[i], tbl1, nibs);
         }
-    };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        target_arch = "x86_64"
-    )))]
-    let mut i = 0usize;
-    while i < words {
-        let a = n0[i] as usize;
-        let b = n1[i] as usize;
-        let c = n2[i] as usize;
-        let d = n3[i] as usize;
-        dst0_lo[i] ^= tbl0.lo[0][a] ^ tbl0.lo[1][b] ^ tbl0.lo[2][c] ^ tbl0.lo[3][d];
-        dst0_hi[i] ^= tbl0.hi[0][a] ^ tbl0.hi[1][b] ^ tbl0.hi[2][c] ^ tbl0.hi[3][d];
-        dst1_lo[i] ^= tbl1.lo[0][a] ^ tbl1.lo[1][b] ^ tbl1.lo[2][c] ^ tbl1.lo[3][d];
-        dst1_hi[i] ^= tbl1.hi[0][a] ^ tbl1.hi[1][b] ^ tbl1.hi[2][c] ^ tbl1.hi[3][d];
-        i += 1;
-    }
+    );
 }
 
 /// Direct byte-plane GF(2^16) multiply-accumulate (`dst ^= coeff * src`) without intermediate
@@ -528,51 +508,24 @@ pub(super) fn gf_mul_add_bytes_1out(
     src_hi: &[u8],
     tbl: &Gf16NibbleTable,
 ) {
-    let words = dst_lo
-        .len()
-        .min(dst_hi.len())
-        .min(src_lo.len())
-        .min(src_hi.len());
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        let caps = crate::simd::caps();
-        let mut done = 0usize;
-        if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
-            done = unsafe {
-                x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words)
-            };
+    let words = min_len!(dst_lo.len(), dst_hi, src_lo, src_hi);
+    dispatch_planar_simd!(
+        words = words,
+        gfni512 =
+            x86_simd::gf_mul_add_bytes_1out_gfni512(dst_lo, dst_hi, src_lo, src_hi, tbl, words),
+        gfni256(done) = x86_simd::gf_mul_add_bytes_1out_gfni256(
+            &mut dst_lo[done..],
+            &mut dst_hi[done..],
+            &src_lo[done..],
+            &src_hi[done..],
+            tbl,
+            words - done,
+        ),
+        scalar(i) = {
+            let nibs = byte_nibbles(src_lo[i], src_hi[i]);
+            gf_xor_nibble_word(&mut dst_lo[i], &mut dst_hi[i], tbl, nibs);
         }
-        if words - done >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
-            done += unsafe {
-                x86_simd::gf_mul_add_bytes_1out_gfni256(
-                    &mut dst_lo[done..],
-                    &mut dst_hi[done..],
-                    &src_lo[done..],
-                    &src_hi[done..],
-                    tbl,
-                    words - done,
-                )
-            };
-        }
-        done
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0usize;
-    while i < words {
-        let lo = src_lo[i];
-        let hi = src_hi[i];
-        let (a, b, c, d) = (
-            (lo & 0x0F) as usize,
-            (lo >> 4) as usize,
-            (hi & 0x0F) as usize,
-            (hi >> 4) as usize,
-        );
-        dst_lo[i] ^= tbl.lo[0][a] ^ tbl.lo[1][b] ^ tbl.lo[2][c] ^ tbl.lo[3][d];
-        dst_hi[i] ^= tbl.hi[0][a] ^ tbl.hi[1][b] ^ tbl.hi[2][c] ^ tbl.hi[3][d];
-        i += 1;
-    }
+    );
 }
 
 /// Direct byte-plane 2-output GF(2^16) multiply-accumulate (`dsts = [d0_lo, d0_hi, d1_lo, d1_hi]`).
@@ -584,65 +537,34 @@ pub(super) fn gf_mul_add_bytes_2out(
     tbls: [&Gf16NibbleTable; 2],
 ) {
     let [d0_lo, d0_hi, d1_lo, d1_hi] = dsts;
-    let words = d0_lo
-        .len()
-        .min(d0_hi.len())
-        .min(d1_lo.len())
-        .min(d1_hi.len())
-        .min(src_lo.len())
-        .min(src_hi.len());
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        let caps = crate::simd::caps();
-        let mut done = 0usize;
-        if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
-            done = unsafe {
-                x86_simd::gf_mul_add_bytes_2out_gfni512(
-                    [d0_lo, d0_hi, d1_lo, d1_hi],
-                    src_lo,
-                    src_hi,
-                    tbls,
-                    words,
-                )
-            };
+    let words = min_len!(d0_lo.len(), d0_hi, d1_lo, d1_hi, src_lo, src_hi);
+    dispatch_planar_simd!(
+        words = words,
+        gfni512 = x86_simd::gf_mul_add_bytes_2out_gfni512(
+            [d0_lo, d0_hi, d1_lo, d1_hi],
+            src_lo,
+            src_hi,
+            tbls,
+            words,
+        ),
+        gfni256(done) = x86_simd::gf_mul_add_bytes_2out_gfni256(
+            [
+                &mut d0_lo[done..],
+                &mut d0_hi[done..],
+                &mut d1_lo[done..],
+                &mut d1_hi[done..],
+            ],
+            &src_lo[done..],
+            &src_hi[done..],
+            tbls,
+            words - done,
+        ),
+        scalar(i) = {
+            let nibs = byte_nibbles(src_lo[i], src_hi[i]);
+            gf_xor_nibble_word(&mut d0_lo[i], &mut d0_hi[i], tbls[0], nibs);
+            gf_xor_nibble_word(&mut d1_lo[i], &mut d1_hi[i], tbls[1], nibs);
         }
-        if words - done >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
-            done += unsafe {
-                x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [
-                        &mut d0_lo[done..],
-                        &mut d0_hi[done..],
-                        &mut d1_lo[done..],
-                        &mut d1_hi[done..],
-                    ],
-                    &src_lo[done..],
-                    &src_hi[done..],
-                    tbls,
-                    words - done,
-                )
-            };
-        }
-        done
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0usize;
-    while i < words {
-        let lo = src_lo[i];
-        let hi = src_hi[i];
-        let (a, b, c, d) = (
-            (lo & 0x0F) as usize,
-            (lo >> 4) as usize,
-            (hi & 0x0F) as usize,
-            (hi >> 4) as usize,
-        );
-        d0_lo[i] ^= tbls[0].lo[0][a] ^ tbls[0].lo[1][b] ^ tbls[0].lo[2][c] ^ tbls[0].lo[3][d];
-        d0_hi[i] ^= tbls[0].hi[0][a] ^ tbls[0].hi[1][b] ^ tbls[0].hi[2][c] ^ tbls[0].hi[3][d];
-        d1_lo[i] ^= tbls[1].lo[0][a] ^ tbls[1].lo[1][b] ^ tbls[1].lo[2][c] ^ tbls[1].lo[3][d];
-        d1_hi[i] ^= tbls[1].hi[0][a] ^ tbls[1].hi[1][b] ^ tbls[1].hi[2][c] ^ tbls[1].hi[3][d];
-        i += 1;
-    }
+    );
 }
 
 /// Direct byte-plane 4-output GF(2^16) multiply-accumulate (`dsts = [d0_lo..d3_hi]`).
@@ -656,86 +578,62 @@ pub(super) fn gf_mul_add_bytes_4out(
     tbls: [&Gf16NibbleTable; 4],
 ) {
     let [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi] = dsts;
-    let words = d0_lo
-        .len()
-        .min(d0_hi.len())
-        .min(d1_lo.len())
-        .min(d1_hi.len())
-        .min(d2_lo.len())
-        .min(d2_hi.len())
-        .min(d3_lo.len())
-        .min(d3_hi.len())
-        .min(src_lo.len())
-        .min(src_hi.len());
-    #[cfg(target_arch = "x86_64")]
-    let mut i = {
-        let caps = crate::simd::caps();
-        let mut done = 0usize;
-        if words >= 64 && caps.avx512() && caps.gfni() {
-            // SAFETY: AVX-512 + GFNI verified via the shared SIMD dispatch; all slices have >= `words` bytes.
-            done = unsafe {
-                x86_simd::gf_mul_add_bytes_4out_gfni512(
-                    [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
-                    src_lo,
-                    src_hi,
-                    tbls,
-                    words,
-                )
-            };
+    let words = min_len!(
+        d0_lo.len(),
+        d0_hi,
+        d1_lo,
+        d1_hi,
+        d2_lo,
+        d2_hi,
+        d3_lo,
+        d3_hi,
+        src_lo,
+        src_hi
+    );
+    dispatch_planar_simd!(
+        words = words,
+        gfni512 = x86_simd::gf_mul_add_bytes_4out_gfni512(
+            [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi],
+            src_lo,
+            src_hi,
+            tbls,
+            words,
+        ),
+        gfni256(done) = {
+            let n = x86_simd::gf_mul_add_bytes_2out_gfni256(
+                [
+                    &mut d0_lo[done..],
+                    &mut d0_hi[done..],
+                    &mut d1_lo[done..],
+                    &mut d1_hi[done..],
+                ],
+                &src_lo[done..],
+                &src_hi[done..],
+                [tbls[0], tbls[1]],
+                words - done,
+            );
+            x86_simd::gf_mul_add_bytes_2out_gfni256(
+                [
+                    &mut d2_lo[done..],
+                    &mut d2_hi[done..],
+                    &mut d3_lo[done..],
+                    &mut d3_hi[done..],
+                ],
+                &src_lo[done..],
+                &src_hi[done..],
+                [tbls[2], tbls[3]],
+                words - done,
+            );
+            n
+        },
+        scalar(i) = {
+            let nibs = byte_nibbles(src_lo[i], src_hi[i]);
+            gf_xor_nibble_word(&mut d0_lo[i], &mut d0_hi[i], tbls[0], nibs);
+            gf_xor_nibble_word(&mut d1_lo[i], &mut d1_hi[i], tbls[1], nibs);
+            gf_xor_nibble_word(&mut d2_lo[i], &mut d2_hi[i], tbls[2], nibs);
+            gf_xor_nibble_word(&mut d3_lo[i], &mut d3_hi[i], tbls[3], nibs);
         }
-        if words - done >= 32 && caps.gfni() {
-            // SAFETY: AVX2 + GFNI verified via the shared SIMD dispatch; remaining slices have >= `words - done` bytes.
-            done += unsafe {
-                let n = x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [
-                        &mut d0_lo[done..],
-                        &mut d0_hi[done..],
-                        &mut d1_lo[done..],
-                        &mut d1_hi[done..],
-                    ],
-                    &src_lo[done..],
-                    &src_hi[done..],
-                    [tbls[0], tbls[1]],
-                    words - done,
-                );
-                x86_simd::gf_mul_add_bytes_2out_gfni256(
-                    [
-                        &mut d2_lo[done..],
-                        &mut d2_hi[done..],
-                        &mut d3_lo[done..],
-                        &mut d3_hi[done..],
-                    ],
-                    &src_lo[done..],
-                    &src_hi[done..],
-                    [tbls[2], tbls[3]],
-                    words - done,
-                );
-                n
-            };
-        }
-        done
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0usize;
-    while i < words {
-        let lo = src_lo[i];
-        let hi = src_hi[i];
-        let (a, b, c, d) = (
-            (lo & 0x0F) as usize,
-            (lo >> 4) as usize,
-            (hi & 0x0F) as usize,
-            (hi >> 4) as usize,
-        );
-        d0_lo[i] ^= tbls[0].lo[0][a] ^ tbls[0].lo[1][b] ^ tbls[0].lo[2][c] ^ tbls[0].lo[3][d];
-        d0_hi[i] ^= tbls[0].hi[0][a] ^ tbls[0].hi[1][b] ^ tbls[0].hi[2][c] ^ tbls[0].hi[3][d];
-        d1_lo[i] ^= tbls[1].lo[0][a] ^ tbls[1].lo[1][b] ^ tbls[1].lo[2][c] ^ tbls[1].lo[3][d];
-        d1_hi[i] ^= tbls[1].hi[0][a] ^ tbls[1].hi[1][b] ^ tbls[1].hi[2][c] ^ tbls[1].hi[3][d];
-        d2_lo[i] ^= tbls[2].lo[0][a] ^ tbls[2].lo[1][b] ^ tbls[2].lo[2][c] ^ tbls[2].lo[3][d];
-        d2_hi[i] ^= tbls[2].hi[0][a] ^ tbls[2].hi[1][b] ^ tbls[2].hi[2][c] ^ tbls[2].hi[3][d];
-        d3_lo[i] ^= tbls[3].lo[0][a] ^ tbls[3].lo[1][b] ^ tbls[3].lo[2][c] ^ tbls[3].lo[3][d];
-        d3_hi[i] ^= tbls[3].hi[0][a] ^ tbls[3].hi[1][b] ^ tbls[3].hi[2][c] ^ tbls[3].hi[3][d];
-        i += 1;
-    }
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

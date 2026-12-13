@@ -589,40 +589,46 @@ pub(crate) fn normalized_filename_key(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
 }
 
+#[inline]
+pub(super) fn split_dir_and_leaf(path: &str) -> (&str, &str) {
+    match path.rfind(['/', '\\']) {
+        Some(pos) => (&path[..=pos], &path[pos + 1..]),
+        None => ("", path),
+    }
+}
+
+#[inline]
+pub(super) fn trimmed_filename_leaf(path: &str) -> &str {
+    split_dir_and_leaf(path).1.trim()
+}
+
+pub(super) fn leaf_has_ext_in(filename: &str, exts: &[&str]) -> bool {
+    let Some((stem, ext)) = trimmed_filename_leaf(filename).rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && !ext.is_empty() && exts.iter().any(|k| ext.eq_ignore_ascii_case(k))
+}
+
+const ARCHIVE_OR_PARITY_EXTS: &[&str] = &[
+    "rar", "rev", "7z", "zip", "tar", "tgz", "tbz2", "txz", "gz", "bz2", "xz", "lz4", "zst",
+    "par2", "par", "sfv", "md5", "sha1", "sha256",
+];
+
 /// Returns `true` for any archive, split-archive volume, or parity/checksum filename
 /// (matched case-insensitively on its basename) whose bytes cannot safely be mixed
 /// across incompatible releases.
 pub(super) fn is_archive_or_split_member_filename(filename: &str) -> bool {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let leaf = split_dir_and_leaf(filename).1;
     let Some((stem, ext)) = leaf.rsplit_once('.') else {
         return false;
     };
     if stem.is_empty() || ext.is_empty() {
         return false;
     }
-    let ext = ext.to_ascii_lowercase();
-    if matches!(
-        ext.as_str(),
-        "rar"
-            | "rev"
-            | "7z"
-            | "zip"
-            | "tar"
-            | "tgz"
-            | "tbz2"
-            | "txz"
-            | "gz"
-            | "bz2"
-            | "xz"
-            | "lz4"
-            | "zst"
-            | "par2"
-            | "par"
-            | "sfv"
-            | "md5"
-            | "sha1"
-            | "sha256"
-    ) {
+    if ARCHIVE_OR_PARITY_EXTS
+        .iter()
+        .any(|k| ext.eq_ignore_ascii_case(k))
+    {
         return true;
     }
     let bytes = ext.as_bytes();
@@ -630,7 +636,7 @@ pub(super) fn is_archive_or_split_member_filename(filename: &str) -> bool {
         return true;
     }
     bytes.len() >= 3
-        && (b'r'..=b'z').contains(&bytes[0])
+        && (b'r'..=b'z').contains(&bytes[0].to_ascii_lowercase())
         && bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
@@ -648,10 +654,7 @@ pub fn deduplicate_job_filename(raw_name: &str, used_lower: &mut HashSet<String>
         return raw_name.to_string();
     }
 
-    let (dir_prefix, leaf) = match raw_name.rfind(['/', '\\']) {
-        Some(pos) => (&raw_name[..=pos], &raw_name[pos + 1..]),
-        None => ("", raw_name),
-    };
+    let (dir_prefix, leaf) = split_dir_and_leaf(raw_name);
     let (stem, suffix) = split_dedup_stem_and_suffix(leaf);
 
     let mut counter = 1usize;
@@ -681,10 +684,7 @@ fn is_valid_dedup_counter(s: &str) -> bool {
 /// split-archive extensions (`.001`, `.r01`, `.7z.001`), zero suffixes (`file.0.bin`),
 /// and dotfiles (`.1`) are never stripped.
 pub fn strip_dedup_filename_suffix(filename: &str) -> Option<String> {
-    let (dir_prefix, leaf) = match filename.rfind(['/', '\\']) {
-        Some(pos) => (&filename[..=pos], &filename[pos + 1..]),
-        None => ("", filename),
-    };
+    let (dir_prefix, leaf) = split_dir_and_leaf(filename);
     if leaf.is_empty() {
         return None;
     }

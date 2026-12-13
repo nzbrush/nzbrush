@@ -534,17 +534,6 @@ pub fn detect_extension_by_magic(path: &Path) -> Option<&'static str> {
 /// (leaving headroom under 255-byte `NAME_MAX` for `.broken` / collision suffixes during publish).
 const MAX_SORT_COMPONENT_BYTES: usize = 245;
 
-fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
 fn sanitize_path_separators(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -573,14 +562,14 @@ fn cap_component_utf8_bytes(name: &str, max_bytes: usize) -> String {
             let suffix = &name[dot_pos..];
             if suffix.len() > 1 && suffix.len() <= 64 && suffix.len() < max_bytes {
                 let stem_budget = max_bytes - suffix.len();
-                let cut = floor_utf8_boundary(&name[..dot_pos], stem_budget);
+                let cut = name[..dot_pos].floor_char_boundary(stem_budget);
                 if cut > 0 {
                     return format!("{}{}", &name[..cut], suffix);
                 }
             }
         }
     }
-    let cut = floor_utf8_boundary(name, max_bytes);
+    let cut = name.floor_char_boundary(max_bytes);
     name[..cut].to_string()
 }
 
@@ -814,7 +803,13 @@ pub fn plan_file_sort_in_root(
         None => {
             let is_in_nested_subdir = rel_parent_dir.is_some();
             let allow_single_file_deobf = !is_in_nested_subdir
-                && should_deobfuscate_single_file(&candidate_stem, &stem, &ext, file_path, file_size);
+                && should_deobfuscate_single_file(
+                    &candidate_stem,
+                    &stem,
+                    &ext,
+                    file_path,
+                    file_size,
+                );
             !is_in_auxiliary_dir(file_path)
                 && (is_obfuscated_filename(&stem) || allow_single_file_deobf)
         }
@@ -831,8 +826,10 @@ pub fn plan_file_sort_in_root(
         } else {
             format!("{candidate_stem}.{ext}")
         };
-        let candidate_name =
-            guard_dot_component(cap_component_utf8_bytes(&raw_candidate_name, MAX_SORT_COMPONENT_BYTES));
+        let candidate_name = guard_dot_component(cap_component_utf8_bytes(
+            &raw_candidate_name,
+            MAX_SORT_COMPONENT_BYTES,
+        ));
         let capped_stem = if !ext.is_empty() {
             let suffix = format!(".{ext}");
             candidate_name
@@ -1549,8 +1546,7 @@ mod tests {
             candidates.push((job_dir.clone(), p));
         }
 
-        let target =
-            select_deobfuscation_target("Clean.Release.2026", &candidates, false, &cfg);
+        let target = select_deobfuscation_target("Clean.Release.2026", &candidates, false, &cfg);
         assert_eq!(
             target.as_deref(),
             Some(real_ep.as_path()),
@@ -1614,7 +1610,11 @@ mod tests {
                 c.as_os_str().to_string_lossy().into_owned()
             })
             .collect();
-        assert_eq!(segs.len(), 3, "expected Movies/<safe_dn>/<safe_fn>, got {segs:?}");
+        assert_eq!(
+            segs.len(),
+            3,
+            "expected Movies/<safe_dn>/<safe_fn>, got {segs:?}"
+        );
         assert_eq!(segs[0], "Movies");
         assert!(!segs[1].contains('/') && segs[1] != ".." && segs[1] != ".");
 

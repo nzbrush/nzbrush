@@ -330,16 +330,107 @@ pub(super) fn sequential_slice_group_len(slice_size: usize) -> usize {
 /// safe no-op on other platforms). Kept local to `par2` so `par2` does not depend on `storage`.
 #[inline]
 pub(super) fn advise_sequential_file(file: &std::fs::File) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `file` owns a live open descriptor for the duration of the call, and
-        // `posix_fadvise` is a pure kernel page-cache advisory syscall.
-        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    let _ = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` owns a live open descriptor for the duration of the call, and
+            // `posix_fadvise` is a pure kernel page-cache advisory syscall.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            file
+        }
+    };
+}
+
+/// Hash `[0..len)` of an already-open `file` using a bounded 256 KiB buffer and optional cancellation.
+pub(super) fn hash_open_file_prefix_md5(
+    file: &mut std::fs::File,
+    len: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<[u8; 16]> {
+    let cap = (len as usize).clamp(1, super::packets::STREAM_MD5_CHUNK_LEN);
+    let mut buf = vec![0u8; cap];
+    super::packets::stream_md5_file_range_cancellable(file, 0, len, &mut buf, cancel)
+}
+
+/// Open `path`, verify its length (`require_exact_len == true` checks `actual_len == target_len`;
+/// `false` checks `actual_len >= target_len`), and compare `MD5(file[..target_len])` against
+/// `expected_md5` using a bounded 256 KiB buffer.
+pub(super) fn verify_path_md5_streaming_inner(
+    path: &Path,
+    target_len: u64,
+    expected_md5: &[u8; 16],
+    require_exact_len: bool,
+) -> Result<(bool, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    advise_sequential_file(&file);
+    let actual_len = file.metadata()?.len();
+    let len_ok = if require_exact_len {
+        actual_len == target_len
+    } else {
+        actual_len >= target_len
+    };
+    if !len_ok {
+        return Ok((false, 0));
     }
-    #[cfg(not(target_os = "linux"))]
+    let actual_md5 = hash_open_file_prefix_md5(&mut file, target_len, None)?;
+    Ok((actual_md5 == *expected_md5, target_len))
+}
+
+/// Read and hash the first `min(file_len, 16_384)` bytes of an open `file` positioned at offset 0.
+pub(super) fn read_open_file_prefix_16k_md5(
+    file: &mut std::fs::File,
+    file_len: u64,
+) -> std::io::Result<[u8; 16]> {
+    use std::io::Read;
+    let want = file_len.min(16_384) as usize;
+    let mut buf = [0u8; 16_384];
+    if want > 0 {
+        file.read_exact(&mut buf[..want])?;
+    }
+    Ok(Md5::digest(&buf[..want]).into())
+}
+
+/// Open regular file `path`, read its metadata and hash its first `min(len, 16_384)` bytes.
+pub(super) fn read_file_prefix_16k_md5(
+    path: &Path,
+) -> std::io::Result<(std::fs::Metadata, [u8; 16])> {
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let digest = read_open_file_prefix_16k_md5(&mut file, meta.len())?;
+    Ok((meta, digest))
+}
+
+/// Extract `(mtime_sec, mtime_nsec)` from filesystem `Metadata`.
+pub(super) fn extract_file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
+    #[cfg(unix)]
     {
-        let _ = file;
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.mtime(), u32::try_from(meta.mtime_nsec()).unwrap_or(0)))
+    }
+    #[cfg(not(unix))]
+    {
+        let t = meta.modified().ok()?;
+        Some(match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                if d.subsec_nanos() == 0 {
+                    (-(d.as_secs() as i64), 0)
+                } else {
+                    (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+                }
+            }
+        })
     }
 }
 
@@ -737,32 +828,16 @@ impl DiskFileSignature {
         if !meta.is_file() {
             return None;
         }
+        let (mtime_sec, mtime_nsec) = extract_file_mtime(&meta)?;
         #[cfg(unix)]
-        let (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino) = {
+        let (ctime_sec, ctime_nsec, dev, ino) = {
             use std::os::unix::fs::MetadataExt;
             (
-                meta.mtime(),
-                u32::try_from(meta.mtime_nsec()).unwrap_or(0),
                 meta.ctime(),
                 u32::try_from(meta.ctime_nsec()).unwrap_or(0),
                 meta.dev(),
                 meta.ino(),
             )
-        };
-        #[cfg(not(unix))]
-        let (mtime_sec, mtime_nsec) = {
-            let t = meta.modified().ok()?;
-            match t.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-                Err(e) => {
-                    let d = e.duration();
-                    if d.subsec_nanos() == 0 {
-                        (-(d.as_secs() as i64), 0)
-                    } else {
-                        (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
-                    }
-                }
-            }
         };
         Some(Self {
             len: meta.len(),

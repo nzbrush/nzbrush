@@ -1,18 +1,16 @@
 use super::naming::is_par2_filename;
 use super::packets::{
-    apply_par2_metadata_packet, load_par2_metadata_fast, Par2Set, Par2SliceChecksum, PAR2_MAGIC,
-    TYPE_RECV_SLIC,
+    load_par2_metadata_fast, parse_par2_metadata_bytes, Par2Set, Par2SliceChecksum,
 };
 use super::streaming::{
-    is_all_zero_md5, safe_par2_target_path, zero_16k_md5, Par2FileSpec, StreamingPar2Verifier,
-    ZERO_PAD,
+    extract_file_mtime, is_all_zero_md5, read_file_prefix_16k_md5, read_open_file_prefix_16k_md5,
+    safe_par2_target_path, zero_16k_md5, Par2FileSpec, StreamingPar2Verifier, ZERO_PAD,
 };
 use super::verify::Par2VerifyReport;
 use crate::checksum::crc32_pad_zeros;
 use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,29 +30,6 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     }
 }
 
-fn extract_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.mtime(), u32::try_from(meta.mtime_nsec()).unwrap_or(0)))
-    }
-    #[cfg(not(unix))]
-    {
-        let t = meta.modified().ok()?;
-        Some(match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-            Err(e) => {
-                let d = e.duration();
-                if d.subsec_nanos() == 0 {
-                    (-(d.as_secs() as i64), 0)
-                } else {
-                    (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
-                }
-            }
-        })
-    }
-}
-
 /// Strict on-disk file identity signature combining filesystem metadata (`file_len`, `mtime`,
 /// and Unix `(dev, ino)`) with the cryptographic `MD5` of the file's first `min(16384, file_len)`
 /// bytes (`prefix_16k_md5`).
@@ -71,6 +46,20 @@ pub struct VerifiedDiskFileGuard {
 }
 
 impl VerifiedDiskFileGuard {
+    fn matches_len_and_inode(&self, meta: &std::fs::Metadata) -> bool {
+        if !meta.is_file() || meta.len() != self.file_len {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != self.dev || meta.ino() != self.ino {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Construct a guard from already-captured regular-file `Metadata` and an in-RAM computed
     /// `prefix_16k_md5` (`0` disk reads).
     pub fn from_metadata_and_prefix(
@@ -80,7 +69,7 @@ impl VerifiedDiskFileGuard {
         if !meta.is_file() {
             return None;
         }
-        let (mtime_sec, mtime_nsec) = extract_mtime(meta)?;
+        let (mtime_sec, mtime_nsec) = extract_file_mtime(meta)?;
         #[cfg(unix)]
         let (dev, ino) = {
             use std::os::unix::fs::MetadataExt;
@@ -101,18 +90,7 @@ impl VerifiedDiskFileGuard {
     /// Open `path`, inspect metadata on the open file descriptor, and hash its first
     /// `min(16384, file_len)` bytes from disk.
     pub fn capture_from_disk(path: &Path) -> Option<Self> {
-        let mut file = File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let file_len = meta.len();
-        let want = file_len.min(16_384) as usize;
-        let mut buf = [0u8; 16_384];
-        if want > 0 {
-            file.read_exact(&mut buf[..want]).ok()?;
-        }
-        let prefix_16k_md5: [u8; 16] = Md5::digest(&buf[..want]).into();
+        let (meta, prefix_16k_md5) = read_file_prefix_16k_md5(path).ok()?;
         Self::from_metadata_and_prefix(&meta, prefix_16k_md5)
     }
 
@@ -126,29 +104,13 @@ impl VerifiedDiskFileGuard {
         let Ok(meta) = file.metadata() else {
             return false;
         };
-        if !meta.is_file() || meta.len() != self.file_len {
+        if !self.matches_len_and_inode(&meta) {
             return false;
         }
-        let Some((mtime_sec, mtime_nsec)) = extract_mtime(&meta) else {
-            return false;
-        };
-        if mtime_sec != self.mtime_sec || mtime_nsec != self.mtime_nsec {
+        if extract_file_mtime(&meta) != Some((self.mtime_sec, self.mtime_nsec)) {
             return false;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != self.dev || meta.ino() != self.ino {
-                return false;
-            }
-        }
-        let want = self.file_len.min(16_384) as usize;
-        let mut buf = [0u8; 16_384];
-        if want > 0 && file.read_exact(&mut buf[..want]).is_err() {
-            return false;
-        }
-        let actual_md5: [u8; 16] = Md5::digest(&buf[..want]).into();
-        actual_md5 == self.prefix_16k_md5
+        read_open_file_prefix_16k_md5(&mut file, self.file_len).ok() == Some(self.prefix_16k_md5)
     }
 }
 
@@ -757,51 +719,6 @@ fn is_staging_slot_path(path: &Path) -> bool {
     })
 }
 
-fn find_par2_magic(haystack: &[u8]) -> Option<usize> {
-    haystack.windows(8).position(|w| w == PAR2_MAGIC)
-}
-
-/// Parse only PAR2 metadata packets (`Main`, `FileDesc`, `IFSC`, `Creator`) from `data`,
-/// verifying every packet's MD5 while skipping `RecvSlic` bodies so recovery slice payloads
-/// are never duplicated on the heap.
-fn parse_par2_metadata_bytes(data: &[u8], sets: &mut HashMap<[u8; 16], Par2Set>) -> usize {
-    let mut pos = 0usize;
-    let mut parsed_packets = 0usize;
-    while pos + 64 <= data.len() {
-        if &data[pos..pos + 8] != PAR2_MAGIC {
-            if let Some(rel) = find_par2_magic(&data[pos + 1..]) {
-                pos += 1 + rel;
-                continue;
-            }
-            break;
-        }
-        let pkt_len = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
-        if pkt_len < 64 || pos.saturating_add(pkt_len) > data.len() {
-            pos += 8;
-            continue;
-        }
-        let expected_hash: [u8; 16] = data[pos + 16..pos + 32].try_into().unwrap();
-        let actual_hash: [u8; 16] = Md5::digest(&data[pos + 32..pos + pkt_len]).into();
-        if actual_hash != expected_hash {
-            pos += 8;
-            continue;
-        }
-        let set_id: [u8; 16] = data[pos + 32..pos + 48].try_into().unwrap();
-        let pkt_type: [u8; 16] = data[pos + 48..pos + 64].try_into().unwrap();
-        if &pkt_type != TYPE_RECV_SLIC {
-            let body = &data[pos + 64..pos + pkt_len];
-            let entry = sets
-                .entry(set_id)
-                .or_insert_with(|| Par2Set::new_empty(set_id));
-            if apply_par2_metadata_packet(entry, &pkt_type, body) {
-                parsed_packets += 1;
-            }
-        }
-        pos += pkt_len;
-    }
-    parsed_packets
-}
-
 impl NestedPar2Cache {
     pub fn new() -> Self {
         Self::default()
@@ -1099,15 +1016,8 @@ impl NestedPar2Cache {
             return;
         }
         if let Some(pg) = prev_guard {
-            if pg.file_len != meta.len() {
+            if !pg.matches_len_and_inode(&meta) {
                 return;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.dev() != pg.dev || meta.ino() != pg.ino {
-                    return;
-                }
             }
         }
         let Some(guard) =
@@ -1325,17 +1235,11 @@ impl NestedPar2Cache {
         let next_guard = prev_guard
             .and_then(|pg| {
                 let meta = std::fs::metadata(&norm_dst).ok()?;
-                if !meta.is_file() || meta.len() != pg.file_len {
-                    return None;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.dev() != pg.dev || meta.ino() != pg.ino {
-                        return None;
-                    }
-                }
-                VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, pg.prefix_16k_md5)
+                pg.matches_len_and_inode(&meta)
+                    .then(|| {
+                        VerifiedDiskFileGuard::from_metadata_and_prefix(&meta, pg.prefix_16k_md5)
+                    })
+                    .flatten()
             })
             .or_else(|| VerifiedDiskFileGuard::capture_from_disk(&norm_dst));
 

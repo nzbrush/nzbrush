@@ -16,10 +16,7 @@ use std::sync::atomic::AtomicBool;
 
 pub fn update_report_recovery_slices(set: &Par2Set, report: &mut Par2VerifyReport) {
     report.available_recovery_slices = set.recovery_slices.len();
-    let has_unsafe = report.files.iter().any(|f| f.unsafe_path);
-    report.repairable = !has_unsafe
-        && (!report.needs_repair
-            || report.available_recovery_slices >= report.missing_or_damaged_slices);
+    report.update_repairable();
 }
 
 /// Returns true if `filename`'s extension matches any entry in `ignore_exts`
@@ -105,12 +102,8 @@ pub fn apply_quick_check_ext_ignore(
     }
 
     report.missing_or_damaged_slices = 0;
-    let non_ignored_needs_reconstruction = report
-        .files
-        .iter()
-        .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
-    report.needs_repair = non_ignored_needs_reconstruction;
-    report.repairable = true;
+    report.recompute_repair_flags();
+    let non_ignored_needs_reconstruction = report.needs_repair;
 
     Some(QuickCheckIgnoreResult {
         skipped_files,
@@ -165,12 +158,7 @@ pub fn refresh_recovery_slices(
                 .filter(|f| !f.ignored)
                 .map(|f| f.damaged_slices.len())
                 .sum();
-            let has_unsafe = refreshed.files.iter().any(|f| f.unsafe_path);
-            refreshed.needs_repair = refreshed.missing_or_damaged_slices > 0
-                || has_unsafe
-                || refreshed.files.iter().any(|f| {
-                    !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path))
-                });
+            refreshed.recompute_repair_flags();
         }
         *report = refreshed;
     }
@@ -228,7 +216,15 @@ pub fn verify_par2_set(
     work_dir: &Path,
     streaming: Option<&StreamingPar2Verifier>,
 ) -> Result<Par2VerifyReport> {
-    verify_par2_set_with_mode(set, work_dir, streaming, false)
+    verify_par2_set_with_exclusions_and_threads_cancellable(
+        set,
+        work_dir,
+        streaming,
+        false,
+        &HashSet::new(),
+        0,
+        None,
+    )
 }
 
 /// Verify all recovery files in a PAR2 set with explicit full-MD5 mode control.
@@ -242,7 +238,15 @@ pub fn verify_par2_set_with_mode(
     streaming: Option<&StreamingPar2Verifier>,
     full_md5_verify: bool,
 ) -> Result<Par2VerifyReport> {
-    verify_par2_set_cancellable(set, work_dir, streaming, full_md5_verify, None)
+    verify_par2_set_with_exclusions_and_threads_cancellable(
+        set,
+        work_dir,
+        streaming,
+        full_md5_verify,
+        &HashSet::new(),
+        0,
+        None,
+    )
 }
 
 /// Return the canonical on-disk paths of files in `vrep` that exist on disk and matched at least
