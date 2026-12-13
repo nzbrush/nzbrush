@@ -165,7 +165,7 @@ async fn test_static_stream_transient_disconnect_after_provider_death_fails_over
 
 #[tokio::test]
 async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
-    use super::super::stream::GroupQueueState;
+    use super::super::dynamic_stream::{DynamicGroupState, NextDynamicGroup};
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -179,17 +179,23 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     let prov_a = pool.providers.lock()[0].clone();
 
     let make_group = |live_workers: usize, in_flight_total: usize| {
-        Arc::new(Mutex::new(GroupQueueState {
+        Arc::new(Mutex::new(DynamicGroupState {
             queue: VecDeque::new(),
             in_flight_total,
+            input_closed: true,
+            provider_names: vec!["prov_a".to_string()],
             alive_providers: vec![true],
             live_workers_by_provider: vec![live_workers],
-            fallthrough: Vec::new(),
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
-            group_limit_hit: None,
             auth_failure: None,
+            group_limit_hit: None,
+            group_auth_hit: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
         }))
@@ -205,20 +211,22 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
         woke.as_mut().enable();
 
         let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
-        pool.run_stream_worker(
+        let downstream: Arc<[NextDynamicGroup]> = Arc::from([]);
+        pool.run_dynamic_stream_worker(
             Arc::clone(&prov_a),
             0,
             0,
-            false,
             2,
-            None,
             ArticleProviderContext::default(),
             Arc::clone(&shared),
             Arc::clone(&work_notify),
+            downstream,
             result_tx,
+            StreamControl::new(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(true)),
+            false,
+            false,
         )
         .await;
 
@@ -242,20 +250,22 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
         woke.as_mut().enable();
 
         let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
-        pool.run_stream_worker(
+        let downstream: Arc<[NextDynamicGroup]> = Arc::from([]);
+        pool.run_dynamic_stream_worker(
             Arc::clone(&prov_a),
             0,
             0,
-            false,
             2,
-            None,
             ArticleProviderContext::default(),
             Arc::clone(&shared),
             Arc::clone(&work_notify),
+            downstream,
             result_tx,
+            StreamControl::new(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(true)),
+            false,
+            false,
         )
         .await;
 
@@ -278,21 +288,25 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
         tokio::pin!(woke);
         woke.as_mut().enable();
 
+        let control = StreamControl::new();
+        control.request_stop_sending();
         let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
-        pool.run_stream_worker(
+        let downstream: Arc<[NextDynamicGroup]> = Arc::from([]);
+        pool.run_dynamic_stream_worker(
             prov_a,
             0,
             0,
-            false,
             2,
-            None,
             ArticleProviderContext::default(),
             Arc::clone(&shared),
             Arc::clone(&work_notify),
+            downstream,
             result_tx,
-            Arc::new(AtomicBool::new(true)),
+            control,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(true)),
+            false,
+            false,
         )
         .await;
 
@@ -309,7 +323,10 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
 
 #[tokio::test]
 async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_preserves_limit() {
-    use super::super::stream::{GroupQueueState, QueuedItem};
+    use super::super::dynamic_error::DynamicWorkerCtx;
+    use super::super::dynamic_stream::{
+        DynamicGroupState, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
+    };
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -332,7 +349,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         .clone();
 
     // Mark an active sibling connection so `prov_a.has_active_or_connecting() == true`
-    // (ensures S4 would falsely enter excess-worker drop if `st.alive_providers[p_idx]` were removed).
+    // (ensures dead-provider branch runs before excess-worker park branch).
     prov_a.on_connect_success();
     assert!(prov_a.has_active_or_connecting());
 
@@ -348,61 +365,98 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         single_retry_only: false,
     };
 
-    {
-        let shared = Mutex::new(GroupQueueState {
+    let make_downstream = || {
+        let backup = Arc::new(Mutex::new(DynamicGroupState {
             queue: VecDeque::new(),
-            in_flight_total: 1,
-            alive_providers: vec![false],
-            live_workers_by_provider: vec![2],
-            fallthrough: Vec::new(),
+            in_flight_total: 0,
+            input_closed: false,
+            provider_names: vec!["backup".to_string()],
+            alive_providers: vec![true],
+            live_workers_by_provider: vec![1],
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
-            group_limit_hit: Some(group_tu.clone()),
             auth_failure: None,
+            group_limit_hit: None,
+            group_auth_hit: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        }));
+        let notify = Arc::new(Notify::new());
+        let groups: Vec<NextDynamicGroup> = vec![(Arc::clone(&backup), notify, 1usize)];
+        (backup, groups)
+    };
+
+    {
+        let shared = Mutex::new(DynamicGroupState {
+            queue: VecDeque::new(),
+            in_flight_total: 1,
+            input_closed: false,
+            provider_names: vec!["prov_a".to_string()],
+            alive_providers: vec![false],
+            live_workers_by_provider: vec![2],
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            auth_failure: None,
+            group_limit_hit: Some(group_tu.clone()),
+            group_auth_hit: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
         });
+        let (backup, downstream_groups) = make_downstream();
 
-        let item = QueuedItem {
+        let item = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 11,
                 message_id: "<s3-s4-dead-limit@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![1],
             done_providers: vec![false],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
 
         let mut local_in_flight = VecDeque::new();
         let mut to_send = Vec::new();
         let work_notify = Notify::new();
+        let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
-        let stop_notify = Notify::new();
-
-        let should_exit = pool.handle_stream_conn_error(
-            &shared,
+        let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
+        let ctx = ArticleProviderContext::default();
+        let env = DynamicWorkerCtx::new(
             &prov_a,
-            &ArticleProviderContext::default(),
-            0,
-            0,
-            true,
-            "prov_a",
-            false,
-            false,
-            2,
+            (0, 0, 2),
+            &ctx,
+            (&shared, &work_notify, &downstream_groups),
+            (&control, &internal_stop),
+        );
+
+        let should_exit = pool.handle_dynamic_conn_error(
+            &env,
             true,
             NntpError::ConnectionLimit("502 Too many connections".into()),
             Some(item),
             &mut local_in_flight,
             &mut to_send,
-            &work_notify,
-            &internal_stop,
-            &stop_notify,
+            &mut terminal_errors,
         );
 
         assert!(
@@ -417,88 +471,106 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         assert_eq!(st.live_workers_by_provider[0], 1);
         assert_eq!(st.in_flight_total, 0);
         assert!(st.queue.is_empty());
-        assert_eq!(st.fallthrough.len(), 1);
+        let dst = backup.lock();
+        assert_eq!(dst.queue.len(), 1);
         assert_eq!(
-            st.fallthrough[0]
+            dst.queue[0]
                 .connection_limit_hit
                 .as_ref()
                 .map(|tu| tu.server_name.as_str()),
             Some("prov_a"),
-            "fallthrough item must inherit group_limit_hit from GroupQueueState"
+            "forwarded item must inherit group_limit_hit from DynamicGroupState"
         );
-        assert_eq!(st.fallthrough[0].attempts_by_provider[0], 0);
+        assert_eq!(dst.queue[0].attempts_by_provider[0], 0);
     }
 
-    // Also verify the alive-provider excess-worker drop branch routes already-done items via
-    // `requeue_or_fallthrough` (rather than blindly pushing back onto `st.queue`).
+    // Also verify the alive-provider excess-worker park branch routes already-done items via
+    // `requeue_or_route_dynamic_item` (rather than blindly pushing back onto `st.queue`).
     {
-        let shared = Mutex::new(GroupQueueState {
+        let shared = Mutex::new(DynamicGroupState {
             queue: VecDeque::new(),
             in_flight_total: 2,
+            input_closed: false,
+            provider_names: vec!["prov_a".to_string()],
             alive_providers: vec![true],
             live_workers_by_provider: vec![2],
-            fallthrough: Vec::new(),
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
-            group_limit_hit: Some(group_tu),
             auth_failure: None,
+            group_limit_hit: Some(group_tu),
+            group_auth_hit: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
         });
+        let (backup, downstream_groups) = make_downstream();
 
-        let head_item = QueuedItem {
+        let head_item = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 12,
                 message_id: "<s4-excess-head@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![1],
             done_providers: vec![true],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
-        let collateral_item = QueuedItem {
+        let collateral_item = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 13,
                 message_id: "<s4-excess-collateral@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![1],
             done_providers: vec![true],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
 
         let mut local_in_flight = VecDeque::from([collateral_item]);
         let mut to_send = Vec::new();
         let work_notify = Notify::new();
+        let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
-        let stop_notify = Notify::new();
-
-        let should_exit = pool.handle_stream_conn_error(
-            &shared,
+        let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
+        let ctx = ArticleProviderContext::default();
+        let env = DynamicWorkerCtx::new(
             &prov_a,
-            &ArticleProviderContext::default(),
-            0,
-            0,
-            true,
-            "prov_a",
-            false,
-            false,
-            2,
+            (0, 0, 2),
+            &ctx,
+            (&shared, &work_notify, &downstream_groups),
+            (&control, &internal_stop),
+        );
+
+        let should_exit = pool.handle_dynamic_conn_error(
+            &env,
             true,
             NntpError::ConnectionLimit("502 Too many connections".into()),
             Some(head_item),
             &mut local_in_flight,
             &mut to_send,
-            &work_notify,
-            &internal_stop,
-            &stop_notify,
+            &mut terminal_errors,
         );
 
         assert!(should_exit);
@@ -507,8 +579,9 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
         assert_eq!(st.live_workers_by_provider[0], 1);
         assert_eq!(st.in_flight_total, 0);
         assert!(st.queue.is_empty());
-        assert_eq!(st.fallthrough.len(), 2);
-        assert!(st.fallthrough.iter().all(|q| {
+        let dst = backup.lock();
+        assert_eq!(dst.queue.len(), 2);
+        assert!(dst.queue.iter().all(|q| {
             q.attempts_by_provider[0] == 0
                 && q.connection_limit_hit
                     .as_ref()
@@ -522,7 +595,10 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
 
 #[test]
 fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead() {
-    use super::super::stream::{GroupQueueState, QueuedItem};
+    use super::super::dynamic_stream::{
+        requeue_or_route_dynamic_item, DynamicGroupState, DynamicQueuedItem, NextDynamicGroup,
+        TerminalErrorEntry,
+    };
     use std::collections::VecDeque;
 
     let group_tu = TemporaryProviderUnavailable {
@@ -537,43 +613,93 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
         single_retry_only: false,
     };
 
-    // Dead provider: item must route to `fallthrough` and inherit `group_limit_hit`.
-    {
-        let mut st = GroupQueueState {
+    let make_backup = || {
+        let backup = Arc::new(Mutex::new(DynamicGroupState {
             queue: VecDeque::new(),
             in_flight_total: 0,
-            alive_providers: vec![false],
-            live_workers_by_provider: vec![0],
-            fallthrough: Vec::new(),
+            input_closed: false,
+            provider_names: vec!["backup".to_string()],
+            alive_providers: vec![true],
+            live_workers_by_provider: vec![1],
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
-            group_limit_hit: Some(group_tu),
             auth_failure: None,
+            group_limit_hit: None,
+            group_auth_hit: None,
+            provider_warnings: Vec::new(),
+            quota_alerts: Vec::new(),
+        }));
+        let groups: Vec<NextDynamicGroup> = vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
+        (backup, groups)
+    };
+
+    // Dead provider: item must route to downstream backup and inherit `group_limit_hit`.
+    {
+        let mut st = DynamicGroupState {
+            queue: VecDeque::new(),
+            in_flight_total: 0,
+            input_closed: false,
+            provider_names: vec!["prov_a".to_string()],
+            alive_providers: vec![false],
+            live_workers_by_provider: vec![0],
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
+            cancelled_out: Vec::new(),
+            required_failure: None,
+            temporary_unavailable: None,
+            auth_failure: None,
+            group_limit_hit: Some(group_tu),
+            group_auth_hit: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
         };
-        let item = QueuedItem {
+        let (backup, downstream_groups) = make_backup();
+        let item = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 21,
                 message_id: "<s5-dead-requeue@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![0],
             done_providers: vec![false],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
+        let control = StreamControl::new();
+        let internal_stop = AtomicBool::new(false);
+        let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
-        st.requeue_or_fallthrough(item);
+        requeue_or_route_dynamic_item(
+            None,
+            &mut st,
+            item,
+            &downstream_groups,
+            &control,
+            &internal_stop,
+            &mut terminal_errors,
+        );
 
         assert!(st.queue.is_empty());
-        assert_eq!(st.fallthrough.len(), 1);
-        assert_eq!(st.fallthrough[0].item.id, 21);
+        let dst = backup.lock();
+        assert_eq!(dst.queue.len(), 1);
+        assert_eq!(dst.queue[0].item.id, 21);
         assert_eq!(
-            st.fallthrough[0]
+            dst.queue[0]
                 .connection_limit_hit
                 .as_ref()
                 .map(|tu| tu.server_name.as_str()),
@@ -581,61 +707,94 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
         );
     }
 
-    // Alive untried provider: item must be pushed to the front of `st.queue`, leaving `fallthrough` empty.
+    // Alive untried provider: item must be pushed to the front of `st.queue`, leaving downstream empty.
     {
-        let existing = QueuedItem {
+        let existing = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 99,
                 message_id: "<s5-existing@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![0],
             done_providers: vec![false],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
-        let mut st = GroupQueueState {
+        let mut st = DynamicGroupState {
             queue: VecDeque::from([existing]),
             in_flight_total: 0,
+            input_closed: false,
+            provider_names: vec!["prov_a".to_string()],
             alive_providers: vec![true],
             live_workers_by_provider: vec![1],
-            fallthrough: Vec::new(),
+            excess_parked_by_provider: vec![0],
+            ramp_permit_tokens: vec![0],
+            ramp_success_counter: vec![0],
+            ramp_success_threshold: vec![16],
             cancelled_out: Vec::new(),
             required_failure: None,
             temporary_unavailable: None,
-            group_limit_hit: None,
             auth_failure: None,
+            group_limit_hit: None,
+            group_auth_hit: None,
             provider_warnings: Vec::new(),
             quota_alerts: Vec::new(),
         };
-        let item = QueuedItem {
+        let (backup, downstream_groups) = make_backup();
+        let item = DynamicQueuedItem {
             item: FetchWorkItem {
                 id: 22,
                 message_id: "<s5-alive-requeue@test>".to_string(),
                 expected_bytes: 0,
             },
+            group: None,
+            post_date: None,
+            retention_excluded: Vec::new(),
             attempts_by_provider: vec![1],
             done_providers: vec![false],
+            tried_providers: Vec::new(),
             last_error: None,
+            corrupt_payload_err: None,
             connection_limit_hit: None,
             primary_auth_hit: None,
             saw_healthy_430: false,
+            from_corrupt_failover: false,
         };
+        let control = StreamControl::new();
+        let internal_stop = AtomicBool::new(false);
+        let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
-        st.requeue_or_fallthrough(item);
+        requeue_or_route_dynamic_item(
+            None,
+            &mut st,
+            item,
+            &downstream_groups,
+            &control,
+            &internal_stop,
+            &mut terminal_errors,
+        );
 
         assert_eq!(st.queue.len(), 2);
         assert_eq!(st.queue[0].item.id, 22);
         assert_eq!(st.queue[1].item.id, 99);
-        assert!(st.fallthrough.is_empty());
+        assert!(backup.lock().queue.is_empty());
     }
 }
 
 #[tokio::test]
 async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
-    use super::super::stream::{GroupQueueState, QueuedItem};
+    use super::super::dynamic_error::DynamicWorkerCtx;
+    use super::super::dynamic_stream::{
+        DynamicGroupState, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
+    };
     use std::collections::VecDeque;
 
     let pool = Arc::new(ProviderPool::new(
@@ -657,60 +816,92 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
         .expect("prov_a must exist")
         .clone();
 
-    let shared = Mutex::new(GroupQueueState {
+    let shared = Mutex::new(DynamicGroupState {
         queue: VecDeque::new(),
         in_flight_total: 1,
+        input_closed: false,
+        provider_names: vec!["prov_a".to_string()],
         alive_providers: vec![false],
         live_workers_by_provider: vec![2],
-        fallthrough: Vec::new(),
+        excess_parked_by_provider: vec![0],
+        ramp_permit_tokens: vec![0],
+        ramp_success_counter: vec![0],
+        ramp_success_threshold: vec![16],
         cancelled_out: Vec::new(),
         required_failure: None,
         temporary_unavailable: None,
-        group_limit_hit: None,
         auth_failure: None,
+        group_limit_hit: None,
+        group_auth_hit: None,
         provider_warnings: Vec::new(),
         quota_alerts: Vec::new(),
     });
+    let backup = Arc::new(Mutex::new(DynamicGroupState {
+        queue: VecDeque::new(),
+        in_flight_total: 0,
+        input_closed: false,
+        provider_names: vec!["backup".to_string()],
+        alive_providers: vec![true],
+        live_workers_by_provider: vec![1],
+        excess_parked_by_provider: vec![0],
+        ramp_permit_tokens: vec![0],
+        ramp_success_counter: vec![0],
+        ramp_success_threshold: vec![16],
+        cancelled_out: Vec::new(),
+        required_failure: None,
+        temporary_unavailable: None,
+        auth_failure: None,
+        group_limit_hit: None,
+        group_auth_hit: None,
+        provider_warnings: Vec::new(),
+        quota_alerts: Vec::new(),
+    }));
+    let downstream_groups: Vec<NextDynamicGroup> =
+        vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
 
-    let item_with_attempts_1 = QueuedItem {
+    let item_with_attempts_1 = DynamicQueuedItem {
         item: FetchWorkItem {
             id: 31,
             message_id: "<s6-transient-dead@test>".to_string(),
             expected_bytes: 0,
         },
+        group: None,
+        post_date: None,
+        retention_excluded: Vec::new(),
         attempts_by_provider: vec![1],
         done_providers: vec![false],
+        tried_providers: Vec::new(),
         last_error: None,
+        corrupt_payload_err: None,
         connection_limit_hit: None,
         primary_auth_hit: None,
         saw_healthy_430: false,
+        from_corrupt_failover: false,
     };
 
     let mut local_in_flight = VecDeque::new();
     let mut to_send = Vec::new();
     let work_notify = Notify::new();
+    let control = StreamControl::new();
     let internal_stop = AtomicBool::new(false);
-    let stop_notify = Notify::new();
-
-    let should_exit = pool.handle_stream_conn_error(
-        &shared,
+    let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
+    let ctx = ArticleProviderContext::default();
+    let env = DynamicWorkerCtx::new(
         &prov_a,
-        &ArticleProviderContext::default(),
-        0,
-        0,
-        true,
-        "prov_a",
-        false,
-        false,
-        2,
+        (0, 0, 2),
+        &ctx,
+        (&shared, &work_notify, &downstream_groups),
+        (&control, &internal_stop),
+    );
+
+    let should_exit = pool.handle_dynamic_conn_error(
+        &env,
         false,
         NntpError::ConnectionClosed,
         Some(item_with_attempts_1),
         &mut local_in_flight,
         &mut to_send,
-        &work_notify,
-        &internal_stop,
-        &stop_notify,
+        &mut terminal_errors,
     );
 
     assert!(
@@ -720,6 +911,7 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
     let st = shared.lock();
     assert_eq!(st.in_flight_total, 0);
     assert!(st.queue.is_empty());
-    assert_eq!(st.fallthrough.len(), 1);
-    assert_eq!(st.fallthrough[0].item.id, 31);
+    let dst = backup.lock();
+    assert_eq!(dst.queue.len(), 1);
+    assert_eq!(dst.queue[0].item.id, 31);
 }

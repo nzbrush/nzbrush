@@ -1,4 +1,4 @@
-use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader};
+use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader, StatusLine};
 use crate::proxy::{connect_tcp_with_proxy, has_http_scheme_prefix, is_no_proxy};
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig, TlsVerifyLevel};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -63,7 +63,7 @@ impl AsyncWrite for NntpTransport {
     }
 }
 
-/// Single authenticated NNTP connection supporting batched and sliding-window pipelined `BODY` commands.
+/// Single authenticated NNTP connection supporting sliding-window pipelined `BODY` commands.
 pub struct NntpConnection {
     transport: NntpTransport,
     reader: NntpStreamReader,
@@ -100,7 +100,22 @@ impl NntpConnection {
         let connect_start = Instant::now();
         let timeout = Duration::from_secs(server.timeout_secs.max(1));
         let proxy_mode = proxy_mode_for(&server.host, proxy);
-        let tcp = match connect_tcp_with_proxy(
+        let warn_fail = |reason: &dyn std::fmt::Display, msg: &'static str| {
+            let safe_reason = redact_urls_in_text(&reason.to_string());
+            tracing::warn!(
+                component = "nntp",
+                server = %server.name,
+                host = %server.host,
+                port = server.port,
+                ssl = server.ssl,
+                proxy_mode,
+                latency_ms = connect_start.elapsed().as_millis() as u64,
+                reason = %safe_reason,
+                "{msg}"
+            );
+        };
+
+        let tcp = connect_tcp_with_proxy(
             &server.host,
             server.port,
             server.ip_version,
@@ -108,91 +123,32 @@ impl NntpConnection {
             timeout,
         )
         .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let safe_reason = redact_urls_in_text(&e.to_string());
-                tracing::warn!(
-                    component = "nntp",
-                    server = %server.name,
-                    host = %server.host,
-                    port = server.port,
-                    ssl = server.ssl,
-                    proxy_mode,
-                    latency_ms = connect_start.elapsed().as_millis() as u64,
-                    reason = %safe_reason,
-                    "NNTP TCP/proxy connect failed"
-                );
-                return Err(e);
-            }
-        };
+        .inspect_err(|e| warn_fail(e, "NNTP TCP/proxy connect failed"))?;
         let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
             let tls_cfg = match tls_config {
                 Some(cfg) => cfg,
-                None => match build_tls_client_config(server) {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %server.name,
-                            host = %server.host,
-                            port = server.port,
-                            proxy_mode,
-                            reason = %e,
-                            "NNTP TLS configuration failed"
-                        );
-                        return Err(e);
-                    }
-                },
+                None => build_tls_client_config(server)
+                    .inspect_err(|e| warn_fail(e, "NNTP TLS configuration failed"))?,
             };
             let connector = TlsConnector::from(tls_cfg);
-            let sni = match ServerName::try_from(server.host.clone()) {
-                Ok(sni) => sni,
-                Err(_) => {
-                    let err = NntpError::Tls(format!("Invalid TLS server name: {}", server.host));
-                    tracing::warn!(
-                        component = "nntp",
-                        server = %server.name,
-                        host = %server.host,
-                        port = server.port,
-                        proxy_mode,
-                        reason = %err,
-                        "NNTP TLS server name invalid"
-                    );
-                    return Err(err);
-                }
-            };
+            let sni = ServerName::try_from(server.host.clone()).map_err(|_| {
+                let err = NntpError::Tls(format!("Invalid TLS server name: {}", server.host));
+                warn_fail(&err, "NNTP TLS server name invalid");
+                err
+            })?;
             let buffered_tcp = BufReader::with_capacity(TLS_TCP_READ_BUF_CAPACITY, tcp);
             let tls_stream =
                 match tokio::time::timeout(timeout, connector.connect(sni, buffered_tcp)).await {
                     Ok(Ok(stream)) => stream,
                     Ok(Err(e)) => {
                         let err = NntpError::Tls(format!("TLS handshake failed: {e}"));
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %server.name,
-                            host = %server.host,
-                            port = server.port,
-                            proxy_mode,
-                            latency_ms = connect_start.elapsed().as_millis() as u64,
-                            reason = %err,
-                            "NNTP TLS handshake failed"
-                        );
+                        warn_fail(&err, "NNTP TLS handshake failed");
                         return Err(err);
                     }
                     Err(_) => {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %server.name,
-                            host = %server.host,
-                            port = server.port,
-                            proxy_mode,
-                            latency_ms = connect_start.elapsed().as_millis() as u64,
-                            reason = "TLS handshake timeout",
-                            "NNTP TLS handshake timed out"
-                        );
+                        warn_fail(&"TLS handshake timeout", "NNTP TLS handshake timed out");
                         return Err(NntpError::Timeout);
                     }
                 };
@@ -212,23 +168,10 @@ impl NntpConnection {
         };
 
         // Read NNTP greeting (200 or 201)
-        let greeting = match conn.read_status_timeout().await {
-            Ok(st) => st,
-            Err(e) => {
-                tracing::warn!(
-                    component = "nntp",
-                    server = %server.name,
-                    host = %server.host,
-                    port = server.port,
-                    ssl = server.ssl,
-                    proxy_mode,
-                    latency_ms = connect_start.elapsed().as_millis() as u64,
-                    reason = %e,
-                    "NNTP greeting read failed"
-                );
-                return Err(e);
-            }
-        };
+        let greeting = conn
+            .read_status_timeout()
+            .await
+            .inspect_err(|e| warn_fail(e, "NNTP greeting read failed"))?;
         if greeting.code != 200 && greeting.code != 201 {
             let err = greeting.classify_error();
             tracing::warn!(
@@ -291,88 +234,58 @@ impl NntpConnection {
         }
     }
 
-    async fn authenticate(&mut self, user: &str, pass: &str) -> NntpResult<()> {
-        let cmd = format!("AUTHINFO USER {user}\r\n");
+    async fn send_auth_step(&mut self, stage: &'static str, cmd: &str) -> NntpResult<StatusLine> {
         if let Err(e) = self.write_all_timeout(cmd.as_bytes()).await {
             tracing::warn!(
                 component = "nntp",
                 server = %self.server_name,
-                stage = "user_write",
+                stage = %format_args!("{stage}_write"),
                 reason = %e,
                 "NNTP authentication I/O failed"
             );
             return Err(e);
         }
-        let st = match self.read_status_timeout().await {
-            Ok(st) => st,
-            Err(e) => {
-                tracing::warn!(
-                    component = "nntp",
-                    server = %self.server_name,
-                    stage = "user_read",
-                    reason = %e,
-                    "NNTP authentication I/O failed"
-                );
-                return Err(e);
-            }
-        };
-        match st.code {
-            281 => return Ok(()),
-            381 => {}
-            _ => {
-                let err = st.classify_auth_error();
-                tracing::warn!(
-                    component = "nntp",
-                    server = %self.server_name,
-                    stage = "user",
-                    code = st.code,
-                    reason = %st.message,
-                    classified = %err,
-                    "NNTP authentication failed"
-                );
-                return Err(err);
-            }
-        }
-
-        let cmd_pass = format!("AUTHINFO PASS {pass}\r\n");
-        if let Err(e) = self.write_all_timeout(cmd_pass.as_bytes()).await {
+        self.read_status_timeout().await.inspect_err(|e| {
             tracing::warn!(
                 component = "nntp",
                 server = %self.server_name,
-                stage = "pass_write",
+                stage = %format_args!("{stage}_read"),
                 reason = %e,
                 "NNTP authentication I/O failed"
             );
-            return Err(e);
+        })
+    }
+
+    fn fail_auth_status(&self, stage: &'static str, st: &StatusLine) -> NntpError {
+        let err = st.classify_auth_error();
+        tracing::warn!(
+            component = "nntp",
+            server = %self.server_name,
+            stage,
+            code = st.code,
+            reason = %st.message,
+            classified = %err,
+            "NNTP authentication failed"
+        );
+        err
+    }
+
+    async fn authenticate(&mut self, user: &str, pass: &str) -> NntpResult<()> {
+        let st = self
+            .send_auth_step("user", &format!("AUTHINFO USER {user}\r\n"))
+            .await?;
+        match st.code {
+            281 => return Ok(()),
+            381 => {}
+            _ => return Err(self.fail_auth_status("user", &st)),
         }
-        let st2 = match self.read_status_timeout().await {
-            Ok(st) => st,
-            Err(e) => {
-                tracing::warn!(
-                    component = "nntp",
-                    server = %self.server_name,
-                    stage = "pass_read",
-                    reason = %e,
-                    "NNTP authentication I/O failed"
-                );
-                return Err(e);
-            }
-        };
+
+        let st2 = self
+            .send_auth_step("pass", &format!("AUTHINFO PASS {pass}\r\n"))
+            .await?;
         match st2.code {
             281 => Ok(()),
-            _ => {
-                let err = st2.classify_auth_error();
-                tracing::warn!(
-                    component = "nntp",
-                    server = %self.server_name,
-                    stage = "pass",
-                    code = st2.code,
-                    reason = %st2.message,
-                    classified = %err,
-                    "NNTP authentication failed"
-                );
-                Err(err)
-            }
+            _ => Err(self.fail_auth_status("pass", &st2)),
         }
     }
 
@@ -440,6 +353,34 @@ impl NntpConnection {
         res
     }
 
+    async fn read_body_status(&mut self) -> Result<(), (NntpError, bool)> {
+        match self.read_status_timeout().await {
+            Ok(st) => match st.code {
+                222 => Ok(()),
+                430 => Err((NntpError::ArticleNotFound, true)),
+                _ => {
+                    let err = st.classify_error();
+                    let healthy = !err.breaks_connection();
+                    Err((err, healthy))
+                }
+            },
+            Err(e) => Err((e, false)),
+        }
+    }
+
+    fn finish_body_read<T>(
+        &self,
+        start_wire: u64,
+        outcome: Result<NntpResult<T>, (NntpError, bool)>,
+    ) -> (NntpResult<T>, u64, bool) {
+        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
+        match outcome {
+            Ok(Ok(val)) => (Ok(val), wire, true),
+            Ok(Err(e)) => (Err(e), wire, false),
+            Err((e, healthy)) => (Err(e), wire, healthy),
+        }
+    }
+
     /// Read a single in-flight `BODY` response from the connection.
     ///
     /// Returns `(outcome, wire_bytes, healthy)`:
@@ -453,34 +394,11 @@ impl NntpConnection {
         expected_bytes: usize,
     ) -> (NntpResult<Vec<u8>>, u64, bool) {
         let start_wire = self.reader.bytes_consumed();
-        match self.read_status_timeout().await {
-            Ok(st) => match st.code {
-                222 => match self.read_body_timeout_with_hint(expected_bytes).await {
-                    Ok(body) => {
-                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                        (Ok(body), wire, true)
-                    }
-                    Err(e) => {
-                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                        (Err(e), wire, false)
-                    }
-                },
-                430 => {
-                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                    (Err(NntpError::ArticleNotFound), wire, true)
-                }
-                _ => {
-                    let err = st.classify_error();
-                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                    let healthy = !err.breaks_connection();
-                    (Err(err), wire, healthy)
-                }
-            },
-            Err(e) => {
-                let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                (Err(e), wire, false)
-            }
-        }
+        let outcome = match self.read_body_status().await {
+            Ok(()) => Ok(self.read_body_timeout_with_hint(expected_bytes).await),
+            Err(e) => Err(e),
+        };
+        self.finish_body_read(start_wire, outcome)
     }
 
     /// Read a single in-flight `BODY` response and incrementally yEnc-decode directly from the
@@ -498,93 +416,11 @@ impl NntpConnection {
         bool,
     ) {
         let start_wire = self.reader.bytes_consumed();
-        match self.read_status_timeout().await {
-            Ok(st) => match st.code {
-                222 => match self.read_yenc_body_timeout_with_hint(expected_bytes).await {
-                    Ok(decoded) => {
-                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                        (Ok(decoded), wire, true)
-                    }
-                    Err(e) => {
-                        let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                        (Err(e), wire, false)
-                    }
-                },
-                430 => {
-                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                    (Err(NntpError::ArticleNotFound), wire, true)
-                }
-                _ => {
-                    let err = st.classify_error();
-                    let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                    let healthy = !err.breaks_connection();
-                    (Err(err), wire, healthy)
-                }
-            },
-            Err(e) => {
-                let wire = self.reader.bytes_consumed().saturating_sub(start_wire);
-                (Err(e), wire, false)
-            }
-        }
-    }
-
-    /// Fetch a single article body (`BODY <bracketed_id>`).
-    pub async fn fetch_body(&mut self, bracketed_id: &str) -> (NntpResult<Vec<u8>>, bool) {
-        self.clear_queued_commands();
-        self.queue_body_command(bracketed_id);
-        if let Err(e) = self.flush_commands().await {
-            return (Err(e), false);
-        }
-        let (res, _wire, healthy) = self.read_body_response(0).await;
-        (res, healthy)
-    }
-
-    /// Fetch a batch of articles using NNTP pipelining (`BODY <id>`), strictly correlating
-    /// FIFO responses to their requested Message-IDs.
-    ///
-    /// Returns a vector of results matching `bracketed_ids` in exact order, plus a `bool`
-    /// indicating whether the connection remains healthy and reusable (`true`) or must be
-    /// discarded/reconnected (`false`).
-    pub async fn fetch_bodies_pipelined(
-        &mut self,
-        bracketed_ids: &[String],
-    ) -> (Vec<NntpResult<Vec<u8>>>, bool) {
-        if bracketed_ids.is_empty() {
-            return (Vec::new(), true);
-        }
-
-        self.clear_queued_commands();
-        for id in bracketed_ids {
-            self.queue_body_command(id);
-        }
-
-        if let Err(e) = self.flush_commands().await {
-            let errs = (0..bracketed_ids.len()).map(|_| Err(e.clone())).collect();
-            return (errs, false);
-        }
-
-        let mut results = Vec::with_capacity(bracketed_ids.len());
-        let mut healthy = true;
-
-        for idx in 0..bracketed_ids.len() {
-            let (res, _wire, slot_healthy) = self.read_body_response(0).await;
-            if !slot_healthy {
-                healthy = false;
-                let fill_err = match &res {
-                    Err(NntpError::Protocol(_)) => NntpError::ConnectionClosed,
-                    Err(e) => e.clone(),
-                    Ok(_) => NntpError::ConnectionClosed,
-                };
-                results.push(res);
-                for _ in (idx + 1)..bracketed_ids.len() {
-                    results.push(Err(fill_err.clone()));
-                }
-                break;
-            }
-            results.push(res);
-        }
-
-        (results, healthy)
+        let outcome = match self.read_body_status().await {
+            Ok(()) => Ok(self.read_yenc_body_timeout_with_hint(expected_bytes).await),
+            Err(e) => Err(e),
+        };
+        self.finish_body_read(start_wire, outcome)
     }
 
     pub async fn quit(mut self) {
@@ -606,7 +442,7 @@ impl NntpConnection {
         .map_err(map_io_error)
     }
 
-    async fn read_status_timeout(&mut self) -> NntpResult<crate::protocol::StatusLine> {
+    async fn read_status_timeout(&mut self) -> NntpResult<StatusLine> {
         tokio::time::timeout(self.timeout, self.reader.read_status(&mut self.transport))
             .await
             .map_err(|_| NntpError::Timeout)?

@@ -559,7 +559,6 @@ async fn test_dynamic_stream_hp_preemption_flap_stress_both_budgets() {
 #[tokio::test]
 async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_queue() {
     use super::super::dynamic_stream::{DynamicGroupState, DynamicQueuedItem, NextDynamicGroup};
-    use super::super::stream::{GroupQueueState, QueuedItem};
     use std::collections::VecDeque;
 
     // ── Part A: dynamic_worker.rs (`run_dynamic_stream_worker`) ───────────────
@@ -738,81 +737,41 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
         srv_a.abort();
     }
 
-    // ── Part B: stream.rs (`run_stream_worker`) ──────────────────────────────
+    // ── Part B: `fetch_stream` unified adapter with full result channel & straggler ─
     {
-        let mid = "<n2-static-0@test>".to_string();
-        let body = b"n2-static-body-0\r\n".to_vec();
+        let mid0 = "<n2-static-0@test>".to_string();
+        let mid1 = "<n2-static-straggler@test>".to_string();
+        let body0 = b"n2-static-body-0\r\n".to_vec();
+        let body1 = b"n2-static-body-1\r\n".to_vec();
         let arrived = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
 
-        let mut bodies = HashMap::new();
-        bodies.insert(mid.clone(), body.clone());
-        let mut st_mock = Arc::try_unwrap(MockServerState::new(bodies)).ok().unwrap();
-        st_mock.actions.insert(
-            mid.clone(),
+        let mut bodies_a = HashMap::new();
+        bodies_a.insert(mid0.clone(), body0.clone());
+        let mut st_a = Arc::try_unwrap(MockServerState::new(bodies_a)).ok().unwrap();
+        st_a.actions.insert(
+            mid0.clone(),
             MockAction::HoldUntil {
                 arrived: Arc::clone(&arrived),
                 release: Arc::clone(&release),
             },
         );
-        let (port_a, srv_a) = spawn_mock_nntp(Arc::new(st_mock)).await;
+        let (port_a, srv_a) = spawn_mock_nntp(Arc::new(st_a)).await;
 
-        let cfg_a = make_server_cfg("prov_a", port_a, 0, 2, 1);
+        let mut bodies_b = HashMap::new();
+        bodies_b.insert(mid1.clone(), body1.clone());
+        let (port_b, srv_b) = spawn_mock_nntp(MockServerState::new(bodies_b)).await;
+
+        let cfg_a = make_server_cfg("prov_a", port_a, 0, 1, 1);
+        let cfg_b = make_server_cfg("prov_b", port_b, 0, 1, 1);
         let pool = Arc::new(ProviderPool::new(
-            vec![cfg_a],
+            vec![cfg_a, cfg_b],
             ProxyConfig::default(),
             1,
             2,
             0,
             &[],
         ));
-        let prov_a = pool.providers.lock()[0].clone();
-
-        let item0 = QueuedItem {
-            item: FetchWorkItem {
-                id: 0,
-                message_id: mid,
-                expected_bytes: 0,
-            },
-            attempts_by_provider: vec![0, 0],
-            done_providers: vec![false, true],
-            last_error: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-        };
-        let item1_straggler = QueuedItem {
-            item: FetchWorkItem {
-                id: 1,
-                message_id: "<n2-static-straggler@test>".to_string(),
-                expected_bytes: 0,
-            },
-            attempts_by_provider: vec![1, 0],
-            done_providers: vec![true, false],
-            last_error: None,
-            connection_limit_hit: None,
-            primary_auth_hit: None,
-            saw_healthy_430: false,
-        };
-
-        let shared = Arc::new(Mutex::new(GroupQueueState {
-            queue: VecDeque::from([item0, item1_straggler]),
-            in_flight_total: 0,
-            alive_providers: vec![true, false],
-            live_workers_by_provider: vec![2, 0],
-            fallthrough: Vec::new(),
-            cancelled_out: Vec::new(),
-            required_failure: None,
-            temporary_unavailable: None,
-            group_limit_hit: None,
-            auth_failure: None,
-            provider_warnings: Vec::new(),
-            quota_alerts: Vec::new(),
-        }));
-        let work_notify = Arc::new(Notify::new());
-        let cancel = Arc::new(AtomicBool::new(false));
-        let internal_stop = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
 
         let (result_tx, mut result_rx) = mpsc::channel::<FetchWorkResult>(1);
         result_tx
@@ -831,62 +790,50 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
         tokio::pin!(arrived_fut);
         arrived_fut.as_mut().enable();
 
-        let worker_handle = tokio::spawn({
-            let shared = Arc::clone(&shared);
-            let work_notify = Arc::clone(&work_notify);
-            async move {
-                pool.run_stream_worker(
-                    prov_a,
-                    0,
-                    0,
-                    false,
-                    2,
-                    None,
-                    ArticleProviderContext::default(),
-                    shared,
-                    work_notify,
-                    result_tx,
-                    cancel,
-                    internal_stop,
-                    stop_notify,
-                )
-                .await;
-            }
+        let items = vec![
+            FetchWorkItem {
+                id: 0,
+                message_id: mid0,
+                expected_bytes: 0,
+            },
+            FetchWorkItem {
+                id: 1,
+                message_id: mid1,
+                expected_bytes: 0,
+            },
+        ];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream_handle = tokio::spawn(async move {
+            pool.fetch_stream(items, FetchStreamOptions::default(), result_tx, cancel)
+                .await
         });
 
         tokio::time::timeout(Duration::from_secs(2), arrived_fut)
             .await
-            .expect("static stream worker must send BODY for item 0");
-        assert_eq!(shared.lock().in_flight_total, 1);
-
-        let woke = work_notify.notified();
-        tokio::pin!(woke);
-        woke.as_mut().enable();
+            .expect("fetch_stream worker must send BODY for item 0");
         release.notify_one();
-
-        tokio::time::timeout(Duration::from_secs(2), woke)
-            .await
-            .expect("static stream worker must notify work_notify when in_flight_total drops to 0 even with non-empty queue");
-        {
-            let st = shared.lock();
-            assert_eq!(st.in_flight_total, 0);
-            assert_eq!(st.queue.len(), 1);
-        }
 
         let dummy = result_rx.recv().await.expect("dummy blocker must arrive");
         assert_eq!(dummy.id, usize::MAX);
-        let res0 = tokio::time::timeout(Duration::from_secs(2), result_rx.recv())
-            .await
-            .expect("item 0 result must arrive after unblocking channel")
-            .expect("item 0 result must be Some");
-        assert_eq!(res0.id, 0);
-        assert_eq!(res0.outcome.unwrap(), body);
 
-        tokio::time::timeout(Duration::from_secs(2), worker_handle)
+        let mut got = HashMap::new();
+        while let Some(res) = tokio::time::timeout(Duration::from_secs(2), result_rx.recv())
             .await
-            .expect("static stream worker must exit cleanly")
+            .expect("fetch_stream results must arrive promptly after unblocking channel")
+        {
+            got.insert(res.id, res.outcome.unwrap());
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[&0], body0);
+        assert_eq!(got[&1], body1);
+
+        let summary = tokio::time::timeout(Duration::from_secs(2), stream_handle)
+            .await
+            .expect("fetch_stream must exit cleanly")
             .unwrap();
+        assert!(summary.cancelled_items.is_empty());
         srv_a.abort();
+        srv_b.abort();
     }
 }
 
@@ -1053,6 +1000,7 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
 
 #[tokio::test]
 async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanly() {
+    use super::super::dynamic_error::DynamicWorkerCtx;
     use super::super::dynamic_stream::{
         DynamicGroupState, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
     };
@@ -1154,25 +1102,21 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
     let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
 
-    let should_exit = pool.handle_dynamic_conn_error(
-        &shared,
-        &downstream_groups,
+    let ctx = ArticleProviderContext::default();
+    let env = DynamicWorkerCtx::new(
         &prov_a,
-        &ArticleProviderContext::default(),
-        0,
-        0,
-        "prov_a",
-        false,
-        false,
-        2,
+        (0, 0, 2),
+        &ctx,
+        (&shared, &work_notify, &downstream_groups),
+        (&control, &internal_stop),
+    );
+    let should_exit = pool.handle_dynamic_conn_error(
+        &env,
         true,
         NntpError::ConnectionLimit("502 Too many connections".into()),
         Some(item),
         &mut local_in_flight,
         &mut to_send,
-        &work_notify,
-        &control,
-        &internal_stop,
         &mut terminal_errors,
     );
 

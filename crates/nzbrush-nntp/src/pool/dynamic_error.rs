@@ -1,42 +1,379 @@
 use super::dynamic_stream::{
-    requeue_or_route_dynamic_item, route_dynamic_after_provider_done, DynamicGroupState,
-    DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
+    emit_terminal_errors, is_dynamic_stop_sending, requeue_dynamic_unsent,
+    requeue_or_route_dynamic_item, route_dynamic_after_provider_done, wait_dynamic_stop_sending,
+    DynamicGroupState, DynamicQueuedItem, LimitEscalator, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
-    safe_nntp_err, ArticleProviderContext, ProviderAuthFailure, ProviderPool, ProviderRuntime,
-    ProviderWaitScope, RequiredServerFailure, StreamControl, TemporaryProviderDecision,
-    TemporaryProviderUnavailable,
+    safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool,
+    ProviderRuntime, ProviderWaitScope, RequiredServerFailure, StreamControl,
+    TemporaryProviderDecision, TemporaryProviderUnavailable, TRANSIENT_RETRY_BACKOFF,
 };
 use crate::protocol::NntpError;
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
+
+pub(super) enum ConnRecovery {
+    Retry,
+    Exit {
+        provider_stopped: bool,
+        emitted_ok: bool,
+    },
+}
+
+pub(super) struct DynamicWorkerCtx<'a> {
+    provider: &'a ProviderRuntime,
+    g_idx: usize,
+    p_idx: usize,
+    max_tries: usize,
+    srv_name: String,
+    is_required: bool,
+    is_optional: bool,
+    send_group: bool,
+    article_ctx: &'a ArticleProviderContext,
+    shared: &'a Mutex<DynamicGroupState>,
+    work_notify: &'a Notify,
+    downstream_groups: &'a [NextDynamicGroup],
+    control: &'a StreamControl,
+    internal_stop: &'a AtomicBool,
+}
+
+impl<'a> DynamicWorkerCtx<'a> {
+    pub(super) fn new(
+        provider: &'a ProviderRuntime,
+        ids: (usize, usize, usize),
+        article_ctx: &'a ArticleProviderContext,
+        group_io: (
+            &'a Mutex<DynamicGroupState>,
+            &'a Notify,
+            &'a [NextDynamicGroup],
+        ),
+        stop_io: (&'a StreamControl, &'a AtomicBool),
+    ) -> Self {
+        let cfg = provider.config_snapshot();
+        let (g_idx, p_idx, max_tries) = ids;
+        let (shared, work_notify, downstream_groups) = group_io;
+        let (control, internal_stop) = stop_io;
+        Self {
+            provider,
+            g_idx,
+            p_idx,
+            max_tries,
+            srv_name: cfg.name,
+            is_required: cfg.required,
+            is_optional: cfg.optional,
+            send_group: cfg.send_group,
+            article_ctx,
+            shared,
+            work_notify,
+            downstream_groups,
+            control,
+            internal_stop,
+        }
+    }
+
+    #[inline]
+    pub(super) fn srv_name(&self) -> &str {
+        &self.srv_name
+    }
+
+    #[inline]
+    pub(super) fn send_group(&self) -> bool {
+        self.send_group
+    }
+
+    pub(super) fn cancel_unsent(&self, to_send: &mut Vec<DynamicQueuedItem>) {
+        if to_send.is_empty() {
+            return;
+        }
+        let mut st = self.shared.lock();
+        st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
+        for q in to_send.drain(..) {
+            st.cancelled_out.push(q.item);
+        }
+        self.work_notify.notify_waiters();
+    }
+
+    pub(super) fn cancel_inflight_and_unsent(
+        &self,
+        current: Option<DynamicQueuedItem>,
+        local_in_flight: &mut VecDeque<DynamicQueuedItem>,
+        to_send: &mut Vec<DynamicQueuedItem>,
+    ) {
+        let count = usize::from(current.is_some()) + local_in_flight.len() + to_send.len();
+        if count == 0 {
+            return;
+        }
+        let mut st = self.shared.lock();
+        st.in_flight_total = st.in_flight_total.saturating_sub(count);
+        if let Some(cur) = current {
+            st.cancelled_out.push(cur.item);
+        }
+        for q in local_in_flight.drain(..) {
+            st.cancelled_out.push(q.item);
+        }
+        for q in to_send.drain(..) {
+            st.cancelled_out.push(q.item);
+        }
+        self.work_notify.notify_waiters();
+    }
+
+    pub(super) async fn park_for_ramp_probe(
+        &self,
+        feeder_done: &AtomicBool,
+        permit: &mut Option<OwnedSemaphorePermit>,
+        was_ramp_probe: &mut bool,
+        guard_active: &mut bool,
+    ) -> bool {
+        let p_idx = self.p_idx;
+        let should_park = {
+            let mut st = self.shared.lock();
+            let parked_for_ramp = st.alive_providers[p_idx]
+                && st.temporary_unavailable.is_none()
+                && st.required_failure.is_none()
+                && st.auth_failure.is_none();
+            if parked_for_ramp && *was_ramp_probe {
+                st.ramp_success_threshold[p_idx] = (st.ramp_success_threshold[p_idx] * 2).min(256);
+            }
+            parked_for_ramp
+        };
+        if !should_park {
+            return false;
+        }
+        *permit = None;
+        let mut woke_for_ramp = false;
+        loop {
+            let notified = self.work_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.shared.lock();
+                if is_dynamic_stop_sending(self.control, self.internal_stop)
+                    || !st.alive_providers[p_idx]
+                    || st.required_failure.is_some()
+                    || st.temporary_unavailable.is_some()
+                    || st.auth_failure.is_some()
+                    || (st.input_closed
+                        && feeder_done.load(Ordering::Acquire)
+                        && !st.queue.iter().any(|q| !q.done_providers[p_idx])
+                        && st.in_flight_total == 0)
+                {
+                    let provider_exhausted = unpark_and_check_exhausted(&mut st, p_idx);
+                    drop(st);
+                    if provider_exhausted {
+                        self.work_notify.notify_waiters();
+                    }
+                    break;
+                }
+                if st.ramp_permit_tokens[p_idx] > 0 && !st.queue.is_empty() {
+                    st.ramp_permit_tokens[p_idx] -= 1;
+                    st.excess_parked_by_provider[p_idx] =
+                        st.excess_parked_by_provider[p_idx].saturating_sub(1);
+                    st.live_workers_by_provider[p_idx] += 1;
+                    *guard_active = true;
+                    woke_for_ramp = true;
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(self.control, self.internal_stop) => {
+                    let provider_exhausted = {
+                        let mut st = self.shared.lock();
+                        unpark_and_check_exhausted(&mut st, p_idx)
+                    };
+                    if provider_exhausted {
+                        self.work_notify.notify_waiters();
+                    }
+                    break;
+                }
+                _ = notified => {}
+            }
+        }
+        if woke_for_ramp {
+            tracing::debug!(
+                component = "nntp",
+                server = %self.srv_name,
+                "Waking parked dynamic worker for connection ramp probe"
+            );
+            *was_ramp_probe = true;
+        }
+        woke_for_ramp
+    }
+
+    fn undo_and_requeue_item(
+        &self,
+        esc: LimitEscalator<'_>,
+        st: &mut DynamicGroupState,
+        mut item: DynamicQueuedItem,
+        attach_limit: Option<&TemporaryProviderUnavailable>,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+    ) {
+        item.attempts_by_provider[self.p_idx] =
+            item.attempts_by_provider[self.p_idx].saturating_sub(1);
+        if let Some(tu) = attach_limit {
+            if item.connection_limit_hit.is_none() {
+                item.connection_limit_hit = Some(tu.clone());
+            }
+        }
+        requeue_or_route_dynamic_item(
+            esc,
+            st,
+            item,
+            self.downstream_groups,
+            self.control,
+            self.internal_stop,
+            terminal_errors,
+        );
+    }
+
+    fn requeue_collateral(
+        &self,
+        esc: LimitEscalator<'_>,
+        st: &mut DynamicGroupState,
+        collateral: Vec<DynamicQueuedItem>,
+        attach_limit: Option<&TemporaryProviderUnavailable>,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+    ) {
+        for item in collateral.into_iter().rev() {
+            self.undo_and_requeue_item(esc, st, item, attach_limit, terminal_errors);
+        }
+    }
+}
 
 impl ProviderPool {
+    pub(super) async fn requeue_unsent_and_emit(
+        &self,
+        ctx: &DynamicWorkerCtx<'_>,
+        to_send: &mut Vec<DynamicQueuedItem>,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+        result_tx: &mpsc::Sender<FetchWorkResult>,
+    ) -> bool {
+        let esc = |tu| self.escalate_carried_limit_unavailable(tu);
+        requeue_dynamic_unsent(
+            Some(&esc),
+            ctx.shared,
+            ctx.p_idx,
+            to_send,
+            ctx.work_notify,
+            ctx.downstream_groups,
+            ctx.control,
+            ctx.internal_stop,
+            terminal_errors,
+        );
+        if !terminal_errors.is_empty() {
+            return emit_terminal_errors(
+                terminal_errors,
+                result_tx,
+                ctx.control,
+                ctx.internal_stop,
+            )
+            .await;
+        }
+        true
+    }
+
+    pub(super) async fn finish_dynamic_item_and_emit(
+        &self,
+        ctx: &DynamicWorkerCtx<'_>,
+        mut current: DynamicQueuedItem,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+        result_tx: &mpsc::Sender<FetchWorkResult>,
+        update: impl FnOnce(&mut DynamicQueuedItem, &str),
+    ) -> bool {
+        {
+            let mut st = ctx.shared.lock();
+            st.in_flight_total = st.in_flight_total.saturating_sub(1);
+            if is_dynamic_stop_sending(ctx.control, ctx.internal_stop) {
+                st.cancelled_out.push(current.item);
+            } else {
+                current.done_providers[ctx.p_idx] = true;
+                current.push_tried_provider(&ctx.srv_name);
+                update(&mut current, &ctx.srv_name);
+                let esc = |tu| self.escalate_carried_limit_unavailable(tu);
+                route_dynamic_after_provider_done(
+                    Some(&esc),
+                    &mut st,
+                    current,
+                    ctx.downstream_groups,
+                    ctx.control,
+                    ctx.internal_stop,
+                    terminal_errors,
+                );
+            }
+            ctx.work_notify.notify_waiters();
+        }
+        emit_terminal_errors(terminal_errors, result_tx, ctx.control, ctx.internal_stop).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn recover_dynamic_conn_error(
+        &self,
+        ctx: &DynamicWorkerCtx<'_>,
+        is_connect_phase: bool,
+        need_backoff: bool,
+        err: NntpError,
+        failing_head: Option<DynamicQueuedItem>,
+        local_in_flight: &mut VecDeque<DynamicQueuedItem>,
+        to_send: &mut Vec<DynamicQueuedItem>,
+        terminal_errors: &mut Vec<TerminalErrorEntry>,
+        result_tx: &mpsc::Sender<FetchWorkResult>,
+    ) -> ConnRecovery {
+        let should_exit = self.handle_dynamic_conn_error(
+            ctx,
+            is_connect_phase,
+            err,
+            failing_head,
+            local_in_flight,
+            to_send,
+            terminal_errors,
+        );
+        if !emit_terminal_errors(terminal_errors, result_tx, ctx.control, ctx.internal_stop).await {
+            return ConnRecovery::Exit {
+                provider_stopped: should_exit,
+                emitted_ok: false,
+            };
+        }
+        if should_exit {
+            return ConnRecovery::Exit {
+                provider_stopped: true,
+                emitted_ok: true,
+            };
+        }
+        if need_backoff {
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(ctx.control, ctx.internal_stop) => {
+                    return ConnRecovery::Exit {
+                        provider_stopped: false,
+                        emitted_ok: true,
+                    };
+                }
+                _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+            }
+        }
+        ConnRecovery::Retry
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_dynamic_conn_error(
         &self,
-        shared: &Mutex<DynamicGroupState>,
-        downstream_groups: &[NextDynamicGroup],
-        provider: &ProviderRuntime,
-        article_ctx: &ArticleProviderContext,
-        g_idx: usize,
-        p_idx: usize,
-        srv_name: &str,
-        is_required: bool,
-        is_optional: bool,
-        max_tries: usize,
+        ctx: &DynamicWorkerCtx<'_>,
         is_connect_phase: bool,
         err: NntpError,
         failing_head: Option<DynamicQueuedItem>,
         local_in_flight: &mut VecDeque<DynamicQueuedItem>,
         to_send: &mut Vec<DynamicQueuedItem>,
-        work_notify: &Notify,
-        control: &StreamControl,
-        internal_stop: &AtomicBool,
         terminal_errors: &mut Vec<TerminalErrorEntry>,
     ) -> bool {
+        let p_idx = ctx.p_idx;
+        let g_idx = ctx.g_idx;
+        let srv_name = ctx.srv_name.as_str();
+        let is_required = ctx.is_required;
+        let is_optional = ctx.is_optional;
+        let max_tries = ctx.max_tries;
+
         let had_failing_head = failing_head.is_some();
         let mut head = failing_head;
         if head.is_none() {
@@ -53,54 +390,26 @@ impl ProviderPool {
 
         let total_accounted = usize::from(head.is_some()) + collateral.len();
         let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-        let mut st = shared.lock();
+        let mut st = ctx.shared.lock();
         st.in_flight_total = st.in_flight_total.saturating_sub(total_accounted);
 
         if err.is_temporary_provider_backoff() {
-            // If this provider is already dead during connect/auth phase on a ConnectionLimit,
-            // exit cleanly without falling through into FailoverCarryingLimit (which would trigger
-            // a spurious backoff and connection_limit_hit).
             if err.is_connection_limit() && is_connect_phase && !st.alive_providers[p_idx] {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
-                for mut item in collateral.into_iter().rev() {
-                    item.attempts_by_provider[p_idx] =
-                        item.attempts_by_provider[p_idx].saturating_sub(1);
-                    requeue_or_route_dynamic_item(
-                        Some(&esc),
-                        &mut st,
-                        item,
-                        downstream_groups,
-                        control,
-                        internal_stop,
-                        terminal_errors,
-                    );
+                ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
+                if let Some(h) = head {
+                    ctx.undo_and_requeue_item(Some(&esc), &mut st, h, None, terminal_errors);
                 }
-                if let Some(mut h) = head {
-                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
-                    requeue_or_route_dynamic_item(
-                        Some(&esc),
-                        &mut st,
-                        h,
-                        downstream_groups,
-                        control,
-                        internal_stop,
-                        terminal_errors,
-                    );
-                }
-                work_notify.notify_waiters();
+                ctx.work_notify.notify_waiters();
                 return true;
             }
 
-            // If this provider already has live active connections or sibling workers still
-            // running/connecting during connect/auth phase for a per-account ConnectionLimit
-            // (never for TemporaryAuthUnavailable backend outages), park only this excess
-            // worker without pausing or applying backoff.
             if err.is_connection_limit()
                 && is_connect_phase
                 && st.alive_providers[p_idx]
                 && st.live_workers_by_provider[p_idx] > 1
-                && provider.has_active_or_connecting()
+                && ctx.provider.has_active_or_connecting()
             {
                 st.live_workers_by_provider[p_idx] =
                     st.live_workers_by_provider[p_idx].saturating_sub(1);
@@ -113,54 +422,28 @@ impl ProviderPool {
                     reason = %safe_nntp_err(&err),
                     "Parking excess dynamic worker on connection limit"
                 );
-                for mut item in collateral.into_iter().rev() {
-                    item.attempts_by_provider[p_idx] =
-                        item.attempts_by_provider[p_idx].saturating_sub(1);
-                    requeue_or_route_dynamic_item(
-                        Some(&esc),
-                        &mut st,
-                        item,
-                        downstream_groups,
-                        control,
-                        internal_stop,
-                        terminal_errors,
-                    );
+                ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
+                if let Some(h) = head {
+                    ctx.undo_and_requeue_item(Some(&esc), &mut st, h, None, terminal_errors);
                 }
-                if let Some(mut h) = head {
-                    h.attempts_by_provider[p_idx] = h.attempts_by_provider[p_idx].saturating_sub(1);
-                    requeue_or_route_dynamic_item(
-                        Some(&esc),
-                        &mut st,
-                        h,
-                        downstream_groups,
-                        control,
-                        internal_stop,
-                        terminal_errors,
-                    );
-                }
-                work_notify.notify_waiters();
+                ctx.work_notify.notify_waiters();
                 return true;
             }
 
-            let has_other_group_alive = st.alive_providers.iter().enumerate().any(|(idx, &alive)| {
-                idx != p_idx && alive && head.as_ref().is_none_or(|h| !h.done_providers[idx])
-            });
-            let has_downstream_alive = downstream_groups.iter().any(|(nst, _, _)| {
-                let nst = nst.lock();
-                nst.alive_providers.iter().enumerate().any(|(idx, &alive)| {
-                    alive
-                        && head
-                            .as_ref()
-                            .is_none_or(|h| !h.is_provider_excluded(&nst.provider_names[idx]))
-                })
-            });
+            let has_other_group_alive =
+                st.alive_providers.iter().enumerate().any(|(idx, &alive)| {
+                    idx != p_idx && alive && head.as_ref().is_none_or(|h| !h.done_providers[idx])
+                });
+            let has_downstream_alive =
+                has_alive_downstream_for_item(ctx.downstream_groups, head.as_ref());
             let has_failover = !is_required && (has_other_group_alive || has_downstream_alive);
             let item_post_date = head
                 .as_ref()
                 .map(|h| h.post_date)
-                .unwrap_or(article_ctx.post_date);
+                .unwrap_or(ctx.article_ctx.post_date);
             let had_earlier_eligible = head.as_ref().is_some_and(|h| h.saw_healthy_430);
-            let mut item_excluded: HashSet<String> = article_ctx.excluded_servers.as_ref().clone();
+            let mut item_excluded: HashSet<String> =
+                ctx.article_ctx.excluded_servers.as_ref().clone();
             if let Some(ref h) = head {
                 if !h.saw_healthy_430 {
                     item_excluded.extend(h.tried_providers.iter().cloned());
@@ -168,7 +451,7 @@ impl ProviderPool {
             }
 
             match self.decide_temporary_provider_failure(
-                provider,
+                ctx.provider,
                 is_required,
                 is_optional,
                 has_failover,
@@ -177,7 +460,7 @@ impl ProviderPool {
                 &item_excluded,
             ) {
                 TemporaryProviderDecision::SkipOptional => {
-                    let warn_msg = self.apply_optional_temporary_skip(provider, &err);
+                    let warn_msg = self.apply_optional_temporary_skip(ctx.provider, &err);
                     if !st.provider_warnings.contains(&warn_msg) {
                         st.provider_warnings.push(warn_msg);
                     }
@@ -189,9 +472,9 @@ impl ProviderPool {
                                 Some(&esc),
                                 st,
                                 item,
-                                downstream_groups,
-                                control,
-                                internal_stop,
+                                ctx.downstream_groups,
+                                ctx.control,
+                                ctx.internal_stop,
                                 terminal_errors,
                             );
                         };
@@ -201,22 +484,14 @@ impl ProviderPool {
                     for item in collateral {
                         route_skip(&mut st, item);
                     }
-                    let mut keep = VecDeque::with_capacity(st.queue.len());
-                    while let Some(item) = st.queue.pop_front() {
-                        if st.has_untried_alive_provider(&item) {
-                            keep.push_back(item);
-                        } else {
-                            route_skip(&mut st, item);
-                        }
-                    }
-                    st.queue = keep;
-                    work_notify.notify_waiters();
+                    sweep_unservable_queue(&mut st, route_skip);
+                    ctx.work_notify.notify_waiters();
                     return true;
                 }
                 TemporaryProviderDecision::FailoverCarryingLimit { scope } => {
                     let was_alive = st.alive_providers[p_idx];
-                    let success_epoch_at_failure = provider.success_epoch();
-                    let cooldown = self.apply_connection_limit_backoff(provider, &err);
+                    let success_epoch_at_failure = ctx.provider.success_epoch();
+                    let cooldown = self.apply_connection_limit_backoff(ctx.provider, &err);
                     let retry_after_secs = self.pause_secs_for_cooldown(cooldown);
                     if was_alive {
                         tracing::warn!(
@@ -229,124 +504,78 @@ impl ProviderPool {
                             "Dynamic stream provider hit temporary limit; failing over to backup"
                         );
                     }
-                    let fail_tu = TemporaryProviderUnavailable {
-                        server_name: srv_name.to_string(),
-                        reason: err.to_string(),
+                    let fail_tu = make_temp_unavailable(
+                        srv_name,
+                        err.to_string(),
                         retry_after_secs,
-                        manual_resume_required: false,
+                        false,
                         scope,
-                        wave_id: 0,
-                        from_active_backoff: false,
+                        0,
                         success_epoch_at_failure,
-                        single_retry_only: false,
-                    };
+                    );
                     st.alive_providers[p_idx] = false;
                     if st.group_limit_hit.is_none() {
                         st.group_limit_hit = Some(fail_tu.clone());
                     }
-                    // Do NOT push `srv_name` into `tried_providers`: it hit a temporary limit and
-                    // never delivered a body, so a corrupt backup response must not blacklist it!
-                    if let Some(mut h) = head {
-                        h.done_providers[p_idx] = true;
-                        if h.connection_limit_hit.is_none() {
-                            h.connection_limit_hit = Some(fail_tu.clone());
-                        }
-                        h.last_error = Some((srv_name.to_string(), err.clone()));
-                        route_dynamic_after_provider_done(
-                            Some(&esc),
-                            &mut st,
-                            h,
-                            downstream_groups,
-                            control,
-                            internal_stop,
-                            terminal_errors,
-                        );
-                    }
-                    for mut item in collateral {
-                        item.done_providers[p_idx] = true;
-                        if item.connection_limit_hit.is_none() {
-                            item.connection_limit_hit = Some(fail_tu.clone());
-                        }
-                        item.last_error = Some((srv_name.to_string(), err.clone()));
-                        route_dynamic_after_provider_done(
-                            Some(&esc),
-                            &mut st,
-                            item,
-                            downstream_groups,
-                            control,
-                            internal_stop,
-                            terminal_errors,
-                        );
-                    }
-                    let mut keep = VecDeque::with_capacity(st.queue.len());
-                    while let Some(mut item) = st.queue.pop_front() {
-                        if st.has_untried_alive_provider(&item) {
-                            keep.push_back(item);
-                        } else {
+                    let mut route_active =
+                        |st: &mut DynamicGroupState,
+                         mut item: DynamicQueuedItem,
+                         record_err: bool| {
                             item.done_providers[p_idx] = true;
                             if item.connection_limit_hit.is_none() {
                                 item.connection_limit_hit = Some(fail_tu.clone());
                             }
+                            if record_err {
+                                item.last_error = Some((srv_name.to_string(), err.clone()));
+                            }
                             route_dynamic_after_provider_done(
                                 Some(&esc),
-                                &mut st,
+                                st,
                                 item,
-                                downstream_groups,
-                                control,
-                                internal_stop,
+                                ctx.downstream_groups,
+                                ctx.control,
+                                ctx.internal_stop,
                                 terminal_errors,
                             );
-                        }
+                        };
+                    if let Some(h) = head {
+                        route_active(&mut st, h, true);
                     }
-                    st.queue = keep;
-                    work_notify.notify_waiters();
+                    for item in collateral {
+                        route_active(&mut st, item, true);
+                    }
+                    sweep_unservable_queue(&mut st, |st, item| route_active(st, item, false));
+                    ctx.work_notify.notify_waiters();
                     return true;
                 }
                 TemporaryProviderDecision::WaitProvider { scope } => {
-                    let success_epoch_at_failure = provider.success_epoch();
+                    let success_epoch_at_failure = ctx.provider.success_epoch();
                     if scope == ProviderWaitScope::JobOnly {
-                        // Defer only segments that require this unavailable backup provider; keep
-                        // healthy higher-priority groups running so all primary segments finish in
-                        // wave 1 without aborting or redownloading in-flight bodies.
                         let already_dead = !st.alive_providers[p_idx];
+                        let build_escalated = || {
+                            let cooldown = self.apply_connection_limit_backoff(ctx.provider, &err);
+                            let (secs, manual, wave_id) = self.next_escalated_pause_for_provider(
+                                ctx.provider,
+                                cooldown,
+                                scope,
+                            );
+                            make_temp_unavailable(
+                                srv_name,
+                                err.to_string(),
+                                secs,
+                                manual,
+                                scope,
+                                wave_id,
+                                success_epoch_at_failure,
+                            )
+                        };
                         let escalated_tu = if already_dead {
                             st.group_limit_hit
                                 .clone()
                                 .or_else(|| st.temporary_unavailable.clone())
-                                .unwrap_or_else(|| {
-                                    let cooldown =
-                                        self.apply_connection_limit_backoff(provider, &err);
-                                    let (secs, manual, wave_id) = self
-                                        .next_escalated_pause_for_provider(
-                                            provider, cooldown, scope,
-                                        );
-                                    TemporaryProviderUnavailable {
-                                        server_name: srv_name.to_string(),
-                                        reason: err.to_string(),
-                                        retry_after_secs: secs,
-                                        manual_resume_required: manual,
-                                        scope,
-                                        wave_id,
-                                        from_active_backoff: false,
-                                        success_epoch_at_failure,
-                                        single_retry_only: false,
-                                    }
-                                })
+                                .unwrap_or_else(build_escalated)
                         } else {
-                            let cooldown = self.apply_connection_limit_backoff(provider, &err);
-                            let (secs, manual, wave_id) =
-                                self.next_escalated_pause_for_provider(provider, cooldown, scope);
-                            TemporaryProviderUnavailable {
-                                server_name: srv_name.to_string(),
-                                reason: err.to_string(),
-                                retry_after_secs: secs,
-                                manual_resume_required: manual,
-                                scope,
-                                wave_id,
-                                from_active_backoff: false,
-                                success_epoch_at_failure,
-                                single_retry_only: false,
-                            }
+                            build_escalated()
                         };
                         st.alive_providers[p_idx] = false;
                         if !already_dead {
@@ -384,9 +613,9 @@ impl ProviderPool {
                                 Some(&esc),
                                 &mut st,
                                 h,
-                                downstream_groups,
-                                control,
-                                internal_stop,
+                                ctx.downstream_groups,
+                                ctx.control,
+                                ctx.internal_stop,
                                 terminal_errors,
                             );
                         }
@@ -403,63 +632,51 @@ impl ProviderPool {
                                     Some(&esc),
                                     &mut st,
                                     item,
-                                    downstream_groups,
-                                    control,
-                                    internal_stop,
+                                    ctx.downstream_groups,
+                                    ctx.control,
+                                    ctx.internal_stop,
                                     terminal_errors,
                                 );
                             }
                         }
                         st.queue = keep;
-                        work_notify.notify_waiters();
+                        ctx.work_notify.notify_waiters();
                         return true;
                     }
 
-                    let cooldown = self.apply_connection_limit_backoff(provider, &err);
-                    let fail_tu = TemporaryProviderUnavailable {
-                        server_name: srv_name.to_string(),
-                        reason: err.to_string(),
-                        retry_after_secs: self.pause_secs_for_cooldown(cooldown),
-                        manual_resume_required: false,
+                    let cooldown = self.apply_connection_limit_backoff(ctx.provider, &err);
+                    let fail_tu = make_temp_unavailable(
+                        srv_name,
+                        err.to_string(),
+                        self.pause_secs_for_cooldown(cooldown),
+                        false,
                         scope,
-                        wave_id: 0,
-                        from_active_backoff: false,
+                        0,
                         success_epoch_at_failure,
-                        single_retry_only: false,
-                    };
-                    // Last/only (or Required) provider hit temporary limit/auth outage:
-                    // retry in-stream up to `max_tries` before escalating to a global pause.
-                    for mut item in collateral.into_iter().rev() {
-                        item.attempts_by_provider[p_idx] =
-                            item.attempts_by_provider[p_idx].saturating_sub(1);
-                        if item.connection_limit_hit.is_none() {
-                            item.connection_limit_hit = Some(fail_tu.clone());
-                        }
-                        requeue_or_route_dynamic_item(
-                            Some(&esc),
-                            &mut st,
-                            item,
-                            downstream_groups,
-                            control,
-                            internal_stop,
-                            terminal_errors,
-                        );
-                    }
+                    );
+                    ctx.requeue_collateral(
+                        Some(&esc),
+                        &mut st,
+                        collateral,
+                        Some(&fail_tu),
+                        terminal_errors,
+                    );
                     if let Some(mut h) = head {
                         if h.attempts_by_provider[p_idx] >= max_tries {
-                            let (secs, manual, wave_id) =
-                                self.next_escalated_pause_for_provider(provider, cooldown, scope);
-                            let escalated_tu = TemporaryProviderUnavailable {
-                                server_name: srv_name.to_string(),
-                                reason: err.to_string(),
-                                retry_after_secs: secs,
-                                manual_resume_required: manual,
+                            let (secs, manual, wave_id) = self.next_escalated_pause_for_provider(
+                                ctx.provider,
+                                cooldown,
+                                scope,
+                            );
+                            let escalated_tu = make_temp_unavailable(
+                                srv_name,
+                                err.to_string(),
+                                secs,
+                                manual,
                                 scope,
                                 wave_id,
-                                from_active_backoff: false,
                                 success_epoch_at_failure,
-                                single_retry_only: false,
-                            };
+                            );
                             if st.temporary_unavailable.is_none() {
                                 st.temporary_unavailable = Some(escalated_tu);
                             }
@@ -467,9 +684,9 @@ impl ProviderPool {
                             while let Some(q) = st.queue.pop_front() {
                                 st.cancelled_out.push(q.item);
                             }
-                            internal_stop.store(true, Ordering::SeqCst);
-                            control.notify.notify_waiters();
-                            work_notify.notify_waiters();
+                            ctx.internal_stop.store(true, Ordering::SeqCst);
+                            ctx.control.notify.notify_waiters();
+                            ctx.work_notify.notify_waiters();
                             return true;
                         }
                         if h.connection_limit_hit.is_none() {
@@ -480,14 +697,14 @@ impl ProviderPool {
                             Some(&esc),
                             &mut st,
                             h,
-                            downstream_groups,
-                            control,
-                            internal_stop,
+                            ctx.downstream_groups,
+                            ctx.control,
+                            ctx.internal_stop,
                             terminal_errors,
                         );
                     }
                     let should_exit = !st.alive_providers[p_idx];
-                    work_notify.notify_waiters();
+                    ctx.work_notify.notify_waiters();
                     return should_exit;
                 }
             }
@@ -495,19 +712,7 @@ impl ProviderPool {
 
         if err.is_transient_reconnectable() {
             let collateral_len = collateral.len();
-            for mut item in collateral.into_iter().rev() {
-                item.attempts_by_provider[p_idx] =
-                    item.attempts_by_provider[p_idx].saturating_sub(1);
-                requeue_or_route_dynamic_item(
-                    Some(&esc),
-                    &mut st,
-                    item,
-                    downstream_groups,
-                    control,
-                    internal_stop,
-                    terminal_errors,
-                );
-            }
+            ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
 
             let mut should_exit = !st.alive_providers[p_idx];
             let mut requeued_head = false;
@@ -517,7 +722,7 @@ impl ProviderPool {
                     h.push_tried_provider(srv_name);
                     h.last_error = Some((srv_name.to_string(), err.clone()));
                     self.record_provider_error(
-                        provider,
+                        ctx.provider,
                         &err,
                         is_optional,
                         g_idx,
@@ -536,17 +741,17 @@ impl ProviderPool {
                             reason: err.to_string(),
                         });
                         st.cancelled_out.push(h.item);
-                        internal_stop.store(true, Ordering::SeqCst);
-                        control.notify.notify_waiters();
+                        ctx.internal_stop.store(true, Ordering::SeqCst);
+                        ctx.control.notify.notify_waiters();
                         should_exit = true;
                     } else {
                         route_dynamic_after_provider_done(
                             Some(&esc),
                             &mut st,
                             h,
-                            downstream_groups,
-                            control,
-                            internal_stop,
+                            ctx.downstream_groups,
+                            ctx.control,
+                            ctx.internal_stop,
                             terminal_errors,
                         );
                     }
@@ -557,9 +762,9 @@ impl ProviderPool {
                         Some(&esc),
                         &mut st,
                         h,
-                        downstream_groups,
-                        control,
-                        internal_stop,
+                        ctx.downstream_groups,
+                        ctx.control,
+                        ctx.internal_stop,
                         terminal_errors,
                     );
                 }
@@ -573,27 +778,12 @@ impl ProviderPool {
                     "Dynamic stream connection error; reconnecting"
                 );
             }
-            work_notify.notify_waiters();
+            ctx.work_notify.notify_waiters();
             return should_exit;
         }
 
-        // Mid-pipeline `BODY` protocol error (e.g. `451`, unexpected `220`, malformed/overlong line):
-        // the dirty connection was already closed by caller, so requeue innocent collateral items
-        // for a fresh connection without retrying the failing head item on this provider.
         if matches!(err, NntpError::Protocol(_)) && !is_connect_phase && had_failing_head {
-            for mut item in collateral.into_iter().rev() {
-                item.attempts_by_provider[p_idx] =
-                    item.attempts_by_provider[p_idx].saturating_sub(1);
-                requeue_or_route_dynamic_item(
-                    Some(&esc),
-                    &mut st,
-                    item,
-                    downstream_groups,
-                    control,
-                    internal_stop,
-                    terminal_errors,
-                );
-            }
+            ctx.requeue_collateral(Some(&esc), &mut st, collateral, None, terminal_errors);
             if let Some(mut h) = head {
                 h.done_providers[p_idx] = true;
                 h.push_tried_provider(srv_name);
@@ -602,18 +792,24 @@ impl ProviderPool {
                     Some(&esc),
                     &mut st,
                     h,
-                    downstream_groups,
-                    control,
-                    internal_stop,
+                    ctx.downstream_groups,
+                    ctx.control,
+                    ctx.internal_stop,
                     terminal_errors,
                 );
             }
             let should_exit = !st.alive_providers[p_idx];
-            work_notify.notify_waiters();
+            ctx.work_notify.notify_waiters();
             return should_exit;
         }
 
-        self.record_provider_error(provider, &err, is_optional, g_idx, &mut st.quota_alerts);
+        self.record_provider_error(
+            ctx.provider,
+            &err,
+            is_optional,
+            g_idx,
+            &mut st.quota_alerts,
+        );
         if is_required {
             tracing::warn!(
                 component = "nntp",
@@ -631,45 +827,37 @@ impl ProviderPool {
             for item in collateral {
                 st.cancelled_out.push(item.item);
             }
-            internal_stop.store(true, Ordering::SeqCst);
-            control.notify.notify_waiters();
-            work_notify.notify_waiters();
+            ctx.internal_stop.store(true, Ordering::SeqCst);
+            ctx.control.notify.notify_waiters();
+            ctx.work_notify.notify_waiters();
             return true;
         }
 
         let is_auth_err = matches!(err, NntpError::AuthFailed(_));
-        let is_backup_prio = self.is_backup_priority_provider(provider);
+        let is_backup_prio = self.is_backup_priority_provider(ctx.provider);
         let is_first_eligible_tier_for_items =
             g_idx == 0 || head.as_ref().is_some_and(|h| !h.has_healthy_response());
-        let has_alive_downstream_for_items = downstream_groups.iter().any(|(nst, _, _)| {
-            let nst = nst.lock();
-            nst.alive_providers.iter().enumerate().any(|(idx, &alive)| {
-                alive
-                    && head
-                        .as_ref()
-                        .is_none_or(|h| !h.is_provider_excluded(&nst.provider_names[idx]))
-            })
-        });
+        let has_alive_downstream_for_items =
+            has_alive_downstream_for_item(ctx.downstream_groups, head.as_ref());
         let transient_sole_backup_tu = if is_auth_err
             && is_backup_prio
             && !is_optional
             && is_first_eligible_tier_for_items
             && !st.has_other_alive_provider(p_idx)
             && !has_alive_downstream_for_items
-            && provider.auth_fail_rounds() <= 1
+            && ctx.provider.auth_fail_rounds() <= 1
         {
             let base = *self.connection_limit_backoff_base.lock();
-            let tu = TemporaryProviderUnavailable {
-                server_name: srv_name.to_string(),
-                reason: err.to_string(),
-                retry_after_secs: self.pause_secs_for_cooldown(base),
-                manual_resume_required: false,
-                scope: ProviderWaitScope::GlobalQueue,
-                wave_id: 0,
-                from_active_backoff: false,
-                success_epoch_at_failure: provider.success_epoch(),
-                single_retry_only: true,
-            };
+            let mut tu = make_temp_unavailable(
+                srv_name,
+                err.to_string(),
+                self.pause_secs_for_cooldown(base),
+                false,
+                ProviderWaitScope::GlobalQueue,
+                0,
+                ctx.provider.success_epoch(),
+            );
+            tu.single_retry_only = true;
             if st.group_limit_hit.is_none() {
                 st.group_limit_hit = Some(tu.clone());
             }
@@ -737,7 +925,6 @@ impl ProviderPool {
                         item.primary_auth_hit = Some(af.clone());
                     }
                 }
-                // Never overwrite a healthy primary's 430/corrupt response with a backup/optional server's auth failure.
                 if !item.has_healthy_response() && !is_optional {
                     item.last_error = Some((srv_name.to_string(), err.clone()));
                 }
@@ -748,9 +935,9 @@ impl ProviderPool {
                 Some(&esc),
                 st,
                 item,
-                downstream_groups,
-                control,
-                internal_stop,
+                ctx.downstream_groups,
+                ctx.control,
+                ctx.internal_stop,
                 terminal_errors,
             );
         };
@@ -760,17 +947,67 @@ impl ProviderPool {
         for item in collateral {
             attach_and_route(&mut st, item);
         }
-        // Sweep orphaned items in this group's queue whose remaining providers are dead.
-        let mut keep = VecDeque::with_capacity(st.queue.len());
-        while let Some(item) = st.queue.pop_front() {
-            if st.has_untried_alive_provider(&item) {
-                keep.push_back(item);
-            } else {
-                attach_and_route(&mut st, item);
-            }
-        }
-        st.queue = keep;
-        work_notify.notify_waiters();
+        sweep_unservable_queue(&mut st, attach_and_route);
+        ctx.work_notify.notify_waiters();
         true
+    }
+}
+
+fn unpark_and_check_exhausted(st: &mut DynamicGroupState, p_idx: usize) -> bool {
+    st.excess_parked_by_provider[p_idx] = st.excess_parked_by_provider[p_idx].saturating_sub(1);
+    let exhausted =
+        st.live_workers_by_provider[p_idx] == 0 && st.excess_parked_by_provider[p_idx] == 0;
+    if exhausted {
+        st.alive_providers[p_idx] = false;
+    }
+    exhausted
+}
+
+fn has_alive_downstream_for_item(
+    downstream_groups: &[NextDynamicGroup],
+    head: Option<&DynamicQueuedItem>,
+) -> bool {
+    downstream_groups.iter().any(|(nst, _, _)| {
+        let nst = nst.lock();
+        nst.alive_providers.iter().enumerate().any(|(idx, &alive)| {
+            alive && head.is_none_or(|h| !h.is_provider_excluded(&nst.provider_names[idx]))
+        })
+    })
+}
+
+fn sweep_unservable_queue(
+    st: &mut DynamicGroupState,
+    mut route_fn: impl FnMut(&mut DynamicGroupState, DynamicQueuedItem),
+) {
+    let mut keep = VecDeque::with_capacity(st.queue.len());
+    while let Some(item) = st.queue.pop_front() {
+        if st.has_untried_alive_provider(&item) {
+            keep.push_back(item);
+        } else {
+            route_fn(st, item);
+        }
+    }
+    st.queue = keep;
+}
+
+fn make_temp_unavailable(
+    srv_name: &str,
+    reason: String,
+    retry_after_secs: u64,
+    manual_resume_required: bool,
+    scope: ProviderWaitScope,
+    wave_id: u64,
+    success_epoch_at_failure: u64,
+) -> TemporaryProviderUnavailable {
+    TemporaryProviderUnavailable {
+        server_name: srv_name.to_string(),
+        reason,
+        retry_after_secs,
+        manual_resume_required,
+        scope,
+        wave_id,
+        from_active_backoff: false,
+        success_epoch_at_failure,
+        single_retry_only: false,
     }
 }

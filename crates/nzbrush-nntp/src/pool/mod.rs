@@ -7,7 +7,6 @@ mod health;
 mod runtime;
 mod slots;
 mod stats;
-mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -295,17 +294,17 @@ pub struct BatchFetchOutcome {
 
 /// Multi-provider NNTP connection pool & priority scheduler.
 pub struct ProviderPool {
-    providers: Mutex<Vec<Arc<ProviderRuntime>>>,
-    proxy: Mutex<ProxyConfig>,
+    providers: Arc<Mutex<Vec<Arc<ProviderRuntime>>>>,
+    proxy: Arc<Mutex<ProxyConfig>>,
     default_pipeline_depth: AtomicUsize,
-    downstream_backpressure: AtomicBool,
+    downstream_backpressure: Arc<AtomicBool>,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
     pub total_bytes_downloaded: AtomicU64,
     pub total_retries: AtomicU64,
-    speed_meter: Mutex<SpeedMeter>,
-    connection_limit_backoff_base: Mutex<Duration>,
-    auth_retry_backoff_base: Mutex<Duration>,
+    speed_meter: Arc<Mutex<SpeedMeter>>,
+    connection_limit_backoff_base: Arc<Mutex<Duration>>,
+    auth_retry_backoff_base: Arc<Mutex<Duration>>,
     last_expiry_warn_day: Mutex<HashMap<String, String>>,
 }
 
@@ -336,19 +335,40 @@ impl ProviderPool {
             })
             .collect();
         Self {
-            providers: Mutex::new(providers),
-            proxy: Mutex::new(proxy),
+            providers: Arc::new(Mutex::new(providers)),
+            proxy: Arc::new(Mutex::new(proxy)),
             default_pipeline_depth: AtomicUsize::new(normalized_default_depth),
-            downstream_backpressure: AtomicBool::new(false),
+            downstream_backpressure: Arc::new(AtomicBool::new(false)),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
             total_bytes_downloaded: AtomicU64::new(0),
             total_retries: AtomicU64::new(0),
-            speed_meter: Mutex::new(SpeedMeter::default()),
-            connection_limit_backoff_base: Mutex::new(DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE),
-            auth_retry_backoff_base: Mutex::new(DEFAULT_BACKUP_AUTH_BACKOFF_BASE),
+            speed_meter: Arc::new(Mutex::new(SpeedMeter::default())),
+            connection_limit_backoff_base: Arc::new(Mutex::new(
+                DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE,
+            )),
+            auth_retry_backoff_base: Arc::new(Mutex::new(DEFAULT_BACKUP_AUTH_BACKOFF_BASE)),
             last_expiry_warn_day: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn shallow_clone_for_batch(&self) -> Arc<Self> {
+        Arc::new(Self {
+            providers: Arc::clone(&self.providers),
+            proxy: Arc::clone(&self.proxy),
+            default_pipeline_depth: AtomicUsize::new(
+                self.default_pipeline_depth.load(Ordering::Relaxed),
+            ),
+            downstream_backpressure: Arc::clone(&self.downstream_backpressure),
+            max_art_tries: AtomicUsize::new(self.max_art_tries.load(Ordering::Relaxed)),
+            limiter: Arc::clone(&self.limiter),
+            total_bytes_downloaded: AtomicU64::new(0),
+            total_retries: AtomicU64::new(0),
+            speed_meter: Arc::clone(&self.speed_meter),
+            connection_limit_backoff_base: Arc::clone(&self.connection_limit_backoff_base),
+            auth_retry_backoff_base: Arc::clone(&self.auth_retry_backoff_base),
+            last_expiry_warn_day: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Update global download speed limit in bytes/sec (`0` = unlimited).

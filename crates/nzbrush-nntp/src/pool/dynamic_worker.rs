@@ -1,12 +1,12 @@
+use super::dynamic_error::{ConnRecovery, DynamicWorkerCtx};
 use super::dynamic_stream::{
-    emit_terminal_errors, is_dynamic_abort_reads, is_dynamic_stop_sending,
-    pop_or_wait_dynamic_work, requeue_dynamic_unsent, route_dynamic_after_provider_done,
+    is_dynamic_abort_reads, is_dynamic_stop_sending, pop_or_wait_dynamic_work,
     try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending, DynamicGroupState,
     DynamicPermitAcquire, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
     safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderPool, ProviderRuntime,
-    StreamControl, TRANSIENT_RETRY_BACKOFF,
+    StreamControl,
 };
 use crate::client::NntpConnection;
 use crate::protocol::NntpError;
@@ -70,10 +70,14 @@ impl ProviderPool {
             active: true,
         };
 
-        let (srv_name, is_required, is_optional, send_group) = {
-            let c = provider.config_snapshot();
-            (c.name.clone(), c.required, c.optional, c.send_group)
-        };
+        let env = DynamicWorkerCtx::new(
+            &provider,
+            (g_idx, p_idx, max_tries),
+            &article_ctx,
+            (&shared, &work_notify, &downstream_groups),
+            (&control, &internal_stop),
+        );
+        let send_group = env.send_group();
         let initial_depth = self.pipeline_depth_for(&provider).max(1);
 
         let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
@@ -85,6 +89,22 @@ impl ProviderPool {
         let mut to_send: Vec<DynamicQueuedItem> = Vec::with_capacity(initial_depth);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
         let mut was_ramp_probe = false;
+
+        let record_pop = |mut q: DynamicQueuedItem, label: &'static str| -> DynamicQueuedItem {
+            q.attempts_by_provider[p_idx] += 1;
+            if q.attempts_by_provider[p_idx] > 1 {
+                self.total_retries.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
+                    component = "nntp",
+                    server = %env.srv_name(),
+                    message_id = %q.item.message_id,
+                    attempt = q.attempts_by_provider[p_idx],
+                    max_tries,
+                    "{label}"
+                );
+            }
+            q
+        };
 
         loop {
             if is_dynamic_abort_reads(&control, &internal_stop) {
@@ -117,8 +137,6 @@ impl ProviderPool {
             }
 
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
-            // If `target_depth` shrank while `local_in_flight.len() >= target_depth`, skip popping
-            // new items until `local_in_flight` naturally drains below `target_depth`.
             let mut hp_preempted = false;
             if !is_dynamic_stop_sending(&control, &internal_stop) {
                 while local_in_flight.len() + to_send.len() < target_depth {
@@ -129,8 +147,8 @@ impl ProviderPool {
                         hp_preempted = true;
                         break;
                     }
-                    if local_in_flight.is_empty() && to_send.is_empty() {
-                        let popped = if !high_priority && permit.is_some() {
+                    let popped = if local_in_flight.is_empty() && to_send.is_empty() {
+                        if !high_priority && permit.is_some() {
                             tokio::select! {
                                 biased;
                                 _ = provider.wait_high_priority_start() => {
@@ -158,24 +176,6 @@ impl ProviderPool {
                                 &feeder_done,
                             )
                             .await
-                        };
-                        match popped {
-                            Some(mut q) => {
-                                q.attempts_by_provider[p_idx] += 1;
-                                if q.attempts_by_provider[p_idx] > 1 {
-                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
-                                    tracing::trace!(
-                                        component = "nntp",
-                                        server = %srv_name,
-                                        message_id = %q.item.message_id,
-                                        attempt = q.attempts_by_provider[p_idx],
-                                        max_tries,
-                                        "Retrying article in dynamic stream"
-                                    );
-                                }
-                                to_send.push(q);
-                            }
-                            None => break,
                         }
                     } else {
                         let req_group = if send_group {
@@ -185,36 +185,20 @@ impl ProviderPool {
                         } else {
                             None
                         };
-                        match try_pop_dynamic_work(&shared, p_idx, req_group) {
-                            Some(mut q) => {
-                                q.attempts_by_provider[p_idx] += 1;
-                                if q.attempts_by_provider[p_idx] > 1 {
-                                    self.total_retries.fetch_add(1, Ordering::Relaxed);
-                                    tracing::trace!(
-                                        component = "nntp",
-                                        server = %srv_name,
-                                        message_id = %q.item.message_id,
-                                        attempt = q.attempts_by_provider[p_idx],
-                                        max_tries,
-                                        "Retrying article in dynamic stream"
-                                    );
-                                }
-                                to_send.push(q);
-                            }
-                            None => break,
+                        try_pop_dynamic_work(&shared, p_idx, req_group)
+                    };
+                    match popped {
+                        Some(q) => {
+                            to_send.push(record_pop(q, "Retrying article in dynamic stream"));
                         }
+                        None => break,
                     }
                 }
             }
 
             // If `stop_sending` flipped while popping, NEVER send `to_send`: return them immediately!
             if is_dynamic_stop_sending(&control, &internal_stop) && !to_send.is_empty() {
-                let mut st = shared.lock();
-                st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
-                for q in to_send.drain(..) {
-                    st.cancelled_out.push(q.item);
-                }
-                work_notify.notify_waiters();
+                env.cancel_unsent(&mut to_send);
             }
 
             if local_in_flight.is_empty() && to_send.is_empty() {
@@ -232,24 +216,12 @@ impl ProviderPool {
                 if permit.is_none() {
                     if !high_priority {
                         if provider.has_high_priority_waiters() {
-                            let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                            requeue_dynamic_unsent(
-                                Some(&esc),
-                                &shared,
-                                p_idx,
-                                &mut to_send,
-                                &work_notify,
-                                &downstream_groups,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                            if !terminal_errors.is_empty()
-                                && !emit_terminal_errors(
+                            if !self
+                                .requeue_unsent_and_emit(
+                                    &env,
+                                    &mut to_send,
                                     &mut terminal_errors,
                                     &result_tx,
-                                    &control,
-                                    &internal_stop,
                                 )
                                 .await
                             {
@@ -269,24 +241,12 @@ impl ProviderPool {
                         match acq {
                             DynamicPermitAcquire::Acquired(p) => permit = Some(p),
                             DynamicPermitAcquire::Preempted => {
-                                let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                                requeue_dynamic_unsent(
-                                    Some(&esc),
-                                    &shared,
-                                    p_idx,
-                                    &mut to_send,
-                                    &work_notify,
-                                    &downstream_groups,
-                                    &control,
-                                    &internal_stop,
-                                    &mut terminal_errors,
-                                );
-                                if !terminal_errors.is_empty()
-                                    && !emit_terminal_errors(
+                                if !self
+                                    .requeue_unsent_and_emit(
+                                        &env,
+                                        &mut to_send,
                                         &mut terminal_errors,
                                         &result_tx,
-                                        &control,
-                                        &internal_stop,
                                     )
                                     .await
                                 {
@@ -295,13 +255,7 @@ impl ProviderPool {
                                 continue;
                             }
                             DynamicPermitAcquire::Stopped => {
-                                let mut st = shared.lock();
-                                st.in_flight_total =
-                                    st.in_flight_total.saturating_sub(to_send.len());
-                                for q in to_send.drain(..) {
-                                    st.cancelled_out.push(q.item);
-                                }
-                                work_notify.notify_waiters();
+                                env.cancel_unsent(&mut to_send);
                                 if local_in_flight.is_empty() {
                                     break;
                                 }
@@ -319,13 +273,7 @@ impl ProviderPool {
                         match acq {
                             Some(p) => permit = Some(p),
                             None => {
-                                let mut st = shared.lock();
-                                st.in_flight_total =
-                                    st.in_flight_total.saturating_sub(to_send.len());
-                                for q in to_send.drain(..) {
-                                    st.cancelled_out.push(q.item);
-                                }
-                                work_notify.notify_waiters();
+                                env.cancel_unsent(&mut to_send);
                                 if local_in_flight.is_empty() {
                                     break;
                                 }
@@ -336,12 +284,7 @@ impl ProviderPool {
                 }
 
                 if is_dynamic_stop_sending(&control, &internal_stop) {
-                    let mut st = shared.lock();
-                    st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
-                    for q in to_send.drain(..) {
-                        st.cancelled_out.push(q.item);
-                    }
-                    work_notify.notify_waiters();
+                    env.cancel_unsent(&mut to_send);
                     if local_in_flight.is_empty() {
                         break;
                     }
@@ -356,12 +299,7 @@ impl ProviderPool {
                     };
                     match connect_res {
                         None => {
-                            let mut st = shared.lock();
-                            st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
-                            for q in to_send.drain(..) {
-                                st.cancelled_out.push(q.item);
-                            }
-                            work_notify.notify_waiters();
+                            env.cancel_unsent(&mut to_send);
                             break;
                         }
                         Some(Ok(c)) => {
@@ -382,153 +320,43 @@ impl ProviderPool {
                             }
                             let need_backoff = e.is_transient_reconnectable();
                             let was_limit = e.is_connection_limit();
-                            let should_exit = self.handle_dynamic_conn_error(
-                                &shared,
-                                &downstream_groups,
-                                &provider,
-                                &article_ctx,
-                                g_idx,
-                                p_idx,
-                                &srv_name,
-                                is_required,
-                                is_optional,
-                                max_tries,
-                                true,
-                                e,
-                                None,
-                                &mut local_in_flight,
-                                &mut to_send,
-                                &work_notify,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                            if !emit_terminal_errors(
-                                &mut terminal_errors,
-                                &result_tx,
-                                &control,
-                                &internal_stop,
-                            )
-                            .await
+                            match self
+                                .recover_dynamic_conn_error(
+                                    &env,
+                                    true,
+                                    need_backoff,
+                                    e,
+                                    None,
+                                    &mut local_in_flight,
+                                    &mut to_send,
+                                    &mut terminal_errors,
+                                    &result_tx,
+                                )
+                                .await
                             {
-                                if was_limit && should_exit {
-                                    live_guard.active = false;
-                                }
-                                break;
-                            }
-                            if should_exit {
-                                if was_limit {
-                                    live_guard.active = false;
-                                    let should_park = {
-                                        let mut st = shared.lock();
-                                        let parked_for_ramp = st.alive_providers[p_idx]
-                                            && st.temporary_unavailable.is_none()
-                                            && st.required_failure.is_none()
-                                            && st.auth_failure.is_none();
-                                        if parked_for_ramp && was_ramp_probe {
-                                            st.ramp_success_threshold[p_idx] =
-                                                (st.ramp_success_threshold[p_idx] * 2).min(256);
-                                        }
-                                        parked_for_ramp
-                                    };
-                                    if should_park {
-                                        permit = None;
-                                        let mut woke_for_ramp = false;
-                                        loop {
-                                            let notified = work_notify.notified();
-                                            tokio::pin!(notified);
-                                            notified.as_mut().enable();
-                                            {
-                                                let mut st = shared.lock();
-                                                if is_dynamic_stop_sending(&control, &internal_stop)
-                                                    || !st.alive_providers[p_idx]
-                                                    || st.required_failure.is_some()
-                                                    || st.temporary_unavailable.is_some()
-                                                    || st.auth_failure.is_some()
-                                                    || (st.input_closed
-                                                        && feeder_done.load(Ordering::Acquire)
-                                                        && !st
-                                                            .queue
-                                                            .iter()
-                                                            .any(|q| !q.done_providers[p_idx])
-                                                        && st.in_flight_total == 0)
-                                                {
-                                                    st.excess_parked_by_provider[p_idx] = st
-                                                        .excess_parked_by_provider[p_idx]
-                                                        .saturating_sub(1);
-                                                    let provider_exhausted = st
-                                                        .live_workers_by_provider[p_idx]
-                                                        == 0
-                                                        && st.excess_parked_by_provider[p_idx] == 0;
-                                                    if provider_exhausted {
-                                                        st.alive_providers[p_idx] = false;
-                                                    }
-                                                    drop(st);
-                                                    if provider_exhausted {
-                                                        work_notify.notify_waiters();
-                                                    }
-                                                    break;
-                                                }
-                                                if st.ramp_permit_tokens[p_idx] > 0
-                                                    && !st.queue.is_empty()
-                                                {
-                                                    st.ramp_permit_tokens[p_idx] -= 1;
-                                                    st.excess_parked_by_provider[p_idx] = st
-                                                        .excess_parked_by_provider[p_idx]
-                                                        .saturating_sub(1);
-                                                    st.live_workers_by_provider[p_idx] += 1;
-                                                    live_guard.active = true;
-                                                    woke_for_ramp = true;
-                                                    break;
-                                                }
-                                            }
-                                            tokio::select! {
-                                                biased;
-                                                _ = wait_dynamic_stop_sending(&control, &internal_stop) => {
-                                                    let provider_exhausted = {
-                                                        let mut st = shared.lock();
-                                                        st.excess_parked_by_provider[p_idx] = st
-                                                            .excess_parked_by_provider[p_idx]
-                                                            .saturating_sub(1);
-                                                        let exhausted = st.live_workers_by_provider
-                                                            [p_idx]
-                                                            == 0
-                                                            && st.excess_parked_by_provider[p_idx]
-                                                                == 0;
-                                                        if exhausted {
-                                                            st.alive_providers[p_idx] = false;
-                                                        }
-                                                        exhausted
-                                                    };
-                                                    if provider_exhausted {
-                                                        work_notify.notify_waiters();
-                                                    }
-                                                    break;
-                                                }
-                                                _ = notified => {}
-                                            }
-                                        }
-                                        if woke_for_ramp {
-                                            tracing::debug!(
-                                                component = "nntp",
-                                                server = %srv_name,
-                                                "Waking parked dynamic worker for connection ramp probe"
-                                            );
-                                            was_ramp_probe = true;
+                                ConnRecovery::Retry => continue,
+                                ConnRecovery::Exit {
+                                    provider_stopped,
+                                    emitted_ok,
+                                } => {
+                                    if was_limit && provider_stopped {
+                                        live_guard.active = false;
+                                        if emitted_ok
+                                            && env
+                                                .park_for_ramp_probe(
+                                                    &feeder_done,
+                                                    &mut permit,
+                                                    &mut was_ramp_probe,
+                                                    &mut live_guard.active,
+                                                )
+                                                .await
+                                        {
                                             continue;
                                         }
                                     }
-                                }
-                                break;
-                            }
-                            if need_backoff {
-                                tokio::select! {
-                                    biased;
-                                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
-                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
+                                    break;
                                 }
                             }
-                            continue;
                         }
                     }
                 }
@@ -559,48 +387,23 @@ impl ProviderPool {
                                     break;
                                 }
                                 let need_backoff = e.is_transient_reconnectable();
-                                let should_exit = self.handle_dynamic_conn_error(
-                                    &shared,
-                                    &downstream_groups,
-                                    &provider,
-                                    &article_ctx,
-                                    g_idx,
-                                    p_idx,
-                                    &srv_name,
-                                    is_required,
-                                    is_optional,
-                                    max_tries,
-                                    false,
-                                    e,
-                                    None,
-                                    &mut local_in_flight,
-                                    &mut to_send,
-                                    &work_notify,
-                                    &control,
-                                    &internal_stop,
-                                    &mut terminal_errors,
-                                );
-                                if !emit_terminal_errors(
-                                    &mut terminal_errors,
-                                    &result_tx,
-                                    &control,
-                                    &internal_stop,
-                                )
-                                .await
+                                match self
+                                    .recover_dynamic_conn_error(
+                                        &env,
+                                        false,
+                                        need_backoff,
+                                        e,
+                                        None,
+                                        &mut local_in_flight,
+                                        &mut to_send,
+                                        &mut terminal_errors,
+                                        &result_tx,
+                                    )
+                                    .await
                                 {
-                                    break;
+                                    ConnRecovery::Retry => continue,
+                                    ConnRecovery::Exit { .. } => break,
                                 }
-                                if should_exit {
-                                    break;
-                                }
-                                if need_backoff {
-                                    tokio::select! {
-                                        biased;
-                                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
-                                        _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
-                                    }
-                                }
-                                continue;
                             }
                         }
                     }
@@ -608,12 +411,7 @@ impl ProviderPool {
 
                 // Final race-free gate IMMEDIATELY before writing any `BODY` command to the wire.
                 if is_dynamic_stop_sending(&control, &internal_stop) {
-                    let mut st = shared.lock();
-                    st.in_flight_total = st.in_flight_total.saturating_sub(to_send.len());
-                    for q in to_send.drain(..) {
-                        st.cancelled_out.push(q.item);
-                    }
-                    work_notify.notify_waiters();
+                    env.cancel_unsent(&mut to_send);
                     if local_in_flight.is_empty() {
                         break;
                     }
@@ -623,25 +421,8 @@ impl ProviderPool {
                     && !high_priority
                     && provider.has_high_priority_waiters()
                 {
-                    let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                    requeue_dynamic_unsent(
-                        Some(&esc),
-                        &shared,
-                        p_idx,
-                        &mut to_send,
-                        &work_notify,
-                        &downstream_groups,
-                        &control,
-                        &internal_stop,
-                        &mut terminal_errors,
-                    );
-                    if !terminal_errors.is_empty()
-                        && !emit_terminal_errors(
-                            &mut terminal_errors,
-                            &result_tx,
-                            &control,
-                            &internal_stop,
-                        )
+                    if !self
+                        .requeue_unsent_and_emit(&env, &mut to_send, &mut terminal_errors, &result_tx)
                         .await
                     {
                         break;
@@ -683,48 +464,23 @@ impl ProviderPool {
                                 break;
                             }
                             let need_backoff = e.is_transient_reconnectable();
-                            let should_exit = self.handle_dynamic_conn_error(
-                                &shared,
-                                &downstream_groups,
-                                &provider,
-                                &article_ctx,
-                                g_idx,
-                                p_idx,
-                                &srv_name,
-                                is_required,
-                                is_optional,
-                                max_tries,
-                                false,
-                                e,
-                                None,
-                                &mut local_in_flight,
-                                &mut to_send,
-                                &work_notify,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                            if !emit_terminal_errors(
-                                &mut terminal_errors,
-                                &result_tx,
-                                &control,
-                                &internal_stop,
-                            )
-                            .await
+                            match self
+                                .recover_dynamic_conn_error(
+                                    &env,
+                                    false,
+                                    need_backoff,
+                                    e,
+                                    None,
+                                    &mut local_in_flight,
+                                    &mut to_send,
+                                    &mut terminal_errors,
+                                    &result_tx,
+                                )
+                                .await
                             {
-                                break;
+                                ConnRecovery::Retry => continue,
+                                ConnRecovery::Exit { .. } => break,
                             }
-                            if should_exit {
-                                break;
-                            }
-                            if need_backoff {
-                                tokio::select! {
-                                    biased;
-                                    _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
-                                    _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
-                                }
-                            }
-                            continue;
                         }
                     }
                 }
@@ -780,21 +536,12 @@ impl ProviderPool {
                     provider.on_command_success();
                     provider.on_article_failed();
                     provider.record_bytes_at(blen, Timestamp::now());
-                    self.total_bytes_downloaded
-                        .fetch_add(blen, Ordering::Relaxed);
-                    self.speed_meter.lock().record(blen);
-
-                    if !is_dynamic_stop_sending(&control, &internal_stop) {
-                        tokio::select! {
-                            biased;
-                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => {}
-                            _ = self.limiter.consume(blen) => {}
-                        }
-                    }
+                    self.record_downloaded_bytes(blen, &control, &internal_stop)
+                        .await;
 
                     tracing::debug!(
                         component = "nntp",
-                        server = %srv_name,
+                        server = %env.srv_name(),
                         message_id = %current.item.message_id,
                         body_bytes = blen,
                         wire_bytes,
@@ -802,57 +549,30 @@ impl ProviderPool {
                         "Inline yEnc/CRC decode failed; failing over to remaining providers"
                     );
 
-                    {
-                        let mut st = shared.lock();
-                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
-                            st.cancelled_out.push(current.item);
-                        } else {
-                            current.done_providers[p_idx] = true;
-                            current.push_tried_provider(&srv_name);
-                            current.corrupt_payload_err =
-                                Some((srv_name.clone(), yenc_err_str.clone()));
-                            current.last_error =
-                                Some((srv_name.clone(), NntpError::CorruptPayload(yenc_err_str)));
-                            let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                            route_dynamic_after_provider_done(
-                                Some(&esc),
-                                &mut st,
-                                current,
-                                &downstream_groups,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                        }
-                        work_notify.notify_waiters();
-                    }
-
-                    if !emit_terminal_errors(
-                        &mut terminal_errors,
-                        &result_tx,
-                        &control,
-                        &internal_stop,
-                    )
-                    .await
+                    if !self
+                        .finish_dynamic_item_and_emit(
+                            &env,
+                            current,
+                            &mut terminal_errors,
+                            &result_tx,
+                            |cur, srv_name| {
+                                cur.corrupt_payload_err =
+                                    Some((srv_name.to_string(), yenc_err_str.clone()));
+                                cur.last_error = Some((
+                                    srv_name.to_string(),
+                                    NntpError::CorruptPayload(yenc_err_str),
+                                ));
+                            },
+                        )
+                        .await
                     {
                         break;
                     }
-                    continue;
                 }
                 Ok((blen, body, decoded)) => {
                     provider.on_article_success(blen, Timestamp::now());
-                    self.total_bytes_downloaded
-                        .fetch_add(blen, Ordering::Relaxed);
-                    self.speed_meter.lock().record(blen);
-
-                    if !is_dynamic_stop_sending(&control, &internal_stop) {
-                        tokio::select! {
-                            biased;
-                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => {}
-                            _ = self.limiter.consume(blen) => {}
-                        }
-                    }
+                    self.record_downloaded_bytes(blen, &control, &internal_stop)
+                        .await;
 
                     let queue_has_backlog = {
                         let mut st = shared.lock();
@@ -896,27 +616,17 @@ impl ProviderPool {
                             None
                         };
                         if !send_group || req_group.is_some() {
-                            if let Some(mut next_q) =
-                                try_pop_dynamic_work(&shared, p_idx, req_group)
-                            {
+                            if let Some(next_q) = try_pop_dynamic_work(&shared, p_idx, req_group) {
                                 if is_dynamic_stop_sending(&control, &internal_stop) {
                                     let mut st = shared.lock();
                                     st.in_flight_total = st.in_flight_total.saturating_sub(1);
                                     st.cancelled_out.push(next_q.item);
                                     work_notify.notify_waiters();
                                 } else {
-                                    next_q.attempts_by_provider[p_idx] += 1;
-                                    if next_q.attempts_by_provider[p_idx] > 1 {
-                                        self.total_retries.fetch_add(1, Ordering::Relaxed);
-                                        tracing::trace!(
-                                            component = "nntp",
-                                            server = %srv_name,
-                                            message_id = %next_q.item.message_id,
-                                            attempt = next_q.attempts_by_provider[p_idx],
-                                            max_tries,
-                                            "Retrying article in dynamic stream pipeline top-up"
-                                        );
-                                    }
+                                    let next_q = record_pop(
+                                        next_q,
+                                        "Retrying article in dynamic stream pipeline top-up",
+                                    );
                                     if let Some(ref mut c) = conn {
                                         c.clear_queued_commands();
                                         c.queue_body_command(&next_q.item.message_id);
@@ -955,14 +665,12 @@ impl ProviderPool {
                         }
                     }
 
-                    let outcome = Ok(body);
-                    current.push_tried_provider(&srv_name);
-
+                    current.push_tried_provider(env.srv_name());
                     let work_res = FetchWorkResult {
                         id: current.item.id,
                         message_id: current.item.message_id,
-                        provider_id: srv_name.clone(),
-                        outcome,
+                        provider_id: env.srv_name().to_owned(),
+                        outcome: Ok(body),
                         decoded,
                         wire_bytes,
                         tried_providers: current.tried_providers,
@@ -993,90 +701,46 @@ impl ProviderPool {
                             break;
                         }
                         let need_backoff = e.is_transient_reconnectable();
-                        let should_exit = self.handle_dynamic_conn_error(
-                            &shared,
-                            &downstream_groups,
-                            &provider,
-                            &article_ctx,
-                            g_idx,
-                            p_idx,
-                            &srv_name,
-                            is_required,
-                            is_optional,
-                            max_tries,
-                            false,
-                            e,
-                            None,
-                            &mut local_in_flight,
-                            &mut to_send,
-                            &work_notify,
-                            &control,
-                            &internal_stop,
-                            &mut terminal_errors,
-                        );
-                        if !emit_terminal_errors(
-                            &mut terminal_errors,
-                            &result_tx,
-                            &control,
-                            &internal_stop,
-                        )
-                        .await
-                        {
+                        if matches!(
+                            self.recover_dynamic_conn_error(
+                                &env,
+                                false,
+                                need_backoff,
+                                e,
+                                None,
+                                &mut local_in_flight,
+                                &mut to_send,
+                                &mut terminal_errors,
+                                &result_tx,
+                            )
+                            .await,
+                            ConnRecovery::Exit { .. }
+                        ) {
                             break;
                         }
-                        if should_exit {
-                            break;
-                        }
-                        if need_backoff {
-                            tokio::select! {
-                                biased;
-                                _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
-                                _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
-                            }
-                        }
-                        continue;
                     }
                 }
                 Err(NntpError::ArticleNotFound) => {
                     provider.on_article_not_found();
                     tracing::trace!(
                         component = "nntp",
-                        server = %srv_name,
+                        server = %env.srv_name(),
                         message_id = %current.item.message_id,
                         "Article not found (430)"
                     );
-                    {
-                        let mut st = shared.lock();
-                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
-                            // Never route to a fill server while paused.
-                            st.cancelled_out.push(current.item);
-                        } else {
-                            current.done_providers[p_idx] = true;
-                            current.push_tried_provider(&srv_name);
-                            current.saw_healthy_430 = true;
-                            current.last_error =
-                                Some((srv_name.clone(), NntpError::ArticleNotFound));
-                            let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                            route_dynamic_after_provider_done(
-                                Some(&esc),
-                                &mut st,
-                                current,
-                                &downstream_groups,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                        }
-                        work_notify.notify_waiters();
-                    }
-                    if !emit_terminal_errors(
-                        &mut terminal_errors,
-                        &result_tx,
-                        &control,
-                        &internal_stop,
-                    )
-                    .await
+                    if !self
+                        .finish_dynamic_item_and_emit(
+                            &env,
+                            current,
+                            &mut terminal_errors,
+                            &result_tx,
+                            |cur, srv_name| {
+                                cur.saw_healthy_430 = true;
+                                cur.last_error =
+                                    Some((srv_name.to_string(), NntpError::ArticleNotFound));
+                            },
+                        )
+                        .await
                     {
                         break;
                     }
@@ -1086,40 +750,22 @@ impl ProviderPool {
                     provider.record_pipeline_backoff();
                     tracing::trace!(
                         component = "nntp",
-                        server = %srv_name,
+                        server = %env.srv_name(),
                         message_id = %current.item.message_id,
                         reason = %safe_nntp_err(&e),
                         "Non-fatal article error"
                     );
-                    {
-                        let mut st = shared.lock();
-                        st.in_flight_total = st.in_flight_total.saturating_sub(1);
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
-                            st.cancelled_out.push(current.item);
-                        } else {
-                            current.done_providers[p_idx] = true;
-                            current.push_tried_provider(&srv_name);
-                            current.last_error = Some((srv_name.clone(), e));
-                            let esc = |tu| self.escalate_carried_limit_unavailable(tu);
-                            route_dynamic_after_provider_done(
-                                Some(&esc),
-                                &mut st,
-                                current,
-                                &downstream_groups,
-                                &control,
-                                &internal_stop,
-                                &mut terminal_errors,
-                            );
-                        }
-                        work_notify.notify_waiters();
-                    }
-                    if !emit_terminal_errors(
-                        &mut terminal_errors,
-                        &result_tx,
-                        &control,
-                        &internal_stop,
-                    )
-                    .await
+                    if !self
+                        .finish_dynamic_item_and_emit(
+                            &env,
+                            current,
+                            &mut terminal_errors,
+                            &result_tx,
+                            |cur, srv_name| {
+                                cur.last_error = Some((srv_name.to_string(), e));
+                            },
+                        )
+                        .await
                     {
                         break;
                     }
@@ -1134,60 +780,30 @@ impl ProviderPool {
                         provider.on_article_failed();
                     }
                     if is_dynamic_stop_sending(&control, &internal_stop) {
-                        let mut st = shared.lock();
-                        let count = 1 + local_in_flight.len() + to_send.len();
-                        st.in_flight_total = st.in_flight_total.saturating_sub(count);
-                        st.cancelled_out.push(current.item);
-                        for q in local_in_flight.drain(..) {
-                            st.cancelled_out.push(q.item);
-                        }
-                        for q in to_send.drain(..) {
-                            st.cancelled_out.push(q.item);
-                        }
-                        work_notify.notify_waiters();
+                        env.cancel_inflight_and_unsent(
+                            Some(current),
+                            &mut local_in_flight,
+                            &mut to_send,
+                        );
                         break;
                     }
                     let need_backoff = matches!(e, NntpError::ServiceUnavailable(_));
-                    let should_exit = self.handle_dynamic_conn_error(
-                        &shared,
-                        &downstream_groups,
-                        &provider,
-                        &article_ctx,
-                        g_idx,
-                        p_idx,
-                        &srv_name,
-                        is_required,
-                        is_optional,
-                        max_tries,
-                        false,
-                        e,
-                        Some(current),
-                        &mut local_in_flight,
-                        &mut to_send,
-                        &work_notify,
-                        &control,
-                        &internal_stop,
-                        &mut terminal_errors,
-                    );
-                    if !emit_terminal_errors(
-                        &mut terminal_errors,
-                        &result_tx,
-                        &control,
-                        &internal_stop,
-                    )
-                    .await
-                    {
+                    if matches!(
+                        self.recover_dynamic_conn_error(
+                            &env,
+                            false,
+                            need_backoff,
+                            e,
+                            Some(current),
+                            &mut local_in_flight,
+                            &mut to_send,
+                            &mut terminal_errors,
+                            &result_tx,
+                        )
+                        .await,
+                        ConnRecovery::Exit { .. }
+                    ) {
                         break;
-                    }
-                    if should_exit {
-                        break;
-                    }
-                    if need_backoff {
-                        tokio::select! {
-                            biased;
-                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => break,
-                            _ = tokio::time::sleep(TRANSIENT_RETRY_BACKOFF) => {}
-                        }
                     }
                 }
             }
@@ -1195,16 +811,7 @@ impl ProviderPool {
 
         // Cleanup: return any unconfirmed items as cancelled and check in healthy idle connections.
         if !local_in_flight.is_empty() || !to_send.is_empty() {
-            let mut st = shared.lock();
-            let count = local_in_flight.len() + to_send.len();
-            st.in_flight_total = st.in_flight_total.saturating_sub(count);
-            for q in local_in_flight.drain(..) {
-                st.cancelled_out.push(q.item);
-            }
-            for q in to_send.drain(..) {
-                st.cancelled_out.push(q.item);
-            }
-            work_notify.notify_waiters();
+            env.cancel_inflight_and_unsent(None, &mut local_in_flight, &mut to_send);
             if conn.is_some() {
                 conn = None;
                 provider.record_conn_closed();
@@ -1215,5 +822,23 @@ impl ProviderPool {
             self.checkin_conn(&provider, c);
         }
         drop(permit);
+    }
+
+    async fn record_downloaded_bytes(
+        &self,
+        blen: u64,
+        control: &StreamControl,
+        internal_stop: &AtomicBool,
+    ) {
+        self.total_bytes_downloaded
+            .fetch_add(blen, Ordering::Relaxed);
+        self.speed_meter.lock().record(blen);
+        if !is_dynamic_stop_sending(control, internal_stop) {
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(control, internal_stop) => {}
+                _ = self.limiter.consume(blen) => {}
+            }
+        }
     }
 }

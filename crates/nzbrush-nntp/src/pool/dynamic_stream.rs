@@ -8,9 +8,99 @@ use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
 impl ProviderPool {
+    /// Fetch a stream of articles using per-connection sliding-window pipelining across
+    /// priority-grouped providers.
+    ///
+    /// Checks `cancel` before sending any new `BODY` command; when `cancel` becomes `true`,
+    /// aborts active work immediately and returns unfetched items in
+    /// [`FetchStreamSummary::cancelled_items`].
+    pub async fn fetch_stream(
+        self: &Arc<Self>,
+        items: Vec<FetchWorkItem>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        cancel: Arc<AtomicBool>,
+    ) -> FetchStreamSummary {
+        if items.is_empty() {
+            return FetchStreamSummary::default();
+        }
+        if cancel.load(Ordering::Acquire) {
+            return FetchStreamSummary {
+                cancelled_items: items,
+                ..Default::default()
+            };
+        }
+
+        let (work_tx, work_rx) = mpsc::channel(items.len());
+        for item in items {
+            let _ = work_tx.try_send(DynamicWorkItem {
+                item,
+                group: None,
+                excluded_servers: Vec::new(),
+            });
+        }
+        drop(work_tx);
+
+        let control = StreamControl::new();
+        let watcher = tokio::spawn({
+            let cancel = Arc::clone(&cancel);
+            let control = control.clone();
+            async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if cancel.load(Ordering::Acquire) {
+                        control.request_abort();
+                        break;
+                    }
+                }
+            }
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _watcher_guard = AbortOnDrop(watcher);
+
+        let default_date = options.post_date;
+        let auth_err_tx = result_tx.clone();
+        let mut summary = self
+            .fetch_dynamic_inner(work_rx, options, result_tx, control, move |w| {
+                (w, default_date)
+            })
+            .await;
+
+        if !cancel.load(Ordering::Acquire)
+            && summary.required_failure.is_none()
+            && summary.temporary_unavailable.is_none()
+        {
+            if let Some(ref af) = summary.auth_failure {
+                let err = NntpError::AuthFailed(af.reason.clone());
+                for item in std::mem::take(&mut summary.cancelled_items) {
+                    let _ = auth_err_tx
+                        .send(FetchWorkResult {
+                            id: item.id,
+                            message_id: item.message_id,
+                            provider_id: af.server_name.clone(),
+                            outcome: Err(err.clone()),
+                            decoded: None,
+                            wire_bytes: 0,
+                            tried_providers: vec![af.server_name.clone()],
+                        })
+                        .await;
+                }
+            }
+        }
+
+        summary
+    }
     /// Dynamically stream articles from `work_rx` across priority-grouped providers using
     /// per-connection sliding-window pipelining and fine-grained [`StreamControl`].
     ///
@@ -48,7 +138,7 @@ impl ProviderPool {
             .await
     }
 
-    async fn fetch_dynamic_inner<W, F>(
+    pub(super) async fn fetch_dynamic_inner<W, F>(
         self: &Arc<Self>,
         mut work_rx: mpsc::Receiver<W>,
         options: FetchStreamOptions,
