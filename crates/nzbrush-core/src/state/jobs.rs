@@ -12,17 +12,19 @@ use super::sql::{
     persist_job_file_order, query_file_crc_flags, query_rows, refresh_file_metadata_in_tx,
     replace_fetching_job_row, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
     select_non_redundant_nzb_file_indices, update_job_progress_row, update_job_row,
-    upsert_file_segments, ExistingSegmentInfo, JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
+    upsert_file_segments, EncodedJob, EncodedJobProgress, ExistingSegmentInfo,
+    JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
+        let nzb_xml = nzb.to_xml();
+        let enc = EncodedJob::with_xml(job, &nzb_xml);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        let nzb_xml = nzb.to_xml();
-        insert_job_row(&tx, job, &nzb_xml)?;
+        insert_job_row(&tx, &enc)?;
         let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
         if stats.dropped_duplicate_files > 0 {
             tx.execute(
@@ -37,8 +39,9 @@ impl StateStore {
 
     /// Insert a lightweight `Fetching` placeholder job row with empty `nzb_xml` and 0 files/segments.
     pub fn insert_placeholder_job(&self, job: &JobRecord) -> Result<()> {
+        let enc = EncodedJob::with_xml(job, "");
         let conn = self.conn.lock();
-        insert_job_row(&conn, job, "")
+        insert_job_row(&conn, &enc)
     }
 
     /// Insert a `Fetching` placeholder job along with its raw fetch URL and serialized options
@@ -49,9 +52,10 @@ impl StateStore {
         raw_url: &str,
         opts_json: &str,
     ) -> Result<()> {
+        let enc = EncodedJob::with_xml(job, "");
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
-        insert_job_row(&tx, job, "")?;
+        insert_job_row(&tx, &enc)?;
         tx.execute(
             "INSERT OR REPLACE INTO pending_fetches (nzo_id, raw_url, opts_json) VALUES (?1, ?2, ?3)",
             params![job.nzo_id, raw_url, opts_json],
@@ -80,6 +84,8 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
+        let nzb_xml = nzb.to_xml();
+        let enc = EncodedJob::with_xml(job, &nzb_xml);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
@@ -96,8 +102,7 @@ impl StateStore {
             return Ok(false);
         }
 
-        let nzb_xml = nzb.to_xml();
-        replace_fetching_job_row(&tx, job, &nzb_xml)?;
+        replace_fetching_job_row(&tx, &enc)?;
 
         tx.execute(
             "DELETE FROM pending_fetches WHERE nzo_id = ?1",
@@ -306,7 +311,8 @@ impl StateStore {
     /// Persist worker state without replaying the queue settings captured when the
     /// download started. Users can edit those settings while articles are in flight.
     pub fn update_job_progress(&self, job: &JobRecord) -> Result<()> {
-        update_job_progress_row(&self.conn.lock(), job)
+        let enc = EncodedJobProgress::new(job);
+        update_job_progress_row(&self.conn.lock(), &enc)
     }
 
     /// Category changes inherit these four settings, never progress or ordering.
@@ -426,7 +432,8 @@ impl StateStore {
     }
 
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
-        update_job_row(&self.conn.lock(), job)
+        let enc = EncodedJobProgress::new(job);
+        update_job_row(&self.conn.lock(), &enc)
     }
 
     pub fn delete_job(&self, nzo_id: &str) -> Result<bool> {

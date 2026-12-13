@@ -1,6 +1,7 @@
 use super::*;
 use crate::nzb::NzbFile;
 use rusqlite::{Params, Row, Transaction};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub(super) const JOB_SELECT_COLS: &str =
@@ -357,99 +358,104 @@ pub(super) fn row_to_watch_file_state(r: &Row<'_>) -> rusqlite::Result<WatchFile
     })
 }
 
-struct EncodedJob<'a> {
+pub(super) struct EncodedJobProgress<'a> {
     job: &'a JobRecord,
-    nzb_xml: &'a str,
-    source_json: String,
-    priority: i32,
-    pp_level: i32,
     status: &'static str,
     paused: i32,
-    recovered_incomplete: i32,
-    recovered_files: i64,
-    recovered_segments: i64,
     warnings_json: String,
-    work_dir: String,
-    final_dir: Option<String>,
+    final_dir: Option<Cow<'a, str>>,
     bytes_total: i64,
     bytes_downloaded: i64,
-    retry_count: i64,
     pre_check_done: i32,
     published: i32,
     stage_log_json: String,
 }
 
-impl<'a> EncodedJob<'a> {
-    fn new(job: &'a JobRecord) -> Self {
-        Self::with_xml(job, "")
-    }
-
-    fn with_xml(job: &'a JobRecord, nzb_xml: &'a str) -> Self {
+impl<'a> EncodedJobProgress<'a> {
+    pub(super) fn new(job: &'a JobRecord) -> Self {
         Self {
             job,
-            nzb_xml,
-            source_json: serde_json::to_string(&job.source).unwrap_or_default(),
-            priority: job.priority.as_i32(),
-            pp_level: job.pp_level.as_i32(),
             status: job.status.as_str(),
             paused: i32::from(job.paused),
-            recovered_incomplete: i32::from(job.recovered_incomplete),
-            recovered_files: job.recovered_files as i64,
-            recovered_segments: job.recovered_segments as i64,
             warnings_json: serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into()),
-            work_dir: job.work_dir.to_string_lossy().into_owned(),
-            final_dir: job
-                .final_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            final_dir: job.final_dir.as_deref().map(Path::to_string_lossy),
             bytes_total: job.bytes_total as i64,
             bytes_downloaded: job.bytes_downloaded as i64,
-            retry_count: i64::from(job.retry_count),
             pre_check_done: i32::from(job.pre_check_done),
             published: i32::from(job.published),
             stage_log_json: serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into()),
         }
     }
+}
+
+pub(super) struct EncodedJob<'a> {
+    progress: EncodedJobProgress<'a>,
+    nzb_xml: &'a str,
+    source_json: String,
+    priority: i32,
+    pp_level: i32,
+    recovered_incomplete: i32,
+    recovered_files: i64,
+    recovered_segments: i64,
+    work_dir: Cow<'a, str>,
+    retry_count: i64,
+}
+
+impl<'a> EncodedJob<'a> {
+    pub(super) fn with_xml(job: &'a JobRecord, nzb_xml: &'a str) -> Self {
+        Self {
+            progress: EncodedJobProgress::new(job),
+            nzb_xml,
+            source_json: serde_json::to_string(&job.source).unwrap_or_default(),
+            priority: job.priority.as_i32(),
+            pp_level: job.pp_level.as_i32(),
+            recovered_incomplete: i32::from(job.recovered_incomplete),
+            recovered_files: job.recovered_files as i64,
+            recovered_segments: job.recovered_segments as i64,
+            work_dir: job.work_dir.to_string_lossy(),
+            retry_count: i64::from(job.retry_count),
+        }
+    }
 
     fn full_params(&self) -> [&dyn rusqlite::ToSql; 31] {
+        let p = &self.progress;
         [
-            &self.job.nzo_id,
-            &self.job.name,
+            &p.job.nzo_id,
+            &p.job.name,
             &self.source_json,
-            &self.job.category,
+            &p.job.category,
             &self.priority,
             &self.pp_level,
-            &self.job.script,
-            &self.job.password,
-            &self.status,
-            &self.paused,
-            &self.job.fail_message,
+            &p.job.script,
+            &p.job.password,
+            &p.status,
+            &p.paused,
+            &p.job.fail_message,
             &self.recovered_incomplete,
             &self.recovered_files,
             &self.recovered_segments,
-            &self.warnings_json,
-            &self.job.content_hash,
-            &self.job.failure_url,
+            &p.warnings_json,
+            &p.job.content_hash,
+            &p.job.failure_url,
             &self.work_dir,
-            &self.final_dir,
-            &self.job.queue_order,
-            &self.job.created_at,
-            &self.job.completed_at,
-            &self.bytes_total,
-            &self.bytes_downloaded,
-            &self.job.post_date,
+            &p.final_dir,
+            &p.job.queue_order,
+            &p.job.created_at,
+            &p.job.completed_at,
+            &p.bytes_total,
+            &p.bytes_downloaded,
+            &p.job.post_date,
             &self.retry_count,
-            &self.pre_check_done,
-            &self.job.duplicate_of,
-            &self.published,
-            &self.stage_log_json,
+            &p.pre_check_done,
+            &p.job.duplicate_of,
+            &p.published,
+            &p.stage_log_json,
             &self.nzb_xml,
         ]
     }
 }
 
-pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) -> Result<()> {
-    let enc = EncodedJob::with_xml(job, nzb_xml);
+pub(super) fn insert_job_row(conn: &Connection, enc: &EncodedJob<'_>) -> Result<()> {
     let sql = format!(
         "INSERT INTO jobs ({JOB_SELECT_COLS}, nzb_xml) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
@@ -460,12 +466,7 @@ pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) 
     Ok(())
 }
 
-pub(super) fn replace_fetching_job_row(
-    conn: &Connection,
-    job: &JobRecord,
-    nzb_xml: &str,
-) -> Result<()> {
-    let enc = EncodedJob::with_xml(job, nzb_xml);
+pub(super) fn replace_fetching_job_row(conn: &Connection, enc: &EncodedJob<'_>) -> Result<()> {
     conn.execute(
         "UPDATE jobs SET
             name = ?2, source_json = ?3, category = ?4, priority = ?5, pp_level = ?6,
@@ -483,8 +484,7 @@ pub(super) fn replace_fetching_job_row(
     Ok(())
 }
 
-pub(super) fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
-    let enc = EncodedJob::new(job);
+pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) -> Result<()> {
     conn.execute(
         "UPDATE jobs SET
             name = ?2, category = ?3, priority = ?4, pp_level = ?5, script = ?6,
@@ -498,8 +498,8 @@ pub(super) fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
             enc.job.nzo_id,
             enc.job.name,
             enc.job.category,
-            enc.priority,
-            enc.pp_level,
+            enc.job.priority.as_i32(),
+            enc.job.pp_level.as_i32(),
             enc.job.script,
             enc.job.password,
             enc.status,
@@ -511,7 +511,7 @@ pub(super) fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
             enc.job.completed_at,
             enc.bytes_total,
             enc.bytes_downloaded,
-            enc.retry_count,
+            i64::from(enc.job.retry_count),
             enc.pre_check_done,
             enc.published,
             enc.stage_log_json,
@@ -521,8 +521,10 @@ pub(super) fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn update_job_progress_row(conn: &Connection, job: &JobRecord) -> Result<()> {
-    let enc = EncodedJob::new(job);
+pub(super) fn update_job_progress_row(
+    conn: &Connection,
+    enc: &EncodedJobProgress<'_>,
+) -> Result<()> {
     conn.execute(
         "UPDATE jobs SET status = ?2, paused = ?3, fail_message = ?4, warnings_json = ?5,
             final_dir = ?6, completed_at = ?7, bytes_total = ?8, bytes_downloaded = ?9,
