@@ -469,6 +469,423 @@
     }
   }
 
+  /* Shared Declarative Form, Option, Pagination & Action Helpers */
+  const PRIORITY_LEVELS = [
+    [2, "Force"],
+    [1, "High"],
+    [0, "Normal"],
+    [-1, "Low"],
+    [-2, "Paused"],
+  ];
+  const PP_LEVELS = [
+    [0, "0 - Download only"],
+    [1, "1 - +Repair"],
+    [2, "2 - +Unpack"],
+    [3, "3 - +Delete archives"],
+  ];
+  const THEME_OPTIONS = [
+    ["auto", "System Auto"],
+    ["dark", "Dark"],
+    ["light", "Light"],
+  ];
+  const LANG_OPTIONS = [
+    ["en", "English"],
+    ["zh", "中文 (Chinese)"],
+  ];
+
+  function uiOptions(items, selectedVal) {
+    const hasSel = selectedVal !== undefined && selectedVal !== null;
+    const selStr = hasSel ? String(selectedVal) : "";
+    return (items || [])
+      .map((item) => {
+        const [v, l] = Array.isArray(item)
+          ? item
+          : typeof item === "object" && item !== null
+          ? [item.value ?? item.v, item.label ?? item.l]
+          : [item, item];
+        const isSel = hasSel && String(v) === selStr;
+        return `<option value="${esc(v)}"${isSel ? " selected" : ""}>${esc(l)}</option>`;
+      })
+      .join("");
+  }
+
+  function priorityOptions({ selected, prefix = null, withCode = true, matchLabel = false } = {}) {
+    const list = [];
+    if (prefix) list.push(prefix);
+    for (const [v, name] of PRIORITY_LEVELS) {
+      list.push([v, withCode ? `${name} (${v})` : name, name]);
+    }
+    const hasSel = selected !== undefined && selected !== null;
+    const selStr = hasSel ? String(selected) : "";
+    return list
+      .map(([v, label, rawName]) => {
+        const isSel = hasSel && (matchLabel ? rawName === selStr : String(v) === selStr);
+        return `<option value="${esc(v)}"${isSel ? " selected" : ""}>${esc(label)}</option>`;
+      })
+      .join("");
+  }
+
+  function ppOptions({ selected, prefix = null } = {}) {
+    const list = prefix ? [prefix, ...PP_LEVELS] : PP_LEVELS;
+    return uiOptions(list, selected);
+  }
+
+  function tlsVerifyOptions(selected = 2, wizardStyle = false) {
+    const opts = wizardStyle
+      ? [
+          [2, "Medium (Chain + Hostname)"],
+          [3, "Strict"],
+          [1, "Minimal"],
+          [0, "Disabled"],
+        ]
+      : [
+          [3, "Strict (3)"],
+          [2, "Medium (2)"],
+          [1, "Minimal (1)"],
+          [0, "Disabled (0)"],
+        ];
+    return uiOptions(opts, selected);
+  }
+
+  function uiField(opts) {
+    const {
+      id,
+      label = "",
+      labelHtml = "",
+      type = "text",
+      value = "",
+      placeholder,
+      min,
+      max,
+      required = false,
+      readonly = false,
+      autocomplete,
+      accept,
+      multiple = false,
+      param,
+      trim = false,
+      style,
+      inputStyle,
+    } = opts;
+    const attrs = [];
+    if (id) attrs.push(`id="${esc(id)}"`);
+    if (param) attrs.push(`data-param="${esc(param)}"`);
+    if (trim) attrs.push(`data-trim="1"`);
+    if (placeholder !== undefined && placeholder !== "") attrs.push(`placeholder="${esc(placeholder)}"`);
+    if (inputStyle) attrs.push(`style="${esc(inputStyle)}"`);
+    if (readonly) attrs.push("readonly");
+    if (required) attrs.push("required");
+    const lblStyle = style ? ` style="${esc(style)}"` : "";
+    const spanHtml = `<span>${labelHtml || esc(label)}</span>`;
+    if (type === "textarea") {
+      return `<label class="field"${lblStyle}>${spanHtml}<textarea ${attrs.join(" ")}>${esc(value)}</textarea></label>`;
+    }
+    attrs.splice(id ? 1 : 0, 0, `type="${esc(type)}"`);
+    if (min !== undefined) attrs.push(`min="${esc(min)}"`);
+    if (max !== undefined) attrs.push(`max="${esc(max)}"`);
+    if (autocomplete) attrs.push(`autocomplete="${esc(autocomplete)}"`);
+    if (accept) attrs.push(`accept="${esc(accept)}"`);
+    if (multiple) attrs.push("multiple");
+    if (type !== "file") attrs.push(`value="${esc(value)}"`);
+    return `<label class="field"${lblStyle}>${spanHtml}<input ${attrs.join(" ")} /></label>`;
+  }
+
+  function uiSelect(opts) {
+    const { id, label = "", labelHtml = "", options, selected, optionsHtml, param, style } = opts;
+    const attrs = [];
+    if (id) attrs.push(`id="${esc(id)}"`);
+    if (param) attrs.push(`data-param="${esc(param)}"`);
+    const lblStyle = style ? ` style="${esc(style)}"` : "";
+    const inner = optionsHtml != null ? optionsHtml : uiOptions(options, selected);
+    return `<label class="field"${lblStyle}><span>${labelHtml || esc(label)}</span><select ${attrs.join(" ")}>${inner}</select></label>`;
+  }
+
+  function uiCheck(opts) {
+    const {
+      id,
+      label = "",
+      labelHtml = "",
+      checked = false,
+      type = "checkbox",
+      name,
+      value,
+      className,
+      param,
+    } = opts;
+    const attrs = [];
+    if (id) attrs.push(`id="${esc(id)}"`);
+    attrs.push(`type="${esc(type)}"`);
+    if (name) attrs.push(`name="${esc(name)}"`);
+    if (className) attrs.push(`class="${esc(className)}"`);
+    if (value !== undefined) attrs.push(`value="${esc(value)}"`);
+    if (param) attrs.push(`data-param="${esc(param)}"`);
+    if (checked) attrs.push("checked");
+    return `<label class="check"><input ${attrs.join(" ")} /><span>${labelHtml || esc(label)}</span></label>`;
+  }
+
+  function collectFormEntries(root) {
+    if (!root) return [];
+    const out = [];
+    root.querySelectorAll("[data-param]").forEach((el) => {
+      const k = el.dataset.param;
+      if (!k) return;
+      const v =
+        el.type === "checkbox"
+          ? el.checked
+            ? "1"
+            : "0"
+          : el.dataset.trim === "1"
+          ? el.value.trim()
+          : el.value;
+      out.push([k, v]);
+    });
+    return out;
+  }
+
+  function collectFormParams(root) {
+    return Object.fromEntries(collectFormEntries(root));
+  }
+
+  async function postAction(mode, params = {}, opts = {}) {
+    const { okMsg = null, errMsg = null, refresh = true, refreshOnError = true, onSuccess = null } = opts;
+    const r = await apiRequest(mode, params, { method: "POST" });
+    if (!r.ok) {
+      const msg = typeof errMsg === "function" ? errMsg(r) : errMsg || r.error;
+      showToast(msg, "danger", true);
+      if (refresh && refreshOnError) await refreshActiveView(true);
+      return r;
+    }
+    if (typeof onSuccess === "function") await onSuccess(r);
+    const msg = typeof okMsg === "function" ? okMsg(r) : okMsg;
+    if (msg) showToast(msg, "ok");
+    if (refresh) await refreshActiveView(true);
+    return r;
+  }
+
+  function bindActionButtons(root, bindings) {
+    if (!root) return;
+    for (const b of bindings) {
+      root.querySelectorAll(b.selector).forEach((btn) => {
+        btn.addEventListener("click", async (ev) => {
+          if (typeof b.onClick === "function") {
+            await b.onClick(btn, ev);
+            return;
+          }
+          const params = typeof b.params === "function" ? b.params(btn, ev) : b.params || {};
+          if (params === null) return;
+          if (b.disableWhileRunning) btn.disabled = true;
+          try {
+            await postAction(b.mode, params, {
+              okMsg: typeof b.okMsg === "function" ? (r) => b.okMsg(r, btn) : b.okMsg,
+              errMsg: typeof b.errMsg === "function" ? (r) => b.errMsg(r, btn) : b.errMsg,
+              refresh: b.refresh !== false,
+              refreshOnError: b.refreshOnError !== false,
+              onSuccess: b.onSuccess ? (r) => b.onSuccess(r, btn) : null,
+            });
+          } finally {
+            if (b.disableWhileRunning) btn.disabled = false;
+          }
+        });
+      });
+    }
+  }
+
+  function renderPager(el, { prevId, nextId, label, hasPrev, hasNext, onPrev, onNext }) {
+    if (!el) return;
+    el.innerHTML = `
+      <button type="button" class="secondary sm" id="${esc(prevId)}" ${hasPrev ? "" : "disabled"}>Prev</button>
+      <span class="muted">${esc(label)}</span>
+      <button type="button" class="secondary sm" id="${esc(nextId)}" ${hasNext ? "" : "disabled"}>Next</button>
+    `;
+    document.getElementById(prevId)?.addEventListener("click", onPrev);
+    document.getElementById(nextId)?.addEventListener("click", onNext);
+  }
+
+  function renderPagePager(el, prefix, pageKey, totalPages) {
+    renderPager(el, {
+      prevId: `${prefix}-prev-page`,
+      nextId: `${prefix}-next-page`,
+      label: `Page ${state[pageKey] + 1} / ${totalPages}`,
+      hasPrev: state[pageKey] > 0,
+      hasNext: state[pageKey] + 1 < totalPages,
+      onPrev: () => {
+        state[pageKey] = Math.max(0, state[pageKey] - 1);
+        refreshActiveView(true);
+      },
+      onNext: () => {
+        state[pageKey] = Math.min(totalPages - 1, state[pageKey] + 1);
+        refreshActiveView(true);
+      },
+    });
+  }
+
+  function uiTable({ headers, rows = [], rowsHtml = "", emptyText = "", responsive = true, bodyId = "" }) {
+    const hasRows = rowsHtml ? rowsHtml.length > 0 : rows.length > 0;
+    if (!hasRows && emptyText) return `<div class="muted">${esc(emptyText)}</div>`;
+    const cls = responsive ? ' class="responsive-cards"' : "";
+    const bid = bodyId ? ` id="${esc(bodyId)}"` : "";
+    const head = headers.map((h) => `<th>${h}</th>`).join("");
+    const body = rowsHtml || rows.join("");
+    return `<div class="table-wrap"><table${cls}><thead><tr>${head}</tr></thead><tbody${bid}>${body}</tbody></table></div>`;
+  }
+
+  function bindPostForm(formOrId, mode, opts = {}) {
+    const form = typeof formOrId === "string" ? document.getElementById(formOrId) : formOrId;
+    if (!form) return null;
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const params = typeof opts.params === "function" ? opts.params(form) : collectFormParams(form);
+      if (params === null) return;
+      await postAction(mode, params, {
+        okMsg: typeof opts.okMsg === "function" ? (r) => opts.okMsg(r, params) : opts.okMsg,
+        errMsg: opts.errMsg,
+        refresh: opts.refresh !== false,
+        refreshOnError: opts.refreshOnError !== false,
+        onSuccess: opts.onSuccess ? (r) => opts.onSuccess(r, params) : null,
+      });
+    });
+    return form;
+  }
+
+  function syncCatFilterSelect(id, selectedVal) {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const sig = state.cats.join(",");
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = `<option value="*">All Categories</option>` + uiOptions(state.cats.filter((c) => c !== "*"));
+      sel.value = selectedVal;
+    }
+  }
+
+  function bindSearchAndCatFilter({ searchId, catId, searchKey, catKey, pageKey }) {
+    let timer = null;
+    document.getElementById(searchId)?.addEventListener("input", (ev) => {
+      state[searchKey] = ev.target.value;
+      state[pageKey] = 0;
+      clearTimeout(timer);
+      timer = setTimeout(() => refreshActiveView(true), 180);
+    });
+    document.getElementById(catId)?.addEventListener("change", (ev) => {
+      state[catKey] = ev.target.value;
+      state[pageKey] = 0;
+      refreshActiveView(true);
+    });
+  }
+
+  function createSelectionController({ selectAllId, clearBtnId, rowSelector, idDataKey, getSlots, selectedSet, anchorKey, rerender }) {
+    document.getElementById(selectAllId)?.addEventListener("change", (ev) => {
+      for (const s of getSlots()) {
+        if (ev.target.checked) selectedSet.add(s.nzo_id);
+        else selectedSet.delete(s.nzo_id);
+      }
+      rerender();
+    });
+    document.getElementById(clearBtnId)?.addEventListener("click", () => {
+      selectedSet.clear();
+      rerender();
+    });
+    return {
+      handleRowClick(ev) {
+        const chk = ev.target.closest(rowSelector);
+        if (!chk) return false;
+        const id = chk.dataset[idDataKey];
+        const slots = getSlots();
+        const anchorId = state[anchorKey];
+        if (ev.shiftKey && anchorId) {
+          const idxA = slots.findIndex((s) => s.nzo_id === anchorId);
+          const idxB = slots.findIndex((s) => s.nzo_id === id);
+          if (idxA >= 0 && idxB >= 0) {
+            const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+            for (let i = lo; i <= hi; i++) {
+              if (chk.checked) selectedSet.add(slots[i].nzo_id);
+              else selectedSet.delete(slots[i].nzo_id);
+            }
+          }
+        } else if (chk.checked) {
+          selectedSet.add(id);
+        } else {
+          selectedSet.delete(id);
+        }
+        state[anchorKey] = id;
+        rerender();
+        return true;
+      },
+    };
+  }
+
+  function openDeleteConfirmModal({
+    title,
+    headerHtml,
+    names = [],
+    listMaxHeight = 140,
+    paths = [],
+    pathHeadingHtml,
+    optionsHtml,
+    feedbackId,
+    cancelId,
+    confirmId,
+    confirmLabel,
+    triggerEl,
+    mode,
+    buildParams,
+    partialRecordLabel,
+    defaultErrMsg,
+    onError,
+    onSuccess,
+    okMsg,
+  }) {
+    const previewNames = names.slice(0, 8);
+    const pathPreview = (paths || []).filter(Boolean).slice(0, 4);
+    const wrap = document.createElement("div");
+    wrap.className = "stack";
+    wrap.innerHTML = `
+      ${headerHtml}
+      ${
+        previewNames.length
+          ? `<ul class="mono" style="margin:0;padding-inline-start:1.25rem;max-height:${listMaxHeight}px;overflow:auto;">${previewNames.map((n) => `<li>${esc(n)}</li>`).join("")}${names.length > previewNames.length ? `<li>...and ${names.length - previewNames.length} more</li>` : ""}</ul>`
+          : ""
+      }
+      ${pathPreview.length ? `<div class="muted"><strong>${pathHeadingHtml}:</strong><br><span class="mono">${pathPreview.map(esc).join("<br>")}</span></div>` : ""}
+      <div class="detail-box stack">${optionsHtml}</div>
+      <div id="${feedbackId}" class="field-error" role="alert"></div>
+    `;
+
+    openModal({
+      title,
+      bodyEl: wrap,
+      triggerEl,
+      actions: [
+        { label: "Cancel", className: "secondary", id: cancelId },
+        {
+          label: confirmLabel,
+          className: "danger",
+          id: confirmId,
+          onClick: async () => {
+            const params = buildParams(wrap);
+            const res = await apiRequest(mode, params, { method: "POST" });
+            const fb = document.getElementById(feedbackId);
+            if (!res.ok) {
+              const results = (res.data && res.data.results) || [];
+              const partial = results
+                .filter((r) => r.record_removed && r.files_requested && !r.files_deleted)
+                .map((r) => `${r.name || r.nzo_id}: ${partialRecordLabel} (${r.file_error || "error"})`);
+              const errMsg = partial.length ? partial.join(" | ") : res.error || defaultErrMsg;
+              if (fb) fb.textContent = errMsg;
+              showToast(errMsg, "danger", true);
+              if (onError) onError(res);
+              await refreshActiveView(true);
+              return true;
+            }
+            if (onSuccess) onSuccess(params);
+            showToast(okMsg(params.del_files), "ok");
+            await refreshActiveView(true);
+          },
+        },
+      ],
+    });
+  }
+
   /* Accessible Modal with inert background, focus trap, Escape & focus restore */
   let activeModal = null;
 
@@ -939,7 +1356,30 @@
   window.NZB_APP = {
     state,
     CONFIG_SECTIONS,
+    PRIORITY_LEVELS,
+    PP_LEVELS,
+    THEME_OPTIONS,
+    LANG_OPTIONS,
     esc,
+    uiOptions,
+    priorityOptions,
+    ppOptions,
+    tlsVerifyOptions,
+    uiField,
+    uiSelect,
+    uiCheck,
+    collectFormEntries,
+    collectFormParams,
+    postAction,
+    bindActionButtons,
+    bindPostForm,
+    renderPager,
+    renderPagePager,
+    uiTable,
+    syncCatFilterSelect,
+    bindSearchAndCatFilter,
+    createSelectionController,
+    openDeleteConfirmModal,
     announce,
     showToast,
     setGlobalError,
