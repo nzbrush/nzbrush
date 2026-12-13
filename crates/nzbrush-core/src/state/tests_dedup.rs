@@ -2,80 +2,79 @@ use super::test_helpers::{empty_nzb, mark_file_completed, nzb_doc, nzb_file, nzb
 use super::*;
 use tempfile::tempdir;
 
+fn job_file_names(store: &StateStore, nzo_id: &str) -> Vec<String> {
+    store
+        .get_job_files(nzo_id)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.filename)
+        .collect()
+}
+
+fn job_files_indexed(store: &StateStore, nzo_id: &str) -> Vec<(usize, String)> {
+    store
+        .get_job_files(nzo_id)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.file_index, f.filename))
+        .collect()
+}
+
 #[test]
 fn deduplicate_job_filename_handles_duplicates_case_and_special_paths() {
     use std::collections::HashSet;
 
-    // Basic duplicates + case-insensitive collision.
-    let mut used = HashSet::new();
-    let names = ["same.bin", "same.bin", "SAME.BIN"];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
-    assert_eq!(got, vec!["same.bin", "same.1.bin", "SAME.2.BIN"]);
+    let run_dedup = |names: &[&str]| -> Vec<String> {
+        let mut used = HashSet::new();
+        names
+            .iter()
+            .map(|n| deduplicate_job_filename(n, &mut used))
+            .collect()
+    };
 
-    // Avoid colliding with an existing `same.1.bin`.
-    let mut used = HashSet::new();
-    let names = ["same.bin", "same.1.bin", "same.bin"];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
-    assert_eq!(got, vec!["same.bin", "same.1.bin", "same.2.bin"]);
-
-    // Reverse order: `same.1.bin` arriving after dedup already claimed `same.1.bin`.
-    let mut used = HashSet::new();
-    let names = ["same.bin", "same.bin", "same.1.bin"];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
-    assert_eq!(got, vec!["same.bin", "same.1.bin", "same.1.1.bin"]);
-
-    // No extension and dotfiles.
-    let mut used = HashSet::new();
-    let names = [
-        "payload",
-        "payload",
-        "PAYLOAD",
-        ".hidden",
-        ".hidden",
-        ".hidden.txt",
-        ".hidden.txt",
-    ];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            "payload",
-            "payload.1",
-            "PAYLOAD.2",
-            ".hidden",
-            ".hidden.1",
-            ".hidden.txt",
-            ".hidden.1.txt",
-        ]
-    );
-
-    // Subdirectories and mixed path separators.
-    let mut used = HashSet::new();
-    let names = ["sub/same.bin", "sub/same.bin", "sub\\SAME.BIN"];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
-    assert_eq!(
-        got,
-        vec!["sub/same.bin", "sub/same.1.bin", "sub\\SAME.2.BIN"]
-    );
+    for (inputs, expected) in [
+        (
+            &["same.bin", "same.bin", "SAME.BIN"][..],
+            &["same.bin", "same.1.bin", "SAME.2.BIN"][..],
+        ),
+        (
+            &["same.bin", "same.1.bin", "same.bin"][..],
+            &["same.bin", "same.1.bin", "same.2.bin"][..],
+        ),
+        (
+            &["same.bin", "same.bin", "same.1.bin"][..],
+            &["same.bin", "same.1.bin", "same.1.1.bin"][..],
+        ),
+        (
+            &[
+                "payload",
+                "payload",
+                "PAYLOAD",
+                ".hidden",
+                ".hidden",
+                ".hidden.txt",
+                ".hidden.txt",
+            ][..],
+            &[
+                "payload",
+                "payload.1",
+                "PAYLOAD.2",
+                ".hidden",
+                ".hidden.1",
+                ".hidden.txt",
+                ".hidden.1.txt",
+            ][..],
+        ),
+        (
+            &["sub/same.bin", "sub/same.bin", "sub\\SAME.BIN"][..],
+            &["sub/same.bin", "sub/same.1.bin", "sub\\SAME.2.BIN"][..],
+        ),
+    ] {
+        assert_eq!(run_dedup(inputs), expected);
+    }
 
     // PAR2 index files and recovery volumes preserve PAR2 classification & slice counts.
-    let mut used = HashSet::new();
-    let names = [
+    let got = run_dedup(&[
         "set.par2",
         "set.par2",
         "set.vol0+8.par2",
@@ -83,11 +82,7 @@ fn deduplicate_job_filename_handles_duplicates_case_and_special_paths() {
         "SET.VOL0+8.PAR2",
         "set.vol00-08.par2",
         "set.vol00-08.par2",
-    ];
-    let got: Vec<String> = names
-        .iter()
-        .map(|n| deduplicate_job_filename(n, &mut used))
-        .collect();
+    ]);
     assert_eq!(
         got,
         vec![
@@ -162,9 +157,8 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
     let job = make_job("nzo_dup_1", dir.path().join("w1"), JobStatus::Failed);
     store.insert_job(&job, &nzb).unwrap();
     let files = store.get_job_files("nzo_dup_1").unwrap();
-    let fnames: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(
-        fnames,
+        job_file_names(&store, "nzo_dup_1"),
         vec![
             "same.bin",
             "same.1.bin",
@@ -175,10 +169,9 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
             "s.1.vol0+4.par2",
         ]
     );
-    assert!(files[3].is_par2 && !files[3].is_par2_recovery);
-    assert!(files[4].is_par2 && !files[4].is_par2_recovery);
-    assert!(files[5].is_par2 && files[5].is_par2_recovery);
-    assert!(files[6].is_par2 && files[6].is_par2_recovery);
+    for (idx, exp_rec) in [(3, false), (4, false), (5, true), (6, true)] {
+        assert!(files[idx].is_par2 && files[idx].is_par2_recovery == exp_rec);
+    }
     assert_eq!(
         store
             .reconcile_par2_recovery_flags(Some("nzo_dup_1"))
@@ -200,16 +193,12 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
     assert!(store
         .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
         .unwrap());
-    let ph_files: Vec<String> = store
-        .get_job_files("nzo_dup_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| f.filename)
-        .collect();
-    assert_eq!(ph_files, vec!["same.bin", "same.1.bin"]);
+    assert_eq!(
+        job_file_names(&store, "nzo_dup_ph"),
+        vec!["same.bin", "same.1.bin"]
+    );
 
-    // 3a. `merge_retry_nzb` retrying the same duplicate-filename pair matches existing
-    //     `same.bin` and `same.1.bin` without duplicating rows.
+    // 3a. `merge_retry_nzb` retrying the same duplicate-filename pair matches existing rows.
     let retry_same_nzb = nzb_doc(
         "h_r1",
         vec![
@@ -220,16 +209,12 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
     store
         .merge_retry_nzb("nzo_dup_ph", &retry_same_nzb)
         .unwrap();
-    let after_same_retry: Vec<String> = store
-        .get_job_files("nzo_dup_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| f.filename)
-        .collect();
-    assert_eq!(after_same_retry, vec!["same.bin", "same.1.bin"]);
+    assert_eq!(
+        job_file_names(&store, "nzo_dup_ph"),
+        vec!["same.bin", "same.1.bin"]
+    );
 
-    // 3b. `merge_retry_nzb` appending new duplicates + a case-only collision (`SAME.BIN`)
-    //     against existing `same.bin`/`same.1.bin` never introduces duplicate case-folded names.
+    // 3b. `merge_retry_nzb` appending new duplicates + a case-only collision (`SAME.BIN`).
     let append_nzb = nzb_doc(
         "h_append",
         vec![
@@ -240,12 +225,7 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
         ],
     );
     store.merge_retry_nzb("nzo_dup_ph", &append_nzb).unwrap();
-    let after_append: Vec<String> = store
-        .get_job_files("nzo_dup_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| f.filename)
-        .collect();
+    let after_append = job_file_names(&store, "nzo_dup_ph");
     assert_eq!(
         after_append,
         vec![
@@ -332,26 +312,23 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
         0
     );
 
-    let files = store.get_job_files("nzo_exact_1").unwrap();
-    let names_and_indices: Vec<(usize, &str)> = files
-        .iter()
-        .map(|f| (f.file_index, f.filename.as_str()))
-        .collect();
     assert_eq!(
-        names_and_indices,
+        job_files_indexed(&store, "nzo_exact_1"),
         vec![
-            (0, "x.bin"),
-            (1, "nr.part1.rar"),
-            (2, "same.bin"),
-            (3, "same.1.bin"),
-            (4, "empty_a.bin"),
-            (5, "empty_b.bin"),
+            (0, "x.bin".into()),
+            (1, "nr.part1.rar".into()),
+            (2, "same.bin".into()),
+            (3, "same.1.bin".into()),
+            (4, "empty_a.bin".into()),
+            (5, "empty_b.bin".into()),
         ]
     );
-    assert_eq!(store.get_file_segments("nzo_exact_1", 0).unwrap().len(), 2);
-    assert_eq!(store.get_file_segments("nzo_exact_1", 1).unwrap().len(), 1);
-    assert_eq!(store.get_file_segments("nzo_exact_1", 2).unwrap().len(), 1);
-    assert_eq!(store.get_file_segments("nzo_exact_1", 3).unwrap().len(), 1);
+    for (fidx, exp_len) in [(0, 2), (1, 1), (2, 1), (3, 1)] {
+        assert_eq!(
+            store.get_file_segments("nzo_exact_1", fidx).unwrap().len(),
+            exp_len
+        );
+    }
 
     // 2. `replace_placeholder_job_with_nzb`: drops exact duplicates and updates `bytes_total`.
     let mut ph = make_job(
@@ -379,12 +356,7 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
     let stored_ph = store.get_job("nzo_exact_ph").unwrap().unwrap();
     assert_eq!(stored_ph.bytes_total, 1_800); // 1000 + 300 + 500
     assert_eq!(stored_ph.bytes_downloaded, 0);
-    let ph_files: Vec<(usize, String)> = store
-        .get_job_files("nzo_exact_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
+    let ph_files = job_files_indexed(&store, "nzo_exact_ph");
     assert_eq!(
         ph_files,
         vec![
@@ -400,18 +372,10 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
         .mark_segments_state_batch("nzo_exact_ph", 0, &[(2, SegmentState::Missing, 3)])
         .unwrap();
 
-    // 3a. `merge_retry_nzb` re-uploading the exact same NZB (including permuted exact dup)
-    //     must insert ZERO duplicate rows, keep `bytes_total` unchanged, and reset missing
-    //     segments back to pending.
+    // 3a. `merge_retry_nzb` re-uploading the exact same NZB inserts ZERO duplicate rows.
     let added = store.merge_retry_nzb("nzo_exact_ph", &ph_nzb).unwrap();
     assert_eq!(added, 0);
-    let after_exact_retry: Vec<(usize, String)> = store
-        .get_job_files("nzo_exact_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
-    assert_eq!(after_exact_retry, ph_files);
+    assert_eq!(job_files_indexed(&store, "nzo_exact_ph"), ph_files);
     assert_eq!(
         store.get_job("nzo_exact_ph").unwrap().unwrap().bytes_total,
         1_800
@@ -429,11 +393,7 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
     assert_eq!(in_place_added, 0);
     assert_eq!(store.get_job_files("nzo_exact_ph").unwrap().len(), 3);
 
-    // 3b. `merge_retry_nzb` with a mixed retry NZB containing:
-    //     - exact dup of existing `same.bin` (`ps-1@ex`) twice (must NOT clobber or duplicate)
-    //     - replacement for existing `same.1.bin` (`ps-2-new@ex`) (must map to `same.1.bin`)
-    //     - brand new file `z.bin` + intra-NZB exact dup of `z.bin` + distinct `z.bin`
-    //       (must become `z.bin` and `z.1.bin` with no skipped suffix slot!)
+    // 3b. `merge_retry_nzb` with a mixed retry NZB.
     let mixed_retry_nzb = nzb_doc(
         "h_mixed_retry",
         vec![
@@ -448,14 +408,8 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
     store
         .merge_retry_nzb("nzo_exact_ph", &mixed_retry_nzb)
         .unwrap();
-    let after_mixed: Vec<(usize, String)> = store
-        .get_job_files("nzo_exact_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
     assert_eq!(
-        after_mixed,
+        job_files_indexed(&store, "nzo_exact_ph"),
         vec![
             (0, "x.bin".into()),
             (1, "same.bin".into()),
@@ -464,7 +418,6 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
             (4, "z.1.bin".into()),
         ]
     );
-    // `same.bin` kept `ps-1@ex`, while `same.1.bin` got updated to `ps-2-new@ex`.
     assert_eq!(
         store.get_file_segments("nzo_exact_ph", 1).unwrap()[0].message_id,
         "ps-1@ex"
@@ -473,28 +426,20 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
         store.get_file_segments("nzo_exact_ph", 2).unwrap()[0].message_id,
         "ps-2-new@ex"
     );
-    // Total = 1000 (x.bin) + 300 (same.bin) + 550 (same.1.bin) + 200 (z.bin) + 250 (z.1.bin)
     assert_eq!(
         store.get_job("nzo_exact_ph").unwrap().unwrap().bytes_total,
         2_300
     );
 
-    // 3c. Existing file marked `deleted = 1` does NOT block retrying those message-ids
-    //     under a fresh filename in `merge_retry_nzb`.
-    store.mark_job_file_deleted("nzo_exact_ph", 3).unwrap(); // delete `z.bin` (`z1@ex`)
+    // 3c. Existing file marked `deleted = 1` does NOT block retrying those message-ids.
+    store.mark_job_file_deleted("nzo_exact_ph", 3).unwrap();
     let restore_nzb = nzb_doc(
         "h_restore",
         vec![make_file_segs("z_restored.bin", &[("z1@ex", 1, 200)])],
     );
     let restored = store.merge_retry_nzb("nzo_exact_ph", &restore_nzb).unwrap();
     assert_eq!(restored, 1);
-    let final_names: Vec<String> = store
-        .get_job_files("nzo_exact_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| f.filename)
-        .collect();
-    assert!(final_names.contains(&"z_restored.bin".to_string()));
+    assert!(job_file_names(&store, "nzo_exact_ph").contains(&"z_restored.bin".to_string()));
 }
 
 #[test]
@@ -766,26 +711,23 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
     );
     assert_eq!(stored_job.bytes_downloaded, expected_dedup_bytes);
 
-    let files = store.get_job_files("nzo_sub_1").unwrap();
-    let names_and_indices: Vec<(usize, &str)> = files
-        .iter()
-        .map(|f| (f.file_index, f.filename.as_str()))
-        .collect();
     assert_eq!(
-        names_and_indices,
+        job_files_indexed(&store, "nzo_sub_1"),
         vec![
-            (0, "nr.part2.rar"),
-            (1, "nr.part3.rar"),
-            (2, "chain.bin"),
-            (3, "sparse.bin"),
-            (4, "empty_1.bin"),
-            (5, "empty_2.bin"),
+            (0, "nr.part2.rar".into()),
+            (1, "nr.part3.rar".into()),
+            (2, "chain.bin".into()),
+            (3, "sparse.bin".into()),
+            (4, "empty_1.bin".into()),
+            (5, "empty_2.bin".into()),
         ]
     );
-    assert_eq!(store.get_file_segments("nzo_sub_1", 0).unwrap().len(), 9);
-    assert_eq!(store.get_file_segments("nzo_sub_1", 1).unwrap().len(), 5);
-    assert_eq!(store.get_file_segments("nzo_sub_1", 2).unwrap().len(), 6);
-    assert_eq!(store.get_file_segments("nzo_sub_1", 3).unwrap().len(), 20);
+    for (fidx, exp_len) in [(0, 9), (1, 5), (2, 6), (3, 20)] {
+        assert_eq!(
+            store.get_file_segments("nzo_sub_1", fidx).unwrap().len(),
+            exp_len
+        );
+    }
 
     // 2. Partial overlap that is NOT a subset (`{a, b}` vs `{b, c}`, plus `{p, q}` vs `{p, r}`
     //    and `{p, q}` vs `{p, r, s}` sharing the minimum message_id) -> ALL kept!
@@ -802,8 +744,6 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
             ),
         ],
     );
-    // Note: `ov_pr` ({p, r}) IS a strict subset of `ov_prs` ({p, r, s}), so `ov_pr` is dropped
-    // while `ov_ab`, `ov_bc`, `ov_pq`, and `ov_prs` are ALL kept (none is a subset of another).
     let overlap_expected_bytes = 600 + 600 + 800 + 1200;
     assert_eq!(
         nzb_deduplicated_declared_bytes(&overlap_nzb),
@@ -817,14 +757,8 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
         nzb_deduplicated_declared_bytes(&overlap_nzb),
     );
     store.insert_job(&ov_job, &overlap_nzb).unwrap();
-    let ov_files: Vec<(usize, String)> = store
-        .get_job_files("nzo_overlap")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
     assert_eq!(
-        ov_files,
+        job_files_indexed(&store, "nzo_overlap"),
         vec![
             (0, "ov_ab.bin".into()),
             (1, "ov_bc.bin".into()),
@@ -845,40 +779,33 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
         0,
     );
     store.insert_placeholder_job(&ph).unwrap();
-    let ph_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
-            // Subset before full for `nr.part2.rar`
+    let ph_nzb = nzb_doc(
+        "h_sub_ph",
+        vec![
             make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500), ("m2@ex", 2, 500)]),
             make_file_segs(
                 "nr.part2.rar",
                 &[("m1@ex", 1, 500), ("m2@ex", 2, 500), ("m3@ex", 3, 500)],
             ),
-            // Incomplete file `nr.part4.rar` (2 segs initially, to be supplemented by retry)
             make_file_segs("nr.part4.rar", &[("p4-1@ex", 1, 400), ("p4-2@ex", 2, 400)]),
         ],
-        content_hash: "h_sub_ph".into(),
-    };
+    );
     assert_eq!(nzb_deduplicated_declared_bytes(&ph_nzb), 2_300);
     ph.status = JobStatus::Failed;
-    ph.bytes_total = ph_nzb.total_declared_bytes(); // 3300 before dedup
+    ph.bytes_total = ph_nzb.total_declared_bytes();
     assert!(store
         .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
         .unwrap());
-    let stored_ph = store.get_job("nzo_sub_ph").unwrap().unwrap();
-    assert_eq!(stored_ph.bytes_total, 2_300);
-    let ph_files: Vec<(usize, String)> = store
-        .get_job_files("nzo_sub_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
+    assert_eq!(
+        store.get_job("nzo_sub_ph").unwrap().unwrap().bytes_total,
+        2_300
+    );
+    let ph_files = job_files_indexed(&store, "nzo_sub_ph");
     assert_eq!(
         ph_files,
         vec![(0, "nr.part2.rar".into()), (1, "nr.part4.rar".into())]
     );
 
-    // Mark seg 3 of `nr.part2.rar` missing and seg 1 of `nr.part4.rar` verified.
     store
         .mark_segments_state_batch("nzo_sub_ph", 0, &[(3, SegmentState::Missing, 2)])
         .unwrap();
@@ -886,29 +813,21 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
         .mark_segments_state_batch("nzo_sub_ph", 1, &[(1, SegmentState::Verified, 1)])
         .unwrap();
 
-    // 4a. `merge_retry_nzb` with strict subsets of existing `nr.part2.rar`:
-    //     must insert ZERO new rows, preserve `bytes_total`, and reset missing seg 3 to pending.
-    let subset_only_retry = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    // 4a. `merge_retry_nzb` with strict subsets of existing `nr.part2.rar`.
+    let subset_only_retry = nzb_doc(
+        "h_sub_retry_only",
+        vec![
             make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500), ("m2@ex", 2, 500)]),
             make_file_segs("nr.part2.alias.rar", &[(" <m3@ex> ", 1, 500)]),
         ],
-        content_hash: "h_sub_retry_only".into(),
-    };
-    let added = store
-        .merge_retry_nzb("nzo_sub_ph", &subset_only_retry)
-        .unwrap();
-    assert_eq!(added, 0);
+    );
     assert_eq!(
         store
-            .get_job_files("nzo_sub_ph")
-            .unwrap()
-            .into_iter()
-            .map(|f| (f.file_index, f.filename))
-            .collect::<Vec<_>>(),
-        ph_files
+            .merge_retry_nzb("nzo_sub_ph", &subset_only_retry)
+            .unwrap(),
+        0
     );
+    assert_eq!(job_files_indexed(&store, "nzo_sub_ph"), ph_files);
     assert_eq!(
         store.get_job("nzo_sub_ph").unwrap().unwrap().bytes_total,
         2_300
@@ -919,16 +838,10 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
         .iter()
         .all(|s| s.state == SegmentState::Pending && s.attempts == 0));
 
-    // 4b. `merge_retry_nzb_in_place_tx` with:
-    //     - strict subset of existing `nr.part2.rar` (must skip AND reserve `nr.part2.rar`
-    //       so the distinct same-named `nr.part2.rar` below gets `nr.part2.1.rar`!)
-    //     - distinct same-named `nr.part2.rar` (`{m-new-1@ex}`) -> must land at `nr.part2.1.rar`
-    //     - intra-NZB subset-before-full for `nr.part4.rar`: `{p4-1, p4-2}` BEFORE `{p4-1, p4-2, p4-3}`
-    //       -> intra-NZB dedup drops `{p4-1, p4-2}` first, then `{p4-1, p4-2, p4-3}` merges
-    //       cleanly into existing `nr.part4.rar` (preserving verified seg 1 and adding seg 3)!
-    let mixed_subset_retry = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    // 4b. `merge_retry_nzb_in_place_tx` with mixed subset + distinct + intra-NZB subset-before-full.
+    let mixed_subset_retry = nzb_doc(
+        "h_sub_retry_mixed",
+        vec![
             make_file_segs("nr.part2.rar", &[("m1@ex", 1, 500)]),
             make_file_segs("nr.part2.rar", &[("m-new-1@ex", 1, 700)]),
             make_file_segs("nr.part4.rar", &[("p4-1@ex", 1, 400), ("p4-2@ex", 2, 400)]),
@@ -941,47 +854,37 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
                 ],
             ),
         ],
-        content_hash: "h_sub_retry_mixed".into(),
-    };
+    );
     store
         .merge_retry_nzb_in_place_tx("nzo_sub_ph", &mixed_subset_retry, None)
         .unwrap()
         .unwrap();
 
-    let after_mixed: Vec<(usize, String)> = store
-        .get_job_files("nzo_sub_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.file_index, f.filename))
-        .collect();
     assert_eq!(
-        after_mixed,
+        job_files_indexed(&store, "nzo_sub_ph"),
         vec![
             (0, "nr.part2.rar".into()),
             (1, "nr.part4.rar".into()),
             (2, "nr.part2.1.rar".into()),
         ]
     );
-    // Existing `nr.part2.rar` untouched (still 3 segs), `nr.part2.1.rar` has the distinct seg.
     assert_eq!(store.get_file_segments("nzo_sub_ph", 0).unwrap().len(), 3);
     assert_eq!(
         store.get_file_segments("nzo_sub_ph", 2).unwrap()[0].message_id,
         "m-new-1@ex"
     );
-    // Existing `nr.part4.rar` now has 3 segs with seg 1 still Verified and seg 3 Pending!
     let p4_segs = store.get_file_segments("nzo_sub_ph", 1).unwrap();
     assert_eq!(p4_segs.len(), 3);
     assert_eq!(p4_segs[0].state, SegmentState::Verified);
     assert_eq!(p4_segs[2].message_id, "p4-3@ex");
     assert_eq!(p4_segs[2].state, SegmentState::Pending);
-    // Total = 1500 (nr.part2.rar) + 1200 (nr.part4.rar) + 700 (nr.part2.1.rar) = 3400
     assert_eq!(
         store.get_job("nzo_sub_ph").unwrap().unwrap().bytes_total,
         3_400
     );
 
     // 4c. Deleted existing file does NOT suppress a retry file whose segments are a subset of it.
-    store.mark_job_file_deleted("nzo_sub_ph", 0).unwrap(); // delete `nr.part2.rar` ({m1, m2, m3})
+    store.mark_job_file_deleted("nzo_sub_ph", 0).unwrap();
     let deleted_subset_retry = nzb_doc(
         "h_sub_retry_deleted",
         vec![make_file_segs(
@@ -994,13 +897,7 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
         .unwrap()
         .unwrap();
     assert_eq!(restored, 2);
-    let final_names: Vec<String> = store
-        .get_job_files("nzo_sub_ph")
-        .unwrap()
-        .into_iter()
-        .map(|f| f.filename)
-        .collect();
-    assert!(final_names.contains(&"nr.part2.restored.rar".to_string()));
+    assert!(job_file_names(&store, "nzo_sub_ph").contains(&"nr.part2.restored.rar".to_string()));
 
     // 5. Empty NZB returns 0 from `nzb_deduplicated_declared_bytes`.
     assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb()), 0);
@@ -1311,285 +1208,225 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     let make_file = |filename: &str, prefix: &str, seg_count: u32, date: i64| {
         nzb_file(filename, prefix, seg_count, 128, date)
     };
-    let make_job = |nzo_id: &str, work_dir: PathBuf, content_hash: &str| {
-        JobRecord::test_failed(nzo_id, work_dir, content_hash)
-    };
 
-    // 1. Old RAR + old PAR2 replaced cleanly with new RAR + new PAR2 (no stale .par2 or .1.par2).
-    {
-        let nzo_id = "nzo_modeb_rar_par2";
-        let orig = nzb_doc(
-            "h_orig_1",
-            vec![
+    struct ModeCase<'a> {
+        nzo_id: &'a str,
+        orig_hash: &'a str,
+        sup_hash: &'a str,
+        disk_seed: Option<(&'a str, &'a [u8])>,
+        orig_files: Vec<crate::nzb::NzbFile>,
+        completed: &'a [usize],
+        missing_seg: Option<(usize, u32)>,
+        sup_files: Vec<crate::nzb::NzbFile>,
+        expected_added: usize,
+        expected_replaced: &'a [&'a str],
+        expected_files: &'a [(&'a str, bool)],
+    }
+
+    let cases = [
+        // 1. Old RAR + old PAR2 replaced cleanly with new RAR + new PAR2.
+        ModeCase {
+            nzo_id: "nzo_modeb_rar_par2",
+            orig_hash: "h_orig_1",
+            sup_hash: "h_sup_1",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("movie.part1.rar", "a-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "a-p2", 2, 1_650_000_000),
                 make_file("movie.par2", "a-par", 1, 1_650_000_000),
                 make_file("movie.vol00+05.par2", "a-vol", 1, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w1"), "h_orig_1");
-        store.insert_job(&job, &orig).unwrap();
-        for fidx in [0usize, 2, 3] {
-            mark_file_completed(&store, nzo_id, fidx);
-        }
-        store
-            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
-            .unwrap();
-
-        let sup = nzb_doc(
-            "h_sup_1",
-            vec![
+            completed: &[0, 2, 3],
+            missing_seg: Some((1, 2)),
+            sup_files: vec![
                 make_file("movie.part1.rar", "b-p1", 2, 1_750_000_000),
                 make_file("movie.part2.rar", "b-p2", 2, 1_750_000_000),
                 make_file("movie.par2", "b-par", 1, 1_750_000_000),
             ],
-        );
-        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 5);
-        replaced.sort();
-        assert_eq!(
-            replaced,
-            vec![
+            expected_added: 5,
+            expected_replaced: &[
                 "movie.par2",
                 "movie.part1.rar",
                 "movie.part2.rar",
                 "movie.vol00+05.par2",
-            ]
-        );
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["movie.part1.rar", "movie.part2.rar", "movie.par2"],
-            "must not keep stale vol00+05.par2 or allocate movie.1.par2"
-        );
-        assert_eq!(
-            store.get_job(nzo_id).unwrap().unwrap().content_hash,
-            "h_sup_1"
-        );
-    }
-
-    // 2. 3-vol -> 2-vol drops obsolete part3.rar (total files == 2, replaced includes part3.rar).
-    {
-        let nzo_id = "nzo_modeb_3to2";
-        let orig = nzb_doc(
-            "h_orig_2",
-            vec![
+            ],
+            expected_files: &[
+                ("movie.part1.rar", false),
+                ("movie.part2.rar", false),
+                ("movie.par2", false),
+            ],
+        },
+        // 2. 3-vol -> 2-vol drops obsolete part3.rar.
+        ModeCase {
+            nzo_id: "nzo_modeb_3to2",
+            orig_hash: "h_orig_2",
+            sup_hash: "h_sup_2",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("set.part1.rar", "a3-p1", 2, 1_650_000_000),
                 make_file("set.part2.rar", "a3-p2", 2, 1_650_000_000),
                 make_file("set.part3.rar", "a3-p3", 2, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w2"), "h_orig_2");
-        store.insert_job(&job, &orig).unwrap();
-        for fidx in [0usize, 1] {
-            mark_file_completed(&store, nzo_id, fidx);
-        }
-        store
-            .mark_segments_state_batch(nzo_id, 2, &[(2, SegmentState::Missing, 2)])
-            .unwrap();
-
-        let sup = nzb_doc(
-            "h_sup_2",
-            vec![
+            completed: &[0, 1],
+            missing_seg: Some((2, 2)),
+            sup_files: vec![
                 make_file("set.part1.rar", "b2-p1", 2, 1_750_000_000),
                 make_file("set.part2.rar", "b2-p2", 2, 1_750_000_000),
             ],
-        );
-        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 4);
-        replaced.sort();
-        assert_eq!(
-            replaced,
-            vec!["set.part1.rar", "set.part2.rar", "set.part3.rar"]
-        );
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["set.part1.rar", "set.part2.rar"]);
-    }
-
-    // 3. Case-changed MOVIE.PART1.RAR replaces movie.part1.rar cleanly.
-    {
-        let nzo_id = "nzo_modeb_case";
-        let orig = nzb_doc(
-            "h_orig_3",
-            vec![
+            expected_added: 4,
+            expected_replaced: &["set.part1.rar", "set.part2.rar", "set.part3.rar"],
+            expected_files: &[("set.part1.rar", false), ("set.part2.rar", false)],
+        },
+        // 3. Case-changed MOVIE.PART1.RAR replaces movie.part1.rar cleanly.
+        ModeCase {
+            nzo_id: "nzo_modeb_case",
+            orig_hash: "h_orig_3",
+            sup_hash: "h_sup_3",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("movie.part1.rar", "ac-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "ac-p2", 2, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w3"), "h_orig_3");
-        store.insert_job(&job, &orig).unwrap();
-        mark_file_completed(&store, nzo_id, 0);
-
-        let sup = nzb_doc(
-            "h_sup_3",
-            vec![
+            completed: &[0],
+            missing_seg: None,
+            sup_files: vec![
                 make_file("MOVIE.PART1.RAR", "bc-p1", 2, 1_750_000_000),
                 make_file("MOVIE.PART2.RAR", "bc-p2", 2, 1_750_000_000),
             ],
-        );
-        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 4);
-        replaced.sort();
-        assert_eq!(replaced, vec!["movie.part1.rar", "movie.part2.rar"]);
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["MOVIE.PART1.RAR", "MOVIE.PART2.RAR"]);
-    }
-
-    // 4. Obfuscated extensionless file on disk with RAR5 magic triggers Mode B replacement.
-    {
-        let nzo_id = "nzo_modeb_obf_magic";
-        let work_dir = dir.path().join("w4");
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::write(work_dir.join("obf_vol_a"), b"Rar!\x1a\x07\x01\x00dummy").unwrap();
-
-        let orig = nzb_doc(
-            "h_orig_4",
-            vec![
+            expected_added: 4,
+            expected_replaced: &["movie.part1.rar", "movie.part2.rar"],
+            expected_files: &[("MOVIE.PART1.RAR", false), ("MOVIE.PART2.RAR", false)],
+        },
+        // 4. Obfuscated extensionless file on disk with RAR5 magic triggers Mode B replacement.
+        ModeCase {
+            nzo_id: "nzo_modeb_obf_magic",
+            orig_hash: "h_orig_4",
+            sup_hash: "h_sup_4",
+            disk_seed: Some(("obf_vol_a", b"Rar!\x1a\x07\x01\x00dummy")),
+            orig_files: vec![
                 make_file("obf_vol_a", "ao-1", 2, 1_650_000_000),
                 make_file("obf_vol_b", "ao-2", 2, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, work_dir, "h_orig_4");
-        store.insert_job(&job, &orig).unwrap();
-        mark_file_completed(&store, nzo_id, 0);
-
-        let sup = nzb_doc(
-            "h_sup_4",
-            vec![
+            completed: &[0],
+            missing_seg: None,
+            sup_files: vec![
                 make_file("obf_vol_a", "bo-1", 2, 1_750_000_000),
                 make_file("obf_vol_b", "bo-2", 2, 1_750_000_000),
             ],
-        );
-        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 4);
-        replaced.sort();
-        assert_eq!(replaced, vec!["obf_vol_a", "obf_vol_b"]);
-        let files = store.get_job_files(nzo_id).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|f| !f.completed));
-        let obf_a = files.iter().find(|f| f.filename == "obf_vol_a").unwrap();
-        assert_eq!(
-            store.get_file_segments(nzo_id, obf_a.file_index).unwrap()[0].message_id,
-            "bo-1-1@ex"
-        );
-    }
-
-    // 5a. Single-missing-volume part2.rar repost stays in Mode A and preserves completed part1.rar.
-    {
-        let nzo_id = "nzo_modea_single_vol";
-        let orig = nzb_doc(
-            "h_orig_5a",
-            vec![
+            expected_added: 4,
+            expected_replaced: &["obf_vol_a", "obf_vol_b"],
+            expected_files: &[("obf_vol_b", false), ("obf_vol_a", false)],
+        },
+        // 5a. Single-missing-volume part2.rar repost stays in Mode A and preserves completed part1.rar.
+        ModeCase {
+            nzo_id: "nzo_modea_single_vol",
+            orig_hash: "h_orig_5a",
+            sup_hash: "h_sup_5a",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("rel.part1.rar", "as-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "as-p2", 2, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w5a"), "h_orig_5a");
-        store.insert_job(&job, &orig).unwrap();
-        mark_file_completed(&store, nzo_id, 0);
-        store
-            .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
-            .unwrap();
-
-        let sup = nzb_doc(
-            "h_sup_5a",
-            vec![make_file("rel.part2.rar", "bs-p2", 2, 1_750_000_000)],
-        );
-        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 2);
-        assert_eq!(replaced, vec!["rel.part2.rar".to_string()]);
-        let files = store.get_job_files(nzo_id).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(
-            files[0].completed,
-            "part1.rar must stay completed in Mode A"
-        );
-        assert!(!files[1].completed, "part2.rar must be replaced");
-    }
-
-    // 5b. PAR2-only supplement stays in Mode A and preserves completed part1.rar.
-    {
-        let nzo_id = "nzo_modea_par2_only";
-        let orig = nzb_doc(
-            "h_orig_5b",
-            vec![
+            completed: &[0],
+            missing_seg: Some((1, 2)),
+            sup_files: vec![make_file("rel.part2.rar", "bs-p2", 2, 1_750_000_000)],
+            expected_added: 2,
+            expected_replaced: &["rel.part2.rar"],
+            expected_files: &[("rel.part1.rar", true), ("rel.part2.rar", false)],
+        },
+        // 5b. PAR2-only supplement stays in Mode A and preserves completed part1.rar.
+        ModeCase {
+            nzo_id: "nzo_modea_par2_only",
+            orig_hash: "h_orig_5b",
+            sup_hash: "h_sup_5b",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("rel.part1.rar", "ap-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "ap-p2", 2, 1_650_000_000),
                 make_file("rel.par2", "ap-par", 1, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w5b"), "h_orig_5b");
-        store.insert_job(&job, &orig).unwrap();
-        mark_file_completed(&store, nzo_id, 0);
-
-        let sup = nzb_doc(
-            "h_sup_5b",
-            vec![make_file("rel.vol05+10.par2", "bp-vol", 1, 1_750_000_000)],
-        );
-        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 1);
-        assert!(replaced.is_empty());
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "rel.part1.rar",
-                "rel.part2.rar",
-                "rel.par2",
-                "rel.vol05+10.par2"
-            ]
-        );
-        assert!(
-            files[0].completed,
-            "PAR2-only supplement must preserve part1.rar"
-        );
-    }
-
-    // 5c. Single-missing-first-volume repost stays in Mode A, preserves completed part2.rar,
-    //     and evicts stale rel.par2 (different Message-ID) so it cannot revert part1.rar.
-    {
-        let nzo_id = "nzo_modea_single_first_vol";
-        let orig = nzb_doc(
-            "h_orig_5c",
-            vec![
+            completed: &[0],
+            missing_seg: None,
+            sup_files: vec![make_file("rel.vol05+10.par2", "bp-vol", 1, 1_750_000_000)],
+            expected_added: 1,
+            expected_replaced: &[],
+            expected_files: &[
+                ("rel.part1.rar", true),
+                ("rel.part2.rar", false),
+                ("rel.par2", false),
+                ("rel.vol05+10.par2", false),
+            ],
+        },
+        // 5c. Single-missing-first-volume repost stays in Mode A, preserves part2.rar, evicts stale rel.par2.
+        ModeCase {
+            nzo_id: "nzo_modea_single_first_vol",
+            orig_hash: "h_orig_5c",
+            sup_hash: "h_sup_5c",
+            disk_seed: None,
+            orig_files: vec![
                 make_file("rel.part1.rar", "af-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "af-p2", 2, 1_650_000_000),
                 make_file("rel.par2", "af-par", 1, 1_650_000_000),
             ],
-        );
-        let job = make_job(nzo_id, dir.path().join("w5c"), "h_orig_5c");
-        store.insert_job(&job, &orig).unwrap();
-        store
-            .mark_segments_state_batch(nzo_id, 0, &[(1, SegmentState::Missing, 2)])
-            .unwrap();
-        mark_file_completed(&store, nzo_id, 1);
-        mark_file_completed(&store, nzo_id, 2);
+            completed: &[1, 2],
+            missing_seg: Some((0, 1)),
+            sup_files: vec![make_file("rel.part1.rar", "bf-p1", 2, 1_750_000_000)],
+            expected_added: 2,
+            expected_replaced: &["rel.par2", "rel.part1.rar"],
+            expected_files: &[("rel.part1.rar", false), ("rel.part2.rar", true)],
+        },
+    ];
 
-        let sup = nzb_doc(
-            "h_sup_5c",
-            vec![make_file("rel.part1.rar", "bf-p1", 2, 1_750_000_000)],
-        );
-        let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
-        assert_eq!(added, 2);
+    for c in cases {
+        let work_dir = dir.path().join(c.nzo_id);
+        if let Some((fname, bytes)) = c.disk_seed {
+            std::fs::create_dir_all(&work_dir).unwrap();
+            std::fs::write(work_dir.join(fname), bytes).unwrap();
+        }
+        let orig = nzb_doc(c.orig_hash, c.orig_files);
+        let job = JobRecord::test_failed(c.nzo_id, work_dir, c.orig_hash);
+        store.insert_job(&job, &orig).unwrap();
+        for &fidx in c.completed {
+            mark_file_completed(&store, c.nzo_id, fidx);
+        }
+        if let Some((fidx, seg_no)) = c.missing_seg {
+            store
+                .mark_segments_state_batch(c.nzo_id, fidx, &[(seg_no, SegmentState::Missing, 2)])
+                .unwrap();
+        }
+
+        let sup = nzb_doc(c.sup_hash, c.sup_files);
+        let (added, mut replaced) = store.merge_retry_nzb_detailed(c.nzo_id, &sup).unwrap();
+        assert_eq!(added, c.expected_added, "case={}", c.nzo_id);
         replaced.sort();
-        assert_eq!(
-            replaced,
-            vec!["rel.par2".to_string(), "rel.part1.rar".to_string()]
-        );
-        let files = store.get_job_files(nzo_id).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(!files[0].completed, "part1.rar must be replaced");
-        assert!(
-            files[1].completed,
-            "part2.rar must stay completed in Mode A"
-        );
-        assert!(
-            !files.iter().any(|f| f.filename == "rel.par2"),
-            "stale rel.par2 must be evicted so it cannot revert replaced rel.part1.rar"
-        );
+        assert_eq!(replaced, c.expected_replaced, "case={}", c.nzo_id);
+
+        let files = store.get_job_files(c.nzo_id).unwrap();
+        let actual: Vec<(&str, bool)> = files
+            .iter()
+            .map(|f| (f.filename.as_str(), f.completed))
+            .collect();
+        assert_eq!(actual, c.expected_files, "case={}", c.nzo_id);
     }
+
+    assert_eq!(
+        store
+            .get_job("nzo_modeb_rar_par2")
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        "h_sup_1"
+    );
+    let obf_files = store.get_job_files("nzo_modeb_obf_magic").unwrap();
+    let obf_a = obf_files
+        .iter()
+        .find(|f| f.filename == "obf_vol_a")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_file_segments("nzo_modeb_obf_magic", obf_a.file_index)
+            .unwrap()[0]
+            .message_id,
+        "bo-1-1@ex"
+    );
 }

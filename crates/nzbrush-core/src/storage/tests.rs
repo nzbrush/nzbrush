@@ -559,12 +559,29 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
     }
 }
 
+fn assemble_and_finalize_parts(
+    path: &Path,
+    payload: &[u8],
+    parts: &[(u32, usize, usize, Option<u32>)],
+    missing_pcrc_after_second: bool,
+) -> (Result<FileFinalizeReport>, Arc<StorageMetrics>) {
+    let metrics = Arc::new(StorageMetrics::default());
+    let mut asm = FileAssembler::new(path.to_path_buf(), true, 64 * 1024, metrics.clone());
+    let total = payload.len() as u64;
+    if missing_pcrc_after_second && parts.len() >= 2 {
+        write_parts(&mut asm, payload, total, &parts[..2]);
+        asm.mark_missing_part_crc();
+        write_parts(&mut asm, payload, total, &parts[2..]);
+    } else {
+        write_parts(&mut asm, payload, total, parts);
+    }
+    (asm.finalize(), metrics)
+}
+
 #[test]
 fn test_multipart_conflicting_per_part_file_crc_without_par2_succeeds() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("z_pc1.bin");
-    let metrics = Arc::new(StorageMetrics::default());
-
     let payload: Vec<u8> = (0..3072)
         .map(|i| (((i * 53) ^ (((i >> 8) * 17) + 11)) & 0xFF) as u8)
         .collect();
@@ -572,25 +589,19 @@ fn test_multipart_conflicting_per_part_file_crc_without_par2_succeeds() {
     let c1 = crc32fast::hash(&payload[0..1024]);
     let c2 = crc32fast::hash(&payload[1024..2048]);
     let c3 = crc32fast::hash(&payload[2048..3072]);
-    assert_ne!(c1, c2);
-    assert_ne!(c2, c3);
-    assert_ne!(c1, c3);
-    assert_ne!(c3, whole_crc);
+    assert!(c1 != c2 && c2 != c3 && c1 != c3 && c3 != whole_crc);
 
-    // Buggy poster writes `crc32=<part_crc>` on every part without PAR2 (`z_pc1_*`).
-    let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
-    write_parts(
-        &mut asm,
+    let (res, metrics) = assemble_and_finalize_parts(
+        &path,
         &payload,
-        3072,
         &[
             (1, 0, 1024, Some(c1)),
             (2, 1024, 2048, Some(c2)),
             (3, 2048, 3072, Some(c3)),
         ],
+        false,
     );
-
-    let fin = asm.finalize().unwrap();
+    let fin = res.unwrap();
     assert_eq!(fin.total_size, 3072);
     assert_eq!(fin.computed_crc32, Some(whole_crc));
     assert_eq!(metrics.total_bytes_read.load(Ordering::Relaxed), 0);
@@ -608,14 +619,11 @@ fn test_multipart_non_final_bad_file_crc_order_independent() {
         (3u32, 2048usize, 3072usize, Some(whole_crc)),
     ];
 
-    // Forward (1, 2, 3) and reversed (3, 2, 1) arrival orders must both succeed deterministically (`z_pc2_x`).
     for (label, order) in [("forward", [0usize, 1, 2]), ("reversed", [2usize, 1, 0])] {
         let path = dir.path().join(format!("z_pc2_{label}.bin"));
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
         let ordered = order.map(|idx| parts[idx]);
-        write_parts(&mut asm, &payload, 3072, &ordered);
-        let fin = asm.finalize().unwrap();
+        let (res, metrics) = assemble_and_finalize_parts(&path, &payload, &ordered, false);
+        let fin = res.unwrap();
         assert_eq!(fin.total_size, 3072, "order={label}");
         assert_eq!(fin.computed_crc32, Some(whole_crc), "order={label}");
         assert_eq!(
@@ -631,26 +639,21 @@ fn test_multipart_non_final_bad_file_crc_order_independent() {
 fn test_multipart_bad_final_whole_file_crc_with_valid_parts_succeeds() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("y_bcrc.bin");
-    let metrics = Arc::new(StorageMetrics::default());
-
     let payload: Vec<u8> = (0..3072).map(|i| ((i * 61 + 5) & 0xFF) as u8).collect();
     let whole_crc = crc32fast::hash(&payload);
     let bogus_whole_crc = whole_crc ^ 0xDEAD_BEEF;
 
-    // Only the final part declares a wrong whole-file `crc32=`, while every part verified `pcrc32=`.
-    let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
-    write_parts(
-        &mut asm,
+    let (res, metrics) = assemble_and_finalize_parts(
+        &path,
         &payload,
-        3072,
         &[
             (1, 0, 1024, None),
             (2, 1024, 2048, None),
             (3, 2048, 3072, Some(bogus_whole_crc)),
         ],
+        false,
     );
-
-    let fin = asm.finalize().unwrap();
+    let fin = res.unwrap();
     assert_eq!(fin.total_size, 3072);
     assert_eq!(fin.computed_crc32, Some(whole_crc));
     assert_eq!(fin.declared_crc32, Some(bogus_whole_crc));
@@ -665,55 +668,32 @@ fn test_multipart_missing_part_crc_still_enforces_whole_file_crc() {
     let whole_crc = crc32fast::hash(&payload);
     let bogus_whole_crc = whole_crc ^ 0x1234_5678;
 
-    // Negative control 1: if any multi-part segment lacked `pcrc32=`, a mismatched non-conflicting
-    // whole-file `crc32=` must still fail `finalize()`.
-    {
-        let path = dir.path().join("missing_pcrc_bad.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path, true, 64 * 1024, metrics);
-        write_parts(
-            &mut asm,
+    for (fname, final_crc, should_succeed) in [
+        ("missing_pcrc_bad.bin", bogus_whole_crc, false),
+        ("missing_pcrc_ok.bin", whole_crc, true),
+    ] {
+        let path = dir.path().join(fname);
+        let (res, _) = assemble_and_finalize_parts(
+            &path,
             &payload,
-            3072,
-            &[(1, 0, 1024, None), (2, 1024, 2048, None)],
+            &[
+                (1, 0, 1024, None),
+                (2, 1024, 2048, None),
+                (3, 2048, 3072, Some(final_crc)),
+            ],
+            true,
         );
-        asm.mark_missing_part_crc();
-        write_parts(
-            &mut asm,
-            &payload,
-            3072,
-            &[(3, 2048, 3072, Some(bogus_whole_crc))],
-        );
-
-        let err = asm.finalize().unwrap_err();
-        assert!(
-            err.to_string().contains("Whole-file CRC32 mismatch"),
-            "got {err}"
-        );
-    }
-
-    // Matching whole-file `crc32=` still succeeds even when a part lacked `pcrc32=`.
-    {
-        let path = dir.path().join("missing_pcrc_ok.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
-        write_parts(
-            &mut asm,
-            &payload,
-            3072,
-            &[(1, 0, 1024, None), (2, 1024, 2048, None)],
-        );
-        asm.mark_missing_part_crc();
-        write_parts(
-            &mut asm,
-            &payload,
-            3072,
-            &[(3, 2048, 3072, Some(whole_crc))],
-        );
-
-        let fin = asm.finalize().unwrap();
-        assert_eq!(fin.computed_crc32, Some(whole_crc));
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        if should_succeed {
+            let fin = res.unwrap();
+            assert_eq!(fin.computed_crc32, Some(whole_crc));
+            assert_eq!(std::fs::read(&path).unwrap(), payload);
+        } else {
+            let err = res.unwrap_err();
+            assert!(
+                err.to_string().contains("Whole-file CRC32 mismatch"),
+                "got {err}"
+            );
+        }
     }
 }
 
@@ -1193,121 +1173,104 @@ fn test_tentative_yenc_preallocation_bounded_by_declared_wire_bytes() {
     use std::os::unix::fs::MetadataExt;
 
     let dir = tempdir().unwrap();
-    // Use 32 KiB chunks (< ARTICLE_BUF_MIN_CAP = 64 KiB) to avoid touching global ARTICLE_BUF_POOL.
     let chunk_len = 32 * 1024usize;
     let chunk: Vec<u8> = (0..chunk_len)
         .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
         .collect();
     let chunk_crc = crc32fast::hash(&chunk);
 
-    // 1. Bogus 32 GiB `=ybegin size=` on a 128 KiB NZB entry must NOT preallocate physical blocks.
-    {
-        let path = dir.path().join("bogus_32gib_yenc.bin");
+    struct PreallocCase<'a> {
+        fname: &'a str,
+        cache_cap: usize,
+        declared_wire: u64,
+        seg_totals: &'a [u64],
+        expected_prealloc: u64,
+        auth_followup: Option<u64>,
+        check_unix_blocks: bool,
+    }
+
+    for c in [
+        // 1. Bogus 32 GiB `=ybegin size=` on a 128 KiB NZB entry must NOT preallocate physical blocks.
+        PreallocCase {
+            fname: "bogus_32gib_yenc.bin",
+            cache_cap: 16 * 1024,
+            declared_wire: 128 * 1024,
+            seg_totals: &[32 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024],
+            expected_prealloc: 0,
+            auth_followup: None,
+            check_unix_blocks: true,
+        },
+        // 2. Zero declared wire bytes disables tentative preallocation until authoritative PAR2 size binds.
+        PreallocCase {
+            fname: "zero_declared_wire.bin",
+            cache_cap: 16 * 1024,
+            declared_wire: 0,
+            seg_totals: &[256 * 1024],
+            expected_prealloc: 0,
+            auth_followup: Some(256 * 1024),
+            check_unix_blocks: false,
+        },
+        // 3. Conflicted yEnc size headers buffered before first flush skip tentative preallocation.
+        PreallocCase {
+            fname: "conflicted_before_flush.bin",
+            cache_cap: 128 * 1024,
+            declared_wire: 2 * 1024 * 1024,
+            seg_totals: &[1024 * 1024, 512 * 1024],
+            expected_prealloc: 0,
+            auth_followup: None,
+            check_unix_blocks: false,
+        },
+        // 4. Legitimate yEnc `size=` within `with_declared_wire_bytes` cap still preallocates cleanly.
+        PreallocCase {
+            fname: "legit_2mib_yenc.bin",
+            cache_cap: 16 * 1024,
+            declared_wire: 2 * 1024 * 1024,
+            seg_totals: &[2 * 1024 * 1024, 2 * 1024 * 1024],
+            expected_prealloc: 2 * 1024 * 1024,
+            auth_followup: None,
+            check_unix_blocks: false,
+        },
+    ] {
+        let path = dir.path().join(c.fname);
         let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
-            .with_declared_wire_bytes(128 * 1024);
-
-        let bogus_total = 32 * 1024 * 1024 * 1024u64; // 32 GiB
-        assert!(asm
-            .write_segment(1, 0, chunk.clone(), chunk_crc, bogus_total, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(
-                2,
-                chunk_len as u64,
-                chunk.clone(),
-                chunk_crc,
-                bogus_total,
-                None,
-            )
-            .unwrap());
+        let mut asm = FileAssembler::new(path.clone(), true, c.cache_cap, metrics)
+            .with_declared_wire_bytes(c.declared_wire);
+        for (idx, &seg_total) in c.seg_totals.iter().enumerate() {
+            assert!(asm
+                .write_segment(
+                    (idx + 1) as u32,
+                    (idx * chunk_len) as u64,
+                    chunk.clone(),
+                    chunk_crc,
+                    seg_total,
+                    None,
+                )
+                .unwrap());
+        }
         asm.flush_all().unwrap();
-
-        assert_eq!(asm.preallocated_size, 0);
+        assert_eq!(
+            asm.preallocated_size, c.expected_prealloc,
+            "case={}",
+            c.fname
+        );
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
-            (chunk_len * 2) as u64
+            (chunk_len * c.seg_totals.len()) as u64,
+            "case={}",
+            c.fname
         );
         #[cfg(unix)]
-        {
+        if c.check_unix_blocks {
             let allocated_bytes = std::fs::metadata(&path).unwrap().blocks() * 512;
             assert!(
                 allocated_bytes <= 512 * 1024,
                 "bogus 32 GiB yEnc size must not reserve physical blocks; got {allocated_bytes} bytes"
             );
         }
-    }
-
-    // 2. Zero declared wire bytes disables tentative preallocation until authoritative PAR2 size binds.
-    {
-        let path = dir.path().join("zero_declared_wire.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm =
-            FileAssembler::new(path.clone(), true, 16 * 1024, metrics).with_declared_wire_bytes(0);
-
-        assert!(asm
-            .write_segment(1, 0, chunk.clone(), chunk_crc, 256 * 1024, None)
-            .unwrap());
-        asm.flush_all().unwrap();
-        assert_eq!(asm.preallocated_size, 0);
-
-        // Once PAR2 confirms authoritative size, preallocation proceeds normally.
-        asm.apply_authoritative_size(256 * 1024).unwrap();
-        assert_eq!(asm.preallocated_size, 256 * 1024);
-    }
-
-    // 3. Conflicted yEnc size headers buffered before first flush skip tentative preallocation.
-    {
-        let path = dir.path().join("conflicted_before_flush.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics)
-            .with_declared_wire_bytes(2 * 1024 * 1024);
-
-        assert!(asm
-            .write_segment(1, 0, chunk.clone(), chunk_crc, 1024 * 1024, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(
-                2,
-                chunk_len as u64,
-                chunk.clone(),
-                chunk_crc,
-                512 * 1024,
-                None,
-            )
-            .unwrap());
-        asm.flush_all().unwrap();
-        assert_eq!(asm.preallocated_size, 0);
-    }
-
-    // 4. Legitimate yEnc `size=` within `with_declared_wire_bytes` cap still preallocates cleanly.
-    {
-        let path = dir.path().join("legit_2mib_yenc.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
-            .with_declared_wire_bytes(2 * 1024 * 1024);
-
-        let legit_total = 2 * 1024 * 1024u64;
-        assert!(asm
-            .write_segment(1, 0, chunk.clone(), chunk_crc, legit_total, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(
-                2,
-                chunk_len as u64,
-                chunk.clone(),
-                chunk_crc,
-                legit_total,
-                None,
-            )
-            .unwrap());
-        asm.flush_all().unwrap();
-
-        assert_eq!(asm.preallocated_size, legit_total);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            (chunk_len * 2) as u64
-        );
+        if let Some(auth_size) = c.auth_followup {
+            asm.apply_authoritative_size(auth_size).unwrap();
+            assert_eq!(asm.preallocated_size, auth_size);
+        }
     }
 }
 
@@ -1316,66 +1279,66 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
+    let assert_no_excess_blocks = |path: &Path| {
+        #[cfg(unix)]
+        {
+            let allocated = std::fs::metadata(path).unwrap().blocks() * 512;
+            assert!(
+                allocated <= 512 * 1024,
+                "expected no excess post-EOF KEEP_SIZE blocks on {}; got {allocated} bytes",
+                path.display()
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    };
+
     let dir = tempdir().unwrap();
-    // Use 32 KiB chunks (< ARTICLE_BUF_MIN_CAP = 64 KiB) to avoid touching global ARTICLE_BUF_POOL.
     let seg_len = 32 * 1024usize;
     let payload: Vec<u8> = (0..(seg_len * 6))
         .map(|i| ((i.wrapping_mul(41).wrapping_add(19)) & 0xFF) as u8)
         .collect();
+    let inflated_hint = 8 * 1024 * 1024u64;
 
-    // 1. Exact EOF shrink: preallocate 8 MiB on first 128 KiB flush, then PAR2 shrinks
-    //    `authoritative_size` to 128 KiB (`actual_len == total_size < preallocated_size`).
-    {
-        let path = dir.path().join("shrink_exact_eof.bin");
+    let setup_inflated = |fname: &str, init_segs: usize| -> (PathBuf, FileAssembler) {
+        let path = dir.path().join(fname);
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
-            .with_declared_wire_bytes(8 * 1024 * 1024);
-
-        let inflated_hint = 8 * 1024 * 1024u64;
-        let auth_len = (seg_len * 4) as u64; // 128 KiB
-        write_equal_parts(&mut asm, &payload, seg_len, 0..4, inflated_hint, None);
+            .with_declared_wire_bytes(inflated_hint);
+        write_equal_parts(
+            &mut asm,
+            &payload,
+            seg_len,
+            0..init_segs,
+            inflated_hint,
+            None,
+        );
         asm.flush_all().unwrap();
         assert_eq!(asm.preallocated_size, inflated_hint);
+        (path, asm)
+    };
+
+    // 1. Exact EOF shrink (`actual_len == total_size < preallocated_size`).
+    {
+        let auth_len = (seg_len * 4) as u64;
+        let (path, mut asm) = setup_inflated("shrink_exact_eof.bin", 4);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
 
         asm.apply_authoritative_size(auth_len).unwrap();
         assert_eq!(asm.preallocated_size, auth_len);
-        #[cfg(unix)]
-        {
-            let allocated_after_auth = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated_after_auth <= 512 * 1024,
-                "apply_authoritative_size must reclaim excess post-EOF KEEP_SIZE blocks; got {allocated_after_auth} bytes"
-            );
-        }
+        assert_no_excess_blocks(&path);
 
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, auth_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
         assert_eq!(std::fs::read(&path).unwrap(), &payload[..auth_len as usize]);
-        #[cfg(unix)]
-        {
-            let allocated_after_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated_after_fin <= 512 * 1024,
-                "finalize must leave no excess post-EOF KEEP_SIZE blocks; got {allocated_after_fin} bytes"
-            );
-        }
+        assert_no_excess_blocks(&path);
     }
 
-    // 2. Mid-download shrink: preallocate 8 MiB after writing 64 KiB, then PAR2 shrinks
-    //    `authoritative_size` to 192 KiB (`actual_len < authoritative_size < preallocated_size`).
+    // 2. Mid-download shrink (`actual_len < authoritative_size < preallocated_size`).
     {
-        let path = dir.path().join("shrink_mid_download.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
-            .with_declared_wire_bytes(8 * 1024 * 1024);
-
-        let inflated_hint = 8 * 1024 * 1024u64;
-        let auth_len = (seg_len * 6) as u64; // 192 KiB
-        write_equal_parts(&mut asm, &payload, seg_len, 0..2, inflated_hint, None);
-        asm.flush_all().unwrap();
-        assert_eq!(asm.preallocated_size, inflated_hint);
+        let auth_len = (seg_len * 6) as u64;
+        let (path, mut asm) = setup_inflated("shrink_mid_download.bin", 2);
 
         asm.apply_authoritative_size(auth_len).unwrap();
         assert_eq!(asm.preallocated_size, auth_len);
@@ -1383,57 +1346,27 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
             std::fs::metadata(&path).unwrap().len(),
             (seg_len * 2) as u64
         );
-        #[cfg(unix)]
-        {
-            let allocated_mid = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated_mid <= 512 * 1024,
-                "mid-download authoritative shrink must replace 8 MiB extent with 192 KiB; got {allocated_mid} bytes"
-            );
-        }
+        assert_no_excess_blocks(&path);
 
         write_equal_parts(&mut asm, &payload, seg_len, 2..6, auth_len, None);
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, auth_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
-        #[cfg(unix)]
-        {
-            let allocated_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated_fin <= 512 * 1024,
-                "finalized file must have no excess post-EOF blocks; got {allocated_fin} bytes"
-            );
-        }
+        assert_no_excess_blocks(&path);
     }
 
-    // 3. Direct `finalize()` extent trim when `actual_len == total_size < preallocated_size`
-    //    without a prior `apply_authoritative_size` trim (e.g. `set_expected_meta` override).
+    // 3. Direct `finalize()` extent trim without a prior `apply_authoritative_size` trim.
     {
-        let path = dir.path().join("shrink_on_finalize_only.bin");
-        let metrics = Arc::new(StorageMetrics::default());
-        let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics)
-            .with_declared_wire_bytes(8 * 1024 * 1024);
-
-        let inflated_hint = 8 * 1024 * 1024u64;
-        let final_len = (seg_len * 4) as u64; // 128 KiB
-        write_equal_parts(&mut asm, &payload, seg_len, 0..4, inflated_hint, None);
-        asm.flush_all().unwrap();
-        assert_eq!(asm.preallocated_size, inflated_hint);
+        let final_len = (seg_len * 4) as u64;
+        let (path, mut asm) = setup_inflated("shrink_on_finalize_only.bin", 4);
 
         asm.set_expected_meta(Some(final_len), None);
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, final_len);
         assert_eq!(asm.preallocated_size, final_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), final_len);
-        #[cfg(unix)]
-        {
-            let allocated_fin = std::fs::metadata(&path).unwrap().blocks() * 512;
-            assert!(
-                allocated_fin <= 512 * 1024,
-                "finalize alone must reclaim excess post-EOF KEEP_SIZE extents; got {allocated_fin} bytes"
-            );
-        }
+        assert_no_excess_blocks(&path);
     }
 }
 

@@ -99,6 +99,34 @@ fn encode_article(
     out.push(0x62); // BUILD
 }
 
+type ArticleSpec<'a> = (&'a str, bool, bool, Option<u64>, Option<u64>, Option<u32>);
+
+fn encode_file_obj(
+    out: &mut Vec<u8>,
+    filename: &str,
+    file_size: i64,
+    decodetable: Option<&[ArticleSpec<'_>]>,
+) {
+    p_newobj(out, "legacy.queue", "FileObj");
+    out.push(0x7d);
+    out.push(0x28);
+    p_str(out, "filename");
+    p_str(out, filename);
+    p_str(out, "file_size");
+    p_int(out, file_size);
+    if let Some(articles) = decodetable {
+        p_str(out, "decodetable");
+        out.push(0x5d);
+        out.push(0x28);
+        for &(mid, on_disk, decoded, begin, size, crc) in articles {
+            encode_article(out, mid, on_disk, decoded, begin, size, crc);
+        }
+        out.push(0x65);
+    }
+    out.push(0x75);
+    out.push(0x62);
+}
+
 #[test]
 fn test_pickle_decoder_opcodes_and_cyclic_memo() {
     // Construct a protocol-5 pickle with FRAME, MEMOIZE, BINGET cycle, LONG1 (> i32::MAX),
@@ -537,114 +565,55 @@ fn test_migration_rejects_unverified_and_corrupted_disk_files() {
     p_str(&mut pkl, "finished_files");
     pkl.push(0x5d);
     pkl.push(0x28);
-    // truncated_fin.bin (size mismatch)
-    p_newobj(&mut pkl, "legacy.queue", "FileObj");
-    pkl.push(0x7d);
-    pkl.push(0x28);
-    p_str(&mut pkl, "filename");
-    p_str(&mut pkl, "truncated_fin.bin");
-    p_str(&mut pkl, "file_size");
-    p_int(&mut pkl, 2000);
-    pkl.push(0x75);
-    pkl.push(0x62);
-    // corrupt_fin.bin (decodetable CRC mismatch)
-    p_newobj(&mut pkl, "legacy.queue", "FileObj");
-    pkl.push(0x7d);
-    pkl.push(0x28);
-    p_str(&mut pkl, "filename");
-    p_str(&mut pkl, "corrupt_fin.bin");
-    p_str(&mut pkl, "file_size");
-    p_int(&mut pkl, 2000);
-    p_str(&mut pkl, "decodetable");
-    pkl.push(0x5d);
-    pkl.push(0x28);
-    encode_article(
+    encode_file_obj(&mut pkl, "truncated_fin.bin", 2000, None);
+    encode_file_obj(
         &mut pkl,
-        "cfin.1@test",
-        true,
-        true,
-        Some(0),
-        Some(1000),
-        Some(good_crc_a),
+        "corrupt_fin.bin",
+        2000,
+        Some(&[
+            (
+                "cfin.1@test",
+                true,
+                true,
+                Some(0),
+                Some(1000),
+                Some(good_crc_a),
+            ),
+            (
+                "cfin.2@test",
+                true,
+                true,
+                Some(1000),
+                Some(1000),
+                Some(wrong_crc_b),
+            ),
+        ]),
     );
-    encode_article(
-        &mut pkl,
-        "cfin.2@test",
-        true,
-        true,
-        Some(1000),
-        Some(1000),
-        Some(wrong_crc_b),
-    );
-    pkl.push(0x65);
-    pkl.push(0x75);
-    pkl.push(0x62);
     pkl.push(0x65); // APPENDS finished_files
 
     // files: [active_no_dt.bin, active_mixed.bin]
     p_str(&mut pkl, "files");
     pkl.push(0x5d);
     pkl.push(0x28);
-    // active_no_dt.bin
-    p_newobj(&mut pkl, "legacy.queue", "FileObj");
-    pkl.push(0x7d);
-    pkl.push(0x28);
-    p_str(&mut pkl, "filename");
-    p_str(&mut pkl, "active_no_dt.bin");
-    p_str(&mut pkl, "file_size");
-    p_int(&mut pkl, 2000);
-    pkl.push(0x75);
-    pkl.push(0x62);
-    // active_mixed.bin
-    p_newobj(&mut pkl, "legacy.queue", "FileObj");
-    pkl.push(0x7d);
-    pkl.push(0x28);
-    p_str(&mut pkl, "filename");
-    p_str(&mut pkl, "active_mixed.bin");
-    p_str(&mut pkl, "file_size");
-    p_int(&mut pkl, 4000);
-    p_str(&mut pkl, "decodetable");
-    pkl.push(0x5d);
-    pkl.push(0x28);
-    encode_article(
+    encode_file_obj(&mut pkl, "active_no_dt.bin", 2000, None);
+    encode_file_obj(
         &mut pkl,
-        "mix.1@test",
-        true,
-        true,
-        Some(0),
-        Some(1000),
-        Some(crc_m1),
+        "active_mixed.bin",
+        4000,
+        Some(&[
+            ("mix.1@test", true, true, Some(0), Some(1000), Some(crc_m1)),
+            (
+                "mix.2@test",
+                true,
+                true,
+                Some(1000),
+                Some(1000),
+                Some(bad_crc_m2),
+            ),
+            ("mix.3@test", true, false, Some(2000), Some(1000), None),
+            ("mix.4@test", false, true, Some(3000), Some(1000), None),
+        ]),
     );
-    encode_article(
-        &mut pkl,
-        "mix.2@test",
-        true,
-        true,
-        Some(1000),
-        Some(1000),
-        Some(bad_crc_m2),
-    );
-    encode_article(
-        &mut pkl,
-        "mix.3@test",
-        true,
-        false,
-        Some(2000),
-        Some(1000),
-        None,
-    );
-    encode_article(
-        &mut pkl,
-        "mix.4@test",
-        false,
-        true,
-        Some(3000),
-        Some(1000),
-        None,
-    );
-    pkl.push(0x65);
-    pkl.push(0x75);
-    pkl.push(0x62);
     pkl.push(0x65); // APPENDS files
 
     pkl.push(0x75);
@@ -699,112 +668,108 @@ fn test_migration_rejects_unverified_and_corrupted_disk_files() {
 fn test_legacy_schedlines_quoted_and_multi_entry_migration() {
     let dir = tempdir().unwrap();
 
+    let assert_sched = |s: &ScheduleItem,
+                        enabled: bool,
+                        hour: u8,
+                        minute: u8,
+                        days: &[u8],
+                        expected_action: &ScheduleAction| {
+        assert_eq!(s.enabled, enabled);
+        assert_eq!(s.hour, hour);
+        assert_eq!(s.minute, minute);
+        assert_eq!(s.days, days);
+        assert_eq!(
+            std::mem::discriminant(&s.action),
+            std::mem::discriminant(expected_action)
+        );
+        if let (ScheduleAction::SpeedLimit { bps }, ScheduleAction::SpeedLimit { bps: exp_bps }) =
+            (&s.action, expected_action)
+        {
+            assert_eq!(bps, exp_bps);
+        }
+    };
+
     // Single quoted entry with trailing space and trailing comma
-    let ini_single = r#"
-[misc]
-schedlines = "1 33 3 1234567 pause ",
-"#;
+    let ini_single = "[misc]\nschedlines = \"1 33 3 1234567 pause \",\n";
     let (cfg1, rep1) = import_legacy_ini(ini_single, dir.path().join("s1")).unwrap();
-    assert!(
-        rep1.warnings.is_empty(),
-        "unexpected warnings: {:?}",
-        rep1.warnings
-    );
+    assert!(rep1.warnings.is_empty());
     assert_eq!(rep1.imported_schedules, 1);
     assert_eq!(cfg1.schedules.len(), 1);
-    let s = &cfg1.schedules[0];
-    assert!(s.enabled);
-    assert_eq!(s.hour, 3);
-    assert_eq!(s.minute, 33);
-    assert_eq!(s.days, vec![1, 2, 3, 4, 5, 6, 7]);
-    assert!(matches!(s.action, ScheduleAction::PauseDownload));
+    assert_sched(
+        &cfg1.schedules[0],
+        true,
+        3,
+        33,
+        &[1, 2, 3, 4, 5, 6, 7],
+        &ScheduleAction::PauseDownload,
+    );
 
-    // Multiple quoted entries (enabled + disabled, pause + speedlimit 2M, plus pause_all/resume_all/percentage)
-    let ini_multi = r#"
+    // Multiple quoted entries
+    let ini_multi = "\
 [misc]
 bandwidth_max = 10M
-schedlines = "1 33 3 1234567 pause ", "0 15 22 12345 speedlimit 2M", "1 0 6 * resume_all", "1 30 12 * speedlimit 50%", "0 45 23 67 pause_all",
-"#;
+schedlines = \"1 33 3 1234567 pause \", \"0 15 22 12345 speedlimit 2M\", \"1 0 6 * resume_all\", \"1 30 12 * speedlimit 50%\", \"0 45 23 67 pause_all\",
+";
     let (cfg2, rep2) = import_legacy_ini(ini_multi, dir.path().join("s2")).unwrap();
-    assert!(
-        rep2.warnings.is_empty(),
-        "unexpected warnings: {:?}",
-        rep2.warnings
-    );
+    assert!(rep2.warnings.is_empty());
     assert_eq!(rep2.imported_schedules, 5);
     assert_eq!(cfg2.schedules.len(), 5);
-
-    assert!(cfg2.schedules[0].enabled);
-    assert_eq!(cfg2.schedules[0].hour, 3);
-    assert_eq!(cfg2.schedules[0].minute, 33);
-    assert_eq!(cfg2.schedules[0].days, vec![1, 2, 3, 4, 5, 6, 7]);
-    assert!(matches!(
-        cfg2.schedules[0].action,
-        ScheduleAction::PauseDownload
-    ));
-
-    assert!(!cfg2.schedules[1].enabled);
-    assert_eq!(cfg2.schedules[1].hour, 22);
-    assert_eq!(cfg2.schedules[1].minute, 15);
-    assert_eq!(cfg2.schedules[1].days, vec![1, 2, 3, 4, 5]);
-    assert!(matches!(
-        cfg2.schedules[1].action,
-        ScheduleAction::SpeedLimit { bps } if bps == 2 * 1024 * 1024
-    ));
-
-    assert!(cfg2.schedules[2].enabled);
-    assert_eq!(cfg2.schedules[2].hour, 6);
-    assert_eq!(cfg2.schedules[2].minute, 0);
-    assert!(cfg2.schedules[2].days.is_empty());
-    assert!(matches!(
-        cfg2.schedules[2].action,
-        ScheduleAction::ResumeDownload
-    ));
-
-    assert!(cfg2.schedules[3].enabled);
-    assert_eq!(cfg2.schedules[3].hour, 12);
-    assert_eq!(cfg2.schedules[3].minute, 30);
-    assert!(matches!(
-        cfg2.schedules[3].action,
-        ScheduleAction::SpeedLimit { bps } if bps == 5 * 1024 * 1024
-    ));
-
-    assert!(!cfg2.schedules[4].enabled);
-    assert_eq!(cfg2.schedules[4].hour, 23);
-    assert_eq!(cfg2.schedules[4].minute, 45);
-    assert_eq!(cfg2.schedules[4].days, vec![6, 7]);
-    assert!(matches!(
-        cfg2.schedules[4].action,
-        ScheduleAction::PauseDownload
-    ));
+    for (idx, (en, hr, min, days, act)) in [
+        (
+            true,
+            3,
+            33,
+            &[1u8, 2, 3, 4, 5, 6, 7][..],
+            ScheduleAction::PauseDownload,
+        ),
+        (
+            false,
+            22,
+            15,
+            &[1, 2, 3, 4, 5][..],
+            ScheduleAction::SpeedLimit {
+                bps: 2 * 1024 * 1024,
+            },
+        ),
+        (true, 6, 0, &[][..], ScheduleAction::ResumeDownload),
+        (
+            true,
+            12,
+            30,
+            &[][..],
+            ScheduleAction::SpeedLimit {
+                bps: 5 * 1024 * 1024,
+            },
+        ),
+        (false, 23, 45, &[6, 7][..], ScheduleAction::PauseDownload),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_sched(&cfg2.schedules[idx], en, hr, min, days, &act);
+    }
 
     // Existing 4-token `schedules =` format remains supported
-    let ini_legacy4 = r#"
-[misc]
-schedules = 0 22 * speedlimit 500K, 30 7 12345 resume
-"#;
+    let ini_legacy4 = "[misc]\nschedules = 0 22 * speedlimit 500K, 30 7 12345 resume\n";
     let (cfg3, rep3) = import_legacy_ini(ini_legacy4, dir.path().join("s3")).unwrap();
-    assert!(
-        rep3.warnings.is_empty(),
-        "unexpected warnings: {:?}",
-        rep3.warnings
-    );
+    assert!(rep3.warnings.is_empty());
     assert_eq!(rep3.imported_schedules, 2);
-    assert!(cfg3.schedules[0].enabled);
-    assert_eq!(cfg3.schedules[0].hour, 22);
-    assert_eq!(cfg3.schedules[0].minute, 0);
-    assert!(matches!(
-        cfg3.schedules[0].action,
-        ScheduleAction::SpeedLimit { bps } if bps == 500 * 1024
-    ));
-    assert!(cfg3.schedules[1].enabled);
-    assert_eq!(cfg3.schedules[1].hour, 7);
-    assert_eq!(cfg3.schedules[1].minute, 30);
-    assert_eq!(cfg3.schedules[1].days, vec![1, 2, 3, 4, 5]);
-    assert!(matches!(
-        cfg3.schedules[1].action,
-        ScheduleAction::ResumeDownload
-    ));
+    assert_sched(
+        &cfg3.schedules[0],
+        true,
+        22,
+        0,
+        &[],
+        &ScheduleAction::SpeedLimit { bps: 500 * 1024 },
+    );
+    assert_sched(
+        &cfg3.schedules[1],
+        true,
+        7,
+        30,
+        &[1, 2, 3, 4, 5],
+        &ScheduleAction::ResumeDownload,
+    );
 }
 
 #[test]

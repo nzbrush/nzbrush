@@ -283,49 +283,22 @@ fn test_legitimate_10mib_nzb_uncompressed_gzip_and_bzip2() {
 
 #[test]
 fn test_strict_par2_volume_parser_plus_range_and_edge_cases() {
-    // Standard plus syntax (count)
-    assert_eq!(
-        parse_par2_volume_spec("proof.vol00+01.par2"),
-        Some(Par2VolumeSpec {
-            base_stem: "proof".into(),
-            start_slice: 0,
-            slice_count: 1,
-        })
-    );
-    assert_eq!(
-        parse_par2_volume_spec("My-Show.2026.VOL0031+0032.PAR2"),
-        Some(Par2VolumeSpec {
-            base_stem: "my-show.2026".into(),
-            start_slice: 31,
-            slice_count: 32,
-        })
-    );
-
-    // Half-open range syntax (right-exclusive: [start, end), so 31-63 => 32 slices)
-    assert_eq!(
-        parse_par2_volume_spec("proof.vol31-63.par2"),
-        Some(Par2VolumeSpec {
-            base_stem: "proof".into(),
-            start_slice: 31,
-            slice_count: 32,
-        })
-    );
-    assert_eq!(
-        parse_par2_volume_spec("proof.VOL0000-0001.PAR2"),
-        Some(Par2VolumeSpec {
-            base_stem: "proof".into(),
-            start_slice: 0,
-            slice_count: 1,
-        })
-    );
-    assert_eq!(
-        parse_par2_volume_spec("my-release-part-1.vol07-15.Par2"),
-        Some(Par2VolumeSpec {
-            base_stem: "my-release-part-1".into(),
-            start_slice: 7,
-            slice_count: 8,
-        })
-    );
+    for (input, stem, start_slice, slice_count) in [
+        ("proof.vol00+01.par2", "proof", 0, 1),
+        ("My-Show.2026.VOL0031+0032.PAR2", "my-show.2026", 31, 32),
+        ("proof.vol31-63.par2", "proof", 31, 32),
+        ("proof.VOL0000-0001.PAR2", "proof", 0, 1),
+        ("my-release-part-1.vol07-15.Par2", "my-release-part-1", 7, 8),
+    ] {
+        assert_eq!(
+            parse_par2_volume_spec(input),
+            Some(Par2VolumeSpec {
+                base_stem: stem.into(),
+                start_slice,
+                slice_count,
+            })
+        );
+    }
 
     // Ordinary index .par2 files are classified as PAR2 but NOT recovery volumes
     for idx_name in [
@@ -576,58 +549,49 @@ fn test_multiple_meta_categories_preserve_order_and_roundtrip() {
 fn test_strip_ascii_suffix_ignore_case_utf8_safe() {
     use super::container::strip_ascii_suffix_ignore_case;
 
-    assert_eq!(
-        strip_ascii_suffix_ignore_case("release.nzb.gz", ".gz"),
-        Some("release.nzb")
-    );
-    assert_eq!(
-        strip_ascii_suffix_ignore_case("release.NZB.GZ", ".gz"),
-        Some("release.NZB")
-    );
-    assert_eq!(
-        strip_ascii_suffix_ignore_case("release.nzb.GZIP", ".gzip"),
-        Some("release.nzb")
-    );
-    assert_eq!(
-        strip_ascii_suffix_ignore_case("测试.gz", ".gz"),
-        Some("测试")
-    );
-    assert_eq!(
-        strip_ascii_suffix_ignore_case("测试.GZIP", ".gzip"),
-        Some("测试")
-    );
-    assert_eq!(strip_ascii_suffix_ignore_case("测试", ".gz"), None);
-    assert_eq!(strip_ascii_suffix_ignore_case("中", ".gzip"), None);
-    assert_eq!(strip_ascii_suffix_ignore_case(".gz", ".gz"), Some(""));
+    for (input, suf, expected) in [
+        ("release.nzb.gz", ".gz", Some("release.nzb")),
+        ("release.NZB.GZ", ".gz", Some("release.NZB")),
+        ("release.nzb.GZIP", ".gzip", Some("release.nzb")),
+        ("测试.gz", ".gz", Some("测试")),
+        ("测试.GZIP", ".gzip", Some("测试")),
+        ("测试", ".gz", None),
+        ("中", ".gzip", None),
+        (".gz", ".gz", Some("")),
+    ] {
+        assert_eq!(strip_ascii_suffix_ignore_case(input, suf), expected);
+    }
 }
 
 #[test]
 fn test_looks_like_plain_nzb_xml_detection() {
     use super::container::looks_like_plain_nzb_xml;
 
-    assert!(looks_like_plain_nzb_xml(
-        b"<?xml version=\"1.0\"?><nzb></nzb>"
-    ));
-    assert!(looks_like_plain_nzb_xml(
-        b"\xEF\xBB\xBF \t\r\n<?XML version=\"1.0\"?><nzb/>"
-    ));
-    assert!(looks_like_plain_nzb_xml(b"\n  <NZB xmlns=\"x\">"));
-    assert!(looks_like_plain_nzb_xml(
-        b"<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\"><nzb/>"
-    ));
+    for ok in [
+        b"<?xml version=\"1.0\"?><nzb></nzb>".as_slice(),
+        b"\xEF\xBB\xBF \t\r\n<?XML version=\"1.0\"?><nzb/>",
+        b"\n  <NZB xmlns=\"x\">",
+        b"<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\"><nzb/>",
+    ] {
+        assert!(looks_like_plain_nzb_xml(ok));
+    }
 
-    assert!(!looks_like_plain_nzb_xml(b""));
-    assert!(!looks_like_plain_nzb_xml(b"   \r\n\t "));
-    assert!(!looks_like_plain_nzb_xml(b"not valid gzip garbage"));
-    assert!(!looks_like_plain_nzb_xml(b"<html><body>404</body></html>"));
-    assert!(!looks_like_plain_nzb_xml(b"<?xml\0<nzb/>"));
-    assert!(!looks_like_plain_nzb_xml(&[0x1F, 0x8B, 0x08, 0x00]));
-    assert!(!looks_like_plain_nzb_xml(b"BZh91AY&SY"));
-    assert!(!looks_like_plain_nzb_xml(b"<!-- <nzb/> --> <html/>"));
-    assert!(!looks_like_plain_nzb_xml(b"<!-- unfinished <nzb/>"));
-    assert!(!looks_like_plain_nzb_xml(b"<?index unfinished <nzb/>"));
     let long_comment = format!("<!--{}--><nzb/>", "x".repeat(64 * 1024));
-    assert!(!looks_like_plain_nzb_xml(long_comment.as_bytes()));
+    for bad in [
+        b"".as_slice(),
+        b"   \r\n\t ",
+        b"not valid gzip garbage",
+        b"<html><body>404</body></html>",
+        b"<?xml\0<nzb/>",
+        &[0x1F, 0x8B, 0x08, 0x00],
+        b"BZh91AY&SY",
+        b"<!-- <nzb/> --> <html/>",
+        b"<!-- unfinished <nzb/>",
+        b"<?index unfinished <nzb/>",
+        long_comment.as_bytes(),
+    ] {
+        assert!(!looks_like_plain_nzb_xml(bad));
+    }
 }
 
 #[test]
@@ -803,28 +767,17 @@ fn test_unescaped_ampersand_and_html_entities_in_file_and_meta_attributes() {
 
 #[test]
 fn test_extract_and_strip_braced_password_with_interior_brace() {
-    assert_eq!(
-        extract_braced_password("Release.Name{{p}ass123}}").as_deref(),
-        Some("p}ass123")
-    );
-    assert_eq!(
-        extract_braced_password("Release.Name{{p}ass123}}.nzb").as_deref(),
-        Some("p}ass123")
-    );
-    assert_eq!(
-        extract_braced_password("Release.Name{{a}b}c}}").as_deref(),
-        Some("a}b}c")
-    );
-    assert_eq!(
-        extract_braced_password("Release.Name{{end}}}").as_deref(),
-        Some("end}")
-    );
-    assert_eq!(
-        extract_braced_password("Release.Name{{}}}").as_deref(),
-        Some("}")
-    );
-    assert_eq!(extract_braced_password("Release.Name{{}}"), None);
-    assert_eq!(extract_braced_password("Release.Name"), None);
+    for (input, expected) in [
+        ("Release.Name{{p}ass123}}", Some("p}ass123")),
+        ("Release.Name{{p}ass123}}.nzb", Some("p}ass123")),
+        ("Release.Name{{a}b}c}}", Some("a}b}c")),
+        ("Release.Name{{end}}}", Some("end}")),
+        ("Release.Name{{}}}", Some("}")),
+        ("Release.Name{{}}", None),
+        ("Release.Name", None),
+    ] {
+        assert_eq!(extract_braced_password(input).as_deref(), expected);
+    }
     assert_eq!(
         strip_braced_password("Release.Name{{p}ass123}}"),
         "Release.Name"

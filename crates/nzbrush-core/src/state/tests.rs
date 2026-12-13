@@ -335,18 +335,22 @@ fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
     assert_eq!(store.get_job_indexer_password("missing_id").unwrap(), None);
     assert_eq!(store.get_job_nzb_xml("missing_id").unwrap(), None);
 
+    let assert_pw_and_xml = |s: &StateStore, id: &str, expected_pw: &str| {
+        assert_eq!(
+            s.get_job_indexer_password(id).unwrap().as_deref(),
+            Some(expected_pw)
+        );
+        assert!(s
+            .get_job_nzb_xml(id)
+            .unwrap()
+            .expect("nzb_xml should be stored")
+            .contains("<meta type=\"password\">meta-pw</meta>"));
+    };
+
     store
         .set_job_indexer_password("pw_old", "header-pw")
         .unwrap();
-    assert_eq!(
-        store.get_job_indexer_password("pw_old").unwrap().as_deref(),
-        Some("header-pw")
-    );
-    let stored_xml = store
-        .get_job_nzb_xml("pw_old")
-        .unwrap()
-        .expect("nzb_xml should be stored");
-    assert!(stored_xml.contains("<meta type=\"password\">meta-pw</meta>"));
+    assert_pw_and_xml(&store, "pw_old", "header-pw");
 
     // Replacing a Fetching placeholder populates nzb_xml and preserves indexer_password.
     let mut placeholder = job.clone();
@@ -362,31 +366,12 @@ fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
     assert!(store
         .replace_placeholder_job_with_nzb(&placeholder, &doc)
         .unwrap());
-    assert_eq!(
-        store
-            .get_job_indexer_password("pw_placeholder")
-            .unwrap()
-            .as_deref(),
-        Some("placeholder-hdr-pw")
-    );
-    assert!(store
-        .get_job_nzb_xml("pw_placeholder")
-        .unwrap()
-        .unwrap()
-        .contains("<meta type=\"password\">meta-pw</meta>"));
+    assert_pw_and_xml(&store, "pw_placeholder", "placeholder-hdr-pw");
 
     // Close and reopen StateStore (also verifies migration is idempotent).
     drop(store);
     let store = StateStore::open(&db_path).unwrap();
-    assert_eq!(
-        store.get_job_indexer_password("pw_old").unwrap().as_deref(),
-        Some("header-pw")
-    );
-    assert!(store
-        .get_job_nzb_xml("pw_old")
-        .unwrap()
-        .unwrap()
-        .contains("<meta type=\"password\">meta-pw</meta>"));
+    assert_pw_and_xml(&store, "pw_old", "header-pw");
 
     // Rekeying a failed job for retry preserves both indexer_password and nzb_xml.
     assert!(store
@@ -394,28 +379,12 @@ fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
         .unwrap());
     assert_eq!(store.get_job_indexer_password("pw_old").unwrap(), None);
     assert_eq!(store.get_job_nzb_xml("pw_old").unwrap(), None);
-    assert_eq!(
-        store.get_job_indexer_password("pw_new").unwrap().as_deref(),
-        Some("header-pw")
-    );
-    assert!(store
-        .get_job_nzb_xml("pw_new")
-        .unwrap()
-        .unwrap()
-        .contains("<meta type=\"password\">meta-pw</meta>"));
+    assert_pw_and_xml(&store, "pw_new", "header-pw");
 
     // Survives another close and reopen after rekey.
     drop(store);
     let store = StateStore::open(&db_path).unwrap();
-    assert_eq!(
-        store.get_job_indexer_password("pw_new").unwrap().as_deref(),
-        Some("header-pw")
-    );
-    assert!(store
-        .get_job_nzb_xml("pw_new")
-        .unwrap()
-        .unwrap()
-        .contains("<meta type=\"password\">meta-pw</meta>"));
+    assert_pw_and_xml(&store, "pw_new", "header-pw");
 }
 
 #[test]
@@ -1090,87 +1059,76 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
             .unwrap();
     };
 
-    // Case A: Different-source full pack (0 shared Message-IDs, even with <= 10% size variance
-    // 132 vs 128) must replace BOTH `ep1.mkv` and `ep2.mkv` in place with no `.1.mkv`.
-    {
-        let nzo_id = "nzo_p301_diff_source";
-        setup_multifile_job(nzo_id, "work_p301_diff");
-
-        let sup_diff = nzb_doc(
-            "h_p301_sup_diff",
+    for (
+        nzo_id,
+        work_name,
+        ep1_prefix,
+        ep1_seg_bytes,
+        exp_added,
+        exp_replaced,
+        ep1_completed,
+        ep1_state,
+        exp_dl_bytes,
+    ) in [
+        // Case A: Different-source full pack replaces BOTH `ep1.mkv` and `ep2.mkv` in place.
+        (
+            "nzo_p301_diff_source",
+            "work_p301_diff",
+            "sup-ep1",
+            132u64,
+            6usize,
+            &["ep1.mkv", "ep2.mkv"][..],
+            false,
+            SegmentState::Pending,
+            0u64,
+        ),
+        // Case B: Same-source `ep1.mkv` + different-source `ep2.mkv` reuses `ep1.mkv`.
+        (
+            "nzo_p301_same_source",
+            "work_p301_same",
+            "orig-ep1",
+            128u64,
+            3usize,
+            &["ep2.mkv"][..],
+            true,
+            SegmentState::Verified,
+            360u64,
+        ),
+    ] {
+        setup_multifile_job(nzo_id, work_name);
+        let sup = nzb_doc(
+            &format!("h_{nzo_id}_sup"),
             vec![
-                make_file("ep1.mkv", "sup-ep1", 132, 1_750_000_000),
+                make_file("ep1.mkv", ep1_prefix, ep1_seg_bytes, 1_750_000_000),
                 make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
             ],
         );
-        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_diff).unwrap();
+        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
+        assert_eq!(added, exp_added, "case={nzo_id}");
+        assert_eq!(replaced, exp_replaced, "case={nzo_id}");
+
+        let files = store.get_job_files(nzo_id).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(files[0].completed, ep1_completed, "case={nzo_id}");
+        assert!(!files[1].completed, "case={nzo_id}");
+
+        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
+        assert_eq!(ep1_segs.len(), 3);
+        assert!(ep1_segs.iter().all(|s| s.state == ep1_state));
+        assert_eq!(ep1_segs[0].message_id, format!("{ep1_prefix}-1@ex"));
+
+        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
+        assert_eq!(ep2_segs.len(), 3);
+        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
+        for (idx, seg) in ep2_segs.iter().enumerate() {
+            assert_eq!(seg.message_id, format!("sup-ep2-{}@ex", idx + 1));
+        }
+
         assert_eq!(
-            added, 6,
-            "both incompatible files must be replaced in place"
+            store.get_job(nzo_id).unwrap().unwrap().bytes_downloaded,
+            exp_dl_bytes
         );
-        assert_eq!(replaced, vec!["ep1.mkv".to_string(), "ep2.mkv".to_string()]);
-
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
-        assert!(!files[0].completed, "ep1.mkv must be reset to incomplete");
-        assert!(!files[1].completed, "ep2.mkv must be reset to incomplete");
-
-        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
-        assert_eq!(ep1_segs.len(), 3);
-        assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Pending));
-        assert_eq!(ep1_segs[0].message_id, "sup-ep1-1@ex");
-        assert_eq!(ep1_segs[1].message_id, "sup-ep1-2@ex");
-        assert_eq!(ep1_segs[2].message_id, "sup-ep1-3@ex");
-
-        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
-        assert_eq!(ep2_segs.len(), 3);
-        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
-        assert_eq!(ep2_segs[0].message_id, "sup-ep2-1@ex");
-        assert_eq!(ep2_segs[1].message_id, "sup-ep2-2@ex");
-        assert_eq!(ep2_segs[2].message_id, "sup-ep2-3@ex");
-
-        let updated = store.get_job(nzo_id).unwrap().unwrap();
-        assert_eq!(updated.bytes_downloaded, 0);
-    }
-
-    // Case B: Same-source `ep1.mkv` (shared `orig-ep1-*` Message-IDs) + different-source `ep2.mkv`
-    // reuses already-completed `ep1.mkv` and replaces only `ep2.mkv`.
-    {
-        let nzo_id = "nzo_p301_same_source";
-        setup_multifile_job(nzo_id, "work_p301_same");
-
-        let sup_same = nzb_doc(
-            "h_p301_sup_same",
-            vec![
-                make_file("ep1.mkv", "orig-ep1", 128, 1_750_000_000),
-                make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
-            ],
-        );
-        let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_same).unwrap();
-        assert_eq!(added, 3, "only ep2.mkv's 3 segments should be queued");
-        assert_eq!(replaced, vec!["ep2.mkv".to_string()]);
-
-        let files = store.get_job_files(nzo_id).unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["ep1.mkv", "ep2.mkv"]);
-        assert!(files[0].completed, "ep1.mkv must stay completed");
-        assert!(!files[1].completed, "ep2.mkv must be reset to incomplete");
-
-        let ep1_segs = store.get_file_segments(nzo_id, 0).unwrap();
-        assert_eq!(ep1_segs.len(), 3);
-        assert!(ep1_segs.iter().all(|s| s.state == SegmentState::Verified));
-        assert_eq!(ep1_segs[0].message_id, "orig-ep1-1@ex");
-
-        let ep2_segs = store.get_file_segments(nzo_id, 1).unwrap();
-        assert_eq!(ep2_segs.len(), 3);
-        assert!(ep2_segs.iter().all(|s| s.state == SegmentState::Pending));
-        assert_eq!(ep2_segs[0].message_id, "sup-ep2-1@ex");
-        assert_eq!(ep2_segs[1].message_id, "sup-ep2-2@ex");
-        assert_eq!(ep2_segs[2].message_id, "sup-ep2-3@ex");
-
-        let updated = store.get_job(nzo_id).unwrap().unwrap();
-        assert_eq!(updated.bytes_downloaded, 360);
     }
 }
 

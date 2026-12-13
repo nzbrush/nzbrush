@@ -160,130 +160,74 @@ fn zero_slice_donor_not_claimed_as_matched_source_or_deleted_on_repair() {
     let mut donor_bytes = vec![0u8; 8192];
     donor_bytes.extend_from_slice(&gen_par2_bytes(16_384, 0x7777_8888_9999_AAAA));
 
-    // Subcase A: Canonical target is present on disk with its all-zero slice corrupted.
-    // Phase 2 borrows the zero slice from `aa_donor`, which must NOT be claimed as
-    // `matched_source_path` and must NOT be deleted by `repair_par2_set`.
-    {
-        let fx = Par2TestFixture::new(
-            &[("a_sparse.bin", &a_sparse)],
-            "set_a",
-            slice_size as u64,
-            &[(0, 4)],
-        );
-        let mut damaged = a_sparse.clone();
-        damaged[slice_size..2 * slice_size].fill(0xA5);
-        fx.write("a_sparse.bin", &damaged);
-        let donor = fx.write("aa_donor", &donor_bytes);
+    let mut damaged_a = a_sparse.clone();
+    damaged_a[slice_size..2 * slice_size].fill(0xA5);
 
-        let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 0);
-        assert!(vrep.needs_repair);
-        let st = &vrep.files[0];
-        assert!(st.present);
-        assert_eq!(
-            st.relocated_slices.get(&1).map(|l| &l.source_path),
-            Some(&donor)
-        );
-        assert_eq!(
-            st.matched_source_path, None,
-            "present canonical file must not claim read-only zero-slice donor as matched_source_path"
-        );
+    let mut damaged_b = a_sparse.clone();
+    damaged_b[0..slice_size].fill(0x11);
+    damaged_b[slice_size..2 * slice_size].fill(0x22);
 
-        let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 0);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("a_sparse.bin"), a_sparse);
-        assert_eq!(
-            std::fs::read(&donor).unwrap(),
-            donor_bytes,
-            "read-only zero-slice donor must remain intact on disk after repair"
-        );
-    }
-
-    // Subcase B: Obfuscated target (`zz_obf_a`, sorting AFTER `aa_donor`) missing slice 0
-    // (breaking `hash_16k`) + corrupted slice 1 (all-zero). Step 2b hits `aa_donor` first for
-    // slice 1 and `zz_obf_a` for slices 2 & 3 -> `matched_source_path` must be `zz_obf_a`, NOT
-    // `aa_donor`; repair deletes `zz_obf_a` and preserves `aa_donor`.
-    {
-        let fx = Par2TestFixture::new(
-            &[("a_sparse.bin", &a_sparse)],
+    for (set_name, canon_bytes, obf_seed, exp_missing, exp_present) in [
+        // Subcase A: Canonical target present with its all-zero slice corrupted.
+        ("set_a", Some(damaged_a.as_slice()), None, 0usize, true),
+        // Subcase B: Obfuscated target (`zz_obf_a`) missing slice 0 + corrupted slice 1.
+        (
             "set_b",
-            slice_size as u64,
-            &[(0, 4)],
-        );
-        fx.remove("a_sparse.bin");
-        let mut damaged = a_sparse.clone();
-        damaged[0..slice_size].fill(0x11);
-        damaged[slice_size..2 * slice_size].fill(0x22);
-        let obf = fx.write("zz_obf_a", &damaged);
-        let donor = fx.write("aa_donor", &donor_bytes);
-
-        let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 1);
-        let st = &vrep.files[0];
-        assert!(!st.present);
-        assert_eq!(
-            st.relocated_slices.get(&1).map(|l| &l.source_path),
-            Some(&donor)
-        );
-        assert_eq!(
-            st.matched_source_path.as_ref(),
-            Some(&obf),
-            "Step 2b must prefer non-zero obfuscated source over earlier all-zero donor"
-        );
-
-        let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 1);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("a_sparse.bin"), a_sparse);
-        assert!(!obf.exists(), "consumed obfuscated source must be removed");
-        assert_eq!(
-            std::fs::read(&donor).unwrap(),
-            donor_bytes,
-            "read-only zero-slice donor must remain intact on disk after RS repair"
-        );
-    }
-
-    // Subcase C: Canonical target completely absent from disk; `aa_donor` donates slice 1
-    // (all-zero) while RS repairs slices 0, 2, 3. `aa_donor` must NOT be claimed or deleted.
-    {
+            None,
+            Some(("zz_obf_a", damaged_b.as_slice())),
+            1usize,
+            false,
+        ),
+        // Subcase C: Canonical target completely absent from disk.
+        ("set_c", None, None, 3usize, false),
+    ] {
         let fx = Par2TestFixture::new(
             &[("a_sparse.bin", &a_sparse)],
-            "set_c",
+            set_name,
             slice_size as u64,
             &[(0, 4)],
         );
-        fx.remove("a_sparse.bin");
+        match canon_bytes {
+            Some(bytes) => {
+                fx.write("a_sparse.bin", bytes);
+            }
+            None => fx.remove("a_sparse.bin"),
+        }
+        let obf_path = obf_seed.map(|(name, bytes)| fx.write(name, bytes));
         let donor = fx.write("aa_donor", &donor_bytes);
 
         let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 3);
+        assert_eq!(vrep.missing_or_damaged_slices, exp_missing, "{set_name}");
+        assert!(vrep.needs_repair, "{set_name}");
         let st = &vrep.files[0];
-        assert!(!st.present);
+        assert_eq!(st.present, exp_present, "{set_name}");
         assert_eq!(
             st.relocated_slices.get(&1).map(|l| &l.source_path),
-            Some(&donor)
+            Some(&donor),
+            "{set_name}"
         );
-        assert_eq!(
-            st.matched_source_path, None,
-            "absent target must not claim incidental all-zero donor as matched_source_path"
-        );
+        assert_eq!(st.matched_source_path, obf_path, "{set_name}");
 
         let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 3);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("a_sparse.bin"), a_sparse);
+        assert_eq!(rrep.repaired_slices, exp_missing, "{set_name}");
+        assert!(rrep.verified_after_repair, "{set_name}");
+        assert_eq!(fx.read("a_sparse.bin"), a_sparse, "{set_name}");
+        if let Some(obf) = obf_path {
+            assert!(
+                !obf.exists(),
+                "{set_name}: consumed obfuscated source must be removed"
+            );
+        }
         assert_eq!(
             std::fs::read(&donor).unwrap(),
             donor_bytes,
-            "read-only zero-slice donor must remain intact when repairing absent target"
+            "{set_name}: read-only zero-slice donor must remain intact on disk"
         );
     }
 }
 
 #[test]
 fn step2a_hash16k_zero_prefix_does_not_claim_or_delete_unrelated_donor() {
-    // 8 KiB slices -> 2 zero slices = 16 KiB, matching `hash_16k == MD5([0u8; 16384])`.
     let slice_size = 8192usize;
     let mut target_bytes = vec![0u8; 2 * slice_size];
     target_bytes.extend_from_slice(&gen_par2_bytes(2 * slice_size, 0x517C_C1B7_2722_0A95));
@@ -298,10 +242,8 @@ fn step2a_hash16k_zero_prefix_does_not_claim_or_delete_unrelated_donor() {
     let mut u_larger = vec![0u8; 2 * slice_size];
     u_larger.extend_from_slice(&gen_par2_bytes(4 * slice_size, 0xFEDC_BA98_7654_3211));
 
-    // Case 1: Target `t.img` (2 zero slices + 2 non-zero slices) is absent; unrelated `u.img`
-    // (same zero prefix + different non-zero tail) exists in both same-length and larger-length
-    // subcases -> Step 2a must NOT claim `u.img` as `matched_source_path`, and `u.img` must
-    // survive `repair_par2_set` untouched.
+    // Case 1: Target `t.img` absent; unrelated `u.img` (same zero prefix + different non-zero tail)
+    // in both same-length and larger-length subcases -> never claimed or deleted.
     for (label, u_bytes) in [("same_len", &u_same_len), ("larger_len", &u_larger)] {
         let fx = Par2TestFixture::new(
             &[("t.img", &target_bytes)],
@@ -316,20 +258,14 @@ fn step2a_hash16k_zero_prefix_does_not_claim_or_delete_unrelated_donor() {
         assert_eq!(vrep.missing_or_damaged_slices, 2, "case1/{label}");
         let st = &vrep.files[0];
         assert!(!st.present, "case1/{label}");
-        assert_eq!(
-            st.relocated_slices.get(&0).map(|l| &l.source_path),
-            Some(&unrelated),
-            "case1/{label}: zero slice 0 may be borrowed read-only"
-        );
-        assert_eq!(
-            st.relocated_slices.get(&1).map(|l| &l.source_path),
-            Some(&unrelated),
-            "case1/{label}: zero slice 1 may be borrowed read-only"
-        );
-        assert_eq!(
-            st.matched_source_path, None,
-            "case1/{label}: unrelated zero-prefix donor must never be claimed as matched_source_path"
-        );
+        for sidx in [0usize, 1] {
+            assert_eq!(
+                st.relocated_slices.get(&sidx).map(|l| &l.source_path),
+                Some(&unrelated),
+                "case1/{label}"
+            );
+        }
+        assert_eq!(st.matched_source_path, None, "case1/{label}");
 
         let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
         assert_eq!(rrep.repaired_slices, 2, "case1/{label}");
@@ -338,197 +274,104 @@ fn step2a_hash16k_zero_prefix_does_not_claim_or_delete_unrelated_donor() {
         assert_eq!(
             std::fs::read(&unrelated).unwrap(),
             *u_bytes,
-            "case1/{label}: unrelated zero-prefix donor must survive repair untouched"
+            "case1/{label}"
         );
     }
 
-    // Case 2a: Target `t.img` is obfuscated intact as `zz_real_t` while unrelated same-length
-    // `aa_fake_u` (sorting alphabetically before `zz_real_t`, same 16 KiB zero prefix) also exists.
-    {
+    // Cases 2a (intact `zz_real_t`) & 2b (damaged slice 3 on `zz_real_t`) alongside `aa_fake_u`.
+    let mut damaged_t = target_bytes.clone();
+    damaged_t[3 * slice_size..4 * slice_size].fill(0xEE);
+    for (set_name, real_bytes, exp_missing, expect_zero_copy) in [
+        ("case2a", target_bytes.as_slice(), 0usize, true),
+        ("case2b", damaged_t.as_slice(), 1usize, false),
+    ] {
         let fx = Par2TestFixture::new(
             &[("t.img", &target_bytes)],
-            "case2a",
+            set_name,
             slice_size as u64,
             &[(0, 4)],
         );
-        let real_obf = fx.rename("t.img", "zz_real_t");
+        fx.remove("t.img");
+        let real_obf = fx.write("zz_real_t", real_bytes);
         let fake_u = fx.write("aa_fake_u", &u_same_len);
 
         let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 0);
+        assert_eq!(vrep.missing_or_damaged_slices, exp_missing, "{set_name}");
         let st = &vrep.files[0];
         assert!(!st.present);
         assert_eq!(
             st.matched_source_path.as_ref(),
             Some(&real_obf),
-            "Step 2a must continue past zero-only donor aa_fake_u and claim zz_real_t"
+            "{set_name}"
         );
-        for sidx in 0..4 {
-            assert_eq!(
-                st.relocated_slices.get(&sidx).map(|l| &l.source_path),
-                Some(&real_obf),
-                "claimed source zz_real_t should consolidate slice {sidx} for zero-copy rename"
-            );
+        if expect_zero_copy {
+            for sidx in 0..4 {
+                assert_eq!(
+                    st.relocated_slices.get(&sidx).map(|l| &l.source_path),
+                    Some(&real_obf)
+                );
+            }
         }
 
         let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 0);
-        assert_eq!(
-            rrep.disk_read_bytes, 0,
-            "intact obfuscated target should use zero-copy rename"
-        );
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("t.img"), target_bytes);
-        assert!(!real_obf.exists(), "zz_real_t should be renamed to t.img");
-        assert_eq!(
-            std::fs::read(&fake_u).unwrap(),
-            u_same_len,
-            "unrelated aa_fake_u must remain intact on disk"
-        );
+        assert_eq!(rrep.repaired_slices, exp_missing, "{set_name}");
+        if expect_zero_copy {
+            assert_eq!(rrep.disk_read_bytes, 0, "{set_name}");
+        }
+        assert!(rrep.verified_after_repair, "{set_name}");
+        assert_eq!(fx.read("t.img"), target_bytes, "{set_name}");
+        assert!(!real_obf.exists(), "{set_name}");
+        assert_eq!(std::fs::read(&fake_u).unwrap(), u_same_len, "{set_name}");
     }
 
-    // Case 2b: Obfuscated `zz_real_t` has slice 3 damaged (1 non-zero slice intact) while
-    // `aa_fake_u` sorts before it -> Step 2a still claims `zz_real_t`, RS repairs slice 3.
-    {
-        let fx = Par2TestFixture::new(
-            &[("t.img", &target_bytes)],
-            "case2b",
-            slice_size as u64,
-            &[(0, 4)],
-        );
-        fx.remove("t.img");
-        let mut damaged_t = target_bytes.clone();
-        damaged_t[3 * slice_size..4 * slice_size].fill(0xEE);
-        let real_obf = fx.write("zz_real_t", &damaged_t);
-        let fake_u = fx.write("aa_fake_u", &u_same_len);
-
-        let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 1);
-        let st = &vrep.files[0];
-        assert_eq!(st.matched_source_path.as_ref(), Some(&real_obf));
-
-        let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 1);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("t.img"), target_bytes);
-        assert!(
-            !real_obf.exists(),
-            "consumed damaged zz_real_t should be removed"
-        );
-        assert_eq!(
-            std::fs::read(&fake_u).unwrap(),
-            u_same_len,
-            "unrelated aa_fake_u must remain intact after RS repair"
-        );
-    }
-
-    // Case 3: Target `z.bin` is 100% all-zero (1 MiB, 4 x 256 KiB slices); unrelated 3 MiB
-    // `aa_notes0.img` starts with 1 MiB of zeros.
+    // Cases 3a, 3b, 3c: Target `z.bin` is 100% all-zero (1 MiB, 4 x 256 KiB slices).
     let z_slice_size = 256 * 1024usize;
     let z_bytes = vec![0u8; 4 * z_slice_size];
     let mut notes0_bytes = vec![0u8; 4 * z_slice_size];
     notes0_bytes.extend_from_slice(&gen_par2_bytes(8 * z_slice_size, 0x3141_5926_5358_9793));
+    let mut half_zero_bytes = vec![0u8; 2 * z_slice_size];
+    half_zero_bytes.extend_from_slice(&gen_par2_bytes(2 * z_slice_size, 0x2718_2818_2845_9045));
 
-    // Case 3a: Only `aa_notes0.img` (3 MiB) exists (`zz_obf_z` absent).
-    {
+    for (set_name, has_obf_z, has_half_zero) in [
+        ("case3a", false, false),
+        ("case3b", true, false),
+        ("case3c", true, true),
+    ] {
         let fx = Par2TestFixture::new(
             &[("z.bin", &z_bytes)],
-            "case3a",
+            set_name,
             z_slice_size as u64,
             &[(0, 2)],
         );
-        fx.remove("z.bin");
+        let obf_z = if has_obf_z {
+            Some(fx.rename("z.bin", "zz_obf_z"))
+        } else {
+            fx.remove("z.bin");
+            None
+        };
+        let half_zero = has_half_zero.then(|| fx.write("aa_half_zero.img", &half_zero_bytes));
         let notes0 = fx.write("aa_notes0.img", &notes0_bytes);
 
         let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 0);
-        assert!(vrep.needs_repair);
+        assert_eq!(vrep.missing_or_damaged_slices, 0, "{set_name}");
+        assert!(vrep.needs_repair, "{set_name}");
         let st = &vrep.files[0];
-        assert!(!st.present);
-        assert_eq!(
-            st.matched_source_path, None,
-            "larger 3 MiB unrelated donor must never be claimed for 1 MiB all-zero z.bin"
-        );
+        assert!(!st.present, "{set_name}");
+        assert_eq!(st.matched_source_path, obf_z, "{set_name}");
 
         let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 0);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("z.bin"), z_bytes);
-        assert_eq!(
-            std::fs::read(&notes0).unwrap(),
-            notes0_bytes,
-            "aa_notes0.img must remain intact on disk"
-        );
-    }
-
-    // Case 3b: Both `aa_notes0.img` (3 MiB) and exact-length all-zero `zz_obf_z` (1 MiB) exist.
-    {
-        let fx = Par2TestFixture::new(
-            &[("z.bin", &z_bytes)],
-            "case3b",
-            z_slice_size as u64,
-            &[(0, 2)],
-        );
-        let obf_z = fx.rename("z.bin", "zz_obf_z");
-        let notes0 = fx.write("aa_notes0.img", &notes0_bytes);
-
-        let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 0);
-        assert!(vrep.needs_repair);
-        let st = &vrep.files[0];
-        assert!(!st.present);
-        assert_eq!(
-            st.matched_source_path.as_ref(),
-            Some(&obf_z),
-            "exact-length all-zero obfuscated zz_obf_z must be claimed over 3 MiB aa_notes0.img"
-        );
-
-        let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 0);
-        assert_eq!(
-            rrep.disk_read_bytes, 0,
-            "zz_obf_z should use zero-copy rename"
-        );
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("z.bin"), z_bytes);
-        assert!(!obf_z.exists(), "zz_obf_z should be renamed to z.bin");
-        assert_eq!(
-            std::fs::read(&notes0).unwrap(),
-            notes0_bytes,
-            "aa_notes0.img must remain intact on disk"
-        );
-    }
-
-    // Case 3c: Same-length partial-zero `aa_half_zero.img` sorts before `zz_obf_z`.
-    {
-        let fx = Par2TestFixture::new(
-            &[("z.bin", &z_bytes)],
-            "case3c",
-            z_slice_size as u64,
-            &[(0, 2)],
-        );
-        let obf_z = fx.rename("z.bin", "zz_obf_z");
-        let mut half_zero_bytes = vec![0u8; 2 * z_slice_size];
-        half_zero_bytes.extend_from_slice(&gen_par2_bytes(2 * z_slice_size, 0x2718_2818_2845_9045));
-        let half_zero = fx.write("aa_half_zero.img", &half_zero_bytes);
-        let notes0 = fx.write("aa_notes0.img", &notes0_bytes);
-
-        let vrep = verify_par2_set(fx.set(), fx.dir(), None).unwrap();
-        assert_eq!(vrep.missing_or_damaged_slices, 0);
-        let st = &vrep.files[0];
-        assert_eq!(
-            st.matched_source_path.as_ref(),
-            Some(&obf_z),
-            "partial-zero same-length donor must not block claiming full all-zero zz_obf_z"
-        );
-
-        let rrep = repair_par2_set(fx.set(), fx.dir(), &vrep, true).unwrap();
-        assert_eq!(rrep.repaired_slices, 0);
-        assert_eq!(rrep.disk_read_bytes, 0);
-        assert!(rrep.verified_after_repair);
-        assert_eq!(fx.read("z.bin"), z_bytes);
-        assert!(!obf_z.exists());
-        assert_eq!(std::fs::read(&half_zero).unwrap(), half_zero_bytes);
-        assert_eq!(std::fs::read(&notes0).unwrap(), notes0_bytes);
+        assert_eq!(rrep.repaired_slices, 0, "{set_name}");
+        if obf_z.is_some() {
+            assert_eq!(rrep.disk_read_bytes, 0, "{set_name}");
+        }
+        assert!(rrep.verified_after_repair, "{set_name}");
+        assert_eq!(fx.read("z.bin"), z_bytes, "{set_name}");
+        if let Some(obf) = obf_z {
+            assert!(!obf.exists(), "{set_name}");
+        }
+        if let Some(hz) = half_zero {
+            assert_eq!(std::fs::read(&hz).unwrap(), half_zero_bytes, "{set_name}");
+        }
+        assert_eq!(std::fs::read(&notes0).unwrap(), notes0_bytes, "{set_name}");
     }
 }

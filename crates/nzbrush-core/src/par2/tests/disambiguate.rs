@@ -190,61 +190,33 @@ fn disambiguate_par2_two_sets_same_filename_damaged_and_reverse_order() {
     let mut c2_dmg = c2.clone();
     c2_dmg[slice_size..2 * slice_size].fill(0xDD);
 
-    // Subcase A: Set 1 damaged, Set 2 intact, Set 2 runs BEFORE Set 1.
-    {
+    for (f1_bytes, f2_bytes, in_place, exp_v2_repair, exp_v1_repair) in [
+        // Subcase A: Set 1 damaged, Set 2 intact, Set 2 runs BEFORE Set 1.
+        (c1_dmg.as_slice(), Some(c2.as_slice()), true, false, true),
+        // Subcase B: Set 1 intact, Set 2 damaged, Set 2 runs BEFORE Set 1.
+        (c1.as_slice(), Some(c2_dmg.as_slice()), true, true, false),
+        // Subcase C: BOTH damaged, Set 2 runs BEFORE Set 1 (both `in_place` modes).
+        (c1_dmg.as_slice(), Some(c2_dmg.as_slice()), true, true, true),
+        (
+            c1_dmg.as_slice(),
+            Some(c2_dmg.as_slice()),
+            false,
+            true,
+            true,
+        ),
+        // Subcase D: Set 2's file completely missing while Set 1's `same.bin` is damaged.
+        (c1_dmg.as_slice(), None, true, true, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1_dmg).unwrap();
-        std::fs::write(dir.path().join("same.1.bin"), &c2).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
-        assert!(!v2.needs_repair);
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert!(v1.needs_repair);
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c2);
-    }
-
-    // Subcase B: Set 1 intact, Set 2 damaged, Set 2 runs BEFORE Set 1.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1).unwrap();
-        std::fs::write(dir.path().join("same.1.bin"), &c2_dmg).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
-        assert!(v2.needs_repair);
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert!(!v1.needs_repair);
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c2);
-    }
-
-    // Subcase C: BOTH damaged, Set 2 runs BEFORE Set 1, tested for both `in_place` modes.
-    for in_place in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1_dmg).unwrap();
-        std::fs::write(dir.path().join("same.1.bin"), &c2_dmg).unwrap();
+        std::fs::write(dir.path().join("same.bin"), f1_bytes).unwrap();
+        if let Some(b2) = f2_bytes {
+            std::fs::write(dir.path().join("same.1.bin"), b2).unwrap();
+        }
 
         let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, in_place);
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c2);
-    }
-
-    // Subcase D: Set 2's file completely missing while Set 1's `same.bin` is damaged,
-    // Set 2 runs BEFORE Set 1 -> Set 2 must reconstruct into `same.1.bin` without clobbering
-    // Set 1's damaged `same.bin`.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1_dmg).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
+        assert_eq!(v2.needs_repair, exp_v2_repair);
+        assert_eq!(v1.needs_repair, exp_v1_repair);
         assert_eq!(v2.files[0].filename, "same.1.bin");
         assert_eq!(v1.files[0].filename, "same.bin");
         assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
@@ -257,94 +229,111 @@ fn disambiguate_par2_two_sets_same_filename_obfuscated_sources() {
     let slice_size = 4096usize;
     let c1 = make_deterministic_bytes(0x1357_2468_AAAA_0001, 4 * slice_size);
     let c2 = make_deterministic_bytes(0x2468_1357_BBBB_0002, 4 * slice_size);
+    let mut c1_dmg = c1.clone();
+    c1_dmg[0..slice_size].fill(0x5A);
+    let mut c2_dmg = c2.clone();
+    c2_dmg[2 * slice_size..3 * slice_size].fill(0xA5);
+    let mut c1_zero = make_deterministic_bytes(0x3141_5926_5358_9793, 4 * slice_size);
+    let mut c2_zero = make_deterministic_bytes(0x2718_2818_2845_9045, 4 * slice_size);
+    c1_zero[3 * slice_size..4 * slice_size].fill(0);
+    c2_zero[3 * slice_size..4 * slice_size].fill(0);
 
-    // Subcase A: Two intact obfuscated files (`k1a2s3d4` and `k5f6g7h8`), no `same.bin` on disk.
-    {
+    for (
+        src1,
+        src2,
+        seed1_name,
+        seed1_bytes,
+        seed2_name,
+        seed2_bytes,
+        set2_first,
+        exp_a_name,
+        exp_b_name,
+        exp_same,
+        exp_same1,
+    ) in [
+        // Subcase A: Two intact obfuscated files, Set 1 runs before Set 2.
+        (
+            c1.as_slice(),
+            c2.as_slice(),
+            "k1a2s3d4",
+            c1.as_slice(),
+            "k5f6g7h8",
+            c2.as_slice(),
+            false,
+            "same.bin",
+            "same.1.bin",
+            c1.as_slice(),
+            c2.as_slice(),
+        ),
+        // Subcase B: Two damaged obfuscated files, Set 2 runs BEFORE Set 1.
+        (
+            c1.as_slice(),
+            c2.as_slice(),
+            "one.bin",
+            c1_dmg.as_slice(),
+            "two.bin",
+            c2_dmg.as_slice(),
+            true,
+            "same.bin",
+            "same.1.bin",
+            c2.as_slice(),
+            c1.as_slice(),
+        ),
+        // Subcase C: `same.bin` (`c1`) on disk alongside obfuscated `k5f6g7h8` (`c2`), Set 2 first.
+        (
+            c1.as_slice(),
+            c2.as_slice(),
+            "same.bin",
+            c1.as_slice(),
+            "k5f6g7h8",
+            c2.as_slice(),
+            true,
+            "same.1.bin",
+            "same.bin",
+            c1.as_slice(),
+            c2.as_slice(),
+        ),
+        // Subcase D: Shared all-zero slice 3 across `same.bin` (`c1_zero`) and `k5f6g7h8` (`c2_zero`).
+        (
+            c1_zero.as_slice(),
+            c2_zero.as_slice(),
+            "same.bin",
+            c1_zero.as_slice(),
+            "k5f6g7h8",
+            c2_zero.as_slice(),
+            true,
+            "same.1.bin",
+            "same.bin",
+            c1_zero.as_slice(),
+            c2_zero.as_slice(),
+        ),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        let obf1 = dir.path().join("k1a2s3d4");
-        let obf2 = dir.path().join("k5f6g7h8");
-        std::fs::write(&obf1, &c1).unwrap();
-        std::fs::write(&obf2, &c2).unwrap();
+        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), src1, src2, slice_size);
+        let p1 = dir.path().join(seed1_name);
+        let p2 = dir.path().join(seed2_name);
+        std::fs::write(&p1, seed1_bytes).unwrap();
+        std::fs::write(&p2, seed2_bytes).unwrap();
 
-        let (v1, v2) = run_two_set_verify_disambiguate_repair(dir.path(), set1, set2, true);
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c2);
-        assert!(!obf1.exists());
-        assert!(!obf2.exists());
-    }
-
-    // Subcase B: Two damaged obfuscated files, Set 2 runs BEFORE Set 1.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        let mut c1_dmg = c1.clone();
-        c1_dmg[0..slice_size].fill(0x5A);
-        let mut c2_dmg = c2.clone();
-        c2_dmg[2 * slice_size..3 * slice_size].fill(0xA5);
-        let obf1 = dir.path().join("one.bin");
-        let obf2 = dir.path().join("two.bin");
-        std::fs::write(&obf1, &c1_dmg).unwrap();
-        std::fs::write(&obf2, &c2_dmg).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
-        assert_eq!(v2.files[0].filename, "same.bin");
-        assert_eq!(v1.files[0].filename, "same.1.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c2);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c1);
-        assert!(!obf1.exists());
-        assert!(!obf2.exists());
-    }
-
-    // Subcase C: `same.bin` (`c1`) already on disk alongside obfuscated `k5f6g7h8` (`c2`),
-    // Set 2 runs BEFORE Set 1 -> Set 2 must not overwrite `same.bin` and must cleanly rename
-    // `k5f6g7h8` to `same.1.bin`.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) = build_two_colliding_par2_sets(dir.path(), &c1, &c2, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1).unwrap();
-        let obf2 = dir.path().join("k5f6g7h8");
-        std::fs::write(&obf2, &c2).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1);
-        assert_eq!(std::fs::read(dir.path().join("same.1.bin")).unwrap(), c2);
-        assert!(
-            !obf2.exists(),
-            "obfuscated source should be renamed cleanly"
+        let (va, vb) = if set2_first {
+            run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true)
+        } else {
+            run_two_set_verify_disambiguate_repair(dir.path(), set1, set2, true)
+        };
+        assert_eq!(va.files[0].filename, exp_a_name);
+        assert_eq!(vb.files[0].filename, exp_b_name);
+        assert_eq!(
+            std::fs::read(dir.path().join("same.bin")).unwrap(),
+            exp_same
         );
-    }
-
-    // Subcase D: `c1` and `c2` share an identical all-zero slice (slice 3) while `same.bin` (`c1`)
-    // and obfuscated `k5f6g7h8` (`c2`) sit on disk and Set 2 runs BEFORE Set 1. Phase 1 for Set 2
-    // sees 1 incidental zero-slice hit on `same.bin`, which must NOT fool Set 2 into claiming or
-    // overwriting `same.bin` and must re-anchor slice 3 cleanly without ENOENT.
-    {
-        let mut c1_zero = make_deterministic_bytes(0x3141_5926_5358_9793, 4 * slice_size);
-        let mut c2_zero = make_deterministic_bytes(0x2718_2818_2845_9045, 4 * slice_size);
-        c1_zero[3 * slice_size..4 * slice_size].fill(0);
-        c2_zero[3 * slice_size..4 * slice_size].fill(0);
-
-        let dir = tempfile::tempdir().unwrap();
-        let (set1, set2) =
-            build_two_colliding_par2_sets(dir.path(), &c1_zero, &c2_zero, slice_size);
-        std::fs::write(dir.path().join("same.bin"), &c1_zero).unwrap();
-        let obf2 = dir.path().join("k5f6g7h8");
-        std::fs::write(&obf2, &c2_zero).unwrap();
-
-        let (v2, v1) = run_two_set_verify_disambiguate_repair(dir.path(), set2, set1, true);
-        assert_eq!(v2.files[0].filename, "same.1.bin");
-        assert_eq!(v1.files[0].filename, "same.bin");
-        assert_eq!(std::fs::read(dir.path().join("same.bin")).unwrap(), c1_zero);
         assert_eq!(
             std::fs::read(dir.path().join("same.1.bin")).unwrap(),
-            c2_zero
+            exp_same1
         );
-        assert!(!obf2.exists());
+        if seed1_name != "same.bin" {
+            assert!(!p1.exists());
+        }
+        assert!(!p2.exists());
     }
 
     // Subcase E: Case-insensitive collision across two sets (`same.bin` vs `SAME.BIN`) when

@@ -423,49 +423,24 @@ fn test_par2_safe_target_paths_and_non_fatal_unsafe_filenames() {
     let work_dir = parent_dir.path().join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
 
-    // Valid filenames including consecutive dots and nested relative subdirs (`/` and `\`)
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "Show..S01E01.bin").unwrap(),
-        work_dir.join("Show..S01E01.bin")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "Name...mkv").unwrap(),
-        work_dir.join("Name...mkv")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "sub/C.bin").unwrap(),
-        work_dir.join("sub").join("C.bin")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "sub\\C.bin").unwrap(),
-        work_dir.join("sub").join("C.bin")
-    );
-
-    // Traversal/absolute paths are sanitized strictly inside `work_dir` (matching par2cmdline)
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "../escape.bin").unwrap(),
-        work_dir.join("%2E%2E").join("escape.bin")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "/etc/passwd").unwrap(),
-        work_dir.join("etc").join("passwd")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "a\\..\\b.bin").unwrap(),
-        work_dir.join("a").join("%2E%2E").join("b.bin")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "C:\\dir\\file.bin").unwrap(),
-        work_dir.join("C%3A").join("dir").join("file.bin")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "..").unwrap(),
-        work_dir.join("%2E%2E")
-    );
-    assert_eq!(
-        safe_par2_target_path(&work_dir, "/").unwrap(),
-        work_dir.join("%2F")
-    );
+    for (raw, rel_parts) in [
+        ("Show..S01E01.bin", &["Show..S01E01.bin"][..]),
+        ("Name...mkv", &["Name...mkv"][..]),
+        ("sub/C.bin", &["sub", "C.bin"][..]),
+        ("sub\\C.bin", &["sub", "C.bin"][..]),
+        ("../escape.bin", &["%2E%2E", "escape.bin"][..]),
+        ("/etc/passwd", &["etc", "passwd"][..]),
+        ("a\\..\\b.bin", &["a", "%2E%2E", "b.bin"][..]),
+        ("C:\\dir\\file.bin", &["C%3A", "dir", "file.bin"][..]),
+        ("..", &["%2E%2E"][..]),
+        ("/", &["%2F"][..]),
+    ] {
+        let mut expected = work_dir.clone();
+        for p in rel_parts {
+            expected.push(p);
+        }
+        assert_eq!(safe_par2_target_path(&work_dir, raw).unwrap(), expected);
+    }
 
     // Truly unrepresentable filenames are still rejected cleanly
     let bad_names = ["bad\0name", ".", ""];

@@ -587,26 +587,24 @@ fn redact_p3_3_and_p3_4_refined_keys_cli_escaped_json_and_false_positive_exempti
     );
 
     // Unquoted colon diagnostic prose is preserved, while unquoted secrets and quoted strings are redacted.
-    assert_eq!(
-        redact_log_message("password: invalid UTF-8 sequence"),
-        "password: invalid UTF-8 sequence"
-    );
-    assert_eq!(
-        redact_log_message("token: expired at 2026-12-09"),
-        "token: expired at 2026-12-09"
-    );
-    assert_eq!(
-        redact_log_message("password: MySecret99"),
-        "password: **********"
-    );
-    assert_eq!(
-        redact_log_message(r#"password: "invalid""#),
-        r#"password: "**********""#
-    );
-    assert_eq!(
-        redact_log_message("password: invalid for apikey=InlineSecret77"),
-        "password: invalid for apikey=**********"
-    );
+    for (raw, expected) in [
+        (
+            "password: invalid UTF-8 sequence",
+            "password: invalid UTF-8 sequence",
+        ),
+        (
+            "token: expired at 2026-12-09",
+            "token: expired at 2026-12-09",
+        ),
+        ("password: MySecret99", "password: **********"),
+        (r#"password: "invalid""#, r#"password: "**********""#),
+        (
+            "password: invalid for apikey=InlineSecret77",
+            "password: invalid for apikey=**********",
+        ),
+    ] {
+        assert_eq!(redact_log_message(raw), expected, "raw={raw}");
+    }
 
     // Additional auth schemes, headers, secret keys, CLI flags, and Rust Debug escaped JSON.
     let extended = concat!(
@@ -686,42 +684,28 @@ fn redact_p3_3_and_p3_4_refined_keys_cli_escaped_json_and_false_positive_exempti
 
 #[test]
 fn redact_braced_passwords_preserves_category_prefixes_and_redacts_passwords() {
-    assert_eq!(
-        redact_braced_passwords("{{movies}}Release.2026.nzb"),
-        "{{movies}}Release.2026.nzb"
-    );
-    assert_eq!(
-        redact_braced_passwords("{{movies}}Release{{TopSecret42}}.nzb"),
-        "{{movies}}Release{{**********}}.nzb"
-    );
-    assert_eq!(
-        redact_braced_passwords("{{tv}}Show{{RealPass}}.nzb"),
-        "{{tv}}Show{{**********}}.nzb"
-    );
-    assert_eq!(
-        redact_braced_passwords("{{OnlyPw}}.nzb"),
-        "{{**********}}.nzb"
-    );
-    assert_eq!(redact_braced_passwords("{{OnlyPass}}"), "{{**********}}");
-    assert_eq!(
-        redact_braced_passwords("Movie{{pw}}.nzb"),
-        "Movie{{**********}}.nzb"
-    );
-    assert_eq!(
-        redact_braced_passwords("file=/watch/{{movies}}Release{{pw}}.nzb"),
-        "file=/watch/{{movies}}Release{{**********}}.nzb"
-    );
-    // Invalid category contents (whitespace or >32 chars) must still be redacted.
-    assert_eq!(
-        redact_braced_passwords("{{has space}}Release.nzb"),
-        "{{**********}}Release.nzb"
-    );
-    assert_eq!(
-        redact_braced_passwords(
-            "{{this_category_name_is_way_longer_than_32_characters}}Release.nzb"
+    for (raw, expected) in [
+        ("{{movies}}Release.2026.nzb", "{{movies}}Release.2026.nzb"),
+        (
+            "{{movies}}Release{{TopSecret42}}.nzb",
+            "{{movies}}Release{{**********}}.nzb",
         ),
-        "{{**********}}Release.nzb"
-    );
+        ("{{tv}}Show{{RealPass}}.nzb", "{{tv}}Show{{**********}}.nzb"),
+        ("{{OnlyPw}}.nzb", "{{**********}}.nzb"),
+        ("{{OnlyPass}}", "{{**********}}"),
+        ("Movie{{pw}}.nzb", "Movie{{**********}}.nzb"),
+        (
+            "file=/watch/{{movies}}Release{{pw}}.nzb",
+            "file=/watch/{{movies}}Release{{**********}}.nzb",
+        ),
+        ("{{has space}}Release.nzb", "{{**********}}Release.nzb"),
+        (
+            "{{this_category_name_is_way_longer_than_32_characters}}Release.nzb",
+            "{{**********}}Release.nzb",
+        ),
+    ] {
+        assert_eq!(redact_braced_passwords(raw), expected, "raw={raw}");
+    }
 }
 
 #[test]
@@ -882,66 +866,55 @@ fn unwritable_log_dir_emits_one_time_warning_and_updates_output_mode_label() {
 fn redact_webhook_and_apprise_url_path_tokens() {
     use crate::config::redact_url_secrets;
 
-    // Telegram Bot API
-    let tg = "https://api.telegram.org/bot123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11/sendMessage";
-    assert_eq!(
-        redact_url_secrets(tg),
-        "https://api.telegram.org/bot**********/sendMessage"
-    );
-    assert_eq!(
-        redact_url_secrets("https://api.telegram.org/file/bot987654:SecretTok99/doc.bin"),
-        "https://api.telegram.org/file/bot**********/doc.bin"
-    );
-
-    // Discord webhooks (unversioned & versioned)
-    assert_eq!(
-        redact_url_secrets("https://discord.com/api/webhooks/123456789/SuperSecretDiscordTok"),
-        "https://discord.com/api/webhooks/123456789/**********"
-    );
-    assert_eq!(
-        redact_url_secrets(
-            "https://discord.com/api/v10/webhooks/123456789/SuperSecretDiscordTok/slack?wait=true"
+    for (raw, expected) in [
+        (
+            "https://api.telegram.org/bot123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11/sendMessage",
+            "https://api.telegram.org/bot**********/sendMessage",
         ),
-        "https://discord.com/api/v10/webhooks/123456789/**********/slack?wait=true"
-    );
-
-    // Slack webhooks
-    assert_eq!(
-        redact_url_secrets(
-            "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+        (
+            "https://api.telegram.org/file/bot987654:SecretTok99/doc.bin",
+            "https://api.telegram.org/file/bot**********/doc.bin",
         ),
-        "https://hooks.slack.com/services/T00000000/B00000000/**********"
-    );
+        (
+            "https://discord.com/api/webhooks/123456789/SuperSecretDiscordTok",
+            "https://discord.com/api/webhooks/123456789/**********",
+        ),
+        (
+            "https://discord.com/api/v10/webhooks/123456789/SuperSecretDiscordTok/slack?wait=true",
+            "https://discord.com/api/v10/webhooks/123456789/**********/slack?wait=true",
+        ),
+        (
+            "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+            "https://hooks.slack.com/services/T00000000/B00000000/**********",
+        ),
+        (
+            "tgram://123456:AppriseSecret000/98765",
+            "tgram://**********/98765",
+        ),
+        (
+            "discord://123456789/AppriseDiscordSecret",
+            "discord://123456789/**********",
+        ),
+        (
+            "slack://T00000000/B00000000/AppriseSlackSecret",
+            "slack://**********/**********/**********",
+        ),
+        (
+            "gotify://push.example.com:8443/GotifyAppSecret",
+            "gotify://push.example.com:8443/**********",
+        ),
+        (
+            "https://example.com/services/billing/books/list",
+            "https://example.com/services/billing/books/list",
+        ),
+        (
+            "https://example.com/bot/status",
+            "https://example.com/bot/status",
+        ),
+    ] {
+        assert_eq!(redact_url_secrets(raw), expected, "raw={raw}");
+    }
 
-    // Apprise schemes
-    assert_eq!(
-        redact_url_secrets("tgram://123456:AppriseSecret000/98765"),
-        "tgram://**********/98765"
-    );
-    assert_eq!(
-        redact_url_secrets("discord://123456789/AppriseDiscordSecret"),
-        "discord://123456789/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("slack://T00000000/B00000000/AppriseSlackSecret"),
-        "slack://**********/**********/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("gotify://push.example.com:8443/GotifyAppSecret"),
-        "gotify://push.example.com:8443/**********"
-    );
-
-    // Benign non-webhook URLs remain untouched
-    assert_eq!(
-        redact_url_secrets("https://example.com/services/billing/books/list"),
-        "https://example.com/services/billing/books/list"
-    );
-    assert_eq!(
-        redact_url_secrets("https://example.com/bot/status"),
-        "https://example.com/bot/status"
-    );
-
-    // Embedded webhook and Apprise URLs scrubbed by `redact_urls_in_text` and `redact_log_message`
     let log_line = "notify failed: https://api.telegram.org/bot123456:TgSecret77/sendMessage, \
                     https://discord.com/api/v10/webhooks/999/DiscSecret88, \
                     https://hooks.slack.com/services/T11111111/B22222222/SlackSecret99, \
@@ -972,19 +945,25 @@ fn redact_webhook_and_apprise_url_path_tokens() {
     assert_eq!(redact_log_message(log_line), scrubbed);
 }
 
-#[test]
-fn unwritable_log_dir_auto_recovers_after_retry_interval() {
+fn run_unwritable_log_dir_auto_recovery_case(
+    log_level: u8,
+    dir_name: &str,
+    entry_level: u8,
+    post_recovery_msg: &str,
+    check_throttle_probe: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let target_log_dir = dir.path().join("delayed_nas_logs");
-    // Occupy `log_dir` with a regular file so initial probe fails.
+    let target_log_dir = dir.path().join(dir_name);
     fs::write(&target_log_dir, b"blocking file").unwrap();
 
     let cfg = LoggingConfig {
+        log_level,
         log_to_file: true,
         ..LoggingConfig::default()
     };
     let runtime = LoggingRuntime::for_test(
         &LoggingConfig {
+            log_level,
             log_to_file: false,
             ..LoggingConfig::default()
         },
@@ -992,27 +971,32 @@ fn unwritable_log_dir_auto_recovers_after_retry_interval() {
     );
 
     runtime.apply_config(&cfg, target_log_dir.clone(), false);
+    assert_eq!(runtime.level(), log_level);
     assert!(!runtime.file_writable.load(Ordering::Relaxed));
+    assert!(runtime.warned_unwritable_dir.lock().is_some());
+    assert!(runtime.last_dir_probe.lock().is_some());
     assert!(
         runtime.output_mode_label().contains("(unavailable)"),
         "expected unavailable label: {}",
         runtime.output_mode_label()
     );
 
-    // Replace blocking file with a real writable directory.
     fs::remove_file(&target_log_dir).unwrap();
     fs::create_dir_all(&target_log_dir).unwrap();
 
-    // Within the 30s retry interval, recovery probe is throttled.
-    assert!(!runtime
-        .try_recover_file_sink_at(std::time::Instant::now() + std::time::Duration::from_secs(5),));
-    assert!(!runtime.file_writable.load(Ordering::Relaxed));
-    assert!(runtime.output_mode_label().contains("(unavailable)"));
+    if check_throttle_probe {
+        assert!(!runtime.try_recover_file_sink_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(5)
+        ));
+        assert!(!runtime.file_writable.load(Ordering::Relaxed));
+        assert!(runtime.output_mode_label().contains("(unavailable)"));
+    }
 
-    // Past the 30s retry interval, recovery succeeds deterministically without sleeping.
     assert!(runtime
-        .try_recover_file_sink_at(std::time::Instant::now() + std::time::Duration::from_secs(31),));
+        .try_recover_file_sink_at(std::time::Instant::now() + std::time::Duration::from_secs(31)));
     assert!(runtime.file_writable.load(Ordering::Relaxed));
+    assert!(runtime.warned_unwritable_dir.lock().is_none());
+    assert!(runtime.last_dir_probe.lock().is_none());
     assert!(
         runtime.output_mode_label().contains("rotating file")
             && !runtime.output_mode_label().contains("(unavailable)"),
@@ -1021,11 +1005,11 @@ fn unwritable_log_dir_auto_recovers_after_retry_interval() {
     );
 
     runtime.ingest_entry(test_entry(
-        1,
+        entry_level,
         "test",
         None,
         None,
-        "line-after-auto-recovery",
+        post_recovery_msg,
     ));
     runtime.flush();
 
@@ -1036,32 +1020,55 @@ fn unwritable_log_dir_auto_recovers_after_retry_interval() {
         log_file.display()
     );
     let content = fs::read_to_string(&log_file).unwrap();
-    assert!(
-        content.contains("File logging directory is writable again; resumed rotating file output"),
-        "expected recovery notice in file: {content}"
-    );
-    assert!(
-        content.contains("line-after-auto-recovery"),
-        "expected post-recovery line in file: {content}"
-    );
+    assert!(content.contains(post_recovery_msg), "{content}");
 
-    // Exactly one INFO recovery entry emitted into the in-memory ring.
-    let logging_entries = runtime.query_logs(&LogQuery {
-        max_level: 1,
-        limit: 20,
-        component: Some("logging".into()),
-        ..Default::default()
-    });
-    let recovery_count = logging_entries
-        .iter()
-        .filter(|e| {
-            e.level_name == "INFO"
-                && e.message.contains(
-                    "File logging directory is writable again; resumed rotating file output",
-                )
-        })
-        .count();
-    assert_eq!(recovery_count, 1, "logging entries: {logging_entries:?}");
+    let notice = "File logging directory is writable again; resumed rotating file output";
+    if log_level >= 1 {
+        assert!(
+            content.contains(notice),
+            "expected recovery notice in file: {content}"
+        );
+        let logging_entries = runtime.query_logs(&LogQuery {
+            max_level: 1,
+            limit: 20,
+            component: Some("logging".into()),
+            ..Default::default()
+        });
+        let recovery_count = logging_entries
+            .iter()
+            .filter(|e| e.level_name == "INFO" && e.message.contains(notice))
+            .count();
+        assert_eq!(recovery_count, 1, "logging entries: {logging_entries:?}");
+    } else {
+        assert!(
+            !content.contains("INFO") && !content.contains("resumed rotating file output"),
+            "unexpected INFO recovery entry in file at log_level=0: {content}"
+        );
+        let all_ring_entries = runtime.query_logs(&LogQuery {
+            max_level: 3,
+            limit: 50,
+            ..Default::default()
+        });
+        let info_entries: Vec<&RuntimeLogEntry> = all_ring_entries
+            .iter()
+            .filter(|e| e.level == 1 || e.level_name == "INFO")
+            .collect();
+        assert!(
+            info_entries.is_empty(),
+            "expected zero INFO entries in ring at log_level=0, got: {info_entries:?}"
+        );
+    }
+}
+
+#[test]
+fn unwritable_log_dir_auto_recovers_after_retry_interval() {
+    run_unwritable_log_dir_auto_recovery_case(
+        LoggingConfig::DEFAULT_LOG_LEVEL,
+        "delayed_nas_logs",
+        1,
+        "line-after-auto-recovery",
+        true,
+    );
 }
 
 #[test]
@@ -1151,73 +1158,69 @@ fn redact_p3_6_tightened_numeric_cli_pass_and_session_key() {
 fn redact_p3_2_slack_bark_and_telegram_urls() {
     use crate::config::redact_url_secrets;
 
-    // Slack Apprise URLs
-    assert_eq!(
-        redact_url_secrets("slack://xoxb-123-BOTTOKEN/@user"),
-        "slack://**********/@user"
-    );
     let slack_bot_with_user = redact_url_secrets("slack://bot@xoxb-123-BOTTOKEN/C01234");
     assert!(
         !slack_bot_with_user.contains("bot") && !slack_bot_with_user.contains("xoxb-123-BOTTOKEN"),
         "{slack_bot_with_user}"
     );
-    assert_eq!(slack_bot_with_user, "slack://**********@**********/C01234");
-    assert_eq!(
-        redact_url_secrets("slack://TokenA/TokenB/TokenC"),
-        "slack://**********/**********/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("slack://TokenA/TokenB/TokenC/#general"),
-        "slack://**********/**********/**********/#general"
-    );
-    assert_eq!(
-        redact_url_secrets("slack://TokenA/TokenB/TokenC/#general?token=QuerySecret&format=text"),
-        "slack://**********/**********/**********/#general?token=**********&format=text"
-    );
+    for (raw, expected) in [
+        (
+            "slack://xoxb-123-BOTTOKEN/@user",
+            "slack://**********/@user",
+        ),
+        (
+            "slack://bot@xoxb-123-BOTTOKEN/C01234",
+            "slack://**********@**********/C01234",
+        ),
+        (
+            "slack://TokenA/TokenB/TokenC",
+            "slack://**********/**********/**********",
+        ),
+        (
+            "slack://TokenA/TokenB/TokenC/#general",
+            "slack://**********/**********/**********/#general",
+        ),
+        (
+            "slack://TokenA/TokenB/TokenC/#general?token=QuerySecret&format=text",
+            "slack://**********/**********/**********/#general?token=**********&format=text",
+        ),
+        (
+            "https://hooks.slack.com/services/T000/B000/SECRET",
+            "https://hooks.slack.com/services/T000/B000/**********",
+        ),
+        (
+            "https://hooks.slack.com/services/xoxb-123-BOTTOKEN/",
+            "https://hooks.slack.com/services/**********/",
+        ),
+        (
+            "https://slack.com/services/xoxb-123/456-BOTTOKEN/",
+            "https://slack.com/services/**********/**********/",
+        ),
+        (
+            "https://hooks.slack.com/triggers/T000/123456/SECRET",
+            "https://hooks.slack.com/triggers/**********/**********/**********",
+        ),
+        (
+            "https://hooks.slack.com/workflows/T000/A000/123456/SECRET",
+            "https://hooks.slack.com/workflows/**********/**********/**********/**********",
+        ),
+        ("bark://host/KEY1/KEY2", "bark://host/**********/**********"),
+        (
+            "barks://api.day.app/KEY1/KEY2/KEY3?sound=bell",
+            "barks://api.day.app/**********/**********/**********?sound=bell",
+        ),
+        (
+            "tgram://123456789:AAH_SECRET/987654",
+            "tgram://**********/987654",
+        ),
+        (
+            "tgram://123456789:AAH_SECRET/987654?token=QSec&silent=yes",
+            "tgram://**********/987654?token=**********&silent=yes",
+        ),
+    ] {
+        assert_eq!(redact_url_secrets(raw), expected, "raw={raw}");
+    }
 
-    // Slack HTTPS webhooks
-    assert_eq!(
-        redact_url_secrets("https://hooks.slack.com/services/T000/B000/SECRET"),
-        "https://hooks.slack.com/services/T000/B000/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("https://hooks.slack.com/services/xoxb-123-BOTTOKEN/"),
-        "https://hooks.slack.com/services/**********/"
-    );
-    assert_eq!(
-        redact_url_secrets("https://slack.com/services/xoxb-123/456-BOTTOKEN/"),
-        "https://slack.com/services/**********/**********/"
-    );
-    assert_eq!(
-        redact_url_secrets("https://hooks.slack.com/triggers/T000/123456/SECRET"),
-        "https://hooks.slack.com/triggers/**********/**********/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("https://hooks.slack.com/workflows/T000/A000/123456/SECRET"),
-        "https://hooks.slack.com/workflows/**********/**********/**********/**********"
-    );
-
-    // Bark Apprise URLs (all device keys masked)
-    assert_eq!(
-        redact_url_secrets("bark://host/KEY1/KEY2"),
-        "bark://host/**********/**********"
-    );
-    assert_eq!(
-        redact_url_secrets("barks://api.day.app/KEY1/KEY2/KEY3?sound=bell"),
-        "barks://api.day.app/**********/**********/**********?sound=bell"
-    );
-
-    // Telegram Apprise URLs (with `:` token that fails url::Url::parse)
-    assert_eq!(
-        redact_url_secrets("tgram://123456789:AAH_SECRET/987654"),
-        "tgram://**********/987654"
-    );
-    assert_eq!(
-        redact_url_secrets("tgram://123456789:AAH_SECRET/987654?token=QSec&silent=yes"),
-        "tgram://**********/987654?token=**********&silent=yes"
-    );
-
-    // Embedded in free text (including non-ASCII delimiters)
     let embedded = concat!(
         "failed: “tgram://123456789:AAH_SECRET/987654”, ",
         "slack://xoxb-123-BOTTOKEN/@user, ",
@@ -1344,83 +1347,12 @@ fn redact_p2_1_malformed_and_encoded_telegram_urls() {
 
 #[test]
 fn unwritable_log_dir_auto_recovers_silently_at_log_level_zero() {
-    let dir = tempfile::tempdir().unwrap();
-    let target_log_dir = dir.path().join("delayed_nas_logs_lvl0");
-    fs::write(&target_log_dir, b"blocking file").unwrap();
-
-    let cfg = LoggingConfig {
-        log_level: 0,
-        log_to_file: true,
-        ..LoggingConfig::default()
-    };
-    let runtime = LoggingRuntime::for_test(
-        &LoggingConfig {
-            log_level: 0,
-            log_to_file: false,
-            ..LoggingConfig::default()
-        },
-        dir.path().to_path_buf(),
-    );
-
-    runtime.apply_config(&cfg, target_log_dir.clone(), false);
-    assert_eq!(runtime.level(), 0);
-    assert!(!runtime.file_writable.load(Ordering::Relaxed));
-    assert!(runtime.warned_unwritable_dir.lock().is_some());
-    assert!(runtime.last_dir_probe.lock().is_some());
-
-    // Replace blocking file with a writable directory and recover after retry interval.
-    fs::remove_file(&target_log_dir).unwrap();
-    fs::create_dir_all(&target_log_dir).unwrap();
-
-    assert!(runtime
-        .try_recover_file_sink_at(std::time::Instant::now() + std::time::Duration::from_secs(31),));
-    assert!(runtime.file_writable.load(Ordering::Relaxed));
-    assert!(runtime.warned_unwritable_dir.lock().is_none());
-    assert!(runtime.last_dir_probe.lock().is_none());
-    assert!(
-        runtime.output_mode_label().contains("rotating file")
-            && !runtime.output_mode_label().contains("(unavailable)"),
-        "expected recovered label: {}",
-        runtime.output_mode_label()
-    );
-
-    runtime.ingest_entry(test_entry(
+    run_unwritable_log_dir_auto_recovery_case(
         0,
-        "test",
-        None,
-        None,
+        "delayed_nas_logs_lvl0",
+        0,
         "warning-after-level0-recovery",
-    ));
-    runtime.flush();
-
-    let log_file = target_log_dir.join(LOG_FILE_NAME);
-    assert!(
-        log_file.is_file(),
-        "expected {} to exist",
-        log_file.display()
-    );
-    let content = fs::read_to_string(&log_file).unwrap();
-    assert!(
-        content.contains("warning-after-level0-recovery"),
-        "expected post-recovery warning in file: {content}"
-    );
-    assert!(
-        !content.contains("INFO") && !content.contains("resumed rotating file output"),
-        "unexpected INFO recovery entry in file at log_level=0: {content}"
-    );
-
-    let all_ring_entries = runtime.query_logs(&LogQuery {
-        max_level: 3,
-        limit: 50,
-        ..Default::default()
-    });
-    let info_entries: Vec<&RuntimeLogEntry> = all_ring_entries
-        .iter()
-        .filter(|e| e.level == 1 || e.level_name == "INFO")
-        .collect();
-    assert!(
-        info_entries.is_empty(),
-        "expected zero INFO entries in ring at log_level=0, got: {info_entries:?}"
+        false,
     );
 }
 

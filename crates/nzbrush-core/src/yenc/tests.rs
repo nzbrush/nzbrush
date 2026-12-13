@@ -488,64 +488,56 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
 fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     let payload = b"hello world payload";
     let pad = " ".repeat(MAX_YENC_CONTROL_LINE);
-    // Overlong `=yend ` with a bogus CRC pushed past 64 KiB must NEVER be silently accepted.
     let mut bad_yend =
         format!("=ybegin line=128 size={} name=test.bin\r\n", payload.len()).into_bytes();
     encode_yenc_body(payload, 128, &mut bad_yend);
     bad_yend.extend_from_slice(
         format!("=yend size={}{pad} crc32=ffffffff\r\n", payload.len()).as_bytes(),
     );
-    let err = decode_yenc(&bad_yend).unwrap_err();
-    assert!(
-        err.to_string().contains("exceeds maximum line length"),
-        "got {err}"
-    );
-    for (step, res) in
-        decode_stream_at_steps(&bad_yend, payload.len(), &[1, 1024, 16384, bad_yend.len()])
-    {
-        let err = res.unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds maximum line length"),
-            "overlong =yend must fail with line-length error for step={step}, got {err}"
-        );
-    }
 
-    // Overlong `=ybegin ` and `=ypart ` with valid body/CRC must fail specifically on line length.
     let valid4: Vec<u8> = b"abcd".iter().map(|b| b.wrapping_sub(42)).collect();
     let crc4 = crc32fast::hash(&valid4);
     let bad_ybegin = format!(
         "=ybegin line=128 size=4 name={pad}x.bin\r\nabcd\r\n=yend size=4 crc32={crc4:08x}\r\n"
-    );
-    let err = decode_yenc(bad_ybegin.as_bytes()).unwrap_err();
-    assert!(
-        err.to_string().contains("exceeds maximum line length"),
-        "got {err}"
-    );
-    for (step, res) in
-        decode_stream_at_steps(bad_ybegin.as_bytes(), 4, &[3, 4096, bad_ybegin.len()])
-    {
-        let err = res.unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds maximum line length"),
-            "overlong =ybegin must fail with line-length error for step={step}, got {err}"
-        );
-    }
-
+    )
+    .into_bytes();
     let bad_ypart = format!(
         "=ybegin part=1 total=2 line=128 size=8 name=p.bin\r\n=ypart begin=1{pad} end=4\r\nabcd\r\n=yend size=4 part=1 pcrc32={crc4:08x}\r\n"
-    );
-    let err = decode_yenc(bad_ypart.as_bytes()).unwrap_err();
-    assert!(
-        err.to_string().contains("exceeds maximum line length"),
-        "got {err}"
-    );
-    for (step, res) in decode_stream_at_steps(bad_ypart.as_bytes(), 4, &[5, 4096, bad_ypart.len()])
-    {
-        let err = res.unwrap_err();
+    )
+    .into_bytes();
+
+    for (label, raw, cap, steps) in [
+        (
+            "=yend",
+            bad_yend.as_slice(),
+            payload.len(),
+            &[1usize, 1024, 16384, bad_yend.len()][..],
+        ),
+        (
+            "=ybegin",
+            bad_ybegin.as_slice(),
+            4,
+            &[3usize, 4096, bad_ybegin.len()][..],
+        ),
+        (
+            "=ypart",
+            bad_ypart.as_slice(),
+            4,
+            &[5usize, 4096, bad_ypart.len()][..],
+        ),
+    ] {
+        let err = decode_yenc(raw).unwrap_err();
         assert!(
             err.to_string().contains("exceeds maximum line length"),
-            "overlong =ypart must fail with line-length error for step={step}, got {err}"
+            "overlong {label} got {err}"
         );
+        for (step, res) in decode_stream_at_steps(raw, cap, steps) {
+            let err = res.unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds maximum line length"),
+                "overlong {label} must fail with line-length error for step={step}, got {err}"
+            );
+        }
     }
 
     // A non-`=ybegin ` preamble line > 64 KiB must still be skipped cleanly on both paths.
