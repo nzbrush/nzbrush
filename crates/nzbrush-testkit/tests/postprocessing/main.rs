@@ -2,14 +2,14 @@
 mod common;
 mod archive_payloads;
 
-use crate::common::EngineTestHarness;
+use crate::common::{ApiTestServer, EngineTestHarness};
 use nzbrush_core::archive::create_rar4_volumes;
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::{
     CategoryConfig, Config, EncryptedArchivePolicy, PostProcessLevel, Priority, SortType,
     SortingRule, UnwantedExtAction,
 };
-use nzbrush_core::nzb::{parse_nzb, NzbMeta};
+use nzbrush_core::nzb::{parse_nzb, NzbDocument, NzbMeta, NzbSegment};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
 use nzbrush_engine::engine::AddJobOptions;
@@ -28,12 +28,83 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
+struct GatedPar2FetchFixture {
+    nzb_xml: String,
+    doc: NzbDocument,
+    missing_seg: NzbSegment,
+    state: Arc<MockNntpState>,
+    gate: Arc<Notify>,
+    vol_ids: Vec<String>,
+    vol_sizes: Vec<u64>,
+}
+
+fn build_gated_par2_fetch_fixture(
+    job_name: &str,
+    data_filename: &str,
+    par2_base: &str,
+    mul: usize,
+    add: usize,
+    vol_specs: &[(u32, u32)],
+) -> GatedPar2FetchFixture {
+    let src_dir = tempdir().unwrap();
+    let data: Vec<u8> = (0..3072).map(|i| ((i * mul + add) % 256) as u8).collect();
+    let src = src_dir.path().join(data_filename);
+    std::fs::write(&src, &data).unwrap();
+    let par2 = create_par2_set(
+        std::slice::from_ref(&src),
+        src_dir.path(),
+        par2_base,
+        512,
+        vol_specs,
+    )
+    .unwrap();
+    let (nzb_xml, articles) =
+        build_nzb_from_paths(job_name, std::iter::once(&src).chain(&par2), 512);
+    let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
+    let data_file = doc
+        .files
+        .iter()
+        .find(|f| f.filename == data_filename)
+        .unwrap();
+    let missing_seg = data_file.segments[1].clone();
+
+    let state = Arc::new(MockNntpState::default());
+    state.insert_articles(articles.clone());
+    state.articles.lock().remove(&missing_seg.message_id);
+
+    let gate = Arc::new(Notify::new());
+    let mut vol_ids = Vec::new();
+    let mut vol_sizes = Vec::new();
+    for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
+        for seg in &f.segments {
+            state.push_script(
+                &seg.message_id,
+                ScriptedResponse::BarrierThen {
+                    barrier: gate.clone(),
+                    inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
+                },
+            );
+            vol_ids.push(seg.message_id.clone());
+        }
+        vol_sizes.push(f.segments.iter().map(|s| s.bytes).sum::<u64>());
+    }
+
+    GatedPar2FetchFixture {
+        nzb_xml,
+        doc,
+        missing_seg,
+        state,
+        gate,
+        vol_ids,
+        vol_sizes,
+    }
+}
+
 #[tokio::test]
 async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unicode() {
     let dir = tempdir().unwrap();
     let src_dir = tempdir().unwrap();
 
-    // Two independent PAR2 sets, including a Unicode filename
     let data_a: Vec<u8> = (0..3072).map(|i| ((i * 13 + 7) % 256) as u8).collect();
     let data_b: Vec<u8> = (0..2048).map(|i| ((i * 29 + 3) % 256) as u8).collect();
     let data_c: Vec<u8> = (0..1536).map(|i| ((i * 41 + 11) % 256) as u8).collect();
@@ -80,7 +151,6 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
 
     let hist = h1.history(&id1);
     assert_eq!(hist.status, "Completed");
-    // Verify streaming verification reported reread=0B in stage log!
     let stage_text = serde_json::to_string(&hist.stage_log).unwrap();
     assert!(
         stage_text.contains("reread=0B"),
@@ -97,7 +167,7 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         sha256_hex(&data_b)
     );
 
-    // 2. Damaged slice run: drop 1 segment of set1_alpha.bin -> on-demand fetches vol00+02.par2 and repairs in-place!
+    // 2. Damaged slice run: drop 1 segment of set1_alpha.bin -> on-demand fetches vol00+02.par2 and repairs
     let alpha_mids = file_segment_message_ids(&nzb_xml, "set1_alpha.bin");
     let mut dmg_articles = articles.clone();
     dmg_articles.remove(&alpha_mids[1]);
@@ -125,28 +195,19 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         "PAR2 repair should succeed: {:?}",
         hist2.fail_message
     );
-    assert_eq!(
-        sha256_hex(
-            &std::fs::read(
-                dir.path()
-                    .join("repair/complete/par2-repaired/set1_alpha.bin")
-            )
-            .unwrap()
-        ),
-        sha256_hex(&data_a)
-    );
-    assert_eq!(
-        sha256_hex(
-            &std::fs::read(
-                dir.path()
-                    .join("repair/complete/par2-repaired/set2_gamma.bin")
-            )
-            .unwrap()
-        ),
-        sha256_hex(&data_c)
-    );
+    for (rel, expected) in [
+        ("set1_alpha.bin", &data_a),
+        ("set2_gamma.bin", &data_c),
+    ] {
+        assert_eq!(
+            sha256_hex(
+                &std::fs::read(dir.path().join("repair/complete/par2-repaired").join(rel)).unwrap()
+            ),
+            sha256_hex(expected)
+        );
+    }
 
-    // 3. Unrepairable damage (remove all 6 segments of set1_alpha.bin > 4 recovery slices available) -> Failed with clear reason
+    // 3. Unrepairable damage -> Failed with clear reason
     let mut unrep_articles = articles;
     for mid in &alpha_mids {
         unrep_articles.remove(mid);
@@ -174,7 +235,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
     let control_txt = b"keep this control file";
     let junk_nfo = b"delete this junk nfo";
 
-    // 1. Multi-volume RAR4 with Direct Unpack: block volume 3, observe `_UNPACK_` file written early, then release!
+    // 1. Multi-volume RAR4 with Direct Unpack: block volume 3, observe `_UNPACK_` written early
     {
         let work_tmp = tempdir().unwrap();
         let vols = create_rar4_volumes(
@@ -198,7 +259,6 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             4096,
         );
 
-        // Find msg_id for rel.part3.rar and gate it behind a barrier
         let part3_mid = file_segment_message_ids(&nzb_xml, "rel.part3.rar").remove(0);
 
         let barrier = Arc::new(Notify::new());
@@ -222,9 +282,8 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             .build()
             .await;
 
-        let nzo_id = h.add_nzb("du.nzb", &nzb_xml).await.nzo_ids[0].clone();
+        let nzo_id = h.add_nzb("du.nzb", &nzb_xml).await.nzo_ids.remove(0);
 
-        // Spawn observer watching for `_UNPACK_<nzo_id>/video.mkv` to appear BEFORE part3 is released!
         let unpack_probe = h
             .engine
             .config_snapshot()
@@ -256,17 +315,10 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let out_dir = dir.path().join("du_ok/complete/du-release");
         assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
         assert!(out_dir.join("keep.txt").exists(), "Control file retained");
-        assert!(
-            !out_dir.join("trash.nfo").exists(),
-            "Cleanup pattern removed .nfo"
-        );
-        assert!(
-            !out_dir.join("rel.part1.rar").exists(),
-            "Level 3 deleted source RARs"
-        );
+        assert!(!out_dir.join("trash.nfo").exists());
+        assert!(!out_dir.join("rel.part1.rar").exists());
 
-        let hist = h.history(&nzo_id);
-        let slog = serde_json::to_string(&hist.stage_log).unwrap();
+        let slog = serde_json::to_string(&h.history(&nzo_id).stage_log).unwrap();
         assert!(
             slog.contains("Direct Unpack completed"),
             "Stage log: {slog}"
@@ -274,7 +326,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         h.shutdown();
     }
 
-    // 2. Encrypted RAR: wrong password pauses job (pause_on_pwrar=Pause) -> manual retry with good password succeeds!
+    // 2. Encrypted RAR: wrong password pauses job -> manual retry with good password succeeds
     {
         let work_tmp = tempdir().unwrap();
         let vols = create_rar4_volumes(
@@ -298,7 +350,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let h = EngineTestHarness::builder()
             .base_dir(dir.path().join("enc_pw"))
             .articles(articles)
-            .pp(PostProcessLevel::Unpack) // Level 2 keeps archives!
+            .pp(PostProcessLevel::Unpack)
             .configure(|cfg| cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause)
             .build()
             .await;
@@ -306,7 +358,6 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         let (nzo_id, paused) = h.run_nzb("enc.nzb", &nzb_xml).await;
         assert_eq!(paused.status, JobStatus::Paused);
 
-        // Supply correct password via retry and complete; a queued job keeps its ID.
         let resumed = h
             .engine
             .retry_job(&nzo_id, None, Some("correct-horse".into()))
@@ -316,10 +367,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
 
         let out_dir = dir.path().join("enc_pw/complete/enc-release");
         assert_eq!(std::fs::read(out_dir.join("secret.bin")).unwrap(), payload);
-        assert!(
-            out_dir.join("enc.part1.rar").exists(),
-            "Level 2 (Unpack) must preserve source archive files"
-        );
+        assert!(out_dir.join("enc.part1.rar").exists());
         h.shutdown();
     }
 
@@ -351,7 +399,6 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         assert_eq!(std::fs::read(out_dir.join("inner.bin")).unwrap(), payload);
         assert_eq!(std::fs::read(out_dir.join("seven.bin")).unwrap(), payload);
 
-        // unwanted extension detected in final file -> Fail
         let (bad_xml, bad_arts) = build_nzb_simple("bad-ext", &[("malware.exe", b"MZtest")], 1024);
         let h2 = EngineTestHarness::builder()
             .base_dir(dir.path().join("unwanted"))
@@ -393,7 +440,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
             order: 2,
             pp: Some(PostProcessLevel::Unpack),
             script: Some("tv.sh".into()),
-            dir: "tv_out*".into(), // trailing * omits job subdir!
+            dir: "tv_out*".into(),
             priority: Some(Priority::Normal),
             groups: vec!["alt.binaries.tv*".into()],
         },
@@ -421,7 +468,6 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     );
     let nzb_doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
 
-    // API category ("movies") beats NZB category ("books")
     let c1 = resolve_category(
         &cfg,
         &CategoryInputs {
@@ -437,7 +483,6 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     assert_eq!(c1.pp_level, PostProcessLevel::Delete);
     assert_eq!(c1.priority, Priority::High);
 
-    // RSS accept rule ("tv") beats RSS feed default ("movies") beats NZB ("books")
     let c2 = resolve_category(
         &cfg,
         &CategoryInputs {
@@ -453,7 +498,6 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     assert_eq!(c2.category, "tv");
     assert!(c2.omit_job_subdir, "Trailing `*` must omit job subdir");
 
-    // Watch-dir subdir ("movies") beats `{{books}}` filename prefix beats NZB newsgroup ("tv")
     let c3 = resolve_category(
         &cfg,
         &CategoryInputs {
@@ -468,15 +512,10 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     );
     assert_eq!(c3.category, "movies");
 
-    // Queue control + Force bypasses global pause + Sorting with deobfuscation & MKV magic bytes!
-    let mkv_magic_payload = {
-        let mut v = vec![0x1A, 0x45, 0xDF, 0xA3];
-        v.extend_from_slice(&[0x42; 508]);
-        v
-    };
+    let mut mkv_magic_payload = vec![0x1A, 0x45, 0xDF, 0xA3];
+    mkv_magic_payload.extend_from_slice(&[0x42; 508]);
     let (sort_xml, sort_arts) = build_nzb_for_files(
         "My.Show.S02E05.Pilot",
-        // Obfuscated hex filename with NO extension -> must deobfuscate + recover `.mkv` + apply TV sort rule!
         &[("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", &mkv_magic_payload)],
         1024,
         NzbMeta::default(),
@@ -504,40 +543,30 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
         .await;
     h.engine.pause_global(Some("Test pause".into())).await;
 
-    let add_norm = h
-        .add_nzb_with_opts(
-            "norm.nzb",
-            &sort_xml,
-            AddJobOptions {
-                name: Some("My.Show.S02E05.Pilot".into()),
-                category: Some("tv".into()),
-                priority: Some(Priority::Normal),
-                ..Default::default()
-            },
-        )
-        .await;
-    let add_force = h
-        .add_nzb_with_opts(
-            "force.nzb",
-            &sort_xml,
-            AddJobOptions {
-                name: Some("My.Show.S02E05.Pilot".into()),
-                category: Some("tv".into()),
-                priority: Some(Priority::Force),
-                ..Default::default()
-            },
-        )
-        .await;
+    let mut ids = Vec::new();
+    for (fname, prio) in [("norm.nzb", Priority::Normal), ("force.nzb", Priority::Force)] {
+        let out = h
+            .add_nzb_with_opts(
+                fname,
+                &sort_xml,
+                AddJobOptions {
+                    name: Some("My.Show.S02E05.Pilot".into()),
+                    category: Some("tv".into()),
+                    priority: Some(prio),
+                    ..Default::default()
+                },
+            )
+            .await;
+        ids.push(out.nzo_ids[0].clone());
+    }
 
-    // Only Force job runs while globally paused!
     h.run_until_idle().await;
-    assert_eq!(h.history(&add_force.nzo_ids[0]).status, "Completed");
+    assert_eq!(h.history(&ids[1]).status, "Completed");
     assert!(
-        h.engine.get_job(&add_norm.nzo_ids[0]).unwrap().is_some(),
+        h.engine.get_job(&ids[0]).unwrap().is_some(),
         "Normal job must remain queued while globally paused"
     );
 
-    // Check TV sorted output directly under tv_out (because dir="tv_out*" omitted job subdir!)
     let sorted_path = dir
         .path()
         .join("complete/tv_out/My Show/Season 02/My Show - S02E05.mkv");
@@ -550,12 +579,10 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
 
     h.shutdown();
 }
-/// Legacy RAR sets past `.r99` sort alphabetically as `.r00..r99, .rar, .s00`; posters and
-/// indexers often emit NZBs in that order. Download must still feed Direct Unpack in volume
-/// order (`.rar` first, `.s00` after `.r99`), otherwise it aborts and falls back.
+
 #[tokio::test]
 async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
-    const VOLUME_COUNT: usize = 103; // .rar, .r00..r99, .s00, .s01
+    const VOLUME_COUNT: usize = 103;
     let dir = tempdir().unwrap();
     let payload: Vec<u8> = (0..VOLUME_COUNT * 16)
         .map(|i| ((i.wrapping_mul(131) + 17) ^ (i >> 5)) as u8)
@@ -585,14 +612,8 @@ async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
 
     let out_dir = dir.path().join("du_legacy/complete/du-legacy-rollover");
     assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
-    assert!(
-        !out_dir.join("rel.rar").exists(),
-        "Level 3 deleted source RARs"
-    );
-    assert!(
-        !out_dir.join("rel.s01").exists(),
-        "Level 3 deleted rolled-over RARs"
-    );
+    assert!(!out_dir.join("rel.rar").exists());
+    assert!(!out_dir.join("rel.s01").exists());
 
     let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed");
@@ -604,8 +625,6 @@ async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
     h.shutdown();
 }
 
-/// While a download is still transferring, the queue reports Direct Unpack progress as
-/// `current/total` volumes of the job's RAR set; it returns to `null` when the download ends.
 #[tokio::test]
 async fn direct_unpack_progress_is_reported_while_downloading() {
     let dir = tempdir().unwrap();
@@ -619,7 +638,6 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
     assert_eq!(vols.len(), 4);
     let (nzb_xml, articles) = build_nzb_from_paths("du-progress", &vols, 4096);
 
-    // Hold every article of the last volume until progress has been observed.
     let last_mids = file_segment_message_ids(&nzb_xml, "rel.part4.rar");
     assert!(!last_mids.is_empty(), "last volume in NZB");
     let st = Arc::new(MockNntpState::default());
@@ -647,8 +665,8 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
     let nzo_id = h
         .add_nzb("du-progress.nzb", &nzb_xml)
         .await
-        .nzo_ids[0]
-        .clone();
+        .nzo_ids
+        .remove(0);
     assert_eq!(h.engine.direct_unpack_progress(&nzo_id), None);
 
     let runner = {
@@ -663,11 +681,7 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        seen.as_deref(),
-        Some("03/04"),
-        "progress while part4 is held"
-    );
+    assert_eq!(seen.as_deref(), Some("03/04"));
     assert_eq!(h.job(&nzo_id).status, JobStatus::Downloading);
     for gate in &gates {
         gate.notify_one();
@@ -697,18 +711,16 @@ async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// `cancel_pp` on a running script kills it and ends the attempt as Failed with
-/// "Post-processing was aborted"; the published output stays and the row cannot be
-/// retried from the server (its working directory is gone).
 #[cfg(unix)]
 #[tokio::test]
 async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
+    use nzbrush_engine::engine::RetryOutcome;
+
     let dir = tempdir().unwrap();
     let payload: Vec<u8> = (0..6000usize).map(|i| (i * 7 % 251) as u8).collect();
     let (nzb_xml, articles) =
         build_nzb_simple("cancel-script", &[("data.bin", payload.as_slice())], 2048);
 
-    // An aborted attempt did not fail on its own: its failure URL is never fetched.
     let http_state = Arc::new(MockHttpState::default());
     let http_srv = MockHttpServer::start(http_state.clone()).await;
     http_state.set_sticky(
@@ -750,12 +762,9 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
             },
         )
         .await
-        .nzo_ids[0]
-        .clone();
-    assert!(
-        !engine.cancel_postproc(&nzo_id),
-        "a queued download is not PP"
-    );
+        .nzo_ids
+        .remove(0);
+    assert!(!engine.cancel_postproc(&nzo_id));
 
     let runner = {
         let engine = engine.clone();
@@ -763,20 +772,16 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     };
     let start = mark.with_extension("start");
     wait_for("script start", || start.exists()).await;
-    assert_eq!(
-        engine.get_job(&nzo_id).unwrap().unwrap().status,
-        JobStatus::RunningScript
-    );
+    assert_eq!(h.job(&nzo_id).status, JobStatus::RunningScript);
     let active = engine.active_postproc_history().unwrap();
     let row = active.iter().find(|r| r.record.nzo_id == nzo_id).unwrap();
     assert!(row.running);
     assert_eq!(row.record.status, "Running");
     assert_eq!(row.action_line, "Running script: slow.sh");
-    assert_eq!(row.record.completed, 0, "unfinished: no completion time");
+    assert_eq!(row.record.completed, 0);
     assert!(row.time_added > 0);
-    // Nothing left to pause: the job is not flagged.
     assert!(!engine.pause_job(&nzo_id).unwrap());
-    assert!(!engine.get_job(&nzo_id).unwrap().unwrap().paused);
+    assert!(!h.job(&nzo_id).paused);
     let t0 = std::time::Instant::now();
     assert!(engine.cancel_postproc(&nzo_id));
     tokio::time::timeout(Duration::from_secs(10), runner)
@@ -785,28 +790,24 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
         .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(10));
 
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Failed");
     assert_eq!(hist.fail_message, "Post-processing was aborted");
-    let out = base.join("complete/cancel-script/data.bin");
-    assert_eq!(std::fs::read(&out).unwrap(), payload, "published file kept");
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(base.join("complete/cancel-script/data.bin")).unwrap(),
+        payload
+    );
+    let job = h.job(&nzo_id);
     assert!(job.published);
     assert_eq!(job.status, JobStatus::Failed);
     assert!(!engine.history_retry_available(&nzo_id));
     let slog = serde_json::to_string(&hist.stage_log).unwrap();
     assert!(slog.contains("aborted by the user"), "Stage log: {slog}");
-    assert!(!engine.cancel_postproc(&nzo_id), "a final job is not PP");
-    assert!(!mark.with_extension("end").exists(), "script was killed");
-    assert!(
-        http_state.requests_log.lock().is_empty(),
-        "failure URL not fetched after an abort"
-    );
+    assert!(!engine.cancel_postproc(&nzo_id));
+    assert!(!mark.with_extension("end").exists());
+    assert!(http_state.requests_log.lock().is_empty());
     assert_eq!(engine.list_active_jobs().unwrap().len(), 0);
 
-    // A plain retry says why it is refused and changes nothing; a replacement NZB starts a
-    // new attempt and takes the published failure's job row with it.
-    use nzbrush_engine::engine::RetryOutcome;
     match engine.retry_job(&nzo_id, None, None).unwrap() {
         RetryOutcome::Refused(why) => assert!(why.contains("already published"), "{why}"),
         other => panic!("unexpected {other:?}"),
@@ -820,10 +821,7 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
         panic!("replacement refused: {outcome:?}");
     };
     assert_ne!(new_id, nzo_id);
-    assert!(
-        engine.get_job(&nzo_id).unwrap().is_none(),
-        "old job row removed"
-    );
+    assert!(engine.get_job(&nzo_id).unwrap().is_none());
     assert!(engine.get_history_item(&nzo_id).unwrap().is_none());
     let new_job = h.job(&new_id);
     assert_eq!(new_job.script, "slow.sh");
@@ -831,70 +829,42 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     h.shutdown();
 }
 
-/// `cancel_pp` before publishing (here while a PAR2 volume is being fetched) leaves the
-/// working directory in place, so the Failed row can still be retried.
 #[tokio::test]
 async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() {
     let dir = tempdir().unwrap();
-    let src_dir = tempdir().unwrap();
-    let data: Vec<u8> = (0..3072).map(|i| ((i * 13 + 7) % 256) as u8).collect();
-    let src = src_dir.path().join("alpha.bin");
-    std::fs::write(&src, &data).unwrap();
-    let par2 = create_par2_set(
-        std::slice::from_ref(&src),
-        src_dir.path(),
+    let fx = build_gated_par2_fetch_fixture(
+        "cancel-par2",
+        "alpha.bin",
         "alpha",
-        512,
+        13,
+        7,
         &[(0, 2), (2, 2)],
-    )
-    .unwrap();
-    let (nzb_xml, articles) =
-        build_nzb_from_paths("cancel-par2", std::iter::once(&src).chain(&par2), 512);
-    let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
-    let missing = file_segment_message_ids(&nzb_xml, "alpha.bin").remove(1);
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles.clone());
-    st.articles.lock().remove(&missing);
-    // Hold every recovery volume article.
-    let gate = Arc::new(Notify::new());
-    let mut vol_ids = Vec::new();
-    for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
-        for seg in &f.segments {
-            st.push_script(
-                &seg.message_id,
-                ScriptedResponse::BarrierThen {
-                    barrier: gate.clone(),
-                    inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
-                },
-            );
-            vol_ids.push(seg.message_id.clone());
-        }
-    }
+    );
 
     let base = dir.path().join("cancel_par2");
     let h = EngineTestHarness::builder()
         .base_dir(&base)
-        .with_state(st.clone())
+        .with_state(fx.state.clone())
         .pp(PostProcessLevel::Repair)
         .build()
         .await;
     let nzo_id = h
-        .add_nzb("cancel-par2.nzb", &nzb_xml)
+        .add_nzb("cancel-par2.nzb", &fx.nzb_xml)
         .await
-        .nzo_ids[0]
-        .clone();
+        .nzo_ids
+        .remove(0);
     let runner = {
         let engine = h.engine.clone();
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     wait_for("a recovery volume request", || {
-        vol_ids.iter().any(|id| st.requests_for(id) > 0)
+        fx.vol_ids.iter().any(|id| fx.state.requests_for(id) > 0)
     })
     .await;
     assert!(h.job(&nzo_id).status.is_postproc());
     assert!(h.engine.cancel_postproc(&nzo_id));
-    for _ in 0..vol_ids.len() * 2 {
-        gate.notify_one();
+    for _ in 0..fx.vol_ids.len() * 2 {
+        fx.gate.notify_one();
     }
     tokio::time::timeout(Duration::from_secs(20), runner)
         .await
@@ -906,63 +876,28 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
     assert_eq!(hist.fail_message, "Post-processing was aborted");
     let job = h.job(&nzo_id);
     assert!(!job.published);
-    assert!(
-        job.work_dir.exists(),
-        "unpublished attempt keeps its working directory"
-    );
+    assert!(job.work_dir.exists());
     assert!(!base.join("complete/cancel-par2").exists());
     assert!(h.engine.history_retry_available(&nzo_id));
     h.shutdown();
 }
 
-/// While post-processing fetches PAR2 recovery volumes the job is back in the Queue as
-/// `Fetching` under the same ID: its remaining work is the selected volume only, the missing
-/// data article shows in `mbmissing`, and History does not list the job twice. Both the
-/// ordinary and the sabconnect++ endpoint behind a URL base agree.
 #[tokio::test]
 async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     let dir = tempdir().unwrap();
-    let src_dir = tempdir().unwrap();
-    let data: Vec<u8> = (0..3072).map(|i| ((i * 17 + 3) % 256) as u8).collect();
-    let src = src_dir.path().join("beta.bin");
-    std::fs::write(&src, &data).unwrap();
-    let par2 = create_par2_set(
-        std::slice::from_ref(&src),
-        src_dir.path(),
+    let fx = build_gated_par2_fetch_fixture(
+        "fetch-proj",
+        "beta.bin",
         "beta",
-        512,
+        17,
+        3,
         &[(0, 2), (2, 4)],
-    )
-    .unwrap();
-    let (nzb_xml, articles) =
-        build_nzb_from_paths("fetch-proj", std::iter::once(&src).chain(&par2), 512);
-    let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
-    let beta = doc.files.iter().find(|f| f.filename == "beta.bin").unwrap();
-    let missing = beta.segments[1].clone();
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles.clone());
-    st.articles.lock().remove(&missing.message_id);
-    let gate = Arc::new(Notify::new());
-    let mut vol_ids = Vec::new();
-    let mut vol_sizes = Vec::new();
-    for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
-        for seg in &f.segments {
-            st.push_script(
-                &seg.message_id,
-                ScriptedResponse::BarrierThen {
-                    barrier: gate.clone(),
-                    inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
-                },
-            );
-            vol_ids.push(seg.message_id.clone());
-        }
-        vol_sizes.push(f.segments.iter().map(|s| s.bytes).sum::<u64>());
-    }
+    );
 
     let base = dir.path().join("fetch_proj");
     let h = EngineTestHarness::builder()
         .base_dir(&base)
-        .with_state(st.clone())
+        .with_state(fx.state.clone())
         .pp(PostProcessLevel::Repair)
         .configure(|cfg| {
             cfg.api_key = "fetch_key".into();
@@ -971,15 +906,12 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         .build()
         .await;
     let engine = &h.engine;
-    let (addr, http) = nzbrush_api::spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let api = format!("http://{addr}/nzb/api");
-    let extension = format!("http://{addr}/nzb/sabconnect/api");
-    let client = reqwest::Client::new();
-    let get = |base: &str, mode: &'static str| {
-        let client = client.clone();
-        let url = format!("{base}?mode={mode}&output=json&apikey=fetch_key");
+    let api_srv = ApiTestServer::spawn_at_path(engine.clone(), "/nzb/api", "fetch_key").await;
+    let ext_base = format!("http://{}/nzb/sabconnect/api", api_srv.addr);
+
+    let get_mode = |endpoint: &str, mode: &'static str| {
+        let client = api_srv.client.clone();
+        let url = format!("{endpoint}?mode={mode}&output=json&apikey=fetch_key");
         async move {
             client
                 .get(url)
@@ -992,27 +924,28 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         }
     };
     let nzo_id = h
-        .add_nzb("fetch-proj.nzb", &nzb_xml)
+        .add_nzb("fetch-proj.nzb", &fx.nzb_xml)
         .await
-        .nzo_ids[0]
-        .clone();
+        .nzo_ids
+        .remove(0);
     let runner = {
         let engine = engine.clone();
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     wait_for("a recovery volume request", || {
-        vol_ids.iter().any(|id| st.requests_for(id) > 0)
+        fx.vol_ids.iter().any(|id| fx.state.requests_for(id) > 0)
     })
     .await;
 
-    let manifest: u64 = doc
+    let manifest: u64 = fx
+        .doc
         .files
         .iter()
         .flat_map(|f| &f.segments)
         .map(|s| s.bytes)
         .sum();
-    for base in [&api, &extension] {
-        let q = get(base, "queue").await;
+    for endpoint in [&api_srv.base_url, &ext_base] {
+        let q = get_mode(endpoint, "queue").await;
         let slots = q["queue"]["slots"].as_array().unwrap();
         assert_eq!(slots.len(), 1, "{q}");
         let slot = &slots[0];
@@ -1022,47 +955,40 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         let total = slot["bytes_total"].as_u64().unwrap();
         let left = slot["bytes_left"].as_u64().unwrap();
         assert!(
-            vol_sizes.contains(&left),
-            "remaining work is one selected volume: {left} of {vol_sizes:?}"
+            fx.vol_sizes.contains(&left),
+            "remaining work is one selected volume: {left} of {:?}",
+            fx.vol_sizes
         );
-        assert!(
-            left < *vol_sizes.iter().max().unwrap(),
-            "smallest volume first"
-        );
-        assert_eq!(total, manifest, "mb keeps the whole manifest");
+        assert!(left < *fx.vol_sizes.iter().max().unwrap());
+        assert_eq!(total, manifest);
         assert_eq!(
             slot["mbmissing"],
-            format!("{:.2}", missing.bytes as f64 / 1_048_576.0)
+            format!("{:.2}", fx.missing_seg.bytes as f64 / 1_048_576.0)
         );
-        let h = get(base, "history").await;
+        let hist = get_mode(endpoint, "history").await;
         assert!(
-            h["history"]["slots"]
+            hist["history"]["slots"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .all(|s| s["nzo_id"] != nzo_id.as_str()),
-            "{h}"
+            "{hist}"
         );
-        assert_eq!(h["history"]["ppslots"], 0);
+        assert_eq!(hist["history"]["ppslots"], 0);
     }
-    // The Fetching row belongs to the PP worker: a Queue delete is refused and keeps files.
-    let work_dir = engine.get_job(&nzo_id).unwrap().unwrap().work_dir;
-    let del: serde_json::Value = client
-        .get(format!(
-            "{api}?mode=queue&name=delete&value={nzo_id}&del_files=1&output=json&apikey=fetch_key"
+
+    let work_dir = h.job(&nzo_id).work_dir;
+    let del = api_srv
+        .get_json(&format!(
+            "mode=queue&name=delete&value={nzo_id}&del_files=1&output=json"
         ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(del["status"], false, "{del}");
-    assert!(work_dir.exists(), "working directory kept");
+    assert!(work_dir.exists());
     assert!(engine.get_job(&nzo_id).unwrap().is_some());
 
-    for _ in 0..vol_ids.len() * 2 {
-        gate.notify_one();
+    for _ in 0..fx.vol_ids.len() * 2 {
+        fx.gate.notify_one();
     }
     tokio::time::timeout(Duration::from_secs(20), runner)
         .await
@@ -1071,14 +997,12 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     assert!(engine.par2_fetch_progress().is_empty());
     let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed", "{}", hist.fail_message);
-    let q = get(&api, "queue").await;
+    let q = get_mode(&api_srv.base_url, "queue").await;
     assert_eq!(q["queue"]["noofslots"], 0, "{q}");
-    http.abort();
+    api_srv.shutdown();
     h.shutdown();
 }
 
-/// With `script_can_fail` off a failing script does not decide the result: the job
-/// completes and the script log keeps the exit code.
 #[cfg(unix)]
 #[tokio::test]
 async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() {
@@ -1122,16 +1046,11 @@ async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() 
     h.shutdown();
 }
 
-/// End-to-end reproduction of missing `.nfo` omitted from NZB while protected by PAR2, AND
-/// end-to-end reproduction of partial `.vol` recovery volumes (segment 1 present, remaining
-/// segments 430) reporting partial volumes vs usable recovery blocks accurately.
 #[tokio::test]
 async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e() {
     let dir = tempdir().unwrap();
 
-    // Case 1: Archive intact, 479-byte .nfo protected by PAR2 but omitted from NZB, and recovery
-    // volume segments 2..N return 430. Default `quick_check_ext_ignore` skips the missing .nfo
-    // with ZERO recovery volume fetches and extracts the archive cleanly.
+    // Case 1: Archive intact, 479-byte .nfo protected by PAR2 but omitted from NZB
     {
         let src_dir = dir.path().join("src_missing_nfo");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -1146,7 +1065,6 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
             create_par2_set(&[zip_src.clone(), nfo_src], &src_dir, "release", 1024, &[(0, 1)])
                 .unwrap();
 
-        // Build NZB with release.zip + .par2 index + .vol00+01.par2 (NO release.nfo!).
         let (nzb_xml, articles) = build_nzb_from_paths(
             "missing-nfo-e2e",
             std::iter::once(&zip_src).chain(&par2_paths),
@@ -1176,11 +1094,7 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         let hist = h.history(&nzo_id);
         assert_eq!(hist.status, "Completed", "history: {hist:?}");
         for mid in &vol_seg_ids {
-            assert_eq!(
-                st.requests_for(mid),
-                0,
-                "recovery segment {mid} must not be requested when only ignored .nfo is missing"
-            );
+            assert_eq!(st.requests_for(mid), 0);
         }
         let published_video = published_file_path(&hist.storage, "movie.mp4");
         assert_eq!(std::fs::read(&published_video).unwrap(), video_bytes);
@@ -1192,9 +1106,7 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         h.shutdown();
     }
 
-    // Case 2: Real data file is damaged, and 2 multi-segment `.vol` recovery volumes have only
-    // segment 1 available while segments 2..N return 430. `EnginePar2Fetcher` must distinguish
-    // partial volumes on disk from complete volumes and report 0 usable recovery blocks added.
+    // Case 2: Real data file is damaged, and 2 multi-segment `.vol` recovery volumes have only seg 0
     {
         let src_dir = dir.path().join("src_partial_vol");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -1202,7 +1114,6 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         let data_src = src_dir.join("archive.bin");
         std::fs::write(&data_src, &data).unwrap();
 
-        // Slice size 2048 -> each recovery packet is >2048B, split across >=5 segments at 512B/seg.
         let par2_paths = create_par2_set(
             std::slice::from_ref(&data_src),
             &src_dir,
@@ -1221,19 +1132,13 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         let st = Arc::new(MockNntpState::default());
         st.insert_articles(articles);
 
-        // Remove 1 segment from archive.bin (requires 1 PAR2 recovery block).
         let data_mids = file_segment_message_ids(&nzb_xml, "archive.bin");
         st.articles.lock().remove(&data_mids[2]);
 
-        // Keep ONLY segment 0 of each `.vol` recovery volume; remove segments 1..N (430).
         let mut vol_count = 0usize;
         for f in doc.files.iter().filter(|f| f.filename.contains(".vol")) {
             vol_count += 1;
-            assert!(
-                f.segments.len() >= 3,
-                "expected multi-segment recovery volume, got {} segs",
-                f.segments.len()
-            );
+            assert!(f.segments.len() >= 3);
             for seg in f.segments.iter().skip(1) {
                 st.articles.lock().remove(&seg.message_id);
             }
@@ -1250,12 +1155,9 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
 
         let hist = h.history(&nzo_id);
         assert_eq!(hist.status, "Failed", "history: {hist:?}");
-        assert!(
-            hist.fail_message
-                .contains("need 1 blocks, only 0 available"),
-            "fail_message: {}",
-            hist.fail_message
-        );
+        assert!(hist
+            .fail_message
+            .contains("need 1 blocks, only 0 available"));
         let slog = serde_json::to_string(&hist.stage_log).unwrap();
         assert!(
             slog.contains(

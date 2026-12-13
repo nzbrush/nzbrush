@@ -1,8 +1,7 @@
 mod common;
 
-use common::{await_engine_history, EngineTestHarness};
+use common::{await_engine_history, ApiTestServer, EngineTestHarness};
 use jiff::Timestamp;
-use nzbrush_api::spawn_http_server;
 use nzbrush_core::archive::{extract_archive_set, ExtractOutcome, PasswordCandidate};
 use nzbrush_core::config::{Config, PostProcessLevel, Priority, ProxyConfig};
 use nzbrush_core::migrate::import_legacy_queue_json_detailed;
@@ -23,55 +22,216 @@ use nzbrush_testkit::fixtures::{
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
-/// Legacy queue migration discovers nested `<job>/__ADMIN__/*.nzb.gz`, imports all files,
-/// skips slots missing an NZB (never creating hollow 0-file jobs), and engine fails any 0-file job.
+fn pw_candidate(pw: &str) -> [PasswordCandidate; 1] {
+    [PasswordCandidate {
+        value: pw.to_string(),
+        source: "test".into(),
+    }]
+}
+
+fn assert_encrypted_archive_wrong_and_right_pw(
+    archive_path: &PathBuf,
+    tmp_dir: &Path,
+    tag: &str,
+    wrong_pw: &str,
+    right_pw: &str,
+    expected_files: &[(&str, &[u8])],
+) {
+    let bad_out = tmp_dir.join(format!("bad_{tag}"));
+    let bad_res = extract_archive_set(
+        archive_path,
+        std::slice::from_ref(archive_path),
+        &bad_out,
+        false,
+        &pw_candidate(wrong_pw),
+    )
+    .unwrap();
+    assert!(
+        matches!(bad_res, ExtractOutcome::WrongPassword { encrypted: true }),
+        "expected WrongPassword for {tag}, got {bad_res:?}"
+    );
+
+    let ok_out = tmp_dir.join(format!("ok_{tag}"));
+    match extract_archive_set(
+        archive_path,
+        std::slice::from_ref(archive_path),
+        &ok_out,
+        false,
+        &pw_candidate(right_pw),
+    )
+    .unwrap()
+    {
+        ExtractOutcome::Success(rep) => {
+            assert!(rep.encrypted);
+            for &(fname, expected) in expected_files {
+                assert_eq!(std::fs::read(ok_out.join(fname)).unwrap(), expected);
+            }
+        }
+        other => panic!("Expected {tag} success, got {other:?}"),
+    }
+}
+
+async fn run_babel_corrupt_backup_case(
+    src_dir: &Path,
+    articles_per_request: usize,
+    par2_base: &str,
+    job_name: &str,
+    seed1: u64,
+    seed2: u64,
+    assert_backup_stats: bool,
+) {
+    std::fs::create_dir_all(src_dir).unwrap();
+
+    let seg_size = 2048usize;
+    let part1 = deterministic_bytes(44 * seg_size, seed1);
+    let part2 = deterministic_bytes(44 * seg_size, seed2);
+    let expected_sha1 = sha256_hex(&part1);
+    let expected_sha2 = sha256_hex(&part2);
+
+    let p1_path = src_dir.join("part1.bin");
+    let p2_path = src_dir.join("part2.bin");
+    std::fs::write(&p1_path, &part1).unwrap();
+    std::fs::write(&p2_path, &part2).unwrap();
+
+    let par2_paths = create_par2_set(
+        &[p1_path.clone(), p2_path.clone()],
+        src_dir,
+        par2_base,
+        seg_size as u64,
+        &[(0, 2)],
+    )
+    .unwrap();
+    let (nzb_xml, articles) = build_nzb_from_paths(
+        job_name,
+        [p1_path, p2_path].into_iter().chain(par2_paths),
+        seg_size,
+    );
+
+    let part1_mids = file_segment_message_ids(&nzb_xml, "part1.bin");
+    let part2_mids = file_segment_message_ids(&nzb_xml, "part2.bin");
+    assert!(
+        part1_mids.len() + part2_mids.len() >= 80,
+        "must have >= 80 data segments to saturate primary"
+    );
+    let bad_mid = part1_mids[4].clone();
+
+    let primary_st = Arc::new(MockNntpState::default());
+    primary_st.insert_articles(articles);
+    primary_st.articles.lock().remove(&bad_mid);
+    primary_st.rtt_ms.store(2, Ordering::Relaxed);
+
+    let mid_st = Arc::new(MockNntpState::default());
+    let backup_st = Arc::new(MockNntpState::default());
+    backup_st
+        .articles
+        .lock()
+        .insert(bad_mid.clone(), b"\r\n".to_vec());
+
+    let h = EngineTestHarness::builder()
+        .with_state(Arc::clone(&primary_st))
+        .server_name("primary")
+        .articles_per_request(articles_per_request)
+        .pp(PostProcessLevel::Delete)
+        .add_plain_server(Arc::clone(&mid_st), |s| {
+            s.name = "mid".into();
+            s.display_name = "mid".into();
+            s.priority = 1;
+        })
+        .add_plain_server(Arc::clone(&backup_st), |s| s.priority = 5)
+        .build()
+        .await;
+
+    let nzo_id = h
+        .add_nzb_with_opts(
+            &format!("{par2_base}.nzb"),
+            &nzb_xml,
+            AddJobOptions {
+                name: Some(job_name.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .nzo_ids
+        .remove(0);
+
+    tokio::time::timeout(Duration::from_secs(20), h.engine.run_until_idle())
+        .await
+        .expect("saturated primary stream must not deadlock on corrupt backup body")
+        .unwrap();
+
+    let hist = h.history(&nzo_id);
+    assert_eq!(
+        hist.status, "Completed",
+        "PAR2 repair must recover single corrupt backup segment: {:?}",
+        hist.fail_message
+    );
+    for (fname, expected_sha) in [("part1.bin", &expected_sha1), ("part2.bin", &expected_sha2)] {
+        assert_eq!(
+            sha256_hex(&std::fs::read(published_file_path(&hist.storage, fname)).unwrap()),
+            *expected_sha
+        );
+    }
+
+    assert_eq!(primary_st.requests_for(&bad_mid), 1);
+    assert_eq!(mid_st.requests_for(&bad_mid), 1);
+    assert_eq!(backup_st.requests_for(&bad_mid), 1);
+    assert_eq!(mid_st.requested_ids.lock().len(), 1);
+    assert_eq!(backup_st.requested_ids.lock().len(), 1);
+
+    if assert_backup_stats {
+        let backup_stats = h
+            .engine
+            .server_stats()
+            .into_iter()
+            .find(|s| s.server_name == "backup")
+            .expect("backup server_stats must exist");
+        assert!(
+            backup_stats.articles_failed >= 1,
+            "backup must record corrupt inline body as failed article: {backup_stats:?}"
+        );
+        assert_eq!(
+            backup_stats.articles_success, 0,
+            "backup must not record corrupt inline body as successful article: {backup_stats:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     let tmp = TempDir::new().unwrap();
     let leg_incomplete = tmp.path().join("legacy_incomplete");
+    let nntp_state = Arc::new(MockNntpState::default());
 
-    // Job 1: 4 files stored in `<job>/__ADMIN__/job1.nzb.gz`
     let files1: Vec<(String, Vec<u8>)> = (0..4)
         .map(|i| (format!("alpha_{i}.bin"), vec![(i as u8 + 1) * 17; 1024]))
         .collect();
-    let files1_ref: Vec<(&str, &[u8])> = files1
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (nzb1_xml, articles1) = build_nzb_simple("LegacyJobOne", &files1_ref, 512);
-    let admin1 = leg_incomplete.join("LegacyJobOne").join("__ADMIN__");
-    std::fs::create_dir_all(&admin1).unwrap();
-    std::fs::write(
-        admin1.join("LegacyJobOne.nzb.gz"),
-        gzip_bytes(nzb1_xml.as_bytes()),
-    )
-    .unwrap();
-
-    // Job 2: 3 files stored in `<job>/__ADMIN__/job2.nzb.gz`
     let files2: Vec<(String, Vec<u8>)> = (0..3)
         .map(|i| (format!("beta_{i}.bin"), vec![(i as u8 + 5) * 23; 1024]))
         .collect();
-    let files2_ref: Vec<(&str, &[u8])> = files2
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (nzb2_xml, articles2) = build_nzb_simple("LegacyJobTwo", &files2_ref, 512);
-    let admin2 = leg_incomplete.join("LegacyJobTwo").join("__ADMIN__");
-    std::fs::create_dir_all(&admin2).unwrap();
-    std::fs::write(
-        admin2.join("LegacyJobTwo.nzb.gz"),
-        gzip_bytes(nzb2_xml.as_bytes()),
-    )
-    .unwrap();
 
-    // Job 3: directory exists with NO `.nzb` or `.nzb.gz` -> must be skipped, NOT falsely completed!
+    for (job_dir_name, files) in [("LegacyJobOne", &files1), ("LegacyJobTwo", &files2)] {
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let (nzb_xml, articles) = build_nzb_simple(job_dir_name, &refs, 512);
+        let admin = leg_incomplete.join(job_dir_name).join("__ADMIN__");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(
+            admin.join(format!("{job_dir_name}.nzb.gz")),
+            gzip_bytes(nzb_xml.as_bytes()),
+        )
+        .unwrap();
+        nntp_state.insert_articles(articles);
+    }
+
     std::fs::create_dir_all(leg_incomplete.join("MissingNzbJob")).unwrap();
 
     let queue_json = r#"{
@@ -84,9 +244,6 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
       }
     }"#;
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(articles1);
-    nntp_state.insert_articles(articles2);
     let nntp = MockNntpServer::start_plain(nntp_state).await;
 
     let mut cfg = Config::with_base_dir(tmp.path().join("nzb_data"));
@@ -101,14 +258,13 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
         Some(&leg_incomplete),
     )
     .unwrap();
-    assert_eq!(jobs_imported, 2, "Only the 2 jobs with valid NZBs must be imported");
-    assert_eq!(files_imported, 7, "All 7 files across both jobs must be imported");
-    assert_eq!(warnings.len(), 1, "Missing-NZB job must produce a warning");
+    assert_eq!(jobs_imported, 2);
+    assert_eq!(files_imported, 7);
+    assert_eq!(warnings.len(), 1);
     assert!(store.get_job("leg_nzo_3").unwrap().is_none());
     assert_eq!(store.get_job_files("leg_nzo_1").unwrap().len(), 4);
     assert_eq!(store.get_job_files("leg_nzo_2").unwrap().len(), 3);
 
-    // Insert a synthetic hollow 0-file job directly in DB to verify engine defense-in-depth
     let hollow = JobRecord {
         nzo_id: "hollow_0".into(),
         name: "HollowJob".into(),
@@ -156,27 +312,19 @@ async fn test_queue_migration_nested_admin_nzb_gz_and_empty_job_guard() {
     let engine = NzbEngine::new(cfg).unwrap();
     engine.run_until_idle().await.unwrap();
 
-    let h1 = engine.get_history_item("leg_nzo_1").unwrap().unwrap();
-    assert_eq!(h1.status, "Completed");
-    for (fname, expected) in &files1 {
-        let actual = std::fs::read(Path::new(&h1.storage).join(fname)).unwrap();
-        assert_eq!(sha256_hex(&actual), sha256_hex(expected));
-    }
-
-    let h2 = engine.get_history_item("leg_nzo_2").unwrap().unwrap();
-    assert_eq!(h2.status, "Completed");
-    for (fname, expected) in &files2 {
-        let actual = std::fs::read(Path::new(&h2.storage).join(fname)).unwrap();
-        assert_eq!(sha256_hex(&actual), sha256_hex(expected));
+    for (nzo_id, files) in [("leg_nzo_1", &files1), ("leg_nzo_2", &files2)] {
+        let hist = engine.get_history_item(nzo_id).unwrap().unwrap();
+        assert_eq!(hist.status, "Completed");
+        for (fname, expected) in files {
+            let actual = std::fs::read(Path::new(&hist.storage).join(fname)).unwrap();
+            assert_eq!(sha256_hex(&actual), sha256_hex(expected));
+        }
     }
 
     let h_hollow = engine.get_history_item("hollow_0").unwrap().unwrap();
     assert_eq!(h_hollow.status, "Failed");
 }
 
-/// Two articles, no PAR2. Primary provider returns bad pcrc32 on article 1;
-/// backup provider holds intact copy. NZBrush must request ONLY article 1 from backup
-/// and complete with exact 16 KiB SHA-256.
 #[tokio::test]
 async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
     let payload: Vec<u8> = (0..(16 * 1024))
@@ -238,7 +386,7 @@ async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
         .await;
 
     let hist = h.history(&nzo_id);
-    assert_eq!(hist.status, "Completed", "Backup provider must repair bad CRC segment");
+    assert_eq!(hist.status, "Completed");
     let final_bytes = std::fs::read(published_file_path(&hist.storage, "payload16k.bin")).unwrap();
     assert_eq!(final_bytes.len(), 16 * 1024);
     assert_eq!(sha256_hex(&final_bytes), expected_hash);
@@ -246,8 +394,6 @@ async fn test_corrupt_crc_primary_provider_fails_over_to_backup() {
     assert_eq!(backup_st.requests_for("crc_seg2@nzbrush.invalid"), 0);
 }
 
-/// 6 files, 1 connection, pipeline depth 1. Pause globally while BODY #1 is in flight;
-/// after releasing BODY #1, server must receive 0 additional BODY requests until resumed!
 #[tokio::test]
 async fn test_global_pause_stops_mid_download_after_inflight_article() {
     let files: Vec<(String, Vec<u8>)> = (0..6)
@@ -284,13 +430,10 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
         })
         .build()
         .await;
-    let (addr, srv_h) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let base = format!("http://{addr}/api");
+    let api = h.spawn_api("k_pause").await;
     let loops = h.engine.spawn_background_loops();
 
-    let add = h
+    let nzo_id = h
         .add_nzb_with_opts(
             "six.nzb",
             &nzb_xml,
@@ -299,8 +442,9 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
                 ..Default::default()
             },
         )
-        .await;
-    let nzo_id = add.nzo_ids[0].clone();
+        .await
+        .nzo_ids
+        .remove(0);
 
     let mut arrived = false;
     for _ in 0..100 {
@@ -312,17 +456,7 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
     }
     assert!(arrived, "First BODY request should reach server");
 
-    let client = reqwest::Client::new();
-    let pause_resp: serde_json::Value = client
-        .get(format!("{base}?mode=pause&apikey=k_pause"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(pause_resp["status"], true);
-
+    assert_eq!(api.get_json("mode=pause").await["status"], true);
     gate.notify_one();
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -332,15 +466,7 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
         "Global pause must stop before dispatching remaining 5 articles; got {count_while_paused} requests"
     );
 
-    let res_resp: serde_json::Value = client
-        .get(format!("{base}?mode=resume&apikey=k_pause"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(res_resp["status"], true);
+    assert_eq!(api.get_json("mode=resume").await["status"], true);
 
     let hist = await_engine_history(&h.engine, &nzo_id, Duration::from_secs(5)).await;
     assert_eq!(hist.status, "Completed", "Job should finish after resume");
@@ -351,19 +477,15 @@ async fn test_global_pause_stops_mid_download_after_inflight_article() {
     assert_eq!(nntp_st.requested_ids.lock().len(), 6);
 
     loops.abort_all();
-    srv_h.abort();
+    api.shutdown();
 }
 
-/// Encrypted archives:
-/// - RAR4 64-char password (`sha1_process_rar29` active vs clean SHA-1)
-/// - RAR4 `-hp` encrypted headers with 16-, 64-, and 128-char passwords (`MAXPASSWORD=127` cap!)
-/// - Real 7z AES256SHA256 encrypted archive
-/// - Real AES-256 ZIP archive
 #[test]
 fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
     let tmp = TempDir::new().unwrap();
-    let sample_a = b"Archive payload alpha: repeated text repeated text repeated text 1234567890!";
-    let sample_b = b"Archive payload beta: 0123456789abcdef0123456789abcdef";
+    let sample_a: &[u8] =
+        b"Archive payload alpha: repeated text repeated text repeated text 1234567890!";
+    let sample_b: &[u8] = b"Archive payload beta: 0123456789abcdef0123456789abcdef";
 
     let pw16 = "p".repeat(16);
     let pw64 = "A1b2C3d4E5f6G7h8".repeat(4);
@@ -396,17 +518,7 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
     )
     .unwrap();
     let out_64 = tmp.path().join("out_64");
-    match extract_archive_set(
-        &vols_64[0],
-        &vols_64,
-        &out_64,
-        false,
-        &[PasswordCandidate {
-            value: pw64.clone(),
-            source: "test".into(),
-        }],
-    )
-    .unwrap()
+    match extract_archive_set(&vols_64[0], &vols_64, &out_64, false, &pw_candidate(&pw64)).unwrap()
     {
         ExtractOutcome::Success(_) => {
             assert_eq!(std::fs::read(out_64.join("a.txt")).unwrap(), sample_a);
@@ -415,7 +527,7 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
         other => panic!("Expected RAR4 64-char success, got {other:?}"),
     }
 
-    // RAR4 `-hp` encrypted headers with 16-, 64-, and 128-char passwords (both rar350_mode=true & false)
+    // RAR4 `-hp` encrypted headers with 16-, 64-, and 128-char passwords
     for (tag, pw, rar350, enc_ver) in [
         ("hp16", pw16.as_str(), false, 36u8),
         ("hp64_rar3", pw64.as_str(), true, 29u8),
@@ -430,40 +542,14 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
             rar350,
             enc_ver,
         );
-        let bad_out = tmp.path().join(format!("bad_{tag}"));
-        let bad_res = extract_archive_set(
+        assert_encrypted_archive_wrong_and_right_pw(
             &p,
-            std::slice::from_ref(&p),
-            &bad_out,
-            false,
-            &[PasswordCandidate {
-                value: "wrong-pw".into(),
-                source: "test".into(),
-            }],
-        )
-        .unwrap();
-        assert!(matches!(bad_res, ExtractOutcome::WrongPassword { encrypted: true }));
-
-        let ok_out = tmp.path().join(format!("ok_{tag}"));
-        match extract_archive_set(
-            &p,
-            std::slice::from_ref(&p),
-            &ok_out,
-            false,
-            &[PasswordCandidate {
-                value: pw.to_string(),
-                source: "test".into(),
-            }],
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Success(rep) => {
-                assert!(rep.encrypted);
-                assert_eq!(std::fs::read(ok_out.join("f1.bin")).unwrap(), sample_a);
-                assert_eq!(std::fs::read(ok_out.join("f2.bin")).unwrap(), sample_b);
-            }
-            other => panic!("Expected {tag} success, got {other:?}"),
-        }
+            tmp.path(),
+            tag,
+            "wrong-pw",
+            pw,
+            &[("f1.bin", sample_a), ("f2.bin", sample_b)],
+        );
     }
 
     // Real 7z AES256SHA256 encrypted archive
@@ -481,40 +567,14 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
             .unwrap();
         sz.finish().unwrap();
     }
-    let out_7z_bad = tmp.path().join("out_7z_bad");
-    assert!(matches!(
-        extract_archive_set(
-            &sz_path,
-            std::slice::from_ref(&sz_path),
-            &out_7z_bad,
-            false,
-            &[PasswordCandidate {
-                value: "wrong-7z".into(),
-                source: "test".into(),
-            }],
-        )
-        .unwrap(),
-        ExtractOutcome::WrongPassword { encrypted: true }
-    ));
-    let out_7z_ok = tmp.path().join("out_7z_ok");
-    match extract_archive_set(
+    assert_encrypted_archive_wrong_and_right_pw(
         &sz_path,
-        std::slice::from_ref(&sz_path),
-        &out_7z_ok,
-        false,
-        &[PasswordCandidate {
-            value: "secret-7z-pw".into(),
-            source: "test".into(),
-        }],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Success(rep) => {
-            assert!(rep.encrypted);
-            assert_eq!(std::fs::read(out_7z_ok.join("hello7z.txt")).unwrap(), sample_a);
-        }
-        other => panic!("Expected 7z AES256SHA256 success, got {other:?}"),
-    }
+        tmp.path(),
+        "7z",
+        "wrong-7z",
+        "secret-7z-pw",
+        &[("hello7z.txt", sample_a)],
+    );
 
     // Real AES-256 ZIP archive
     let zip_path = tmp.path().join("enc_aes256.zip");
@@ -528,44 +588,16 @@ fn test_encrypted_archives_rar4_long_pw_hp_7z_aes256_and_zip_aes256() {
         zw.write_all(sample_b).unwrap();
         zw.finish().unwrap();
     }
-    let out_zip_bad = tmp.path().join("out_zip_bad");
-    assert!(matches!(
-        extract_archive_set(
-            &zip_path,
-            std::slice::from_ref(&zip_path),
-            &out_zip_bad,
-            false,
-            &[PasswordCandidate {
-                value: "wrong-zip".into(),
-                source: "test".into(),
-            }],
-        )
-        .unwrap(),
-        ExtractOutcome::WrongPassword { encrypted: true }
-    ));
-    let out_zip_ok = tmp.path().join("out_zip_ok");
-    match extract_archive_set(
+    assert_encrypted_archive_wrong_and_right_pw(
         &zip_path,
-        std::slice::from_ref(&zip_path),
-        &out_zip_ok,
-        false,
-        &[PasswordCandidate {
-            value: "secret-zip-pw".into(),
-            source: "test".into(),
-        }],
-    )
-    .unwrap()
-    {
-        ExtractOutcome::Success(rep) => {
-            assert!(rep.encrypted);
-            assert_eq!(std::fs::read(out_zip_ok.join("hellozip.txt")).unwrap(), sample_b);
-        }
-        other => panic!("Expected AES-256 ZIP success, got {other:?}"),
-    }
+        tmp.path(),
+        "zip",
+        "wrong-zip",
+        "secret-zip-pw",
+        &[("hellozip.txt", sample_b)],
+    );
 }
 
-/// Runtime API mutations (adding a provider + setting speedlimit) persist to TOML
-/// and survive a full engine restart reload.
 #[tokio::test]
 async fn test_runtime_config_persists_across_restart() {
     let tmp = TempDir::new().unwrap();
@@ -577,50 +609,23 @@ async fn test_runtime_config_persists_across_restart() {
     let engine =
         NzbEngine::with_config_path(Config::load_toml(&cfg_path).unwrap(), cfg_path.clone())
             .unwrap();
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let base = format!("http://{addr}/api");
-    let client = reqwest::Client::new();
+    let api = ApiTestServer::spawn(engine.clone(), "k_persist").await;
 
-    let r_srv: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=set_server&name=newprov&host=127.0.0.1&port=1199&connections=6&apikey=k_persist"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let r_srv = api
+        .get_json("mode=set_server&name=newprov&host=127.0.0.1&port=1199&connections=6")
+        .await;
     assert_eq!(r_srv["status"], true);
 
-    let r_max: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=set_config&keyword=bandwidth_max&value=10M&apikey=k_persist"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let r_max = api
+        .get_json("mode=set_config&keyword=bandwidth_max&value=10M")
+        .await;
     assert_eq!(r_max["status"], true);
 
-    let r_lim: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=config&name=speedlimit&value=30&apikey=k_persist"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let r_lim = api.get_json("mode=config&name=speedlimit&value=30").await;
     assert_eq!(r_lim["status"], true);
     assert_eq!(r_lim["speedlimit_abs"], 3_145_728);
 
-    srv_h.abort();
+    drop(api);
     drop(engine);
 
     let reloaded_cfg = Config::load_toml(&cfg_path).unwrap();
@@ -632,26 +637,20 @@ async fn test_runtime_config_persists_across_restart() {
         "Added provider must survive restart"
     );
     assert_eq!(reloaded_cfg.bandwidth_max_bps, 10 * 1024 * 1024);
-    assert_eq!(
-        reloaded_cfg.speedlimit_percent, None,
-        "Transient speedlimit percentage must reset across restart while bandwidth_max persists"
-    );
+    assert_eq!(reloaded_cfg.speedlimit_percent, None);
     assert_eq!(reloaded_cfg.bandwidth_limit_bps, 0);
 
     let restarted = NzbEngine::new(reloaded_cfg).unwrap();
     assert_eq!(
         restarted.diagnostics().bandwidth_limit_bps,
-        10 * 1024 * 1024,
-        "Restarted engine must enforce 100% of persisted bandwidth_max_bps"
+        10 * 1024 * 1024
     );
-    assert!(restarted.server_stats().iter().any(|s| s.server_name == "newprov"));
+    assert!(restarted
+        .server_stats()
+        .iter()
+        .any(|s| s.server_name == "newprov"));
 }
 
-/// Queue switch, bulk file reorder, and rolling stats:
-/// - `switch` accepts two `nzo_id`s and returns HTTP 200 with `{position, priority}`
-/// - `move_nzf_bulk` returns `nzf_ids` in response
-/// - `get_files` includes `age` and `mbleft`
-/// - Provider rolling day/week/month byte counters roll over across UTC period boundaries
 #[tokio::test]
 async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     let h = EngineTestHarness::builder()
@@ -660,12 +659,7 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
         .build()
         .await;
     h.engine.pause_global(None).await;
-
-    let (addr, srv_h) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let base = format!("http://{addr}/api");
-    let client = reqwest::Client::new();
+    let api = h.spawn_api("k_p2").await;
 
     let fix_a = build_three_part_fixture();
     let (nzb_b_xml, _) = build_nzb_simple(
@@ -703,8 +697,9 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
         .nzo_ids
         .remove(0);
 
-    let sw_resp = client
-        .get(format!("{base}?mode=switch&value={id2}&value2={id1}&apikey=k_p2"))
+    let sw_resp = api
+        .client
+        .get(api.api_url(&format!("mode=switch&value={id2}&value2={id1}")))
         .send()
         .await
         .unwrap();
@@ -718,39 +713,29 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     assert_eq!(active[0].nzo_id, id2);
     assert_eq!(active[1].nzo_id, id1);
 
-    let gf_json: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id2}&apikey=k_p2"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let gf_json = api.get_json(&format!("mode=get_files&value={id2}")).await;
     let flist = gf_json["files"].as_array().unwrap();
     assert_eq!(flist.len(), 3);
     for f in flist {
         assert!(f.get("age").and_then(|v| v.as_str()).is_some(), "missing age: {f}");
-        assert!(f.get("mbleft").and_then(|v| v.as_str()).is_some(), "missing mbleft: {f}");
+        assert!(
+            f.get("mbleft").and_then(|v| v.as_str()).is_some(),
+            "missing mbleft: {f}"
+        );
     }
 
     let last_nzf = flist[2]["nzf_id"].as_str().unwrap().to_string();
-    let mv_json: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=move_nzf_bulk&name=top&value={id2}&nzf_ids={last_nzf}&apikey=k_p2"
+    let mv_json = api
+        .get_json(&format!(
+            "mode=move_nzf_bulk&name=top&value={id2}&nzf_ids={last_nzf}"
         ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(mv_json["status"], true);
-    let moved_ids = mv_json["nzf_ids"]
-        .as_array()
-        .expect("move_nzf_bulk must return nzf_ids array");
-    assert_eq!(moved_ids[0].as_str().unwrap(), last_nzf);
-
-    srv_h.abort();
+    assert_eq!(
+        mv_json["nzf_ids"].as_array().unwrap()[0].as_str().unwrap(),
+        last_nzf
+    );
+    api.shutdown();
 
     let pool = ProviderPool::new(
         vec![named_server_cfg("meter", 1199, 1, 0)],
@@ -765,111 +750,93 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     let next_week: Timestamp = "2026-03-10T10:00:00Z".parse().unwrap();
     let next_month: Timestamp = "2026-04-01T10:00:00Z".parse().unwrap();
 
-    pool.record_server_bytes_at("meter", 1000, day1);
-    let s1 = &pool.all_stats_at(day1)[0];
-    assert_eq!(
-        (s1.bytes_total, s1.bytes_day, s1.bytes_week, s1.bytes_month),
-        (1000, 1000, 1000, 1000)
-    );
-
-    let s2 = &pool.all_stats_at(day2)[0];
-    assert_eq!(
-        (s2.bytes_total, s2.bytes_day, s2.bytes_week, s2.bytes_month),
-        (1000, 0, 1000, 1000)
-    );
-
-    pool.record_server_bytes_at("meter", 500, day2);
-    let s3 = &pool.all_stats_at(next_week)[0];
-    assert_eq!(
-        (s3.bytes_total, s3.bytes_day, s3.bytes_week, s3.bytes_month),
-        (1500, 0, 0, 1500)
-    );
-
-    let s4 = &pool.all_stats_at(next_month)[0];
-    assert_eq!(
-        (s4.bytes_total, s4.bytes_day, s4.bytes_week, s4.bytes_month),
-        (1500, 0, 0, 0)
-    );
+    for (record_bytes, ts, expected_tuple) in [
+        (Some(1000u64), day1, (1000, 1000, 1000, 1000)),
+        (None, day2, (1000, 0, 1000, 1000)),
+        (Some(500), day2, (1500, 500, 1500, 1500)),
+        (None, next_week, (1500, 0, 0, 1500)),
+        (None, next_month, (1500, 0, 0, 0)),
+    ] {
+        if let Some(bytes) = record_bytes {
+            pool.record_server_bytes_at("meter", bytes, ts);
+        }
+        let s = &pool.all_stats_at(ts)[0];
+        assert_eq!(
+            (s.bytes_total, s.bytes_day, s.bytes_week, s.bytes_month),
+            expected_tuple
+        );
+    }
 }
 
-/// Production `babel` regression (inline decode `articles_per_request = 2`):
-/// 3-tier providers (`primary` prio 0 / 2 conns, `mid` prio 1 / 2 conns, `backup` prio 5 / 2 conns),
-/// multi-file job with >= 80 segments + PAR2 index & recovery volume.
-/// Segment 5 of file 1 is 430 on `primary` and `mid`, and returns a 2-byte corrupt body (`\r\n`)
-/// on `backup`. Must never deadlock the saturated primary stream, must never re-query `primary`,
-/// must attribute `articles_failed >= 1` / `articles_success == 0` to `backup`, and must repair
-/// cleanly via PAR2 to exact original SHA-256.
 #[tokio::test]
 async fn test_backup_corrupt_body_does_not_deadlock_saturated_primary_stream() {
     let tmp = TempDir::new().unwrap();
-    let src_dir = tmp.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-
-    let seg_size = 2048usize;
-    let part1 = deterministic_bytes(44 * seg_size, 0x1111_2222_3333_4444);
-    let part2 = deterministic_bytes(44 * seg_size, 0x5555_6666_7777_8888);
-    let expected_sha1 = sha256_hex(&part1);
-    let expected_sha2 = sha256_hex(&part2);
-
-    let p1_path = src_dir.join("part1.bin");
-    let p2_path = src_dir.join("part2.bin");
-    std::fs::write(&p1_path, &part1).unwrap();
-    std::fs::write(&p2_path, &part2).unwrap();
-
-    let par2_paths = create_par2_set(
-        &[p1_path.clone(), p2_path.clone()],
-        &src_dir,
+    run_babel_corrupt_backup_case(
+        &tmp.path().join("src"),
+        2,
         "babel",
-        seg_size as u64,
-        &[(0, 2)],
-    )
-    .unwrap();
-    let (nzb_xml, articles) = build_nzb_from_paths(
         "BabelCorruptBackupInline",
-        [p1_path, p2_path].into_iter().chain(par2_paths),
-        seg_size,
-    );
+        0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888,
+        true,
+    )
+    .await;
+}
 
-    let part1_mids = file_segment_message_ids(&nzb_xml, "part1.bin");
-    let part2_mids = file_segment_message_ids(&nzb_xml, "part2.bin");
-    assert!(
-        part1_mids.len() + part2_mids.len() >= 80,
-        "must have >= 80 data segments to saturate primary"
-    );
-    let bad_mid = part1_mids[4].clone();
+#[tokio::test]
+async fn test_backup_corrupt_body_non_inline_decode_does_not_deadlock_saturated_primary() {
+    let tmp = TempDir::new().unwrap();
+
+    // Part A: 3-server saturated-primary with corrupt backup body and non-inline decode + PAR2.
+    run_babel_corrupt_backup_case(
+        &tmp.path().join("src_a"),
+        1,
+        "babel_noninline",
+        "BabelCorruptBackupNonInline",
+        0x2222_3333_4444_5555,
+        0x6666_7777_8888_9999,
+        false,
+    )
+    .await;
+
+    // Part B: Corrupt yEnc on the VERY LAST segment with `articles_per_request = 1`.
+    let payload = deterministic_bytes(4 * 2048, 0xAAAA_BBBB_CCCC_DDDD);
+    let expected_sha = sha256_hex(&payload);
+    let (nzb_xml, articles) =
+        build_nzb_simple("LastSegFailoverNonInline", &[("last_seg.bin", &payload)], 2048);
+    let mids = file_segment_message_ids(&nzb_xml, "last_seg.bin");
+    assert_eq!(mids.len(), 4);
+    let last_mid = mids.last().unwrap().clone();
+    let corrupt_last = corrupt_yenc_payload_crc(articles.get(&last_mid).unwrap());
 
     let primary_st = Arc::new(MockNntpState::default());
-    primary_st.insert_articles(articles);
-    primary_st.articles.lock().remove(&bad_mid);
-    primary_st.rtt_ms.store(2, Ordering::Relaxed);
+    primary_st.insert_articles(articles.clone());
+    primary_st.push_script(
+        &last_mid,
+        ScriptedResponse::DelayThen {
+            delay: Duration::from_millis(30),
+            inner: Box::new(ScriptedResponse::Body(corrupt_last)),
+        },
+    );
 
-    let mid_st = Arc::new(MockNntpState::default());
     let backup_st = Arc::new(MockNntpState::default());
-    backup_st
-        .articles
-        .lock()
-        .insert(bad_mid.clone(), b"\r\n".to_vec());
+    backup_st.insert_articles(articles);
 
     let h = EngineTestHarness::builder()
         .with_state(Arc::clone(&primary_st))
         .server_name("primary")
-        .articles_per_request(2)
-        .pp(PostProcessLevel::Delete)
-        .add_plain_server(Arc::clone(&mid_st), |s| {
-            s.name = "mid".into();
-            s.display_name = "mid".into();
-            s.priority = 1;
-        })
-        .add_plain_server(Arc::clone(&backup_st), |s| s.priority = 5)
+        .connections(1)
+        .articles_per_request(1)
+        .add_plain_server(Arc::clone(&backup_st), |s| s.connections = 1)
         .build()
         .await;
 
     let nzo_id = h
         .add_nzb_with_opts(
-            "babel_inline.nzb",
+            "last_seg_noninline.nzb",
             &nzb_xml,
             AddJobOptions {
-                name: Some("BabelCorruptBackupInline".into()),
+                name: Some("LastSegFailoverNonInline".into()),
                 ..Default::default()
             },
         )
@@ -879,239 +846,23 @@ async fn test_backup_corrupt_body_does_not_deadlock_saturated_primary_stream() {
 
     tokio::time::timeout(Duration::from_secs(20), h.engine.run_until_idle())
         .await
-        .expect("saturated primary stream must not deadlock on corrupt backup body (inline decode)")
+        .expect("last-segment non-inline failover must complete without deadlocking")
         .unwrap();
 
     let hist = h.history(&nzo_id);
     assert_eq!(
         hist.status, "Completed",
-        "PAR2 repair must recover single corrupt backup segment: {:?}",
+        "last-segment corrupt yEnc must fail over to backup cleanly: {:?}",
         hist.fail_message
     );
-    assert_eq!(
-        sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part1.bin")).unwrap()),
-        expected_sha1
-    );
-    assert_eq!(
-        sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part2.bin")).unwrap()),
-        expected_sha2
-    );
+    let final_bytes = std::fs::read(published_file_path(&hist.storage, "last_seg.bin")).unwrap();
+    assert_eq!(sha256_hex(&final_bytes), expected_sha);
 
-    assert_eq!(
-        primary_st.requests_for(&bad_mid),
-        1,
-        "primary must be asked for bad segment at most once (never re-queried after corrupt backup)"
-    );
-    assert_eq!(mid_st.requests_for(&bad_mid), 1);
-    assert_eq!(backup_st.requests_for(&bad_mid), 1);
-    assert_eq!(mid_st.requested_ids.lock().len(), 1);
+    assert_eq!(primary_st.requests_for(&last_mid), 1);
+    assert_eq!(backup_st.requests_for(&last_mid), 1);
     assert_eq!(backup_st.requested_ids.lock().len(), 1);
-
-    let backup_stats = h
-        .engine
-        .server_stats()
-        .into_iter()
-        .find(|s| s.server_name == "backup")
-        .expect("backup server_stats must exist");
-    assert!(
-        backup_stats.articles_failed >= 1,
-        "backup must record corrupt inline body as failed article: {backup_stats:?}"
-    );
-    assert_eq!(
-        backup_stats.articles_success, 0,
-        "backup must not record corrupt inline body as successful article: {backup_stats:?}"
-    );
 }
 
-/// Non-inline decode (`articles_per_request = 1`, `decode_yenc = false`, `spawn_blocking` path):
-/// 1. Same 3-server saturated-primary + corrupt 2-byte backup body scenario with PAR2 repair:
-///    completes without deadlocking and queries each provider at most once for the bad segment.
-/// 2. Primary returns corrupt yEnc on the VERY LAST segment of a job (`articles_per_request = 1`)
-///    while `backup` has the valid segment: keeping `work_tx` open until
-///    `in_flight_segments == 0 && decode_tasks.is_empty()` lets last-segment failover succeed.
-#[tokio::test]
-async fn test_backup_corrupt_body_non_inline_decode_does_not_deadlock_saturated_primary() {
-    let tmp = TempDir::new().unwrap();
-
-    // Part A: 3-server saturated-primary with corrupt backup body and non-inline decode + PAR2.
-    {
-        let src_dir = tmp.path().join("src_a");
-        std::fs::create_dir_all(&src_dir).unwrap();
-
-        let seg_size = 2048usize;
-        let part1 = deterministic_bytes(44 * seg_size, 0x2222_3333_4444_5555);
-        let part2 = deterministic_bytes(44 * seg_size, 0x6666_7777_8888_9999);
-        let expected_sha1 = sha256_hex(&part1);
-        let expected_sha2 = sha256_hex(&part2);
-
-        let p1_path = src_dir.join("part1.bin");
-        let p2_path = src_dir.join("part2.bin");
-        std::fs::write(&p1_path, &part1).unwrap();
-        std::fs::write(&p2_path, &part2).unwrap();
-
-        let par2_paths = create_par2_set(
-            &[p1_path.clone(), p2_path.clone()],
-            &src_dir,
-            "babel_noninline",
-            seg_size as u64,
-            &[(0, 2)],
-        )
-        .unwrap();
-        let (nzb_xml, articles) = build_nzb_from_paths(
-            "BabelCorruptBackupNonInline",
-            [p1_path, p2_path].into_iter().chain(par2_paths),
-            seg_size,
-        );
-
-        let part1_mids = file_segment_message_ids(&nzb_xml, "part1.bin");
-        let part2_mids = file_segment_message_ids(&nzb_xml, "part2.bin");
-        assert!(part1_mids.len() + part2_mids.len() >= 80);
-        let bad_mid = part1_mids[4].clone();
-
-        let primary_st = Arc::new(MockNntpState::default());
-        primary_st.insert_articles(articles);
-        primary_st.articles.lock().remove(&bad_mid);
-        primary_st.rtt_ms.store(2, Ordering::Relaxed);
-
-        let mid_st = Arc::new(MockNntpState::default());
-        let backup_st = Arc::new(MockNntpState::default());
-        backup_st
-            .articles
-            .lock()
-            .insert(bad_mid.clone(), b"\r\n".to_vec());
-
-        let h = EngineTestHarness::builder()
-            .with_state(Arc::clone(&primary_st))
-            .server_name("primary")
-            .articles_per_request(1)
-            .pp(PostProcessLevel::Delete)
-            .add_plain_server(Arc::clone(&mid_st), |s| {
-                s.name = "mid".into();
-                s.display_name = "mid".into();
-                s.priority = 1;
-            })
-            .add_plain_server(Arc::clone(&backup_st), |s| s.priority = 5)
-            .build()
-            .await;
-
-        let nzo_id = h
-            .add_nzb_with_opts(
-                "babel_noninline.nzb",
-                &nzb_xml,
-                AddJobOptions {
-                    name: Some("BabelCorruptBackupNonInline".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-
-        tokio::time::timeout(Duration::from_secs(20), h.engine.run_until_idle())
-            .await
-            .expect(
-                "saturated primary stream must not deadlock on corrupt backup body (non-inline decode)",
-            )
-            .unwrap();
-
-        let hist = h.history(&nzo_id);
-        assert_eq!(
-            hist.status, "Completed",
-            "PAR2 repair must complete under non-inline decode: {:?}",
-            hist.fail_message
-        );
-        assert_eq!(
-            sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part1.bin")).unwrap()),
-            expected_sha1
-        );
-        assert_eq!(
-            sha256_hex(&std::fs::read(published_file_path(&hist.storage, "part2.bin")).unwrap()),
-            expected_sha2
-        );
-
-        assert_eq!(primary_st.requests_for(&bad_mid), 1);
-        assert_eq!(mid_st.requests_for(&bad_mid), 1);
-        assert_eq!(backup_st.requests_for(&bad_mid), 1);
-        assert_eq!(mid_st.requested_ids.lock().len(), 1);
-        assert_eq!(backup_st.requested_ids.lock().len(), 1);
-    }
-
-    // Part B: Corrupt yEnc on the VERY LAST segment with `articles_per_request = 1`.
-    {
-        let payload = deterministic_bytes(4 * 2048, 0xAAAA_BBBB_CCCC_DDDD);
-        let expected_sha = sha256_hex(&payload);
-        let (nzb_xml, articles) =
-            build_nzb_simple("LastSegFailoverNonInline", &[("last_seg.bin", &payload)], 2048);
-        let mids = file_segment_message_ids(&nzb_xml, "last_seg.bin");
-        assert_eq!(mids.len(), 4);
-        let last_mid = mids.last().unwrap().clone();
-        let corrupt_last = corrupt_yenc_payload_crc(articles.get(&last_mid).unwrap());
-
-        let primary_st = Arc::new(MockNntpState::default());
-        primary_st.insert_articles(articles.clone());
-        primary_st.push_script(
-            &last_mid,
-            ScriptedResponse::DelayThen {
-                delay: Duration::from_millis(30),
-                inner: Box::new(ScriptedResponse::Body(corrupt_last)),
-            },
-        );
-
-        let backup_st = Arc::new(MockNntpState::default());
-        backup_st.insert_articles(articles);
-
-        let h = EngineTestHarness::builder()
-            .with_state(Arc::clone(&primary_st))
-            .server_name("primary")
-            .connections(1)
-            .articles_per_request(1)
-            .add_plain_server(Arc::clone(&backup_st), |s| s.connections = 1)
-            .build()
-            .await;
-
-        let nzo_id = h
-            .add_nzb_with_opts(
-                "last_seg_noninline.nzb",
-                &nzb_xml,
-                AddJobOptions {
-                    name: Some("LastSegFailoverNonInline".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-
-        tokio::time::timeout(Duration::from_secs(20), h.engine.run_until_idle())
-            .await
-            .expect("last-segment non-inline failover must complete without deadlocking")
-            .unwrap();
-
-        let hist = h.history(&nzo_id);
-        assert_eq!(
-            hist.status, "Completed",
-            "last-segment corrupt yEnc must fail over to backup cleanly: {:?}",
-            hist.fail_message
-        );
-        let final_bytes =
-            std::fs::read(published_file_path(&hist.storage, "last_seg.bin")).unwrap();
-        assert_eq!(sha256_hex(&final_bytes), expected_sha);
-
-        assert_eq!(primary_st.requests_for(&last_mid), 1);
-        assert_eq!(backup_st.requests_for(&last_mid), 1);
-        assert_eq!(
-            backup_st.requested_ids.lock().len(),
-            1,
-            "backup must only be queried for the corrupt last segment"
-        );
-    }
-}
-
-/// PAR2 recovery volume fetch (`EnginePar2Fetcher` high-priority `fetch_stream_dynamic`):
-/// Missing data segment forces `Repairing`. First PAR2 recovery volume (`vol00+01.par2`) has
-/// >= 530 segments — strictly exceeding `EnginePar2Fetcher`'s `res_tx` bounded channel cap (512)
-/// — while saturating `primary`'s 1 connection. Segment 1 is `430` on `primary` and returns a
-/// 2-byte corrupt body (`\r\n`) on `backup`, while segment 2 delays briefly on `primary`.
 #[tokio::test]
 async fn test_par2_recovery_corrupt_backup_does_not_deadlock() {
     let tmp = TempDir::new().unwrap();
@@ -1220,16 +971,9 @@ async fn test_par2_recovery_corrupt_backup_does_not_deadlock() {
         expected_sha
     );
 
-    assert_eq!(
-        primary_st.requests_for(&bad_par2_mid),
-        1,
-        "primary must be asked for corrupt PAR2 recovery segment only once"
-    );
+    assert_eq!(primary_st.requests_for(&bad_par2_mid), 1);
     assert_eq!(backup_st.requests_for(&bad_par2_mid), 1);
-    assert!(
-        primary_st.requests_for(&vol1_mids[0]) >= 1,
-        "round 2 must fetch fallback recovery volume vol01+02.par2 after vol00+01.par2 corruption"
-    );
+    assert!(primary_st.requests_for(&vol1_mids[0]) >= 1);
 
     let backup_stats = h
         .engine
@@ -1241,10 +985,6 @@ async fn test_par2_recovery_corrupt_backup_does_not_deadlock() {
     assert_eq!(backup_stats.articles_success, 0);
 }
 
-/// Saturated primary (`connections = 1`, `articles_per_request = 2`, >= 50 segments) returns
-/// corrupt yEnc (`pcrc32` mismatch) on segment 3 while `backup` holds the intact segment.
-/// Must complete with exact SHA-256 within timeout, query `backup` ONLY for segment 3 (`== 1`),
-/// and never re-query `primary` (`== 1`).
 #[tokio::test]
 async fn test_corrupt_crc_primary_saturated_fails_over_without_deadlock() {
     let seg_size = 1024usize;
@@ -1257,7 +997,7 @@ async fn test_corrupt_crc_primary_saturated_fails_over_without_deadlock() {
     );
 
     let mids = file_segment_message_ids(&nzb_xml, "saturated_crc.bin");
-    assert!(mids.len() >= 50, "must have >= 50 segments");
+    assert!(mids.len() >= 50);
     let bad_mid = mids[2].clone();
     let corrupt_seg3 = corrupt_yenc_payload_crc(articles.get(&bad_mid).unwrap());
 
@@ -1309,17 +1049,9 @@ async fn test_corrupt_crc_primary_saturated_fails_over_without_deadlock() {
         std::fs::read(published_file_path(&hist.storage, "saturated_crc.bin")).unwrap();
     assert_eq!(sha256_hex(&final_bytes), expected_sha);
 
-    assert_eq!(
-        primary_st.requests_for(&bad_mid),
-        1,
-        "primary must not be re-queried for corrupt segment 3"
-    );
+    assert_eq!(primary_st.requests_for(&bad_mid), 1);
     assert_eq!(backup_st.requests_for(&bad_mid), 1);
-    assert_eq!(
-        backup_st.requested_ids.lock().len(),
-        1,
-        "backup must only be queried for corrupt segment 3"
-    );
+    assert_eq!(backup_st.requested_ids.lock().len(), 1);
 
     let stats = h.engine.server_stats();
     let primary_stats = stats
@@ -1336,11 +1068,6 @@ async fn test_corrupt_crc_primary_saturated_fails_over_without_deadlock() {
     assert_eq!(backup_stats.articles_failed, 0);
 }
 
-/// P1-1 E2E regression: when one connection of a multi-connection `primary` provider fails auth
-/// (`481`) and deactivates `primary` while a sibling connection already has an in-flight `BODY`
-/// that subsequently suffers a transient disconnect (`DisconnectMidBody`), the sibling worker
-/// must fail those in-flight + pipelined segments over to `backup` instead of re-queuing them
-/// onto the dead `primary` group queue and hanging the download forever.
 #[tokio::test]
 async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_download() {
     let seg_size = 2048usize;
@@ -1356,7 +1083,7 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
         seg_size,
     );
     let mids = file_segment_message_ids(&nzb_xml, "auth_race.bin");
-    assert_eq!(mids.len(), 6, "fixture must produce exactly 6 segments");
+    assert_eq!(mids.len(), 6);
 
     let primary_st = Arc::new(MockNntpState::default());
     *primary_st.auth.lock() = Some(("u".into(), "p".into()));
@@ -1437,9 +1164,8 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
 
     let mut ready = false;
     for _ in 0..250 {
-        let backup_reqs = backup_st.requested_ids.lock().len();
-        let primary_reqs = primary_st.requested_ids.lock().len();
-        if backup_reqs >= 4 && primary_reqs >= 1 {
+        if backup_st.requested_ids.lock().len() >= 4 && !primary_st.requested_ids.lock().is_empty()
+        {
             ready = true;
             break;
         }
@@ -1462,28 +1188,16 @@ async fn test_provider_auth_death_during_inflight_disconnect_does_not_hang_downl
         .unwrap();
 
     let hist = h.history(&nzo_id);
-    assert_eq!(
-        hist.status, "Completed",
-        "backup must recover all 6 segments after primary auth death + disconnect: {:?}",
-        hist.fail_message
-    );
+    assert_eq!(hist.status, "Completed", "{:?}", hist.fail_message);
     let final_bytes = std::fs::read(published_file_path(&hist.storage, "auth_race.bin")).unwrap();
     assert_eq!(sha256_hex(&final_bytes), expected_sha);
 
-    assert_eq!(backup_st.requested_ids.lock().len(), 6, "backup must serve all 6 segments");
+    assert_eq!(backup_st.requested_ids.lock().len(), 6);
     for mid in &mids {
-        assert_eq!(
-            backup_st.requests_for(mid),
-            1,
-            "backup must receive segment {mid} exactly once"
-        );
+        assert_eq!(backup_st.requests_for(mid), 1);
     }
 }
 
-/// P1 E2E regression: two same-priority (`priority = 0`) providers (`prov_a`, `prov_b`) with low
-/// `max_inflight_articles` (`2` and `1`) where `prov_a` returns `430` on segment 1 while `prov_b`
-/// holds all 6 valid segments. Must neither hang nor return a false `430`, and `prov_b` must
-/// serve the missing segment so the job completes with exact SHA-256.
 #[tokio::test]
 async fn test_same_tier_providers_low_max_inflight_articles_does_not_hang_or_false_430() {
     for max_inflight in [2usize, 1usize] {
@@ -1498,7 +1212,7 @@ async fn test_same_tier_providers_low_max_inflight_articles_does_not_hang_or_fal
             seg_size,
         );
         let mids = file_segment_message_ids(&nzb_xml, "same_tier.bin");
-        assert_eq!(mids.len(), 6, "fixture must produce exactly 6 segments");
+        assert_eq!(mids.len(), 6);
         let missing_mid = mids[0].clone();
 
         let prov_a_st = Arc::new(MockNntpState::default());
@@ -1545,23 +1259,10 @@ async fn test_same_tier_providers_low_max_inflight_articles_does_not_hang_or_fal
             .unwrap();
 
         let hist = h.history(&nzo_id);
-        assert_eq!(
-            hist.status, "Completed",
-            "max_inflight={max_inflight}: job must complete without false 430: {:?}",
-            hist.fail_message
-        );
+        assert_eq!(hist.status, "Completed", "{:?}", hist.fail_message);
         let final_bytes =
             std::fs::read(published_file_path(&hist.storage, "same_tier.bin")).unwrap();
-        assert_eq!(
-            sha256_hex(&final_bytes),
-            expected_sha,
-            "max_inflight={max_inflight}: published payload SHA-256 mismatch"
-        );
-        assert!(
-            prov_b_st.requests_for(&missing_mid) >= 1,
-            "max_inflight={max_inflight}: prov_b must serve segment 1 missing on prov_a (prov_b={}, prov_a={})",
-            prov_b_st.requests_for(&missing_mid),
-            prov_a_st.requests_for(&missing_mid),
-        );
+        assert_eq!(sha256_hex(&final_bytes), expected_sha);
+        assert!(prov_b_st.requests_for(&missing_mid) >= 1);
     }
 }

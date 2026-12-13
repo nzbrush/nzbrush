@@ -1,8 +1,7 @@
 mod common;
 
-use common::EngineTestHarness;
+use common::{assert_job_completed_file_sha, EngineTestHarness};
 use jiff::Timestamp;
-use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,
     PostProcessLevel, RssFeedConfig, ScheduleAction, ScheduleItem, SmtpTlsMode, TlsVerifyLevel,
@@ -24,20 +23,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// Pure-Rust compressed + AES-256-CBC/PBKDF2 RAR5, compressed + AES-128-CBC/SHA-1 RAR4,
-/// wrong-password pause -> right-password resume, and RAR5 Direct Unpack!
 #[tokio::test]
 async fn test_rar5_compressed_crypto_and_direct_unpack() {
     let tmp = TempDir::new().unwrap();
     let stage = tmp.path().join("stage");
     std::fs::create_dir_all(&stage).unwrap();
 
-    let mut payload_a = Vec::new();
-    for i in 0..400u32 {
-        payload_a.extend_from_slice(
-            format!("RAR5-LZ77-HUFFMAN-CRYPTO-RECORD-{i:04}-PATTERN-DATA\n").as_bytes(),
-        );
-    }
+    let payload_a: Vec<u8> = (0..400u32)
+        .flat_map(|i| {
+            format!("RAR5-LZ77-HUFFMAN-CRYPTO-RECORD-{i:04}-PATTERN-DATA\n").into_bytes()
+        })
+        .collect();
     let payload_b = deterministic_bytes(8192, 77);
     let expected_a_sha = sha256_hex(&payload_a);
     let expected_b_sha = sha256_hex(&payload_b);
@@ -63,7 +59,6 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .build()
         .await;
 
-    // Submit with WRONG password first -> must pause without silent corruption
     let (nzo_id, paused_job) = h_enc
         .run_nzb_with_opts(
             "rar5_enc.nzb",
@@ -78,7 +73,6 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .await;
     assert_eq!(paused_job.status, JobStatus::Paused);
 
-    // Update password to the real one & resume -> must unpack exact SHA-256 payloads!
     h_enc
         .engine
         .change_job_options(&nzo_id, None, None, None, Some("CorrectRar5Pass!".into()))
@@ -86,16 +80,8 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
     h_enc.engine.resume_job(&nzo_id).unwrap();
     h_enc.run_until_idle().await;
     let done_job = h_enc.job(&nzo_id);
-    assert_eq!(done_job.status, JobStatus::Completed);
-    let final_dir = done_job.final_dir.unwrap();
-    assert_eq!(
-        sha256_hex(&std::fs::read(final_dir.join("movie.mkv")).unwrap()),
-        expected_a_sha
-    );
-    assert_eq!(
-        sha256_hex(&std::fs::read(final_dir.join("subs.srt")).unwrap()),
-        expected_b_sha
-    );
+    assert_job_completed_file_sha(&done_job, "movie.mkv", &expected_a_sha);
+    assert_job_completed_file_sha(&done_job, "subs.srt", &expected_b_sha);
 
     // 1B. Unencrypted compressed RAR5 Direct Unpack
     let rar5_du_vols = create_rar5_volumes(
@@ -115,17 +101,13 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         .build()
         .await;
     let (_, du_done) = h_du
-        .run_nzb_with_opts(
+        .run_named_nzb(
             "rar5_du.nzb",
             &du_xml,
-            AddJobOptions {
-                name: Some("rar5_du_release".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "rar5_du_release",
+            PostProcessLevel::Delete,
         )
         .await;
-    assert_eq!(du_done.status, JobStatus::Completed);
     assert!(
         du_done.stage_log.iter().any(|s| {
             s.name.to_ascii_lowercase().contains("unpack")
@@ -136,15 +118,8 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         "expected Direct Unpack stage entry in {:?}",
         du_done.stage_log
     );
-    let du_final = du_done.final_dir.unwrap();
-    assert_eq!(
-        sha256_hex(&std::fs::read(du_final.join("ep1.bin")).unwrap()),
-        expected_a_sha
-    );
-    assert_eq!(
-        sha256_hex(&std::fs::read(du_final.join("ep2.bin")).unwrap()),
-        expected_b_sha
-    );
+    assert_job_completed_file_sha(&du_done, "ep1.bin", &expected_a_sha);
+    assert_job_completed_file_sha(&du_done, "ep2.bin", &expected_b_sha);
 
     // 1C. Compressed + Real AES-128-CBC/SHA-1 RAR4 multi-volume
     let rar4_vols = create_rar4_volumes_real(
@@ -170,14 +145,9 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
             },
         )
         .await;
-    assert_eq!(r4_done.status, JobStatus::Completed);
-    assert_eq!(
-        sha256_hex(&std::fs::read(r4_done.final_dir.unwrap().join("doc.txt")).unwrap()),
-        expected_a_sha
-    );
+    assert_job_completed_file_sha(&r4_done, "doc.txt", &expected_a_sha);
 }
 
-/// Live daemon periodic RSS polling (no manual `rss_now`) AND automatic Schedule ticker firing!
 #[tokio::test]
 async fn test_daemon_periodic_rss_and_schedule_loops() {
     let http_state = Arc::new(MockHttpState::default());
@@ -223,8 +193,6 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
         .await;
     assert_eq!(h.engine.config_snapshot().bandwidth_limit_bps, 500_000);
 
-    // Add schedule AFTER startup so startup recomputation did NOT already apply it;
-    // the background schedule loop must fire it automatically!
     h.engine.update_config(|c| {
         c.schedules.push(ScheduleItem {
             id: "live_speed_cap".into(),
@@ -260,19 +228,10 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
     }
 
     loops.abort_all();
-
-    assert!(
-        rss_hit,
-        "Background RSS loop must poll mock feed automatically without manual rss_now"
-    );
-    assert!(
-        sched_fired,
-        "Background schedule ticker must fire due schedule and update bandwidth_limit_bps automatically"
-    );
+    assert!(rss_hit);
+    assert!(sched_fired);
 }
 
-/// HTTP API contract fixes (`delete_nzf` with `nzf_id`, `move_nzf_bulk`, `queue&name=sort`,
-/// `queue&name=speedlimit`, and real live `kbpersec` / `timeleft`).
 #[tokio::test]
 async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     let f1 = deterministic_bytes(32 * 1024, 1);
@@ -290,222 +249,121 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     let (charlie_xml, charlie_art) = build_nzb_simple("charlie", &[("c.bin", &f1)], 8192);
     let (bravo_xml, bravo_art) = build_nzb_simple("bravo", &[("b.bin", &f1)], 8192);
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(alpha_art);
-    nntp_state.insert_articles(charlie_art);
-    nntp_state.insert_articles(bravo_art);
-
     let h = EngineTestHarness::builder()
-        .with_state(nntp_state)
+        .articles(alpha_art)
+        .articles(charlie_art)
+        .articles(bravo_art)
         .server_name("srv1")
         .configure(|cfg| cfg.api_key = "test_full_key".into())
         .build()
         .await;
     h.engine.pause_global(None).await;
+    let api = h.spawn_api("test_full_key").await;
 
-    let (addr, srv_handle) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let base = format!("http://{addr}/api");
-    let client = reqwest::Client::new();
+    let mut job_ids = Vec::new();
+    for (fname, xml, name) in [
+        ("charlie.nzb", &charlie_xml, "Charlie"),
+        ("alpha.nzb", &alpha_xml, "Alpha"),
+        ("bravo.nzb", &bravo_xml, "Bravo"),
+    ] {
+        job_ids.push(
+            h.add_nzb_with_opts(
+                fname,
+                xml,
+                AddJobOptions {
+                    name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .nzo_ids
+            .remove(0),
+        );
+    }
+    let (id_a, id_b) = (&job_ids[1], &job_ids[2]);
 
-    // Enqueue Charlie, Alpha, Bravo
-    h.add_nzb_with_opts(
-        "charlie.nzb",
-        &charlie_xml,
-        AddJobOptions {
-            name: Some("Charlie".into()),
-            ..Default::default()
-        },
-    )
-    .await;
-    let id_a = h
-        .add_nzb_with_opts(
-            "alpha.nzb",
-            &alpha_xml,
-            AddJobOptions {
-                name: Some("Alpha".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .nzo_ids[0]
-        .clone();
-    let id_b = h
-        .add_nzb_with_opts(
-            "bravo.nzb",
-            &bravo_xml,
-            AddJobOptions {
-                name: Some("Bravo".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .nzo_ids[0]
-        .clone();
-
-    // 1. get_files -> delete_nzf using exact `nzf_id` returned by `get_files`!
-    let files_res: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // 1. get_files -> delete_nzf using exact `nzf_id`
+    let files_res = api.get_json(&format!("mode=get_files&value={id_a}")).await;
     let files = files_res["files"].as_array().unwrap();
     assert_eq!(files.len(), 3);
     let second_nzf_id = files[1]["nzf_id"].as_str().unwrap().to_string();
     let third_nzf_id = files[2]["nzf_id"].as_str().unwrap().to_string();
 
-    let del_res: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=queue&name=delete_nzf&value={id_a}&value2={second_nzf_id}&apikey=test_full_key"
+    let del_res = api
+        .get_json(&format!(
+            "mode=queue&name=delete_nzf&value={id_a}&value2={second_nzf_id}"
         ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(del_res["status"], true, "delete_nzf with nzf_id must succeed");
+        .await;
+    assert_eq!(del_res["status"], true);
 
-    let files_after: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let files_after = api.get_json(&format!("mode=get_files&value={id_a}")).await;
     let rem = files_after["files"].as_array().unwrap();
     assert_eq!(rem.len(), 2);
-    assert!(rem.iter().all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
+    assert!(rem
+        .iter()
+        .all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
 
-    // 2. move_nzf_bulk -> move `c_third.bin` to position 0 (must return 200 + status:true)
-    let move_resp = client
-        .get(format!(
-            "{base}?mode=move_nzf_bulk&value={id_a}&nzf_ids={third_nzf_id}&pos=0&apikey=test_full_key"
-        ))
+    // 2. move_nzf_bulk -> move `c_third.bin` to position 0
+    let move_resp = api
+        .client
+        .get(api.api_url(&format!(
+            "mode=move_nzf_bulk&value={id_a}&nzf_ids={third_nzf_id}&pos=0"
+        )))
         .send()
         .await
         .unwrap();
     assert_eq!(move_resp.status(), 200);
     let move_json: serde_json::Value = move_resp.json().await.unwrap();
     assert_eq!(move_json["status"], true);
-    let files_reordered: serde_json::Value = client
-        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(files_reordered["files"][0]["filename"].as_str(), Some("c_third.bin"));
+    let files_reordered = api.get_json(&format!("mode=get_files&value={id_a}")).await;
+    assert_eq!(
+        files_reordered["files"][0]["filename"].as_str(),
+        Some("c_third.bin")
+    );
 
-    // 3. queue&name=sort -> asc and desc actually reorder queue slots!
-    let sort_asc: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=queue&name=sort&sort=name&dir=asc&apikey=test_full_key"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(sort_asc["status"], true);
+    // 3. queue&name=sort -> asc and desc reorder queue slots
+    for (dir_param, expected_names) in [
+        ("asc", ["Alpha", "Bravo", "Charlie"]),
+        ("desc", ["Charlie", "Bravo", "Alpha"]),
+    ] {
+        let sort_res = api
+            .get_json(&format!("mode=queue&name=sort&sort=name&dir={dir_param}"))
+            .await;
+        assert_eq!(sort_res["status"], true);
+        let q = api.get_json("mode=queue").await;
+        let names: Vec<&str> = q["queue"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expected_names);
+    }
 
-    let q_asc: serde_json::Value = client
-        .get(format!("{base}?mode=queue&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let names_asc: Vec<&str> = q_asc["queue"]["slots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["filename"].as_str().unwrap())
-        .collect();
-    assert_eq!(names_asc, vec!["Alpha", "Bravo", "Charlie"]);
-
-    let sort_desc: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=queue&name=sort&sort=name&dir=desc&apikey=test_full_key"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(sort_desc["status"], true);
-
-    let q_desc: serde_json::Value = client
-        .get(format!("{base}?mode=queue&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let names_desc: Vec<&str> = q_desc["queue"]["slots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["filename"].as_str().unwrap())
-        .collect();
-    assert_eq!(names_desc, vec!["Charlie", "Bravo", "Alpha"]);
-
-    // 4. queue&name=speedlimit -> actually updates speedlimit and returns status:true
-    let sl_res: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=queue&name=speedlimit&value=2M&apikey=test_full_key"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // 4. queue&name=speedlimit -> updates speedlimit and returns status:true
+    let sl_res = api.get_json("mode=queue&name=speedlimit&value=2M").await;
     assert_eq!(sl_res["status"], true);
     assert_eq!(sl_res["speedlimit"], 2 * 1024 * 1024);
-    assert_eq!(h.engine.config_snapshot().bandwidth_limit_bps, 2 * 1024 * 1024);
+    assert_eq!(
+        h.engine.config_snapshot().bandwidth_limit_bps,
+        2 * 1024 * 1024
+    );
 
     // 5. Live download speed & ETA: resume and download Charlie while Alpha/Bravo remain queued
     h.engine.set_speed_limit(0);
     h.engine.resume_global().await;
-    h.engine.pause_job(&id_a).unwrap();
-    h.engine.pause_job(&id_b).unwrap();
+    h.engine.pause_job(id_a).unwrap();
+    h.engine.pause_job(id_b).unwrap();
     h.engine.process_next_job().await.unwrap();
 
-    let q_live: serde_json::Value = client
-        .get(format!("{base}?mode=queue&apikey=test_full_key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let q_live = api.get_json("mode=queue").await;
     let kbps: f64 = q_live["queue"]["kbpersec"].as_str().unwrap().parse().unwrap();
-    assert!(
-        kbps > 0.0,
-        "Live kbpersec should be > 0 after downloading Charlie, got {kbps}"
-    );
-    assert_ne!(
-        q_live["queue"]["timeleft"].as_str().unwrap(),
-        "0:00:00",
-        "Queue timeleft should be dynamically computed for remaining jobs"
-    );
+    assert!(kbps > 0.0, "got {kbps}");
+    assert_ne!(q_live["queue"]["timeleft"].as_str().unwrap(), "0:00:00");
 
-    srv_handle.abort();
+    api.shutdown();
 }
 
-/// Concurrent Download while Post-Processing runs, Zero-Reread CRC32-combine,
-/// Provider Expiry Alert, and Distinct TLS Verify Levels (Minimal vs Medium) + ssl_ciphers.
 #[tokio::test]
 async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     let tmp = TempDir::new().unwrap();
@@ -535,12 +393,9 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     let (xml1, art1) = build_nzb_simple("job1_slow_pp", &[("f1.bin", &data1)], 8192);
     let (xml2, art2) = build_nzb_simple("job2_fast_dl", &[("f2.bin", &data2)], 8192);
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(art1);
-    nntp_state.insert_articles(art2);
-
     let h = EngineTestHarness::builder()
-        .with_state(nntp_state)
+        .articles(art1)
+        .articles(art2)
         .server_name("expiring_srv")
         .primary_server_cfg(|s| s.expire_date = Some("2020-01-01".into()))
         .direct_write(true)
@@ -553,12 +408,9 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
         .await;
 
     let alerts = h.engine.check_and_notify_server_expiries().await;
-    assert!(
-        alerts
-            .iter()
-            .any(|m| m.contains("expiring_srv") && m.contains("expired")),
-        "Expected expiry alert, got {alerts:?}"
-    );
+    assert!(alerts
+        .iter()
+        .any(|m| m.contains("expiring_srv") && m.contains("expired")));
     assert!(!h.engine.diagnostics().expiry_warnings.is_empty());
 
     let j1 = h
@@ -573,103 +425,93 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
             },
         )
         .await
-        .nzo_ids[0]
-        .clone();
+        .nzo_ids
+        .remove(0);
     let j2 = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "j2.nzb",
             &xml2,
-            AddJobOptions {
-                name: Some("Job2ConcurrentDL".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "Job2ConcurrentDL",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids[0]
-        .clone();
+        .await;
 
     let loops = h.engine.spawn_background_loops();
 
     let mut job2_downloaded_while_job1_in_pp = false;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(25)).await;
-        if marker_started.exists() && !marker_finished.exists() {
-            if let Some(j2_rec) = h.engine.get_job(&j2).unwrap() {
-                if j2_rec.status == JobStatus::Verifying || j2_rec.status == JobStatus::Completed {
-                    job2_downloaded_while_job1_in_pp = true;
-                }
-            }
+        if marker_started.exists()
+            && !marker_finished.exists()
+            && h.engine
+                .get_job(&j2)
+                .unwrap()
+                .is_some_and(|r| matches!(r.status, JobStatus::Verifying | JobStatus::Completed))
+        {
+            job2_downloaded_while_job1_in_pp = true;
         }
-        let s1 = h.job(&j1).status;
-        let s2 = h.job(&j2).status;
-        if s1 == JobStatus::Completed && s2 == JobStatus::Completed {
+        if h.job(&j1).status == JobStatus::Completed && h.job(&j2).status == JobStatus::Completed {
             break;
         }
     }
     loops.abort_all();
 
-    assert!(
-        job2_downloaded_while_job1_in_pp,
-        "Job 2 must finish downloading concurrently while Job 1 is still in post-processing!"
-    );
-    assert_eq!(
-        h.engine.diagnostics().disk_bytes_read,
-        0,
-        "Expected 0 disk bytes re-read on finalize via GF(2) CRC32-combine!"
-    );
+    assert!(job2_downloaded_while_job1_in_pp);
+    assert_eq!(h.engine.diagnostics().disk_bytes_read, 0);
 
     // Distinct TLS Verify Levels (Minimal vs Medium) and ssl_ciphers validation
     let wrong_host_certs = generate_test_tls_certs(&["wrong-host.example"]);
     let tls_srv =
         MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &wrong_host_certs).await;
 
-    let mut s_med = named_server_cfg("tls_med", tls_srv.addr.port(), 1, 0);
-    s_med.ssl = true;
-    s_med.ssl_verify = TlsVerifyLevel::Medium;
-    s_med.custom_ca_pem = Some(wrong_host_certs.ca_pem.clone());
-    assert!(
-        NntpConnection::connect(&s_med, &Default::default()).await.is_err(),
-        "TlsVerifyLevel::Medium must reject hostname mismatch"
-    );
-
-    let mut s_min_ok = s_med.clone();
-    s_min_ok.ssl_verify = TlsVerifyLevel::Minimal;
-    assert!(
-        NntpConnection::connect(&s_min_ok, &Default::default()).await.is_ok(),
-        "TlsVerifyLevel::Minimal with trusted CA should accept valid chain despite hostname mismatch"
-    );
-
-    let mut s_min_bad = s_min_ok.clone();
-    s_min_bad.custom_ca_pem = None;
-    assert!(
-        NntpConnection::connect(&s_min_bad, &Default::default()).await.is_err(),
-        "TlsVerifyLevel::Minimal without trusted CA must still reject untrusted certs"
-    );
+    for (level, ca_pem, expect_ok) in [
+        (
+            TlsVerifyLevel::Medium,
+            Some(wrong_host_certs.ca_pem.clone()),
+            false,
+        ),
+        (
+            TlsVerifyLevel::Minimal,
+            Some(wrong_host_certs.ca_pem.clone()),
+            true,
+        ),
+        (TlsVerifyLevel::Minimal, None, false),
+    ] {
+        let mut s = named_server_cfg("tls_verify", tls_srv.addr.port(), 1, 0);
+        s.ssl = true;
+        s.ssl_verify = level;
+        s.custom_ca_pem = ca_pem;
+        assert_eq!(
+            NntpConnection::connect(&s, &Default::default())
+                .await
+                .is_ok(),
+            expect_ok
+        );
+    }
     tls_srv.shutdown();
 
     let good_certs = generate_test_tls_certs(&["127.0.0.1", "localhost"]);
-    let tls_srv2 = MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
+    let tls_srv2 =
+        MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
 
-    let mut s_cipher_ok = named_server_cfg("tls_c_ok", tls_srv2.addr.port(), 1, 0);
-    s_cipher_ok.ssl = true;
-    s_cipher_ok.ssl_verify = TlsVerifyLevel::Strict;
-    s_cipher_ok.custom_ca_pem = Some(good_certs.ca_pem.clone());
-    s_cipher_ok.ssl_ciphers = "TLS_AES_256_GCM_SHA384".into();
-    assert!(
-        NntpConnection::connect(&s_cipher_ok, &Default::default()).await.is_ok(),
-        "Valid ssl_ciphers should connect cleanly"
-    );
-
-    let mut s_cipher_bad = s_cipher_ok.clone();
-    s_cipher_bad.ssl_ciphers = "BOGUS_UNSUPPORTED_CIPHER_SUITE".into();
-    assert!(
-        NntpConnection::connect(&s_cipher_bad, &Default::default()).await.is_err(),
-        "Unsupported ssl_ciphers must fail explicitly"
-    );
+    for (ciphers, expect_ok) in [
+        ("TLS_AES_256_GCM_SHA384", true),
+        ("BOGUS_UNSUPPORTED_CIPHER_SUITE", false),
+    ] {
+        let mut s = named_server_cfg("tls_ciphers", tls_srv2.addr.port(), 1, 0);
+        s.ssl = true;
+        s.ssl_verify = TlsVerifyLevel::Strict;
+        s.custom_ca_pem = Some(good_certs.ca_pem.clone());
+        s.ssl_ciphers = ciphers.into();
+        assert_eq!(
+            NntpConnection::connect(&s, &Default::default())
+                .await
+                .is_ok(),
+            expect_ok
+        );
+    }
 }
 
-/// SMTP STARTTLS, SMTP Implicit TLS, Apprise multi-URL dispatcher with failure isolation.
 #[tokio::test]
 async fn test_smtp_tls_apprise_and_desktop_notifications() {
     let tmp = TempDir::new().unwrap();
@@ -685,42 +527,53 @@ async fn test_smtp_tls_apprise_and_desktop_notifications() {
     let http_state = Arc::new(MockHttpState::default());
     let http_srv = MockHttpServer::start(http_state.clone()).await;
 
+    let smtp_chan = |name: &str,
+                     port: u16,
+                     user: &str,
+                     pass: &str,
+                     to: &str,
+                     tmpl: &str,
+                     tls_mode: SmtpTlsMode,
+                     ca_pem: String| NotificationChannel {
+        name: name.into(),
+        enabled: true,
+        kind: NotificationChannelKind::Smtp {
+            host: "127.0.0.1".into(),
+            port,
+            username: user.into(),
+            password: pass.into(),
+            from: "nzbrush@local".into(),
+            to: vec![to.into()],
+            template: Some(tmpl.into()),
+            tls_mode,
+            custom_ca_pem: Some(ca_pem),
+        },
+        events: vec![NotifyEvent::Complete],
+        categories: vec![],
+    };
+
     let mut cfg = Config::with_base_dir(tmp.path().join("notify_data"));
     cfg.notifications = vec![
-        NotificationChannel {
-            name: "smtp_starttls".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Smtp {
-                host: "127.0.0.1".into(),
-                port: smtp_starttls.addr.port(),
-                username: "u".into(),
-                password: "p".into(),
-                from: "nzbrush@local".into(),
-                to: vec!["admin@local".into()],
-                template: Some("STARTTLS:{title}".into()),
-                tls_mode: SmtpTlsMode::StartTls,
-                custom_ca_pem: Some(certs1.ca_pem),
-            },
-            events: vec![NotifyEvent::Complete],
-            categories: vec![],
-        },
-        NotificationChannel {
-            name: "smtp_implicit".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Smtp {
-                host: "127.0.0.1".into(),
-                port: smtp_implicit.addr.port(),
-                username: String::new(),
-                password: String::new(),
-                from: "nzbrush@local".into(),
-                to: vec!["ops@local".into()],
-                template: Some("IMPLICIT:{title}".into()),
-                tls_mode: SmtpTlsMode::ImplicitTls,
-                custom_ca_pem: Some(certs2.ca_pem),
-            },
-            events: vec![NotifyEvent::Complete],
-            categories: vec![],
-        },
+        smtp_chan(
+            "smtp_starttls",
+            smtp_starttls.addr.port(),
+            "u",
+            "p",
+            "admin@local",
+            "STARTTLS:{title}",
+            SmtpTlsMode::StartTls,
+            certs1.ca_pem,
+        ),
+        smtp_chan(
+            "smtp_implicit",
+            smtp_implicit.addr.port(),
+            "",
+            "",
+            "ops@local",
+            "IMPLICIT:{title}",
+            SmtpTlsMode::ImplicitTls,
+            certs2.ca_pem,
+        ),
         NotificationChannel {
             name: "apprise_multi".into(),
             enabled: true,
@@ -748,24 +601,18 @@ async fn test_smtp_tls_apprise_and_desktop_notifications() {
         )
         .await;
 
-    assert_eq!(st_starttls.tls_handshakes.load(Ordering::SeqCst), 1);
-    assert_eq!(st_implicit.tls_handshakes.load(Ordering::SeqCst), 1);
-    assert!(st_starttls.emails.lock()[0].used_tls);
-    assert!(st_implicit.emails.lock()[0].used_tls);
-    assert!(
-        recs.iter().any(|r| r.channel == "smtp_starttls" && r.success),
-        "STARTTLS record: {recs:?}"
-    );
-    assert!(
-        recs.iter().any(|r| r.channel == "smtp_implicit" && r.success),
-        "ImplicitTLS record: {recs:?}"
-    );
+    for (chan, st) in [("smtp_starttls", &st_starttls), ("smtp_implicit", &st_implicit)] {
+        assert_eq!(st.tls_handshakes.load(Ordering::SeqCst), 1);
+        assert!(st.emails.lock()[0].used_tls);
+        assert!(recs.iter().any(|r| r.channel == chan && r.success));
+    }
     assert_eq!(http_state.webhooks_received.lock().len(), 1);
-    assert_eq!(http_state.webhooks_received.lock()[0]["title"], "BuildFinished");
+    assert_eq!(
+        http_state.webhooks_received.lock()[0]["title"],
+        "BuildFinished"
+    );
 }
 
-/// Upgraded Web UI controls, Live Server & Category management APIs,
-/// and Full INI (RSS + schedules + notifications) + History JSON Migration.
 #[tokio::test]
 async fn test_webui_live_management_and_full_migration() {
     let h = EngineTestHarness::builder()
@@ -773,20 +620,9 @@ async fn test_webui_live_management_and_full_migration() {
         .configure(|cfg| cfg.api_key = "ui_secret".into())
         .build()
         .await;
-    let (addr, srv_handle) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let client = reqwest::Client::new();
+    let api = h.spawn_api("ui_secret").await;
 
-    // 1. Web UI contains interactive Upload, URL, Indexer Search, Providers & Categories controls
-    let html = client
-        .get(format!("http://{addr}/"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let html = api.get_path("/").await.text().await.unwrap();
     for needle in [
         "mode=addfile",
         "mode=addurl",
@@ -798,43 +634,28 @@ async fn test_webui_live_management_and_full_migration() {
         "stat-speed",
         "stat-eta",
     ] {
-        assert!(html.contains(needle), "Web UI missing expected control '{needle}'");
+        assert!(
+            html.contains(needle),
+            "Web UI missing expected control '{needle}'"
+        );
     }
 
-    // 2. Live set_server / set_category / get_config / del_category / del_server roundtrip
-    let api = format!("http://{addr}/api");
-    let r1: serde_json::Value = client
-        .get(format!(
-            "{api}?mode=set_server&name=new_prov&host=news.example.test&port=563&connections=12&ssl=1&ssl_verify=3&expire_date=2027-06-01&apikey=ui_secret"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r1["status"], true);
+    assert_eq!(
+        api.get_json(
+            "mode=set_server&name=new_prov&host=news.example.test&port=563&connections=12&ssl=1&ssl_verify=3&expire_date=2027-06-01"
+        )
+        .await["status"],
+        true
+    );
+    assert_eq!(
+        api.get_json(
+            "mode=set_category&name=anime&dir=AnimeDir&pp=3&groups=alt.binaries.anime"
+        )
+        .await["status"],
+        true
+    );
 
-    let r2: serde_json::Value = client
-        .get(format!(
-            "{api}?mode=set_category&name=anime&dir=AnimeDir&pp=3&groups=alt.binaries.anime&apikey=ui_secret"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r2["status"], true);
-
-    let cfg_res: serde_json::Value = client
-        .get(format!("{api}?mode=get_config&apikey=ui_secret"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let cfg_res = api.get_json("mode=get_config").await;
     assert!(cfg_res["config"]["servers"]
         .as_array()
         .unwrap()
@@ -848,29 +669,16 @@ async fn test_webui_live_management_and_full_migration() {
         .iter()
         .any(|c| c["name"] == "anime" && c["dir"] == "AnimeDir"));
 
-    let del_cat: serde_json::Value = client
-        .get(format!("{api}?mode=del_category&name=anime&apikey=ui_secret"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(del_cat["status"], true);
+    assert_eq!(
+        api.get_json("mode=del_category&name=anime").await["status"],
+        true
+    );
+    assert_eq!(
+        api.get_json("mode=del_server&name=new_prov").await["status"],
+        true
+    );
+    api.shutdown();
 
-    let del_srv: serde_json::Value = client
-        .get(format!("{api}?mode=del_server&name=new_prov&apikey=ui_secret"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(del_srv["status"], true);
-
-    srv_handle.abort();
-
-    // 3. Full legacy INI migration (RSS + Schedules + Notifications) + History JSON migration
     let legacy_ini = r#"
 [misc]
 api_key = migrated_api
@@ -927,16 +735,15 @@ nscript_script = notify_hook.sh
     assert_eq!(migrated_cfg.rss_rate_mins, 15);
     assert_eq!(report.imported_servers.len(), 1);
     assert_eq!(migrated_cfg.servers[0].ssl_verify, TlsVerifyLevel::Strict);
-    assert_eq!(migrated_cfg.servers[0].expire_date.as_deref(), Some("2028-12-31"));
+    assert_eq!(
+        migrated_cfg.servers[0].expire_date.as_deref(),
+        Some("2028-12-31")
+    );
     assert_eq!(report.imported_rss_feeds.len(), 1);
     assert_eq!(migrated_cfg.rss_feeds[0].name, "TVFeed");
     assert_eq!(migrated_cfg.rss_feeds[0].filters.len(), 1);
     assert_eq!(report.imported_schedules, 2);
-    assert!(
-        report.imported_notifications.len() >= 3,
-        "Expected SMTP + Apprise + Script notification channels imported, got {:?}",
-        report.imported_notifications
-    );
+    assert!(report.imported_notifications.len() >= 3);
 
     let hist_store = StateStore::open(h.dir.path().join("mig_hist.db")).unwrap();
     let legacy_history_json = r#"{
@@ -965,8 +772,10 @@ nscript_script = notify_hook.sh
         ]
       }
     }"#;
-    let count = import_legacy_history_json(&hist_store, legacy_history_json).unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(
+        import_legacy_history_json(&hist_store, legacy_history_json).unwrap(),
+        2
+    );
     let stored = hist_store.list_history(false, false, None, None).unwrap();
     assert_eq!(stored.len(), 2);
     assert!(stored

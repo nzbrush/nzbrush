@@ -1,6 +1,6 @@
-use crate::common::EngineTestHarness;
+use crate::common::{make_nzb_file, nzb_doc_xml, EngineTestHarness};
 use nzbrush_core::config::{Config, PostProcessLevel};
-use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+use nzbrush_core::nzb::{NzbFile, NzbSegment};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
 use nzbrush_core::yenc::encode_yenc;
@@ -27,14 +27,10 @@ const SHARED_HEADER_LEN: usize = 65_536;
 fn build_shared_vhdx_header_64k() -> Vec<u8> {
     let mut hdr = vec![0u8; SHARED_HEADER_LEN];
     hdr[0..8].copy_from_slice(b"vhdxfile");
-    // UTF-16LE creator tag at offset 8
-    let creator = "nzbrush-vhdx-test-creator";
-    for (i, ch) in creator.encode_utf16().enumerate() {
+    for (i, ch) in "nzbrush-vhdx-test-creator".encode_utf16().enumerate() {
         let off = 8 + i * 2;
         hdr[off..off + 2].copy_from_slice(&ch.to_le_bytes());
     }
-    // Non-zero structured header/region metadata throughout the first 64 KiB (including both the
-    // first 16 KiB covered by PAR2 `hash_16k` and the full 64 KiB first slice).
     let mut s = 0x5648_4458_2026_1211u64;
     let (chunks, _) = hdr[64..].as_chunks_mut::<8>();
     for chunk in chunks {
@@ -68,6 +64,7 @@ fn build_vhdx_payload(shared_header: &[u8], total_len: usize, tail_seed: u64) ->
 }
 
 struct VhdxFixture {
+    shared_hdr: Vec<u8>,
     a_bytes: Vec<u8>,
     b_bytes: Vec<u8>,
     c_bytes: Vec<u8>,
@@ -112,6 +109,7 @@ fn build_vhdx_fixture() -> VhdxFixture {
         .expect("a.vol00+08.par2");
 
     VhdxFixture {
+        shared_hdr,
         a_sha256: sha256_hex(&a_bytes),
         b_sha256: sha256_hex(&b_bytes),
         c_sha256: sha256_hex(&c_bytes),
@@ -167,14 +165,12 @@ fn push_multipart_file(
         }
     }
 
-    files.push(NzbFile {
-        poster: "poster@vhdx2.invalid".into(),
-        date: 1_700_000_000,
-        subject: format!(r#""{nzb_filename}" yEnc (1/{total_parts})"#),
-        filename: nzb_filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: segs,
-    });
+    files.push(make_nzb_file(
+        "poster@vhdx2.invalid",
+        nzb_filename,
+        "alt.binaries.test",
+        segs,
+    ));
 }
 
 fn push_single_file(
@@ -188,18 +184,16 @@ fn push_single_file(
     let yenc = encode_yenc(payload, yenc_name, 128, None);
     let wire_len = yenc.len() as u64;
     articles.insert(mid.to_string(), yenc);
-    files.push(NzbFile {
-        poster: "poster@vhdx2.invalid".into(),
-        date: 1_700_000_000,
-        subject: format!(r#""{nzb_filename}" yEnc (1/1)"#),
-        filename: nzb_filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: vec![NzbSegment {
+    files.push(make_nzb_file(
+        "poster@vhdx2.invalid",
+        nzb_filename,
+        "alt.binaries.test",
+        vec![NzbSegment {
             number: 1,
             bytes: wire_len,
             message_id: mid.into(),
         }],
-    });
+    ));
 }
 
 async fn run_case(
@@ -212,16 +206,7 @@ async fn run_case(
     nzbrush_core::state::JobRecord,
     Vec<String>,
 ) {
-    let nzb_xml = NzbDocument {
-        meta: NzbMeta {
-            title: Some(format!("{label}_c{conns}")),
-            ..Default::default()
-        },
-        files,
-        content_hash: String::new(),
-    }
-    .to_xml();
-
+    let nzb_xml = nzb_doc_xml(format!("{label}_c{conns}"), files);
     let h = EngineTestHarness::builder()
         .articles(articles)
         .server_name("primary")
@@ -266,52 +251,306 @@ fn assert_published_exact(
     );
 }
 
+enum VhdxItem<'a> {
+    Single {
+        name: &'a str,
+        mid: &'a str,
+        data: &'a [u8],
+    },
+    Multi {
+        name: &'a str,
+        mid_prefix: &'a str,
+        data: &'a [u8],
+        omit_seg: Option<u32>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum StageCheck {
+    None,
+    DidRepair,
+    Valid24SkippedRepair,
+}
+
+struct VhdxSubcase<'a> {
+    run_label: &'a str,
+    ctx_name: &'a str,
+    items: &'a [VhdxItem<'a>],
+    unrequested_substr: Option<&'a str>,
+    stage_check: StageCheck,
+    published: &'a [(&'a str, usize, &'a str)],
+}
+
 #[tokio::test]
 async fn vhdx2_j1_through_j6_serial_and_parallel_preserve_shared_prefix_siblings() {
     let fx = build_vhdx_fixture();
+    let same_len_b = build_vhdx_payload(&fx.shared_hdr, A_LEN, 0xDDDD_0004);
+    let same_len_b_sha = sha256_hex(&same_len_b);
+    assert_ne!(same_len_b_sha, fx.a_sha256);
+
+    let subcases: &[VhdxSubcase<'_>] = &[
+        // j1: `obf b`, `obf a`, `obf pa`, `obf pav` (data before PAR2)
+        VhdxSubcase {
+            run_label: "vhdx2_j1",
+            ctx_name: "j1",
+            items: &[
+                VhdxItem::Multi {
+                    name: "obf_b_9f2a.bin",
+                    mid_prefix: "j1-b",
+                    data: &fx.b_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "obf_a_1c4d.bin",
+                    mid_prefix: "j1-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Single {
+                    name: "obf_pa_7e01.bin",
+                    mid: "j1-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "obf_pav_8b32.bin",
+                    mid: "j1-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+            ],
+            unrequested_substr: None,
+            stage_check: StageCheck::None,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_b_9f2a.bin", B_LEN, &fx.b_sha256),
+            ],
+        },
+        // j2: `obf pa`, `obf pav`, `obf b` (2.6 MiB), `obf a` (1.56 MiB)
+        VhdxSubcase {
+            run_label: "vhdx2_j2",
+            ctx_name: "j2",
+            items: &[
+                VhdxItem::Single {
+                    name: "obf_pa_7e02.bin",
+                    mid: "j2-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "obf_pav_8b33.bin",
+                    mid: "j2-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_b_9f2b.bin",
+                    mid_prefix: "j2-b",
+                    data: &fx.b_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "obf_a_1c4e.bin",
+                    mid_prefix: "j2-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+            ],
+            unrequested_substr: None,
+            stage_check: StageCheck::None,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_b_9f2b.bin", B_LEN, &fx.b_sha256),
+            ],
+        },
+        // j3: `obf pa`, `obf pav`, `obf c` (932 KiB), `obf a` (1.56 MiB)
+        VhdxSubcase {
+            run_label: "vhdx2_j3",
+            ctx_name: "j3",
+            items: &[
+                VhdxItem::Single {
+                    name: "obf_pa_7e03.bin",
+                    mid: "j3-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "obf_pav_8b34.bin",
+                    mid: "j3-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_c_3d11.bin",
+                    mid_prefix: "j3-c",
+                    data: &fx.c_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "obf_a_1c4f.bin",
+                    mid_prefix: "j3-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+            ],
+            unrequested_substr: None,
+            stage_check: StageCheck::None,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_c_3d11.bin", C_LEN, &fx.c_sha256),
+            ],
+        },
+        // j4: `a.par2`, `a.vol0+8.par2`, `obf b` (2.6 MiB), `a.vhdx` (1.56 MiB)
+        VhdxSubcase {
+            run_label: "vhdx2_j4",
+            ctx_name: "j4",
+            items: &[
+                VhdxItem::Single {
+                    name: "a.par2",
+                    mid: "j4-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "a.vol0+8.par2",
+                    mid: "j4-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_b_9f2c.bin",
+                    mid_prefix: "j4-b",
+                    data: &fx.b_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "a.vhdx",
+                    mid_prefix: "j4-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+            ],
+            unrequested_substr: Some("j4-pav@"),
+            stage_check: StageCheck::None,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_b_9f2c.bin", B_LEN, &fx.b_sha256),
+            ],
+        },
+        // j5: `obf pa`, `obf pav`, `obf b`, `obf a` (missing seg 2 -> repaired by 8 recovery blocks)
+        VhdxSubcase {
+            run_label: "vhdx2_j5",
+            ctx_name: "j5",
+            items: &[
+                VhdxItem::Single {
+                    name: "obf_pa_7e05.bin",
+                    mid: "j5-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "obf_pav_8b35.bin",
+                    mid: "j5-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_b_9f2d.bin",
+                    mid_prefix: "j5-b",
+                    data: &fx.b_bytes,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "obf_a_1c50.bin",
+                    mid_prefix: "j5-a",
+                    data: &fx.a_bytes,
+                    omit_seg: Some(2),
+                },
+            ],
+            unrequested_substr: None,
+            stage_check: StageCheck::DidRepair,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_b_9f2d.bin", B_LEN, &fx.b_sha256),
+            ],
+        },
+        // j6: `obf pa`, `obf pav`, `obf a` (normal obfuscated single file -> still binds & verifies)
+        VhdxSubcase {
+            run_label: "vhdx2_j6",
+            ctx_name: "j6",
+            items: &[
+                VhdxItem::Single {
+                    name: "obf_pa_7e06.bin",
+                    mid: "j6-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "obf_pav_8b36.bin",
+                    mid: "j6-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_a_1c51.bin",
+                    mid_prefix: "j6-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+            ],
+            unrequested_substr: None,
+            stage_check: StageCheck::Valid24SkippedRepair,
+            published: &[("a.vhdx", A_LEN, &fx.a_sha256)],
+        },
+        // j4_same_size: `obf_same_len.bin` has exact same length + first 64 KiB as `a.vhdx`
+        VhdxSubcase {
+            run_label: "vhdx2_j4_same_size",
+            ctx_name: "j4_same_size",
+            items: &[
+                VhdxItem::Single {
+                    name: "a.par2",
+                    mid: "j4s-pa@vhdx2.invalid",
+                    data: &fx.par2_index_bytes,
+                },
+                VhdxItem::Single {
+                    name: "a.vol0+8.par2",
+                    mid: "j4s-pav@vhdx2.invalid",
+                    data: &fx.par2_vol_bytes,
+                },
+                VhdxItem::Multi {
+                    name: "obf_same_len.bin",
+                    mid_prefix: "j4s-b",
+                    data: &same_len_b,
+                    omit_seg: None,
+                },
+                VhdxItem::Multi {
+                    name: "a.vhdx",
+                    mid_prefix: "j4s-a",
+                    data: &fx.a_bytes,
+                    omit_seg: None,
+                },
+            ],
+            unrequested_substr: Some("j4s-pav@"),
+            stage_check: StageCheck::None,
+            published: &[
+                ("a.vhdx", A_LEN, &fx.a_sha256),
+                ("obf_same_len.bin", A_LEN, &same_len_b_sha),
+            ],
+        },
+    ];
 
     for conns in [1usize, 4usize] {
-        // j1: `obf b`, `obf a`, `obf pa`, `obf pav` (data before PAR2)
-        {
-            let mut files = Vec::new();
+        for sc in subcases {
+            let mut files = Vec::with_capacity(sc.items.len());
             let mut arts = HashMap::new();
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_b_9f2a.bin",
-                "obf_b_9f2a.bin",
-                "j1-b",
-                &fx.b_bytes,
-                None,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_a_1c4d.bin",
-                "obf_a_1c4d.bin",
-                "j1-a",
-                &fx.a_bytes,
-                None,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pa_7e01.bin",
-                "obf_pa_7e01.bin",
-                "j1-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pav_8b32.bin",
-                "obf_pav_8b32.bin",
-                "j1-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
+            for item in sc.items {
+                match *item {
+                    VhdxItem::Single { name, mid, data } => {
+                        push_single_file(&mut files, &mut arts, name, name, mid, data);
+                    }
+                    VhdxItem::Multi {
+                        name,
+                        mid_prefix,
+                        data,
+                        omit_seg,
+                    } => {
+                        push_multipart_file(
+                            &mut files, &mut arts, name, name, mid_prefix, data, omit_seg,
+                        );
+                    }
+                }
+            }
 
-            let (dir, job, _) = run_case("vhdx2_j1", conns, files, arts).await;
-            let ctx = format!("j1(conns={conns})");
+            let (dir, job, requested) = run_case(sc.run_label, conns, files, arts).await;
+            let ctx = format!("{}(conns={conns})", sc.ctx_name);
             assert_eq!(
                 job.status,
                 JobStatus::Completed,
@@ -323,473 +562,64 @@ async fn vhdx2_j1_through_j6_serial_and_parallel_preserve_shared_prefix_siblings
                 "{ctx} unexpected warnings: {:?}",
                 job.warnings
             );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_b_9f2a.bin",
-                B_LEN,
-                &fx.b_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
 
-        // j2: `obf pa`, `obf pav`, `obf b` (2.6 MiB), `obf a` (1.56 MiB)
-        {
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pa_7e02.bin",
-                "obf_pa_7e02.bin",
-                "j2-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pav_8b33.bin",
-                "obf_pav_8b33.bin",
-                "j2-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_b_9f2b.bin",
-                "obf_b_9f2b.bin",
-                "j2-b",
-                &fx.b_bytes,
-                None,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_a_1c4e.bin",
-                "obf_a_1c4e.bin",
-                "j2-a",
-                &fx.a_bytes,
-                None,
-            );
+            if let Some(unreq) = sc.unrequested_substr {
+                assert!(
+                    !requested.iter().any(|id| id.contains(unreq)),
+                    "{ctx}: intact canonical a.vhdx should not trigger recovery PAR2 fetch"
+                );
+            }
 
-            let (dir, job, _) = run_case("vhdx2_j2", conns, files, arts).await;
-            let ctx = format!("j2(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_b_9f2b.bin",
-                B_LEN,
-                &fx.b_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
+            match sc.stage_check {
+                StageCheck::None => {}
+                StageCheck::DidRepair => {
+                    let repair_stage = job
+                        .stage_log
+                        .iter()
+                        .find(|s| s.name == "Repair")
+                        .expect("expected Repair stage entry");
+                    assert!(
+                        repair_stage
+                            .actions
+                            .iter()
+                            .any(|a| a.contains("Repaired") || a.contains("Reconstructed")),
+                        "{ctx}: expected PAR2 repair action for missing segment, got {:?}",
+                        repair_stage.actions
+                    );
+                }
+                StageCheck::Valid24SkippedRepair => {
+                    let repair_stage = job
+                        .stage_log
+                        .iter()
+                        .find(|s| s.name == "Repair")
+                        .expect("expected Repair stage entry");
+                    assert!(
+                        repair_stage
+                            .actions
+                            .iter()
+                            .any(|a| a.contains("24/24 slices valid")),
+                        "{ctx}: expected 24/24 slices valid, got {:?}",
+                        repair_stage.actions
+                    );
+                    assert!(
+                        !repair_stage.actions.iter().any(|a| a.contains("Repaired ")),
+                        "{ctx}: expected RS repair to be skipped, got {:?}",
+                        repair_stage.actions
+                    );
+                }
+            }
 
-        // j3: `obf pa`, `obf pav`, `obf c` (932 KiB), `obf a` (1.56 MiB)
-        {
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pa_7e03.bin",
-                "obf_pa_7e03.bin",
-                "j3-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pav_8b34.bin",
-                "obf_pav_8b34.bin",
-                "j3-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_c_3d11.bin",
-                "obf_c_3d11.bin",
-                "j3-c",
-                &fx.c_bytes,
-                None,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_a_1c4f.bin",
-                "obf_a_1c4f.bin",
-                "j3-a",
-                &fx.a_bytes,
-                None,
-            );
-
-            let (dir, job, _) = run_case("vhdx2_j3", conns, files, arts).await;
-            let ctx = format!("j3(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_c_3d11.bin",
-                C_LEN,
-                &fx.c_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
-
-        // j4: `a.par2`, `a.vol0+8.par2`, `obf b` (2.6 MiB), `a.vhdx` (1.56 MiB)
-        {
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "a.par2",
-                "a.par2",
-                "j4-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "a.vol0+8.par2",
-                "a.vol0+8.par2",
-                "j4-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_b_9f2c.bin",
-                "obf_b_9f2c.bin",
-                "j4-b",
-                &fx.b_bytes,
-                None,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "a.vhdx",
-                "a.vhdx",
-                "j4-a",
-                &fx.a_bytes,
-                None,
-            );
-
-            let (dir, job, requested) = run_case("vhdx2_j4", conns, files, arts).await;
-            let ctx = format!("j4(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            assert!(
-                !requested.iter().any(|id| id.contains("j4-pav@")),
-                "{ctx}: intact canonical a.vhdx should not trigger recovery PAR2 fetch"
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_b_9f2c.bin",
-                B_LEN,
-                &fx.b_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
-
-        // j5: `obf pa`, `obf pav`, `obf b`, `obf a` (missing 1 segment -> repaired!)
-        {
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pa_7e05.bin",
-                "obf_pa_7e05.bin",
-                "j5-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pav_8b35.bin",
-                "obf_pav_8b35.bin",
-                "j5-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_b_9f2d.bin",
-                "obf_b_9f2d.bin",
-                "j5-b",
-                &fx.b_bytes,
-                None,
-            );
-            // Omit segment 2 (6 slices = 393,216 B, repaired by 8 recovery blocks in `obf_pav`)
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_a_1c50.bin",
-                "obf_a_1c50.bin",
-                "j5-a",
-                &fx.a_bytes,
-                Some(2),
-            );
-
-            let (dir, job, _) = run_case("vhdx2_j5", conns, files, arts).await;
-            let ctx = format!("j5(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            let repair_stage = job
-                .stage_log
-                .iter()
-                .find(|s| s.name == "Repair")
-                .expect("expected Repair stage entry");
-            assert!(
-                repair_stage
-                    .actions
-                    .iter()
-                    .any(|a| a.contains("Repaired") || a.contains("Reconstructed")),
-                "{ctx}: expected PAR2 repair action for missing segment, got {:?}",
-                repair_stage.actions
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_b_9f2d.bin",
-                B_LEN,
-                &fx.b_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
-
-        // j6: `obf pa`, `obf pav`, `obf a` (normal obfuscated single file -> still binds & verifies)
-        {
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pa_7e06.bin",
-                "obf_pa_7e06.bin",
-                "j6-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "obf_pav_8b36.bin",
-                "obf_pav_8b36.bin",
-                "j6-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_a_1c51.bin",
-                "obf_a_1c51.bin",
-                "j6-a",
-                &fx.a_bytes,
-                None,
-            );
-
-            let (dir, job, _) = run_case("vhdx2_j6", conns, files, arts).await;
-            let ctx = format!("j6(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            let repair_stage = job
-                .stage_log
-                .iter()
-                .find(|s| s.name == "Repair")
-                .expect("expected Repair stage entry");
-            assert!(
-                repair_stage
-                    .actions
-                    .iter()
-                    .any(|a| a.contains("24/24 slices valid")),
-                "{ctx}: expected 24/24 slices valid, got {:?}",
-                repair_stage.actions
-            );
-            assert!(
-                !repair_stage.actions.iter().any(|a| a.contains("Repaired ")),
-                "{ctx}: expected RS repair to be skipped, got {:?}",
-                repair_stage.actions
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-        }
-
-        // j4_same_size: `a.par2`, `a.vol0+8.par2`, `obf_same_len.bin` (EXACT same length as
-        // `a.vhdx` and identical first 64 KiB, different tail), `a.vhdx`.
-        // Size hints match, so Layer 1 (`register_job_filenames` canonical reservation) MUST
-        // prevent `obf_same_len.bin` from stealing `a.vhdx`'s PAR2 `file_id`!
-        {
-            let shared_hdr = build_shared_vhdx_header_64k();
-            let same_len_b = build_vhdx_payload(&shared_hdr, A_LEN, 0xDDDD_0004);
-            let same_len_b_sha = sha256_hex(&same_len_b);
-            assert_ne!(same_len_b_sha, fx.a_sha256);
-
-            let mut files = Vec::new();
-            let mut arts = HashMap::new();
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "a.par2",
-                "a.par2",
-                "j4s-pa@vhdx2.invalid",
-                &fx.par2_index_bytes,
-            );
-            push_single_file(
-                &mut files,
-                &mut arts,
-                "a.vol0+8.par2",
-                "a.vol0+8.par2",
-                "j4s-pav@vhdx2.invalid",
-                &fx.par2_vol_bytes,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "obf_same_len.bin",
-                "obf_same_len.bin",
-                "j4s-b",
-                &same_len_b,
-                None,
-            );
-            push_multipart_file(
-                &mut files,
-                &mut arts,
-                "a.vhdx",
-                "a.vhdx",
-                "j4s-a",
-                &fx.a_bytes,
-                None,
-            );
-
-            let (dir, job, requested) = run_case("vhdx2_j4_same_size", conns, files, arts).await;
-            let ctx = format!("j4_same_size(conns={conns})");
-            assert_eq!(
-                job.status,
-                JobStatus::Completed,
-                "{ctx} failed: {}",
-                job.fail_message
-            );
-            assert!(
-                job.warnings.is_empty(),
-                "{ctx} unexpected warnings: {:?}",
-                job.warnings
-            );
-            assert!(
-                !requested.iter().any(|id| id.contains("j4s-pav@")),
-                "{ctx}: canonical a.vhdx must verify without fetching recovery PAR2"
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "a.vhdx",
-                A_LEN,
-                &fx.a_sha256,
-                &ctx,
-                &job.stage_log,
-            );
-            assert_published_exact(
-                &dir.path().join("complete"),
-                "obf_same_len.bin",
-                A_LEN,
-                &same_len_b_sha,
-                &ctx,
-                &job.stage_log,
-            );
+            let complete = dir.path().join("complete");
+            for &(fname, expected_len, expected_sha) in sc.published {
+                assert_published_exact(
+                    &complete,
+                    fname,
+                    expected_len,
+                    expected_sha,
+                    &ctx,
+                    &job.stage_log,
+                );
+            }
         }
     }
 }
@@ -811,33 +641,13 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
         "res-pa@vhdx2.invalid",
         &fx.par2_index_bytes,
     );
-    push_multipart_file(
-        &mut files,
-        &mut arts,
-        "obf_b_res.bin",
-        "obf_b_res.bin",
-        "res-b",
-        &fx.b_bytes,
-        None,
-    );
-    push_multipart_file(
-        &mut files,
-        &mut arts,
-        "obf_c_res.bin",
-        "obf_c_res.bin",
-        "res-c",
-        &fx.c_bytes,
-        None,
-    );
-    push_multipart_file(
-        &mut files,
-        &mut arts,
-        "obf_a_res.bin",
-        "obf_a_res.bin",
-        "res-a",
-        &fx.a_bytes,
-        None,
-    );
+    for (name, prefix, payload) in [
+        ("obf_b_res.bin", "res-b", fx.b_bytes.as_slice()),
+        ("obf_c_res.bin", "res-c", fx.c_bytes.as_slice()),
+        ("obf_a_res.bin", "res-a", fx.a_bytes.as_slice()),
+    ] {
+        push_multipart_file(&mut files, &mut arts, name, name, prefix, payload, None);
+    }
 
     let dir = tempdir().unwrap();
     let state = Arc::new(MockNntpState::default());
@@ -850,73 +660,55 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
     cfg.servers
         .push(named_server_cfg("primary", srv.addr.port(), 2, 0));
 
-    let nzb_xml = NzbDocument {
-        meta: NzbMeta {
-            title: Some("vhdx2_resume".into()),
-            ..Default::default()
-        },
-        files,
-        content_hash: String::new(),
-    }
-    .to_xml();
+    let nzb_xml = nzb_doc_xml("vhdx2_resume", files);
 
     let nzo_id = {
         let engine = NzbEngine::new(cfg.clone()).unwrap();
         engine.pause_global(None).await;
-        let added = engine
+        let id = engine
             .add_nzb_bytes(
                 "vhdx2_resume.nzb",
                 nzb_xml.as_bytes(),
                 AddJobOptions::default(),
             )
             .await
-            .unwrap();
-        let id = added.nzo_ids[0].clone();
+            .unwrap()
+            .nzo_ids
+            .remove(0);
 
         let mut job = engine.get_job(&id).unwrap().unwrap();
         std::fs::create_dir_all(&job.work_dir).unwrap();
-        // Seed completed `obf_pa_res.bin` (PAR2 index), completed `obf_b_res.bin` (2.63 MiB),
-        // and partial segment 1 of `obf_c_res.bin` (393,216 B of 932,768 B) on disk!
         std::fs::write(job.work_dir.join("obf_pa_res.bin"), &fx.par2_index_bytes).unwrap();
         std::fs::write(job.work_dir.join("obf_b_res.bin"), &fx.b_bytes).unwrap();
         std::fs::write(job.work_dir.join("obf_c_res.bin"), &fx.c_bytes[..SEG_SIZE]).unwrap();
 
         let job_files = engine.get_job_files(&id).unwrap();
-        let f_pa = job_files
-            .iter()
-            .find(|f| f.filename == "obf_pa_res.bin")
-            .unwrap();
-        let f_b = job_files
-            .iter()
-            .find(|f| f.filename == "obf_b_res.bin")
-            .unwrap();
-        let f_c = job_files
-            .iter()
-            .find(|f| f.filename == "obf_c_res.bin")
-            .unwrap();
-
-        engine
-            .update_job_file_meta(
-                &id,
-                f_pa.file_index,
-                Some(fx.par2_index_bytes.len() as u64),
-                Some(crc32fast::hash(&fx.par2_index_bytes)),
-                true,
-            )
-            .unwrap();
-        engine
-            .update_job_file_meta(
-                &id,
-                f_b.file_index,
-                Some(B_LEN as u64),
-                Some(crc32fast::hash(&fx.b_bytes)),
-                true,
-            )
-            .unwrap();
+        let fidx = |name: &str| {
+            job_files
+                .iter()
+                .find(|f| f.filename == name)
+                .unwrap()
+                .file_index
+        };
+        for (name, bytes) in [
+            ("obf_pa_res.bin", fx.par2_index_bytes.as_slice()),
+            ("obf_b_res.bin", fx.b_bytes.as_slice()),
+        ] {
+            engine
+                .update_job_file_meta(
+                    &id,
+                    fidx(name),
+                    Some(bytes.len() as u64),
+                    Some(crc32fast::hash(bytes)),
+                    true,
+                )
+                .unwrap();
+        }
+        let fc_idx = fidx("obf_c_res.bin");
         engine
             .mark_segments_verified_batch(
                 &id,
-                f_c.file_index,
+                fc_idx,
                 &[(
                     1,
                     0,
@@ -927,7 +719,7 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
             )
             .unwrap();
         engine
-            .update_job_file_meta(&id, f_c.file_index, Some(C_LEN as u64), None, false)
+            .update_job_file_meta(&id, fc_idx, Some(C_LEN as u64), None, false)
             .unwrap();
 
         job = engine.get_job(&id).unwrap().unwrap();
@@ -954,7 +746,6 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
         job.warnings
     );
 
-    // Completed `obf_b_res.bin` and verified seg 1 of `obf_c_res.bin` MUST NOT have been re-fetched!
     let requested = state.requested_ids.lock().clone();
     assert!(
         !requested.iter().any(|id| id.contains("res-b-seg-")),
@@ -966,43 +757,18 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
     );
 
     let complete = dir.path().join("complete");
-    assert_published_exact(
-        &complete,
-        "a.vhdx",
-        A_LEN,
-        &fx.a_sha256,
-        "resume",
-        &job.stage_log,
-    );
-    assert_published_exact(
-        &complete,
-        "obf_b_res.bin",
-        B_LEN,
-        &fx.b_sha256,
-        "resume",
-        &job.stage_log,
-    );
-    assert_published_exact(
-        &complete,
-        "obf_c_res.bin",
-        C_LEN,
-        &fx.c_sha256,
-        "resume",
-        &job.stage_log,
-    );
+    for (fname, len, sha) in [
+        ("a.vhdx", A_LEN, fx.a_sha256.as_str()),
+        ("obf_b_res.bin", B_LEN, fx.b_sha256.as_str()),
+        ("obf_c_res.bin", C_LEN, fx.c_sha256.as_str()),
+    ] {
+        assert_published_exact(&complete, fname, len, sha, "resume", &job.stage_log);
+    }
     srv.shutdown();
 }
 
 #[tokio::test]
 async fn obfuscated_early_par2_still_binds_when_seg1_has_plausible_bogus_size_and_seg2_conflicts() {
-    // Regression guard for `last_bind_attempt_key` invalidation:
-    // Early PAR2 arrives BEFORE obfuscated `data_blob.bin`.
-    // - Seg 1 reports a bogus `=ybegin size` (2,000,000) that initially looks wire-plausible vs
-    //   NZB `declared_bytes` (~1.6 MiB), so alias binding refuses on Seg 1.
-    // - Seg 2 reports a conflicting bogus `=ybegin size` (777,777), flipping
-    //   `has_tentative_size_conflict()` from `false -> true`.
-    // - The gen-cache key MUST notice the conflict flip and re-attempt binding on Seg 2 even
-    //   though no new PAR2 set arrived, completing with exact `a.vhdx` and zero repair!
     let fx = build_vhdx_fixture();
     let mut files = Vec::new();
     let mut arts = HashMap::new();
@@ -1044,14 +810,12 @@ async fn obfuscated_early_par2_still_binds_when_seg1_has_plausible_bogus_size_an
         });
         arts.insert(mid, yenc);
     }
-    files.push(NzbFile {
-        poster: "poster@vhdx2.invalid".into(),
-        date: 1_700_000_000,
-        subject: r#""data_blob.bin" yEnc (1/4)"#.into(),
-        filename: "data_blob.bin".into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: segs,
-    });
+    files.push(make_nzb_file(
+        "poster@vhdx2.invalid",
+        "data_blob.bin",
+        "alt.binaries.test",
+        segs,
+    ));
 
     let (dir, job, _) = run_case("conflict_flip", 1, files, arts).await;
     assert_eq!(
@@ -1086,7 +850,6 @@ async fn obfuscated_early_par2_still_binds_when_seg1_has_plausible_bogus_size_an
         "conflict_flip: expected zero-copy rename to a.vhdx, got {:?}",
         repair_stage.actions
     );
-    // Single short-stemmed output (`a.vhdx`) may be deobfuscated to `<job_title>.vhdx`.
     let complete_dir = dir.path().join("complete");
     let pub_vhdx = find_published_file(&complete_dir, "a.vhdx")
         .or_else(|| find_published_file(&complete_dir, "conflict_flip_c1.vhdx"))

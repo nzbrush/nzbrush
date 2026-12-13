@@ -1,11 +1,5 @@
 //! Executable CI regression suite for NZBrush's unified provider scheduling contract
 //! (see `docs/PROVIDER_SCHEDULING.md`).
-//!
-//! Covers dual-job interactions between:
-//! - Job A depending on a backup/fill or sole-eligible provider encountering temporary
-//!   unavailability (`481` temporary auth backend unavailable or `502` simultaneous IP/connection
-//!   limit) followed by controllable recovery, and
-//! - Job B whose articles are all served by a healthy primary provider.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -16,8 +10,7 @@ use jiff::Timestamp;
 use nzbrush_core::config::PostProcessLevel;
 use nzbrush_core::nzb::{parse_nzb, NzbMeta};
 use nzbrush_core::par2::create_par2_set;
-use nzbrush_core::state::{JobStatus, SegmentState};
-use nzbrush_engine::engine::AddJobOptions;
+use nzbrush_core::state::{JobRecord, JobStatus, SegmentState};
 use nzbrush_testkit::fixtures::{
     build_nzb_for_files, deterministic_bytes, file_segment_message_ids,
     read_published_file_or_single_bin, sha256_hex,
@@ -40,6 +33,77 @@ pub(crate) struct DualJobFixtures {
     job_b_nzb: String,
     job_b_articles: HashMap<String, Vec<u8>>,
     job_b_sha: String,
+}
+
+impl DualJobFixtures {
+    pub(crate) fn states_with_primary_missing_m1(
+        &self,
+        backup_always_err: Option<&str>,
+    ) -> (Arc<MockNntpState>, Arc<MockNntpState>, String) {
+        let missing_mid = self.job_a_mids[1].clone();
+        let primary_state = Arc::new(MockNntpState::default());
+        primary_state.insert_articles(self.job_a_articles.clone());
+        primary_state.insert_articles(self.job_b_articles.clone());
+        primary_state.articles.lock().remove(&missing_mid);
+
+        let backup_state = Arc::new(MockNntpState::default());
+        backup_state.insert_articles(self.job_a_articles.clone());
+        if let Some(err) = backup_always_err {
+            *backup_state.auth_error_always.lock() = Some(err.to_string());
+        }
+        (primary_state, backup_state, missing_mid)
+    }
+
+    pub(crate) fn insert_job_a_split(
+        &self,
+        primary_state: &MockNntpState,
+        backup_state: &MockNntpState,
+    ) {
+        let missing_mid = &self.job_a_mids[1];
+        for (mid, body) in &self.job_a_articles {
+            if mid != missing_mid {
+                primary_state
+                    .articles
+                    .lock()
+                    .insert(mid.clone(), body.clone());
+            }
+            backup_state
+                .articles
+                .lock()
+                .insert(mid.clone(), body.clone());
+        }
+    }
+
+    pub(crate) async fn enqueue_both(&self, h: &EngineTestHarness, label: &str) -> (String, String) {
+        let id_a = h
+            .add_named_nzb(
+                "job_a.nzb",
+                &self.job_a_nzb,
+                format!("JobA_{label}"),
+                PostProcessLevel::Delete,
+            )
+            .await;
+        let id_b = h
+            .add_named_nzb(
+                "job_b.nzb",
+                &self.job_b_nzb,
+                format!("JobB_{label}"),
+                PostProcessLevel::Delete,
+            )
+            .await;
+        (id_a, id_b)
+    }
+}
+
+pub(crate) fn assert_published_bin_sha(job: &JobRecord, filename: &str, expected_sha: &str) {
+    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    assert_eq!(
+        sha256_hex(&read_published_file_or_single_bin(
+            job.final_dir.as_ref().unwrap(),
+            filename,
+        )),
+        expected_sha
+    );
 }
 
 pub(crate) fn build_dual_job_fixtures(
@@ -83,13 +147,6 @@ pub(crate) fn build_dual_job_fixtures(
     }
 }
 
-/// Non-optional, non-required backup encountering temporary `481` or `502`:
-/// - Does NOT pause the global queue (`is_global_paused() == false`).
-/// - Job B completes immediately on healthy Primary with exact SHA-256.
-/// - Job A is deferred per-job with already-verified segments preserved and missing-on-primary
-///   segment kept `Pending`.
-/// - Once Backup recovers and the deferral expires, Job A re-fetches ONLY the missing segment
-///   from Backup and completes with exact SHA-256.
 #[tokio::test]
 async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_job_a() {
     let now_ts = Timestamp::now().as_second();
@@ -99,16 +156,8 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         ("default_backup_502", ERR_502_IP_LIMIT),
     ] {
         let fx = build_dual_job_fixtures(label, now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-
-        let primary_state = Arc::new(MockNntpState::default());
-        primary_state.insert_articles(fx.job_a_articles.clone());
-        primary_state.insert_articles(fx.job_b_articles.clone());
-        primary_state.articles.lock().remove(&missing_mid);
-
-        let backup_state = Arc::new(MockNntpState::default());
-        backup_state.insert_articles(fx.job_a_articles.clone());
-        *backup_state.auth_error_always.lock() = Some(backup_err.to_string());
+        let (primary_state, backup_state, missing_mid) =
+            fx.states_with_primary_missing_m1(Some(backup_err));
 
         let h = EngineTestHarness::builder()
             .with_state(primary_state.clone())
@@ -124,61 +173,17 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         let engine = &h.engine;
         engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let id_a = h
-            .add_nzb_with_opts(
-                "job_a.nzb",
-                &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobA_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-        let id_b = h
-            .add_nzb_with_opts(
-                "job_b.nzb",
-                &fx.job_b_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobB_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-
+        let (id_a, id_b) = fx.enqueue_both(&h, label).await;
         h.run_until_idle().await;
 
-        // Global queue MUST NOT be paused; Job B MUST finish immediately on healthy Primary.
         assert!(
             !engine.is_global_paused(),
             "{label}: backup temporary outage must not pause global queue"
         );
-        let jb = h.job(&id_b);
-        assert_eq!(
-            jb.status,
-            JobStatus::Completed,
-            "{label}: Job B must complete immediately"
-        );
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &jb.final_dir.unwrap(),
-                "beta.bin"
-            )),
-            fx.job_b_sha
-        );
+        assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
 
-        // Job A MUST be deferred per-job with 3 verified segments and m2 still Pending.
         let ja = h.job(&id_a);
-        assert_eq!(
-            ja.status,
-            JobStatus::Queued,
-            "{label}: Job A must stay Queued"
-        );
+        assert_eq!(ja.status, JobStatus::Queued, "{label}: Job A must stay Queued");
         assert!(engine.is_job_provider_deferred(&id_a));
         assert!(
             ja.fail_message.contains("Waiting for provider 'backup'"),
@@ -198,44 +203,22 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
             "{label}: backup retries must stay bounded, got {backup_sessions_before}"
         );
 
-        // Recover Backup and expire deferral -> Job A re-fetches m2 from Backup and completes!
         *backup_state.auth_error_always.lock() = None;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(engine.check_timed_pause_expiry());
-        h.run_until_idle().await;
+        h.expire_timed_pause_and_run().await;
 
         let ja_done = h.job(&id_a);
-        assert_eq!(
-            ja_done.status,
-            JobStatus::Completed,
-            "{label}: Job A must recover & complete"
-        );
         assert!(ja_done.fail_message.is_empty());
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &ja_done.final_dir.unwrap(),
-                "alpha.bin"
-            )),
-            fx.job_a_sha
-        );
+        assert_published_bin_sha(&ja_done, "alpha.bin", &fx.job_a_sha);
 
-        // Verified segments m0/m2/m3 were NOT re-requested; only missing_mid was fetched!
         let primary_reqs_after = primary_state.requested_ids.lock().clone();
-        assert_eq!(
-            primary_reqs_after.len() - primary_reqs_before,
-            1,
-            "{label}: only the single Pending segment should be re-tried on recovery"
-        );
+        assert_eq!(primary_reqs_after.len() - primary_reqs_before, 1);
         assert_eq!(primary_reqs_after.last().unwrap(), &missing_mid);
-        let backup_reqs = backup_state.requested_ids.lock().clone();
-        assert_eq!(backup_reqs, vec![missing_mid]);
+        assert_eq!(*backup_state.requested_ids.lock(), vec![missing_mid]);
 
         h.shutdown();
     }
 }
 
-/// Optional backup encountering `481` or `502` after primary `430`:
-/// skipped with warning, global queue never paused, Job B completes, Job A fails normally.
 #[tokio::test]
 async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_completes() {
     let now_ts = Timestamp::now().as_second();
@@ -245,16 +228,7 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
         ("optional_backup_502", ERR_502_IP_LIMIT),
     ] {
         let fx = build_dual_job_fixtures(label, now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-
-        let primary_state = Arc::new(MockNntpState::default());
-        primary_state.insert_articles(fx.job_a_articles.clone());
-        primary_state.insert_articles(fx.job_b_articles.clone());
-        primary_state.articles.lock().remove(&missing_mid);
-
-        let backup_state = Arc::new(MockNntpState::default());
-        backup_state.insert_articles(fx.job_a_articles.clone());
-        *backup_state.auth_error_always.lock() = Some(backup_err.to_string());
+        let (primary_state, backup_state, _) = fx.states_with_primary_missing_m1(Some(backup_err));
 
         let h = EngineTestHarness::builder()
             .with_state(primary_state)
@@ -272,33 +246,7 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
         h.engine
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let id_a = h
-            .add_nzb_with_opts(
-                "job_a.nzb",
-                &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobA_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-        let id_b = h
-            .add_nzb_with_opts(
-                "job_b.nzb",
-                &fx.job_b_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobB_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-
+        let (id_a, id_b) = fx.enqueue_both(&h, label).await;
         h.run_until_idle().await;
 
         assert!(!h.engine.is_global_paused());
@@ -306,24 +254,18 @@ async fn test_optional_backup_481_and_502_skip_without_pausing_while_job_b_compl
         let ja = h.job(&id_a);
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
-        let jb = h.job(&id_b);
-        assert_eq!(jb.status, JobStatus::Completed);
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &jb.final_dir.unwrap(),
-                "beta.bin"
-            )),
-            fx.job_b_sha
-        );
-        let warnings = h.engine.list_warnings().unwrap();
-        assert!(warnings.iter().any(|w| w.text.contains("backup_opt")));
+        assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
+        assert!(h
+            .engine
+            .list_warnings()
+            .unwrap()
+            .iter()
+            .any(|w| w.text.contains("backup_opt")));
 
         h.shutdown();
     }
 }
 
-/// Required backup encountering `481` or `502`: pauses global queue recoverably and completes
-/// both Job A and Job B once Backup recovers.
 #[tokio::test]
 async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
     let now_ts = Timestamp::now().as_second();
@@ -333,16 +275,7 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
         ("required_backup_502", ERR_502_IP_LIMIT),
     ] {
         let fx = build_dual_job_fixtures(label, now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-
-        let primary_state = Arc::new(MockNntpState::default());
-        primary_state.insert_articles(fx.job_a_articles.clone());
-        primary_state.insert_articles(fx.job_b_articles.clone());
-        primary_state.articles.lock().remove(&missing_mid);
-
-        let backup_state = Arc::new(MockNntpState::default());
-        backup_state.insert_articles(fx.job_a_articles.clone());
-        *backup_state.auth_error_always.lock() = Some(backup_err.to_string());
+        let (primary_state, backup_state, _) = fx.states_with_primary_missing_m1(Some(backup_err));
 
         let h = EngineTestHarness::builder()
             .with_state(primary_state)
@@ -362,32 +295,7 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
         let engine = &h.engine;
         engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let id_a = h
-            .add_nzb_with_opts(
-                "job_a.nzb",
-                &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobA_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-        let id_b = h
-            .add_nzb_with_opts(
-                "job_b.nzb",
-                &fx.job_b_nzb,
-                AddJobOptions {
-                    name: Some(format!("JobB_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
+        let (id_a, id_b) = fx.enqueue_both(&h, label).await;
 
         engine.download_next_job().await.unwrap();
         assert!(
@@ -395,42 +303,20 @@ async fn test_required_backup_481_and_502_pause_globally_and_recover_job_a() {
             "{label}: required backup must pause globally"
         );
         assert_eq!(h.job(&id_a).status, JobStatus::Queued);
-        let segs = engine.get_file_segments(&id_a, 0).unwrap();
-        assert_eq!(segs[1].state, SegmentState::Pending);
+        assert_eq!(
+            engine.get_file_segments(&id_a, 0).unwrap()[1].state,
+            SegmentState::Pending
+        );
 
         *backup_state.auth_error_always.lock() = None;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(engine.check_timed_pause_expiry());
-        h.run_until_idle().await;
+        h.expire_timed_pause_and_run().await;
 
-        let ja = h.job(&id_a);
-        let jb = h.job(&id_b);
-        assert_eq!(ja.status, JobStatus::Completed);
-        assert_eq!(jb.status, JobStatus::Completed);
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &ja.final_dir.unwrap(),
-                "alpha.bin"
-            )),
-            fx.job_a_sha
-        );
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &jb.final_dir.unwrap(),
-                "beta.bin"
-            )),
-            fx.job_b_sha
-        );
-
+        assert_published_bin_sha(&h.job(&id_a), "alpha.bin", &fx.job_a_sha);
+        assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
         h.shutdown();
     }
 }
 
-/// Primary enabled in config with `retention_days = 30` is ineligible for 120-day-old Job A,
-/// making Backup (tested with both `optional = false` + `481` and `optional = true` + `502`)
-/// the sole eligible provider for Job A while Primary stays healthy for fresh Job B:
-/// - `global_paused` stays `false` and fresh Job B completes immediately on Primary.
-/// - Old Job A defers per-job (never marked Missing) and completes with exact SHA-256 on recovery.
 #[tokio::test]
 async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_blocking_fresh_job_b() {
     let now_ts = Timestamp::now().as_second();
@@ -468,87 +354,46 @@ async fn test_retention_excluded_primary_makes_backup_sole_eligible_without_bloc
         engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let id_a = h
-            .add_nzb_with_opts(
+            .add_named_nzb(
                 "old_job_a.nzb",
                 &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some(format!("OldJobA_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                format!("OldJobA_{label}"),
+                PostProcessLevel::Delete,
             )
-            .await
-            .nzo_ids
-            .remove(0);
+            .await;
         let id_b = h
-            .add_nzb_with_opts(
+            .add_named_nzb(
                 "fresh_job_b.nzb",
                 &fx.job_b_nzb,
-                AddJobOptions {
-                    name: Some(format!("FreshJobB_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                format!("FreshJobB_{label}"),
+                PostProcessLevel::Delete,
             )
-            .await
-            .nzo_ids
-            .remove(0);
+            .await;
 
         h.run_until_idle().await;
 
-        assert!(
-            !engine.is_global_paused(),
-            "{label}: fresh Job B must not be globally paused by old Job A's backup outage"
-        );
-        let jb = h.job(&id_b);
-        assert_eq!(jb.status, JobStatus::Completed);
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &jb.final_dir.unwrap(),
-                "beta.bin"
-            )),
-            fx.job_b_sha
-        );
+        assert!(!engine.is_global_paused());
+        assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
 
-        let ja = h.job(&id_a);
-        assert_eq!(
-            ja.status,
-            JobStatus::Queued,
-            "{label}: sole-eligible backup outage must defer old Job A rather than failing it"
-        );
+        assert_eq!(h.job(&id_a).status, JobStatus::Queued);
         assert!(engine.is_job_provider_deferred(&id_a));
-        let segs_a = engine.get_file_segments(&id_a, 0).unwrap();
-        assert!(segs_a.iter().all(|s| s.state == SegmentState::Pending));
+        assert!(engine
+            .get_file_segments(&id_a, 0)
+            .unwrap()
+            .iter()
+            .all(|s| s.state == SegmentState::Pending));
 
-        // Primary must NEVER have been queried for old Job A's articles.
         let p_reqs = primary_state.requested_ids.lock().clone();
-        assert!(
-            fx.job_a_mids.iter().all(|m| !p_reqs.contains(m)),
-            "{label}: retention-excluded primary should not be queried for 120d-old articles"
-        );
+        assert!(fx.job_a_mids.iter().all(|m| !p_reqs.contains(m)));
 
-        // Recover Backup and expire deferral -> old Job A completes with exact SHA-256!
         *backup_state.auth_error_always.lock() = None;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(engine.check_timed_pause_expiry());
-        h.run_until_idle().await;
+        h.expire_timed_pause_and_run().await;
 
-        let ja_done = h.job(&id_a);
-        assert_eq!(ja_done.status, JobStatus::Completed);
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &ja_done.final_dir.unwrap(),
-                "alpha.bin"
-            )),
-            fx.job_a_sha
-        );
-
+        assert_published_bin_sha(&h.job(&id_a), "alpha.bin", &fx.job_a_sha);
         h.shutdown();
     }
 }
 
-/// Genuine `430` across all eligible providers (and optional primary `502` + backup `430`):
-/// confirms missing immediately with bounded 1 request per eligible provider and no pause.
 #[tokio::test]
 async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immediately() {
     let now_ts = Timestamp::now().as_second();
@@ -556,15 +401,7 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
     // Case 1: Both Primary and Backup return definite 430 on m2
     {
         let fx = build_dual_job_fixtures("all_430", now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-
-        let primary_state = Arc::new(MockNntpState::default());
-        primary_state.insert_articles(fx.job_a_articles.clone());
-        primary_state.insert_articles(fx.job_b_articles.clone());
-        primary_state.articles.lock().remove(&missing_mid);
-
-        let backup_state = Arc::new(MockNntpState::default());
-        backup_state.insert_articles(fx.job_a_articles.clone());
+        let (primary_state, backup_state, missing_mid) = fx.states_with_primary_missing_m1(None);
         backup_state.articles.lock().remove(&missing_mid);
 
         let h = EngineTestHarness::builder()
@@ -575,33 +412,7 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
             .build()
             .await;
 
-        let id_a = h
-            .add_nzb_with_opts(
-                "a.nzb",
-                &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some("JobA_All430".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-        let id_b = h
-            .add_nzb_with_opts(
-                "b.nzb",
-                &fx.job_b_nzb,
-                AddJobOptions {
-                    name: Some("JobB_All430".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
-            )
-            .await
-            .nzo_ids
-            .remove(0);
-
+        let (id_a, id_b) = fx.enqueue_both(&h, "All430").await;
         h.run_until_idle().await;
 
         assert!(!h.engine.is_global_paused());
@@ -609,31 +420,10 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
         let ja = h.job(&id_a);
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
-        let jb = h.job(&id_b);
-        assert_eq!(jb.status, JobStatus::Completed);
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &jb.final_dir.unwrap(),
-                "beta.bin"
-            )),
-            fx.job_b_sha
-        );
+        assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
 
-        let p_hits = primary_state
-            .requested_ids
-            .lock()
-            .iter()
-            .filter(|m| **m == missing_mid)
-            .count();
-        let b_hits = backup_state
-            .requested_ids
-            .lock()
-            .iter()
-            .filter(|m| **m == missing_mid)
-            .count();
-        assert_eq!(p_hits, 1, "430 must not retry on primary");
-        assert_eq!(b_hits, 1, "430 must not retry on backup");
-
+        assert_eq!(primary_state.requests_for(&missing_mid), 1);
+        assert_eq!(backup_state.requests_for(&missing_mid), 1);
         h.shutdown();
     }
 
@@ -664,28 +454,21 @@ async fn test_all_430_and_optional_primary_502_backup_430_confirm_missing_immedi
             .await;
 
         let (_, ja) = h
-            .run_nzb_with_opts(
+            .run_named_nzb(
                 "a.nzb",
                 &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some("JobA_OptPrim502".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "JobA_OptPrim502",
+                PostProcessLevel::Delete,
             )
             .await;
 
         assert!(!h.engine.is_global_paused());
         assert_eq!(ja.status, JobStatus::Failed);
         assert_eq!(ja.fail_message, "Download failed - Not on your server(s)");
-
         h.shutdown();
     }
 }
 
-/// Persistent outage on a non-optional backup exhausts bounded per-job retries and fails Job A
-/// with an honest provider-unavailable message (not `"Not on your server(s)"`) while never
-/// pausing the global queue.
 #[tokio::test]
 async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pause() {
     let now_ts = Timestamp::now().as_second();
@@ -717,28 +500,18 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
     engine.set_connection_limit_backoff_base(Duration::from_millis(10));
 
     let id_a = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "a.nzb",
             &fx.job_a_nzb,
-            AddJobOptions {
-                name: Some("JobA_PersistDown".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "JobA_PersistDown",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids
-        .remove(0);
+        .await;
 
-    // Run through bounded escalation waves via the real auto-retry expiry path (without sleeping
-    // through full exponential durations in CI).
     let mut final_status = JobStatus::Queued;
     for _round in 0..12 {
         h.run_until_idle().await;
-        assert!(
-            !engine.is_global_paused(),
-            "JobOnly backup outage must never pause global queue on any retry round"
-        );
+        assert!(!engine.is_global_paused());
         let j = h.job(&id_a);
         final_status = j.status;
         if final_status == JobStatus::Failed {
@@ -749,29 +522,16 @@ async fn test_job_only_provider_wait_exhaustion_fails_honestly_without_global_pa
                 "expected honest provider-unavailable failure reason, got {:?}",
                 j.fail_message
             );
-            assert!(
-                !j.fail_message.contains("Not on your server(s)"),
-                "must not misreport temporary provider exhaustion as Not on your server(s)"
-            );
+            assert!(!j.fail_message.contains("Not on your server(s)"));
             break;
         }
         assert!(engine.is_job_provider_deferred(&id_a));
         assert!(engine.expire_provider_waits_for_auto_retry());
     }
-    assert_eq!(
-        final_status,
-        JobStatus::Failed,
-        "persistent backup outage must terminate within bounded rounds"
-    );
-
+    assert_eq!(final_status, JobStatus::Failed);
     h.shutdown();
 }
 
-/// On-demand PAR2 recovery volume fetch obeys the exact same `JobOnly` scheduling contract as
-/// normal downloads: when Job A needs a `.vol` recovery volume only available on Backup and
-/// Backup hits `502`, Job A defers in `Verifying`, Job B downloads and post-processes to
-/// `Completed` immediately on healthy Primary, and once Backup recovers Job A fetches the PAR2
-/// volume, repairs in-place, and publishes intact payload with exact SHA-256.
 #[tokio::test]
 async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking_job_b() {
     let tmp = TempDir::new().unwrap();
@@ -816,7 +576,6 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
         now_ts - 3600,
     );
 
-    // Primary misses 1 data segment (so PAR2 repair is needed!) AND misses the PAR2 recovery volume.
     let primary_state = Arc::new(MockNntpState::default());
     primary_state.insert_articles(articles_a.clone());
     primary_state.insert_articles(articles_b);
@@ -825,8 +584,6 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
         primary_state.articles.lock().remove(m);
     }
 
-    // Backup also lacks the damaged data segment (so repair is genuinely needed),
-    // HAS the PAR2 recovery volume, and returns 502 while Job A tries to fetch the recovery volume!
     let backup_state = Arc::new(MockNntpState::default());
     for m in &vol_mids {
         backup_state
@@ -852,82 +609,42 @@ async fn test_par2_on_demand_recovery_volume_uses_job_only_wait_without_blocking
     let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    // Phase 1: Download Job A's data (primary+backup both return 430 on data_missing_mid -> moves to Verifying)
     let id_a = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "job_a_par2.nzb",
             &nzb_a,
-            AddJobOptions {
-                name: Some("JobA_Par2Wait".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "JobA_Par2Wait",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids
-        .remove(0);
+        .await;
     engine.download_next_job().await.unwrap();
     assert_eq!(h.job(&id_a).status, JobStatus::Verifying);
 
-    // Phase 2: Close warm idle connections so Backup must authenticate fresh, inject 502 BEFORE
-    // Job A's PAR2 recovery fetch, and enqueue Job B!
     engine.disconnect_idle_connections().await;
     *backup_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
     let id_b = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "job_b.nzb",
             &nzb_b,
-            AddJobOptions {
-                name: Some("JobB_Healthy".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "JobB_Healthy",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids
-        .remove(0);
+        .await;
 
     h.run_until_idle().await;
 
-    // Global queue MUST NOT pause; Job B MUST complete BOTH download AND post-processing!
     assert!(!engine.is_global_paused());
-    let jb = h.job(&id_b);
-    assert_eq!(jb.status, JobStatus::Completed);
-    assert_eq!(
-        sha256_hex(&read_published_file_or_single_bin(
-            &jb.final_dir.unwrap(),
-            "beta.bin"
-        )),
-        beta_sha
-    );
-
-    // Job A MUST stay deferred in Verifying waiting for backup_par2.
-    let ja = h.job(&id_a);
-    assert_eq!(ja.status, JobStatus::Verifying);
+    assert_published_bin_sha(&h.job(&id_b), "beta.bin", &beta_sha);
+    assert_eq!(h.job(&id_a).status, JobStatus::Verifying);
     assert!(engine.is_job_provider_deferred(&id_a));
 
-    // Phase 3: Recover Backup and expire deferral -> Job A fetches PAR2 volume, repairs & completes!
     *backup_state.auth_error_always.lock() = None;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(engine.check_timed_pause_expiry());
-    h.run_until_idle().await;
+    h.expire_timed_pause_and_run().await;
 
-    let ja_done = h.job(&id_a);
-    assert_eq!(ja_done.status, JobStatus::Completed);
-    assert_eq!(
-        sha256_hex(&read_published_file_or_single_bin(
-            &ja_done.final_dir.unwrap(),
-            "alpha.bin"
-        )),
-        alpha_sha
-    );
-
+    assert_published_bin_sha(&h.job(&id_a), "alpha.bin", &alpha_sha);
     h.shutdown();
 }
 
-/// Multiple queued jobs sharing one degraded backup provider must NOT dilute each other's
-/// bounded retry budget, must share one synchronized probe per backoff wave, and must ALL
-/// wake immediately (without waiting for stale timers) once any job observes recovery.
 #[tokio::test]
 async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_together() {
     let now_ts = Timestamp::now().as_second();
@@ -939,36 +656,11 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
     let mut job_specs = Vec::new();
     for i in 0..6usize {
         let fx = build_dual_job_fixtures(&format!("multi-{i}"), now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-        for (mid, body) in &fx.job_a_articles {
-            if mid != &missing_mid {
-                primary_state
-                    .articles
-                    .lock()
-                    .insert(mid.clone(), body.clone());
-            }
-            backup_state
-                .articles
-                .lock()
-                .insert(mid.clone(), body.clone());
-        }
+        fx.insert_job_a_split(&primary_state, &backup_state);
         job_specs.push(fx);
     }
-    // Also prepare a 7th late-arriving job and a healthy Job B on Primary
     let late_fx = build_dual_job_fixtures("multi-late", now_ts - 3600, now_ts - 3600);
-    let late_missing = late_fx.job_a_mids[1].clone();
-    for (mid, body) in &late_fx.job_a_articles {
-        if mid != &late_missing {
-            primary_state
-                .articles
-                .lock()
-                .insert(mid.clone(), body.clone());
-        }
-        backup_state
-            .articles
-            .lock()
-            .insert(mid.clone(), body.clone());
-    }
+    late_fx.insert_job_a_split(&primary_state, &backup_state);
     primary_state.insert_articles(late_fx.job_b_articles.clone());
 
     let h = EngineTestHarness::builder()
@@ -989,81 +681,45 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
 
     let mut ids = Vec::new();
     for (i, fx) in job_specs.iter().enumerate() {
-        let id = h
-            .add_nzb_with_opts(
+        ids.push(
+            h.add_named_nzb(
                 &format!("job_{i}.nzb"),
                 &fx.job_a_nzb,
-                AddJobOptions {
-                    name: Some(format!("SharedJob_{i}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                format!("SharedJob_{i}"),
+                PostProcessLevel::Delete,
             )
-            .await
-            .nzo_ids
-            .remove(0);
-        ids.push(id);
+            .await,
+        );
     }
     let id_b = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "healthy_b.nzb",
             &late_fx.job_b_nzb,
-            AddJobOptions {
-                name: Some("HealthyJobB".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "HealthyJobB",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids
-        .remove(0);
+        .await;
 
-    // Advance through 6 full waves while Backup stays degraded:
-    // - Healthy Job B finishes immediately on wave 1.
-    // - ALL 6 shared jobs stay Queued (ZERO premature failures!).
-    // - Backup receives bounded probes (~1-2 connections per wave, never 6x per wave).
     for wave in 1..=6usize {
         h.run_until_idle().await;
-        assert!(
-            !engine.is_global_paused(),
-            "wave {wave}: must not pause globally"
-        );
+        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
         if wave == 1 {
-            let jb = h.job(&id_b);
-            assert_eq!(jb.status, JobStatus::Completed);
-            assert_eq!(
-                sha256_hex(&read_published_file_or_single_bin(
-                    &jb.final_dir.unwrap(),
-                    "beta.bin"
-                )),
-                late_fx.job_b_sha
-            );
+            assert_published_bin_sha(&h.job(&id_b), "beta.bin", &late_fx.job_b_sha);
         }
         for id in &ids {
-            let j = h.job(id);
-            assert_eq!(
-                j.status,
-                JobStatus::Queued,
-                "wave {wave}: job {id} must not fail prematurely while within per-job retry budget"
-            );
+            assert_eq!(h.job(id).status, JobStatus::Queued);
             assert!(engine.is_job_provider_deferred(id));
         }
         if wave == 5 {
-            // Enqueue a 7th job mid-outage; it must align to the active wave without failing.
-            let late_id = h
-                .add_nzb_with_opts(
+            ids.push(
+                h.add_named_nzb(
                     "late.nzb",
                     &late_fx.job_a_nzb,
-                    AddJobOptions {
-                        name: Some("SharedJob_Late".into()),
-                        pp: Some(PostProcessLevel::Delete),
-                        ..Default::default()
-                    },
+                    "SharedJob_Late",
+                    PostProcessLevel::Delete,
                 )
-                .await
-                .nzo_ids
-                .remove(0);
-            ids.push(late_id);
+                .await,
+            );
         }
         if wave < 6 {
             assert!(engine.expire_provider_waits_for_auto_retry());
@@ -1076,40 +732,20 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
         "shared wave backoff must keep backup probes bounded across 6 waves for 7 jobs, got {sessions_across_6_waves}"
     );
 
-    // Clear the outage on Backup and wake ONLY ONE job (via resume_job on ids[0]) —
-    // once ids[0] succeeds on Backup, ALL other 6 deferred jobs MUST wake automatically without
-    // expiring their timers, and finish in a single `run_until_idle()`!
     *backup_state.auth_error_always.lock() = None;
     engine.resume_job(&ids[0]).unwrap();
     h.run_until_idle().await;
 
     for (idx, id) in ids.iter().enumerate() {
-        let j = h.job(id);
-        assert_eq!(
-            j.status,
-            JobStatus::Completed,
-            "job {idx} ({id}) must wake immediately on provider recovery and complete"
-        );
-        let expected_sha = if idx < job_specs.len() {
-            &job_specs[idx].job_a_sha
-        } else {
-            &late_fx.job_a_sha
-        };
-        assert_eq!(
-            sha256_hex(&read_published_file_or_single_bin(
-                &j.final_dir.unwrap(),
-                "alpha.bin"
-            )),
-            *expected_sha
-        );
+        let expected_sha = job_specs
+            .get(idx)
+            .map_or(&late_fx.job_a_sha, |fx| &fx.job_a_sha);
+        assert_published_bin_sha(&h.job(id), "alpha.bin", expected_sha);
     }
 
     h.shutdown();
 }
 
-/// Under production-default backoff (`2s` base, no fast test override), multiple degraded backup
-/// jobs ahead of a healthy primary Job B must yield immediately without in-stream 2s+4s stalls,
-/// allowing Job B to complete well within a sub-second head-of-line bound.
 #[tokio::test]
 async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_default_backoff() {
     let now_ts = Timestamp::now().as_second();
@@ -1121,24 +757,11 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
     let mut degraded_fx = Vec::new();
     for i in 0..3usize {
         let fx = build_dual_job_fixtures(&format!("hol-{i}"), now_ts - 3600, now_ts - 3600);
-        let missing_mid = fx.job_a_mids[1].clone();
-        for (mid, body) in &fx.job_a_articles {
-            if mid != &missing_mid {
-                primary_state
-                    .articles
-                    .lock()
-                    .insert(mid.clone(), body.clone());
-            }
-            backup_state
-                .articles
-                .lock()
-                .insert(mid.clone(), body.clone());
-        }
+        fx.insert_job_a_split(&primary_state, &backup_state);
         degraded_fx.push(fx);
     }
     primary_state.insert_articles(degraded_fx[0].job_b_articles.clone());
 
-    // Intentionally keep production default backoff (2s base, 15s pause base)!
     let h = EngineTestHarness::builder()
         .with_state(primary_state)
         .server_name("primary")
@@ -1154,51 +777,34 @@ async fn test_healthy_job_b_completes_promptly_behind_degraded_backup_jobs_with_
         .await;
 
     for (i, fx) in degraded_fx.iter().enumerate() {
-        h.add_nzb_with_opts(
+        h.add_named_nzb(
             &format!("hol_{i}.nzb"),
             &fx.job_a_nzb,
-            AddJobOptions {
-                name: Some(format!("Degraded_{i}")),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            format!("Degraded_{i}"),
+            PostProcessLevel::Delete,
         )
         .await;
     }
     let id_b = h
-        .add_nzb_with_opts(
+        .add_named_nzb(
             "healthy_b.nzb",
             &degraded_fx[0].job_b_nzb,
-            AddJobOptions {
-                name: Some("HealthyB_HoL".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "HealthyB_HoL",
+            PostProcessLevel::Delete,
         )
-        .await
-        .nzo_ids
-        .remove(0);
+        .await;
 
     let t0 = std::time::Instant::now();
     h.run_until_idle().await;
     let elapsed = t0.elapsed();
 
     assert!(!h.engine.is_global_paused());
-    let jb = h.job(&id_b);
-    assert_eq!(jb.status, JobStatus::Completed);
-    assert_eq!(
-        sha256_hex(&read_published_file_or_single_bin(
-            &jb.final_dir.unwrap(),
-            "beta.bin"
-        )),
-        degraded_fx[0].job_b_sha
-    );
+    assert_published_bin_sha(&h.job(&id_b), "beta.bin", &degraded_fx[0].job_b_sha);
     assert!(
         elapsed < Duration::from_secs(1),
         "Job B behind 3 degraded backup jobs must not stall on in-stream retries, took {:?}",
         elapsed
     );
-
     h.shutdown();
 }
 

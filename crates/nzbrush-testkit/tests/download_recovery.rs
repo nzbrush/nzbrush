@@ -22,6 +22,12 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
+fn assert_complete_three_part(h: &EngineTestHarness, job_dir: &str) {
+    let bytes = std::fs::read(h.complete_dir().join(job_dir).join("payload.bin")).unwrap();
+    assert_eq!(bytes.len(), 2048);
+    assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+}
+
 #[tokio::test]
 async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks() {
     let fixture = build_three_part_fixture();
@@ -39,16 +45,12 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
             .pp(PostProcessLevel::Download)
             .build()
             .await;
-        let out = h.add_nzb("three.nzb", &fixture.nzb_xml).await;
-        assert!(out.accepted);
+        assert!(h.add_nzb("three.nzb", &fixture.nzb_xml).await.accepted);
         h.run_until_idle().await;
-
-        let bytes = std::fs::read(h.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(bytes.len(), 2048);
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-v1");
     }
 
-    // 2. Two-connection out-of-order assembly: part1 waits until part2 & part3 arrive!
+    // 2. Two-connection out-of-order assembly: part1 waits until part2 & part3 arrive
     {
         let state = Arc::new(MockNntpState::default());
         state.insert_articles(fixture.articles.clone());
@@ -73,22 +75,18 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
         h.add_nzb("three.nzb", &fixture.nzb_xml).await;
 
         let st_poll = Arc::clone(&state);
-        let b_rel = barrier.clone();
         tokio::spawn(async move {
             for _ in 0..100 {
                 if st_poll.bodies_completed.load(Ordering::SeqCst) >= 2 {
-                    b_rel.notify_one();
-                    return;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            b_rel.notify_one();
+            barrier.notify_one();
         });
 
         h.run_until_idle().await;
-        let bytes = std::fs::read(h.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(bytes.len(), 2048);
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-v1");
     }
 
     // 3. Single-part article containing leading-dot data lines (RFC 3977 dot-unstuffing)
@@ -109,8 +107,10 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
             .build()
             .await;
         h.run_nzb("dot.nzb", &nzb_xml).await;
-        let out = std::fs::read(h.complete_dir().join("dot-test/dots.bin")).unwrap();
-        assert_eq!(out, raw_dot_data);
+        assert_eq!(
+            std::fs::read(h.complete_dir().join("dot-test/dots.bin")).unwrap(),
+            raw_dot_data
+        );
     }
 
     // 4. Corrupt pcrc32 fails explicitly and does NOT publish corrupt file
@@ -140,7 +140,7 @@ async fn offline_download_out_of_order_chunking_dot_unstuff_and_corrupt_checks()
 async fn pipeline_mid_stream_disconnect_and_430_correlation() {
     let fixture = build_three_part_fixture();
 
-    // 1. Single connection, pipeline depth 3: part1 full, part2 half then TCP drop; reconnect completes all!
+    // 1. Single connection, pipeline depth 3: part1 full, part2 half then TCP drop; reconnect completes
     {
         let state = Arc::new(MockNntpState::default());
         state.insert_articles(fixture.articles.clone());
@@ -163,8 +163,7 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
             .await;
         h.run_nzb("pipeline.nzb", &fixture.nzb_xml).await;
 
-        let bytes = std::fs::read(h.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-v1");
         assert_eq!(state.requests_for("part1@nzbrush.invalid"), 1);
         assert_eq!(state.requests_for("part2@nzbrush.invalid"), 2);
         assert!(state.sessions_opened.load(Ordering::SeqCst) >= 2);
@@ -173,15 +172,12 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
     // 2. Pipeline depth 3 where slot 0 returns 430 and slots 1 & 2 return 222
     {
         let state_a = Arc::new(MockNntpState::default());
-        state_a.articles.lock().insert(
-            "part2@nzbrush.invalid".into(),
-            fixture.articles["part2@nzbrush.invalid"].clone(),
-        );
-        state_a.articles.lock().insert(
-            "part3@nzbrush.invalid".into(),
-            fixture.articles["part3@nzbrush.invalid"].clone(),
-        );
-
+        for id in ["part2@nzbrush.invalid", "part3@nzbrush.invalid"] {
+            state_a
+                .articles
+                .lock()
+                .insert(id.into(), fixture.articles[id].clone());
+        }
         let state_b = Arc::new(MockNntpState::default());
         state_b.articles.lock().insert(
             "part1@nzbrush.invalid".into(),
@@ -203,8 +199,7 @@ async fn pipeline_mid_stream_disconnect_and_430_correlation() {
             .await;
         h.run_nzb("missing_430.nzb", &fixture.nzb_xml).await;
 
-        let bytes = std::fs::read(h.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-v1");
         assert_eq!(state_b.requests_for("part1@nzbrush.invalid"), 1);
         assert_eq!(state_b.requests_for("part2@nzbrush.invalid"), 0);
         assert_eq!(state_b.requests_for("part3@nzbrush.invalid"), 0);
@@ -246,11 +241,9 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
             .await;
         h.run_nzb("v03a.nzb", &fixture.nzb_xml).await;
 
-        let bytes = std::fs::read(h.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-v1");
         assert_eq!(st_c.requests_for("part2@nzbrush.invalid"), 0);
 
-        // Now remove part2 from B too -> C MUST fill part2!
         st_b.articles.lock().remove("part2@nzbrush.invalid");
         h.run_nzb_with_opts(
             "v03b.nzb",
@@ -262,11 +255,10 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
         )
         .await;
         assert_eq!(st_c.requests_for("part2@nzbrush.invalid"), 1);
-        let bytes2 = std::fs::read(h.complete_dir().join("three-part-fill/payload.bin")).unwrap();
-        assert_eq!(sha256_hex(&bytes2), THREE_PART_SHA256);
+        assert_complete_three_part(&h, "three-part-fill");
     }
 
-    // 2. Required server A fails -> pauses global queue & C receives 0 requests!
+    // 2. Required server A fails -> pauses global queue & C receives 0 requests
     {
         let st_a = Arc::new(MockNntpState::default());
         st_a.force_quota_502.store(true, Ordering::SeqCst);
@@ -288,18 +280,11 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
             .await;
         h.run_nzb("required_srv.nzb", &fixture.nzb_xml).await;
 
-        assert!(
-            h.engine.is_global_paused(),
-            "Queue must pause when Required server fails"
-        );
-        assert_eq!(
-            st_c.requested_ids.lock().len(),
-            0,
-            "Fill server C must not be burned"
-        );
+        assert!(h.engine.is_global_paused());
+        assert_eq!(st_c.requested_ids.lock().len(), 0);
     }
 
-    // 3. Auth failure + TLS custom CA verification (trusted vs untrusted)
+    // 3. Auth + TLS custom CA verification (untrusted vs trusted)
     {
         let certs = generate_test_tls_certs(&["localhost", "127.0.0.1"]);
         let st_tls = Arc::new(MockNntpState::default());
@@ -308,46 +293,29 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
         let srv_tls = MockNntpServer::start_tls(st_tls, &certs).await;
         let tls_port = srv_tls.addr.port();
 
-        let h_bad = EngineTestHarness::builder()
-            .no_primary_server()
-            .pp(PostProcessLevel::Download)
-            .configure(move |cfg| {
-                let mut s = named_server_cfg("tls_srv", tls_port, 1, 0);
-                s.host = "localhost".into();
-                s.ssl = true;
-                s.ssl_verify = TlsVerifyLevel::Strict;
-                s.username = "alice".into();
-                s.password = "secret".into();
-                cfg.servers.push(s);
-            })
-            .build()
-            .await;
-        let (bad_id, _) = h_bad.run_nzb("t.nzb", &fixture.nzb_xml).await;
-        assert_eq!(
-            h_bad.history(&bad_id).status,
-            "Failed",
-            "Untrusted TLS cert must fail verification"
-        );
-
-        let ca_pem = certs.ca_pem.clone();
-        let h_ok = EngineTestHarness::builder()
-            .no_primary_server()
-            .pp(PostProcessLevel::Download)
-            .configure(move |cfg| {
-                let mut s = named_server_cfg("tls_srv", tls_port, 1, 0);
-                s.host = "localhost".into();
-                s.ssl = true;
-                s.ssl_verify = TlsVerifyLevel::Strict;
-                s.custom_ca_pem = Some(ca_pem);
-                s.username = "alice".into();
-                s.password = "secret".into();
-                cfg.servers.push(s);
-            })
-            .build()
-            .await;
-        h_ok.run_nzb("t.nzb", &fixture.nzb_xml).await;
-        let bytes = std::fs::read(h_ok.complete_dir().join("three-part-v1/payload.bin")).unwrap();
-        assert_eq!(sha256_hex(&bytes), THREE_PART_SHA256);
+        for (ca_pem, expect_ok) in [(None, false), (Some(certs.ca_pem.clone()), true)] {
+            let h = EngineTestHarness::builder()
+                .no_primary_server()
+                .pp(PostProcessLevel::Download)
+                .configure(move |cfg| {
+                    let mut s = named_server_cfg("tls_srv", tls_port, 1, 0);
+                    s.host = "localhost".into();
+                    s.ssl = true;
+                    s.ssl_verify = TlsVerifyLevel::Strict;
+                    s.custom_ca_pem = ca_pem;
+                    s.username = "alice".into();
+                    s.password = "secret".into();
+                    cfg.servers.push(s);
+                })
+                .build()
+                .await;
+            let (id, _) = h.run_nzb("t.nzb", &fixture.nzb_xml).await;
+            if expect_ok {
+                assert_complete_three_part(&h, "three-part-v1");
+            } else {
+                assert_eq!(h.history(&id).status, "Failed");
+            }
+        }
     }
 }
 
@@ -355,13 +323,10 @@ async fn multi_server_priority_required_optional_quota_and_tls() {
 async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     let fixture = build_three_part_fixture();
 
-    // 1. Malformed NZB matrix: strict rejects, allow_incomplete_nzb salvages as Paused!
     let truncated = fixture.nzb_xml.replace("</nzb>", "");
     assert!(parse_nzb(truncated.as_bytes(), false).is_err());
     let rec = parse_nzb(truncated.as_bytes(), true).unwrap();
-    assert!(rec.recovered_incomplete);
-    assert_eq!(rec.recovered_files, 1);
-    assert_eq!(rec.recovered_segments, 3);
+    assert!(rec.recovered_incomplete && rec.recovered_files == 1 && rec.recovered_segments == 3);
 
     let trailing = format!("{}\nEXTRA GARBAGE", fixture.nzb_xml);
     assert!(parse_nzb(trailing.as_bytes(), false).is_err());
@@ -369,12 +334,8 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
 
     let empty_nzb = b"<nzb></nzb>";
     assert!(parse_nzb(empty_nzb, false).is_err());
-    assert!(
-        parse_nzb(empty_nzb, true).is_err(),
-        "Zero valid files must fail even in tolerant mode"
-    );
+    assert!(parse_nzb(empty_nzb, true).is_err());
 
-    // 2. Containers (.gz, .bz2, .zip with multi-NZB + .nfo, .7z, .rar) & watch dir stability
     let st_nntp = Arc::new(MockNntpState::default());
     st_nntp.insert_articles(fixture.articles.clone());
     let h = EngineTestHarness::builder()
@@ -388,17 +349,9 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     let trunc_add = h.add_nzb("trunc.nzb", &truncated).await;
     let tjob = h.job(&trunc_add.nzo_ids[0]);
     assert_eq!(tjob.status, JobStatus::Paused);
-    assert!(tjob.recovered_incomplete);
-    assert_eq!(tjob.recovered_segments, 3);
+    assert!(tjob.recovered_incomplete && tjob.recovered_segments == 3);
     h.engine.delete_job(&tjob.nzo_id, true).unwrap();
 
-    let gz = gzip_bytes(fixture.nzb_xml.as_bytes());
-    let bz = bzip2_bytes(fixture.nzb_xml.as_bytes());
-    let zp = zip_entries(&[
-        ("readme.nfo", b"ignored nfo"),
-        ("one.nzb", fixture.nzb_xml.as_bytes()),
-        ("two.nzb", fixture.nzb_xml.as_bytes()),
-    ]);
     let rar_dir = tempdir().unwrap();
     let rar_paths = create_rar4_volumes(
         &[
@@ -416,21 +369,31 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     sevenz_from_dir(sz_src.path(), &sz_out);
 
     let watch_dir = h.engine.config_snapshot().watch_dir.unwrap();
-    std::fs::write(watch_dir.join("writing.nzb.part"), fixture.nzb_xml.as_bytes()).unwrap();
-    std::fs::write(watch_dir.join("a.nzb.gz"), &gz).unwrap();
-    std::fs::write(watch_dir.join("b.nzb.bz2"), &bz).unwrap();
-    std::fs::write(watch_dir.join("c.zip"), &zp).unwrap();
-    std::fs::write(watch_dir.join("d.rar"), std::fs::read(&rar_paths[0]).unwrap()).unwrap();
-    std::fs::write(watch_dir.join("e.7z"), std::fs::read(&sz_out).unwrap()).unwrap();
-    std::fs::write(watch_dir.join("corrupt.zip"), b"PK\x03\x04corrupt").unwrap();
+    for (fname, data) in [
+        ("writing.nzb.part", fixture.nzb_xml.as_bytes().to_vec()),
+        ("a.nzb.gz", gzip_bytes(fixture.nzb_xml.as_bytes())),
+        ("b.nzb.bz2", bzip2_bytes(fixture.nzb_xml.as_bytes())),
+        (
+            "c.zip",
+            zip_entries(&[
+                ("readme.nfo", b"ignored nfo"),
+                ("one.nzb", fixture.nzb_xml.as_bytes()),
+                ("two.nzb", fixture.nzb_xml.as_bytes()),
+            ]),
+        ),
+        ("d.rar", std::fs::read(&rar_paths[0]).unwrap()),
+        ("e.7z", std::fs::read(&sz_out).unwrap()),
+        ("corrupt.zip", b"PK\x03\x04corrupt".to_vec()),
+    ] {
+        std::fs::write(watch_dir.join(fname), data).unwrap();
+    }
 
-    let scan1 = h.engine.scan_watch_dir(true).await.unwrap();
-    assert!(scan1.enqueued_jobs.is_empty());
+    assert!(h.engine.scan_watch_dir(true).await.unwrap().enqueued_jobs.is_empty());
     let scan2 = h.engine.scan_watch_dir(true).await.unwrap();
     assert_eq!(scan2.enqueued_jobs.len(), 6);
-    assert!(!watch_dir.join("a.nzb.gz").exists(), "Accepted watch file must be removed");
-    assert!(watch_dir.join("writing.nzb.part").exists(), "In-progress file must stay");
-    assert!(watch_dir.join("corrupt.zip").exists(), "Corrupt archive retained");
+    assert!(!watch_dir.join("a.nzb.gz").exists());
+    assert!(watch_dir.join("writing.nzb.part").exists());
+    assert!(watch_dir.join("corrupt.zip").exists());
     for id in &scan2.enqueued_jobs {
         h.engine.delete_job(id, true).unwrap();
     }
@@ -470,16 +433,18 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
     h.run_until_idle().await;
     assert_eq!(h.history(&retry_id).status, "Completed");
 
-    assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
-    assert_eq!(st_nntp.requests_for("part2@nzbrush.invalid"), 1);
-    assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
-    let final_bytes = std::fs::read(h.complete_dir().join("retry-job/payload.bin")).unwrap();
-    assert_eq!(sha256_hex(&final_bytes), THREE_PART_SHA256);
+    for id in [
+        "part1@nzbrush.invalid",
+        "part2@nzbrush.invalid",
+        "part3@nzbrush.invalid",
+    ] {
+        assert_eq!(st_nntp.requests_for(id), 1);
+    }
+    assert_complete_three_part(&h, "retry-job");
 
     // 4. URL fetch with gzip + transient 503 retry + X-DNZB-Failure replacement
     let http_state = Arc::new(MockHttpState::default());
     let http_srv = MockHttpServer::start(http_state.clone()).await;
-    let alt_url_placeholder = http_srv.url("/nzb/good");
 
     http_state.push_once(
         "/nzb/flaky",
@@ -496,7 +461,7 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
             headers: vec![
                 ("content-encoding".into(), "gzip".into()),
                 ("x-dnzb-name".into(), "dnzb-auto-replace".into()),
-                ("x-dnzb-failure".into(), alt_url_placeholder),
+                ("x-dnzb-failure".into(), http_srv.url("/nzb/good")),
             ],
             body: gzip_bytes(partial_xml.as_bytes()),
         },
@@ -513,8 +478,7 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
         .unwrap();
     h.run_until_idle().await;
 
-    let rep_bytes = std::fs::read(h.complete_dir().join("dnzb-auto-replace/payload.bin")).unwrap();
-    assert_eq!(sha256_hex(&rep_bytes), THREE_PART_SHA256);
+    assert_complete_three_part(&h, "dnzb-auto-replace");
 }
 
 #[tokio::test]
@@ -528,41 +492,53 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
 
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.default_pp = PostProcessLevel::Download;
-    cfg.servers.push(named_server_cfg("s1", srv.addr.port(), 1, 0));
+    cfg.servers
+        .push(named_server_cfg("s1", srv.addr.port(), 1, 0));
 
-    // 1. Inject temp disk-full during download -> pauses cleanly with persisted partial progress
     let engine1 = NzbEngine::new(cfg.clone()).unwrap();
     engine1.faults.disk_full_temp.store(true, Ordering::SeqCst);
-    let add = engine1
+    let nzo_id = engine1
         .add_nzb_bytes(
             "crash_recovery.nzb",
             fixture.nzb_xml.as_bytes(),
             AddJobOptions::default(),
         )
         .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
+        .unwrap()
+        .nzo_ids
+        .remove(0);
     engine1.run_until_idle().await.unwrap();
 
     let paused_job = engine1.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_job.status, JobStatus::Paused);
-    assert!(paused_job.fail_message.to_ascii_lowercase().contains("disk full"));
-
-    // Simulate process restart with disk space restored + cross-FS copy enabled
+    assert!(paused_job
+        .fail_message
+        .to_ascii_lowercase()
+        .contains("disk full"));
     drop(engine1);
+
     let engine2 = NzbEngine::new(cfg.clone()).unwrap();
-    engine2.faults.force_cross_device_copy.store(true, Ordering::SeqCst);
+    engine2
+        .faults
+        .force_cross_device_copy
+        .store(true, Ordering::SeqCst);
     engine2.resume_job(&nzo_id).unwrap();
 
-    // 2. Inject complete-disk-full at publish boundary -> job pauses without losing downloaded temp files
-    engine2.faults.disk_full_complete.store(true, Ordering::SeqCst);
+    engine2
+        .faults
+        .disk_full_complete
+        .store(true, Ordering::SeqCst);
     engine2.run_until_idle().await.unwrap();
-    let paused_pub = engine2.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(paused_pub.status, JobStatus::Paused);
+    assert_eq!(
+        engine2.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::Paused
+    );
     assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
 
-    // Clear complete disk full, inject crash *after* publish before DB commit -> verify queue_repair finalizes
-    engine2.faults.disk_full_complete.store(false, Ordering::SeqCst);
+    engine2
+        .faults
+        .disk_full_complete
+        .store(false, Ordering::SeqCst);
     engine2
         .faults
         .fail_after_publish_before_commit
@@ -570,25 +546,21 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
     engine2.resume_job(&nzo_id).unwrap();
     engine2.run_until_idle().await.unwrap();
 
-    assert!(dir.path().join("complete/three-part-v1/payload.bin").exists());
+    let published = dir.path().join("complete/three-part-v1/payload.bin");
+    assert!(published.exists());
     drop(engine2);
+
     let engine3 = NzbEngine::new(cfg).unwrap();
-    let repair = engine3.queue_repair().unwrap();
-    assert_eq!(repair.finalized_published_jobs, 1);
+    assert_eq!(engine3.queue_repair().unwrap().finalized_published_jobs, 1);
     engine3.run_until_idle().await.unwrap();
 
-    let published = dir.path().join("complete/three-part-v1/payload.bin");
-    assert_eq!(sha256_hex(&std::fs::read(&published).unwrap()), THREE_PART_SHA256);
-    assert!(
-        !dir.path().join("complete/three-part-v1.1").exists(),
-        "Restart after publish must NOT duplicate published output"
+    assert_eq!(
+        sha256_hex(&std::fs::read(&published).unwrap()),
+        THREE_PART_SHA256
     );
+    assert!(!dir.path().join("complete/three-part-v1.1").exists());
 }
 
-/// Retry contract: each failed attempt continues under a new ID the caller can follow.
-/// A URL failure replays the saved request (one more HTTP hit, no NNTP); a download with a
-/// missing article reuses verified segments and fetches only the missing one; retrying the
-/// old ID again, or `retry_all` with nothing left, creates nothing.
 #[tokio::test]
 async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     let fixture = build_three_part_fixture();
@@ -619,7 +591,7 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     };
     let first = h
         .engine
-        .enqueue_add_url_async(url.clone(), AddJobOptions::default())
+        .enqueue_add_url_async(url, AddJobOptions::default())
         .unwrap();
     assert_eq!(
         h.await_history(&first, Duration::from_secs(10)).await.status,
@@ -627,6 +599,7 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     );
     assert_eq!(url_hits(), 1);
     assert!(h.engine.history_retry_available(&first));
+
     let second = h
         .engine
         .retry_job(&first, None, None)
@@ -642,7 +615,7 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     );
     assert_eq!(url_hits(), 2);
     assert!(h.engine.get_history_item(&first).unwrap().is_none());
-    assert!(st_nntp.requested_ids.lock().is_empty(), "URL failures touch no NNTP");
+    assert!(st_nntp.requested_ids.lock().is_empty());
 
     http_state.set_sticky(
         "/get/three.nzb",
@@ -657,12 +630,12 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         .to_owned();
     assert_ne!(third, second);
     for _ in 0..400 {
-        let fetching = h
+        if !h
             .engine
             .get_job(&third)
             .unwrap()
-            .is_some_and(|j| j.status == JobStatus::Fetching);
-        if !fetching {
+            .is_some_and(|j| j.status == JobStatus::Fetching)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -692,9 +665,9 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         "Completed"
     );
     assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
-    assert_eq!(st_nntp.requests_for("part2@nzbrush.invalid"), 2, "one miss, one fetch");
+    assert_eq!(st_nntp.requests_for("part2@nzbrush.invalid"), 2);
     assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
-    assert_eq!(url_hits(), 3, "a download retry does not refetch the URL");
+    assert_eq!(url_hits(), 3);
     assert!(!h.engine.history_retry_available(&fourth));
     assert!(h.engine.retry_job(&fourth, None, None).unwrap().started().is_none());
     assert!(h.engine.retry_all_failed().unwrap().is_empty());
@@ -782,7 +755,8 @@ async fn proxy_auth_challenge_keeps_articles_retryable_until_settings_change() {
     assert!(h.engine.is_global_paused());
     assert_eq!(job.status, JobStatus::Queued);
     assert!(job.fail_message.contains("407"), "{}", job.fail_message);
-    h.engine.update_config(|cfg| cfg.proxy.nntp_over_http_connect = false);
+    h.engine
+        .update_config(|cfg| cfg.proxy.nntp_over_http_connect = false);
     h.engine.resume_global().await;
     h.run_until_idle().await;
     assert_eq!(h.job(id).status, JobStatus::Completed);

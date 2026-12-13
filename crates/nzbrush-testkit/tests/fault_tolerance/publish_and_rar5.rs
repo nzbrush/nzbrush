@@ -1,5 +1,8 @@
 use super::*;
 use crate::common::NoopPar2Fetcher;
+use nzbrush_core::archive::{
+    extract_archive_set, DirectUnpacker, ExtractOutcome, PasswordCandidate,
+};
 use nzbrush_engine::postproc::run_post_processing;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,96 +15,42 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
     let s2_ep = vec![0x22u8; 70 * 1024];
     let extras = vec![0x33u8; 4096];
     let top = vec![0x44u8; 8192];
+    let tree_entries: &[(&str, &[u8])] = &[
+        ("Season 1/ep.bin", &s1_ep),
+        ("Season 2/ep.bin", &s2_ep),
+        ("Extras/notes.bin", &extras),
+        ("top.bin", &top),
+    ];
 
-    // (a) Multi-season ZIP with default `flat_unpack = false` preserves exact subdirectories
-    //     and does NOT rename sole files inside subdirectories to the job name!
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("tree_zip"), "tree", false);
-        let zbytes = stored_zip_entries(&[
-            ("Season 1/ep.bin", s1_ep.as_slice()),
-            ("Season 2/ep.bin", s2_ep.as_slice()),
-            ("Extras/notes.bin", extras.as_slice()),
-            ("top.bin", top.as_slice()),
-        ]);
-        std::fs::write(env.work_dir().join("tree.zip"), &zbytes).unwrap();
-
-        env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 4);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Season 1/ep.bin")).unwrap(),
-                    s1_ep
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Season 2/ep.bin")).unwrap(),
-                    s2_ep
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Extras/notes.bin")).unwrap(),
-                    extras
-                );
-                assert_eq!(std::fs::read(final_dir.join("top.bin")).unwrap(), top);
-                assert!(!final_dir.join("tree.bin").exists());
-                assert!(!final_dir.join("tree.1.bin").exists());
-            }
-            other => panic!("expected Completed for tree_zip, got {other:?}"),
+    // (a) Multi-season ZIP & (b) Multi-season RAR4 with default `flat_unpack = false`
+    for (dir_tag, job_name, use_rar) in [
+        ("tree_zip", "tree", false),
+        ("tree_rar", "treerar", true),
+    ] {
+        let mut env = PostProcEnv::new(&tmp.path().join(dir_tag), job_name, false);
+        if use_rar {
+            create_rar4_volumes_real(
+                tree_entries,
+                env.work_dir(),
+                &[format!("{job_name}.rar")],
+                false,
+                None,
+            )
+            .unwrap();
+            env.bytes_tried = (s1_ep.len() + s2_ep.len()) as u64;
+        } else {
+            let zbytes = stored_zip_entries(tree_entries);
+            std::fs::write(env.work_dir().join("tree.zip"), &zbytes).unwrap();
+            env.bytes_tried = zbytes.len() as u64;
+        }
+        let (final_dir, _, _, _) = env.run_expect_completed(tree_entries).await;
+        if !use_rar {
+            assert!(!final_dir.join("tree.bin").exists());
+            assert!(!final_dir.join("tree.1.bin").exists());
         }
     }
 
-    // (b) Multi-season RAR4 with default `flat_unpack = false` preserves exact subdirectories
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("tree_rar"), "treerar", false);
-        create_rar4_volumes_real(
-            &[
-                ("Season 1/ep.bin", s1_ep.as_slice()),
-                ("Season 2/ep.bin", s2_ep.as_slice()),
-                ("Extras/notes.bin", extras.as_slice()),
-                ("top.bin", top.as_slice()),
-            ],
-            env.work_dir(),
-            &["treerar.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-
-        env.bytes_tried = (s1_ep.len() + s2_ep.len()) as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 4);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Season 1/ep.bin")).unwrap(),
-                    s1_ep
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Season 2/ep.bin")).unwrap(),
-                    s2_ep
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Extras/notes.bin")).unwrap(),
-                    extras
-                );
-                assert_eq!(std::fs::read(final_dir.join("top.bin")).unwrap(), top);
-            }
-            other => panic!("expected Completed for tree_rar, got {other:?}"),
-        }
-    }
-
-    // (c) Blu-ray BDMV/CERTIFICATE + multi-disc album tree preserves exact paths & filenames
-    //     and skips deobfuscation so `id.bdmv` is never renamed to the job name!
+    // (c) Blu-ray BDMV/CERTIFICATE + multi-disc album tree preserves exact paths & skips deobfuscation
     {
         let mut env = PostProcEnv::new(&tmp.path().join("tree_bd"), "treebd", false);
         let idx_bdmv = vec![0xA1u8; 4096];
@@ -110,54 +59,20 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
         let id_bdmv = vec![0xA4u8; 70 * 1024];
         let cd1 = vec![0xB1u8; 8192];
         let cd2 = vec![0xB2u8; 8192];
-        let zbytes = stored_zip_entries(&[
-            ("Movie.2024/BDMV/index.bdmv", idx_bdmv.as_slice()),
-            ("Movie.2024/BDMV/STREAM/00000.m2ts", m2ts_0.as_slice()),
-            ("Movie.2024/BDMV/STREAM/00001.m2ts", m2ts_1.as_slice()),
-            ("Movie.2024/CERTIFICATE/id.bdmv", id_bdmv.as_slice()),
-            ("Album/CD1/01 - Intro.flac", cd1.as_slice()),
-            ("Album/CD2/01 - Intro.flac", cd2.as_slice()),
-        ]);
+        let bd_entries: &[(&str, &[u8])] = &[
+            ("Movie.2024/BDMV/index.bdmv", &idx_bdmv),
+            ("Movie.2024/BDMV/STREAM/00000.m2ts", &m2ts_0),
+            ("Movie.2024/BDMV/STREAM/00001.m2ts", &m2ts_1),
+            ("Movie.2024/CERTIFICATE/id.bdmv", &id_bdmv),
+            ("Album/CD1/01 - Intro.flac", &cd1),
+            ("Album/CD2/01 - Intro.flac", &cd2),
+        ];
+        let zbytes = stored_zip_entries(bd_entries);
         std::fs::write(env.work_dir().join("treebd.zip"), &zbytes).unwrap();
-
         env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
 
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 6);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/BDMV/index.bdmv")).unwrap(),
-                    idx_bdmv
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/BDMV/STREAM/00000.m2ts")).unwrap(),
-                    m2ts_0
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/BDMV/STREAM/00001.m2ts")).unwrap(),
-                    m2ts_1
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/CERTIFICATE/id.bdmv")).unwrap(),
-                    id_bdmv
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Album/CD1/01 - Intro.flac")).unwrap(),
-                    cd1
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Album/CD2/01 - Intro.flac")).unwrap(),
-                    cd2
-                );
-                assert!(!final_dir.join("treebd.bdmv").exists());
-            }
-            other => panic!("expected Completed for tree_bd, got {other:?}"),
-        }
+        let (final_dir, _, _, _) = env.run_expect_completed(bd_entries).await;
+        assert!(!final_dir.join("treebd.bdmv").exists());
     }
 
     // (d) When `flat_unpack = true`, flattening still works as configured
@@ -165,27 +80,16 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
         let mut env = PostProcEnv::new(&tmp.path().join("tree_flat"), "treeflat", false);
         env.cfg.flat_unpack = true;
         let zbytes = stored_zip_entries(&[
-            ("Season 1/ep1.bin", s1_ep.as_slice()),
-            ("Season 2/ep2.bin", s2_ep.as_slice()),
+            ("Season 1/ep1.bin", &s1_ep),
+            ("Season 2/ep2.bin", &s2_ep),
         ]);
         std::fs::write(env.work_dir().join("treeflat.zip"), &zbytes).unwrap();
-
         env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
 
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(std::fs::read(final_dir.join("ep1.bin")).unwrap(), s1_ep);
-                assert_eq!(std::fs::read(final_dir.join("ep2.bin")).unwrap(), s2_ep);
-                assert!(!final_dir.join("Season 1").exists());
-            }
-            other => panic!("expected Completed for tree_flat, got {other:?}"),
-        }
+        let (final_dir, _, _, _) = env
+            .run_expect_completed(&[("ep1.bin", &s1_ep), ("ep2.bin", &s2_ep)])
+            .await;
+        assert!(!final_dir.join("Season 1").exists());
     }
 }
 
@@ -198,102 +102,54 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
     let a_only = b"ONLY_IN_ARCHIVE_A".repeat(32);
     let b_only = b"ONLY_IN_ARCHIVE_B".repeat(32);
 
-    // (a) Two ZIPs with identical member path `info.bin` -> both preserved (`info.bin` & `info_1.bin`)
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("dupzip"), "dupzip", false);
-        let za = stored_zip_entries(&[
-            ("info.bin", info_a.as_slice()),
-            ("a_only.bin", a_only.as_slice()),
-        ]);
-        let zb = stored_zip_entries(&[
-            ("info.bin", info_b.as_slice()),
-            ("b_only.bin", b_only.as_slice()),
-        ]);
-        std::fs::write(env.work_dir().join("a.zip"), &za).unwrap();
-        std::fs::write(env.work_dir().join("b.zip"), &zb).unwrap();
-
-        env.bytes_tried = (za.len() + zb.len()) as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(
-                    final_files.len(),
-                    4,
-                    "must retain all 4 files without overwriting"
-                );
-                assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
-                assert_eq!(std::fs::read(final_dir.join("info_1.bin")).unwrap(), info_b);
-                assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
-                assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
+    // (a) Two ZIPs & (b) Two RAR4s with identical member path `info.bin`
+    for (tag, use_rar, renamed_second) in [
+        ("dupzip", false, "info_1.bin"),
+        ("duprar", true, "info(1).bin"),
+    ] {
+        let mut env = PostProcEnv::new(&tmp.path().join(tag), tag, false);
+        if use_rar {
+            for (arc_name, info, uniq_name, uniq_data) in [
+                ("a.rar", info_a.as_slice(), "a_only.bin", a_only.as_slice()),
+                ("b.rar", info_b.as_slice(), "b_only.bin", b_only.as_slice()),
+            ] {
+                create_rar4_volumes_real(
+                    &[("info.bin", info), (uniq_name, uniq_data)],
+                    env.work_dir(),
+                    &[arc_name.to_string()],
+                    false,
+                    None,
+                )
+                .unwrap();
             }
-            other => panic!("expected Completed for dupzip, got {other:?}"),
+            env.bytes_tried = (info_a.len() + info_b.len()) as u64;
+        } else {
+            let za = stored_zip_entries(&[("info.bin", &info_a), ("a_only.bin", &a_only)]);
+            let zb = stored_zip_entries(&[("info.bin", &info_b), ("b_only.bin", &b_only)]);
+            std::fs::write(env.work_dir().join("a.zip"), &za).unwrap();
+            std::fs::write(env.work_dir().join("b.zip"), &zb).unwrap();
+            env.bytes_tried = (za.len() + zb.len()) as u64;
         }
-    }
 
-    // (b) Two RAR4 archives with identical member path `info.bin` -> both preserved!
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("duprar"), "duprar", false);
-        create_rar4_volumes_real(
-            &[
-                ("info.bin", info_a.as_slice()),
-                ("a_only.bin", a_only.as_slice()),
-            ],
-            env.work_dir(),
-            &["a.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-        create_rar4_volumes_real(
-            &[
-                ("info.bin", info_b.as_slice()),
-                ("b_only.bin", b_only.as_slice()),
-            ],
-            env.work_dir(),
-            &["b.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
+        env.run_expect_completed(&[
+            ("info.bin", &info_a),
+            (renamed_second, &info_b),
+            ("a_only.bin", &a_only),
+            ("b_only.bin", &b_only),
+        ])
+        .await;
 
-        env.bytes_tried = (info_a.len() + info_b.len()) as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(
-                    final_files.len(),
-                    4,
-                    "must retain all 4 RAR files without overwriting"
-                );
-                assert_eq!(std::fs::read(final_dir.join("info.bin")).unwrap(), info_a);
-                assert_eq!(
-                    std::fs::read(final_dir.join("info(1).bin")).unwrap(),
-                    info_b
-                );
-                assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
-                assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
-                assert!(
-                    env.job.stage_log.iter().any(|s| {
-                        s.name == "Unpack"
-                            && s.actions
-                                .iter()
-                                .any(|a| a.contains("Renamed 1 colliding archive member(s)"))
-                    }),
-                    "Unpack stage log must record collision renames; got {:?}",
-                    env.job.stage_log
-                );
-            }
-            other => panic!("expected Completed for duprar, got {other:?}"),
+        if use_rar {
+            assert!(
+                env.job.stage_log.iter().any(|s| {
+                    s.name == "Unpack"
+                        && s.actions
+                            .iter()
+                            .any(|a| a.contains("Renamed 1 colliding archive member(s)"))
+                }),
+                "Unpack stage log must record collision renames; got {:?}",
+                env.job.stage_log
+            );
         }
     }
 
@@ -306,12 +162,13 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
         };
         let mut env = PostProcEnv::new(&tmp.path().join(tag), tag, false);
         env.cfg.flat_unpack = true;
+        let members: &[(&str, &[u8])] = &[
+            ("Season 1/ep.bin", &info_a),
+            ("Season 2/ep.bin", &info_b),
+        ];
         if use_rar {
             create_rar4_volumes_real(
-                &[
-                    ("Season 1/ep.bin", info_a.as_slice()),
-                    ("Season 2/ep.bin", info_b.as_slice()),
-                ],
+                members,
                 env.work_dir(),
                 &["flat_dup.rar".to_string()],
                 false,
@@ -319,33 +176,16 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
             )
             .unwrap();
         } else {
-            let zbytes = stored_zip_entries(&[
-                ("Season 1/ep.bin", info_a.as_slice()),
-                ("Season 2/ep.bin", info_b.as_slice()),
-            ]);
-            std::fs::write(env.work_dir().join("flat_dup.zip"), &zbytes).unwrap();
+            std::fs::write(
+                env.work_dir().join("flat_dup.zip"),
+                stored_zip_entries(members),
+            )
+            .unwrap();
         }
-
         env.bytes_tried = (info_a.len() + info_b.len()) as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(
-                    final_files.len(),
-                    2,
-                    "{tag}: must preserve both colliding ep.bin files"
-                );
-                assert_eq!(std::fs::read(final_dir.join("ep.bin")).unwrap(), info_a);
-                let second_name = if use_rar { "ep(1).bin" } else { "ep_1.bin" };
-                assert_eq!(std::fs::read(final_dir.join(second_name)).unwrap(), info_b);
-            }
-            other => panic!("expected Completed for {tag}, got {other:?}"),
-        }
+        let second_name = if use_rar { "ep(1).bin" } else { "ep_1.bin" };
+        env.run_expect_completed(&[("ep.bin", &info_a), (second_name, &info_b)])
+            .await;
     }
 }
 
@@ -353,163 +193,78 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
 async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
     let tmp = tempdir().unwrap();
 
-    // (a) `subsole`: `Some.Folder/ep.bin` (>= 64 KiB) -> unwraps wrapper & deobfuscates to `subsole.bin`
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("subsole"), "subsole", false);
-        let payload = vec![0x55u8; 70 * 1024];
-        let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
-        std::fs::write(env.work_dir().join("subsole.zip"), &zbytes).unwrap();
+    let p_subsole = vec![0x55u8; 70 * 1024];
+    let ifo = vec![0x61u8; 4096];
+    let vob = vec![0x62u8; 70 * 1024];
+    let inner_data = vec![0x71u8; 8192];
+    let readme = vec![0x72u8; 2048];
+    let inner_zip = stored_zip_entries(&[("inner.bin", &inner_data)]);
+    let idx = vec![0x81u8; 4096];
+    let cert = vec![0x82u8; 2048];
+    let p_wrap2 = vec![0x83u8; 70 * 1024];
 
-        env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 1);
-                assert_eq!(
-                    std::fs::read(final_dir.join("subsole.bin")).unwrap(),
-                    payload
-                );
-                assert!(!final_dir.join("Some.Folder").exists());
-            }
-            other => panic!("expected Completed for subsole, got {other:?}"),
-        }
+    struct UnwrapCase<'a> {
+        tag: &'a str,
+        zip_entries: &'a [(&'a str, &'a [u8])],
+        expected_files: &'a [(&'a str, &'a [u8])],
+        unwrapped_dir: &'a str,
     }
 
-    // (b) `vts`: `Film/VIDEO_TS/...` -> unwraps `Film`, preserves `VIDEO_TS/...`
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("vts"), "vts", false);
-        let ifo = vec![0x61u8; 4096];
-        let vob = vec![0x62u8; 70 * 1024];
-        let zbytes = stored_zip_entries(&[
-            ("Film/VIDEO_TS/VIDEO_TS.IFO", ifo.as_slice()),
-            ("Film/VIDEO_TS/VTS_01_1.VOB", vob.as_slice()),
-        ]);
-        std::fs::write(env.work_dir().join("vts.zip"), &zbytes).unwrap();
+    let cases: &[UnwrapCase<'_>] = &[
+        UnwrapCase {
+            tag: "subsole",
+            zip_entries: &[("Some.Folder/ep.bin", &p_subsole)],
+            expected_files: &[("subsole.bin", &p_subsole)],
+            unwrapped_dir: "Some.Folder",
+        },
+        UnwrapCase {
+            tag: "vts",
+            zip_entries: &[
+                ("Film/VIDEO_TS/VIDEO_TS.IFO", &ifo),
+                ("Film/VIDEO_TS/VTS_01_1.VOB", &vob),
+            ],
+            expected_files: &[
+                ("VIDEO_TS/VIDEO_TS.IFO", &ifo),
+                ("VIDEO_TS/VTS_01_1.VOB", &vob),
+            ],
+            unwrapped_dir: "Film",
+        },
+        UnwrapCase {
+            tag: "nestzip",
+            zip_entries: &[
+                ("Disc1/inner.zip", &inner_zip),
+                ("Disc1/readme.bin", &readme),
+            ],
+            expected_files: &[("inner.bin", &inner_data), ("readme.bin", &readme)],
+            unwrapped_dir: "Disc1",
+        },
+        UnwrapCase {
+            tag: "wrapbd",
+            zip_entries: &[
+                ("Wrap/Movie.2024/BDMV/index.bdmv", &idx),
+                ("Wrap/Movie.2024/CERTIFICATE/id.bdmv", &cert),
+            ],
+            expected_files: &[
+                ("Movie.2024/BDMV/index.bdmv", &idx),
+                ("Movie.2024/CERTIFICATE/id.bdmv", &cert),
+            ],
+            unwrapped_dir: "Wrap",
+        },
+        UnwrapCase {
+            tag: "wrap2",
+            zip_entries: &[("Outer/Inner/ep.bin", &p_wrap2)],
+            expected_files: &[("Inner/wrap2.bin", &p_wrap2)],
+            unwrapped_dir: "Outer",
+        },
+    ];
 
+    for c in cases {
+        let mut env = PostProcEnv::new(&tmp.path().join(c.tag), c.tag, false);
+        let zbytes = stored_zip_entries(c.zip_entries);
+        std::fs::write(env.work_dir().join(format!("{}.zip", c.tag)), &zbytes).unwrap();
         env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(
-                    std::fs::read(final_dir.join("VIDEO_TS/VIDEO_TS.IFO")).unwrap(),
-                    ifo
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("VIDEO_TS/VTS_01_1.VOB")).unwrap(),
-                    vob
-                );
-                assert!(!final_dir.join("Film").exists());
-            }
-            other => panic!("expected Completed for vts, got {other:?}"),
-        }
-    }
-
-    // (c) `nestzip`: `Disc1/inner.zip` + `Disc1/readme.bin` -> unwraps `Disc1` to job root
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("nestzip"), "nestzip", false);
-        let inner_data = vec![0x71u8; 8192];
-        let readme = vec![0x72u8; 2048];
-        let inner_zip = stored_zip_entries(&[("inner.bin", inner_data.as_slice())]);
-        let outer_zip = stored_zip_entries(&[
-            ("Disc1/inner.zip", inner_zip.as_slice()),
-            ("Disc1/readme.bin", readme.as_slice()),
-        ]);
-        std::fs::write(env.work_dir().join("nestzip.zip"), &outer_zip).unwrap();
-
-        env.bytes_tried = outer_zip.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(
-                    std::fs::read(final_dir.join("inner.bin")).unwrap(),
-                    inner_data
-                );
-                assert_eq!(std::fs::read(final_dir.join("readme.bin")).unwrap(), readme);
-                assert!(!final_dir.join("Disc1").exists());
-            }
-            other => panic!("expected Completed for nestzip, got {other:?}"),
-        }
-    }
-
-    // (d) `wrapbd`: `Wrap/Movie.2024/BDMV/...` + `Wrap/Movie.2024/CERTIFICATE/id.bdmv`
-    //     -> unwraps AT MOST ONE outer wrapper (`Wrap`), preserving `Movie.2024/BDMV/...`
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("wrapbd"), "wrapbd", false);
-        let idx = vec![0x81u8; 4096];
-        let cert = vec![0x82u8; 2048];
-        let zbytes = stored_zip_entries(&[
-            ("Wrap/Movie.2024/BDMV/index.bdmv", idx.as_slice()),
-            ("Wrap/Movie.2024/CERTIFICATE/id.bdmv", cert.as_slice()),
-        ]);
-        std::fs::write(env.work_dir().join("wrapbd.zip"), &zbytes).unwrap();
-
-        env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/BDMV/index.bdmv")).unwrap(),
-                    idx
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("Movie.2024/CERTIFICATE/id.bdmv")).unwrap(),
-                    cert
-                );
-                assert!(!final_dir.join("Wrap").exists());
-            }
-            other => panic!("expected Completed for wrapbd, got {other:?}"),
-        }
-    }
-
-    // (e) `wrap2`: `Outer/Inner/ep.bin` -> unwraps ONLY outer `Outer`,
-    //     keeps `Inner/`, and deobfuscates sole job payload to `Inner/wrap2.bin`
-    {
-        let mut env = PostProcEnv::new(&tmp.path().join("wrap2"), "wrap2", false);
-        let payload = vec![0x83u8; 70 * 1024];
-        let zbytes = stored_zip_entries(&[("Outer/Inner/ep.bin", payload.as_slice())]);
-        std::fs::write(env.work_dir().join("wrap2.zip"), &zbytes).unwrap();
-
-        env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 1);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Inner/wrap2.bin")).unwrap(),
-                    payload
-                );
-                assert!(!final_dir.join("Outer").exists());
-            }
-            other => panic!("expected Completed for wrap2, got {other:?}"),
-        }
+        let (final_dir, _, _, _) = env.run_expect_completed(c.expected_files).await;
+        assert!(!final_dir.join(c.unwrapped_dir).exists());
     }
 }
 
@@ -517,8 +272,7 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
 async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
     let tmp = tempdir().unwrap();
 
-    // (a) `obfmulti` (both flat=false and flat=true): two hex-obfuscated files in `Season 1/` and
-    //     `Season 2/` MUST BOTH keep their original hex filenames.
+    // (a) `obfmulti` (flat=false & flat=true): two hex-obfuscated files keep their original names
     let hex_a = "0123456789abcdef0123456789abcdef.bin";
     let hex_b = "fedcba9876543210fedcba9876543210.bin";
     let body_a = vec![0xA1u8; 128 * 1024];
@@ -528,118 +282,70 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
         let mut env = PostProcEnv::new(&tmp.path().join(tag), "obfmulti", false);
         env.cfg.flat_unpack = flat;
         let zbytes = stored_zip_entries(&[
-            (&format!("Season 1/{hex_a}"), body_a.as_slice()),
-            (&format!("Season 2/{hex_b}"), body_b.as_slice()),
+            (&format!("Season 1/{hex_a}"), &body_a),
+            (&format!("Season 2/{hex_b}"), &body_b),
         ]);
         std::fs::write(env.work_dir().join("obfmulti.zip"), &zbytes).unwrap();
-
         env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
 
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                let (pa, pb) = if flat {
-                    (final_dir.join(hex_a), final_dir.join(hex_b))
-                } else {
-                    (
-                        final_dir.join("Season 1").join(hex_a),
-                        final_dir.join("Season 2").join(hex_b),
-                    )
-                };
-                assert_eq!(std::fs::read(&pa).unwrap(), body_a);
-                assert_eq!(std::fs::read(&pb).unwrap(), body_b);
-            }
-            other => panic!("expected Completed for {tag}, got {other:?}"),
-        }
+        let s1_rel = format!("Season 1/{hex_a}");
+        let s2_rel = format!("Season 2/{hex_b}");
+        let expected: [(&str, &[u8]); 2] = if flat {
+            [(hex_a, &body_a), (hex_b, &body_b)]
+        } else {
+            [(&s1_rel, &body_a), (&s2_rel, &body_b)]
+        };
+        env.run_expect_completed(&expected).await;
     }
 
-    // (b) `wrapnfo`: `Some.Folder/ep.bin` inside ZIP + top-level `rel.nfo` -> wrapper kept,
-    //     sole payload inside subdir renamed to `Some.Folder/wrapnfo.bin`.
+    // (b) `wrapnfo`: `Some.Folder/ep.bin` inside ZIP + top-level `rel.nfo`
     {
         let mut env = PostProcEnv::new(&tmp.path().join("wrapnfo"), "wrapnfo", false);
         let payload = vec![0x91u8; 80 * 1024];
         let nfo = b"Release NFO info\n";
-        let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
+        let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", &payload)]);
         std::fs::write(env.work_dir().join("wrapnfo.zip"), &zbytes).unwrap();
         std::fs::write(env.work_dir().join("rel.nfo"), nfo).unwrap();
-
         env.bytes_tried = zbytes.len() as u64;
-        let res = env.run_ok().await;
 
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(
-                    std::fs::read(final_dir.join("Some.Folder/wrapnfo.bin")).unwrap(),
-                    payload
-                );
-                assert_eq!(std::fs::read(final_dir.join("rel.nfo")).unwrap(), nfo);
-            }
-            other => panic!("expected Completed for wrapnfo, got {other:?}"),
-        }
+        env.run_expect_completed(&[
+            ("Some.Folder/wrapnfo.bin", &payload),
+            ("rel.nfo", nfo.as_slice()),
+        ])
+        .await;
     }
 
-    // (c) `dupmv`: two 5 MiB multi-volume RAR4 sets each containing `info.bin` ->
-    //     extracts `info.bin` and `info(1).bin`, then renames dominant `info.bin` -> `dupmv.bin`
-    //     while preserving `info(1).bin`.
+    // (c) `dupmv`: two 5 MiB multi-volume RAR4 sets each containing `info.bin`
     {
         let mut env = PostProcEnv::new(&tmp.path().join("dupmv"), "dupmv", false);
         let mv_a = vec![0x31u8; 5 * 1024 * 1024];
         let mv_b = vec![0x42u8; 5 * 1024 * 1024];
-        create_rar4_volumes_real(
-            &[("info.bin", mv_a.as_slice())],
-            env.work_dir(),
-            &["a.part1.rar".to_string(), "a.part2.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-        create_rar4_volumes_real(
-            &[("info.bin", mv_b.as_slice())],
-            env.work_dir(),
-            &["b.part1.rar".to_string(), "b.part2.rar".to_string()],
-            false,
-            None,
-        )
-        .unwrap();
-
-        env.bytes_tried = (mv_a.len() + mv_b.len()) as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(final_files.len(), 2);
-                assert_eq!(std::fs::read(final_dir.join("dupmv.bin")).unwrap(), mv_a);
-                assert_eq!(std::fs::read(final_dir.join("info(1).bin")).unwrap(), mv_b);
-            }
-            other => panic!("expected Completed for dupmv, got {other:?}"),
+        for (prefix, data) in [("a", &mv_a), ("b", &mv_b)] {
+            create_rar4_volumes_real(
+                &[("info.bin", data.as_slice())],
+                env.work_dir(),
+                &[
+                    format!("{prefix}.part1.rar"),
+                    format!("{prefix}.part2.rar"),
+                ],
+                false,
+                None,
+            )
+            .unwrap();
         }
+        env.bytes_tried = (mv_a.len() + mv_b.len()) as u64;
+        env.run_expect_completed(&[("dupmv.bin", &mv_a), ("info(1).bin", &mv_b)])
+            .await;
     }
 }
 
 #[tokio::test]
 async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
     let tmp = tempdir().unwrap();
-    let full_movie: Vec<u8> = (0..80 * 1024u32)
-        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
-        .collect();
+    let full_movie = synth_bytes(80 * 1024, 37, 11, None);
     let stale_partial = vec![0xDEu8; 1024];
 
-    // (a) Post-processing unpack after simulated crash: stale `_UNPACK_<nzo>/movie.bin` MUST be
-    //     wiped before fresh extraction so `create_new` never publishes stale partial + `movie_1.bin`.
+    // (a) Post-processing unpack after simulated crash clears stale `_UNPACK_<nzo>/movie.bin`
     {
         let mut env = PostProcEnv::new(&tmp.path().join("stale_pp"), "stale_pp", false);
         create_rar4_volumes_real(
@@ -656,30 +362,13 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
         std::fs::write(unpack_dir.join("movie.bin"), &stale_partial).unwrap();
 
         env.bytes_tried = full_movie.len() as u64;
-        let res = env.run_ok().await;
-
-        match res {
-            PostProcResult::Completed {
-                final_dir,
-                final_files,
-                ..
-            } => {
-                assert_eq!(
-                    final_files.len(),
-                    1,
-                    "stale partial file must not survive postproc restart; got {final_files:?}"
-                );
-                assert_eq!(
-                    std::fs::read(final_dir.join("stale_pp.bin")).unwrap(),
-                    full_movie
-                );
-                assert!(!final_dir.join("movie_1.bin").exists());
-            }
-            other => panic!("expected Completed for stale_pp, got {other:?}"),
-        }
+        let (final_dir, _, _, _) = env
+            .run_expect_completed(&[("stale_pp.bin", full_movie.as_slice())])
+            .await;
+        assert!(!final_dir.join("movie_1.bin").exists());
     }
 
-    // (b) DirectUnpacker graceful Drop cleanup + crash-restart stale `_UNPACK_` cleanup.
+    // (b) DirectUnpacker graceful Drop cleanup + crash-restart stale `_UNPACK_` cleanup
     {
         let mut env = PostProcEnv::new(&tmp.path().join("stale_du"), "stale_du", false);
         let vols = create_rar4_volumes_real(
@@ -693,9 +382,8 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
 
         let unpack_dir = env.work_dir().join(format!("_UNPACK_{}", env.job.nzo_id));
 
-        // 1. Graceful shutdown / drop mid-download removes `_UNPACK_` immediately.
         {
-            let mut du = nzbrush_core::archive::DirectUnpacker::new(unpack_dir.clone(), false);
+            let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
             assert!(du.feed_volume(&vols[0]).unwrap());
             assert!(unpack_dir.join("movie.bin").exists());
         }
@@ -704,19 +392,16 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
             "dropping unfinished DirectUnpacker must clean up _UNPACK_ staging dir"
         );
 
-        // 2. Simulated SIGKILL leaves stale partial `movie.bin` in `_UNPACK_`; fresh DirectUnpacker
-        //    clears stale dir before starting and publishes ONLY the complete file.
         std::fs::create_dir_all(&unpack_dir).unwrap();
         std::fs::write(unpack_dir.join("movie.bin"), &stale_partial).unwrap();
 
-        let mut du = nzbrush_core::archive::DirectUnpacker::new(unpack_dir.clone(), false);
+        let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
         assert!(du.feed_volume(&vols[0]).unwrap());
         assert!(du.feed_volume(&vols[1]).unwrap());
         let du_rep = du
             .finish()
             .expect("fresh DirectUnpacker must finish cleanly");
-        assert_eq!(du_rep.extracted_files.len(), 1);
-        assert_eq!(du_rep.extracted_files[0], unpack_dir.join("movie.bin"));
+        assert_eq!(du_rep.extracted_files, vec![unpack_dir.join("movie.bin")]);
 
         let res = run_post_processing(
             &env.cfg,
@@ -742,11 +427,7 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
                 final_files,
                 ..
             } => {
-                assert_eq!(
-                    final_files.len(),
-                    1,
-                    "stale partial file must not survive DirectUnpack restart; got {final_files:?}"
-                );
+                assert_eq!(final_files.len(), 1);
                 assert_eq!(
                     std::fs::read(final_dir.join("stale_du.bin")).unwrap(),
                     full_movie
@@ -778,17 +459,102 @@ fn ensure_owner_writable(path: &Path) {
     }
 }
 
+fn copy_rar5_fixture(name: &str, dest: &Path) -> Vec<PathBuf> {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/real_rar5")
+        .join(name);
+    std::fs::create_dir_all(dest).unwrap();
+    let mut files = Vec::new();
+    for ent in std::fs::read_dir(&src_dir).unwrap() {
+        let ent = ent.unwrap();
+        let dst = dest.join(ent.file_name());
+        std::fs::copy(ent.path(), &dst).unwrap();
+        ensure_owner_writable(&dst);
+        files.push(dst);
+    }
+    files.sort();
+    files
+}
+
+fn assert_rar5_extract_and_du(
+    label: &str,
+    vols: &[PathBuf],
+    all_files: &[PathBuf],
+    dir: &Path,
+    pws: &[PasswordCandidate],
+    expected_payload: &[u8],
+) {
+    let out_ok = dir.join("out_ok");
+    match extract_archive_set(&vols[0], all_files, &out_ok, false, pws).unwrap() {
+        ExtractOutcome::Success(r) => {
+            assert_eq!(
+                std::fs::read(&r.extracted_files[0]).unwrap(),
+                expected_payload
+            );
+        }
+        other => panic!("{label} intact extract failed: {other:?}"),
+    }
+
+    let du_ok = dir.join("du_ok");
+    let mut du = if pws.is_empty() {
+        DirectUnpacker::new(du_ok, false)
+    } else {
+        DirectUnpacker::with_passwords(du_ok, false, pws.to_vec())
+    };
+    for v in vols {
+        assert!(du.feed_volume(v).unwrap());
+    }
+    let du_rep = du
+        .finish()
+        .unwrap_or_else(|| panic!("{label} DU must finish"));
+    assert_eq!(
+        std::fs::read(&du_rep.extracted_files[0]).unwrap(),
+        expected_payload
+    );
+}
+
+fn assert_rar5_blake2sp_bitflip_rejected(
+    label: &str,
+    vols: &[PathBuf],
+    dir: &Path,
+    pws: &[PasswordCandidate],
+) {
+    let mut flipped = std::fs::read(&vols[1]).unwrap();
+    let pos = flipped.len() / 2;
+    flipped[pos] ^= 0x01;
+    std::fs::write(&vols[1], &flipped).unwrap();
+
+    match extract_archive_set(&vols[0], vols, &dir.join("out_flip"), false, pws).unwrap() {
+        ExtractOutcome::Corrupt(msg) => {
+            assert!(
+                msg.contains("BLAKE2sp"),
+                "{label}: expected BLAKE2sp error, got: {msg}"
+            );
+        }
+        other => panic!("{label} flipped bit MUST fail as Corrupt, got {other:?}"),
+    }
+
+    let du_dir = dir.join("du_flip");
+    let mut du_flip = if pws.is_empty() {
+        DirectUnpacker::new(du_dir, false)
+    } else {
+        DirectUnpacker::with_passwords(du_dir, false, pws.to_vec())
+    };
+    for v in vols {
+        let _ = du_flip.feed_volume(v).unwrap();
+    }
+    assert!(
+        du_flip.finish().is_none(),
+        "DirectUnpacker MUST reject {label} with flipped bit"
+    );
+}
+
 #[test]
 fn test_real_rar5_fixtures_end_to_end() {
-    use nzbrush_core::archive::{
-        extract_archive_set, DirectUnpacker, ExtractOutcome, PasswordCandidate,
-    };
     use nzbrush_core::rar_recovery::attempt_rar_recovery;
 
-    let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_rar5");
     let tmp = tempdir().unwrap();
 
-    // Regenerate deterministic synthetic payload (200 KiB & 44 KiB prefix) matching the fixtures.
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
     let payload_200k: Vec<u8> = (0..200 * 1024usize)
         .map(|i| {
@@ -804,21 +570,6 @@ fn test_real_rar5_fixtures_end_to_end() {
         .collect();
     let payload_44k = &payload_200k[..44 * 1024];
 
-    let copy_fixture = |name: &str, dest: &Path| -> Vec<PathBuf> {
-        std::fs::create_dir_all(dest).unwrap();
-        let src_dir = fixtures_root.join(name);
-        let mut files = Vec::new();
-        for ent in std::fs::read_dir(&src_dir).unwrap() {
-            let ent = ent.unwrap();
-            let dst = dest.join(ent.file_name());
-            std::fs::copy(ent.path(), &dst).unwrap();
-            ensure_owner_writable(&dst);
-            files.push(dst);
-        }
-        files.sort();
-        files
-    };
-
     let good_pw = vec![PasswordCandidate {
         source: "manual".into(),
         value: "TestPass42".into(),
@@ -831,7 +582,7 @@ fn test_real_rar5_fixtures_end_to_end() {
     // 1. `m3_filter` (RAR5 -m3 with DELTA filter + real RecVol5 .rev): intact, DU, and .rev repair
     {
         let dir = tmp.path().join("m3_filter");
-        let files = copy_fixture("m3_filter", &dir);
+        let files = copy_rar5_fixture("m3_filter", &dir);
         let vols: Vec<PathBuf> = files
             .iter()
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rar"))
@@ -839,26 +590,8 @@ fn test_real_rar5_fixtures_end_to_end() {
             .collect();
         let orig_part2 = std::fs::read(&vols[1]).unwrap();
 
-        // Intact extract + DirectUnpacker
-        let out_ok = dir.join("out_ok");
-        match extract_archive_set(&vols[0], &files, &out_ok, false, &[]).unwrap() {
-            ExtractOutcome::Success(r) => {
-                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_200k);
-            }
-            other => panic!("m3_filter intact extract failed: {other:?}"),
-        }
-        let du_ok = dir.join("du_ok");
-        let mut du = DirectUnpacker::new(du_ok, false);
-        for v in &vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("m3_filter DU must finish");
-        assert_eq!(
-            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
-            payload_200k
-        );
+        assert_rar5_extract_and_du("m3_filter", &vols, &files, &dir, &[], &payload_200k);
 
-        // Delete part2.rar and reconstruct via real RecVol5 .rev
         std::fs::remove_file(&vols[1]).unwrap();
         let remaining: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
@@ -874,198 +607,68 @@ fn test_real_rar5_fixtures_end_to_end() {
     // 2. `enc_p` (RAR5 -m3 -p with final-volume MAC-CRC32) + Corrupt vs WrongPassword
     {
         let dir = tmp.path().join("enc_p");
-        let vols = copy_fixture("enc_p", &dir);
-        let out_ok = dir.join("out_ok");
-        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
-            ExtractOutcome::Success(r) => {
-                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
-            }
-            other => panic!("enc_p intact extract failed: {other:?}"),
-        }
-        let du_ok = dir.join("du_ok");
-        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
-        for v in &vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("enc_p DU must finish");
-        assert_eq!(
-            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
-            payload_44k
-        );
+        let vols = copy_rar5_fixture("enc_p", &dir);
+        assert_rar5_extract_and_du("enc_p", &vols, &vols, &dir, &good_pw, payload_44k);
 
-        // Wrong password -> WrongPassword
-        match extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap()
-        {
-            ExtractOutcome::WrongPassword { encrypted: true } => {}
-            other => panic!("enc_p wrong pw must return WrongPassword, got {other:?}"),
-        }
+        assert!(matches!(
+            extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap(),
+            ExtractOutcome::WrongPassword { encrypted: true }
+        ));
 
-        // Missing middle volume with RIGHT password -> Corrupt (NOT WrongPassword!)
         let partial_vols = vec![vols[0].clone(), vols[2].clone()];
-        match extract_archive_set(
-            &partial_vols[0],
-            &partial_vols,
-            &dir.join("out_missing"),
-            false,
-            &good_pw,
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Corrupt(_) => {}
-            other => panic!(
-                "enc_p missing volume with valid password must return Corrupt, got {other:?}"
-            ),
-        }
+        assert!(matches!(
+            extract_archive_set(
+                &partial_vols[0],
+                &partial_vols,
+                &dir.join("out_missing"),
+                false,
+                &good_pw,
+            )
+            .unwrap(),
+            ExtractOutcome::Corrupt(_)
+        ));
     }
 
     // 3. `enc_hp` (RAR5 -m3 -hp header-encrypted) + corrupt later volume -> Corrupt
     {
         let dir = tmp.path().join("enc_hp");
-        let vols = copy_fixture("enc_hp", &dir);
-        let out_ok = dir.join("out_ok");
-        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
-            ExtractOutcome::Success(r) => {
-                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
-            }
-            other => panic!("enc_hp intact extract failed: {other:?}"),
-        }
-        let du_ok = dir.join("du_ok");
-        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
-        for v in &vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("enc_hp DU must finish");
-        assert_eq!(
-            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
-            payload_44k
-        );
+        let vols = copy_rar5_fixture("enc_hp", &dir);
+        assert_rar5_extract_and_du("enc_hp", &vols, &vols, &dir, &good_pw, payload_44k);
 
-        // Corrupt volume 2 bytes while volume 1 header decrypts cleanly -> Corrupt!
         let mut bad_v2 = std::fs::read(&vols[1]).unwrap();
         let mid = bad_v2.len() / 2;
         bad_v2[mid] ^= 0xFF;
         std::fs::write(&vols[1], &bad_v2).unwrap();
-        match extract_archive_set(&vols[0], &vols, &dir.join("out_corrupt"), false, &good_pw)
-            .unwrap()
-        {
-            ExtractOutcome::Corrupt(_) => {}
-            other => {
-                panic!("enc_hp corrupt vol2 with valid password must return Corrupt, got {other:?}")
-            }
-        }
+        assert!(matches!(
+            extract_archive_set(&vols[0], &vols, &dir.join("out_corrupt"), false, &good_pw)
+                .unwrap(),
+            ExtractOutcome::Corrupt(_)
+        ));
     }
 
     // 4. `htb_plain` (RAR5 -htb BLAKE2sp) intact + 1-bit flip caught by BOTH extract & DU
     {
         let dir = tmp.path().join("htb_plain");
-        let vols = copy_fixture("htb_plain", &dir);
-        let out_ok = dir.join("out_ok");
-        match extract_archive_set(&vols[0], &vols, &out_ok, false, &[]).unwrap() {
-            ExtractOutcome::Success(r) => {
-                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
-            }
-            other => panic!("htb_plain intact extract failed: {other:?}"),
-        }
-        let du_ok = dir.join("du_ok");
-        let mut du = DirectUnpacker::new(du_ok, false);
-        for v in &vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("htb_plain DU must finish");
-        assert_eq!(
-            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
-            payload_44k
-        );
-
-        // Flip 1 bit in part2 stored payload -> MUST fail BLAKE2sp in BOTH extract & DU!
-        let mut flipped = std::fs::read(&vols[1]).unwrap();
-        let pos = flipped.len() / 2;
-        flipped[pos] ^= 0x01;
-        std::fs::write(&vols[1], &flipped).unwrap();
-
-        match extract_archive_set(&vols[0], &vols, &dir.join("out_flip"), false, &[]).unwrap() {
-            ExtractOutcome::Corrupt(msg) => {
-                assert!(
-                    msg.contains("BLAKE2sp"),
-                    "expected BLAKE2sp error, got: {msg}"
-                );
-            }
-            other => panic!("htb_plain flipped bit MUST fail as Corrupt, got {other:?}"),
-        }
-        let mut du_flip = DirectUnpacker::new(dir.join("du_flip"), false);
-        for v in &vols {
-            let _ = du_flip.feed_volume(v).unwrap();
-        }
-        assert!(
-            du_flip.finish().is_none(),
-            "DirectUnpacker MUST reject htb_plain with flipped bit"
-        );
+        let vols = copy_rar5_fixture("htb_plain", &dir);
+        assert_rar5_extract_and_du("htb_plain", &vols, &vols, &dir, &[], payload_44k);
+        assert_rar5_blake2sp_bitflip_rejected("htb_plain", &vols, &dir, &[]);
     }
 
     // 5. `htb_enc_p` (RAR5 -htb -p MAC-BLAKE2sp)
     {
         let dir = tmp.path().join("htb_enc_p");
-        let vols = copy_fixture("htb_enc_p", &dir);
-        let out_ok = dir.join("out_ok");
-        match extract_archive_set(&vols[0], &vols, &out_ok, false, &good_pw).unwrap() {
-            ExtractOutcome::Success(r) => {
-                assert_eq!(std::fs::read(&r.extracted_files[0]).unwrap(), payload_44k);
-            }
-            other => panic!("htb_enc_p intact extract failed: {other:?}"),
-        }
-        let du_ok = dir.join("du_ok");
-        let mut du = DirectUnpacker::with_passwords(du_ok, false, good_pw.clone());
-        for v in &vols {
-            assert!(du.feed_volume(v).unwrap());
-        }
-        let du_rep = du.finish().expect("htb_enc_p DU must finish");
-        assert_eq!(
-            std::fs::read(&du_rep.extracted_files[0]).unwrap(),
-            payload_44k
-        );
-
-        // Wrong password -> WrongPassword
-        match extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap()
-        {
-            ExtractOutcome::WrongPassword { encrypted: true } => {}
-            other => panic!("htb_enc_p wrong pw must return WrongPassword, got {other:?}"),
-        }
-
-        // Flip 1 bit in part2 ciphertext with RIGHT password -> Corrupt (BLAKE2sp mismatch, NOT WrongPassword!)
-        let mut flipped = std::fs::read(&vols[1]).unwrap();
-        let pos = flipped.len() / 2;
-        flipped[pos] ^= 0x01;
-        std::fs::write(&vols[1], &flipped).unwrap();
-
-        match extract_archive_set(&vols[0], &vols, &dir.join("out_flip"), false, &good_pw).unwrap()
-        {
-            ExtractOutcome::Corrupt(msg) => {
-                assert!(
-                    msg.contains("BLAKE2sp"),
-                    "expected BLAKE2sp error on encrypted -htb flip, got: {msg}"
-                );
-            }
-            other => panic!("htb_enc_p flipped bit MUST fail as Corrupt, got {other:?}"),
-        }
-        let mut du_flip = DirectUnpacker::with_passwords(dir.join("du_flip"), false, good_pw);
-        for v in &vols {
-            let _ = du_flip.feed_volume(v).unwrap();
-        }
-        assert!(
-            du_flip.finish().is_none(),
-            "DirectUnpacker MUST reject htb_enc_p with flipped bit"
-        );
+        let vols = copy_rar5_fixture("htb_enc_p", &dir);
+        assert_rar5_extract_and_du("htb_enc_p", &vols, &vols, &dir, &good_pw, payload_44k);
+        assert!(matches!(
+            extract_archive_set(&vols[0], &vols, &dir.join("out_badpw"), false, &bad_pw).unwrap(),
+            ExtractOutcome::WrongPassword { encrypted: true }
+        ));
+        assert_rar5_blake2sp_bitflip_rejected("htb_enc_p", &vols, &dir, &good_pw);
     }
 }
 
-/// Real RAR 7.23 `-ma5 -m3 -md16m -v20k` set whose payload is a 4 KiB random block, 9 MiB of
-/// zeros, 72 KiB of random filler, then the first block again: the last copy is an LZ match
-/// ~9 MiB back that is decoded only after more than 8 MiB of output has been emitted, so the
-/// decoder must keep the full declared dictionary (not a fixed 4 MiB tail) in both extract paths.
 #[test]
 fn rar5_dictionary_larger_than_4mib_real_fixture() {
-    use nzbrush_core::archive::{extract_archive_set, DirectUnpacker, ExtractOutcome};
-
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut rnd = |n: usize| -> Vec<u8> {
         (0..n)
@@ -1084,29 +687,8 @@ fn rar5_dictionary_larger_than_4mib_real_fixture() {
     payload.extend_from_slice(&filler);
     payload.extend_from_slice(&blk);
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_rar5/dict16m");
     let tmp = tempdir().unwrap();
-    let mut vols = Vec::new();
-    for ent in std::fs::read_dir(&src).unwrap() {
-        let ent = ent.unwrap();
-        let dst = tmp.path().join(ent.file_name());
-        std::fs::copy(ent.path(), &dst).unwrap();
-        ensure_owner_writable(&dst);
-        vols.push(dst);
-    }
-    vols.sort();
+    let vols = copy_rar5_fixture("dict16m", tmp.path());
     assert_eq!(vols.len(), 4);
-
-    match extract_archive_set(&vols[0], &vols, &tmp.path().join("x"), false, &[]).unwrap() {
-        ExtractOutcome::Success(r) => {
-            assert!(std::fs::read(&r.extracted_files[0]).unwrap() == payload);
-        }
-        other => panic!("dict16m extract failed: {other:?}"),
-    }
-    let mut du = DirectUnpacker::new(tmp.path().join("du"), false);
-    for v in &vols {
-        assert!(du.feed_volume(v).unwrap());
-    }
-    let rep = du.finish().expect("dict16m DirectUnpacker must finish");
-    assert!(std::fs::read(&rep.extracted_files[0]).unwrap() == payload);
+    assert_rar5_extract_and_du("dict16m", &vols, &vols, tmp.path(), &[], &payload);
 }

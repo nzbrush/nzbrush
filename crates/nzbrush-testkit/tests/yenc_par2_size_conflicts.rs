@@ -1,8 +1,8 @@
 mod common;
 
-use common::EngineTestHarness;
+use common::{make_nzb_file, nzb_doc_xml, EngineTestHarness};
 use nzbrush_core::config::{Config, PostProcessLevel};
-use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+use nzbrush_core::nzb::{NzbFile, NzbSegment};
 use nzbrush_core::par2::{create_par2_set, load_par2_files, verify_par2_set};
 use nzbrush_core::state::{JobStatus, SegmentState};
 use nzbrush_core::yenc::encode_yenc;
@@ -12,15 +12,13 @@ use nzbrush_testkit::fixtures::{
 };
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
-/// Fast yEnc encoder for printable ASCII payloads (`0x00..0x3F` shifted by +42 => `42..105`,
-/// zero special bytes `[0, 10, 13, 32, 46, 61]`, zero escapes) used by the 250 MB 326-segment test
-/// so debug-profile encoding finishes in < 100 ms while still producing 100% compliant yEnc frames.
 fn encode_yenc_fast_clean(
     clean_data: &[u8],
     ybegin_name: &str,
@@ -69,11 +67,10 @@ struct SixSegFixture {
 }
 
 fn build_4mib_6seg_fixture() -> SixSegFixture {
-    const TOTAL_LEN: usize = 4 * 1024 * 1024; // 4,194,304 bytes
+    const TOTAL_LEN: usize = 4 * 1024 * 1024;
     let payload = deterministic_bytes(TOTAL_LEN, 0x2026_1207);
     let expected_sha256 = sha256_hex(&payload);
 
-    // Build matching index-only PAR2 (0 recovery blocks; slice_size = 262,144 => 16 slices)
     let tmp = tempdir().unwrap();
     let src_path = tmp.path().join("volume.r41");
     std::fs::write(&src_path, &payload).unwrap();
@@ -85,19 +82,12 @@ fn build_4mib_6seg_fixture() -> SixSegFixture {
         &[],
     )
     .unwrap();
-    assert_eq!(
-        par2_paths.len(),
-        1,
-        "index-only PAR2 must emit 1 .par2 file"
-    );
+    assert_eq!(par2_paths.len(), 1);
     let par2_index_bytes = std::fs::read(&par2_paths[0]).unwrap();
 
-    // 6 segments partitioning 4,194,304 bytes (5 x 700,000 + 1 x 694,304)
     let seg_sizes = [700_000usize, 700_000, 700_000, 700_000, 700_000, 694_304];
     assert_eq!(seg_sizes.iter().sum::<usize>(), TOTAL_LEN);
 
-    // Obfuscated per-segment metadata: distinct names, distinct `total`, and bogus `=ybegin size`
-    // values such that segments 2..=6 all have `=ypart end > =ybegin size`.
     let bogus_totals: [(u32, u64, &str); 6] = [
         (19, 1_111_111, "a91f00c2.tmp"),
         (42, 850_432, "b73e19d4.bin"),
@@ -122,29 +112,33 @@ fn build_4mib_6seg_fixture() -> SixSegFixture {
 
         let mid = format!("vol-seg-{part_num}@test.invalid");
         let fcrc = (part_num == 6).then_some(whole_crc);
-        let norm = encode_yenc(
-            chunk,
-            "volume.r41",
-            128,
-            Some((part_num, 6, begin_1, end_1, TOTAL_LEN as u64, fcrc)),
+        normal_articles.insert(
+            mid.clone(),
+            encode_yenc(
+                chunk,
+                "volume.r41",
+                128,
+                Some((part_num, 6, begin_1, end_1, TOTAL_LEN as u64, fcrc)),
+            ),
         );
-        normal_articles.insert(mid.clone(), norm);
 
         let (bogus_total_parts, bogus_total_size, bogus_name) = bogus_totals[idx];
-        let obf = encode_yenc(
-            chunk,
-            bogus_name,
-            128,
-            Some((
-                part_num,
-                bogus_total_parts,
-                begin_1,
-                end_1,
-                bogus_total_size,
-                None,
-            )),
+        obfuscated_articles.insert(
+            mid,
+            encode_yenc(
+                chunk,
+                bogus_name,
+                128,
+                Some((
+                    part_num,
+                    bogus_total_parts,
+                    begin_1,
+                    end_1,
+                    bogus_total_size,
+                    None,
+                )),
+            ),
         );
-        obfuscated_articles.insert(mid, obf);
         offset += sz;
     }
 
@@ -162,65 +156,67 @@ fn build_4mib_6seg_fixture() -> SixSegFixture {
     }
 }
 
+fn build_vol_data_file(
+    data_filename: &str,
+    part_count: u32,
+    size_lookup: &HashMap<String, Vec<u8>>,
+) -> NzbFile {
+    let segs = (1..=part_count)
+        .map(|part_num| {
+            let mid = format!("vol-seg-{part_num}@test.invalid");
+            NzbSegment {
+                number: part_num,
+                bytes: size_lookup[&mid].len() as u64,
+                message_id: mid,
+            }
+        })
+        .collect();
+    make_nzb_file("poster@test.invalid", data_filename, "alt.binaries.test", segs)
+}
+
+fn single_seg_test_file(filename: &str, mid: &str, wire_bytes: usize) -> NzbFile {
+    make_nzb_file(
+        "poster@test.invalid",
+        filename,
+        "alt.binaries.test",
+        vec![NzbSegment {
+            number: 1,
+            bytes: wire_bytes as u64,
+            message_id: mid.into(),
+        }],
+    )
+}
+
 fn build_6seg_nzb_xml(
     title: &str,
     data_filename: &str,
     articles: &HashMap<String, Vec<u8>>,
     include_par2_as: Option<&str>,
 ) -> String {
-    let mut files = Vec::new();
-    let mut data_segs = Vec::with_capacity(6);
-    for part_num in 1..=6u32 {
-        let mid = format!("vol-seg-{part_num}@test.invalid");
-        data_segs.push(NzbSegment {
-            number: part_num,
-            bytes: articles[&mid].len() as u64,
-            message_id: mid,
-        });
-    }
-    files.push(NzbFile {
-        poster: "poster@test.invalid".into(),
-        date: 1_700_000_000,
-        subject: format!(r#""{data_filename}" yEnc (1/6)"#),
-        filename: data_filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: data_segs,
-    });
-
+    let mut files = vec![build_vol_data_file(data_filename, 6, articles)];
     if let Some(par2_fname) = include_par2_as {
-        let mid = "vol-index-par2@test.invalid".to_string();
-        files.push(NzbFile {
-            poster: "poster@test.invalid".into(),
-            date: 1_700_000_000,
-            subject: format!(r#""{par2_fname}" yEnc (1/1)"#),
-            filename: par2_fname.into(),
-            groups: vec!["alt.binaries.test".into()],
-            segments: vec![NzbSegment {
-                number: 1,
-                bytes: articles[&mid].len() as u64,
-                message_id: mid,
-            }],
-        });
+        let mid = "vol-index-par2@test.invalid";
+        files.push(single_seg_test_file(par2_fname, mid, articles[mid].len()));
     }
+    nzb_doc_xml(title, files)
+}
 
-    NzbDocument {
-        meta: NzbMeta {
-            title: Some(title.into()),
-            ..Default::default()
-        },
-        files,
-        content_hash: String::new(),
-    }
-    .to_xml()
+fn assert_published_volume_r41(complete_dir: &Path, fx: &SixSegFixture, ctx: &str) {
+    let pub_file = find_published_file(complete_dir, "volume.r41")
+        .unwrap_or_else(|| panic!("{ctx}: volume.r41 not found in complete dir"));
+    let actual = std::fs::read(&pub_file).unwrap();
+    assert_eq!(actual.len(), fx.payload.len(), "{ctx}: length mismatch");
+    assert_eq!(
+        sha256_hex(&actual),
+        fx.expected_sha256,
+        "{ctx}: SHA-256 mismatch"
+    );
 }
 
 #[tokio::test]
 async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
     let fx = build_4mib_6seg_fixture();
 
-    // Case 1: Normal headers + PAR2 index -> Completed, exact SHA-256
-    // Case 2: Obfuscated headers + PAR2 index + Direct Write ON -> Completed, exact SHA-256, repair skipped
-    // Case 3: Obfuscated headers + PAR2 index + Direct Write OFF -> Completed, exact SHA-256, repair skipped
     for (label, use_obfuscated, direct_write) in [
         ("normal_with_par2", false, true),
         ("obfuscated_with_par2_dw_on", true, true),
@@ -249,7 +245,6 @@ async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
             job.fail_message
         );
 
-        // Verify repair was skipped (`16/16 slices valid` and zero `Repaired` actions in stage log)
         let repair_stage = job
             .stage_log
             .iter()
@@ -272,19 +267,10 @@ async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
             repair_stage.actions
         );
 
-        let pub_file = find_published_file(&h.complete_dir(), "volume.r41")
-            .unwrap_or_else(|| panic!("{label}: volume.r41 not found in complete dir"));
-        let actual = std::fs::read(&pub_file).unwrap();
-        assert_eq!(actual.len(), fx.payload.len(), "{label}: length mismatch");
-        assert_eq!(
-            sha256_hex(&actual),
-            fx.expected_sha256,
-            "{label}: SHA-256 mismatch"
-        );
+        assert_published_volume_r41(&h.complete_dir(), &fx, label);
         h.shutdown();
     }
 
-    // Case 4: Same obfuscated headers + NO PAR2 index (both Direct Write ON and OFF) -> Job MUST FAIL
     for direct_write in [true, false] {
         let nzb_xml =
             build_6seg_nzb_xml("obf_no_par2", "volume.r41", &fx.obfuscated_articles, None);
@@ -332,22 +318,17 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
         let nzo_id = {
             let engine = NzbEngine::new(cfg.clone()).unwrap();
             engine.pause_global(None).await;
-            let added = engine
+            let id = engine
                 .add_nzb_bytes(
                     "legacy_checkpoint.nzb",
                     nzb_xml.as_bytes(),
                     AddJobOptions::default(),
                 )
                 .await
-                .unwrap();
-            let id = added.nzo_ids[0].clone();
+                .unwrap()
+                .nzo_ids
+                .remove(0);
 
-            // Simulate legacy broken checkpoint:
-            // - Valid in-bounds segment 1 persisted on disk (700,000 B at [0..700_000))
-            // - Stale out-of-bounds segment 6 persisted on disk (800,000 B at [3_500_000..4_300_000),
-            //   exceeding true PAR2 length 4,194,304 -> must be invalidated & re-fetched without
-            //   double-counting `bytes_downloaded`!)
-            // - Poisoned `actual_total_size = 1_111_111` from segment 1's bogus `=ybegin size`.
             let mut job = engine.get_job(&id).unwrap().unwrap();
             std::fs::create_dir_all(&job.work_dir).unwrap();
             let seg1_bytes = &fx.payload[fx.seg_ranges[0].0..fx.seg_ranges[0].1];
@@ -389,8 +370,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             id
         };
 
-        // Gate segments 3..=6 so we can pause after `.par2` + segment 2 finish, then restart a
-        // third NzbEngine instance to verify repeated resume idempotency!
         let tail_gate = Arc::new(Notify::new());
         for seg_n in 3..=6 {
             let mid = format!("vol-seg-{seg_n}@test.invalid");
@@ -403,8 +382,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             );
         }
 
-        // Resume #1: reconciles PAR2 boundary (4,194,304), keeps seg 1, invalidates out-of-bounds seg 6
-        // (healing `bytes_downloaded` from 1,500,000 -> 700,000), downloads `.par2` + seg 2, then pauses!
         {
             let mut cfg_r1 = cfg.clone();
             cfg_r1.articles_per_request = 1;
@@ -418,7 +395,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             let gate_rel = tail_gate.clone();
             tokio::spawn(async move {
                 for _ in 0..300 {
-                    // 2 bodies completed = `volume.par2` + `vol-seg-2`
                     if st_poll.bodies_completed.load(Ordering::SeqCst) >= 2 {
                         let _ = eng_pause.pause_job(&id_pause);
                         gate_rel.notify_waiters();
@@ -452,8 +428,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             "unexpected mid-resume bytes_downloaded={mid_job_check} (direct_write={direct_write})"
         );
 
-        // Resume #2 on a third fresh NzbEngine instance: completes segments 3..=6 (including re-fetching
-        // valid segment 6!) with zero duplicate byte accumulation.
         let engine3 = NzbEngine::new(cfg).unwrap();
         engine3.resume_job(&nzo_id).unwrap();
         engine3.run_until_idle().await.unwrap();
@@ -466,8 +440,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             job_done.fail_message
         );
 
-        // Segment 1 must NEVER have been re-downloaded across either resume; out-of-bounds segment 6
-        // MUST have been invalidated and re-downloaded; `bytes_downloaded` must equal exact payload + par2.
         let requested = state.requested_ids.lock().clone();
         assert!(
             !requested.iter().any(|id| id.contains("vol-seg-1@")),
@@ -498,10 +470,7 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
             .unwrap();
         assert_eq!(data_after.actual_total_size, Some(fx.payload.len() as u64));
 
-        let pub_file = find_published_file(&dir.path().join("complete"), "volume.r41").unwrap();
-        let actual = std::fs::read(&pub_file).unwrap();
-        assert_eq!(actual.len(), fx.payload.len());
-        assert_eq!(sha256_hex(&actual), fx.expected_sha256);
+        assert_published_volume_r41(&dir.path().join("complete"), &fx, "legacy_checkpoint");
         srv.shutdown();
     }
 }
@@ -510,10 +479,6 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
 async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
     let fx = build_4mib_6seg_fixture();
 
-    // Test both Direct Write ON (small cache limit forces segments 3..6 to flush to disk before
-    // late PAR2 arrives) and Direct Write OFF (segments 3..6 sit in article cache before late PAR2).
-    // Uses an obfuscated PAR2 filename (`idx_blob.bin`) and obfuscated data filename (`data_blob.bin`)
-    // so both files start together, segments 3..6 complete FIRST, then PAR2 arrives, then segments 1..2!
     for direct_write in [true, false] {
         let dir = tempdir().unwrap();
         let state = Arc::new(MockNntpState::default());
@@ -558,20 +523,15 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             .direct_write(direct_write)
             .articles_per_request(1)
             .pp(PostProcessLevel::Repair)
-            .configure(|cfg| {
-                // 512 KiB cache limit ensures 4 x 700 KiB middle/tail segments spill/flush to disk before PAR2 arrives
-                cfg.article_cache_limit_bytes = 512 * 1024;
-            })
+            .configure(|cfg| cfg.article_cache_limit_bytes = 512 * 1024)
             .build()
             .await;
         let nzo_id = h
             .add_nzb("late_par2_ooo.nzb", &nzb_xml)
             .await
-            .nzo_ids[0]
-            .clone();
+            .nzo_ids
+            .remove(0);
 
-        // Wait until middle/tail segments 3, 4, 5, 6 (4 bodies) have completed, then release PAR2,
-        // and after PAR2 completes (5 bodies), release segments 1 and 2!
         let st_poll = state.clone();
         tokio::spawn(async move {
             for _ in 0..300 {
@@ -613,12 +573,11 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             repair_stage.actions
         );
 
-        let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap_or_else(|| {
-            panic!("canonical volume.r41 not published (direct_write={direct_write})")
-        });
-        let actual = std::fs::read(&pub_file).unwrap();
-        assert_eq!(actual.len(), fx.payload.len());
-        assert_eq!(sha256_hex(&actual), fx.expected_sha256);
+        assert_published_volume_r41(
+            &h.complete_dir(),
+            &fx,
+            &format!("late_par2_ooo(dw={direct_write})"),
+        );
         h.shutdown();
     }
 }
@@ -627,8 +586,6 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
 async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_overlaps() {
     let fx = build_4mib_6seg_fixture();
 
-    // Build 4 counterexample article sets (modifying segment 6 or segment 2) against index-only PAR2:
-    // 1. Corrupt segment `pcrc32`
     let mut bad_crc_arts = fx.obfuscated_articles.clone();
     {
         let raw = bad_crc_arts.get_mut("vol-seg-6@test.invalid").unwrap();
@@ -640,11 +597,10 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
         raw[pos] = if raw[pos] == b'0' { b'1' } else { b'0' };
     }
 
-    // 2. Decoded byte count != `=ypart` declared range length
     let mut bad_len_arts = fx.obfuscated_articles.clone();
     {
         let short_chunk = &fx.payload[fx.seg_ranges[5].0..fx.seg_ranges[5].1 - 16];
-        let mut raw = encode_yenc(
+        let raw = encode_yenc(
             short_chunk,
             "badlen.bin",
             128,
@@ -657,16 +613,13 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
                 None,
             )),
         );
-        // Rewrite `=ypart end=` to claim the full 694,304-byte range while payload is 16 bytes short
         let s = String::from_utf8_lossy(&raw).replace(
             &format!("end={}", fx.seg_ranges[5].1 - 16),
             &format!("end={}", fx.seg_ranges[5].1),
         );
-        raw = s.into_bytes();
-        bad_len_arts.insert("vol-seg-6@test.invalid".into(), raw);
+        bad_len_arts.insert("vol-seg-6@test.invalid".into(), s.into_bytes());
     }
 
-    // 3. Segment `=ypart end` exceeds authoritative PAR2 boundary (`4,194,304` + 128 bytes)
     let mut past_par2_arts = fx.obfuscated_articles.clone();
     {
         let mut over_chunk = fx.payload[fx.seg_ranges[5].0..fx.seg_ranges[5].1].to_vec();
@@ -687,8 +640,6 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
         past_par2_arts.insert("vol-seg-6@test.invalid".into(), raw);
     }
 
-    // 4. Conflicting overlapping segment: segment 2 claims `[350_001 .. 1_050_000]` overlapping
-    //    segment 1 `[1 .. 700_000]` with different valid-CRC bytes
     let mut overlap_arts = fx.obfuscated_articles.clone();
     {
         let conflicting = vec![0xCCu8; 700_000];
@@ -709,7 +660,6 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
             ("conflicting_overlap", 2u32, overlap_arts.clone()),
         ] {
             let nzb_xml = build_6seg_nzb_xml(case_name, "volume.r41", &arts, Some("volume.par2"));
-            // Single connection guarantees deterministic ordering for the overlap test (seg 1 before seg 2)
             let h = EngineTestHarness::builder()
                 .articles(arts)
                 .server_name("primary")
@@ -728,25 +678,16 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
 
             let files = h.engine.get_job_files(&nzo_id).unwrap();
             let data_file = files.iter().find(|f| f.filename == "volume.r41").unwrap();
-            assert!(
-                !data_file.completed,
-                "{case_name} (direct_write={direct_write}): volume.r41 must NOT be marked completed/verified"
-            );
+            assert!(!data_file.completed);
             let segs = h
                 .engine
                 .get_file_segments(&nzo_id, data_file.file_index)
                 .unwrap();
             let bad_seg = segs.iter().find(|s| s.seg_number == bad_seg_num).unwrap();
-            assert_eq!(
-                bad_seg.state,
-                SegmentState::Failed,
-                "{case_name} (direct_write={direct_write}): bad segment #{bad_seg_num} must be tracked as Failed"
-            );
+            assert_eq!(bad_seg.state, SegmentState::Failed);
             h.shutdown();
         }
 
-        // Also verify bad-segment failover when primary returns an article exceeding PAR2 boundary
-        // (`past_par2_arts`) while a backup server holds the genuine in-bounds segment 6!
         let st_backup = Arc::new(MockNntpState::default());
         st_backup.insert_articles(fx.obfuscated_articles.clone());
         let nzb_xml = build_6seg_nzb_xml(
@@ -771,23 +712,13 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
             "failover failed (direct_write={direct_write}): {}",
             job.fail_message
         );
-        let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap();
-        assert_eq!(
-            sha256_hex(&std::fs::read(pub_file).unwrap()),
-            fx.expected_sha256
-        );
+        assert_published_volume_r41(&h.complete_dir(), &fx, "failover_past_par2");
         h.shutdown();
     }
 }
 
 #[tokio::test]
 async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
-    // Exact geometry of the 326-segment 250,000,000-byte volume `rune-control.resonant.r41`:
-    // - Seg 1:   declared size = 14,114,633, ypart 1..=768,000
-    // - Seg 2:   declared size =  9,317,362, ypart 768,001..=1,536,000
-    // - Seg 3..325: 768,000 bytes each, distinct obfuscated names & bogus sizes
-    // - Seg 326: declared size =  5,711,964, ypart 249,600,001..=250,000,000 (400,000 bytes)
-    // - PAR2 File Description length = 250,000,000 bytes, slice_size = 15,360,000 (20 segs / slice)
     const VOL_NAME: &str = "rune-control.resonant.r41";
     const TOTAL_SIZE: usize = 250_000_000;
     const STD_SEG_LEN: usize = 768_000;
@@ -797,8 +728,6 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
 
     assert_eq!(325 * STD_SEG_LEN + LAST_SEG_LEN, TOTAL_SIZE);
 
-    // Build deterministic 250,000,000-byte payload restricted to `0..64` so fast yEnc encoding runs
-    // in < 100 ms in debug builds while every segment & slice has distinct cryptographic hashes.
     let mut payload = deterministic_bytes(TOTAL_SIZE, 0x3260_2500);
     for b in &mut payload {
         *b &= 0x3F;
@@ -835,8 +764,6 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
         } else {
             STD_SEG_LEN
         };
-        let begin_1 = (start + 1) as u64;
-        let end_1 = (start + len) as u64;
         let bogus_size: u64 = match seg_num {
             1 => 14_114_633,
             2 => 9_317_362,
@@ -853,8 +780,8 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
             &obf_name,
             seg_num,
             50 + (seg_num % 97),
-            begin_1,
-            end_1,
+            (start + 1) as u64,
+            (start + len) as u64,
             bogus_size,
         );
         nzb_segs.push(NzbSegment {
@@ -865,41 +792,32 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
         articles.insert(mid, raw_yenc);
     }
 
-    let par2_mid = "r41-index-par2@test.invalid".to_string();
+    let par2_mid = "r41-index-par2@test.invalid";
     let par2_yenc = encode_yenc(&par2_index_bytes, "rune-control.resonant.par2", 128, None);
     let par2_wire_len = par2_yenc.len() as u64;
-    articles.insert(par2_mid.clone(), par2_yenc);
+    articles.insert(par2_mid.into(), par2_yenc);
 
-    let nzb_xml = NzbDocument {
-        meta: NzbMeta {
-            title: Some("CONTROL.Resonant-RUNE".into()),
-            ..Default::default()
-        },
-        files: vec![
-            NzbFile {
-                poster: "poster@test.invalid".into(),
-                date: 1_700_000_000,
-                subject: r#""rune-control.resonant.par2" yEnc (1/1)"#.into(),
-                filename: "rune-control.resonant.par2".into(),
-                groups: vec!["alt.binaries.games".into()],
-                segments: vec![NzbSegment {
+    let nzb_xml = nzb_doc_xml(
+        "CONTROL.Resonant-RUNE",
+        vec![
+            make_nzb_file(
+                "poster@test.invalid",
+                "rune-control.resonant.par2",
+                "alt.binaries.games",
+                vec![NzbSegment {
                     number: 1,
                     bytes: par2_wire_len,
-                    message_id: par2_mid,
+                    message_id: par2_mid.into(),
                 }],
-            },
-            NzbFile {
-                poster: "poster@test.invalid".into(),
-                date: 1_700_000_000,
-                subject: format!(r#""{VOL_NAME}" yEnc (1/326)"#),
-                filename: VOL_NAME.into(),
-                groups: vec!["alt.binaries.games".into()],
-                segments: nzb_segs,
-            },
+            ),
+            make_nzb_file(
+                "poster@test.invalid",
+                VOL_NAME,
+                "alt.binaries.games",
+                nzb_segs,
+            ),
         ],
-        content_hash: String::new(),
-    }
-    .to_xml();
+    );
 
     let dir = tempdir().unwrap();
     let state = Arc::new(MockNntpState::default());
@@ -912,15 +830,14 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     cfg.servers
         .push(named_server_cfg("primary", srv.addr.port(), 8, 0));
 
-    // Seed the exact broken checkpoint left after segment 1 (`1..768,000`) was saved with
-    // `actual_total_size = 14,114,633` and the job paused on segment 2's conflicting total size.
     let engine = NzbEngine::new(cfg.clone()).unwrap();
     engine.pause_global(None).await;
-    let added = engine
+    let nzo_id = engine
         .add_nzb_bytes("rune.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
         .await
-        .unwrap();
-    let nzo_id = added.nzo_ids[0].clone();
+        .unwrap()
+        .nzo_ids
+        .remove(0);
 
     {
         let mut job = engine.get_job(&nzo_id).unwrap().unwrap();
@@ -970,7 +887,6 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     }
     drop(engine);
 
-    // Resume on a fresh engine instance
     let engine_resumed = NzbEngine::new(cfg).unwrap();
     engine_resumed.resume_job(&nzo_id).unwrap();
     let resumed = engine_resumed.get_job(&nzo_id).unwrap().unwrap();
@@ -1003,7 +919,6 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
         TOTAL_SIZE as u64
     );
 
-    // Run independent full PAR2 verification over the final 250,000,000-byte output volume
     let vrep = verify_par2_set(par2_set, pub_dir, None).unwrap();
     assert!(!vrep.needs_repair, "PAR2 verify failed: {vrep:?}");
     assert_eq!(vrep.total_slices, 17);
@@ -1015,13 +930,9 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
 #[tokio::test]
 async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
     let fx = build_4mib_6seg_fixture();
+    let par2_idx_wire = fx.obfuscated_articles["vol-index-par2@test.invalid"].len();
 
-    // 1a. Complete valid `[0..4 MiB)` coverage + rejected conflicting duplicate segment #7
-    //     overlapping `[0..700_000)` with index-only PAR2 (`has_par2_recovery == false`,
-    //     `pp = Repair`) -> post-processing PAR2 verifies 16/16 on-disk slices and COMPLETES!
-    // 1b. Corrupted segment #1 `[0..700_000)` (valid yEnc CRC32, non-PAR2 bytes; retains first
-    //     16 KiB so `hash_16k` still binds!) + valid segments 2..6 + conflicting duplicate #7
-    //     with index-only PAR2 -> post-processing PAR2 verification catches damaged slice and FAILS!
+    // 1. Conflicting duplicate segment #7 overlapping [0..700_000) with index-only PAR2
     for (corrupt_first_seg, expect_status) in
         [(false, JobStatus::Completed), (true, JobStatus::Failed)]
     {
@@ -1039,54 +950,21 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
                 ),
             );
         }
-        let rogue_dup = vec![0xAAu8; 700_000];
         let rogue_raw = encode_yenc(
-            &rogue_dup,
+            &vec![0xAAu8; 700_000],
             "rogue_dup.bin",
             128,
             Some((7, 7, 1, 700_000, 999_999, None)),
         );
         arts.insert("vol-seg-7@test.invalid".into(), rogue_raw);
 
-        let mut data_segs = Vec::with_capacity(7);
-        for part_num in 1..=7u32 {
-            let mid = format!("vol-seg-{part_num}@test.invalid");
-            data_segs.push(NzbSegment {
-                number: part_num,
-                bytes: arts[&mid].len() as u64,
-                message_id: mid,
-            });
-        }
-        let nzb_xml = NzbDocument {
-            meta: NzbMeta {
-                title: Some("dup_overlap_par2".into()),
-                ..Default::default()
-            },
-            files: vec![
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.r41" yEnc (1/7)"#.into(),
-                    filename: "volume.r41".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: data_segs,
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.par2" yEnc (1/1)"#.into(),
-                    filename: "volume.par2".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: arts["vol-index-par2@test.invalid"].len() as u64,
-                        message_id: "vol-index-par2@test.invalid".into(),
-                    }],
-                },
+        let nzb_xml = nzb_doc_xml(
+            "dup_overlap_par2",
+            vec![
+                build_vol_data_file("volume.r41", 7, &arts),
+                single_seg_test_file("volume.par2", "vol-index-par2@test.invalid", par2_idx_wire),
             ],
-            content_hash: String::new(),
-        }
-        .to_xml();
+        );
 
         let h = EngineTestHarness::builder()
             .articles(arts)
@@ -1104,18 +982,12 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
             job.status, job.fail_message
         );
         if !corrupt_first_seg {
-            let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap();
-            assert_eq!(
-                sha256_hex(&std::fs::read(pub_file).unwrap()),
-                fx.expected_sha256
-            );
+            assert_published_volume_r41(&h.complete_dir(), &fx, "dup_overlap_par2");
         }
         h.shutdown();
     }
 
-    // 2. Per-file unprotected size-conflicted companion file (`companion.dat`) MUST fail the job
-    //    even when PAR2-protected `volume.r41` has a missing segment AND `.vol00+02.par2` recovery
-    //    blocks (`missing_data_segments > 0 && has_par2_recovery == true`)!
+    // 2. Per-file unprotected size-conflicted companion file MUST fail the job
     let tmp_rec = tempdir().unwrap();
     let src_vol = tmp_rec.path().join("volume.r41");
     std::fs::write(&src_vol, &fx.payload).unwrap();
@@ -1135,25 +1007,21 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
     )
     .unwrap();
     drop(tmp_rec);
+    let rec_raw = encode_yenc(&rec_vol_bytes, "volume.vol00+04.par2", 128, None);
 
     {
         let mut arts = fx.obfuscated_articles.clone();
-        // Remove segment 6 of `volume.r41` so `missing_data_segments > 0`
         arts.remove("vol-seg-6@test.invalid");
-        let rec_raw = encode_yenc(&rec_vol_bytes, "volume.vol00+04.par2", 128, None);
         arts.insert("vol-rec-par2@test.invalid".into(), rec_raw.clone());
 
-        // Companion unprotected file with two segments carrying conflicting `=ybegin size` headers
-        let comp1 = deterministic_bytes(40_000, 0xA11);
-        let comp2 = deterministic_bytes(40_000, 0xB22);
         let comp1_raw = encode_yenc(
-            &comp1,
+            &deterministic_bytes(40_000, 0xA11),
             "comp1.bin",
             128,
             Some((1, 2, 1, 40_000, 190_000, None)),
         );
         let comp2_raw = encode_yenc(
-            &comp2,
+            &deterministic_bytes(40_000, 0xB22),
             "comp2.bin",
             128,
             Some((2, 2, 40_001, 80_000, 120_000, None)),
@@ -1161,49 +1029,16 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         arts.insert("comp-1@test.invalid".into(), comp1_raw.clone());
         arts.insert("comp-2@test.invalid".into(), comp2_raw.clone());
 
-        let mut vol_segs = Vec::with_capacity(6);
-        for part_num in 1..=6u32 {
-            let mid = format!("vol-seg-{part_num}@test.invalid");
-            vol_segs.push(NzbSegment {
-                number: part_num,
-                bytes: fx.obfuscated_articles[&mid].len() as u64,
-                message_id: mid,
-            });
-        }
-
-        let nzb_xml = NzbDocument {
-            meta: NzbMeta {
-                title: Some("unprotected_companion".into()),
-                ..Default::default()
-            },
-            files: vec![
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.par2" yEnc (1/1)"#.into(),
-                    filename: "volume.par2".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: fx.obfuscated_articles["vol-index-par2@test.invalid"].len() as u64,
-                        message_id: "vol-index-par2@test.invalid".into(),
-                    }],
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.r41" yEnc (1/6)"#.into(),
-                    filename: "volume.r41".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vol_segs,
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""companion.dat" yEnc (1/2)"#.into(),
-                    filename: "companion.dat".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![
+        let nzb_xml = nzb_doc_xml(
+            "unprotected_companion",
+            vec![
+                single_seg_test_file("volume.par2", "vol-index-par2@test.invalid", par2_idx_wire),
+                build_vol_data_file("volume.r41", 6, &fx.obfuscated_articles),
+                make_nzb_file(
+                    "poster@test.invalid",
+                    "companion.dat",
+                    "alt.binaries.test",
+                    vec![
                         NzbSegment {
                             number: 1,
                             bytes: comp1_raw.len() as u64,
@@ -1215,23 +1050,14 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
                             message_id: "comp-2@test.invalid".into(),
                         },
                     ],
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.vol00+04.par2" yEnc (1/1)"#.into(),
-                    filename: "volume.vol00+04.par2".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: rec_raw.len() as u64,
-                        message_id: "vol-rec-par2@test.invalid".into(),
-                    }],
-                },
+                ),
+                single_seg_test_file(
+                    "volume.vol00+04.par2",
+                    "vol-rec-par2@test.invalid",
+                    rec_raw.len(),
+                ),
             ],
-            content_hash: String::new(),
-        }
-        .to_xml();
+        );
 
         let h = EngineTestHarness::builder()
             .articles(arts)
@@ -1250,14 +1076,11 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         h.shutdown();
     }
 
-    // 3. Quota accounting on late-PAR2 eviction: evicting a 300,000-byte out-of-bounds segment
-    //    rolls back `job1.bytes_downloaded`, while `quota_bytes_used` retains those 300,000 wire
-    //    bytes so a subsequent 100,000-byte job on the same engine hits `Paused` by quota!
+    // 3. Quota accounting on late-PAR2 eviction
     {
         let mut arts = fx.obfuscated_articles.clone();
-        let oob_tail = vec![0x5Bu8; 300_000];
         let oob_raw = encode_yenc(
-            &oob_tail,
+            &vec![0x5Bu8; 300_000],
             "oob_tail.bin",
             128,
             Some((
@@ -1269,94 +1092,34 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
                 None,
             )),
         );
-        arts.insert("vol-seg-7@test.invalid".into(), oob_raw.clone());
-        let rec_raw = encode_yenc(&rec_vol_bytes, "volume.vol00+04.par2", 128, None);
+        arts.insert("vol-seg-7@test.invalid".into(), oob_raw);
         arts.insert("vol-rec-par2@test.invalid".into(), rec_raw.clone());
 
-        let job2_payload = deterministic_bytes(100_000, 0x7777);
-        let job2_raw = encode_yenc(&job2_payload, "probe.bin", 128, None);
+        let job2_raw = encode_yenc(&deterministic_bytes(100_000, 0x7777), "probe.bin", 128, None);
         arts.insert("job2-seg-1@test.invalid".into(), job2_raw.clone());
 
-        let mut data_segs = Vec::with_capacity(7);
-        for part_num in 1..=7u32 {
-            let mid = format!("vol-seg-{part_num}@test.invalid");
-            data_segs.push(NzbSegment {
-                number: part_num,
-                bytes: arts[&mid].len() as u64,
-                message_id: mid,
-            });
-        }
-        // Use obfuscated `"idx_blob.bin"` AFTER `"volume.r41"` on 1 connection so segment 7 is
-        // accepted BEFORE late PAR2 arrives and triggers `apply_authoritative_size` eviction!
-        let job1_xml = NzbDocument {
-            meta: NzbMeta {
-                title: Some("quota_evict_job1".into()),
-                ..Default::default()
-            },
-            files: vec![
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.r41" yEnc (1/7)"#.into(),
-                    filename: "volume.r41".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: data_segs,
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""idx_blob.bin" yEnc (1/1)"#.into(),
-                    filename: "idx_blob.bin".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: fx.obfuscated_articles["vol-index-par2@test.invalid"].len() as u64,
-                        message_id: "vol-index-par2@test.invalid".into(),
-                    }],
-                },
-                NzbFile {
-                    poster: "poster@test.invalid".into(),
-                    date: 1_700_000_000,
-                    subject: r#""volume.vol00+04.par2" yEnc (1/1)"#.into(),
-                    filename: "volume.vol00+04.par2".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: rec_raw.len() as u64,
-                        message_id: "vol-rec-par2@test.invalid".into(),
-                    }],
-                },
+        let job1_xml = nzb_doc_xml(
+            "quota_evict_job1",
+            vec![
+                build_vol_data_file("volume.r41", 7, &arts),
+                single_seg_test_file("idx_blob.bin", "vol-index-par2@test.invalid", par2_idx_wire),
+                single_seg_test_file(
+                    "volume.vol00+04.par2",
+                    "vol-rec-par2@test.invalid",
+                    rec_raw.len(),
+                ),
             ],
-            content_hash: String::new(),
-        }
-        .to_xml();
-
-        let job2_xml = NzbDocument {
-            meta: NzbMeta {
-                title: Some("quota_probe_job2".into()),
-                ..Default::default()
-            },
-            files: vec![NzbFile {
-                poster: "poster@test.invalid".into(),
-                date: 1_700_000_000,
-                subject: r#""probe.bin" yEnc (1/1)"#.into(),
-                filename: "probe.bin".into(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: vec![NzbSegment {
-                    number: 1,
-                    bytes: job2_raw.len() as u64,
-                    message_id: "job2-seg-1@test.invalid".into(),
-                }],
-            }],
-            content_hash: String::new(),
-        }
-        .to_xml();
+        );
+        let job2_xml = nzb_doc_xml(
+            "quota_probe_job2",
+            vec![single_seg_test_file(
+                "probe.bin",
+                "job2-seg-1@test.invalid",
+                job2_raw.len(),
+            )],
+        );
 
         let valid_job1_bytes = (fx.payload.len() + fx.par2_index_bytes.len()) as u64;
-        // Quota sits +350,000 B above `valid_job1_bytes`:
-        // - Job 1 transfers `valid_job1_bytes + 300,000` -> completes under quota!
-        // - Job 2 transfers `100,000` -> total `valid_job1_bytes + 400,000 >= quota` ONLY if
-        //   evicted 300,000 B were NOT mistakenly refunded from `quota_bytes_used`!
         let h = EngineTestHarness::builder()
             .articles(arts)
             .server_name("primary")
@@ -1373,21 +1136,11 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
             "job1 failed: {}",
             j1.fail_message
         );
-        assert_eq!(
-            j1.bytes_downloaded, valid_job1_bytes,
-            "evicted out-of-bounds segment must be rolled back from job.bytes_downloaded"
-        );
+        assert_eq!(j1.bytes_downloaded, valid_job1_bytes);
 
         let (_, j2) = h.run_nzb("quota2.nzb", &job2_xml).await;
-        assert!(
-            h.engine.is_global_paused(),
-            "evicted wire bytes must remain counted in quota_bytes_used so global quota pause triggers"
-        );
-        assert_eq!(
-            j2.status,
-            JobStatus::Queued,
-            "job2 must be halted in Queued state by global quota pause instead of completing"
-        );
+        assert!(h.engine.is_global_paused());
+        assert_eq!(j2.status, JobStatus::Queued);
         h.shutdown();
     }
 }

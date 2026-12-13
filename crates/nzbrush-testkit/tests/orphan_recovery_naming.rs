@@ -1,7 +1,6 @@
 mod common;
 
-use common::EngineTestHarness;
-use nzbrush_api::spawn_http_server;
+use common::{assert_job_completed_file_sha, EngineTestHarness};
 use nzbrush_core::config::{Config, PostProcessLevel, Priority};
 use nzbrush_core::nzb::{parse_nzb, NzbMeta};
 use nzbrush_core::state::{JobRecord, JobSource, JobStatus, SegmentState, StateStore};
@@ -12,7 +11,7 @@ use nzbrush_testkit::fixtures::{
 };
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -58,12 +57,13 @@ fn rewrite_subjects_with_bracketed_release(
     out
 }
 
-/// End-to-end test: a previously failed job (renamed by the user) leaves its `NZBrush_nzo_*`
-/// work directory containing `__nzbrush_job.nzb` (with no `<meta type="title">`).
-/// Queue repair matches the old record by ID + content_hash, restores the user-renamed display
-/// name and original `.nzb` filename, pauses as expected, and upon resume/completion publishes
-/// under `<complete_dir>/<restored_name>/` with the original MP4 filename and exact content,
-/// reflected consistently in Web UI/API queue & history. Also checks UI manual `handle_orphan("add")`.
+fn seed_orphan_nzb(download_dir: &Path, folder_id: &str, nzb_xml: &str) -> PathBuf {
+    let orphan_dir = download_dir.join(folder_id);
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes()).unwrap();
+    orphan_dir
+}
+
 #[tokio::test]
 async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publishes_mp4() {
     let mp4_name = "Ocean.Documentary.2026.2160p.mp4";
@@ -85,22 +85,15 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         true,
     );
 
-    // Start mock NNTP initially empty so the first attempt fails into history while leaving
-    // `download_dir/<old_nzo_id>/__nzbrush_job.nzb` on disk.
     let h = EngineTestHarness::builder()
         .server_name("sim")
         .configure(|cfg| cfg.api_key = "test-api-key".into())
         .build()
         .await;
-
-    let (api_addr, api_handle) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let api_base = format!("http://{api_addr}/api");
-    let http = reqwest::Client::new();
+    let api = h.spawn_api("test-api-key").await;
 
     // 1. Add original job with custom category + rename it, then let it fail with 430.
-    let add = h
+    let old_nzo_id = h
         .add_nzb_with_opts(
             "Ocean.Documentary.2026.2160p.WEB-DL.nzb",
             &nzb_xml,
@@ -110,8 +103,9 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
                 ..Default::default()
             },
         )
-        .await;
-    let old_nzo_id = add.nzo_ids[0].clone();
+        .await
+        .nzo_ids
+        .remove(0);
     let renamed_title = "Ocean Documentary 2026 (Custom)";
     assert!(h
         .engine
@@ -124,27 +118,17 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     assert_eq!(failed_job.category, "games");
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
-    // 2. While the retryable Failed job still exists in `jobs`, its working directory is NOT an orphan.
-    assert!(
-        h.engine.list_orphans().unwrap().is_empty(),
-        "retryable Failed job directory must not be reported as an orphan"
-    );
-    let rej_add = h.engine.handle_orphan(&old_nzo_id, "add").await.unwrap();
-    assert!(!rej_add.ok, "handle_orphan add must reject directory owned by Failed job");
-    let rej_del = h.engine.handle_orphan(&old_nzo_id, "delete").await.unwrap();
-    assert!(!rej_del.ok, "handle_orphan delete must reject directory owned by Failed job");
+    // 2. Retryable Failed job directory is NOT an orphan.
+    assert!(h.engine.list_orphans().unwrap().is_empty());
+    for action in ["add", "delete"] {
+        assert!(!h.engine.handle_orphan(&old_nzo_id, action).await.unwrap().ok);
+    }
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
-    let rep_owned_1 = h.engine.queue_repair().unwrap();
-    let rep_owned_2 = h.engine.queue_repair().unwrap();
-    assert!(
-        rep_owned_1.recovered_orphans.is_empty() && rep_owned_2.recovered_orphans.is_empty(),
-        "repeated queue_repair must not recover directory owned by retryable Failed job"
-    );
-    assert!(
-        h.engine.list_active_jobs().unwrap().is_empty(),
-        "queue must stay empty while original Failed job owns its work_dir"
-    );
+    for _ in 0..2 {
+        assert!(h.engine.queue_repair().unwrap().recovered_orphans.is_empty());
+    }
+    assert!(h.engine.list_active_jobs().unwrap().is_empty());
 
     // 3. Simulate a TRUE orphan (remove only the `jobs` DB record while keeping directory + history).
     assert!(h.engine.delete_job(&old_nzo_id, false).unwrap());
@@ -156,7 +140,7 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         assert_eq!(orphans[0].folder, old_nzo_id);
 
         let manual = h.engine.handle_orphan(&old_nzo_id, "add").await.unwrap();
-        assert!(manual.ok, "handle_orphan add failed: {:?}", manual);
+        assert!(manual.ok, "{manual:?}");
         let manual_id = manual.nzo_id.unwrap();
         let manual_job = h.job(&manual_id);
         assert_eq!(manual_job.name, renamed_title);
@@ -164,12 +148,8 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
             manual_job.source.original_filename.as_deref(),
             Some("Ocean.Documentary.2026.2160p.WEB-DL.nzb")
         );
-        let rep_interleaved = h.engine.queue_repair().unwrap();
-        assert!(
-            rep_interleaved.recovered_orphans.is_empty(),
-            "queue_repair must not duplicate an orphan already adopted via handle_orphan"
-        );
-        let _ = h.engine.delete_job(&manual_id, true).unwrap();
+        assert!(h.engine.queue_repair().unwrap().recovered_orphans.is_empty());
+        assert!(h.engine.delete_job(&manual_id, true).unwrap());
     }
 
     // 4. Populate mock NNTP and run queue_repair() to recover the true orphan directory.
@@ -189,35 +169,21 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         Some("Ocean.Documentary.2026.2160p.WEB-DL.nzb")
     );
 
-    let q_json: serde_json::Value = http
-        .get(format!("{api_base}?mode=queue&apikey=test-api-key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let q_json = api.get_json("mode=queue").await;
     let slots = q_json["queue"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0]["nzo_id"].as_str(), Some(recovered_id.as_str()));
     assert_eq!(slots[0]["filename"].as_str(), Some(renamed_title));
 
-    // Resume recovered job and run all the way through unpack & publish!
     assert!(h.engine.resume_job(&recovered_id).unwrap());
     h.run_until_idle().await;
 
-    let done = h.job(&recovered_id);
-    assert_eq!(done.status, JobStatus::Completed);
+    let done = h.assert_completed_file_sha(&recovered_id, mp4_name, &mp4_sha);
     assert_eq!(done.name, renamed_title);
-    let final_dir = done.final_dir.clone().expect("final_dir must be set");
     assert_eq!(
-        final_dir.file_name().and_then(|s| s.to_str()),
-        Some(renamed_title),
-        "publish directory must use restored release name, not internal nzo_id"
+        done.final_dir.as_ref().unwrap().file_name().and_then(|s| s.to_str()),
+        Some(renamed_title)
     );
-    let published_mp4 = final_dir.join(mp4_name);
-    assert!(published_mp4.exists(), "expected published MP4 at {}", published_mp4.display());
-    assert_eq!(sha256_hex(&std::fs::read(&published_mp4).unwrap()), mp4_sha);
 
     // 5. Verify SQLite history and Web UI/API history show the restored name, original nzb_name, and path.
     let hist_db = h.history(&recovered_id);
@@ -225,16 +191,10 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     assert_eq!(hist_db.nzb_name, "Ocean.Documentary.2026.2160p.WEB-DL.nzb");
     assert!(hist_db.path.ends_with(renamed_title));
 
-    let h_json: serde_json::Value = http
-        .get(format!("{api_base}?mode=history&apikey=test-api-key"))
-        .send()
-        .await
+    let h_json = api.get_json("mode=history").await;
+    let rec_hist = h_json["history"]["slots"]
+        .as_array()
         .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let h_slots = h_json["history"]["slots"].as_array().unwrap();
-    let rec_hist = h_slots
         .iter()
         .find(|s| s["nzo_id"].as_str() == Some(recovered_id.as_str()))
         .expect("recovered job must appear in API history");
@@ -243,14 +203,14 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
         rec_hist["nzb_name"].as_str(),
         Some("Ocean.Documentary.2026.2160p.WEB-DL.nzb")
     );
-    assert!(rec_hist["storage"].as_str().unwrap_or("").contains(renamed_title));
+    assert!(rec_hist["storage"]
+        .as_str()
+        .unwrap_or("")
+        .contains(renamed_title));
 
-    api_handle.abort();
+    api.shutdown();
 }
 
-/// Verifies that when no prior DB record matches the orphan directory ID, BOTH `queue_repair`
-/// and UI manual `handle_orphan("add")` fall back to unanimous bracketed subject release names
-/// AND never misattribute an unrelated job that happens to share the same `content_hash`.
 #[tokio::test]
 async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_unrelated_same_hash(
 ) {
@@ -269,8 +229,7 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
 
     let h = EngineTestHarness::builder().no_primary_server().build().await;
 
-    // Seed an UNRELATED job in the DB with the exact same NZB content_hash
-    let unrelated = h
+    let unrelated_id = h
         .add_nzb_with_opts(
             "Unrelated.Same.Hash.Upload.nzb",
             &nzb_xml,
@@ -279,38 +238,34 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
                 ..Default::default()
             },
         )
-        .await;
-    let unrelated_id = unrelated.nzo_ids[0].clone();
+        .await
+        .nzo_ids
+        .remove(0);
     let mut uj = h.job(&unrelated_id);
     let _ = std::fs::remove_dir_all(&uj.work_dir);
     uj.status = JobStatus::Failed;
     h.engine.update_job_record(&uj).unwrap();
 
-    // Create an orphan folder with an internal ID absent from the DB
     let orphan_id = "NZBrush_nzo_0000000000000000accc16e2";
-    let orphan_dir = h.engine.config_snapshot().download_dir.join(orphan_id);
-    std::fs::create_dir_all(&orphan_dir).unwrap();
-    std::fs::write(orphan_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes()).unwrap();
+    seed_orphan_nzb(&h.engine.config_snapshot().download_dir, orphan_id, &nzb_xml);
 
     // Entrypoint 1: UI manual handle_orphan("add")
     let manual = h.engine.handle_orphan(orphan_id, "add").await.unwrap();
-    assert!(manual.ok, "manual orphan add failed: {:?}", manual);
+    assert!(manual.ok, "{manual:?}");
     let manual_id = manual.nzo_id.unwrap();
     let manual_job = h.job(&manual_id);
     assert_eq!(manual_job.name, release_name);
-    assert_ne!(manual_job.name, "Unrelated Same Hash Job");
     assert_eq!(
         manual_job.source.original_filename.as_deref(),
         Some("Alpine.Voyage.2026.1080p.WEB-DL.nzb")
     );
-    let _ = h.engine.delete_job(&manual_id, true).unwrap();
+    assert!(h.engine.delete_job(&manual_id, true).unwrap());
 
     // Entrypoint 2: startup queue_repair()
     let rep = h.engine.queue_repair().unwrap();
     assert_eq!(rep.recovered_orphans.len(), 1);
     let rec_job = h.job(&rep.recovered_orphans[0]);
     assert_eq!(rec_job.name, release_name);
-    assert_ne!(rec_job.name, "Unrelated Same Hash Job");
     assert_eq!(
         rec_job.source.original_filename.as_deref(),
         Some("Alpine.Voyage.2026.1080p.WEB-DL.nzb")
@@ -318,11 +273,6 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     assert_eq!(rec_job.status, JobStatus::Paused);
 }
 
-/// Verifies safety boundaries:
-/// 1. ID present in DB but `content_hash` differs -> must NOT reuse the mismatched record's name.
-/// 2. Conflicting `<meta type="title">` tags and conflicting subjects -> must NOT guess a title.
-/// 3. Path traversal in `<meta type="title">` or subjects (`../../outside_escape`) -> rejected and
-///    cannot escape `complete_dir` when published.
 #[tokio::test]
 async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_escapes() {
     let tmp = TempDir::new().unwrap();
@@ -332,9 +282,9 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
         .build()
         .await;
 
-    // --- Case A: ID matches failed DB record, but content_hash differs ---
+    // Case A: ID matches DB record, but content_hash differs + conflicting titles/subjects
     let (nzb_old, _) = build_nzb_simple("oldhash", &[("old.bin", b"old-content")], 1024);
-    let add_old = h
+    let mismatched_id = h
         .add_nzb_with_opts(
             "Old.Wrong.Job.nzb",
             &nzb_old,
@@ -343,8 +293,9 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
                 ..Default::default()
             },
         )
-        .await;
-    let mismatched_id = add_old.nzo_ids[0].clone();
+        .await
+        .nzo_ids
+        .remove(0);
     let mut old_job = h.job(&mismatched_id);
     old_job.status = JobStatus::Completed;
     h.engine.update_job_record(&old_job).unwrap();
@@ -364,26 +315,24 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     <segments><segment bytes="12" number="1">diff-hash-seg2@test</segment></segments>
   </file>
 </nzb>"#;
-    std::fs::write(old_job.work_dir.join("__nzbrush_job.nzb"), conflict_nzb.as_bytes()).unwrap();
+    std::fs::write(
+        old_job.work_dir.join("__nzbrush_job.nzb"),
+        conflict_nzb.as_bytes(),
+    )
+    .unwrap();
 
     let rep_a = h.engine.queue_repair().unwrap();
     assert_eq!(rep_a.recovered_orphans.len(), 1);
-    let rec_a = h.job(&rep_a.recovered_orphans[0]);
-    assert_ne!(
-        rec_a.name, "Old Wrong Job",
-        "ID match with mismatched content_hash must NOT steal old job's name"
-    );
-    assert_ne!(rec_a.name, "Conflicting.Title.One");
-    assert_ne!(rec_a.name, "Conflicting.Title.Two");
-    assert_ne!(rec_a.name, "Subject.Alpha");
-    assert_ne!(rec_a.name, "Subject.Beta");
-    assert_eq!(rec_a.name, mismatched_id);
+    assert_eq!(h.job(&rep_a.recovered_orphans[0]).name, mismatched_id);
 
-    // --- Case B: Path traversal in `<meta type="title">` AND bracketed subjects ---
+    // Case B: Path traversal in `<meta type="title">` AND bracketed subjects
     let payload = b"safe-payload-content";
     let (raw_esc, esc_articles) = build_nzb_for_files(
         "escape",
-        &[("safe1.bin", payload.as_slice()), ("safe2.bin", payload.as_slice())],
+        &[
+            ("safe1.bin", payload.as_slice()),
+            ("safe2.bin", payload.as_slice()),
+        ],
         1024,
         NzbMeta {
             title: Some("../../outside_escape".into()),
@@ -396,17 +345,13 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     h.state.insert_articles(esc_articles);
 
     let esc_orphan_id = "NZBrush_nzo_0000000000000000eecc9988";
-    let esc_dir = h.engine.config_snapshot().download_dir.join(esc_orphan_id);
-    std::fs::create_dir_all(&esc_dir).unwrap();
-    std::fs::write(esc_dir.join("__nzbrush_job.nzb"), esc_nzb.as_bytes()).unwrap();
+    seed_orphan_nzb(&h.engine.config_snapshot().download_dir, esc_orphan_id, &esc_nzb);
 
     let rep_b = h.engine.queue_repair().unwrap();
     assert_eq!(rep_b.recovered_orphans.len(), 1);
     let esc_job_id = rep_b.recovered_orphans[0].clone();
     let esc_job = h.job(&esc_job_id);
-    assert!(!esc_job.name.contains(".."));
-    assert!(!esc_job.name.contains('/'));
-    assert!(!esc_job.name.contains('\\'));
+    assert!(!esc_job.name.contains("..") && !esc_job.name.contains('/') && !esc_job.name.contains('\\'));
     assert_eq!(esc_job.name, esc_orphan_id);
 
     assert!(h.engine.resume_job(&esc_job_id).unwrap());
@@ -415,18 +360,10 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     assert_eq!(esc_done.status, JobStatus::Completed);
     let complete_dir = std::fs::canonicalize(&h.engine.config_snapshot().complete_dir).unwrap();
     let final_dir = std::fs::canonicalize(esc_done.final_dir.unwrap()).unwrap();
-    assert!(
-        final_dir.starts_with(&complete_dir),
-        "published dir {} escaped complete_dir {}",
-        final_dir.display(),
-        complete_dir.display()
-    );
+    assert!(final_dir.starts_with(&complete_dir));
     assert!(!tmp.path().join("outside_escape").exists());
 }
 
-/// Verifies that running `queue_repair()` repeatedly and restarting the engine over the same
-/// database/directories never duplicates recovered orphan jobs and preserves their restored name
-/// and paused state.
 #[tokio::test]
 async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent() {
     let tmp = TempDir::new().unwrap();
@@ -441,32 +378,21 @@ async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent()
 
     let recovered_id = {
         let eng1 = NzbEngine::new(Config::with_base_dir(&base_dir)).unwrap();
-        let orphan_dir = eng1
-            .config_snapshot()
-            .download_dir
-            .join("NZBrush_nzo_00000000000000001234abcd");
-        std::fs::create_dir_all(&orphan_dir).unwrap();
-        std::fs::write(orphan_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes()).unwrap();
+        seed_orphan_nzb(
+            &eng1.config_snapshot().download_dir,
+            "NZBrush_nzo_00000000000000001234abcd",
+            &nzb_xml,
+        );
 
         let rep1 = eng1.queue_repair().unwrap();
         assert_eq!(rep1.recovered_orphans.len(), 1);
-        let rec_id = rep1.recovered_orphans[0].clone();
-
-        let rep2 = eng1.queue_repair().unwrap();
-        assert!(
-            rep2.recovered_orphans.is_empty(),
-            "repeated queue_repair must not duplicate already-recovered orphan"
-        );
+        assert!(eng1.queue_repair().unwrap().recovered_orphans.is_empty());
         assert_eq!(eng1.list_active_jobs().unwrap().len(), 1);
-        rec_id
+        rep1.recovered_orphans[0].clone()
     };
 
     let eng2 = NzbEngine::new(Config::with_base_dir(&base_dir)).unwrap();
-    let rep3 = eng2.queue_repair().unwrap();
-    assert!(
-        rep3.recovered_orphans.is_empty(),
-        "restart queue_repair must not duplicate already-recovered orphan"
-    );
+    assert!(eng2.queue_repair().unwrap().recovered_orphans.is_empty());
     let active = eng2.list_active_jobs().unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].nzo_id, recovered_id);
@@ -475,9 +401,6 @@ async fn test_orphan_recovery_repeated_queue_repair_and_restart_are_idempotent()
     assert!(active[0].paused);
 }
 
-/// Verifies that jobs originally uploaded as `.nzb.gz`, `.nzb.bz2`, or `.zip` containers
-/// can be re-added via UI manual `handle_orphan(_, "add")` without misrouting plain XML
-/// `__nzbrush_job.nzb` bytes through container decompression.
 #[tokio::test]
 async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
     let (raw_nzb, articles) = build_nzb_simple(
@@ -490,7 +413,7 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
     );
     let nzb_xml = rewrite_subjects_with_bracketed_release(&raw_nzb, "Compressed.Show.2026", true);
 
-    let cases = [
+    for (label, filename, container_bytes) in [
         ("gz", "Compressed.Show.2026.nzb.gz", gzip_bytes(nzb_xml.as_bytes())),
         ("bz2", "Compressed.Show.2026.nzb.bz2", bzip2_bytes(nzb_xml.as_bytes())),
         (
@@ -498,14 +421,8 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
             "Compressed.Show.2026.zip",
             zip_entries(&[("Compressed.Show.2026.nzb", nzb_xml.as_bytes())]),
         ),
-    ];
-
-    for (label, filename, container_bytes) in cases {
-        let h = EngineTestHarness::builder()
-            .server_name("sim")
-            .build()
-            .await;
-
+    ] {
+        let h = EngineTestHarness::builder().server_name("sim").build().await;
         let local_path = h.dir.path().join(format!("upload_{label}_{filename}"));
         std::fs::write(&local_path, &container_bytes).unwrap();
 
@@ -529,11 +446,7 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
         assert!(h.engine.delete_job(&old_id, false).unwrap());
 
         let manual = h.engine.handle_orphan(&old_id, "add").await.unwrap();
-        assert!(
-            manual.ok,
-            "handle_orphan add must succeed for {label} ({filename}), got {:?}",
-            manual
-        );
+        assert!(manual.ok, "{label} ({filename}): {manual:?}");
         let new_id = manual.nzo_id.unwrap();
         let new_job = h.job(&new_id);
         assert_eq!(new_job.name, failed.name);
@@ -545,8 +458,6 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
     }
 }
 
-/// Verifies that overlong (>255-byte) release titles truncate cleanly along UTF-8 boundaries
-/// so publishing never fails with `ENAMETOOLONG` on either orphan recovery or normal add.
 #[tokio::test]
 async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add() {
     let payload = make_deterministic_mp4(16 * 1024);
@@ -572,13 +483,11 @@ async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add
         .await;
 
     // 1. Orphan recovery path with 310-byte meta title
-    let orphan_dir = h
-        .engine
-        .config_snapshot()
-        .download_dir
-        .join("NZBrush_nzo_00000000000000009999aaaa");
-    std::fs::create_dir_all(&orphan_dir).unwrap();
-    std::fs::write(orphan_dir.join("__nzbrush_job.nzb"), nzb_xml.as_bytes()).unwrap();
+    seed_orphan_nzb(
+        &h.engine.config_snapshot().download_dir,
+        "NZBrush_nzo_00000000000000009999aaaa",
+        &nzb_xml,
+    );
 
     let rep = h.engine.queue_repair().unwrap();
     assert_eq!(rep.recovered_orphans.len(), 1);
@@ -586,36 +495,19 @@ async fn test_overlong_title_publishes_cleanly_on_orphan_recovery_and_normal_add
     assert!(h.engine.resume_job(&orphan_job_id).unwrap());
     h.run_until_idle().await;
 
-    let done1 = h.job(&orphan_job_id);
-    assert_eq!(done1.status, JobStatus::Completed);
-    let dir1 = done1.final_dir.unwrap();
-    assert!(dir1.file_name().unwrap().len() <= 255);
-    assert_eq!(sha256_hex(&std::fs::read(dir1.join("movie.mp4")).unwrap()), expected_sha);
+    let done1 = h.assert_completed_file_sha(&orphan_job_id, "movie.mp4", &expected_sha);
+    assert!(done1.final_dir.unwrap().file_name().unwrap().len() <= 255);
 
     // 2. Normal add_nzb_bytes path with explicit 310-byte name
     let (_, done2) = h
-        .run_nzb_with_opts(
-            "long.nzb",
-            &nzb_xml,
-            AddJobOptions {
-                name: Some(long_title),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
-        )
+        .run_named_nzb("long.nzb", &nzb_xml, long_title, PostProcessLevel::Delete)
         .await;
-    assert_eq!(done2.status, JobStatus::Completed);
-    let dir2 = done2.final_dir.unwrap();
-    assert!(dir2.file_name().unwrap().len() <= 255);
-    assert_eq!(sha256_hex(&std::fs::read(dir2.join("movie.mp4")).unwrap()), expected_sha);
+    assert_job_completed_file_sha(&done2, "movie.mp4", &expected_sha);
+    assert!(done2.final_dir.unwrap().file_name().unwrap().len() <= 255);
 }
 
-/// Verifies that both valid 221..255-byte multi-volume filenames (`.part01.rar`, `.vol00+01.par2`)
-/// and overlong >255-byte sibling filenames (`.CD1.mkv`, `.CD2.mkv`) retain distinct filenames
-/// in the database and publish every file without silent collisions or overwrites.
 #[tokio::test]
 async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without_overwrite() {
-    // Case A: 236..239-byte multi-volume filenames (under OS 255-byte component limit)
     let pad212 = "Z".repeat(212);
     let rar1_name = format!("Long.Release.{pad212}.part01.rar");
     let rar2_name = format!("Long.Release.{pad212}.part02.rar");
@@ -643,7 +535,6 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
         8 * 1024,
     );
 
-    // Case B: >255-byte sibling filenames with distinct sizes & content
     let pad230 = "Y".repeat(230);
     let cd1_name = format!("Very.Long.Release.Name.{pad230}.CD1.mkv");
     let cd2_name = format!("Very.Long.Release.Name.{pad230}.CD2.mkv");
@@ -651,8 +542,8 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
 
     let cd1_data = make_deterministic_mp4(12_299);
     let cd2_data = make_deterministic_mp4(8_197);
-    let cd1_sha = sha256_hex(&cd1_data);
-    let cd2_sha = sha256_hex(&cd2_data);
+    let mut expected_shas = vec![sha256_hex(&cd1_data), sha256_hex(&cd2_data)];
+    expected_shas.sort();
 
     let (nzb_b, articles_b) = build_nzb_simple(
         "over255",
@@ -664,92 +555,68 @@ async fn test_long_multivolume_and_over255_filenames_preserve_uniqueness_without
         8 * 1024,
     );
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(articles_a);
-    nntp_state.insert_articles(articles_b);
-
     let h = EngineTestHarness::builder()
-        .with_state(nntp_state)
+        .articles(articles_a)
+        .articles(articles_b)
         .server_name("sim")
         .build()
         .await;
 
-    let add_a = h
-        .add_nzb_with_opts(
+    let id_a = h
+        .add_named_nzb(
             "long-multivol.nzb",
             &nzb_a,
-            AddJobOptions {
-                name: Some("Long.MultiVol.2026".into()),
-                pp: Some(PostProcessLevel::Download),
-                ..Default::default()
-            },
+            "Long.MultiVol.2026",
+            PostProcessLevel::Download,
         )
         .await;
-    let id_a = add_a.nzo_ids[0].clone();
     let db_files_a = h.engine.get_job_files(&id_a).unwrap();
     let unique_a: HashSet<&str> = db_files_a.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(unique_a.len(), 5, "all 5 long multi-volume filenames must be unique");
-    assert!(unique_a.contains(rar1_name.as_str()));
-    assert!(unique_a.contains(rar2_name.as_str()));
-    assert!(unique_a.contains(rar3_name.as_str()));
-    assert!(unique_a.contains(par1_name.as_str()));
-    assert!(unique_a.contains(par2_name.as_str()));
+    assert_eq!(unique_a.len(), 5);
+    for expected_name in [&rar1_name, &rar2_name, &rar3_name, &par1_name, &par2_name] {
+        assert!(unique_a.contains(expected_name.as_str()));
+    }
 
-    let add_b = h
-        .add_nzb_with_opts(
+    let id_b = h
+        .add_named_nzb(
             "over255.nzb",
             &nzb_b,
-            AddJobOptions {
-                name: Some("Over255.Siblings.2026".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "Over255.Siblings.2026",
+            PostProcessLevel::Delete,
         )
         .await;
-    let id_b = add_b.nzo_ids[0].clone();
     let db_files_b = h.engine.get_job_files(&id_b).unwrap();
     let unique_b: HashSet<&str> = db_files_b.iter().map(|f| f.filename.as_str()).collect();
-    assert_eq!(unique_b.len(), 3, "all 3 overlong sibling filenames must be unique");
-    for f in &db_files_b {
-        assert!(f.filename.len() <= 255);
-    }
+    assert_eq!(unique_b.len(), 3);
+    assert!(db_files_b.iter().all(|f| f.filename.len() <= 255));
 
     h.run_until_idle().await;
 
     let done_a = h.job(&id_a);
     assert_eq!(done_a.status, JobStatus::Completed);
     let dir_a = done_a.final_dir.unwrap();
-    assert_eq!(std::fs::read(dir_a.join(&rar1_name)).unwrap(), rar1_data);
-    assert_eq!(std::fs::read(dir_a.join(&rar2_name)).unwrap(), rar2_data);
-    assert_eq!(std::fs::read(dir_a.join(&rar3_name)).unwrap(), rar3_data);
+    for (name, data) in [
+        (&rar1_name, &rar1_data),
+        (&rar2_name, &rar2_data),
+        (&rar3_name, &rar3_data),
+    ] {
+        assert_eq!(std::fs::read(dir_a.join(name)).unwrap(), *data);
+    }
 
     let done_b = h.job(&id_b);
     assert_eq!(done_b.status, JobStatus::Completed);
-    let dir_b = done_b.final_dir.unwrap();
-    let published_mkvs: Vec<PathBuf> = std::fs::read_dir(&dir_b)
+    let mut published_shas: Vec<String> = std::fs::read_dir(done_b.final_dir.unwrap())
         .unwrap()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mkv"))
-        .collect();
-    assert_eq!(
-        published_mkvs.len(),
-        2,
-        "both >255-byte CD1/CD2 mkv files must exist without overwriting each other: {:?}",
-        published_mkvs
-    );
-    let mut published_shas: Vec<String> = published_mkvs
-        .iter()
         .map(|p| sha256_hex(&std::fs::read(p).unwrap()))
         .collect();
+    assert_eq!(published_shas.len(), 2);
     published_shas.sort();
-    let mut expected_shas = vec![cd1_sha, cd2_sha];
-    expected_shas.sort();
     assert_eq!(published_shas, expected_shas);
 }
 
-/// Regression suite for duplicate orphan recovery prevention, legacy duplicate cleanup,
-/// shared-work_dir deletion protection, and same-name distinct-directory independence.
 #[tokio::test]
 async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_name_isolation() {
     let tmp = TempDir::new().unwrap();
@@ -770,8 +637,7 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
     let nntp_state = Arc::new(MockNntpState::default());
     let mut partial_articles = all_articles.clone();
     let parsed_doc = parse_nzb(nzb_xml.as_bytes(), true).unwrap();
-    let vol02_mid = parsed_doc.document.files[1].segments[0].message_id.clone();
-    partial_articles.remove(&vol02_mid);
+    partial_articles.remove(&parsed_doc.document.files[1].segments[0].message_id);
     nntp_state.insert_articles(partial_articles);
     let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
@@ -780,7 +646,7 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
 
     let orig_id = {
         let engine = NzbEngine::new(cfg.clone()).unwrap();
-        let add = engine
+        let id = engine
             .add_nzb_bytes(
                 "CONTROL.Resonant-RUNE.nzb",
                 nzb_xml.as_bytes(),
@@ -791,31 +657,28 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
                 },
             )
             .await
-            .unwrap();
-        let id = add.nzo_ids[0].clone();
+            .unwrap()
+            .nzo_ids
+            .remove(0);
         engine.run_until_idle().await.unwrap();
         id
     };
 
     // Scenario 1: Two consecutive restarts + startup `queue_repair()` over a retryable Failed job
     let (orig_work_dir, orig_vol01_sha, orig_verified_count) = {
-        let eng1 = NzbEngine::new(cfg.clone()).unwrap();
-        let rep1 = eng1.queue_repair().unwrap();
-        assert!(rep1.recovered_orphans.is_empty());
-        assert!(eng1.list_active_jobs().unwrap().is_empty());
-        drop(eng1);
-
+        for _ in 0..2 {
+            let eng = NzbEngine::new(cfg.clone()).unwrap();
+            assert!(eng.queue_repair().unwrap().recovered_orphans.is_empty());
+            assert!(eng.list_active_jobs().unwrap().is_empty());
+        }
         let eng2 = NzbEngine::new(cfg.clone()).unwrap();
-        let rep2 = eng2.queue_repair().unwrap();
-        assert!(rep2.recovered_orphans.is_empty());
-        assert!(eng2.list_active_jobs().unwrap().is_empty());
-
         let orig = eng2.get_job(&orig_id).unwrap().unwrap();
         assert_eq!(orig.status, JobStatus::Failed);
         assert_eq!(orig.category, "games");
         assert!(orig.bytes_downloaded > 0);
-        let segs0 = eng2.get_file_segments(&orig_id, 0).unwrap();
-        let verified_cnt = segs0
+        let verified_cnt = eng2
+            .get_file_segments(&orig_id, 0)
+            .unwrap()
             .iter()
             .filter(|s| s.state == SegmentState::Verified)
             .count();
@@ -871,23 +734,17 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
     {
         let eng = NzbEngine::new(cfg.clone()).unwrap();
         let del_rep = eng.delete_job_detailed(dup_del_id, true).unwrap();
-        assert!(del_rep.record_removed, "duplicate DB row should be removed");
-        assert!(
-            !del_rep.files_deleted,
-            "shared working directory MUST NOT be deleted when original Failed job references it"
-        );
-        assert!(
-            del_rep.file_error.is_some(),
-            "refused shared deletion should report explicit file_error"
-        );
+        assert!(del_rep.record_removed && !del_rep.files_deleted && del_rep.file_error.is_some());
         assert_eq!(
             sha256_hex(&std::fs::read(orig_work_dir.join("vol01.bin")).unwrap()),
-            orig_vol01_sha,
-            "shared directory file bytes must remain untouched"
+            orig_vol01_sha
         );
-        let segs0 = eng.get_file_segments(&orig_id, 0).unwrap();
         assert_eq!(
-            segs0.iter().filter(|s| s.state == SegmentState::Verified).count(),
+            eng.get_file_segments(&orig_id, 0)
+                .unwrap()
+                .iter()
+                .filter(|s| s.state == SegmentState::Verified)
+                .count(),
             orig_verified_count
         );
     }
@@ -900,17 +757,10 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
     {
         let eng = NzbEngine::new(cfg.clone()).unwrap();
         let rep = eng.queue_repair().unwrap();
-        assert_eq!(
-            rep.pruned_duplicate_orphans,
-            vec![dup_zero_id.to_string()],
-            "queue_repair must prune only the zero-progress duplicate orphan_recovery row"
-        );
+        assert_eq!(rep.pruned_duplicate_orphans, vec![dup_zero_id.to_string()]);
         assert!(rep.recovered_orphans.is_empty());
         assert!(eng.get_job(dup_zero_id).unwrap().is_none());
-        assert!(
-            eng.get_job(dup_prog_id).unwrap().is_some(),
-            "orphan_recovery duplicate with independent progress must be preserved"
-        );
+        assert!(eng.get_job(dup_prog_id).unwrap().is_some());
         let del_prog = eng.delete_job_detailed(dup_prog_id, true).unwrap();
         assert!(del_prog.record_removed && !del_prog.files_deleted);
         assert!(orig_work_dir.join("vol01.bin").exists());
@@ -920,7 +770,7 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
     nntp_state.insert_articles(all_articles);
     {
         let eng = NzbEngine::new(cfg).unwrap();
-        let sibling = eng
+        let sibling_id = eng
             .add_nzb_bytes(
                 "CONTROL.Resonant-RUNE.nzb",
                 nzb_xml.as_bytes(),
@@ -932,11 +782,11 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
                 },
             )
             .await
-            .unwrap();
-        let sibling_id = sibling.nzo_ids[0].clone();
+            .unwrap()
+            .nzo_ids
+            .remove(0);
         assert_ne!(sibling_id, orig_id);
-        let sib_rec = eng.get_job(&sibling_id).unwrap().unwrap();
-        assert_ne!(sib_rec.work_dir, orig_work_dir);
+        assert_ne!(eng.get_job(&sibling_id).unwrap().unwrap().work_dir, orig_work_dir);
 
         let retry_id = eng
             .retry_job(&orig_id, None, None)
@@ -952,7 +802,9 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
         assert_eq!(done_orig.work_dir, orig_work_dir);
         assert_eq!(done_orig.status, JobStatus::Completed);
         assert_eq!(done_orig.category, "games");
-        let done_sib = eng.get_job(&sibling_id).unwrap().unwrap();
-        assert_eq!(done_sib.status, JobStatus::Completed);
+        assert_eq!(
+            eng.get_job(&sibling_id).unwrap().unwrap().status,
+            JobStatus::Completed
+        );
     }
 }

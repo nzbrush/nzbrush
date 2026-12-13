@@ -1,8 +1,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::EngineTestHarness;
-use nzbrush_api::spawn_http_server;
+use common::{ApiTestServer, EngineTestHarness};
 #[cfg(unix)]
 use nzbrush_core::config::{
     CategoryConfig, NotificationChannel, NotificationChannelKind, NotifyEvent, Priority,
@@ -29,18 +28,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 
+fn rss_rule(action: RssFilterAction, pattern: &str, category: Option<&str>) -> RssFilterRule {
+    RssFilterRule {
+        action,
+        pattern: pattern.into(),
+        category: category.map(Into::into),
+        pp: None,
+        script: None,
+        priority: None,
+        enabled: true,
+    }
+}
+
 #[tokio::test]
 async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
     let fixture = build_three_part_fixture();
     let dir = tempdir().unwrap();
 
-    // Start NNTP-TLS server with test CA for hostname `nntp.proxyonly.invalid` (fails local OS DNS!)
     let certs = generate_test_tls_certs(&["nntp.proxyonly.invalid"]);
     let nntp_st = Arc::new(MockNntpState::default());
     nntp_st.insert_articles(fixture.articles.clone());
     let nntp_tls_srv = MockNntpServer::start_tls(nntp_st.clone(), &certs).await;
 
-    // Start HTTP server for NZB fetch behind proxy-only hostname `http.proxyonly.invalid`
     let http_st = Arc::new(MockHttpState::default());
     http_st.set_sticky(
         "/test.nzb",
@@ -48,7 +57,6 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
     );
     let http_srv = MockHttpServer::start(http_st.clone()).await;
 
-    // Start SOCKS5 proxy requiring auth and carrying remote DNS overrides
     let socks_st = Arc::new(MockProxyState::default());
     *socks_st.auth.lock() = Some(("puser".into(), "ppass".into()));
     socks_st
@@ -61,7 +69,7 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         .insert("http.proxyonly.invalid".into(), http_srv.addr);
     let socks_proxy = MockSocks5Proxy::start(socks_st.clone()).await;
 
-    // 1. SOCKS5 with valid auth + remote DNS + TLS cert verification OVER tunnel!
+    // 1. SOCKS5 with valid auth + remote DNS + TLS cert verification OVER tunnel
     {
         let mut cfg = Config::with_base_dir(dir.path().join("socks_ok"));
         cfg.default_pp = PostProcessLevel::Download;
@@ -100,21 +108,16 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         assert_eq!(sha256_hex(&out), THREE_PART_SHA256);
 
         let evs = socks_st.events.lock().clone();
-        assert!(
-            evs.iter().any(|e| e.target_host == "nntp.proxyonly.invalid"
-                && e.resolved_via_override
-                && e.auth_ok),
-            "NNTP-TLS must traverse SOCKS5 with remote DNS"
-        );
-        assert!(
-            evs.iter().any(|e| e.target_host == "http.proxyonly.invalid"
-                && e.resolved_via_override
-                && e.auth_ok),
-            "HTTP NZB fetch must traverse SOCKS5 with remote DNS"
-        );
+        for host in ["nntp.proxyonly.invalid", "http.proxyonly.invalid"] {
+            assert!(
+                evs.iter()
+                    .any(|e| e.target_host == host && e.resolved_via_override && e.auth_ok),
+                "{host} must traverse SOCKS5 with remote DNS"
+            );
+        }
     }
 
-    // 2. SOCKS5 wrong password -> MUST pause for credential recovery and NEVER fall back to direct connection!
+    // 2. SOCKS5 wrong password -> MUST pause for credential recovery and NEVER bypass proxy
     {
         let socks_bad = format!("socks5://puser:WRONG@{}", socks_proxy.addr);
         let h = EngineTestHarness::builder()
@@ -131,32 +134,28 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
             })
             .build()
             .await;
-        let add = h.add_nzb("t.nzb", &fixture.nzb_xml).await;
+        let id = h.add_nzb("t.nzb", &fixture.nzb_xml).await.nzo_ids.remove(0);
         h.run_until_idle().await;
 
         assert_eq!(
             h.state
                 .sessions_opened
                 .load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "MUST NOT bypass failing SOCKS5 proxy with direct connection"
+            0
         );
-        assert!(
-            h.engine.is_global_paused(),
-            "SOCKS5 auth rejection must pause queue for credential recovery"
-        );
-        assert!(h.engine.get_history_item(&add.nzo_ids[0]).unwrap().is_none());
-        let job = h.job(&add.nzo_ids[0]);
+        assert!(h.engine.is_global_paused());
+        assert!(h.engine.get_history_item(&id).unwrap().is_none());
+        let job = h.job(&id);
         assert_eq!(job.status, nzbrush_core::state::JobStatus::Queued);
         assert!(job.fail_message.contains("SOCKS5"), "{}", job.fail_message);
         assert!(!job.fail_message.contains("WRONG"));
 
-        // Updating proxy credentials and resuming completes over the SOCKS5 tunnel.
         let fixed_socks = format!("socks5://puser:ppass@{}", socks_proxy.addr);
-        h.engine.update_config(|c| c.proxy.socks5_url = Some(fixed_socks));
+        h.engine
+            .update_config(|c| c.proxy.socks5_url = Some(fixed_socks));
         h.engine.resume_global().await;
         h.run_until_idle().await;
-        assert_eq!(h.history(&add.nzo_ids[0]).status, "Completed");
+        assert_eq!(h.history(&id).status, "Completed");
     }
 
     // 3. HTTP CONNECT proxy for NNTP + HTTP forward proxy for URL fetch
@@ -206,55 +205,39 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
 
         let engine = NzbEngine::new(cfg).unwrap();
-        let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-            .await
-            .unwrap();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let api =
+            ApiTestServer::spawn_at_path(engine.clone(), "/nzbrush/api", "secret-api-key").await;
 
-        // UI & API work under `/nzbrush` prefix
-        let ui_resp = client
-            .get(format!("http://{addr}/nzbrush"))
-            .send()
-            .await
-            .unwrap();
+        let ui_resp = api.get_path("/nzbrush").await;
         assert_eq!(ui_resp.status(), 200);
         assert!(ui_resp.text().await.unwrap().contains("/nzbrush/api"));
 
-        // Trusted proxy forwarding an external client IP (`8.8.8.8`) -> denied by LocalOnly!
-        let ext_resp = client
-            .get(format!(
-                "http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"
-            ))
-            .header("X-Forwarded-For", "8.8.8.8")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ext_resp.status(), 403);
+        for (xff, expected_status) in [("8.8.8.8", 403u16), ("192.168.1.50", 200u16)] {
+            let resp = api
+                .client
+                .get(api.api_url("mode=queue"))
+                .header("X-Forwarded-For", xff)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected_status);
+        }
 
-        // Trusted proxy forwarding a local client IP -> allowed!
-        let loc_resp = client
-            .get(format!(
-                "http://{addr}/nzbrush/api?mode=queue&apikey=secret-api-key"
-            ))
-            .header("X-Forwarded-For", "192.168.1.50")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(loc_resp.status(), 200);
-
-        // Now remove 127.0.0.1 from `xff_trusted_hosts`: spoofed XFF header is ignored!
         engine.update_config(|c| c.xff_trusted_hosts.clear());
-        let spoof_resp = client
-            .get(format!("http://{addr}/nzbrush/api?mode=auth"))
+        let auth_json: Value = api
+            .client
+            .get(format!("{}?mode=auth", api.base_url))
             .header("X-Forwarded-For", "8.8.8.8")
             .send()
             .await
+            .unwrap()
+            .json()
+            .await
             .unwrap();
-        let auth_json: Value = spoof_resp.json().await.unwrap();
         assert_eq!(auth_json["via_trusted_proxy"], false);
         assert_eq!(auth_json["client_local"], true);
 
-        srv_h.abort();
+        api.shutdown();
     }
 
     socks_proxy.shutdown();
@@ -271,7 +254,6 @@ async fn scripts_env_vars_end_of_queue_and_notifications() {
     std::fs::create_dir_all(&script_dir).unwrap();
     let probe_log = dir.path().join("probe.log");
 
-    // Pre-queue script: rejects names containing "REJECT", overrides name & cat for "OVERRIDE"
     write_exec_script(
         &script_dir,
         "pre.sh",
@@ -294,8 +276,6 @@ esac
             probe_log.display()
         ),
     );
-
-    // Post-processing script: verifies NZBRUSH_* vars, argc=0, echoes secret (must be redacted in scriptlog!)
     write_exec_script(
         &script_dir,
         "post.sh",
@@ -308,15 +288,11 @@ exit 0
             probe_log.display()
         ),
     );
-
-    // Failing post-processing script
     write_exec_script(
         &script_dir,
         "post_fail.sh",
         "#!/bin/sh\necho 'failing on purpose'\nexit 7\n",
     );
-
-    // End-of-queue script
     write_exec_script(
         &script_dir,
         "eoq.sh",
@@ -325,8 +301,6 @@ exit 0
             probe_log.display()
         ),
     );
-
-    // Notification script
     write_exec_script(
         &script_dir,
         "notify.sh",
@@ -341,7 +315,7 @@ exit 0
     let smtp_port = smtp_srv.addr.port();
 
     let http_st = Arc::new(MockHttpState::default());
-    *http_st.fail_webhook.lock() = true; // Webhook fails with 500 -> SMTP & Script MUST still succeed!
+    *http_st.fail_webhook.lock() = true;
     let http_srv = MockHttpServer::start(http_st.clone()).await;
     let webhook_url = http_srv.url("/webhook");
 
@@ -407,46 +381,41 @@ exit 0
         })
         .build()
         .await;
-    let engine = &h.engine;
 
-    // 1. Pre-queue rejection produces NO job
-    let rej = engine
-        .add_nzb_bytes(
+    let rej = h
+        .add_nzb_with_opts(
             "REJECT_me.nzb",
-            fixture.nzb_xml.as_bytes(),
+            &fixture.nzb_xml,
             AddJobOptions {
                 name: Some("REJECT_this".into()),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    assert!(!rej.accepted);
-    assert!(rej.nzo_ids.is_empty());
+        .await;
+    assert!(!rej.accepted && rej.nzo_ids.is_empty());
 
-    // 2. Pre-queue override -> renames job, sets cat=special, script=post.sh
-    let add_ok = engine
-        .add_nzb_bytes(
+    let nzo_ok = h
+        .add_nzb_with_opts(
             "ov.nzb",
-            fixture.nzb_xml.as_bytes(),
+            &fixture.nzb_xml,
             AddJobOptions {
                 name: Some("OVERRIDE_me".into()),
                 ..Default::default()
             },
         )
         .await
-        .unwrap();
-    let nzo_ok = add_ok.nzo_ids[0].clone();
-    let j_ok = engine.get_job(&nzo_ok).unwrap().unwrap();
-    assert_eq!(j_ok.name, "PreRenamedJob");
-    assert_eq!(j_ok.category, "special");
-    assert_eq!(j_ok.script, "post.sh");
+        .nzo_ids
+        .remove(0);
+    let j_ok = h.job(&nzo_ok);
+    assert_eq!(
+        (j_ok.name.as_str(), j_ok.category.as_str(), j_ok.script.as_str()),
+        ("PreRenamedJob", "special", "post.sh")
+    );
 
-    // 3. Second job with failing script (script_can_fail = true -> Failed!)
-    let add_fail = engine
-        .add_nzb_bytes(
+    let nzo_fail = h
+        .add_nzb_with_opts(
             "fail_sc.nzb",
-            fixture.nzb_xml.as_bytes(),
+            &fixture.nzb_xml,
             AddJobOptions {
                 name: Some("FailScriptJob".into()),
                 script: Some("post_fail.sh".into()),
@@ -454,45 +423,28 @@ exit 0
             },
         )
         .await
-        .unwrap();
-    let nzo_fail = add_fail.nzo_ids[0].clone();
+        .nzo_ids
+        .remove(0);
 
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    // Assert results
-    assert_eq!(
-        engine.get_history_item(&nzo_ok).unwrap().unwrap().status,
-        "Completed"
-    );
-    assert_eq!(
-        engine.get_history_item(&nzo_fail).unwrap().unwrap().status,
-        "Failed"
-    );
+    assert_eq!(h.history(&nzo_ok).status, "Completed");
+    assert_eq!(h.history(&nzo_fail).status, "Failed");
 
-    // Verify scriptlog redacted the API key secret!
-    let logs = engine.get_script_logs(&nzo_ok).unwrap();
+    let logs = h.engine.get_script_logs(&nzo_ok).unwrap();
     assert_eq!(logs.len(), 1);
     assert!(logs[0].output.contains("***REDACTED***"));
     assert!(!logs[0].output.contains("apikey-secret-999"));
 
-    // Verify probe log: argc=0 (NZBRUSH_* env vars, NO positional args), EOQ ran ONCE when queue emptied!
     let probe = std::fs::read_to_string(&probe_log).unwrap();
-    assert!(
-        probe.contains("POST argc=0"),
-        "Post script must use NZBRUSH_* env vars: {probe}"
-    );
-    assert_eq!(
-        probe.matches("EOQ status=finished").count(),
-        1,
-        "End-of-queue script must run exactly once when queue empties: {probe}"
-    );
+    assert!(probe.contains("POST argc=0"), "{probe}");
+    assert_eq!(probe.matches("EOQ status=finished").count(), 1, "{probe}");
     assert!(probe.contains("NOTIFY type=complete cat=special"));
 
-    // Verify notification fault isolation: webhook failed, SMTP & script STILL delivered!
     let emails = smtp_st.emails.lock().clone();
     assert_eq!(emails.len(), 1);
     assert!(emails[0].data.contains("Cat=special"));
-    let deliv = engine.notification_records();
+    let deliv = h.engine.notification_records();
     assert!(deliv
         .iter()
         .any(|d| d.channel == "bad_webhook" && !d.success));
@@ -509,14 +461,12 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
 
     let nzb_url_1 = http_srv.url("/dl/item1.nzb");
     let nzb_url_2 = http_srv.url("/dl/item2.nzb");
-    http_st.set_sticky(
-        "/dl/item1.nzb",
-        MockHttpReply::ok("application/x-nzb", fixture.nzb_xml.as_bytes().to_vec()),
-    );
-    http_st.set_sticky(
-        "/dl/item2.nzb",
-        MockHttpReply::ok("application/x-nzb", fixture.nzb_xml.as_bytes().to_vec()),
-    );
+    for path in ["/dl/item1.nzb", "/dl/item2.nzb"] {
+        http_st.set_sticky(
+            path,
+            MockHttpReply::ok("application/x-nzb", fixture.nzb_xml.as_bytes().to_vec()),
+        );
+    }
 
     let feed1_v1 = format!(
         r#"<?xml version="1.0"?><rss version="2.0"><channel>
@@ -535,8 +485,12 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         <item><title>Cart.Release.2026</title><guid>cart-1</guid><link>{nzb_url_1}</link></item>
         </channel></rss>"#
     );
+    let idx_xml = format!(
+        r#"<?xml version="1.0"?><rss version="2.0"><channel>
+        <item><title>Indexed.Movie.2026</title><guid>idx-1</guid><link>{nzb_url_1}</link><category>Movies</category></item>
+        </channel></rss>"#
+    );
 
-    // Feed 1 starts with v1; Feed 2 errors with 500 on first poll then recovers with cart_xml!
     http_st.set_sticky(
         "/rss/f1",
         MockHttpReply::ok("application/xml", feed1_v1.into_bytes()),
@@ -552,13 +506,6 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
     http_st.set_sticky(
         "/rss/f2",
         MockHttpReply::ok("application/xml", cart_xml.into_bytes()),
-    );
-
-    // Newznab indexers: idx1 returns hit, idx2 returns 500 (partial failure tolerance!)
-    let idx_xml = format!(
-        r#"<?xml version="1.0"?><rss version="2.0"><channel>
-        <item><title>Indexed.Movie.2026</title><guid>idx-1</guid><link>{nzb_url_1}</link><category>Movies</category></item>
-        </channel></rss>"#
     );
     http_st.set_sticky(
         "/idx/ok",
@@ -586,42 +533,14 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             script: None,
             priority: None,
             filters: vec![
-                RssFilterRule {
-                    action: RssFilterAction::Reject,
-                    pattern: "*CAM*".into(),
-                    category: None,
-                    pp: None,
-                    script: None,
-                    priority: None,
-                    enabled: true,
-                },
-                RssFilterRule {
-                    action: RssFilterAction::Requires,
-                    pattern: "re:1080p".into(),
-                    category: None,
-                    pp: None,
-                    script: None,
-                    priority: None,
-                    enabled: true,
-                },
-                RssFilterRule {
-                    action: RssFilterAction::FromSeasonEpisode,
-                    pattern: "Alpha Show S02E01".into(),
-                    category: None,
-                    pp: None,
-                    script: None,
-                    priority: None,
-                    enabled: true,
-                },
-                RssFilterRule {
-                    action: RssFilterAction::Accept,
-                    pattern: "*Alpha*".into(),
-                    category: Some("tv".into()),
-                    pp: None,
-                    script: None,
-                    priority: None,
-                    enabled: true,
-                },
+                rss_rule(RssFilterAction::Reject, "*CAM*", None),
+                rss_rule(RssFilterAction::Requires, "re:1080p", None),
+                rss_rule(
+                    RssFilterAction::FromSeasonEpisode,
+                    "Alpha Show S02E01",
+                    None,
+                ),
+                rss_rule(RssFilterAction::Accept, "*Alpha*", Some("tv")),
             ],
             is_cart: false,
             allow_duplicates: false,
@@ -659,16 +578,11 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
 
     let engine = NzbEngine::new(cfg).unwrap();
 
-    // Poll 1: f2 fails with 500, f1 STILL succeeds and seeds g-old-1 as "seen" (0 auto-downloads!)
     let p1 = engine.poll_rss(false).await.unwrap();
     assert_eq!(p1.feeds_polled, 2);
     assert_eq!(p1.feeds_failed.len(), 1);
-    assert!(
-        p1.items_enqueued.is_empty(),
-        "Initial feed poll must not auto-download old items"
-    );
+    assert!(p1.items_enqueued.is_empty());
 
-    // Poll 2: f1 updated to v2 (CAM rejected, WEB accepted!), f2 recovers as cart (enqueues & clears!)
     http_st.set_sticky(
         "/rss/f1",
         MockHttpReply::ok("application/xml", feed1_v2.into_bytes()),
@@ -681,12 +595,8 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         .items_enqueued
         .iter()
         .any(|(_, t, _)| t.contains("Cart.Release")));
-    assert!(
-        engine.list_rss_items("f2_cart").unwrap().is_empty(),
-        "Cart feed clears stored items after fetch"
-    );
+    assert!(engine.list_rss_items("f2_cart").unwrap().is_empty());
 
-    // Poll 3 with same f1: already-seen GUIDs skipped when allow_duplicates=false
     let p3 = engine.poll_rss(false).await.unwrap();
     assert_eq!(
         p3.items_enqueued
@@ -696,7 +606,6 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         0
     );
 
-    // allow_duplicates=true on f1 allows re-downloading matching items!
     engine.update_config(|c| c.rss_feeds[0].allow_duplicates = true);
     let p4 = engine.poll_rss(false).await.unwrap();
     assert_eq!(
@@ -707,7 +616,6 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
         1
     );
 
-    // Built-in Indexer search: partial failure tolerated, direct enqueue from hit
     let search = engine.search_indexers("Movie", None, 0, 10).await;
     assert_eq!(search.items.len(), 1);
     assert_eq!(search.errors.len(), 1);
@@ -752,30 +660,16 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         })
         .build()
         .await;
-    let dir = &h.dir;
     let engine = &h.engine;
-    let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let base = format!("http://{addr}/api");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let api = h.spawn_api("full-api-key").await;
 
     // 1. Version (JSON & XML)
-    let v_json: Value = client
-        .get(format!("{base}?mode=version"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let v_json: Value = api.get_unauth("mode=version").await.json().await.unwrap();
     assert_eq!(v_json["version"], nzbrush_api::handlers::API_VERSION);
 
-    let v_xml = client
-        .get(format!("{base}?mode=version&output=xml"))
-        .send()
+    let v_xml = api
+        .get_unauth("mode=version&output=xml")
         .await
-        .unwrap()
         .text()
         .await
         .unwrap();
@@ -784,128 +678,62 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
         nzbrush_api::handlers::API_VERSION
     )));
 
-    // 2. Three key scopes: none -> 401, wrong -> 401, nzbkey -> addfile ok / queue 403, apikey -> ok
-    assert_eq!(
-        client
-            .get(format!("{base}?mode=queue"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    assert_eq!(
-        client
-            .get(format!("{base}?mode=queue&apikey=wrong"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    assert_eq!(
-        client
-            .get(format!("{base}?mode=queue&apikey=only-nzb-key"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
+    // 2. Three key scopes: none -> 401, wrong -> 401, nzbkey -> queue 403
+    for (query, expected) in [
+        ("mode=queue", 401u16),
+        ("mode=queue&apikey=wrong", 401u16),
+        ("mode=queue&apikey=only-nzb-key", 403u16),
+    ] {
+        assert_eq!(api.get_unauth(query).await.status(), expected);
+    }
 
-    // Upload via `nzbkey` using BOTH multipart field names (`name` and `nzbfile`)
-    let form1 = multipart::Form::new().part(
-        "name",
-        multipart::Part::bytes(fixture.nzb_xml.as_bytes().to_vec()).file_name("via_name.nzb"),
-    );
-    let r1: Value = client
-        .post(format!(
-            "{base}?mode=addfile&apikey=only-nzb-key&nzbname=ClientJob1"
-        ))
-        .multipart(form1)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r1["status"], true);
-    let id1 = r1["nzo_ids"][0].as_str().unwrap().to_string();
-
-    let form2 = multipart::Form::new().part(
-        "nzbfile",
-        multipart::Part::bytes(fixture.nzb_xml.as_bytes().to_vec()).file_name("via_nzbfile.nzb"),
-    );
-    let r2: Value = client
-        .post(format!(
-            "{base}?mode=addfile&apikey=full-api-key&nzbname=ClientJob2"
-        ))
-        .multipart(form2)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r2["status"], true);
-    let id2 = r2["nzo_ids"][0].as_str().unwrap().to_string();
+    // Upload via `nzbkey` and `apikey` using BOTH multipart field names (`name` and `nzbfile`)
+    let mut uploaded_ids = Vec::new();
+    for (field, key, fname, job_name) in [
+        ("name", "only-nzb-key", "via_name.nzb", "ClientJob1"),
+        ("nzbfile", "full-api-key", "via_nzbfile.nzb", "ClientJob2"),
+    ] {
+        let form = multipart::Form::new().part(
+            field,
+            multipart::Part::bytes(fixture.nzb_xml.as_bytes().to_vec()).file_name(fname),
+        );
+        let resp: Value = api
+            .client
+            .post(format!(
+                "{}?mode=addfile&apikey={key}&nzbname={job_name}",
+                api.base_url
+            ))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["status"], true);
+        uploaded_ids.push(resp["nzo_ids"][0].as_str().unwrap().to_string());
+    }
+    let (id1, id2) = (&uploaded_ids[0], &uploaded_ids[1]);
 
     // 3. Queue inspection, pagination, switch order, get_files
-    let q_page: Value = client
-        .get(format!(
-            "{base}?mode=queue&apikey=full-api-key&start=0&limit=1"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let q_page = api.get_json("mode=queue&start=0&limit=1").await;
     assert_eq!(q_page["queue"]["slots"].as_array().unwrap().len(), 1);
     assert_eq!(q_page["queue"]["noofslots"], 2);
     assert_eq!(q_page["queue"]["noofslots_total"], 2);
 
-    // Switch job2 to position 0
-    client
-        .get(format!(
-            "{base}?mode=switch&apikey=full-api-key&value={id2}&value2=0"
-        ))
-        .send()
-        .await
-        .unwrap();
-    let q_after: Value = client
-        .get(format!("{base}?mode=queue&apikey=full-api-key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(q_after["queue"]["slots"][0]["nzo_id"], id2);
+    let _ = api
+        .get_json(&format!("mode=switch&value={id2}&value2=0"))
+        .await;
+    let q_after = api.get_json("mode=queue").await;
+    assert_eq!(q_after["queue"]["slots"][0]["nzo_id"], id2.as_str());
 
-    let files_resp: Value = client
-        .get(format!(
-            "{base}?mode=get_files&apikey=full-api-key&value={id1}"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let files_resp = api.get_json(&format!("mode=get_files&value={id1}")).await;
     assert_eq!(files_resp["files"][0]["filename"], "payload.bin");
 
-    // 4. Execute downloads & check history schema (deprecated fields MUST be absent!)
-    engine.run_until_idle().await.unwrap();
+    // 4. Execute downloads & check history schema
+    h.run_until_idle().await;
 
-    let hist: Value = client
-        .get(format!("{base}?mode=history&apikey=full-api-key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let hist = api.get_json("mode=history").await;
     let slots = hist["history"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 2);
     let first = slots[0].as_object().unwrap();
@@ -918,65 +746,33 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert_eq!(first["status"], "Completed");
 
     // 5. Check `server_stats` has `articles_failed`
-    let stats: Value = client
-        .get(format!("{base}?mode=server_stats&apikey=full-api-key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let stats = api.get_json("mode=server_stats").await;
     let pstats = &stats["servers"]["primary"];
-    let tried_total: u64 = pstats["articles_tried"]
-        .as_object()
-        .expect("articles_tried should be per-day object")
-        .values()
-        .filter_map(|v| v.as_u64())
-        .sum();
-    let failed_total: u64 = pstats["articles_failed"]
-        .as_object()
-        .expect("articles_failed should be per-day object")
-        .values()
-        .filter_map(|v| v.as_u64())
-        .sum();
-    assert!(tried_total >= 6);
-    assert_eq!(failed_total, 0);
+    let sum_days = |field: &str| -> u64 {
+        pstats[field]
+            .as_object()
+            .unwrap_or_else(|| panic!("{field} should be per-day object"))
+            .values()
+            .filter_map(|v| v.as_u64())
+            .sum()
+    };
+    assert!(sum_days("articles_tried") >= 6);
+    assert_eq!(sum_days("articles_failed"), 0);
 
     // 6. Archive & scriptlog & config_lock
-    client
-        .get(format!(
-            "{base}?mode=history&name=archive&value={id1}&apikey=full-api-key"
-        ))
-        .send()
-        .await
-        .unwrap();
-    let arch_hist: Value = client
-        .get(format!("{base}?mode=history&archive=1&apikey=full-api-key"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let _ = api
+        .get_json(&format!("mode=history&name=archive&value={id1}"))
+        .await;
+    let arch_hist = api.get_json("mode=history&archive=1").await;
     assert_eq!(arch_hist["history"]["noofslots"], 1);
 
-    let sl: Value = client
-        .get(format!(
-            "{base}?mode=scriptlog&name={id1}&apikey=full-api-key"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sl = api.get_json(&format!("mode=scriptlog&name={id1}")).await;
     assert!(sl.get("scriptlog").is_some());
 
     engine.update_config(|c| c.config_lock = true);
-    let locked = client
-        .get(format!(
-            "{base}?mode=set_config&keyword=speedlimit&value=100&apikey=full-api-key"
-        ))
+    let locked = api
+        .client
+        .get(api.api_url("mode=set_config&keyword=speedlimit&value=100"))
         .send()
         .await
         .unwrap();
@@ -984,41 +780,23 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     engine.update_config(|c| c.config_lock = false);
 
     // 7. Backup & restore + Schedule boundary execution + Legacy INI migration
-    let backup_path = dir.path().join("state_backup.db");
-    let b_resp: Value = client
-        .get(format!(
-            "{base}?mode=backup&value={}&apikey=full-api-key",
-            backup_path.display()
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let backup_path = h.dir.path().join("state_backup.db");
+    let b_resp = api
+        .get_json(&format!("mode=backup&value={}", backup_path.display()))
+        .await;
     assert_eq!(b_resp["status"], true);
     assert!(backup_path.exists());
 
-    // Delete history, then restore from backup -> history returns without re-publishing!
     engine.purge_history().unwrap();
-    let r_resp: Value = client
-        .get(format!(
-            "{base}?mode=restore&value={}&apikey=full-api-key",
-            backup_path.display()
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let r_resp = api
+        .get_json(&format!("mode=restore&value={}", backup_path.display()))
+        .await;
     assert_eq!(r_resp["status"], true);
     assert_eq!(
         engine.list_history(false, false, None, None).unwrap().len(),
         1
     );
 
-    // Schedule boundary test at local 00:00
     let midnight = local_timezone()
         .to_ambiguous_timestamp(jiff::civil::date(2026, 12, 3).at(0, 0, 0, 0))
         .compatible()
@@ -1026,7 +804,6 @@ async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     assert_eq!(engine.run_schedules_at(midnight).await.unwrap(), 1);
     assert_eq!(engine.diagnostics().bandwidth_limit_bps, 512_000);
 
-    // Legacy INI migration test with redacted secrets report
     let sample_ini = r#"
 [misc]
 port = 9090
@@ -1050,7 +827,7 @@ pp = 3
 dir = movies_dir
 newzbin = alt.binaries.movies*
 "#;
-    let (migrated, mig_report) = import_legacy_ini(sample_ini, dir.path().join("mig")).unwrap();
+    let (migrated, mig_report) = import_legacy_ini(sample_ini, h.dir.path().join("mig")).unwrap();
     assert_eq!(migrated.port, 9090);
     assert_eq!(migrated.url_base, "/nzb");
     assert_eq!(migrated.servers.len(), 1);
@@ -1060,5 +837,5 @@ newzbin = alt.binaries.movies*
     assert!(!rep_json.contains("supersecretapikey"));
     assert!(!rep_json.contains("topsecretpw"));
 
-    srv_h.abort();
+    api.shutdown();
 }

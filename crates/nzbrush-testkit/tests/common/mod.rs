@@ -1,22 +1,26 @@
 #![allow(dead_code)]
 
+use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{Config, PostProcessLevel, Priority, ServerConfig};
 use nzbrush_core::error::Result;
-use nzbrush_core::nzb::{NzbDocument, NzbMeta};
+use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+use nzbrush_core::par2::{Par2RepairReport, Par2VerifyReport};
 use nzbrush_core::state::{HistoryRecord, JobRecord, JobSource, JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, NzbEngine};
 use nzbrush_engine::fault::FaultInjector;
 use nzbrush_engine::postproc::{
     run_post_processing, Par2RecoveryFetchReport, Par2VolumeFetcher, PostProcResult,
 };
-use nzbrush_testkit::fixtures::named_server_cfg;
+use nzbrush_testkit::fixtures::{named_server_cfg, sha256_hex};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::task::JoinHandle;
 
 type ConfigFn = Box<dyn FnOnce(&mut Config) + Send>;
 type ServerCfgFn = Box<dyn FnOnce(&mut ServerConfig) + Send>;
@@ -249,10 +253,183 @@ impl EngineTestHarness {
         await_engine_history(&self.engine, nzo_id, timeout).await
     }
 
+    pub async fn add_named_nzb(
+        &self,
+        filename: &str,
+        nzb_xml: &str,
+        name: impl Into<String>,
+        pp: PostProcessLevel,
+    ) -> String {
+        self.add_nzb_with_opts(
+            filename,
+            nzb_xml,
+            AddJobOptions {
+                name: Some(name.into()),
+                pp: Some(pp),
+                ..Default::default()
+            },
+        )
+        .await
+        .nzo_ids
+        .remove(0)
+    }
+
+    pub async fn run_named_nzb(
+        &self,
+        filename: &str,
+        nzb_xml: &str,
+        name: impl Into<String>,
+        pp: PostProcessLevel,
+    ) -> (String, JobRecord) {
+        self.run_nzb_with_opts(
+            filename,
+            nzb_xml,
+            AddJobOptions {
+                name: Some(name.into()),
+                pp: Some(pp),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn spawn_api(&self, api_key: impl Into<String>) -> ApiTestServer {
+        ApiTestServer::spawn(Arc::clone(&self.engine), api_key).await
+    }
+
+    pub async fn expire_timed_pause_and_run(&self) {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(self.engine.check_timed_pause_expiry());
+        self.run_until_idle().await;
+    }
+
+    pub fn assert_completed_file_sha(
+        &self,
+        nzo_id: &str,
+        rel_file: &str,
+        expected_sha: &str,
+    ) -> JobRecord {
+        let job = self.job(nzo_id);
+        assert_job_completed_file_sha(&job, rel_file, expected_sha);
+        job
+    }
+
     pub fn shutdown(&self) {
         for srv in &self.servers {
             srv.shutdown();
         }
+    }
+}
+
+pub fn assert_job_completed_file_sha(job: &JobRecord, rel_file: &str, expected_sha: &str) {
+    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    let final_dir = job.final_dir.as_ref().expect("final_dir must be set");
+    assert_eq!(
+        sha256_hex(&std::fs::read(final_dir.join(rel_file)).unwrap()),
+        expected_sha
+    );
+}
+
+pub fn make_nzb_file(
+    poster: &str,
+    filename: &str,
+    group: &str,
+    segments: Vec<NzbSegment>,
+) -> NzbFile {
+    NzbFile {
+        poster: poster.into(),
+        date: 1_700_000_000,
+        subject: format!(r#""{filename}" yEnc (1/{})"#, segments.len()),
+        filename: filename.into(),
+        groups: vec![group.into()],
+        segments,
+    }
+}
+
+pub fn nzb_doc_xml(title: impl Into<String>, files: Vec<NzbFile>) -> String {
+    NzbDocument {
+        meta: NzbMeta {
+            title: Some(title.into()),
+            ..Default::default()
+        },
+        files,
+        content_hash: String::new(),
+    }
+    .to_xml()
+}
+
+pub struct ApiTestServer {
+    pub addr: SocketAddr,
+    pub base_url: String,
+    pub client: reqwest::Client,
+    pub api_key: String,
+    pub handle: JoinHandle<()>,
+}
+
+impl ApiTestServer {
+    pub async fn spawn(engine: Arc<NzbEngine>, api_key: impl Into<String>) -> Self {
+        Self::spawn_at_path(engine, "/api", api_key).await
+    }
+
+    pub async fn spawn_at_path(
+        engine: Arc<NzbEngine>,
+        api_path: &str,
+        api_key: impl Into<String>,
+    ) -> Self {
+        let (addr, handle) = spawn_http_server(engine, "127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        Self {
+            addr,
+            base_url: format!("http://{addr}{api_path}"),
+            client,
+            api_key: api_key.into(),
+            handle,
+        }
+    }
+
+    pub fn api_url(&self, query: &str) -> String {
+        if self.api_key.is_empty() {
+            format!("{}?{query}", self.base_url)
+        } else {
+            format!("{}?{query}&apikey={}", self.base_url, self.api_key)
+        }
+    }
+
+    pub async fn get_json(&self, query: &str) -> serde_json::Value {
+        self.client
+            .get(self.api_url(query))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    pub async fn get_unauth(&self, query: &str) -> reqwest::Response {
+        self.client
+            .get(format!("{}?{query}", self.base_url))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn get_path(&self, path_and_query: &str) -> reqwest::Response {
+        self.client
+            .get(format!("http://{}{path_and_query}", self.addr))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for ApiTestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
     }
 }
 
@@ -376,6 +553,37 @@ impl PostProcEnv {
 
     pub async fn run_ok(&mut self) -> PostProcResult {
         self.run().await.unwrap()
+    }
+
+    pub async fn run_expect_completed(
+        &mut self,
+        expected_files: &[(&str, &[u8])],
+    ) -> (
+        PathBuf,
+        Vec<PathBuf>,
+        Vec<Par2VerifyReport>,
+        Vec<Par2RepairReport>,
+    ) {
+        match self.run_ok().await {
+            PostProcResult::Completed {
+                final_dir,
+                final_files,
+                par2_verify,
+                par2_repair,
+                ..
+            } => {
+                assert_eq!(final_files.len(), expected_files.len());
+                for (rel, expected_bytes) in expected_files {
+                    assert_eq!(
+                        std::fs::read(final_dir.join(rel)).unwrap(),
+                        *expected_bytes,
+                        "mismatch for published file '{rel}'"
+                    );
+                }
+                (final_dir, final_files, par2_verify, par2_repair)
+            }
+            other => panic!("expected Completed for '{}', got {other:?}", self.job.name),
+        }
     }
 
     pub async fn run_with_fetcher<F: Par2VolumeFetcher>(

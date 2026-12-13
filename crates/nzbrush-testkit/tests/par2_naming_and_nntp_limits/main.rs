@@ -3,8 +3,7 @@ mod common;
 mod auth_and_backup_limits;
 mod par2_alias_prefix_safety;
 
-use common::EngineTestHarness;
-use nzbrush_api::spawn_http_server;
+use common::{assert_job_completed_file_sha, EngineTestHarness};
 use nzbrush_core::config::{
     Config, NotificationChannel, NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority,
 };
@@ -23,10 +22,95 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// Verifies `.volSTART+COUNT.par2` and `.volSTART-END.par2` (plus uppercase/leading zeros)
-/// behave equivalently: when payload data is intact and optional recovery volumes are missing
-/// on the server (`430`), downloads complete cleanly with exact SHA-256 and never download
-/// unnecessary recovery volumes.
+const ERR_502_IP_LIMIT: &str = "502 max number of simultaneous IP addresses reached: 2";
+
+fn pause_audit_webhook_channel() -> NotificationChannel {
+    NotificationChannel {
+        name: "pause_audit_webhook".into(),
+        enabled: true,
+        kind: NotificationChannelKind::Webhook {
+            url: "http://127.0.0.1:1/unreachable".into(),
+            headers: std::collections::HashMap::new(),
+        },
+        events: vec![NotifyEvent::PauseResume],
+        categories: vec![],
+    }
+}
+
+fn seed_legacy_misclassified_par2(
+    engine: &NzbEngine,
+    nzo_id: &str,
+    payload: &[u8],
+    slice_size: usize,
+    vol_name: &str,
+    mark_failed: bool,
+) -> usize {
+    let job = engine.get_job(nzo_id).unwrap().unwrap();
+    std::fs::create_dir_all(&job.work_dir).unwrap();
+
+    let mut partial = vec![0u8; payload.len()];
+    partial[..slice_size].copy_from_slice(&payload[..slice_size]);
+    std::fs::write(job.work_dir.join("payload.bin"), &partial).unwrap();
+
+    let db_files = engine.get_job_files(nzo_id).unwrap();
+    let payload_fidx = db_files
+        .iter()
+        .find(|f| f.filename == "payload.bin")
+        .unwrap()
+        .file_index;
+    let vol_fidx = db_files
+        .iter()
+        .find(|f| f.filename == vol_name)
+        .unwrap()
+        .file_index;
+
+    engine
+        .mark_segments_verified_batch(
+            nzo_id,
+            payload_fidx,
+            &[(
+                1,
+                0,
+                slice_size as u64,
+                crc32fast::hash(&payload[..slice_size]),
+            )],
+            slice_size as u64,
+        )
+        .unwrap();
+    engine
+        .update_job_file_meta(
+            nzo_id,
+            payload_fidx,
+            Some(payload.len() as u64),
+            Some(crc32fast::hash(payload)),
+            false,
+        )
+        .unwrap();
+
+    let raw_conn = rusqlite::Connection::open(engine.state_db_path()).unwrap();
+    raw_conn
+        .execute(
+            "UPDATE job_files SET is_par2_recovery = 0 WHERE nzo_id = ?1 AND file_index = ?2",
+            rusqlite::params![nzo_id, vol_fidx as i64],
+        )
+        .unwrap();
+    if mark_failed {
+        raw_conn
+            .execute(
+                "UPDATE job_segments SET state = 'failed', attempts = 1 WHERE nzo_id = ?1 AND file_index = ?2",
+                rusqlite::params![nzo_id, vol_fidx as i64],
+            )
+            .unwrap();
+        raw_conn
+            .execute(
+                "UPDATE jobs SET status = 'Failed', fail_message = 'Download failed - Not on your server(s)' WHERE nzo_id = ?1",
+                rusqlite::params![nzo_id],
+            )
+            .unwrap();
+    }
+    payload_fidx
+}
+
 #[tokio::test]
 async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volumes_missing() {
     let tmp = TempDir::new().unwrap();
@@ -43,13 +127,11 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     let idx_bytes = std::fs::read(&par2_paths[0]).unwrap();
     let vol_bytes = std::fs::read(&par2_paths[1]).unwrap();
 
-    let cases = [
+    for (label, vol_name) in [
         ("plus", "proof.vol00+02.par2"),
         ("range", "proof.vol00-02.par2"),
         ("range_upper_zero", "proof.VOL0000-0002.PAR2"),
-    ];
-
-    for (label, vol_name) in cases {
+    ] {
         let files: Vec<(&str, &[u8])> = vec![
             ("payload.bin", &payload),
             ("proof.par2", &idx_bytes),
@@ -57,7 +139,6 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
         ];
         let (nzb_xml, mut articles) = build_nzb_simple(&format!("equiv-{label}"), &files, 16_384);
 
-        // Remove ONLY the optional recovery volume articles so the server returns 430 for them
         let vol_mids = file_segment_message_ids(&nzb_xml, vol_name);
         assert!(!vol_mids.is_empty());
         for mid in &vol_mids {
@@ -73,20 +154,15 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
             .build()
             .await;
 
-        let add = h
-            .add_nzb_with_opts(
+        let nzo_id = h
+            .add_named_nzb(
                 &format!("{label}.nzb"),
                 &nzb_xml,
-                AddJobOptions {
-                    name: Some(format!("equiv_{label}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                format!("equiv_{label}"),
+                PostProcessLevel::Delete,
             )
             .await;
-        let nzo_id = add.nzo_ids[0].clone();
 
-        // Confirm classification stored in SQLite
         let db_files = h.engine.get_job_files(&nzo_id).unwrap();
         let idx_rec = db_files
             .iter()
@@ -105,13 +181,11 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
             "case '{label}' ({vol_name}) must complete when payload is intact and optional vol is missing; fail={}",
             job.fail_message
         );
-        let final_dir = job.final_dir.unwrap();
         assert_eq!(
-            sha256_hex(&read_published_payload(&final_dir)),
+            sha256_hex(&read_published_payload(&job.final_dir.unwrap())),
             expected_sha
         );
 
-        // Optional recovery volume articles must never have been requested
         let requested: HashSet<String> = h.state.requested_ids.lock().iter().cloned().collect();
         for mid in &vol_mids {
             assert!(
@@ -124,9 +198,6 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     }
 }
 
-/// When payload slices ARE genuinely missing (`430`), half-open range volumes (`volSTART-END.par2`)
-/// must be scheduled accurately by their `end - start` slice count so only the minimal covering
-/// volume is fetched and PAR2 repair restores the exact original payload.
 #[tokio::test]
 async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repairs() {
     let tmp = TempDir::new().unwrap();
@@ -139,7 +210,6 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
     let payload_path = payload_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
 
-    // Generate 1-slice, 2-slice, and 4-slice recovery volumes and name them with right-exclusive ranges
     let par2_paths = create_par2_set(
         &[payload_path],
         &payload_dir,
@@ -156,13 +226,12 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
     let files: Vec<(&str, &[u8])> = vec![
         ("payload.bin", &payload),
         ("repairset.par2", &idx_bytes),
-        ("repairset.vol00-01.par2", &vol_1_bytes), // 1 slice
-        ("repairset.vol01-03.par2", &vol_2_bytes), // 2 slices (exact cover for 2 missing slices)
-        ("repairset.vol03-07.par2", &vol_4_bytes), // 4 slices (overshoot; should NOT be fetched)
+        ("repairset.vol00-01.par2", &vol_1_bytes),
+        ("repairset.vol01-03.par2", &vol_2_bytes),
+        ("repairset.vol03-07.par2", &vol_4_bytes),
     ];
     let (nzb_xml, mut articles) = build_nzb_simple("range-repair", &files, slice_size);
 
-    // Drop exactly 2 aligned segments of payload.bin (2 slices missing)
     let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
     articles.remove(&payload_mids[2]);
     articles.remove(&payload_mids[7]);
@@ -179,14 +248,11 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         .await;
 
     let (_, job) = h
-        .run_nzb_with_opts(
+        .run_named_nzb(
             "range-repair.nzb",
             &nzb_xml,
-            AddJobOptions {
-                name: Some("range_repair".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "range_repair",
+            PostProcessLevel::Delete,
         )
         .await;
 
@@ -196,9 +262,8 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         "repair using vol01-03.par2 must succeed; fail={}",
         job.fail_message
     );
-    let final_dir = job.final_dir.unwrap();
     assert_eq!(
-        sha256_hex(&read_published_payload(&final_dir)),
+        sha256_hex(&read_published_payload(&job.final_dir.unwrap())),
         expected_sha
     );
 
@@ -219,9 +284,6 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
     h.shutdown();
 }
 
-/// Verifies historical jobs whose `.volSTART-END.par2` rows were persisted as `is_par2_recovery=0`
-/// are reclassified on BOTH normal `retry_job` AND restart (`StateStore::open` / `NzbEngine::new`),
-/// while preserving all already-`verified` data segments without re-fetching them.
 #[tokio::test]
 async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_restart_preserving_verified_segments(
 ) {
@@ -253,7 +315,6 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
     ];
     let (nzb_xml, mut articles) = build_nzb_simple("legacy-reclassify", &files, slice_size);
 
-    // Optional recovery volume is absent on server (430)
     let vol_mids = file_segment_message_ids(&nzb_xml, "legacy.vol31-63.par2");
     for mid in &vol_mids {
         articles.remove(mid);
@@ -261,7 +322,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
     let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
     assert_eq!(payload_mids.len(), 4);
 
-    // --- Part A: Failed job normal Retry ---
+    // Part A: Failed job normal Retry
     {
         let h = EngineTestHarness::builder()
             .base_dir(tmp.path().join("legacy_retry"))
@@ -270,100 +331,41 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             .connections(2)
             .build()
             .await;
-        let engine = &h.engine;
-
-        let add = h
-            .add_nzb_with_opts(
+        let nzo_id = h
+            .add_named_nzb(
                 "legacy-retry.nzb",
                 &nzb_xml,
-                AddJobOptions {
-                    name: Some("legacy_retry_job".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "legacy_retry_job",
+                PostProcessLevel::Delete,
             )
             .await;
-        let nzo_id = add.nzo_ids[0].clone();
-        let job = h.job(&nzo_id);
-        std::fs::create_dir_all(&job.work_dir).unwrap();
+        let payload_fidx = seed_legacy_misclassified_par2(
+            &h.engine,
+            &nzo_id,
+            &payload,
+            slice_size,
+            "legacy.vol31-63.par2",
+            true,
+        );
 
-        // Simulate pre-fix state: segment 1 of payload.bin was already verified on disk,
-        // legacy.vol31-63.par2 was misclassified as is_par2_recovery=0 and failed, failing the job.
-        let mut partial = vec![0u8; payload.len()];
-        partial[..slice_size].copy_from_slice(&payload[..slice_size]);
-        std::fs::write(job.work_dir.join("payload.bin"), &partial).unwrap();
-
-        let seg1_crc = crc32fast::hash(&payload[..slice_size]);
-        let db_files = engine.get_job_files(&nzo_id).unwrap();
-        let payload_fidx = db_files
-            .iter()
-            .find(|f| f.filename == "payload.bin")
-            .unwrap()
-            .file_index;
-        let vol_fidx = db_files
-            .iter()
-            .find(|f| f.filename == "legacy.vol31-63.par2")
-            .unwrap()
-            .file_index;
-
-        engine
-            .mark_segments_verified_batch(
-                &nzo_id,
-                payload_fidx,
-                &[(1, 0, slice_size as u64, seg1_crc)],
-                slice_size as u64,
-            )
-            .unwrap();
-        engine
-            .update_job_file_meta(
-                &nzo_id,
-                payload_fidx,
-                Some(payload.len() as u64),
-                Some(crc32fast::hash(&payload)),
-                false,
-            )
-            .unwrap();
-
-        // Directly corrupt job_files.is_par2_recovery = 0 and fail job via rusqlite
-        {
-            let raw_conn = rusqlite::Connection::open(engine.state_db_path()).unwrap();
-            raw_conn
-                .execute(
-                    "UPDATE job_files SET is_par2_recovery = 0 WHERE nzo_id = ?1 AND file_index = ?2",
-                    rusqlite::params![nzo_id, vol_fidx as i64],
-                )
-                .unwrap();
-            raw_conn
-                .execute(
-                    "UPDATE job_segments SET state = 'failed', attempts = 1 WHERE nzo_id = ?1 AND file_index = ?2",
-                    rusqlite::params![nzo_id, vol_fidx as i64],
-                )
-                .unwrap();
-            raw_conn
-                .execute(
-                    "UPDATE jobs SET status = 'Failed', fail_message = 'Download failed - Not on your server(s)' WHERE nzo_id = ?1",
-                    rusqlite::params![nzo_id],
-                )
-                .unwrap();
-        }
-
-        // Normal Retry (no replacement NZB) must reclassify vol31-63, preserve verified seg 1, and complete!
-        let retried = engine.retry_job(&nzo_id, None, None).unwrap();
+        let retried = h.engine.retry_job(&nzo_id, None, None).unwrap();
         let nzo_id = retried
             .started()
             .expect("failed job is retryable")
             .to_owned();
 
-        let files_after_retry = engine.get_job_files(&nzo_id).unwrap();
-        let vol_after = files_after_retry
-            .iter()
+        let vol_after = h
+            .engine
+            .get_job_files(&nzo_id)
+            .unwrap()
+            .into_iter()
             .find(|f| f.filename == "legacy.vol31-63.par2")
             .unwrap();
         assert!(
             vol_after.is_par2_recovery,
             "normal Retry must reclassify legacy.vol31-63.par2 as is_par2_recovery=true"
         );
-        let payload_segs = engine.get_file_segments(&nzo_id, payload_fidx).unwrap();
+        let payload_segs = h.engine.get_file_segments(&nzo_id, payload_fidx).unwrap();
         assert_eq!(
             payload_segs[0].state,
             SegmentState::Verified,
@@ -387,11 +389,10 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
         for mid in &vol_mids {
             assert!(!requested.contains(mid));
         }
-
         h.shutdown();
     }
 
-    // --- Part B: Old Queued job restart read-back ---
+    // Part B: Old Queued job restart read-back
     {
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(articles);
@@ -406,7 +407,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
 
         let (nzo_id, payload_fidx) = {
             let eng1 = NzbEngine::new(make_cfg()).unwrap();
-            let add = eng1
+            let nzo_id = eng1
                 .add_nzb_bytes(
                     "legacy-restart.nzb",
                     nzb_xml.as_bytes(),
@@ -417,64 +418,25 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
                     },
                 )
                 .await
-                .unwrap();
-            let nzo_id = add.nzo_ids[0].clone();
-            let job = eng1.get_job(&nzo_id).unwrap().unwrap();
-            std::fs::create_dir_all(&job.work_dir).unwrap();
-
-            let mut partial = vec![0u8; payload.len()];
-            partial[..slice_size].copy_from_slice(&payload[..slice_size]);
-            std::fs::write(job.work_dir.join("payload.bin"), &partial).unwrap();
-
-            let db_files = eng1.get_job_files(&nzo_id).unwrap();
-            let payload_fidx = db_files
-                .iter()
-                .find(|f| f.filename == "payload.bin")
                 .unwrap()
-                .file_index;
-            let vol_fidx = db_files
-                .iter()
-                .find(|f| f.filename == "legacy.vol31-63.par2")
-                .unwrap()
-                .file_index;
-
-            eng1.mark_segments_verified_batch(
+                .nzo_ids
+                .remove(0);
+            let payload_fidx = seed_legacy_misclassified_par2(
+                &eng1,
                 &nzo_id,
-                payload_fidx,
-                &[(
-                    1,
-                    0,
-                    slice_size as u64,
-                    crc32fast::hash(&payload[..slice_size]),
-                )],
-                slice_size as u64,
-            )
-            .unwrap();
-            eng1.update_job_file_meta(
-                &nzo_id,
-                payload_fidx,
-                Some(payload.len() as u64),
-                Some(crc32fast::hash(&payload)),
+                &payload,
+                slice_size,
+                "legacy.vol31-63.par2",
                 false,
-            )
-            .unwrap();
-
-            let raw_conn = rusqlite::Connection::open(eng1.state_db_path()).unwrap();
-            raw_conn
-                .execute(
-                    "UPDATE job_files SET is_par2_recovery = 0 WHERE nzo_id = ?1 AND file_index = ?2",
-                    rusqlite::params![nzo_id, vol_fidx as i64],
-                )
-                .unwrap();
-
+            );
             (nzo_id, payload_fidx)
         };
 
-        // Restart: opening a fresh NzbEngine/StateStore reconciles persisted is_par2_recovery flags
         let eng2 = NzbEngine::new(make_cfg()).unwrap();
-        let files_reopened = eng2.get_job_files(&nzo_id).unwrap();
-        let vol_reopened = files_reopened
-            .iter()
+        let vol_reopened = eng2
+            .get_job_files(&nzo_id)
+            .unwrap()
+            .into_iter()
             .find(|f| f.filename == "legacy.vol31-63.par2")
             .unwrap();
         assert!(
@@ -501,28 +463,19 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
     }
 }
 
-/// End-to-end verification of NNTP `502 max number of simultaneous IP addresses reached: 2`:
-/// A) Transient 502 recovers on the exact same Message-ID after backoff and completes cleanly.
-/// B) Persistent 502 across all sources keeps segments Pending (never Failed/Missing), does NOT
-///    fail into history as "Not on your server(s)", enters recoverable timed pause surfacing the
-///    provider's verbatim error via API/Web UI, and completes once the limit clears.
-/// C) Ordinary credential failure (`502 Authentication failed`) is kept distinct from IP limits
-///    and does not mislabel untried segments as missing.
-/// D) Genuine `430` missing article continues through the normal missing-block failure path.
 #[tokio::test]
 async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_true_430() {
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
-    let ip_limit_line = "502 max number of simultaneous IP addresses reached: 2";
 
-    // --- Part A: Same Message-ID hits 502 simultaneous IP limit twice, then recovers ---
+    // Part A: Same Message-ID hits 502 simultaneous IP limit twice, then recovers
     {
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
         {
             let mut q = nntp_state.auth_error_queue.lock();
-            q.push_back(ip_limit_line.to_string());
-            q.push_back(ip_limit_line.to_string());
+            q.push_back(ERR_502_IP_LIMIT.to_string());
+            q.push_back(ERR_502_IP_LIMIT.to_string());
         }
         let h = EngineTestHarness::builder()
             .base_dir(tmp.path().join("limit_recover"))
@@ -540,32 +493,25 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             .set_connection_limit_backoff_base(Duration::from_millis(15));
 
         let (_, job) = h
-            .run_nzb_with_opts(
+            .run_named_nzb(
                 "recover502.nzb",
                 &fix.nzb_xml,
-                AddJobOptions {
-                    name: Some("recover_after_502".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "recover_after_502",
+                PostProcessLevel::Delete,
             )
             .await;
 
-        assert_eq!(job.status, JobStatus::Completed);
         assert!(job.fail_message.is_empty());
-        assert_eq!(
-            sha256_hex(&std::fs::read(job.final_dir.unwrap().join("payload.bin")).unwrap()),
-            THREE_PART_SHA256
-        );
+        assert_job_completed_file_sha(&job, "payload.bin", THREE_PART_SHA256);
         assert_eq!(nntp_state.bodies_completed.load(Ordering::SeqCst), 3);
         h.shutdown();
     }
 
-    // --- Part B: Persistent 502 simultaneous IP limit pauses recoverably with verbatim provider text ---
+    // Part B: Persistent 502 simultaneous IP limit pauses recoverably with verbatim provider text
     {
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
-        *nntp_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
+        *nntp_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
         let h = EngineTestHarness::builder()
             .base_dir(tmp.path().join("limit_persistent"))
             .with_state(nntp_state.clone())
@@ -584,28 +530,21 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         let engine = &h.engine;
         engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let add = h
-            .add_nzb_with_opts(
+        let nzo_id = h
+            .add_named_nzb(
                 "persistent502.nzb",
                 &fix.nzb_xml,
-                AddJobOptions {
-                    name: Some("persistent_502_job".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "persistent_502_job",
+                PostProcessLevel::Delete,
             )
             .await;
-        let nzo_id = add.nzo_ids[0].clone();
 
-        // Execute one download scheduling pass
-        let handled = engine.download_next_job().await.unwrap();
-        assert!(handled);
+        assert!(engine.download_next_job().await.unwrap());
 
-        // Job must stay Queued (NOT Failed into history!) and all 3 segments must stay Pending
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let job = h.job(&nzo_id);
         assert_eq!(job.status, JobStatus::Queued);
         assert!(
-            job.fail_message.contains(ip_limit_line),
+            job.fail_message.contains(ERR_502_IP_LIMIT),
             "job recoverable status must include verbatim provider 502 message, got: {}",
             job.fail_message
         );
@@ -624,7 +563,6 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             );
         }
 
-        // Global queue is in a timed recoverable pause (no busy-loop reconnect)
         let diag = engine.diagnostics();
         assert!(diag.global_paused);
         assert!(diag.pause_remaining_secs >= 1);
@@ -632,9 +570,8 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             .last_pause_reason
             .as_deref()
             .unwrap_or("")
-            .contains(ip_limit_line));
+            .contains(ERR_502_IP_LIMIT));
 
-        // Calling download_next_job again immediately must NOT reconnect while paused/backing off
         let sessions_before = nntp_state.sessions_opened.load(Ordering::SeqCst);
         assert!(!engine.download_next_job().await.unwrap());
         assert_eq!(
@@ -643,68 +580,43 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             "must not busy-loop reconnect during recoverable backoff"
         );
 
-        // Verify Web UI / API endpoints surface the recoverable pause reason, slot status & servererror
-        let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-            .await
-            .unwrap();
-        let client = reqwest::Client::new();
-        let q_json: serde_json::Value = client
-            .get(format!("http://{addr}/api?mode=queue&apikey=testkey"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let api = h.spawn_api("testkey").await;
+        let q_json = api.get_json("mode=queue").await;
         assert_eq!(q_json["queue"]["paused"], serde_json::json!(true));
         assert!(q_json["queue"]["pause_reason"]
             .as_str()
             .unwrap_or("")
-            .contains(ip_limit_line));
+            .contains(ERR_502_IP_LIMIT));
         assert!(q_json["queue"]["slots"][0]["fail_message"]
             .as_str()
             .unwrap_or("")
-            .contains(ip_limit_line));
+            .contains(ERR_502_IP_LIMIT));
 
-        let st_json: serde_json::Value = client
-            .get(format!("http://{addr}/api?mode=fullstatus&apikey=testkey"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let st_json = api.get_json("mode=fullstatus").await;
         assert!(st_json["status"]["servers"][0]["servererror"]
             .as_str()
             .unwrap_or("")
-            .contains(ip_limit_line));
+            .contains(ERR_502_IP_LIMIT));
 
-        // Verify server connection test categorizes 502 simultaneous IP limit separately from auth_failed
         let test_res = engine
             .test_server_connection(&engine.config_snapshot().servers[0])
             .await;
         assert!(!test_res.ok);
         assert_eq!(test_res.category, "connection_limit");
-        assert!(test_res.message.contains(ip_limit_line));
+        assert!(test_res.message.contains(ERR_502_IP_LIMIT));
 
-        // Now clear the 502 limit on the server, resume global queue, and confirm clean completion!
         *nntp_state.auth_error_always.lock() = None;
         engine.resume_global().await;
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
-        assert_eq!(done.status, JobStatus::Completed);
+        let done = h.assert_completed_file_sha(&nzo_id, "payload.bin", THREE_PART_SHA256);
         assert!(done.fail_message.is_empty());
-        assert_eq!(
-            sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
-            THREE_PART_SHA256
-        );
 
-        srv_handle.abort();
+        api.shutdown();
         h.shutdown();
     }
 
-    // --- Part C: Ordinary credential error (502 Authentication failed) is distinct from IP limit ---
+    // Part C: Ordinary credential error (502 Authentication failed) is distinct from IP limit
     {
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
@@ -727,18 +639,14 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         assert!(!test_res.ok);
         assert_eq!(test_res.category, "auth_failed");
 
-        let add = h
-            .add_nzb_with_opts(
+        let nzo_id = h
+            .add_named_nzb(
                 "authfail.nzb",
                 &fix.nzb_xml,
-                AddJobOptions {
-                    name: Some("auth_fail_job".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "auth_fail_job",
+                PostProcessLevel::Delete,
             )
             .await;
-        let nzo_id = add.nzo_ids[0].clone();
 
         engine.download_next_job().await.unwrap();
 
@@ -756,7 +664,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         h.shutdown();
     }
 
-    // --- Part D: True 430 missing article contrast ---
+    // Part D: True 430 missing article contrast
     {
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
@@ -771,14 +679,11 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             .await;
 
         let (nzo_id, job) = h
-            .run_nzb_with_opts(
+            .run_named_nzb(
                 "true430.nzb",
                 &fix.nzb_xml,
-                AddJobOptions {
-                    name: Some("true_430_job".into()),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                "true_430_job",
+                PostProcessLevel::Delete,
             )
             .await;
 
@@ -794,9 +699,6 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
     }
 }
 
-/// Verifies a Force-priority job hitting authentication failure pauses cleanly without
-/// busy-looping reconnects or spamming notifications/warnings, and resumes once credentials
-/// are updated live via `upsert_server`.
 #[tokio::test]
 async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
     let tmp = TempDir::new().unwrap();
@@ -815,23 +717,12 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
             srv.username = "alice".into();
             srv.password = "wrong".into();
         })
-        .configure(|cfg| {
-            cfg.notifications = vec![NotificationChannel {
-                name: "pause_audit_webhook".into(),
-                enabled: true,
-                kind: NotificationChannelKind::Webhook {
-                    url: "http://127.0.0.1:1/unreachable".into(),
-                    headers: std::collections::HashMap::new(),
-                },
-                events: vec![NotifyEvent::PauseResume],
-                categories: vec![],
-            }];
-        })
+        .configure(|cfg| cfg.notifications = vec![pause_audit_webhook_channel()])
         .build()
         .await;
     let engine = &h.engine;
 
-    let add = h
+    let nzo_id = h
         .add_nzb_with_opts(
             "force-auth.nzb",
             &fix.nzb_xml,
@@ -842,8 +733,9 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
                 ..Default::default()
             },
         )
-        .await;
-    let nzo_id = add.nzo_ids[0].clone();
+        .await
+        .nzo_ids
+        .remove(0);
 
     let mut loop_iterations = 0usize;
     for _ in 0..20 {
@@ -869,29 +761,18 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
     assert_eq!(engine.list_warnings().unwrap().len(), 1);
     assert_eq!(engine.notification_records().len(), 1);
 
-    // Fix credentials via live `upsert_server`: Force job should immediately become runnable
-    // and complete with exact payload SHA-256 and cleared transient warnings.
     *nntp_state.auth_error_always.lock() = None;
     let mut srv = engine.config_snapshot().servers[0].clone();
     srv.password = "correct".into();
     engine.upsert_server(srv);
     h.run_until_idle().await;
 
-    let done = h.job(&nzo_id);
-    assert_eq!(done.status, JobStatus::Completed);
+    let done = h.assert_completed_file_sha(&nzo_id, "payload.bin", THREE_PART_SHA256);
     assert!(done.fail_message.is_empty());
     assert!(done.warnings.is_empty());
-    assert_eq!(
-        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
-        THREE_PART_SHA256
-    );
     h.shutdown();
 }
 
-/// Verifies that when a healthy primary returns `430` (missing article) and a lower-priority
-/// backup (whether `optional=true` or `optional=false`) returns `502 Authentication failed`,
-/// the backup is disabled with a warning while the queue is NOT paused and the missing article
-/// proceeds through the normal missing-block path.
 #[tokio::test]
 async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_pause_queue() {
     let tmp = TempDir::new().unwrap();
@@ -926,14 +807,11 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
             .build()
             .await;
         let (nzo_id, job) = h
-            .run_nzb_with_opts(
+            .run_named_nzb(
                 "missing-with-bad-backup.nzb",
                 &fix.nzb_xml,
-                AddJobOptions {
-                    name: Some(format!("missing_backup_opt_{backup_optional}")),
-                    pp: Some(PostProcessLevel::Delete),
-                    ..Default::default()
-                },
+                format!("missing_backup_opt_{backup_optional}"),
+                PostProcessLevel::Delete,
             )
             .await;
 
@@ -958,9 +836,6 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
     }
 }
 
-/// Verifies that when a non-optional primary provider fails authentication (`502 Authentication failed`)
-/// and a backup returns `430`, the job is NOT misreported as `"Download failed - Not on your server(s)"`;
-/// instead the queue pauses with the primary's verbatim credential error and segments remain `Pending`.
 #[tokio::test]
 async fn test_primary_auth_failure_with_backup_430_surfaces_auth_error_not_missing() {
     check_primary_auth_backup_miss(false).await;
@@ -979,12 +854,10 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
     primary_state.insert_articles(fix.articles.clone());
     *primary_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
 
-    // Backup only has parts 1 and 3, missing part 2 (430)
     let backup_state = Arc::new(MockNntpState::default());
     backup_state.insert_articles(fix.articles.clone());
     backup_state.articles.lock().remove("part2@nzbrush.invalid");
     if pre_check {
-        // STAT samples the first segment of each file.
         backup_state.articles.lock().remove("part1@nzbrush.invalid");
     }
 
@@ -1005,18 +878,14 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
         .build()
         .await;
     let engine = &h.engine;
-    let add = h
-        .add_nzb_with_opts(
+    let nzo_id = h
+        .add_named_nzb(
             "primary-auth-backup-430.nzb",
             &fix.nzb_xml,
-            AddJobOptions {
-                name: Some("primary_auth_backup_430_job".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "primary_auth_backup_430_job",
+            PostProcessLevel::Delete,
         )
         .await;
-    let nzo_id = add.nzo_ids[0].clone();
 
     engine.download_next_job().await.unwrap();
 
@@ -1040,7 +909,6 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
         "missing segment on backup must remain Pending while primary failed auth"
     );
 
-    // Fix primary auth and resume -> completes cleanly!
     *primary_state.auth_error_always.lock() = None;
     let mut srv_primary = engine.config_snapshot().servers[0].clone();
     srv_primary.password = "fixed".into();
@@ -1048,27 +916,18 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
     engine.resume_global().await;
     h.run_until_idle().await;
 
-    let done = h.job(&nzo_id);
-    assert_eq!(done.status, JobStatus::Completed);
-    assert_eq!(
-        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
-        THREE_PART_SHA256
-    );
+    h.assert_completed_file_sha(&nzo_id, "payload.bin", THREE_PART_SHA256);
     h.shutdown();
 }
 
-/// Verifies that a `Required` server hitting a transient `502` simultaneous IP limit enters a
-/// recoverable timed pause (without falling over to lower-priority fill servers) and completes
-/// cleanly once the limit clears.
 #[tokio::test]
 async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
-    let ip_limit_line = "502 max number of simultaneous IP addresses reached: 2";
 
     let req_state = Arc::new(MockNntpState::default());
     req_state.insert_articles(fix.articles.clone());
-    *req_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
+    *req_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
 
     let fill_state = Arc::new(MockNntpState::default());
     fill_state.insert_articles(fix.articles.clone());
@@ -1092,18 +951,14 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    let add = h
-        .add_nzb_with_opts(
+    let nzo_id = h
+        .add_named_nzb(
             "required-limit.nzb",
             &fix.nzb_xml,
-            AddJobOptions {
-                name: Some("required_limit_job".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "required_limit_job",
+            PostProcessLevel::Delete,
         )
         .await;
-    let nzo_id = add.nzo_ids[0].clone();
 
     engine.download_next_job().await.unwrap();
 
@@ -1120,36 +975,24 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     );
     let job = h.job(&nzo_id);
     assert_eq!(job.status, JobStatus::Queued);
-    assert!(job.fail_message.contains(ip_limit_line));
+    assert!(job.fail_message.contains(ERR_502_IP_LIMIT));
 
-    // Clear limit, wait for timed pause expiry, and confirm automatic recovery
     *req_state.auth_error_always.lock() = None;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(engine.check_timed_pause_expiry());
-    h.run_until_idle().await;
+    h.expire_timed_pause_and_run().await;
 
-    let done = h.job(&nzo_id);
-    assert_eq!(done.status, JobStatus::Completed);
+    h.assert_completed_file_sha(&nzo_id, "payload.bin", THREE_PART_SHA256);
     assert_eq!(fill_state.sessions_opened.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
-        THREE_PART_SHA256
-    );
     h.shutdown();
 }
 
-/// Verifies that persistent 502 simultaneous IP limits escalate timed pause intervals across
-/// auto-retry rounds, deduplicate warnings/notifications for the same provider+reason, and
-/// transition to manual-resume pause once auto-retry rounds are exhausted.
 #[tokio::test]
 async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_auto_retries() {
     let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
-    let ip_limit_line = "502 max number of simultaneous IP addresses reached: 2";
 
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(fix.articles.clone());
-    *nntp_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
+    *nntp_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
 
     let h = EngineTestHarness::builder()
         .base_dir(tmp.path().join("persistent_502_escalate"))
@@ -1161,16 +1004,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
             srv.password = "secret".into();
         })
         .configure(|cfg| {
-            cfg.notifications = vec![NotificationChannel {
-                name: "pause_audit_webhook".into(),
-                enabled: true,
-                kind: NotificationChannelKind::Webhook {
-                    url: "http://127.0.0.1:1/unreachable".into(),
-                    headers: std::collections::HashMap::new(),
-                },
-                events: vec![NotifyEvent::PauseResume],
-                categories: vec![],
-            }];
+            cfg.notifications = vec![pause_audit_webhook_channel()];
             cfg.max_art_tries = 1;
         })
         .build()
@@ -1178,24 +1012,19 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(10));
 
-    let add = h
-        .add_nzb_with_opts(
+    let nzo_id = h
+        .add_named_nzb(
             "escalate.nzb",
             &fix.nzb_xml,
-            AddJobOptions {
-                name: Some("escalate_job".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "escalate_job",
+            PostProcessLevel::Delete,
         )
         .await;
-    let nzo_id = add.nzo_ids[0].clone();
 
     let mut observed_pauses = Vec::new();
     let mut hit_manual_resume = false;
     for _ in 0..10 {
-        let ran = engine.download_next_job().await.unwrap();
-        assert!(ran);
+        assert!(engine.download_next_job().await.unwrap());
         let diag = engine.diagnostics();
         assert!(diag.global_paused);
         if diag.pause_remaining_secs == 0 {
@@ -1203,19 +1032,16 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
             break;
         }
         observed_pauses.push(diag.pause_remaining_secs);
-        // Simulate timed pause expiry without sleeping for minutes by expiring the pause timer
-        // through the same auto-retry path (`clear_provider_backoffs_for_auto_retry` via `pause_global_for(1)` -> expiry).
-        // Wait: test real escalation directly by waiting for the first short timer, and for later rounds
-        // calling `pause_global_for(0)` would reset rounds, so instead force-expire via 1s wait on round 1
-        // and verify strict growth on rounds 1 -> 2 -> 3!
-        if observed_pauses.len() == 1 {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            assert!(engine.check_timed_pause_expiry());
-        } else if observed_pauses.len() == 2 {
-            tokio::time::sleep(Duration::from_millis(2100)).await;
-            assert!(engine.check_timed_pause_expiry());
-        } else {
-            break;
+        match observed_pauses.len() {
+            1 => {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                assert!(engine.check_timed_pause_expiry());
+            }
+            2 => {
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+                assert!(engine.check_timed_pause_expiry());
+            }
+            _ => break,
         }
     }
 
@@ -1239,10 +1065,8 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
         1,
         "repeated identical 502 pauses must deduplicate pause notifications"
     );
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
-    assert_eq!(job.warnings.len(), 1);
+    assert_eq!(h.job(&nzo_id).warnings.len(), 1);
 
-    // Exhaust remaining auto-retry rounds via direct backoff helper to confirm manual-resume cap
     for _ in 0..8 {
         let _ = engine.next_escalated_pause_for_server_name("escalate_srv");
     }
@@ -1254,10 +1078,6 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     h.shutdown();
 }
 
-/// Verifies on-demand PAR2 recovery volume fetching during post-processing when the primary
-/// server is in temporary 502 backoff and the backup server lacks the recovery volume (`430`):
-/// the job MUST pause recoverably in `Verifying` instead of failing PAR2 repair as unrepairable,
-/// and then fetch, repair, and complete cleanly once the primary recovers.
 #[tokio::test]
 async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup_430() {
     let tmp = TempDir::new().unwrap();
@@ -1292,13 +1112,10 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     assert_eq!(payload_mids.len(), 6);
     assert!(!vol_mids.is_empty());
 
-    // Primary has everything EXCEPT payload segment 2 (so PAR2 repair is genuinely needed),
-    // and primary IS the only server that holds the recovery volume!
     let primary_state = Arc::new(MockNntpState::default());
     primary_state.insert_articles(all_articles.clone());
     primary_state.articles.lock().remove(&payload_mids[2]);
 
-    // Backup has the base par2 and payload (except seg 2), but does NOT have the recovery volume (430).
     let backup_state = Arc::new(MockNntpState::default());
     backup_state.insert_articles(all_articles);
     backup_state.articles.lock().remove(&payload_mids[2]);
@@ -1325,35 +1142,24 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    let add = h
-        .add_nzb_with_opts(
+    let nzo_id = h
+        .add_named_nzb(
             "par2-backoff.nzb",
             &nzb_xml,
-            AddJobOptions {
-                name: Some("par2_backoff_job".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
+            "par2_backoff_job",
+            PostProcessLevel::Delete,
         )
         .await;
-    let nzo_id = add.nzo_ids[0].clone();
 
-    // Download phase succeeds (with 1 missing data segment; recovery volume held back for PP).
     assert!(engine.download_next_job().await.unwrap());
-    let mid_job = h.job(&nzo_id);
-    assert_eq!(mid_job.status, JobStatus::Verifying);
+    assert_eq!(h.job(&nzo_id).status, JobStatus::Verifying);
 
-    // Disconnect idle connections and put primary under 502 simultaneous IP limit right before PP!
     engine.disconnect_idle_connections().await;
-    *primary_state.auth_error_always.lock() =
-        Some("502 max number of simultaneous IP addresses reached: 2".to_string());
+    *primary_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
 
-    // Post-processing attempts on-demand PAR2 recovery fetch; primary hits 502 and backup returns 430.
-    // Job must NOT fail as unrepairable — it must pause recoverably in Verifying!
     assert!(engine.postproc_next_job().await.unwrap());
-    let paused_job = h.job(&nzo_id);
     assert_eq!(
-        paused_job.status,
+        h.job(&nzo_id).status,
         JobStatus::Verifying,
         "PAR2 recovery fetch blocked by primary 502 + backup 430 must stay Verifying, not Failed"
     );
@@ -1363,11 +1169,8 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
         "paused PAR2 job must not busy-loop while provider backoff is active"
     );
 
-    // Primary recovers and timed pause expires -> postproc fetches recovery volume, repairs, and completes!
     *primary_state.auth_error_always.lock() = None;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(engine.check_timed_pause_expiry());
-    h.run_until_idle().await;
+    h.expire_timed_pause_and_run().await;
 
     let done = h.job(&nzo_id);
     assert_eq!(done.status, JobStatus::Completed);
@@ -1376,12 +1179,9 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
         sha256_hex(&read_published_payload(&done.final_dir.unwrap())),
         expected_sha
     );
-
     h.shutdown();
 }
 
-/// Verifies that an automatic temporary provider limit pause never overwrites or shortens an
-/// existing manual indefinite global pause into an auto-expiring timer.
 #[tokio::test]
 async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() {
     let tmp = TempDir::new().unwrap();
@@ -1389,8 +1189,7 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
 
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(fix.articles.clone());
-    *nntp_state.auth_error_always.lock() =
-        Some("502 max number of simultaneous IP addresses reached: 2".to_string());
+    *nntp_state.auth_error_always.lock() = Some(ERR_502_IP_LIMIT.to_string());
 
     let h = EngineTestHarness::builder()
         .base_dir(tmp.path().join("manual_pause_preserve"))
@@ -1407,7 +1206,6 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
     let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    // User manually pauses indefinitely while a Force job still executes and hits a temporary 502 limit.
     engine.pause_global(Some("Manual user pause".into())).await;
     h.add_nzb_with_opts(
         "force-during-manual-pause.nzb",
@@ -1469,8 +1267,8 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
             },
         )
         .await
-        .nzo_ids[0]
-        .clone();
+        .nzo_ids
+        .remove(0);
     let worker = engine.clone();
     let download = tokio::spawn(async move { worker.download_next_job().await.unwrap() });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1522,8 +1320,8 @@ async fn resume_and_retry_clear_only_the_paused_priority() {
             )
             .await
             .unwrap()
-            .nzo_ids[0]
-            .clone();
+            .nzo_ids
+            .remove(0);
         if initial != Priority::Paused {
             assert!(engine.pause_job(&id).unwrap());
         }
@@ -1580,13 +1378,8 @@ async fn pre_check_does_not_reject_a_retry_when_the_first_segment_is_local() {
     h.engine.update_config(|cfg| cfg.pre_check = true);
     let retry = h.engine.retry_job_async(&id, None, None).await.unwrap();
     h.run_until_idle().await;
-    let job = h.job(retry.started().unwrap());
-    assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
+    h.assert_completed_file_sha(retry.started().unwrap(), "payload.bin", THREE_PART_SHA256);
     assert_eq!(*fill.requested_ids.lock(), ["part2@nzbrush.invalid"]);
-    assert_eq!(
-        sha256_hex(&std::fs::read(job.final_dir.unwrap().join("payload.bin")).unwrap()),
-        THREE_PART_SHA256
-    );
     h.shutdown();
     replacement.shutdown();
 }
