@@ -1,18 +1,21 @@
+mod common;
+
+use common::EngineTestHarness;
 use jiff::Timestamp;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,
-    PostProcessLevel, RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig, SmtpTlsMode,
-    TlsVerifyLevel,
+    PostProcessLevel, RssFeedConfig, ScheduleAction, ScheduleItem, SmtpTlsMode, TlsVerifyLevel,
 };
 use nzbrush_core::migrate::{import_legacy_history_json, import_legacy_ini};
-use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::rar::{create_rar4_volumes_real, create_rar5_volumes};
 use nzbrush_core::schedule::local_timezone;
 use nzbrush_core::state::{JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_nntp::client::NntpConnection;
-use nzbrush_testkit::fixtures::{build_nzb_for_files, sha256_hex};
+use nzbrush_testkit::fixtures::{
+    build_nzb_from_paths, build_nzb_simple, deterministic_bytes, named_server_cfg, sha256_hex,
+};
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{generate_test_tls_certs, MockNntpServer, MockNntpState};
 use nzbrush_testkit::mock_smtp::{MockSmtpServer, MockSmtpState};
@@ -20,32 +23,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-
-fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut x = seed.wrapping_mul(31).wrapping_add(7);
-    for i in 0..len {
-        x = x
-            .wrapping_mul(73)
-            .wrapping_add((i as u8).wrapping_mul(17))
-            .wrapping_add(3);
-        out.push(x);
-    }
-    out
-}
-
-fn local_server_cfg(name: &str, port: u16, conns: usize) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: conns,
-        priority: 0,
-        enabled: true,
-        ..Default::default()
-    }
-}
 
 /// Pure-Rust compressed + AES-256-CBC/PBKDF2 RAR5, compressed + AES-128-CBC/SHA-1 RAR4,
 /// wrong-password pause -> right-password resume, and RAR5 Direct Unpack!
@@ -55,14 +32,13 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
     let stage = tmp.path().join("stage");
     std::fs::create_dir_all(&stage).unwrap();
 
-    // Repetitive + varied payload so LZ77/Huffman achieves real compression
     let mut payload_a = Vec::new();
     for i in 0..400u32 {
         payload_a.extend_from_slice(
             format!("RAR5-LZ77-HUFFMAN-CRYPTO-RECORD-{i:04}-PATTERN-DATA\n").as_bytes(),
         );
     }
-    let payload_b = deterministic_bytes(77, 8192);
+    let payload_b = deterministic_bytes(8192, 77);
     let expected_a_sha = sha256_hex(&payload_a);
     let expected_b_sha = sha256_hex(&payload_b);
 
@@ -75,43 +51,23 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         Some("CorrectRar5Pass!"),
     )
     .unwrap();
-    let enc_inputs: Vec<(String, Vec<u8>)> = rar5_enc_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            )
+    let (enc_xml, enc_articles) = build_nzb_from_paths("rar5_enc_job", &rar5_enc_vols, 8192);
+
+    let h_enc = EngineTestHarness::builder()
+        .articles(enc_articles)
+        .server_name("srv1")
+        .configure(|cfg| {
+            cfg.direct_unpack = false;
+            cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
         })
-        .collect();
-    let enc_refs: Vec<(&str, &[u8])> = enc_inputs
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (enc_xml, enc_articles) = build_nzb_for_files(
-        "rar5_enc_job",
-        &enc_refs,
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(enc_articles);
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("data_enc"));
-    cfg.servers = vec![local_server_cfg("srv1", nntp.addr.port(), 2)];
-    cfg.direct_unpack = false;
-    cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-    let engine = NzbEngine::new(cfg.clone()).unwrap();
+        .build()
+        .await;
 
     // Submit with WRONG password first -> must pause without silent corruption
-    let out = engine
-        .add_nzb_bytes(
+    let (nzo_id, paused_job) = h_enc
+        .run_nzb_with_opts(
             "rar5_enc.nzb",
-            enc_xml.as_bytes(),
+            &enc_xml,
             AddJobOptions {
                 name: Some("rar5_enc_release".into()),
                 password: Some("WrongPass".into()),
@@ -119,20 +75,17 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let nzo_id = out.nzo_ids[0].clone();
-    engine.run_until_idle().await.unwrap();
-    let paused_job = engine.get_job(&nzo_id).unwrap().unwrap();
+        .await;
     assert_eq!(paused_job.status, JobStatus::Paused);
 
     // Update password to the real one & resume -> must unpack exact SHA-256 payloads!
-    engine
+    h_enc
+        .engine
         .change_job_options(&nzo_id, None, None, None, Some("CorrectRar5Pass!".into()))
         .unwrap();
-    engine.resume_job(&nzo_id).unwrap();
-    engine.run_until_idle().await.unwrap();
-    let done_job = engine.get_job(&nzo_id).unwrap().unwrap();
+    h_enc.engine.resume_job(&nzo_id).unwrap();
+    h_enc.run_until_idle().await;
+    let done_job = h_enc.job(&nzo_id);
     assert_eq!(done_job.status, JobStatus::Completed);
     let final_dir = done_job.final_dir.unwrap();
     assert_eq!(
@@ -153,48 +106,25 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         None,
     )
     .unwrap();
-    let du_inputs: Vec<(String, Vec<u8>)> = rar5_du_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            )
-        })
-        .collect();
-    let du_refs: Vec<(&str, &[u8])> = du_inputs
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (du_xml, du_articles) = build_nzb_for_files(
-        "rar5_du_job",
-        &du_refs,
-        65536,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    nntp_state.insert_articles(du_articles);
+    let (du_xml, du_articles) = build_nzb_from_paths("rar5_du_job", &rar5_du_vols, 65536);
 
-    let mut cfg_du = Config::with_base_dir(tmp.path().join("data_du"));
-    cfg_du.servers = vec![local_server_cfg("srv1", nntp.addr.port(), 2)];
-    cfg_du.direct_unpack = true;
-    let eng_du = NzbEngine::new(cfg_du).unwrap();
-    let du_out = eng_du
-        .add_nzb_bytes(
+    let h_du = EngineTestHarness::builder()
+        .articles(du_articles)
+        .server_name("srv1")
+        .configure(|cfg| cfg.direct_unpack = true)
+        .build()
+        .await;
+    let (_, du_done) = h_du
+        .run_nzb_with_opts(
             "rar5_du.nzb",
-            du_xml.as_bytes(),
+            &du_xml,
             AddJobOptions {
                 name: Some("rar5_du_release".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let du_id = du_out.nzo_ids[0].clone();
-    eng_du.run_until_idle().await.unwrap();
-    let du_done = eng_du.get_job(&du_id).unwrap().unwrap();
+        .await;
     assert_eq!(du_done.status, JobStatus::Completed);
     assert!(
         du_done.stage_log.iter().any(|s| {
@@ -225,33 +155,13 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
         Some("Rar4Secret#99"),
     )
     .unwrap();
-    let r4_inputs: Vec<(String, Vec<u8>)> = rar4_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            )
-        })
-        .collect();
-    let r4_refs: Vec<(&str, &[u8])> = r4_inputs
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (r4_xml, r4_articles) = build_nzb_for_files(
-        "rar4_enc_job",
-        &r4_refs,
-        16384,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    nntp_state.insert_articles(r4_articles);
+    let (r4_xml, r4_articles) = build_nzb_from_paths("rar4_enc_job", &rar4_vols, 16384);
+    h_du.state.insert_articles(r4_articles);
 
-    let r4_out = eng_du
-        .add_nzb_bytes(
+    let (_, r4_done) = h_du
+        .run_nzb_with_opts(
             "rar4_enc.nzb",
-            r4_xml.as_bytes(),
+            &r4_xml,
             AddJobOptions {
                 name: Some("rar4_enc_release".into()),
                 password: Some("Rar4Secret#99".into()),
@@ -259,23 +169,17 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    eng_du.run_until_idle().await.unwrap();
-    let r4_done = eng_du.get_job(&r4_out.nzo_ids[0]).unwrap().unwrap();
+        .await;
     assert_eq!(r4_done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(r4_done.final_dir.unwrap().join("doc.txt")).unwrap()),
         expected_a_sha
     );
-
-    nntp.shutdown();
 }
 
 /// Live daemon periodic RSS polling (no manual `rss_now`) AND automatic Schedule ticker firing!
 #[tokio::test]
 async fn test_daemon_periodic_rss_and_schedule_loops() {
-    let tmp = TempDir::new().unwrap();
     let http_state = Arc::new(MockHttpState::default());
     let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>AutoFeed</title>
@@ -290,33 +194,38 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
         MockHttpReply::ok("application/rss+xml", rss_xml.as_bytes().to_vec()),
     );
     let http_srv = MockHttpServer::start(http_state.clone()).await;
+    let rss_url = http_srv.url("/rss/auto");
 
     let now = local_timezone().to_datetime(Timestamp::now());
     let weekday_num = now.weekday().to_monday_one_offset() as u8;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("daemon"));
-    cfg.rss_rate_secs = Some(1);
-    cfg.schedule_poll_ms = 50;
-    cfg.rss_feeds.push(RssFeedConfig {
-        name: "auto_feed".into(),
-        uri: http_srv.url("/rss/auto"),
-        uris: Vec::new(),
-        enabled: true,
-        is_cart: false,
-        category: Some("tv".into()),
-        pp: None,
-        script: None,
-        priority: None,
-        allow_duplicates: false,
-        filters: vec![],
-    });
-    cfg.bandwidth_limit_bps = 500_000;
-    let engine = NzbEngine::new(cfg).unwrap();
-    assert_eq!(engine.config_snapshot().bandwidth_limit_bps, 500_000);
+    let h = EngineTestHarness::builder()
+        .no_primary_server()
+        .configure(move |cfg| {
+            cfg.rss_rate_secs = Some(1);
+            cfg.schedule_poll_ms = 50;
+            cfg.rss_feeds.push(RssFeedConfig {
+                name: "auto_feed".into(),
+                uri: rss_url,
+                uris: Vec::new(),
+                enabled: true,
+                is_cart: false,
+                category: Some("tv".into()),
+                pp: None,
+                script: None,
+                priority: None,
+                allow_duplicates: false,
+                filters: vec![],
+            });
+            cfg.bandwidth_limit_bps = 500_000;
+        })
+        .build()
+        .await;
+    assert_eq!(h.engine.config_snapshot().bandwidth_limit_bps, 500_000);
 
     // Add schedule AFTER startup so startup recomputation did NOT already apply it;
     // the background schedule loop must fire it automatically!
-    engine.update_config(|c| {
+    h.engine.update_config(|c| {
         c.schedules.push(ScheduleItem {
             id: "live_speed_cap".into(),
             enabled: true,
@@ -328,7 +237,7 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
         });
     });
 
-    let loops = engine.spawn_background_loops();
+    let loops = h.engine.spawn_background_loops();
 
     let mut rss_hit = false;
     let mut sched_fired = false;
@@ -342,7 +251,7 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
         {
             rss_hit = true;
         }
-        if engine.config_snapshot().bandwidth_limit_bps == 123_456 {
+        if h.engine.config_snapshot().bandwidth_limit_bps == 123_456 {
             sched_fired = true;
         }
         if rss_hit && sched_fired {
@@ -351,7 +260,6 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
     }
 
     loops.abort_all();
-    http_srv.shutdown();
 
     assert!(
         rss_hit,
@@ -367,11 +275,10 @@ async fn test_daemon_periodic_rss_and_schedule_loops() {
 /// `queue&name=speedlimit`, and real live `kbpersec` / `timeleft`).
 #[tokio::test]
 async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
-    let tmp = TempDir::new().unwrap();
-    let f1 = deterministic_bytes(1, 32 * 1024);
-    let f2 = deterministic_bytes(2, 32 * 1024);
-    let f3 = deterministic_bytes(3, 32 * 1024);
-    let (alpha_xml, alpha_art) = build_nzb_for_files(
+    let f1 = deterministic_bytes(32 * 1024, 1);
+    let f2 = deterministic_bytes(32 * 1024, 2);
+    let f3 = deterministic_bytes(32 * 1024, 3);
+    let (alpha_xml, alpha_art) = build_nzb_simple(
         "alpha",
         &[
             ("a_first.bin", &f1),
@@ -379,91 +286,67 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
             ("c_third.bin", &f3),
         ],
         8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
     );
-    let (charlie_xml, charlie_art) = build_nzb_for_files(
-        "charlie",
-        &[("c.bin", &f1)],
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let (bravo_xml, bravo_art) = build_nzb_for_files(
-        "bravo",
-        &[("b.bin", &f1)],
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (charlie_xml, charlie_art) = build_nzb_simple("charlie", &[("c.bin", &f1)], 8192);
+    let (bravo_xml, bravo_art) = build_nzb_simple("bravo", &[("b.bin", &f1)], 8192);
 
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(alpha_art);
     nntp_state.insert_articles(charlie_art);
     nntp_state.insert_articles(bravo_art);
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("api_data"));
-    cfg.api_key = "test_full_key".into();
-    cfg.servers = vec![local_server_cfg("srv1", nntp.addr.port(), 2)];
-    let engine = NzbEngine::new(cfg).unwrap();
-    engine.pause_global(None).await;
+    let h = EngineTestHarness::builder()
+        .with_state(nntp_state)
+        .server_name("srv1")
+        .configure(|cfg| cfg.api_key = "test_full_key".into())
+        .build()
+        .await;
+    h.engine.pause_global(None).await;
 
-    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+    let (addr, srv_handle) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
         .await
         .unwrap();
     let base = format!("http://{addr}/api");
     let client = reqwest::Client::new();
 
     // Enqueue Charlie, Alpha, Bravo
-    let _id_c = engine
-        .add_nzb_bytes(
-            "charlie.nzb",
-            charlie_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("Charlie".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    let id_a = engine
-        .add_nzb_bytes(
+    h.add_nzb_with_opts(
+        "charlie.nzb",
+        &charlie_xml,
+        AddJobOptions {
+            name: Some("Charlie".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let id_a = h
+        .add_nzb_with_opts(
             "alpha.nzb",
-            alpha_xml.as_bytes(),
+            &alpha_xml,
             AddJobOptions {
                 name: Some("Alpha".into()),
                 ..Default::default()
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
-    let id_b = engine
-        .add_nzb_bytes(
+    let id_b = h
+        .add_nzb_with_opts(
             "bravo.nzb",
-            bravo_xml.as_bytes(),
+            &bravo_xml,
             AddJobOptions {
                 name: Some("Bravo".into()),
                 ..Default::default()
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
 
     // 1. get_files -> delete_nzf using exact `nzf_id` returned by `get_files`!
     let files_res: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
-        ))
+        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
         .send()
         .await
         .unwrap()
@@ -485,15 +368,10 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        del_res["status"], true,
-        "delete_nzf with nzf_id must succeed"
-    );
+    assert_eq!(del_res["status"], true, "delete_nzf with nzf_id must succeed");
 
     let files_after: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
-        ))
+        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
         .send()
         .await
         .unwrap()
@@ -502,9 +380,7 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .unwrap();
     let rem = files_after["files"].as_array().unwrap();
     assert_eq!(rem.len(), 2);
-    assert!(rem
-        .iter()
-        .all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
+    assert!(rem.iter().all(|f| f["nzf_id"].as_str() != Some(&second_nzf_id)));
 
     // 2. move_nzf_bulk -> move `c_third.bin` to position 0 (must return 200 + status:true)
     let move_resp = client
@@ -518,19 +394,14 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     let move_json: serde_json::Value = move_resp.json().await.unwrap();
     assert_eq!(move_json["status"], true);
     let files_reordered: serde_json::Value = client
-        .get(format!(
-            "{base}?mode=get_files&value={id_a}&apikey=test_full_key"
-        ))
+        .get(format!("{base}?mode=get_files&value={id_a}&apikey=test_full_key"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        files_reordered["files"][0]["filename"].as_str(),
-        Some("c_third.bin")
-    );
+    assert_eq!(files_reordered["files"][0]["filename"].as_str(), Some("c_third.bin"));
 
     // 3. queue&name=sort -> asc and desc actually reorder queue slots!
     let sort_asc: serde_json::Value = client
@@ -602,17 +473,14 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .unwrap();
     assert_eq!(sl_res["status"], true);
     assert_eq!(sl_res["speedlimit"], 2 * 1024 * 1024);
-    assert_eq!(
-        engine.config_snapshot().bandwidth_limit_bps,
-        2 * 1024 * 1024
-    );
+    assert_eq!(h.engine.config_snapshot().bandwidth_limit_bps, 2 * 1024 * 1024);
 
     // 5. Live download speed & ETA: resume and download Charlie while Alpha/Bravo remain queued
-    engine.set_speed_limit(0);
-    engine.resume_global().await;
-    engine.pause_job(&id_a).unwrap();
-    engine.pause_job(&id_b).unwrap();
-    engine.process_next_job().await.unwrap();
+    h.engine.set_speed_limit(0);
+    h.engine.resume_global().await;
+    h.engine.pause_job(&id_a).unwrap();
+    h.engine.pause_job(&id_b).unwrap();
+    h.engine.process_next_job().await.unwrap();
 
     let q_live: serde_json::Value = client
         .get(format!("{base}?mode=queue&apikey=test_full_key"))
@@ -622,11 +490,7 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
         .json()
         .await
         .unwrap();
-    let kbps: f64 = q_live["queue"]["kbpersec"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let kbps: f64 = q_live["queue"]["kbpersec"].as_str().unwrap().parse().unwrap();
     assert!(
         kbps > 0.0,
         "Live kbpersec should be > 0 after downloading Charlie, got {kbps}"
@@ -638,7 +502,6 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     );
 
     srv_handle.abort();
-    nntp.shutdown();
 }
 
 /// Concurrent Download while Post-Processing runs, Zero-Reread CRC32-combine,
@@ -651,7 +514,6 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     let marker_started = tmp.path().join("pp_started.marker");
     let marker_finished = tmp.path().join("pp_finished.marker");
 
-    // Slow PP script for Job 1: marks start, sleeps 700ms, marks finish
     let slow_script = script_dir.join("slow_pp.sh");
     std::fs::write(
         &slow_script,
@@ -668,56 +530,41 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
         std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let data1 = deterministic_bytes(11, 24 * 1024);
-    let data2 = deterministic_bytes(22, 24 * 1024);
-    let (xml1, art1) = build_nzb_for_files(
-        "job1_slow_pp",
-        &[("f1.bin", &data1)],
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let (xml2, art2) = build_nzb_for_files(
-        "job2_fast_dl",
-        &[("f2.bin", &data2)],
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let data1 = deterministic_bytes(24 * 1024, 11);
+    let data2 = deterministic_bytes(24 * 1024, 22);
+    let (xml1, art1) = build_nzb_simple("job1_slow_pp", &[("f1.bin", &data1)], 8192);
+    let (xml2, art2) = build_nzb_simple("job2_fast_dl", &[("f2.bin", &data2)], 8192);
 
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(art1);
     nntp_state.insert_articles(art2);
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("conc_data"));
-    cfg.script_dir = Some(script_dir);
-    cfg.direct_write = true;
-    cfg.max_inflight_articles = 4;
-    cfg.max_open_file_handles = 4;
-    let mut srv = local_server_cfg("expiring_srv", nntp.addr.port(), 2);
-    srv.expire_date = Some("2020-01-01".into());
-    cfg.servers = vec![srv];
+    let h = EngineTestHarness::builder()
+        .with_state(nntp_state)
+        .server_name("expiring_srv")
+        .primary_server_cfg(|s| s.expire_date = Some("2020-01-01".into()))
+        .direct_write(true)
+        .configure(move |cfg| {
+            cfg.script_dir = Some(script_dir);
+            cfg.max_inflight_articles = 4;
+            cfg.max_open_file_handles = 4;
+        })
+        .build()
+        .await;
 
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    // Verify Provider Expiry Warning alert
-    let alerts = engine.check_and_notify_server_expiries().await;
+    let alerts = h.engine.check_and_notify_server_expiries().await;
     assert!(
         alerts
             .iter()
             .any(|m| m.contains("expiring_srv") && m.contains("expired")),
         "Expected expiry alert, got {alerts:?}"
     );
-    assert!(!engine.diagnostics().expiry_warnings.is_empty());
+    assert!(!h.engine.diagnostics().expiry_warnings.is_empty());
 
-    // Enqueue Job 1 (with slow PP script) and Job 2 (no script)
-    let j1 = engine
-        .add_nzb_bytes(
+    let j1 = h
+        .add_nzb_with_opts(
             "j1.nzb",
-            xml1.as_bytes(),
+            &xml1,
             AddJobOptions {
                 name: Some("Job1SlowPP".into()),
                 script: Some("slow_pp.sh".into()),
@@ -726,13 +573,12 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
-    let j2 = engine
-        .add_nzb_bytes(
+    let j2 = h
+        .add_nzb_with_opts(
             "j2.nzb",
-            xml2.as_bytes(),
+            &xml2,
             AddJobOptions {
                 name: Some("Job2ConcurrentDL".into()),
                 pp: Some(PostProcessLevel::Delete),
@@ -740,24 +586,23 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
 
-    let loops = engine.spawn_background_loops();
+    let loops = h.engine.spawn_background_loops();
 
     let mut job2_downloaded_while_job1_in_pp = false;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         if marker_started.exists() && !marker_finished.exists() {
-            if let Some(j2_rec) = engine.get_job(&j2).unwrap() {
+            if let Some(j2_rec) = h.engine.get_job(&j2).unwrap() {
                 if j2_rec.status == JobStatus::Verifying || j2_rec.status == JobStatus::Completed {
                     job2_downloaded_while_job1_in_pp = true;
                 }
             }
         }
-        let s1 = engine.get_job(&j1).unwrap().unwrap().status;
-        let s2 = engine.get_job(&j2).unwrap().unwrap().status;
+        let s1 = h.job(&j1).status;
+        let s2 = h.job(&j2).status;
         if s1 == JobStatus::Completed && s2 == JobStatus::Completed {
             break;
         }
@@ -768,81 +613,60 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
         job2_downloaded_while_job1_in_pp,
         "Job 2 must finish downloading concurrently while Job 1 is still in post-processing!"
     );
-
-    // Zero-reread CRC32 verification: direct_write multi-segment files with declared CRC32
-    // must NOT re-read bytes from disk during finalize!
     assert_eq!(
-        engine.diagnostics().disk_bytes_read,
+        h.engine.diagnostics().disk_bytes_read,
         0,
         "Expected 0 disk bytes re-read on finalize via GF(2) CRC32-combine!"
     );
 
-    nntp.shutdown();
-
     // Distinct TLS Verify Levels (Minimal vs Medium) and ssl_ciphers validation
     let wrong_host_certs = generate_test_tls_certs(&["wrong-host.example"]);
-    let tls_state = Arc::new(MockNntpState::default());
-    let tls_srv = MockNntpServer::start_tls(tls_state, &wrong_host_certs).await;
+    let tls_srv =
+        MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &wrong_host_certs).await;
 
-    // 1. Medium verify with CA -> MUST FAIL due to hostname mismatch
-    let mut s_med = local_server_cfg("tls_med", tls_srv.addr.port(), 1);
+    let mut s_med = named_server_cfg("tls_med", tls_srv.addr.port(), 1, 0);
     s_med.ssl = true;
     s_med.ssl_verify = TlsVerifyLevel::Medium;
     s_med.custom_ca_pem = Some(wrong_host_certs.ca_pem.clone());
     assert!(
-        NntpConnection::connect(&s_med, &Default::default())
-            .await
-            .is_err(),
+        NntpConnection::connect(&s_med, &Default::default()).await.is_err(),
         "TlsVerifyLevel::Medium must reject hostname mismatch"
     );
 
-    // 2. Minimal verify WITH trusted CA -> MUST SUCCEED (verifies CA chain, ignores hostname mismatch)
     let mut s_min_ok = s_med.clone();
     s_min_ok.ssl_verify = TlsVerifyLevel::Minimal;
     assert!(
-        NntpConnection::connect(&s_min_ok, &Default::default())
-            .await
-            .is_ok(),
+        NntpConnection::connect(&s_min_ok, &Default::default()).await.is_ok(),
         "TlsVerifyLevel::Minimal with trusted CA should accept valid chain despite hostname mismatch"
     );
 
-    // 3. Minimal verify WITHOUT trusted CA -> MUST FAIL (still enforces CA trust unlike Disabled!)
     let mut s_min_bad = s_min_ok.clone();
     s_min_bad.custom_ca_pem = None;
     assert!(
-        NntpConnection::connect(&s_min_bad, &Default::default())
-            .await
-            .is_err(),
+        NntpConnection::connect(&s_min_bad, &Default::default()).await.is_err(),
         "TlsVerifyLevel::Minimal without trusted CA must still reject untrusted certs"
     );
-
     tls_srv.shutdown();
 
-    // 4. ssl_ciphers validation on valid 127.0.0.1 cert
     let good_certs = generate_test_tls_certs(&["127.0.0.1", "localhost"]);
     let tls_srv2 = MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
 
-    let mut s_cipher_ok = local_server_cfg("tls_c_ok", tls_srv2.addr.port(), 1);
+    let mut s_cipher_ok = named_server_cfg("tls_c_ok", tls_srv2.addr.port(), 1, 0);
     s_cipher_ok.ssl = true;
     s_cipher_ok.ssl_verify = TlsVerifyLevel::Strict;
     s_cipher_ok.custom_ca_pem = Some(good_certs.ca_pem.clone());
     s_cipher_ok.ssl_ciphers = "TLS_AES_256_GCM_SHA384".into();
     assert!(
-        NntpConnection::connect(&s_cipher_ok, &Default::default())
-            .await
-            .is_ok(),
+        NntpConnection::connect(&s_cipher_ok, &Default::default()).await.is_ok(),
         "Valid ssl_ciphers should connect cleanly"
     );
 
     let mut s_cipher_bad = s_cipher_ok.clone();
     s_cipher_bad.ssl_ciphers = "BOGUS_UNSUPPORTED_CIPHER_SUITE".into();
     assert!(
-        NntpConnection::connect(&s_cipher_bad, &Default::default())
-            .await
-            .is_err(),
+        NntpConnection::connect(&s_cipher_bad, &Default::default()).await.is_err(),
         "Unsupported ssl_ciphers must fail explicitly"
     );
-    tls_srv2.shutdown();
 }
 
 /// SMTP STARTTLS, SMTP Implicit TLS, Apprise multi-URL dispatcher with failure isolation.
@@ -929,36 +753,27 @@ async fn test_smtp_tls_apprise_and_desktop_notifications() {
     assert!(st_starttls.emails.lock()[0].used_tls);
     assert!(st_implicit.emails.lock()[0].used_tls);
     assert!(
-        recs.iter()
-            .any(|r| r.channel == "smtp_starttls" && r.success),
+        recs.iter().any(|r| r.channel == "smtp_starttls" && r.success),
         "STARTTLS record: {recs:?}"
     );
     assert!(
-        recs.iter()
-            .any(|r| r.channel == "smtp_implicit" && r.success),
+        recs.iter().any(|r| r.channel == "smtp_implicit" && r.success),
         "ImplicitTLS record: {recs:?}"
     );
-    // Apprise valid URL delivered JSON payload even though 2nd URL failed!
     assert_eq!(http_state.webhooks_received.lock().len(), 1);
-    assert_eq!(
-        http_state.webhooks_received.lock()[0]["title"],
-        "BuildFinished"
-    );
-
-    smtp_starttls.shutdown();
-    smtp_implicit.shutdown();
-    http_srv.shutdown();
+    assert_eq!(http_state.webhooks_received.lock()[0]["title"], "BuildFinished");
 }
 
 /// Upgraded Web UI controls, Live Server & Category management APIs,
 /// and Full INI (RSS + schedules + notifications) + History JSON Migration.
 #[tokio::test]
 async fn test_webui_live_management_and_full_migration() {
-    let tmp = TempDir::new().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path().join("ui_data"));
-    cfg.api_key = "ui_secret".into();
-    let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, srv_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+    let h = EngineTestHarness::builder()
+        .no_primary_server()
+        .configure(|cfg| cfg.api_key = "ui_secret".into())
+        .build()
+        .await;
+    let (addr, srv_handle) = spawn_http_server(Arc::clone(&h.engine), "127.0.0.1:0")
         .await
         .unwrap();
     let client = reqwest::Client::new();
@@ -983,10 +798,7 @@ async fn test_webui_live_management_and_full_migration() {
         "stat-speed",
         "stat-eta",
     ] {
-        assert!(
-            html.contains(needle),
-            "Web UI missing expected control '{needle}'"
-        );
+        assert!(html.contains(needle), "Web UI missing expected control '{needle}'");
     }
 
     // 2. Live set_server / set_category / get_config / del_category / del_server roundtrip
@@ -1037,9 +849,7 @@ async fn test_webui_live_management_and_full_migration() {
         .any(|c| c["name"] == "anime" && c["dir"] == "AnimeDir"));
 
     let del_cat: serde_json::Value = client
-        .get(format!(
-            "{api}?mode=del_category&name=anime&apikey=ui_secret"
-        ))
+        .get(format!("{api}?mode=del_category&name=anime&apikey=ui_secret"))
         .send()
         .await
         .unwrap()
@@ -1049,9 +859,7 @@ async fn test_webui_live_management_and_full_migration() {
     assert_eq!(del_cat["status"], true);
 
     let del_srv: serde_json::Value = client
-        .get(format!(
-            "{api}?mode=del_server&name=new_prov&apikey=ui_secret"
-        ))
+        .get(format!("{api}?mode=del_server&name=new_prov&apikey=ui_secret"))
         .send()
         .await
         .unwrap()
@@ -1114,15 +922,12 @@ nscript_enable = 1
 nscript_script = notify_hook.sh
 "#;
     let (migrated_cfg, report) =
-        import_legacy_ini(legacy_ini, tmp.path().join("mig_data")).unwrap();
+        import_legacy_ini(legacy_ini, h.dir.path().join("mig_data")).unwrap();
     assert_eq!(migrated_cfg.api_key, "migrated_api");
     assert_eq!(migrated_cfg.rss_rate_mins, 15);
     assert_eq!(report.imported_servers.len(), 1);
     assert_eq!(migrated_cfg.servers[0].ssl_verify, TlsVerifyLevel::Strict);
-    assert_eq!(
-        migrated_cfg.servers[0].expire_date.as_deref(),
-        Some("2028-12-31")
-    );
+    assert_eq!(migrated_cfg.servers[0].expire_date.as_deref(), Some("2028-12-31"));
     assert_eq!(report.imported_rss_feeds.len(), 1);
     assert_eq!(migrated_cfg.rss_feeds[0].name, "TVFeed");
     assert_eq!(migrated_cfg.rss_feeds[0].filters.len(), 1);
@@ -1133,8 +938,7 @@ nscript_script = notify_hook.sh
         report.imported_notifications
     );
 
-    // History JSON migration into SQLite StateStore
-    let hist_store = StateStore::open(tmp.path().join("mig_hist.db")).unwrap();
+    let hist_store = StateStore::open(h.dir.path().join("mig_hist.db")).unwrap();
     let legacy_history_json = r#"{
       "history": {
         "slots": [

@@ -1,4 +1,8 @@
 use super::*;
+use crate::common::NoopPar2Fetcher;
+use nzbrush_engine::postproc::run_post_processing;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[tokio::test]
 async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() {
@@ -12,32 +16,17 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
     // (a) Multi-season ZIP with default `flat_unpack = false` preserves exact subdirectories
     //     and does NOT rename sole files inside subdirectories to the job name!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_zip"), "tree", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("tree_zip"), "tree", false);
         let zbytes = stored_zip_entries(&[
             ("Season 1/ep.bin", s1_ep.as_slice()),
             ("Season 2/ep.bin", s2_ep.as_slice()),
             ("Extras/notes.bin", extras.as_slice()),
             ("top.bin", top.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("tree.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("tree.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -68,7 +57,7 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
 
     // (b) Multi-season RAR4 with default `flat_unpack = false` preserves exact subdirectories
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_rar"), "treerar", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("tree_rar"), "treerar", false);
         create_rar4_volumes_real(
             &[
                 ("Season 1/ep.bin", s1_ep.as_slice()),
@@ -76,30 +65,15 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
                 ("Extras/notes.bin", extras.as_slice()),
                 ("top.bin", top.as_slice()),
             ],
-            &job.work_dir,
+            env.work_dir(),
             &["treerar.rar".to_string()],
             false,
             None,
         )
         .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (s1_ep.len() + s2_ep.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (s1_ep.len() + s2_ep.len()) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -129,7 +103,7 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
     // (c) Blu-ray BDMV/CERTIFICATE + multi-disc album tree preserves exact paths & filenames
     //     and skips deobfuscation so `id.bdmv` is never renamed to the job name!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("tree_bd"), "treebd", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("tree_bd"), "treebd", false);
         let idx_bdmv = vec![0xA1u8; 4096];
         let m2ts_0 = vec![0xA2u8; 70 * 1024];
         let m2ts_1 = vec![0xA3u8; 70 * 1024];
@@ -144,25 +118,10 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
             ("Album/CD1/01 - Intro.flac", cd1.as_slice()),
             ("Album/CD2/01 - Intro.flac", cd2.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("treebd.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("treebd.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -203,32 +162,16 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
 
     // (d) When `flat_unpack = true`, flattening still works as configured
     {
-        let (mut cfg, store, mut job) =
-            make_test_env(&tmp.path().join("tree_flat"), "treeflat", false);
-        cfg.flat_unpack = true;
+        let mut env = PostProcEnv::new(&tmp.path().join("tree_flat"), "treeflat", false);
+        env.cfg.flat_unpack = true;
         let zbytes = stored_zip_entries(&[
             ("Season 1/ep1.bin", s1_ep.as_slice()),
             ("Season 2/ep2.bin", s2_ep.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("treeflat.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("treeflat.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -257,7 +200,7 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
 
     // (a) Two ZIPs with identical member path `info.bin` -> both preserved (`info.bin` & `info_1.bin`)
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dupzip"), "dupzip", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("dupzip"), "dupzip", false);
         let za = stored_zip_entries(&[
             ("info.bin", info_a.as_slice()),
             ("a_only.bin", a_only.as_slice()),
@@ -266,26 +209,11 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
             ("info.bin", info_b.as_slice()),
             ("b_only.bin", b_only.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("a.zip"), &za).unwrap();
-        std::fs::write(job.work_dir.join("b.zip"), &zb).unwrap();
+        std::fs::write(env.work_dir().join("a.zip"), &za).unwrap();
+        std::fs::write(env.work_dir().join("b.zip"), &zb).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (za.len() + zb.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (za.len() + zb.len()) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -309,13 +237,13 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
 
     // (b) Two RAR4 archives with identical member path `info.bin` -> both preserved!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("duprar"), "duprar", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("duprar"), "duprar", false);
         create_rar4_volumes_real(
             &[
                 ("info.bin", info_a.as_slice()),
                 ("a_only.bin", a_only.as_slice()),
             ],
-            &job.work_dir,
+            env.work_dir(),
             &["a.rar".to_string()],
             false,
             None,
@@ -326,30 +254,15 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 ("info.bin", info_b.as_slice()),
                 ("b_only.bin", b_only.as_slice()),
             ],
-            &job.work_dir,
+            env.work_dir(),
             &["b.rar".to_string()],
             false,
             None,
         )
         .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (info_a.len() + info_b.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (info_a.len() + info_b.len()) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -370,14 +283,14 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 assert_eq!(std::fs::read(final_dir.join("a_only.bin")).unwrap(), a_only);
                 assert_eq!(std::fs::read(final_dir.join("b_only.bin")).unwrap(), b_only);
                 assert!(
-                    job.stage_log.iter().any(|s| {
+                    env.job.stage_log.iter().any(|s| {
                         s.name == "Unpack"
                             && s.actions
                                 .iter()
                                 .any(|a| a.contains("Renamed 1 colliding archive member(s)"))
                     }),
                     "Unpack stage log must record collision renames; got {:?}",
-                    job.stage_log
+                    env.job.stage_log
                 );
             }
             other => panic!("expected Completed for duprar, got {other:?}"),
@@ -391,15 +304,15 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
         } else {
             "flat_dup_zip"
         };
-        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join(tag), tag, false);
-        cfg.flat_unpack = true;
+        let mut env = PostProcEnv::new(&tmp.path().join(tag), tag, false);
+        env.cfg.flat_unpack = true;
         if use_rar {
             create_rar4_volumes_real(
                 &[
                     ("Season 1/ep.bin", info_a.as_slice()),
                     ("Season 2/ep.bin", info_b.as_slice()),
                 ],
-                &job.work_dir,
+                env.work_dir(),
                 &["flat_dup.rar".to_string()],
                 false,
                 None,
@@ -410,26 +323,11 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
                 ("Season 1/ep.bin", info_a.as_slice()),
                 ("Season 2/ep.bin", info_b.as_slice()),
             ]);
-            std::fs::write(job.work_dir.join("flat_dup.zip"), &zbytes).unwrap();
+            std::fs::write(env.work_dir().join("flat_dup.zip"), &zbytes).unwrap();
         }
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (info_a.len() + info_b.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (info_a.len() + info_b.len()) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -457,28 +355,13 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
 
     // (a) `subsole`: `Some.Folder/ep.bin` (>= 64 KiB) -> unwraps wrapper & deobfuscates to `subsole.bin`
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("subsole"), "subsole", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("subsole"), "subsole", false);
         let payload = vec![0x55u8; 70 * 1024];
         let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
-        std::fs::write(job.work_dir.join("subsole.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("subsole.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -499,32 +382,17 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
 
     // (b) `vts`: `Film/VIDEO_TS/...` -> unwraps `Film`, preserves `VIDEO_TS/...`
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("vts"), "vts", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("vts"), "vts", false);
         let ifo = vec![0x61u8; 4096];
         let vob = vec![0x62u8; 70 * 1024];
         let zbytes = stored_zip_entries(&[
             ("Film/VIDEO_TS/VIDEO_TS.IFO", ifo.as_slice()),
             ("Film/VIDEO_TS/VTS_01_1.VOB", vob.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("vts.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("vts.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -549,7 +417,7 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
 
     // (c) `nestzip`: `Disc1/inner.zip` + `Disc1/readme.bin` -> unwraps `Disc1` to job root
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("nestzip"), "nestzip", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("nestzip"), "nestzip", false);
         let inner_data = vec![0x71u8; 8192];
         let readme = vec![0x72u8; 2048];
         let inner_zip = stored_zip_entries(&[("inner.bin", inner_data.as_slice())]);
@@ -557,25 +425,10 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
             ("Disc1/inner.zip", inner_zip.as_slice()),
             ("Disc1/readme.bin", readme.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("nestzip.zip"), &outer_zip).unwrap();
+        std::fs::write(env.work_dir().join("nestzip.zip"), &outer_zip).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            outer_zip.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = outer_zip.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -598,32 +451,17 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
     // (d) `wrapbd`: `Wrap/Movie.2024/BDMV/...` + `Wrap/Movie.2024/CERTIFICATE/id.bdmv`
     //     -> unwraps AT MOST ONE outer wrapper (`Wrap`), preserving `Movie.2024/BDMV/...`
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrapbd"), "wrapbd", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("wrapbd"), "wrapbd", false);
         let idx = vec![0x81u8; 4096];
         let cert = vec![0x82u8; 2048];
         let zbytes = stored_zip_entries(&[
             ("Wrap/Movie.2024/BDMV/index.bdmv", idx.as_slice()),
             ("Wrap/Movie.2024/CERTIFICATE/id.bdmv", cert.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("wrapbd.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("wrapbd.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -649,28 +487,13 @@ async fn test_single_top_level_wrapper_dir_unwrapping_end_to_end() {
     // (e) `wrap2`: `Outer/Inner/ep.bin` -> unwraps ONLY outer `Outer`,
     //     keeps `Inner/`, and deobfuscates sole job payload to `Inner/wrap2.bin`
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrap2"), "wrap2", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("wrap2"), "wrap2", false);
         let payload = vec![0x83u8; 70 * 1024];
         let zbytes = stored_zip_entries(&[("Outer/Inner/ep.bin", payload.as_slice())]);
-        std::fs::write(job.work_dir.join("wrap2.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("wrap2.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -702,31 +525,16 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
     let body_b = vec![0xB2u8; 128 * 1024];
     for flat in [false, true] {
         let tag = if flat { "obfmulti_flat" } else { "obfmulti" };
-        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join(tag), "obfmulti", false);
-        cfg.flat_unpack = flat;
+        let mut env = PostProcEnv::new(&tmp.path().join(tag), "obfmulti", false);
+        env.cfg.flat_unpack = flat;
         let zbytes = stored_zip_entries(&[
             (&format!("Season 1/{hex_a}"), body_a.as_slice()),
             (&format!("Season 2/{hex_b}"), body_b.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("obfmulti.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("obfmulti.zip"), &zbytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -753,30 +561,15 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
     // (b) `wrapnfo`: `Some.Folder/ep.bin` inside ZIP + top-level `rel.nfo` -> wrapper kept,
     //     sole payload inside subdir renamed to `Some.Folder/wrapnfo.bin`.
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("wrapnfo"), "wrapnfo", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("wrapnfo"), "wrapnfo", false);
         let payload = vec![0x91u8; 80 * 1024];
         let nfo = b"Release NFO info\n";
         let zbytes = stored_zip_entries(&[("Some.Folder/ep.bin", payload.as_slice())]);
-        std::fs::write(job.work_dir.join("wrapnfo.zip"), &zbytes).unwrap();
-        std::fs::write(job.work_dir.join("rel.nfo"), nfo).unwrap();
+        std::fs::write(env.work_dir().join("wrapnfo.zip"), &zbytes).unwrap();
+        std::fs::write(env.work_dir().join("rel.nfo"), nfo).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zbytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zbytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -799,12 +592,12 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
     //     extracts `info.bin` and `info(1).bin`, then renames dominant `info.bin` -> `dupmv.bin`
     //     while preserving `info(1).bin`.
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dupmv"), "dupmv", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("dupmv"), "dupmv", false);
         let mv_a = vec![0x31u8; 5 * 1024 * 1024];
         let mv_b = vec![0x42u8; 5 * 1024 * 1024];
         create_rar4_volumes_real(
             &[("info.bin", mv_a.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["a.part1.rar".to_string(), "a.part2.rar".to_string()],
             false,
             None,
@@ -812,30 +605,15 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
         .unwrap();
         create_rar4_volumes_real(
             &[("info.bin", mv_b.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["b.part1.rar".to_string(), "b.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (mv_a.len() + mv_b.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (mv_a.len() + mv_b.len()) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -863,37 +641,22 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
     // (a) Post-processing unpack after simulated crash: stale `_UNPACK_<nzo>/movie.bin` MUST be
     //     wiped before fresh extraction so `create_new` never publishes stale partial + `movie_1.bin`.
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("stale_pp"), "stale_pp", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("stale_pp"), "stale_pp", false);
         create_rar4_volumes_real(
             &[("movie.bin", full_movie.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
 
-        let unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let unpack_dir = env.work_dir().join(format!("_UNPACK_{}", env.job.nzo_id));
         std::fs::create_dir_all(&unpack_dir).unwrap();
         std::fs::write(unpack_dir.join("movie.bin"), &stale_partial).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            full_movie.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = full_movie.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -918,17 +681,17 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
 
     // (b) DirectUnpacker graceful Drop cleanup + crash-restart stale `_UNPACK_` cleanup.
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("stale_du"), "stale_du", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("stale_du"), "stale_du", false);
         let vols = create_rar4_volumes_real(
             &[("movie.bin", full_movie.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
 
-        let unpack_dir = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let unpack_dir = env.work_dir().join(format!("_UNPACK_{}", env.job.nzo_id));
 
         // 1. Graceful shutdown / drop mid-download removes `_UNPACK_` immediately.
         {
@@ -956,9 +719,9 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
         assert_eq!(du_rep.extracted_files[0], unpack_dir.join("movie.bin"));
 
         let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
+            &env.cfg,
+            &env.store,
+            &mut env.job,
             "alt.binaries.test",
             1,
             100,
@@ -966,9 +729,9 @@ async fn test_stale_unpack_staging_cleaned_on_restart_and_du_drop() {
             None,
             Some(du_rep),
             None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
+            &NoopPar2Fetcher,
+            &env.faults,
+            Arc::clone(&env.cancel),
         )
         .await
         .unwrap();

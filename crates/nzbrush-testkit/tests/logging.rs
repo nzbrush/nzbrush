@@ -1,31 +1,18 @@
 use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp};
 use nzbrush_core::archive::create_rar4_volumes;
-use nzbrush_core::config::{
-    CategoryConfig, Config, LogFormat, LoggingConfig, PostProcessLevel, ServerConfig,
-};
+use nzbrush_core::config::{CategoryConfig, Config, LogFormat, LoggingConfig, PostProcessLevel};
 use nzbrush_core::logging::{init_global_logging, ConsoleSink, LogQuery, LOG_FILE_NAME};
 use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
+use nzbrush_testkit::fixtures::{
+    build_nzb_for_files, build_nzb_from_paths_with_meta, named_server_cfg, zip_entries,
+};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::sync::Arc;
 use tempfile::tempdir;
-
-fn local_server(name: &str, addr: std::net::SocketAddr) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        connections: 2,
-        priority: 0,
-        timeout_secs: 5,
-        ..ServerConfig::default()
-    }
-}
 
 /// End-to-end verification of Phase 1 unified logging:
 /// 1. Happy-path job emits complete `nzo_id`-scoped logs (ingest, download + per-server stats,
@@ -51,20 +38,9 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
     .unwrap();
     let par2_files = create_par2_set(&rar_vols, src_dir.path(), "show", 1024, &[(0, 2)]).unwrap();
 
-    let mut ok_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    for p in rar_vols.iter().chain(par2_files.iter()) {
-        ok_entries.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            std::fs::read(p).unwrap(),
-        ));
-    }
-    let ok_refs: Vec<(&str, &[u8])> = ok_entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (ok_xml, ok_articles) = build_nzb_for_files(
+    let (ok_xml, ok_articles) = build_nzb_from_paths_with_meta(
         "show_release",
-        &ok_refs,
+        rar_vols.iter().chain(&par2_files),
         2048,
         NzbMeta {
             category: Some("tv".into()),
@@ -85,23 +61,11 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
     )
     .unwrap();
     let fail_par2 = create_par2_set(&fail_rar, fail_src.path(), "broken", 1024, &[(0, 4)]).unwrap();
-
-    let mut fail_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    for p in fail_rar.iter().chain(fail_par2.iter()) {
-        fail_entries.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            std::fs::read(p).unwrap(),
-        ));
-    }
-    let fail_refs: Vec<(&str, &[u8])> = fail_entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
     // Use 1024-byte segments so recovery vol has multiple segments; drop 1 segment from part02.rar
     // AND drop segments 2..N of the recovery volume so segment 1 lands on disk (partial volume, 0 usable slices).
-    let (fail_xml, mut fail_articles) = build_nzb_for_files(
+    let (fail_xml, mut fail_articles) = build_nzb_from_paths_with_meta(
         "broken_release",
-        &fail_refs,
+        fail_rar.iter().chain(&fail_par2),
         1024,
         NzbMeta::default(),
         "alt.binaries.movies",
@@ -134,7 +98,7 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
     let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
     let mut cfg = Config::with_base_dir(dir.path().join("data"));
-    cfg.servers = vec![local_server("srv1", nntp.addr)];
+    cfg.servers = vec![named_server_cfg("srv1", nntp.addr.port(), 2, 0)];
     cfg.categories.push(CategoryConfig {
         name: "tv".into(),
         ..CategoryConfig::default()
@@ -417,7 +381,7 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
         tomorrow_dt.month(),
         tomorrow_dt.day()
     );
-    let mut expiring_srv = local_server("expiring_srv", nntp.addr);
+    let mut expiring_srv = named_server_cfg("expiring_srv", nntp.addr.port(), 2, 0);
     expiring_srv.expire_date = Some(tomorrow_str);
     engine.upsert_server(expiring_srv);
 
@@ -446,9 +410,9 @@ async fn test_e2e_unified_logging_diagnosis_rotation_and_hot_reload() {
 
     // E(a): P3-1 — At log_level=0 (WARN), `nzo_id`-scoped WARN entries from
     // `download`, `par2`, and `pipeline` must still be captured for a failing job.
-    let (lvl0_xml, mut lvl0_articles) = build_nzb_for_files(
+    let (lvl0_xml, mut lvl0_articles) = build_nzb_from_paths_with_meta(
         "broken_lvl0_release",
-        &fail_refs,
+        fail_rar.iter().chain(&fail_par2),
         1024,
         NzbMeta::default(),
         "alt.binaries.movies",

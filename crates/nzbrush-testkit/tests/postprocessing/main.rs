@@ -1,36 +1,32 @@
+#[path = "../common/mod.rs"]
+mod common;
+mod archive_payloads;
+
+use crate::common::EngineTestHarness;
 use nzbrush_core::archive::create_rar4_volumes;
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::{
-    CategoryConfig, Config, EncryptedArchivePolicy, PostProcessLevel, Priority, ServerConfig,
-    SortType, SortingRule, UnwantedExtAction,
+    CategoryConfig, Config, EncryptedArchivePolicy, PostProcessLevel, Priority, SortType,
+    SortingRule, UnwantedExtAction,
 };
-use nzbrush_core::nzb::NzbMeta;
+use nzbrush_core::nzb::{parse_nzb, NzbMeta};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
-use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+use nzbrush_engine::engine::AddJobOptions;
+#[cfg(unix)]
+use nzbrush_testkit::fixtures::write_exec_script;
 use nzbrush_testkit::fixtures::{
-    build_nzb_for_files, sevenz_from_dir, sha256_hex, tar_entries, zip_entries,
+    build_nzb_for_files, build_nzb_from_paths, build_nzb_from_paths_with_meta, build_nzb_simple,
+    file_segment_message_ids, published_file_path, sevenz_from_dir, sha256_hex, tar_entries,
+    zip_entries,
 };
 #[cfg(unix)]
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
-use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
+use nzbrush_testkit::mock_nntp::{MockNntpState, ScriptedResponse};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
-
-fn srv_cfg(addr: std::net::SocketAddr) -> ServerConfig {
-    ServerConfig {
-        name: "local".into(),
-        display_name: "Local".into(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        connections: 2,
-        priority: 0,
-        timeout_secs: 5,
-        ..ServerConfig::default()
-    }
-}
 
 #[tokio::test]
 async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unicode() {
@@ -67,46 +63,22 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
     .unwrap();
 
     // 1. Clean run: recovery volumes MUST NOT be requested over NNTP!
-    let mut file_entries: Vec<(String, Vec<u8>)> = vec![
-        ("set1_alpha.bin".into(), data_a.clone()),
-        ("set1_中文文件.bin".into(), data_b.clone()),
-        ("set2_gamma.bin".into(), data_c.clone()),
-    ];
-    for p in par2_set1.iter().chain(par2_set2.iter()) {
-        file_entries.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            std::fs::read(p).unwrap(),
-        ));
-    }
-    let refs: Vec<(&str, &[u8])> = file_entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
+    let all_paths: Vec<_> = [fa, fb, fc]
+        .into_iter()
+        .chain(par2_set1)
+        .chain(par2_set2)
         .collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "par2-clean",
-        &refs,
-        512,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (nzb_xml, articles) = build_nzb_from_paths("par2-clean", &all_paths, 512);
 
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles.clone());
-    let srv = MockNntpServer::start_plain(st.clone()).await;
+    let h1 = EngineTestHarness::builder()
+        .base_dir(dir.path().join("clean"))
+        .articles(articles.clone())
+        .pp(PostProcessLevel::Repair)
+        .build()
+        .await;
+    let (id1, _) = h1.run_nzb("clean.nzb", &nzb_xml).await;
 
-    let mut cfg = Config::with_base_dir(dir.path().join("clean"));
-    cfg.default_pp = PostProcessLevel::Repair;
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let add = engine
-        .add_nzb_bytes("clean.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
-    engine.run_until_idle().await.unwrap();
-
-    let hist = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+    let hist = h1.history(&id1);
     assert_eq!(hist.status, "Completed");
     // Verify streaming verification reported reread=0B in stage log!
     let stage_text = serde_json::to_string(&hist.stage_log).unwrap();
@@ -126,40 +98,28 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
     );
 
     // 2. Damaged slice run: drop 1 segment of set1_alpha.bin -> on-demand fetches vol00+02.par2 and repairs in-place!
-    let parsed_doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
-    let alpha_file = parsed_doc
-        .files
-        .iter()
-        .find(|f| f.filename == "set1_alpha.bin")
-        .unwrap();
-    let missing_seg_id = alpha_file.segments[1].message_id.clone();
+    let alpha_mids = file_segment_message_ids(&nzb_xml, "set1_alpha.bin");
+    let mut dmg_articles = articles.clone();
+    dmg_articles.remove(&alpha_mids[1]);
 
-    let st_dmg = Arc::new(MockNntpState::default());
-    st_dmg.insert_articles(articles.clone());
-    st_dmg.articles.lock().remove(&missing_seg_id);
-    let srv_dmg = MockNntpServer::start_plain(st_dmg.clone()).await;
-
-    let mut cfg2 = Config::with_base_dir(dir.path().join("repair"));
-    cfg2.default_pp = PostProcessLevel::Repair;
-    cfg2.servers.push(srv_cfg(srv_dmg.addr));
-    let engine2 = NzbEngine::new(cfg2).unwrap();
-
-    let add2 = engine2
-        .add_nzb_bytes(
+    let h2 = EngineTestHarness::builder()
+        .base_dir(dir.path().join("repair"))
+        .articles(dmg_articles)
+        .pp(PostProcessLevel::Repair)
+        .build()
+        .await;
+    let (id2, _) = h2
+        .run_nzb_with_opts(
             "repair.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 name: Some("par2-repaired".into()),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    engine2.run_until_idle().await.unwrap();
+        .await;
 
-    let hist2 = engine2.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
+    let hist2 = h2.history(&id2);
     assert_eq!(
         hist2.status, "Completed",
         "PAR2 repair should succeed: {:?}",
@@ -187,30 +147,24 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
     );
 
     // 3. Unrepairable damage (remove all 6 segments of set1_alpha.bin > 4 recovery slices available) -> Failed with clear reason
-    let st_unrep = Arc::new(MockNntpState::default());
-    st_unrep.insert_articles(articles);
-    for seg in &alpha_file.segments {
-        st_unrep.articles.lock().remove(&seg.message_id);
+    let mut unrep_articles = articles;
+    for mid in &alpha_mids {
+        unrep_articles.remove(mid);
     }
-    let srv_unrep = MockNntpServer::start_plain(st_unrep).await;
-
-    let mut cfg3 = Config::with_base_dir(dir.path().join("unrep"));
-    cfg3.default_pp = PostProcessLevel::Repair;
-    cfg3.servers.push(srv_cfg(srv_unrep.addr));
-    let engine3 = NzbEngine::new(cfg3).unwrap();
-
-    let add3 = engine3
-        .add_nzb_bytes("unrep.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
-    engine3.run_until_idle().await.unwrap();
-    let hist3 = engine3.get_history_item(&add3.nzo_ids[0]).unwrap().unwrap();
+    let h3 = EngineTestHarness::builder()
+        .base_dir(dir.path().join("unrep"))
+        .articles(unrep_articles)
+        .pp(PostProcessLevel::Repair)
+        .build()
+        .await;
+    let (id3, _) = h3.run_nzb("unrep.nzb", &nzb_xml).await;
+    let hist3 = h3.history(&id3);
     assert_eq!(hist3.status, "Failed");
     assert!(hist3.fail_message.contains("PAR2 repair failed"));
 
-    srv.shutdown();
-    srv_dmg.shutdown();
-    srv_unrep.shutdown();
+    h1.shutdown();
+    h2.shutdown();
+    h3.shutdown();
 }
 
 #[tokio::test]
@@ -234,37 +188,18 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             None,
         )
         .unwrap();
-        let v1 = std::fs::read(&vols[0]).unwrap();
-        let v2 = std::fs::read(&vols[1]).unwrap();
-        let v3 = std::fs::read(&vols[2]).unwrap();
-
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let keep_path = work_tmp.path().join("keep.txt");
+        let trash_path = work_tmp.path().join("trash.nfo");
+        std::fs::write(&keep_path, control_txt).unwrap();
+        std::fs::write(&trash_path, junk_nfo).unwrap();
+        let (nzb_xml, articles) = build_nzb_from_paths(
             "du-release",
-            &[
-                ("rel.part1.rar", &v1),
-                ("rel.part2.rar", &v2),
-                ("rel.part3.rar", &v3),
-                ("keep.txt", control_txt),
-                ("trash.nfo", junk_nfo),
-            ],
+            vols.iter().chain([&keep_path, &trash_path]),
             4096,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
         );
 
         // Find msg_id for rel.part3.rar and gate it behind a barrier
-        let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-            .unwrap()
-            .document;
-        let part3_mid = parsed
-            .files
-            .iter()
-            .find(|f| f.filename == "rel.part3.rar")
-            .unwrap()
-            .segments[0]
-            .message_id
-            .clone();
+        let part3_mid = file_segment_message_ids(&nzb_xml, "rel.part3.rar").remove(0);
 
         let barrier = Arc::new(Notify::new());
         let st = Arc::new(MockNntpState::default());
@@ -276,23 +211,23 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
                 inner: Box::new(ScriptedResponse::Body(articles[&part3_mid].clone())),
             },
         );
-        let srv = MockNntpServer::start_plain(st).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("du_ok"))
+            .with_state(st)
+            .pp(PostProcessLevel::Delete)
+            .configure(|cfg| {
+                cfg.direct_unpack = true;
+                cfg.cleanup_list = vec![".nfo".into()];
+            })
+            .build()
+            .await;
 
-        let mut cfg = Config::with_base_dir(dir.path().join("du_ok"));
-        cfg.direct_unpack = true;
-        cfg.default_pp = PostProcessLevel::Delete;
-        cfg.cleanup_list = vec![".nfo".into()];
-        cfg.servers.push(srv_cfg(srv.addr));
-
-        let engine = NzbEngine::new(cfg.clone()).unwrap();
-        let add = engine
-            .add_nzb_bytes("du.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
+        let nzo_id = h.add_nzb("du.nzb", &nzb_xml).await.nzo_ids[0].clone();
 
         // Spawn observer watching for `_UNPACK_<nzo_id>/video.mkv` to appear BEFORE part3 is released!
-        let unpack_probe = cfg
+        let unpack_probe = h
+            .engine
+            .config_snapshot()
             .download_dir
             .join(&nzo_id)
             .join(format!("_UNPACK_{nzo_id}"))
@@ -312,7 +247,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             b_rel.notify_one();
         });
 
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
         assert!(
             observed_early.load(std::sync::atomic::Ordering::SeqCst),
             "Direct Unpack MUST begin writing _UNPACK_ temp output as soon as volume 1 arrives"
@@ -330,13 +265,13 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             "Level 3 deleted source RARs"
         );
 
-        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = h.history(&nzo_id);
         let slog = serde_json::to_string(&hist.stage_log).unwrap();
         assert!(
             slog.contains("Direct Unpack completed"),
             "Stage log: {slog}"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 
     // 2. Encrypted RAR: wrong password pauses job (pause_on_pwrar=Pause) -> manual retry with good password succeeds!
@@ -349,11 +284,9 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             Some("correct-horse"),
         )
         .unwrap();
-        let v1 = std::fs::read(&vols[0]).unwrap();
-        let v2 = std::fs::read(&vols[1]).unwrap();
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let (nzb_xml, articles) = build_nzb_from_paths_with_meta(
             "enc-release",
-            &[("enc.part1.rar", &v1), ("enc.part2.rar", &v2)],
+            &vols,
             4096,
             NzbMeta {
                 password: Some("wrong-pw".into()),
@@ -362,32 +295,24 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             "alt.binaries.test",
             1_700_000_000,
         );
-        let st = Arc::new(MockNntpState::default());
-        st.insert_articles(articles);
-        let srv = MockNntpServer::start_plain(st).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("enc_pw"))
+            .articles(articles)
+            .pp(PostProcessLevel::Unpack) // Level 2 keeps archives!
+            .configure(|cfg| cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause)
+            .build()
+            .await;
 
-        let mut cfg = Config::with_base_dir(dir.path().join("enc_pw"));
-        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-        cfg.default_pp = PostProcessLevel::Unpack; // Level 2 keeps archives!
-        cfg.servers.push(srv_cfg(srv.addr));
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        let add = engine
-            .add_nzb_bytes("enc.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let paused = engine.get_job(&nzo_id).unwrap().unwrap();
+        let (nzo_id, paused) = h.run_nzb("enc.nzb", &nzb_xml).await;
         assert_eq!(paused.status, JobStatus::Paused);
 
         // Supply correct password via retry and complete; a queued job keeps its ID.
-        let resumed = engine
+        let resumed = h
+            .engine
             .retry_job(&nzo_id, None, Some("correct-horse".into()))
             .unwrap();
         assert_eq!(resumed.started(), Some(nzo_id.as_str()));
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
         let out_dir = dir.path().join("enc_pw/complete/enc-release");
         assert_eq!(std::fs::read(out_dir.join("secret.bin")).unwrap(), payload);
@@ -395,7 +320,7 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
             out_dir.join("enc.part1.rar").exists(),
             "Level 2 (Unpack) must preserve source archive files"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 
     // 3. ZIP, TAR, 7z, Recursive nested archive, and unwanted extension check on final file
@@ -408,63 +333,43 @@ async fn direct_unpack_fallback_passwords_formats_levels_and_cleanup() {
         sevenz_from_dir(sz_dir.path(), &sz_file);
         let sz_bytes = std::fs::read(&sz_file).unwrap();
 
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let (nzb_xml, articles) = build_nzb_simple(
             "multi-format",
             &[("nested.zip", &outer_zip), ("seven.7z", &sz_bytes)],
             8192,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
         );
-        let st = Arc::new(MockNntpState::default());
-        st.insert_articles(articles);
-        let srv = MockNntpServer::start_plain(st).await;
-
-        let mut cfg = Config::with_base_dir(dir.path().join("multi_fmt"));
-        cfg.default_pp = PostProcessLevel::Delete;
-        cfg.recursive_unpack = true;
-        cfg.servers.push(srv_cfg(srv.addr));
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine
-            .add_nzb_bytes("mf.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        engine.run_until_idle().await.unwrap();
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("multi_fmt"))
+            .articles(articles)
+            .pp(PostProcessLevel::Delete)
+            .configure(|cfg| cfg.recursive_unpack = true)
+            .build()
+            .await;
+        h.run_nzb("mf.nzb", &nzb_xml).await;
 
         let out_dir = dir.path().join("multi_fmt/complete/multi-format");
         assert_eq!(std::fs::read(out_dir.join("inner.bin")).unwrap(), payload);
         assert_eq!(std::fs::read(out_dir.join("seven.bin")).unwrap(), payload);
 
         // unwanted extension detected in final file -> Fail
-        let (bad_xml, bad_arts) = build_nzb_for_files(
-            "bad-ext",
-            &[("malware.exe", b"MZtest")],
-            1024,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
-        );
-        let st2 = Arc::new(MockNntpState::default());
-        st2.insert_articles(bad_arts);
-        let srv2 = MockNntpServer::start_plain(st2).await;
-        let mut cfg2 = Config::with_base_dir(dir.path().join("unwanted"));
-        cfg2.default_pp = PostProcessLevel::Delete;
-        cfg2.unwanted_extensions = vec!["exe".into()];
-        cfg2.unwanted_extensions_mode = UnwantedExtAction::Fail;
-        cfg2.servers.push(srv_cfg(srv2.addr));
-        let eng2 = NzbEngine::new(cfg2).unwrap();
-        let add2 = eng2
-            .add_nzb_bytes("bad.nzb", bad_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        eng2.run_until_idle().await.unwrap();
-        let h2 = eng2.get_history_item(&add2.nzo_ids[0]).unwrap().unwrap();
-        assert_eq!(h2.status, "Failed");
-        assert!(h2.fail_message.contains("Unwanted extension"));
+        let (bad_xml, bad_arts) = build_nzb_simple("bad-ext", &[("malware.exe", b"MZtest")], 1024);
+        let h2 = EngineTestHarness::builder()
+            .base_dir(dir.path().join("unwanted"))
+            .articles(bad_arts)
+            .pp(PostProcessLevel::Delete)
+            .configure(|cfg| {
+                cfg.unwanted_extensions = vec!["exe".into()];
+                cfg.unwanted_extensions_mode = UnwantedExtAction::Fail;
+            })
+            .build()
+            .await;
+        let (id2, _) = h2.run_nzb("bad.nzb", &bad_xml).await;
+        let hist2 = h2.history(&id2);
+        assert_eq!(hist2.status, "Failed");
+        assert!(hist2.fail_message.contains("Unwanted extension"));
 
-        srv.shutdown();
-        srv2.shutdown();
+        h.shutdown();
+        h2.shutdown();
     }
 }
 
@@ -514,9 +419,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
         "alt.binaries.tv.hd",
         1_700_000_000,
     );
-    let nzb_doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
+    let nzb_doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
 
     // API category ("movies") beats NZB category ("books")
     let c1 = resolve_category(
@@ -581,28 +484,30 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
         1_700_000_000,
     );
 
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(sort_arts);
-    let srv = MockNntpServer::start_plain(st).await;
+    let categories = cfg.categories;
+    let h = EngineTestHarness::builder()
+        .base_dir(dir.path())
+        .articles(sort_arts)
+        .configure(move |c| {
+            c.categories = categories;
+            c.sorting.push(SortingRule {
+                name: "TV".into(),
+                enabled: true,
+                sort_type: SortType::Tv,
+                template: "%sn/Season %0s/%sn - S%0sE%0e%ext".into(),
+                categories: vec!["tv".into()],
+                min_size_bytes: 0,
+                multipart_label: String::new(),
+            });
+        })
+        .build()
+        .await;
+    h.engine.pause_global(Some("Test pause".into())).await;
 
-    cfg.servers.push(srv_cfg(srv.addr));
-    cfg.sorting.push(SortingRule {
-        name: "TV".into(),
-        enabled: true,
-        sort_type: SortType::Tv,
-        template: "%sn/Season %0s/%sn - S%0sE%0e%ext".into(),
-        categories: vec!["tv".into()],
-        min_size_bytes: 0,
-        multipart_label: String::new(),
-    });
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    engine.pause_global(Some("Test pause".into())).await;
-
-    let add_norm = engine
-        .add_nzb_bytes(
+    let add_norm = h
+        .add_nzb_with_opts(
             "norm.nzb",
-            sort_xml.as_bytes(),
+            &sort_xml,
             AddJobOptions {
                 name: Some("My.Show.S02E05.Pilot".into()),
                 category: Some("tv".into()),
@@ -610,12 +515,11 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let add_force = engine
-        .add_nzb_bytes(
+        .await;
+    let add_force = h
+        .add_nzb_with_opts(
             "force.nzb",
-            sort_xml.as_bytes(),
+            &sort_xml,
             AddJobOptions {
                 name: Some("My.Show.S02E05.Pilot".into()),
                 category: Some("tv".into()),
@@ -623,21 +527,13 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
 
     // Only Force job runs while globally paused!
-    engine.run_until_idle().await.unwrap();
-    assert_eq!(
-        engine
-            .get_history_item(&add_force.nzo_ids[0])
-            .unwrap()
-            .unwrap()
-            .status,
-        "Completed"
-    );
+    h.run_until_idle().await;
+    assert_eq!(h.history(&add_force.nzo_ids[0]).status, "Completed");
     assert!(
-        engine.get_job(&add_norm.nzo_ids[0]).unwrap().is_some(),
+        h.engine.get_job(&add_norm.nzo_ids[0]).unwrap().is_some(),
         "Normal job must remain queued while globally paused"
     );
 
@@ -652,7 +548,7 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     );
     assert_eq!(std::fs::read(&sorted_path).unwrap(), mkv_magic_payload);
 
-    srv.shutdown();
+    h.shutdown();
 }
 /// Legacy RAR sets past `.r99` sort alphabetically as `.r00..r99, .rar, .s00`; posters and
 /// indexers often emit NZBs in that order. Download must still feed Direct Unpack in volume
@@ -669,50 +565,23 @@ async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
     names.extend(["rel.s00".to_string(), "rel.s01".to_string()]);
 
     let work_tmp = tempdir().unwrap();
-    let vols =
+    let mut vols =
         create_rar4_volumes(&[("video.mkv", &payload)], work_tmp.path(), &names, None).unwrap();
     assert_eq!(vols.len(), VOLUME_COUNT);
-    let mut files: Vec<(String, Vec<u8>)> = names
-        .iter()
-        .zip(&vols)
-        .map(|(name, path)| (name.clone(), std::fs::read(path).unwrap()))
-        .collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(files[99].0, "rel.r99");
-    assert_eq!(files[100].0, "rel.rar");
-    let file_refs: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(n, d)| (n.as_str(), d.as_slice()))
-        .collect();
+    vols.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    assert_eq!(vols[99].file_name().unwrap(), "rel.r99");
+    assert_eq!(vols[100].file_name().unwrap(), "rel.rar");
 
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "du-legacy-rollover",
-        &file_refs,
-        4096,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles);
-    let srv = MockNntpServer::start_plain(st).await;
+    let (nzb_xml, articles) = build_nzb_from_paths("du-legacy-rollover", &vols, 4096);
+    let h = EngineTestHarness::builder()
+        .base_dir(dir.path().join("du_legacy"))
+        .articles(articles)
+        .pp(PostProcessLevel::Delete)
+        .configure(|cfg| cfg.direct_unpack = true)
+        .build()
+        .await;
 
-    let mut cfg = Config::with_base_dir(dir.path().join("du_legacy"));
-    cfg.direct_unpack = true;
-    cfg.default_pp = PostProcessLevel::Delete;
-    cfg.servers.push(srv_cfg(srv.addr));
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    let add = engine
-        .add_nzb_bytes(
-            "du-legacy.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-    engine.run_until_idle().await.unwrap();
+    let (nzo_id, _) = h.run_nzb("du-legacy.nzb", &nzb_xml).await;
 
     let out_dir = dir.path().join("du_legacy/complete/du-legacy-rollover");
     assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
@@ -725,14 +594,14 @@ async fn direct_unpack_legacy_rollover_volumes_from_alphabetical_nzb() {
         "Level 3 deleted rolled-over RARs"
     );
 
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed");
     let slog = serde_json::to_string(&hist.stage_log).unwrap();
     assert!(
         slog.contains("Direct Unpack completed"),
         "Stage log: {slog}"
     );
-    srv.shutdown();
+    h.shutdown();
 }
 
 /// While a download is still transferring, the queue reports Direct Unpack progress as
@@ -748,73 +617,47 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
     let vols =
         create_rar4_volumes(&[("video.mkv", &payload)], work_tmp.path(), &names, None).unwrap();
     assert_eq!(vols.len(), 4);
-    let files: Vec<(String, Vec<u8>)> = names
-        .iter()
-        .zip(&vols)
-        .map(|(name, path)| (name.clone(), std::fs::read(path).unwrap()))
-        .collect();
-    let file_refs: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(n, d)| (n.as_str(), d.as_slice()))
-        .collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "du-progress",
-        &file_refs,
-        4096,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (nzb_xml, articles) = build_nzb_from_paths("du-progress", &vols, 4096);
 
     // Hold every article of the last volume until progress has been observed.
-    let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
-    let last = doc
-        .files
-        .iter()
-        .find(|f| f.filename == "rel.part4.rar")
-        .expect("last volume in NZB");
+    let last_mids = file_segment_message_ids(&nzb_xml, "rel.part4.rar");
+    assert!(!last_mids.is_empty(), "last volume in NZB");
     let st = Arc::new(MockNntpState::default());
     let mut gates = Vec::new();
-    for seg in &last.segments {
+    for mid in &last_mids {
         let gate = Arc::new(Notify::new());
         st.push_script(
-            &seg.message_id,
+            mid,
             ScriptedResponse::BarrierThen {
                 barrier: gate.clone(),
-                inner: Box::new(ScriptedResponse::Body(articles[&seg.message_id].clone())),
+                inner: Box::new(ScriptedResponse::Body(articles[mid].clone())),
             },
         );
         gates.push(gate);
     }
     st.insert_articles(articles);
-    let srv = MockNntpServer::start_plain(st).await;
 
-    let mut cfg = Config::with_base_dir(dir.path().join("du_progress"));
-    cfg.direct_unpack = true;
-    cfg.default_pp = PostProcessLevel::Delete;
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
-    let nzo_id = engine
-        .add_nzb_bytes(
-            "du-progress.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
+    let h = EngineTestHarness::builder()
+        .base_dir(dir.path().join("du_progress"))
+        .with_state(st)
+        .pp(PostProcessLevel::Delete)
+        .configure(|cfg| cfg.direct_unpack = true)
+        .build()
+        .await;
+    let nzo_id = h
+        .add_nzb("du-progress.nzb", &nzb_xml)
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
-    assert_eq!(engine.direct_unpack_progress(&nzo_id), None);
+    assert_eq!(h.engine.direct_unpack_progress(&nzo_id), None);
 
     let runner = {
-        let engine = engine.clone();
+        let engine = h.engine.clone();
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     let mut seen = None;
     for _ in 0..400 {
-        seen = engine.direct_unpack_progress(&nzo_id);
+        seen = h.engine.direct_unpack_progress(&nzo_id);
         if seen.as_deref() == Some("03/04") {
             break;
         }
@@ -825,35 +668,23 @@ async fn direct_unpack_progress_is_reported_while_downloading() {
         Some("03/04"),
         "progress while part4 is held"
     );
-    assert_eq!(
-        engine.get_job(&nzo_id).unwrap().unwrap().status,
-        JobStatus::Downloading
-    );
+    assert_eq!(h.job(&nzo_id).status, JobStatus::Downloading);
     for gate in &gates {
         gate.notify_one();
     }
     runner.await.unwrap();
 
-    assert_eq!(engine.direct_unpack_progress(&nzo_id), None);
+    assert_eq!(h.engine.direct_unpack_progress(&nzo_id), None);
     let out_dir = dir.path().join("du_progress/complete/du-progress");
     assert_eq!(std::fs::read(out_dir.join("video.mkv")).unwrap(), payload);
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed");
     let slog = serde_json::to_string(&hist.stage_log).unwrap();
     assert!(
         slog.contains("Direct Unpack completed"),
         "Stage log: {slog}"
     );
-    srv.shutdown();
-}
-
-#[cfg(unix)]
-fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dir).unwrap();
-    let p = dir.join(name);
-    std::fs::write(&p, body).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.shutdown();
 }
 
 async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
@@ -874,17 +705,8 @@ async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
     let dir = tempdir().unwrap();
     let payload: Vec<u8> = (0..6000usize).map(|i| (i * 7 % 251) as u8).collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "cancel-script",
-        &[("data.bin", payload.as_slice())],
-        2048,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles);
-    let srv = MockNntpServer::start_plain(st).await;
+    let (nzb_xml, articles) =
+        build_nzb_simple("cancel-script", &[("data.bin", payload.as_slice())], 2048);
 
     // An aborted attempt did not fail on its own: its failure URL is never fetched.
     let http_state = Arc::new(MockHttpState::default());
@@ -896,6 +718,7 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
 
     let base = dir.path().join("cancel_script");
     let script_dir = base.join("scripts");
+    std::fs::create_dir_all(&script_dir).unwrap();
     let mark = dir.path().join("mark");
     write_exec_script(
         &script_dir,
@@ -905,16 +728,21 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
             m = mark.display()
         ),
     );
-    let mut cfg = Config::with_base_dir(&base);
-    cfg.script_dir = Some(script_dir);
-    cfg.default_pp = PostProcessLevel::Delete;
-    cfg.new_nzb_on_failure = true;
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
-    let nzo_id = engine
-        .add_nzb_bytes(
+    let h = EngineTestHarness::builder()
+        .base_dir(&base)
+        .articles(articles)
+        .pp(PostProcessLevel::Delete)
+        .configure(|cfg| {
+            cfg.script_dir = Some(script_dir);
+            cfg.new_nzb_on_failure = true;
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
+    let nzo_id = h
+        .add_nzb_with_opts(
             "cancel-script.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 script: Some("slow.sh".into()),
                 failure_url: Some(http_srv.url("/nzb/replacement")),
@@ -922,7 +750,6 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
     assert!(
@@ -998,10 +825,10 @@ async fn cancel_pp_kills_a_running_script_and_keeps_published_files() {
         "old job row removed"
     );
     assert!(engine.get_history_item(&nzo_id).unwrap().is_none());
-    let new_job = engine.get_job(&new_id).unwrap().unwrap();
+    let new_job = h.job(&new_id);
     assert_eq!(new_job.script, "slow.sh");
     assert_eq!(new_job.pp_level, PostProcessLevel::Delete);
-    srv.shutdown();
+    h.shutdown();
 }
 
 /// `cancel_pp` before publishing (here while a PAR2 volume is being fetched) leaves the
@@ -1021,34 +848,10 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
         &[(0, 2), (2, 2)],
     )
     .unwrap();
-    let mut entries: Vec<(String, Vec<u8>)> = vec![("alpha.bin".into(), data.clone())];
-    for p in &par2 {
-        entries.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            std::fs::read(p).unwrap(),
-        ));
-    }
-    let refs: Vec<(&str, &[u8])> = entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "cancel-par2",
-        &refs,
-        512,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
-    let alpha = doc
-        .files
-        .iter()
-        .find(|f| f.filename == "alpha.bin")
-        .unwrap();
-    let missing = alpha.segments[1].message_id.clone();
+    let (nzb_xml, articles) =
+        build_nzb_from_paths("cancel-par2", std::iter::once(&src).chain(&par2), 512);
+    let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
+    let missing = file_segment_message_ids(&nzb_xml, "alpha.bin").remove(1);
     let st = Arc::new(MockNntpState::default());
     st.insert_articles(articles.clone());
     st.articles.lock().remove(&missing);
@@ -1067,38 +870,29 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
             vol_ids.push(seg.message_id.clone());
         }
     }
-    let srv = MockNntpServer::start_plain(st.clone()).await;
 
     let base = dir.path().join("cancel_par2");
-    let mut cfg = Config::with_base_dir(&base);
-    cfg.default_pp = PostProcessLevel::Repair;
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
-    let nzo_id = engine
-        .add_nzb_bytes(
-            "cancel-par2.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
+    let h = EngineTestHarness::builder()
+        .base_dir(&base)
+        .with_state(st.clone())
+        .pp(PostProcessLevel::Repair)
+        .build()
+        .await;
+    let nzo_id = h
+        .add_nzb("cancel-par2.nzb", &nzb_xml)
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
     let runner = {
-        let engine = engine.clone();
+        let engine = h.engine.clone();
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     wait_for("a recovery volume request", || {
         vol_ids.iter().any(|id| st.requests_for(id) > 0)
     })
     .await;
-    assert!(engine
-        .get_job(&nzo_id)
-        .unwrap()
-        .unwrap()
-        .status
-        .is_postproc());
-    assert!(engine.cancel_postproc(&nzo_id));
+    assert!(h.job(&nzo_id).status.is_postproc());
+    assert!(h.engine.cancel_postproc(&nzo_id));
     for _ in 0..vol_ids.len() * 2 {
         gate.notify_one();
     }
@@ -1107,18 +901,18 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
         .expect("PP worker stops")
         .unwrap();
 
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Failed");
     assert_eq!(hist.fail_message, "Post-processing was aborted");
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let job = h.job(&nzo_id);
     assert!(!job.published);
     assert!(
         job.work_dir.exists(),
         "unpublished attempt keeps its working directory"
     );
     assert!(!base.join("complete/cancel-par2").exists());
-    assert!(engine.history_retry_available(&nzo_id));
-    srv.shutdown();
+    assert!(h.engine.history_retry_available(&nzo_id));
+    h.shutdown();
 }
 
 /// While post-processing fetches PAR2 recovery volumes the job is back in the Queue as
@@ -1140,28 +934,9 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         &[(0, 2), (2, 4)],
     )
     .unwrap();
-    let mut entries: Vec<(String, Vec<u8>)> = vec![("beta.bin".into(), data.clone())];
-    for p in &par2 {
-        entries.push((
-            p.file_name().unwrap().to_string_lossy().into_owned(),
-            std::fs::read(p).unwrap(),
-        ));
-    }
-    let refs: Vec<(&str, &[u8])> = entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "fetch-proj",
-        &refs,
-        512,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-        .unwrap()
-        .document;
+    let (nzb_xml, articles) =
+        build_nzb_from_paths("fetch-proj", std::iter::once(&src).chain(&par2), 512);
+    let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
     let beta = doc.files.iter().find(|f| f.filename == "beta.bin").unwrap();
     let missing = beta.segments[1].clone();
     let st = Arc::new(MockNntpState::default());
@@ -1183,15 +958,19 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         }
         vol_sizes.push(f.segments.iter().map(|s| s.bytes).sum::<u64>());
     }
-    let srv = MockNntpServer::start_plain(st.clone()).await;
 
     let base = dir.path().join("fetch_proj");
-    let mut cfg = Config::with_base_dir(&base);
-    cfg.default_pp = PostProcessLevel::Repair;
-    cfg.api_key = "fetch_key".into();
-    cfg.url_base = "/nzb/".into();
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(&base)
+        .with_state(st.clone())
+        .pp(PostProcessLevel::Repair)
+        .configure(|cfg| {
+            cfg.api_key = "fetch_key".into();
+            cfg.url_base = "/nzb/".into();
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
     let (addr, http) = nzbrush_api::spawn_http_server(engine.clone(), "127.0.0.1:0")
         .await
         .unwrap();
@@ -1212,14 +991,9 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
                 .unwrap()
         }
     };
-    let nzo_id = engine
-        .add_nzb_bytes(
-            "fetch-proj.nzb",
-            nzb_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
+    let nzo_id = h
+        .add_nzb("fetch-proj.nzb", &nzb_xml)
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
     let runner = {
@@ -1295,12 +1069,12 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
         .expect("PP worker finishes")
         .unwrap();
     assert!(engine.par2_fetch_progress().is_empty());
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed", "{}", hist.fail_message);
     let q = get(&api, "queue").await;
     assert_eq!(q["queue"]["noofslots"], 0, "{q}");
     http.abort();
-    srv.shutdown();
+    h.shutdown();
 }
 
 /// With `script_can_fail` off a failing script does not decide the result: the job
@@ -1310,50 +1084,42 @@ async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
 async fn failing_script_without_script_can_fail_completes_and_keeps_exit_code() {
     let dir = tempdir().unwrap();
     let payload: Vec<u8> = (0..3000usize).map(|i| (i * 11 % 241) as u8).collect();
-    let (nzb_xml, articles) = build_nzb_for_files(
-        "script-exit",
-        &[("data.bin", payload.as_slice())],
-        2048,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let st = Arc::new(MockNntpState::default());
-    st.insert_articles(articles);
-    let srv = MockNntpServer::start_plain(st).await;
+    let (nzb_xml, articles) =
+        build_nzb_simple("script-exit", &[("data.bin", payload.as_slice())], 2048);
     let base = dir.path().join("script_exit");
     let script_dir = base.join("scripts");
+    std::fs::create_dir_all(&script_dir).unwrap();
     write_exec_script(&script_dir, "fail.sh", "#!/bin/sh\necho failing\nexit 3\n");
-    let mut cfg = Config::with_base_dir(&base);
-    cfg.script_dir = Some(script_dir);
-    cfg.script_can_fail = false;
-    cfg.default_pp = PostProcessLevel::Delete;
-    cfg.servers.push(srv_cfg(srv.addr));
-    let engine = NzbEngine::new(cfg).unwrap();
-    let nzo_id = engine
-        .add_nzb_bytes(
+    let h = EngineTestHarness::builder()
+        .base_dir(&base)
+        .articles(articles)
+        .pp(PostProcessLevel::Delete)
+        .configure(|cfg| {
+            cfg.script_dir = Some(script_dir);
+            cfg.script_can_fail = false;
+        })
+        .build()
+        .await;
+    let (nzo_id, _) = h
+        .run_nzb_with_opts(
             "script-exit.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 script: Some("fail.sh".into()),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    engine.run_until_idle().await.unwrap();
+        .await;
 
-    let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+    let hist = h.history(&nzo_id);
     assert_eq!(hist.status, "Completed");
-    let logs = engine.get_script_logs(&nzo_id).unwrap();
+    let logs = h.engine.get_script_logs(&nzo_id).unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].exit_code, 3);
     assert!(logs[0].output.contains("failing"));
     let slog = serde_json::to_string(&hist.stage_log).unwrap();
     assert!(slog.contains("exited with code 3"), "Stage log: {slog}");
-    srv.shutdown();
+    h.shutdown();
 }
 
 /// End-to-end reproduction of missing `.nfo` omitted from NZB while protected by PAR2, AND
@@ -1377,31 +1143,16 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         std::fs::write(&nfo_src, vec![b'I'; 479]).unwrap();
 
         let par2_paths =
-            create_par2_set(&[zip_src, nfo_src], &src_dir, "release", 1024, &[(0, 1)]).unwrap();
+            create_par2_set(&[zip_src.clone(), nfo_src], &src_dir, "release", 1024, &[(0, 1)])
+                .unwrap();
 
         // Build NZB with release.zip + .par2 index + .vol00+01.par2 (NO release.nfo!).
-        let mut entries: Vec<(String, Vec<u8>)> = vec![("release.zip".into(), zip_bytes)];
-        for p in &par2_paths {
-            entries.push((
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            ));
-        }
-        let refs: Vec<(&str, &[u8])> = entries
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let (nzb_xml, articles) = build_nzb_from_paths(
             "missing-nfo-e2e",
-            &refs,
+            std::iter::once(&zip_src).chain(&par2_paths),
             512,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
         );
-        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-            .unwrap()
-            .document;
+        let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
         let st = Arc::new(MockNntpState::default());
         st.insert_articles(articles);
         let mut vol_seg_ids = Vec::new();
@@ -1413,25 +1164,16 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
                 }
             }
         }
-        let srv = MockNntpServer::start_plain(st.clone()).await;
 
-        let mut cfg = Config::with_base_dir(dir.path().join("run_missing_nfo"));
-        cfg.default_pp = PostProcessLevel::Delete;
-        cfg.servers.push(srv_cfg(srv.addr));
-        let engine = NzbEngine::new(cfg).unwrap();
-        let nzo_id = engine
-            .add_nzb_bytes(
-                "missing-nfo-e2e.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        engine.run_until_idle().await.unwrap();
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("run_missing_nfo"))
+            .with_state(st.clone())
+            .pp(PostProcessLevel::Delete)
+            .build()
+            .await;
+        let (nzo_id, _) = h.run_nzb("missing-nfo-e2e.nzb", &nzb_xml).await;
 
-        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = h.history(&nzo_id);
         assert_eq!(hist.status, "Completed", "history: {hist:?}");
         for mid in &vol_seg_ids {
             assert_eq!(
@@ -1440,19 +1182,14 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
                 "recovery segment {mid} must not be requested when only ignored .nfo is missing"
             );
         }
-        let storage = std::path::PathBuf::from(&hist.storage);
-        let published_video = if storage.is_file() {
-            storage
-        } else {
-            storage.join("movie.mp4")
-        };
+        let published_video = published_file_path(&hist.storage, "movie.mp4");
         assert_eq!(std::fs::read(&published_video).unwrap(), video_bytes);
         let slog = serde_json::to_string(&hist.stage_log).unwrap();
         assert!(
             slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"),
             "stage log should record ignored .nfo: {slog}"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 
     // Case 2: Real data file is damaged, and 2 multi-segment `.vol` recovery volumes have only
@@ -1475,38 +1212,18 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         )
         .unwrap();
 
-        let mut entries: Vec<(String, Vec<u8>)> = vec![("archive.bin".into(), data)];
-        for p in &par2_paths {
-            entries.push((
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            ));
-        }
-        let refs: Vec<(&str, &[u8])> = entries
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let (nzb_xml, articles) = build_nzb_from_paths(
             "partial-vol-e2e",
-            &refs,
+            std::iter::once(&data_src).chain(&par2_paths),
             512,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
         );
-        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-            .unwrap()
-            .document;
+        let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
         let st = Arc::new(MockNntpState::default());
         st.insert_articles(articles);
 
         // Remove 1 segment from archive.bin (requires 1 PAR2 recovery block).
-        let data_file = doc
-            .files
-            .iter()
-            .find(|f| f.filename == "archive.bin")
-            .unwrap();
-        st.articles.lock().remove(&data_file.segments[2].message_id);
+        let data_mids = file_segment_message_ids(&nzb_xml, "archive.bin");
+        st.articles.lock().remove(&data_mids[2]);
 
         // Keep ONLY segment 0 of each `.vol` recovery volume; remove segments 1..N (430).
         let mut vol_count = 0usize;
@@ -1523,24 +1240,15 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         }
         assert_eq!(vol_count, 2);
 
-        let srv = MockNntpServer::start_plain(st).await;
-        let mut cfg = Config::with_base_dir(dir.path().join("run_partial_vol"));
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(srv_cfg(srv.addr));
-        let engine = NzbEngine::new(cfg).unwrap();
-        let nzo_id = engine
-            .add_nzb_bytes(
-                "partial-vol-e2e.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap()
-            .nzo_ids[0]
-            .clone();
-        engine.run_until_idle().await.unwrap();
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("run_partial_vol"))
+            .with_state(st)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (nzo_id, _) = h.run_nzb("partial-vol-e2e.nzb", &nzb_xml).await;
 
-        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = h.history(&nzo_id);
         assert_eq!(hist.status, "Failed", "history: {hist:?}");
         assert!(
             hist.fail_message
@@ -1555,6 +1263,6 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
             ),
             "stage log must report 0 complete / 2 partial / 0 usable blocks: {slog}"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 }

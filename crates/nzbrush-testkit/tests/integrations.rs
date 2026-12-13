@@ -1,4 +1,7 @@
+mod common;
+
 use axum::http::StatusCode;
+use common::EngineTestHarness;
 use nzbrush_api::spawn_http_server;
 #[cfg(unix)]
 use nzbrush_core::config::{
@@ -11,6 +14,8 @@ use nzbrush_core::config::{
 use nzbrush_core::migrate::import_legacy_ini;
 use nzbrush_core::schedule::local_timezone;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+#[cfg(unix)]
+use nzbrush_testkit::fixtures::write_exec_script;
 use nzbrush_testkit::fixtures::{build_three_part_fixture, sha256_hex, THREE_PART_SHA256};
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use nzbrush_testkit::mock_nntp::{generate_test_tls_certs, MockNntpServer, MockNntpState};
@@ -23,16 +28,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
-
-#[cfg(unix)]
-fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let p = dir.join(name);
-    std::fs::write(&p, body).unwrap();
-    let mut perms = std::fs::metadata(&p).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&p, perms).unwrap();
-}
 
 #[tokio::test]
 async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
@@ -121,92 +116,75 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
 
     // 2. SOCKS5 wrong password -> MUST pause for credential recovery and NEVER fall back to direct connection!
     {
-        let direct_nntp_st = Arc::new(MockNntpState::default());
-        direct_nntp_st.insert_articles(fixture.articles.clone());
-        let direct_srv = MockNntpServer::start_plain(direct_nntp_st.clone()).await;
-
-        let mut cfg = Config::with_base_dir(dir.path().join("socks_badauth"));
-        cfg.default_pp = PostProcessLevel::Download;
-        cfg.proxy = ProxyConfig {
-            socks5_url: Some(format!("socks5://puser:WRONG@{}", socks_proxy.addr)),
-            ..Default::default()
-        };
-        cfg.servers.push(ServerConfig {
-            name: "direct_target".into(),
-            host: "127.0.0.1".into(),
-            port: direct_srv.addr.port(),
-            connections: 1,
-            timeout_secs: 5,
-            ..ServerConfig::default()
-        });
-        let engine = NzbEngine::new(cfg).unwrap();
-        let add = engine
-            .add_nzb_bytes(
-                "t.nzb",
-                fixture.nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        engine.run_until_idle().await.unwrap();
+        let socks_bad = format!("socks5://puser:WRONG@{}", socks_proxy.addr);
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("socks_badauth"))
+            .server_name("direct_target")
+            .connections(1)
+            .articles(fixture.articles.clone())
+            .pp(PostProcessLevel::Download)
+            .configure(move |cfg| {
+                cfg.proxy = ProxyConfig {
+                    socks5_url: Some(socks_bad),
+                    ..Default::default()
+                };
+            })
+            .build()
+            .await;
+        let add = h.add_nzb("t.nzb", &fixture.nzb_xml).await;
+        h.run_until_idle().await;
 
         assert_eq!(
-            direct_nntp_st
+            h.state
                 .sessions_opened
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "MUST NOT bypass failing SOCKS5 proxy with direct connection"
         );
         assert!(
-            engine.is_global_paused(),
+            h.engine.is_global_paused(),
             "SOCKS5 auth rejection must pause queue for credential recovery"
         );
-        assert!(engine.get_history_item(&add.nzo_ids[0]).unwrap().is_none());
-        let job = engine.get_job(&add.nzo_ids[0]).unwrap().unwrap();
+        assert!(h.engine.get_history_item(&add.nzo_ids[0]).unwrap().is_none());
+        let job = h.job(&add.nzo_ids[0]);
         assert_eq!(job.status, nzbrush_core::state::JobStatus::Queued);
         assert!(job.fail_message.contains("SOCKS5"), "{}", job.fail_message);
         assert!(!job.fail_message.contains("WRONG"));
 
         // Updating proxy credentials and resuming completes over the SOCKS5 tunnel.
         let fixed_socks = format!("socks5://puser:ppass@{}", socks_proxy.addr);
-        engine.update_config(|c| c.proxy.socks5_url = Some(fixed_socks));
-        engine.resume_global().await;
-        engine.run_until_idle().await.unwrap();
-        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
-        assert_eq!(h.status, "Completed");
-        direct_srv.shutdown();
+        h.engine.update_config(|c| c.proxy.socks5_url = Some(fixed_socks));
+        h.engine.resume_global().await;
+        h.run_until_idle().await;
+        assert_eq!(h.history(&add.nzo_ids[0]).status, "Completed");
     }
 
     // 3. HTTP CONNECT proxy for NNTP + HTTP forward proxy for URL fetch
     {
-        let plain_st = Arc::new(MockNntpState::default());
-        plain_st.insert_articles(fixture.articles.clone());
-        let plain_srv = MockNntpServer::start_plain(plain_st.clone()).await;
-
         let hp_st = Arc::new(MockProxyState::default());
         let http_proxy = MockHttpProxy::start(hp_st.clone()).await;
+        let hp_url = format!("http://{}", http_proxy.addr);
 
-        let mut cfg = Config::with_base_dir(dir.path().join("http_connect"));
-        cfg.default_pp = PostProcessLevel::Download;
-        cfg.proxy = ProxyConfig {
-            http_proxy: Some(format!("http://{}", http_proxy.addr)),
-            nntp_over_http_connect: true,
-            ..Default::default()
-        };
-        cfg.servers.push(ServerConfig {
-            name: "connect_nntp".into(),
-            host: "127.0.0.1".into(),
-            port: plain_srv.addr.port(),
-            connections: 1,
-            timeout_secs: 5,
-            ..ServerConfig::default()
-        });
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path().join("http_connect"))
+            .server_name("connect_nntp")
+            .connections(1)
+            .articles(fixture.articles.clone())
+            .pp(PostProcessLevel::Download)
+            .configure(move |cfg| {
+                cfg.proxy = ProxyConfig {
+                    http_proxy: Some(hp_url),
+                    nntp_over_http_connect: true,
+                    ..Default::default()
+                };
+            })
+            .build()
+            .await;
+        h.engine
             .add_nzb_url(&http_srv.url("/test.nzb"), AddJobOptions::default())
             .await
             .unwrap();
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
         let out = std::fs::read(
             dir.path()
@@ -217,8 +195,6 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         let evs = hp_st.events.lock().clone();
         assert!(evs.iter().any(|e| e.protocol == "http_connect"));
         assert!(evs.iter().any(|e| e.protocol == "http_forward"));
-        plain_srv.shutdown();
-        http_proxy.shutdown();
     }
 
     // 4. Inbound Reverse Proxy: non-root `url_base="/nzbrush"` & `xff_trusted_hosts`
@@ -360,81 +336,78 @@ exit 0
         ),
     );
 
-    let nntp_st = Arc::new(MockNntpState::default());
-    nntp_st.insert_articles(fixture.articles.clone());
-    let nntp_srv = MockNntpServer::start_plain(nntp_st).await;
-
     let smtp_st = Arc::new(MockSmtpState::default());
     let smtp_srv = MockSmtpServer::start(smtp_st.clone()).await;
+    let smtp_port = smtp_srv.addr.port();
 
     let http_st = Arc::new(MockHttpState::default());
     *http_st.fail_webhook.lock() = true; // Webhook fails with 500 -> SMTP & Script MUST still succeed!
     let http_srv = MockHttpServer::start(http_st.clone()).await;
+    let webhook_url = http_srv.url("/webhook");
 
-    let mut cfg = Config::with_base_dir(dir.path());
-    cfg.api_key = "apikey-secret-999".into();
-    cfg.script_dir = Some(script_dir.clone());
-    cfg.pre_script = Some("pre.sh".into());
-    cfg.end_queue_script = Some("eoq.sh".into());
-    cfg.script_can_fail = true;
-    cfg.default_pp = PostProcessLevel::Download;
-    cfg.categories.push(CategoryConfig {
-        name: "special".into(),
-        order: 1,
-        pp: Some(PostProcessLevel::Download),
-        script: Some("post.sh".into()),
-        dir: "special_out".into(),
-        priority: Some(Priority::Normal),
-        groups: vec![],
-    });
-    cfg.servers.push(ServerConfig {
-        name: "s1".into(),
-        host: "127.0.0.1".into(),
-        port: nntp_srv.addr.port(),
-        connections: 1,
-        timeout_secs: 5,
-        ..ServerConfig::default()
-    });
-    cfg.notifications = vec![
-        NotificationChannel {
-            name: "bad_webhook".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Webhook {
-                url: http_srv.url("/webhook"),
-                headers: HashMap::new(),
-            },
-            events: vec![NotifyEvent::Complete],
-            categories: vec![],
-        },
-        NotificationChannel {
-            name: "good_smtp".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Smtp {
-                host: "127.0.0.1".into(),
-                port: smtp_srv.addr.port(),
-                username: String::new(),
-                password: String::new(),
-                from: "nzbrush@local".into(),
-                to: vec!["user@local".into()],
-                template: Some("Event={event} Cat={category} Title={title}".into()),
-                tls_mode: nzbrush_core::config::SmtpTlsMode::Plain,
-                custom_ca_pem: None,
-            },
-            events: vec![NotifyEvent::Complete],
-            categories: vec!["special".into()],
-        },
-        NotificationChannel {
-            name: "good_script".into(),
-            enabled: true,
-            kind: NotificationChannelKind::Script {
-                script_name: "notify.sh".into(),
-            },
-            events: vec![NotifyEvent::Complete, NotifyEvent::QueueDone],
-            categories: vec![],
-        },
-    ];
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(dir.path())
+        .server_name("s1")
+        .connections(1)
+        .articles(fixture.articles.clone())
+        .pp(PostProcessLevel::Download)
+        .configure(move |cfg| {
+            cfg.api_key = "apikey-secret-999".into();
+            cfg.script_dir = Some(script_dir.clone());
+            cfg.pre_script = Some("pre.sh".into());
+            cfg.end_queue_script = Some("eoq.sh".into());
+            cfg.script_can_fail = true;
+            cfg.categories.push(CategoryConfig {
+                name: "special".into(),
+                order: 1,
+                pp: Some(PostProcessLevel::Download),
+                script: Some("post.sh".into()),
+                dir: "special_out".into(),
+                priority: Some(Priority::Normal),
+                groups: vec![],
+            });
+            cfg.notifications = vec![
+                NotificationChannel {
+                    name: "bad_webhook".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Webhook {
+                        url: webhook_url,
+                        headers: HashMap::new(),
+                    },
+                    events: vec![NotifyEvent::Complete],
+                    categories: vec![],
+                },
+                NotificationChannel {
+                    name: "good_smtp".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Smtp {
+                        host: "127.0.0.1".into(),
+                        port: smtp_port,
+                        username: String::new(),
+                        password: String::new(),
+                        from: "nzbrush@local".into(),
+                        to: vec!["user@local".into()],
+                        template: Some("Event={event} Cat={category} Title={title}".into()),
+                        tls_mode: nzbrush_core::config::SmtpTlsMode::Plain,
+                        custom_ca_pem: None,
+                    },
+                    events: vec![NotifyEvent::Complete],
+                    categories: vec!["special".into()],
+                },
+                NotificationChannel {
+                    name: "good_script".into(),
+                    enabled: true,
+                    kind: NotificationChannelKind::Script {
+                        script_name: "notify.sh".into(),
+                    },
+                    events: vec![NotifyEvent::Complete, NotifyEvent::QueueDone],
+                    categories: vec![],
+                },
+            ];
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
 
     // 1. Pre-queue rejection produces NO job
     let rej = engine
@@ -524,10 +497,6 @@ exit 0
         .iter()
         .any(|d| d.channel == "bad_webhook" && !d.success));
     assert!(deliv.iter().any(|d| d.channel == "good_smtp" && d.success));
-
-    nntp_srv.shutdown();
-    smtp_srv.shutdown();
-    http_srv.shutdown();
 }
 
 #[tokio::test]
@@ -763,35 +732,28 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
 #[tokio::test]
 async fn api_contract_auth_backup_schedule_migration_and_client_flow() {
     let fixture = build_three_part_fixture();
-    let dir = tempdir().unwrap();
-
-    let nntp_st = Arc::new(MockNntpState::default());
-    nntp_st.insert_articles(fixture.articles.clone());
-    let nntp_srv = MockNntpServer::start_plain(nntp_st).await;
-
-    let mut cfg = Config::with_base_dir(dir.path());
-    cfg.api_key = "full-api-key".into();
-    cfg.nzb_key = "only-nzb-key".into();
-    cfg.default_pp = PostProcessLevel::Download;
-    cfg.servers.push(ServerConfig {
-        name: "primary".into(),
-        host: "127.0.0.1".into(),
-        port: nntp_srv.addr.port(),
-        connections: 2,
-        timeout_secs: 5,
-        ..ServerConfig::default()
-    });
-    cfg.schedules.push(ScheduleItem {
-        id: "midnight_limit".into(),
-        enabled: true,
-        days: vec![],
-        hour: 0,
-        minute: 0,
-        priority: 10,
-        action: ScheduleAction::SpeedLimit { bps: 512_000 },
-    });
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .server_name("primary")
+        .connections(2)
+        .articles(fixture.articles.clone())
+        .pp(PostProcessLevel::Download)
+        .configure(|cfg| {
+            cfg.api_key = "full-api-key".into();
+            cfg.nzb_key = "only-nzb-key".into();
+            cfg.schedules.push(ScheduleItem {
+                id: "midnight_limit".into(),
+                enabled: true,
+                days: vec![],
+                hour: 0,
+                minute: 0,
+                priority: 10,
+                action: ScheduleAction::SpeedLimit { bps: 512_000 },
+            });
+        })
+        .build()
+        .await;
+    let dir = &h.dir;
+    let engine = &h.engine;
     let (addr, srv_h) = spawn_http_server(engine.clone(), "127.0.0.1:0")
         .await
         .unwrap();
@@ -1099,5 +1061,4 @@ newzbin = alt.binaries.movies*
     assert!(!rep_json.contains("topsecretpw"));
 
     srv_h.abort();
-    nntp_srv.shutdown();
 }

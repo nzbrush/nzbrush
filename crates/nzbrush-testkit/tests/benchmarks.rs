@@ -1,9 +1,13 @@
-use nzbrush_core::config::{Config, PostProcessLevel, ServerConfig};
+mod common;
+
+use common::EngineTestHarness;
+use nzbrush_core::config::PostProcessLevel;
 use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::par2::create_par2_set;
-use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::{build_nzb_for_files, sha256_hex};
-use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
+use nzbrush_testkit::fixtures::{
+    build_nzb_for_files, build_nzb_from_paths_with_meta, file_segment_message_ids, sha256_hex,
+};
+use nzbrush_testkit::mock_nntp::MockNntpState;
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::tempdir;
@@ -32,7 +36,6 @@ async fn run_bench_scenario(
     rtt_ms: usize,
     with_par2_damage: bool,
 ) -> BenchResult {
-    let dir = tempdir().unwrap();
     let src_dir = tempdir().unwrap();
     let data_path = src_dir.path().join("bench.bin");
     std::fs::write(&data_path, payload).unwrap();
@@ -46,20 +49,9 @@ async fn run_bench_scenario(
             &[(0, 2)],
         )
         .unwrap();
-        let mut files = vec![("bench.bin".to_string(), payload.to_vec())];
-        for p in &par2_paths {
-            files.push((
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            ));
-        }
-        let refs: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        build_nzb_for_files(
+        build_nzb_from_paths_with_meta(
             "bench-job",
-            &refs,
+            std::iter::once(&data_path).chain(&par2_paths),
             seg_size,
             NzbMeta::default(),
             "alt.binaries.bench",
@@ -81,55 +73,40 @@ async fn run_bench_scenario(
     st.rtt_ms.store(rtt_ms, std::sync::atomic::Ordering::SeqCst);
 
     if with_par2_damage {
-        let parsed = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-            .unwrap()
-            .document;
-        let bin_file = parsed
-            .files
-            .iter()
-            .find(|f| f.filename == "bench.bin")
-            .unwrap();
-        st.articles.lock().remove(&bin_file.segments[0].message_id);
+        let first_mid = &file_segment_message_ids(&nzb_xml, "bench.bin")[0];
+        st.articles.lock().remove(first_mid);
     }
 
-    let srv = MockNntpServer::start_plain(st).await;
-
-    let mut cfg = Config::with_base_dir(dir.path());
-    cfg.articles_per_request = pipeline_depth;
-    cfg.direct_write = direct_write;
-    cfg.article_cache_limit_bytes = 2 * 1024 * 1024;
-    cfg.default_pp = if with_par2_damage {
+    let pp = if with_par2_damage {
         PostProcessLevel::Repair
     } else {
         PostProcessLevel::Download
     };
-    cfg.servers.push(ServerConfig {
-        name: "bench".into(),
-        host: "127.0.0.1".into(),
-        port: srv.addr.port(),
-        connections,
-        priority: 0,
-        timeout_secs: 15,
-        ..ServerConfig::default()
-    });
+    let h = EngineTestHarness::builder()
+        .with_state(st)
+        .server_name("bench")
+        .connections(connections)
+        .primary_server_cfg(|srv| srv.timeout_secs = 15)
+        .articles_per_request(pipeline_depth)
+        .direct_write(direct_write)
+        .pp(pp)
+        .configure(|cfg| cfg.article_cache_limit_bytes = 2 * 1024 * 1024)
+        .build()
+        .await;
 
-    let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        .add_nzb_bytes("bench.nzb", nzb_xml.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
+    h.add_nzb("bench.nzb", &nzb_xml).await;
 
     let t0 = Instant::now();
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
     let elapsed = t0.elapsed();
 
     // Verify correctness BEFORE recording benchmark metrics (requirement!)
-    let published = dir.path().join("complete/bench-job/bench.bin");
+    let published = h.complete_dir().join("bench-job/bench.bin");
     let got = std::fs::read(&published).unwrap();
     assert_eq!(sha256_hex(&got), sha256_hex(payload));
 
-    let diag = engine.diagnostics();
-    srv.shutdown();
+    let diag = h.engine.diagnostics();
+    h.shutdown();
 
     let secs = elapsed.as_secs_f64().max(0.0001);
     BenchResult {

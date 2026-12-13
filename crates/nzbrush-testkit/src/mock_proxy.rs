@@ -53,7 +53,13 @@ impl MockSocks5Proxy {
         }
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for MockSocks5Proxy {
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }
@@ -193,7 +199,13 @@ impl MockHttpProxy {
         }
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for MockHttpProxy {
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }

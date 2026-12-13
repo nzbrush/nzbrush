@@ -1,85 +1,68 @@
+mod common;
+
+use common::EngineTestHarness;
 use jiff::Timestamp;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     Config, EncryptedArchivePolicy, NotificationChannel, NotificationChannelKind, NotifyEvent,
-    PostProcessLevel, RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig,
+    PostProcessLevel, RssFeedConfig, ScheduleAction, ScheduleItem,
 };
 use nzbrush_core::migrate::import_legacy_queue_json;
-use nzbrush_core::nzb::NzbMeta;
 use nzbrush_core::rar::{create_rar4_volumes_real, create_rar5_volumes};
 use nzbrush_core::rar4_lz::decode_rar4_unicode_name;
 use nzbrush_core::schedule::local_timezone;
 use nzbrush_core::state::{JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{
-    build_nzb_for_files, build_three_part_fixture, sha256_hex, THREE_PART_SHA256,
+    build_nzb_from_paths, build_nzb_simple, build_three_part_fixture, sha256_hex,
+    THREE_PART_SHA256,
 };
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
-use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-fn local_srv(name: &str, port: u16, conns: usize) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: conns,
-        priority: 0,
-        enabled: true,
-        ..Default::default()
-    }
-}
-
 /// Reproduces 3-part NZB with 2 connections, pipeline depth 1, and `max_inflight_articles = 1`.
 /// Previously deadlocked with 0 BODY requests; must complete cleanly with all 3 BODY requests.
 #[tokio::test]
 async fn test_inflight_limit_1_with_2_connections_no_deadlock() {
-    let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
+    let h = EngineTestHarness::builder()
+        .server_name("srv1")
+        .connections(2)
+        .articles(fix.articles.clone())
+        .articles_per_request(1)
+        .configure(|cfg| cfg.max_inflight_articles = 1)
+        .build()
+        .await;
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(fix.articles.clone());
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("inflight1"));
-    cfg.servers = vec![local_srv("srv1", nntp.addr.port(), 2)];
-    cfg.articles_per_request = 1;
-    cfg.max_inflight_articles = 1;
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    let out = engine
-        .add_nzb_bytes(
+    let out = h
+        .add_nzb_with_opts(
             "three.nzb",
-            fix.nzb_xml.as_bytes(),
+            &fix.nzb_xml,
             AddJobOptions {
                 name: Some("three_part_inflight1".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = out.nzo_ids[0].clone();
 
-    let res = tokio::time::timeout(Duration::from_secs(5), engine.run_until_idle())
+    let res = tokio::time::timeout(Duration::from_secs(5), h.engine.run_until_idle())
         .await
         .expect("Download must NOT deadlock when max_inflight_articles=1 and connections=2!");
     res.unwrap();
 
-    assert_eq!(nntp_state.bodies_completed.load(Ordering::SeqCst), 3);
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(h.state.bodies_completed.load(Ordering::SeqCst), 3);
+    let job = h.job(&nzo_id);
     assert_eq!(job.status, JobStatus::Completed);
     let final_file = job.final_dir.unwrap().join("payload.bin");
     assert_eq!(
         sha256_hex(&std::fs::read(final_file).unwrap()),
         THREE_PART_SHA256
     );
-
-    nntp.shutdown();
 }
 
 /// Unicode multi-volume RAR5 with final-volume CRC32, streaming compressed Direct Unpack,
@@ -104,27 +87,7 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
         None,
     )
     .unwrap();
-    let r5_inputs: Vec<(String, Vec<u8>)> = r5_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            )
-        })
-        .collect();
-    let r5_refs: Vec<(&str, &[u8])> = r5_inputs
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (r5_xml, r5_art) = build_nzb_for_files(
-        "r5_uni_job",
-        &r5_refs,
-        16384,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (r5_xml, r5_art) = build_nzb_from_paths("r5_uni_job", &r5_vols, 16384);
 
     // 2. Genuine RAR 2.9 compressed + AES-128-CBC SHA-1 multi-volume RAR4 (partial Vol1 CRC, final Vol2 CRC)
     let r4_vols = create_rar4_volumes_real(
@@ -135,43 +98,25 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
         Some("LegacyPass29!"),
     )
     .unwrap();
-    let r4_inputs: Vec<(String, Vec<u8>)> = r4_vols
-        .iter()
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read(p).unwrap(),
-            )
+    let (r4_xml, r4_art) = build_nzb_from_paths("r4_v29_job", &r4_vols, 16384);
+
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("rar_data"))
+        .server_name("srv1")
+        .connections(2)
+        .articles(r5_art)
+        .articles(r4_art)
+        .configure(|cfg| {
+            cfg.direct_unpack = true;
+            cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
         })
-        .collect();
-    let r4_refs: Vec<(&str, &[u8])> = r4_inputs
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let (r4_xml, r4_art) = build_nzb_for_files(
-        "r4_v29_job",
-        &r4_refs,
-        16384,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+        .build()
+        .await;
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(r5_art);
-    nntp_state.insert_articles(r4_art);
-    let nntp = MockNntpServer::start_plain(nntp_state).await;
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("rar_data"));
-    cfg.servers = vec![local_srv("srv1", nntp.addr.port(), 2)];
-    cfg.direct_unpack = true;
-    cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let id5 = engine
-        .add_nzb_bytes(
+    let id5 = h
+        .add_nzb_with_opts(
             "r5_uni.nzb",
-            r5_xml.as_bytes(),
+            &r5_xml,
             AddJobOptions {
                 name: Some("r5_uni_release".into()),
                 pp: Some(PostProcessLevel::Delete),
@@ -179,14 +124,13 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
 
-    let id4 = engine
-        .add_nzb_bytes(
+    let id4 = h
+        .add_nzb_with_opts(
             "r4_v29.nzb",
-            r4_xml.as_bytes(),
+            &r4_xml,
             AddJobOptions {
                 name: Some("r4_v29_release".into()),
                 password: Some("LegacyPass29!".into()),
@@ -195,20 +139,19 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
 
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    let j5 = engine.get_job(&id5).unwrap().unwrap();
+    let j5 = h.job(&id5);
     assert_eq!(j5.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(j5.final_dir.unwrap().join("影片_测试_äöü.txt")).unwrap()),
         expected_sha
     );
 
-    let j4 = engine.get_job(&id4).unwrap().unwrap();
+    let j4 = h.job(&id4);
     assert_eq!(j4.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(j4.final_dir.unwrap().join("legacy_v29.txt")).unwrap()),
@@ -216,11 +159,8 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
     );
 
     // 3. RAR4 LHD_UNICODE filename decoder verification (ASCII + encoded UTF-16 "café")
-    // high_byte=0x00; flags=0b00_00_00_01 => 3 ASCII ('c','a','f') + 1 high_byte|0xE9 ('é')
     let raw_rar4_unicode = b"cafe\x00\x00\x01caf\xE9";
     assert_eq!(decode_rar4_unicode_name(raw_rar4_unicode, true), "café");
-
-    nntp.shutdown();
 }
 
 /// `move_nzf_bulk` (`name=top/bottom/up/down` + `size`), `speedlimit` percentage semantics
@@ -229,7 +169,7 @@ async fn test_real_rar_unicode_multivol_crc_rar29_and_streaming_du() {
 async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
     let tmp = TempDir::new().unwrap();
     let d = vec![0x42u8; 4096];
-    let (xml, _art) = build_nzb_for_files(
+    let (xml, _art) = build_nzb_simple(
         "four_files",
         &[
             ("f0.bin", &d),
@@ -238,9 +178,6 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
             ("f3.bin", &d),
         ],
         4096,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
     );
 
     let mut cfg = Config::with_base_dir(tmp.path().join("api_p1"));
@@ -453,30 +390,28 @@ async fn test_configurable_script_env_prefixes() {
     }
 
     let fix = build_three_part_fixture();
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(fix.articles.clone());
-    let nntp = MockNntpServer::start_plain(nntp_state).await;
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("script_data"));
-    cfg.servers = vec![local_srv("srv1", nntp.addr.port(), 2)];
-    cfg.script_dir = Some(script_dir);
-    cfg.script_env_prefixes = vec!["NZBRUSH_".into(), "LEGACY_".into()];
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    engine
-        .add_nzb_bytes(
-            "s.nzb",
-            fix.nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("PrefixJob".into()),
-                script: Some("dump_env.sh".into()),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    engine.run_until_idle().await.unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("script_data"))
+        .server_name("srv1")
+        .connections(2)
+        .articles(fix.articles.clone())
+        .configure(|cfg| {
+            cfg.script_dir = Some(script_dir);
+            cfg.script_env_prefixes = vec!["NZBRUSH_".into(), "LEGACY_".into()];
+        })
+        .build()
+        .await;
+    h.run_nzb_with_opts(
+        "s.nzb",
+        &fix.nzb_xml,
+        AddJobOptions {
+            name: Some("PrefixJob".into()),
+            script: Some("dump_env.sh".into()),
+            pp: Some(PostProcessLevel::Delete),
+            ..Default::default()
+        },
+    )
+    .await;
 
     let dumped = std::fs::read_to_string(&out_file).unwrap();
     assert!(dumped.contains("CUSTOM_DIR="));
@@ -495,8 +430,6 @@ async fn test_configurable_script_env_prefixes() {
     let parsed_files: Vec<String> =
         serde_json::from_str(files_line).expect("CUSTOM_FILES must be a valid JSON array");
     assert_eq!(parsed_files, vec!["payload.bin".to_string()]);
-
-    nntp.shutdown();
 }
 
 /// Enabled `ReadRss` schedule disables regular periodic RSS polling, Apprise `post://` works,

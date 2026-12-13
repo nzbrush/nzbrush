@@ -212,7 +212,13 @@ impl MockNntpServer {
         }
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for MockNntpServer {
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }

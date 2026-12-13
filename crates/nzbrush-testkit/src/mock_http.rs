@@ -78,7 +78,13 @@ impl MockHttpServer {
         format!("http://{}{}", self.addr, path)
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }

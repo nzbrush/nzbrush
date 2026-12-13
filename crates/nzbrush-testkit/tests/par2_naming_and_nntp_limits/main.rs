@@ -1,17 +1,20 @@
+#[path = "../common/mod.rs"]
+mod common;
 mod auth_and_backup_limits;
 mod par2_alias_prefix_safety;
 
+use common::EngineTestHarness;
 use nzbrush_api::spawn_http_server;
 use nzbrush_core::config::{
     Config, NotificationChannel, NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority,
-    ServerConfig,
 };
-use nzbrush_core::nzb::{parse_nzb, NzbMeta};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::{JobStatus, SegmentState};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{
-    build_nzb_for_files, build_three_part_fixture, sha256_hex, THREE_PART_SHA256,
+    build_nzb_from_paths, build_nzb_simple, build_three_part_fixture, deterministic_bytes,
+    file_segment_message_ids, named_server_cfg, read_published_payload, sha256_hex,
+    THREE_PART_SHA256,
 };
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::collections::HashSet;
@@ -19,64 +22,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-
-pub(crate) fn local_srv(name: &str, port: u16, conns: usize, priority: u8) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: conns,
-        priority,
-        enabled: true,
-        timeout_secs: 5,
-        ..Default::default()
-    }
-}
-
-pub(crate) fn make_deterministic_payload(size: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; size];
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    for b in &mut buf {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *b = (state >> 56) as u8;
-    }
-    buf
-}
-
-pub(crate) fn read_published_payload(final_dir: &std::path::Path) -> Vec<u8> {
-    let direct = final_dir.join("payload.bin");
-    if direct.exists() {
-        return std::fs::read(&direct).unwrap();
-    }
-    let bins: Vec<_> = std::fs::read_dir(final_dir)
-        .unwrap_or_else(|e| panic!("failed to read final_dir {}: {e}", final_dir.display()))
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
-        .collect();
-    assert_eq!(
-        bins.len(),
-        1,
-        "expected exactly one published .bin payload in {}, got {:?}",
-        final_dir.display(),
-        bins
-    );
-    std::fs::read(&bins[0]).unwrap()
-}
-
-pub(crate) fn collect_file_message_ids(nzb_xml: &str, target_filename: &str) -> Vec<String> {
-    let parsed = parse_nzb(nzb_xml.as_bytes(), false).unwrap();
-    parsed
-        .document
-        .files
-        .into_iter()
-        .find(|f| f.filename == target_filename)
-        .map(|f| f.segments.into_iter().map(|s| s.message_id).collect())
-        .unwrap_or_default()
-}
 
 /// Verifies `.volSTART+COUNT.par2` and `.volSTART-END.par2` (plus uppercase/leading zeros)
 /// behave equivalently: when payload data is intact and optional recovery volumes are missing
@@ -88,7 +33,7 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
     let payload_dir = tmp.path().join("src");
     std::fs::create_dir_all(&payload_dir).unwrap();
 
-    let payload = make_deterministic_payload(192 * 1024);
+    let payload = deterministic_bytes(192 * 1024, 1);
     let expected_sha = sha256_hex(&payload);
     let payload_path = payload_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
@@ -110,47 +55,39 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
             ("proof.par2", &idx_bytes),
             (vol_name, &vol_bytes),
         ];
-        let (nzb_xml, mut articles) = build_nzb_for_files(
-            &format!("equiv-{label}"),
-            &files,
-            16_384,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
-        );
+        let (nzb_xml, mut articles) = build_nzb_simple(&format!("equiv-{label}"), &files, 16_384);
 
         // Remove ONLY the optional recovery volume articles so the server returns 430 for them
-        let vol_mids = collect_file_message_ids(&nzb_xml, vol_name);
+        let vol_mids = file_segment_message_ids(&nzb_xml, vol_name);
         assert!(!vol_mids.is_empty());
         for mid in &vol_mids {
             articles.remove(mid);
         }
 
-        let nntp_state = Arc::new(MockNntpState::default());
-        nntp_state.insert_articles(articles);
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join(format!("run_{label}")))
+            .articles(articles)
+            .server_name("sim")
+            .connections(4)
+            .configure(|cfg| cfg.pre_check = true)
+            .build()
+            .await;
 
-        let mut cfg = Config::with_base_dir(tmp.path().join(format!("run_{label}")));
-        cfg.servers = vec![local_srv("sim", nntp.addr.port(), 4, 0)];
-        cfg.pre_check = true;
-        let engine = NzbEngine::new(cfg).unwrap();
-
-        let add = engine
-            .add_nzb_bytes(
+        let add = h
+            .add_nzb_with_opts(
                 &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     name: Some(format!("equiv_{label}")),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await;
         let nzo_id = add.nzo_ids[0].clone();
 
         // Confirm classification stored in SQLite
-        let db_files = engine.get_job_files(&nzo_id).unwrap();
+        let db_files = h.engine.get_job_files(&nzo_id).unwrap();
         let idx_rec = db_files
             .iter()
             .find(|f| f.filename == "proof.par2")
@@ -159,9 +96,9 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
         let vol_rec = db_files.iter().find(|f| f.filename == vol_name).unwrap();
         assert!(vol_rec.is_par2 && vol_rec.is_par2_recovery);
 
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let job = h.job(&nzo_id);
         assert_eq!(
             job.status,
             JobStatus::Completed,
@@ -175,7 +112,7 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
         );
 
         // Optional recovery volume articles must never have been requested
-        let requested: HashSet<String> = nntp_state.requested_ids.lock().iter().cloned().collect();
+        let requested: HashSet<String> = h.state.requested_ids.lock().iter().cloned().collect();
         for mid in &vol_mids {
             assert!(
                 !requested.contains(mid),
@@ -183,7 +120,7 @@ async fn test_par2_range_and_plus_recovery_volume_equivalence_when_optional_volu
             );
         }
 
-        nntp.shutdown();
+        h.shutdown();
     }
 }
 
@@ -197,7 +134,7 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
     std::fs::create_dir_all(&payload_dir).unwrap();
 
     let slice_size = 16_384usize;
-    let payload = make_deterministic_payload(12 * slice_size);
+    let payload = deterministic_bytes(12 * slice_size, 2);
     let expected_sha = sha256_hex(&payload);
     let payload_path = payload_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
@@ -223,48 +160,36 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         ("repairset.vol01-03.par2", &vol_2_bytes), // 2 slices (exact cover for 2 missing slices)
         ("repairset.vol03-07.par2", &vol_4_bytes), // 4 slices (overshoot; should NOT be fetched)
     ];
-    let (nzb_xml, mut articles) = build_nzb_for_files(
-        "range-repair",
-        &files,
-        slice_size,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (nzb_xml, mut articles) = build_nzb_simple("range-repair", &files, slice_size);
 
     // Drop exactly 2 aligned segments of payload.bin (2 slices missing)
-    let payload_mids = collect_file_message_ids(&nzb_xml, "payload.bin");
+    let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
     articles.remove(&payload_mids[2]);
     articles.remove(&payload_mids[7]);
 
-    let vol2_mids = collect_file_message_ids(&nzb_xml, "repairset.vol01-03.par2");
-    let vol4_mids = collect_file_message_ids(&nzb_xml, "repairset.vol03-07.par2");
+    let vol2_mids = file_segment_message_ids(&nzb_xml, "repairset.vol01-03.par2");
+    let vol4_mids = file_segment_message_ids(&nzb_xml, "repairset.vol03-07.par2");
 
-    let nntp_state = Arc::new(MockNntpState::default());
-    nntp_state.insert_articles(articles);
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("run_repair"))
+        .articles(articles)
+        .server_name("sim")
+        .connections(4)
+        .build()
+        .await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("run_repair"));
-    cfg.servers = vec![local_srv("sim", nntp.addr.port(), 4, 0)];
-    let engine = NzbEngine::new(cfg).unwrap();
-
-    let add = engine
-        .add_nzb_bytes(
+    let (_, job) = h
+        .run_nzb_with_opts(
             "range-repair.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 name: Some("range_repair".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
+        .await;
 
-    engine.run_until_idle().await.unwrap();
-
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(
         job.status,
         JobStatus::Completed,
@@ -277,7 +202,7 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         expected_sha
     );
 
-    let requested: HashSet<String> = nntp_state.requested_ids.lock().iter().cloned().collect();
+    let requested: HashSet<String> = h.state.requested_ids.lock().iter().cloned().collect();
     for mid in &vol2_mids {
         assert!(
             requested.contains(mid),
@@ -291,7 +216,7 @@ async fn test_par2_range_recovery_volume_fetches_by_missing_slice_count_and_repa
         );
     }
 
-    nntp.shutdown();
+    h.shutdown();
 }
 
 /// Verifies historical jobs whose `.volSTART-END.par2` rows were persisted as `is_par2_recovery=0`
@@ -305,7 +230,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
     std::fs::create_dir_all(&payload_dir).unwrap();
 
     let slice_size = 16_384usize;
-    let payload = make_deterministic_payload(4 * slice_size);
+    let payload = deterministic_bytes(4 * slice_size, 3);
     let expected_sha = sha256_hex(&payload);
     let payload_path = payload_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
@@ -326,48 +251,40 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
         ("legacy.par2", &idx_bytes),
         ("legacy.vol31-63.par2", &vol_bytes),
     ];
-    let (nzb_xml, mut articles) = build_nzb_for_files(
-        "legacy-reclassify",
-        &files,
-        slice_size,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
+    let (nzb_xml, mut articles) = build_nzb_simple("legacy-reclassify", &files, slice_size);
 
     // Optional recovery volume is absent on server (430)
-    let vol_mids = collect_file_message_ids(&nzb_xml, "legacy.vol31-63.par2");
+    let vol_mids = file_segment_message_ids(&nzb_xml, "legacy.vol31-63.par2");
     for mid in &vol_mids {
         articles.remove(mid);
     }
-    let payload_mids = collect_file_message_ids(&nzb_xml, "payload.bin");
+    let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
     assert_eq!(payload_mids.len(), 4);
 
     // --- Part A: Failed job normal Retry ---
     {
-        let nntp_state = Arc::new(MockNntpState::default());
-        nntp_state.insert_articles(articles.clone());
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join("legacy_retry"))
+            .articles(articles.clone())
+            .server_name("sim")
+            .connections(2)
+            .build()
+            .await;
+        let engine = &h.engine;
 
-        let base_dir = tmp.path().join("legacy_retry");
-        let mut cfg = Config::with_base_dir(&base_dir);
-        cfg.servers = vec![local_srv("sim", nntp.addr.port(), 2, 0)];
-        let engine = NzbEngine::new(cfg).unwrap();
-
-        let add = engine
-            .add_nzb_bytes(
+        let add = h
+            .add_nzb_with_opts(
                 "legacy-retry.nzb",
-                nzb_xml.as_bytes(),
+                &nzb_xml,
                 AddJobOptions {
                     name: Some("legacy_retry_job".into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await;
         let nzo_id = add.nzo_ids[0].clone();
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let job = h.job(&nzo_id);
         std::fs::create_dir_all(&job.work_dir).unwrap();
 
         // Simulate pre-fix state: segment 1 of payload.bin was already verified on disk,
@@ -453,16 +370,16 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             "already-verified segment 1 must be preserved across normal Retry"
         );
 
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
-        let done = engine.get_job(&nzo_id).unwrap().unwrap();
+        let done = h.job(&nzo_id);
         assert_eq!(done.status, JobStatus::Completed);
         assert_eq!(
             sha256_hex(&read_published_payload(&done.final_dir.unwrap())),
             expected_sha
         );
 
-        let requested: HashSet<String> = nntp_state.requested_ids.lock().iter().cloned().collect();
+        let requested: HashSet<String> = h.state.requested_ids.lock().iter().cloned().collect();
         assert!(
             !requested.contains(&payload_mids[0]),
             "already-verified segment 1 must NOT be re-requested on Retry"
@@ -471,7 +388,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
             assert!(!requested.contains(mid));
         }
 
-        nntp.shutdown();
+        h.shutdown();
     }
 
     // --- Part B: Old Queued job restart read-back ---
@@ -483,7 +400,7 @@ async fn test_historical_misclassified_range_par2_reclassifies_on_retry_and_rest
         let base_dir = tmp.path().join("legacy_restart");
         let make_cfg = || {
             let mut cfg = Config::with_base_dir(&base_dir);
-            cfg.servers = vec![local_srv("sim", nntp.addr.port(), 2, 0)];
+            cfg.servers = vec![named_server_cfg("sim", nntp.addr.port(), 2, 0)];
             cfg
         };
 
@@ -607,35 +524,33 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             q.push_back(ip_limit_line.to_string());
             q.push_back(ip_limit_line.to_string());
         }
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join("limit_recover"))
+            .with_state(nntp_state.clone())
+            .server_name("newshosting_sim")
+            .connections(2)
+            .primary_server_cfg(|srv| {
+                srv.username = "alice".into();
+                srv.password = "secret".into();
+            })
+            .configure(|cfg| cfg.max_art_tries = 4)
+            .build()
+            .await;
+        h.engine
+            .set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let mut cfg = Config::with_base_dir(tmp.path().join("limit_recover"));
-        let mut srv = local_srv("newshosting_sim", nntp.addr.port(), 2, 0);
-        srv.username = "alice".into();
-        srv.password = "secret".into();
-        cfg.servers = vec![srv];
-        cfg.max_art_tries = 4;
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        engine.set_connection_limit_backoff_base(Duration::from_millis(15));
-
-        let add = engine
-            .add_nzb_bytes(
+        let (_, job) = h
+            .run_nzb_with_opts(
                 "recover502.nzb",
-                fix.nzb_xml.as_bytes(),
+                &fix.nzb_xml,
                 AddJobOptions {
                     name: Some("recover_after_502".into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Completed);
         assert!(job.fail_message.is_empty());
         assert_eq!(
@@ -643,7 +558,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
             THREE_PART_SHA256
         );
         assert_eq!(nntp_state.bodies_completed.load(Ordering::SeqCst), 3);
-        nntp.shutdown();
+        h.shutdown();
     }
 
     // --- Part B: Persistent 502 simultaneous IP limit pauses recoverably with verbatim provider text ---
@@ -651,31 +566,35 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
         *nntp_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
-
-        let mut cfg = Config::with_base_dir(tmp.path().join("limit_persistent"));
-        cfg.api_key = "testkey".into();
-        let mut srv = local_srv("newshosting_sim", nntp.addr.port(), 4, 0);
-        srv.username = "alice".into();
-        srv.password = "secret".into();
-        cfg.servers = vec![srv];
-        cfg.max_art_tries = 2;
-
-        let engine = NzbEngine::new(cfg).unwrap();
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join("limit_persistent"))
+            .with_state(nntp_state.clone())
+            .server_name("newshosting_sim")
+            .connections(4)
+            .primary_server_cfg(|srv| {
+                srv.username = "alice".into();
+                srv.password = "secret".into();
+            })
+            .configure(|cfg| {
+                cfg.api_key = "testkey".into();
+                cfg.max_art_tries = 2;
+            })
+            .build()
+            .await;
+        let engine = &h.engine;
         engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-        let add = engine
-            .add_nzb_bytes(
+        let add = h
+            .add_nzb_with_opts(
                 "persistent502.nzb",
-                fix.nzb_xml.as_bytes(),
+                &fix.nzb_xml,
                 AddJobOptions {
                     name: Some("persistent_502_job".into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await;
         let nzo_id = add.nzo_ids[0].clone();
 
         // Execute one download scheduling pass
@@ -782,7 +701,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         );
 
         srv_handle.abort();
-        nntp.shutdown();
+        h.shutdown();
     }
 
     // --- Part C: Ordinary credential error (502 Authentication failed) is distinct from IP limit ---
@@ -790,38 +709,40 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         let nntp_state = Arc::new(MockNntpState::default());
         nntp_state.insert_articles(fix.articles.clone());
         *nntp_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
-
-        let mut cfg = Config::with_base_dir(tmp.path().join("auth_error"));
-        let mut srv = local_srv("bad_creds_sim", nntp.addr.port(), 2, 0);
-        srv.username = "alice".into();
-        srv.password = "wrong".into();
-        cfg.servers = vec![srv];
-
-        let engine = NzbEngine::new(cfg).unwrap();
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join("auth_error"))
+            .with_state(nntp_state)
+            .server_name("bad_creds_sim")
+            .connections(2)
+            .primary_server_cfg(|srv| {
+                srv.username = "alice".into();
+                srv.password = "wrong".into();
+            })
+            .build()
+            .await;
+        let engine = &h.engine;
         let test_res = engine
             .test_server_connection(&engine.config_snapshot().servers[0])
             .await;
         assert!(!test_res.ok);
         assert_eq!(test_res.category, "auth_failed");
 
-        let add = engine
-            .add_nzb_bytes(
+        let add = h
+            .add_nzb_with_opts(
                 "authfail.nzb",
-                fix.nzb_xml.as_bytes(),
+                &fix.nzb_xml,
                 AddJobOptions {
                     name: Some("auth_fail_job".into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await;
         let nzo_id = add.nzo_ids[0].clone();
 
         engine.download_next_job().await.unwrap();
 
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let job = h.job(&nzo_id);
         assert_eq!(job.status, JobStatus::Queued);
         assert!(job.fail_message.contains("502 Authentication failed"));
         let diag = engine.diagnostics();
@@ -832,7 +753,7 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         );
         let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
         assert!(segs.iter().all(|s| s.state == SegmentState::Pending));
-        nntp.shutdown();
+        h.shutdown();
     }
 
     // --- Part D: True 430 missing article contrast ---
@@ -841,38 +762,35 @@ async fn test_nntp_502_simultaneous_ip_limit_recovers_pauses_and_contrasts_with_
         nntp_state.insert_articles(fix.articles.clone());
         nntp_state.push_script("part2@nzbrush.invalid", ScriptedResponse::NotFound430);
         nntp_state.articles.lock().remove("part2@nzbrush.invalid");
-        let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
+        let h = EngineTestHarness::builder()
+            .base_dir(tmp.path().join("true_430"))
+            .with_state(nntp_state)
+            .server_name("sim")
+            .connections(2)
+            .build()
+            .await;
 
-        let mut cfg = Config::with_base_dir(tmp.path().join("true_430"));
-        cfg.servers = vec![local_srv("sim", nntp.addr.port(), 2, 0)];
-        let engine = NzbEngine::new(cfg).unwrap();
-
-        let add = engine
-            .add_nzb_bytes(
+        let (nzo_id, job) = h
+            .run_nzb_with_opts(
                 "true430.nzb",
-                fix.nzb_xml.as_bytes(),
+                &fix.nzb_xml,
                 AddJobOptions {
                     name: Some("true_430_job".into()),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
+            .await;
 
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(job.fail_message, "Download failed - Not on your server(s)");
-        let hist = engine.get_history_item(&nzo_id).unwrap().unwrap();
+        let hist = h.history(&nzo_id);
         assert_eq!(hist.status, "Failed");
         assert_eq!(hist.fail_message, "Download failed - Not on your server(s)");
-        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = h.engine.get_file_segments(&nzo_id, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Missing);
-        assert!(!engine.is_global_paused());
-        nntp.shutdown();
+        assert!(!h.engine.is_global_paused());
+        h.shutdown();
     }
 }
 
@@ -887,29 +805,36 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(fix.articles.clone());
     *nntp_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("force_auth"));
-    cfg.notifications = vec![NotificationChannel {
-        name: "pause_audit_webhook".into(),
-        enabled: true,
-        kind: NotificationChannelKind::Webhook {
-            url: "http://127.0.0.1:1/unreachable".into(),
-            headers: std::collections::HashMap::new(),
-        },
-        events: vec![NotifyEvent::PauseResume],
-        categories: vec![],
-    }];
-    let mut srv = local_srv("primary_auth", nntp.addr.port(), 4, 0);
-    srv.username = "alice".into();
-    srv.password = "wrong".into();
-    cfg.servers = vec![srv.clone()];
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("force_auth"))
+        .with_state(nntp_state.clone())
+        .server_name("primary_auth")
+        .connections(4)
+        .primary_server_cfg(|srv| {
+            srv.username = "alice".into();
+            srv.password = "wrong".into();
+        })
+        .configure(|cfg| {
+            cfg.notifications = vec![NotificationChannel {
+                name: "pause_audit_webhook".into(),
+                enabled: true,
+                kind: NotificationChannelKind::Webhook {
+                    url: "http://127.0.0.1:1/unreachable".into(),
+                    headers: std::collections::HashMap::new(),
+                },
+                events: vec![NotifyEvent::PauseResume],
+                categories: vec![],
+            }];
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
 
-    let add = engine
-        .add_nzb_bytes(
+    let add = h
+        .add_nzb_with_opts(
             "force-auth.nzb",
-            fix.nzb_xml.as_bytes(),
+            &fix.nzb_xml,
             AddJobOptions {
                 name: Some("force_auth_job".into()),
                 priority: Some(Priority::Force),
@@ -917,8 +842,7 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = add.nzo_ids[0].clone();
 
     let mut loop_iterations = 0usize;
@@ -939,7 +863,7 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
         nntp_state.sessions_opened.load(Ordering::SeqCst)
     );
     assert!(engine.is_global_paused());
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let job = h.job(&nzo_id);
     assert_eq!(job.status, JobStatus::Queued);
     assert!(job.fail_message.contains("502 Authentication failed"));
     assert_eq!(engine.list_warnings().unwrap().len(), 1);
@@ -948,11 +872,12 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
     // Fix credentials via live `upsert_server`: Force job should immediately become runnable
     // and complete with exact payload SHA-256 and cleared transient warnings.
     *nntp_state.auth_error_always.lock() = None;
+    let mut srv = engine.config_snapshot().servers[0].clone();
     srv.password = "correct".into();
     engine.upsert_server(srv);
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    let done = h.job(&nzo_id);
     assert_eq!(done.status, JobStatus::Completed);
     assert!(done.fail_message.is_empty());
     assert!(done.warnings.is_empty());
@@ -960,7 +885,7 @@ async fn test_force_priority_job_with_auth_failure_does_not_busy_loop() {
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
         THREE_PART_SHA256
     );
-    nntp.shutdown();
+    h.shutdown();
 }
 
 /// Verifies that when a healthy primary returns `430` (missing article) and a lower-priority
@@ -979,51 +904,49 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
             .articles
             .lock()
             .remove("part2@nzbrush.invalid");
-        let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
         let backup_state = Arc::new(MockNntpState::default());
         *backup_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
-        let backup = MockNntpServer::start_plain(backup_state.clone()).await;
 
-        let mut cfg = Config::with_base_dir(
-            tmp.path()
-                .join(format!("primary_430_backup_auth_{backup_optional}")),
-        );
-        let srv_primary = local_srv("primary", primary.addr.port(), 2, 0);
-        let mut srv_backup = local_srv("backup_bad_auth", backup.addr.port(), 2, 1);
-        srv_backup.optional = backup_optional;
-        srv_backup.username = "bob".into();
-        srv_backup.password = "wrong".into();
-        cfg.servers = vec![srv_primary, srv_backup];
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        let add = engine
-            .add_nzb_bytes(
+        let h = EngineTestHarness::builder()
+            .base_dir(
+                tmp.path()
+                    .join(format!("primary_430_backup_auth_{backup_optional}")),
+            )
+            .with_state(primary_state)
+            .server_name("primary")
+            .connections(2)
+            .add_plain_server(backup_state, move |srv| {
+                srv.name = "backup_bad_auth".into();
+                srv.display_name = "backup_bad_auth".into();
+                srv.optional = backup_optional;
+                srv.username = "bob".into();
+                srv.password = "wrong".into();
+            })
+            .build()
+            .await;
+        let (nzo_id, job) = h
+            .run_nzb_with_opts(
                 "missing-with-bad-backup.nzb",
-                fix.nzb_xml.as_bytes(),
+                &fix.nzb_xml,
                 AddJobOptions {
                     name: Some(format!("missing_backup_opt_{backup_optional}")),
                     pp: Some(PostProcessLevel::Delete),
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-
-        engine.run_until_idle().await.unwrap();
+            .await;
 
         assert!(
-            !engine.is_global_paused(),
+            !h.engine.is_global_paused(),
             "backup auth failure (optional={backup_optional}) must not freeze global queue when primary returned healthy 430"
         );
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(job.fail_message, "Download failed - Not on your server(s)");
-        let segs = engine.get_file_segments(&nzo_id, 0).unwrap();
+        let segs = h.engine.get_file_segments(&nzo_id, 0).unwrap();
         assert_eq!(segs[1].state, SegmentState::Missing);
 
-        let warnings = engine.list_warnings().unwrap();
+        let warnings = h.engine.list_warnings().unwrap();
         assert!(
             warnings.iter().any(|w| w.text.contains("backup_bad_auth")
                 && w.text.contains("502 Authentication failed")),
@@ -1031,8 +954,7 @@ async fn test_healthy_primary_430_with_optional_or_backup_auth_failure_does_not_
             warnings
         );
 
-        primary.shutdown();
-        backup.shutdown();
+        h.shutdown();
     }
 }
 
@@ -1056,7 +978,6 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
     let primary_state = Arc::new(MockNntpState::default());
     primary_state.insert_articles(fix.articles.clone());
     *primary_state.auth_error_always.lock() = Some("502 Authentication failed".to_string());
-    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
     // Backup only has parts 1 and 3, missing part 2 (430)
     let backup_state = Arc::new(MockNntpState::default());
@@ -1066,34 +987,40 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
         // STAT samples the first segment of each file.
         backup_state.articles.lock().remove("part1@nzbrush.invalid");
     }
-    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("primary_auth_backup_430"));
-    cfg.pre_check = pre_check;
-    let mut srv_primary = local_srv("primary_auth_fail", primary.addr.port(), 2, 0);
-    srv_primary.username = "alice".into();
-    srv_primary.password = "wrong".into();
-    let srv_backup = local_srv("backup_incomplete", backup.addr.port(), 2, 1);
-    cfg.servers = vec![srv_primary.clone(), srv_backup];
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    let add = engine
-        .add_nzb_bytes(
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("primary_auth_backup_430"))
+        .with_state(primary_state.clone())
+        .server_name("primary_auth_fail")
+        .connections(2)
+        .primary_server_cfg(|srv| {
+            srv.username = "alice".into();
+            srv.password = "wrong".into();
+        })
+        .add_plain_server(backup_state, |srv| {
+            srv.name = "backup_incomplete".into();
+            srv.display_name = "backup_incomplete".into();
+        })
+        .configure(move |cfg| cfg.pre_check = pre_check)
+        .build()
+        .await;
+    let engine = &h.engine;
+    let add = h
+        .add_nzb_with_opts(
             "primary-auth-backup-430.nzb",
-            fix.nzb_xml.as_bytes(),
+            &fix.nzb_xml,
             AddJobOptions {
                 name: Some("primary_auth_backup_430_job".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = add.nzo_ids[0].clone();
 
     engine.download_next_job().await.unwrap();
 
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let job = h.job(&nzo_id);
     assert_eq!(
         job.status,
         JobStatus::Queued,
@@ -1115,19 +1042,19 @@ async fn check_primary_auth_backup_miss(pre_check: bool) {
 
     // Fix primary auth and resume -> completes cleanly!
     *primary_state.auth_error_always.lock() = None;
+    let mut srv_primary = engine.config_snapshot().servers[0].clone();
     srv_primary.password = "fixed".into();
     engine.upsert_server(srv_primary);
     engine.resume_global().await;
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    let done = h.job(&nzo_id);
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
         THREE_PART_SHA256
     );
-    primary.shutdown();
-    backup.shutdown();
+    h.shutdown();
 }
 
 /// Verifies that a `Required` server hitting a transient `502` simultaneous IP limit enters a
@@ -1142,35 +1069,40 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     let req_state = Arc::new(MockNntpState::default());
     req_state.insert_articles(fix.articles.clone());
     *req_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
-    let req_srv = MockNntpServer::start_plain(req_state.clone()).await;
 
     let fill_state = Arc::new(MockNntpState::default());
     fill_state.insert_articles(fix.articles.clone());
-    let fill_srv = MockNntpServer::start_plain(fill_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("required_502_limit"));
-    let mut srv_req = local_srv("required_primary", req_srv.addr.port(), 2, 0);
-    srv_req.required = true;
-    srv_req.username = "alice".into();
-    srv_req.password = "secret".into();
-    let srv_fill = local_srv("fill_backup", fill_srv.addr.port(), 2, 1);
-    cfg.servers = vec![srv_req, srv_fill];
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("required_502_limit"))
+        .with_state(req_state.clone())
+        .server_name("required_primary")
+        .connections(2)
+        .primary_server_cfg(|srv| {
+            srv.required = true;
+            srv.username = "alice".into();
+            srv.password = "secret".into();
+        })
+        .add_plain_server(fill_state.clone(), |srv| {
+            srv.name = "fill_backup".into();
+            srv.display_name = "fill_backup".into();
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    let add = engine
-        .add_nzb_bytes(
+    let add = h
+        .add_nzb_with_opts(
             "required-limit.nzb",
-            fix.nzb_xml.as_bytes(),
+            &fix.nzb_xml,
             AddJobOptions {
                 name: Some("required_limit_job".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = add.nzo_ids[0].clone();
 
     engine.download_next_job().await.unwrap();
@@ -1186,7 +1118,7 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
         0,
         "Required server limit must NOT fail over to lower-priority fill server"
     );
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let job = h.job(&nzo_id);
     assert_eq!(job.status, JobStatus::Queued);
     assert!(job.fail_message.contains(ip_limit_line));
 
@@ -1194,17 +1126,16 @@ async fn test_required_server_transient_502_limit_recovers_via_timed_pause() {
     *req_state.auth_error_always.lock() = None;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(engine.check_timed_pause_expiry());
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    let done = h.job(&nzo_id);
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(fill_state.sessions_opened.load(Ordering::SeqCst), 0);
     assert_eq!(
         sha256_hex(&std::fs::read(done.final_dir.unwrap().join("payload.bin")).unwrap()),
         THREE_PART_SHA256
     );
-    req_srv.shutdown();
-    fill_srv.shutdown();
+    h.shutdown();
 }
 
 /// Verifies that persistent 502 simultaneous IP limits escalate timed pause intervals across
@@ -1219,40 +1150,45 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
     let nntp_state = Arc::new(MockNntpState::default());
     nntp_state.insert_articles(fix.articles.clone());
     *nntp_state.auth_error_always.lock() = Some(ip_limit_line.to_string());
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("persistent_502_escalate"));
-    cfg.notifications = vec![NotificationChannel {
-        name: "pause_audit_webhook".into(),
-        enabled: true,
-        kind: NotificationChannelKind::Webhook {
-            url: "http://127.0.0.1:1/unreachable".into(),
-            headers: std::collections::HashMap::new(),
-        },
-        events: vec![NotifyEvent::PauseResume],
-        categories: vec![],
-    }];
-    let mut srv = local_srv("escalate_srv", nntp.addr.port(), 2, 0);
-    srv.username = "alice".into();
-    srv.password = "secret".into();
-    cfg.servers = vec![srv];
-    cfg.max_art_tries = 1;
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("persistent_502_escalate"))
+        .with_state(nntp_state)
+        .server_name("escalate_srv")
+        .connections(2)
+        .primary_server_cfg(|srv| {
+            srv.username = "alice".into();
+            srv.password = "secret".into();
+        })
+        .configure(|cfg| {
+            cfg.notifications = vec![NotificationChannel {
+                name: "pause_audit_webhook".into(),
+                enabled: true,
+                kind: NotificationChannelKind::Webhook {
+                    url: "http://127.0.0.1:1/unreachable".into(),
+                    headers: std::collections::HashMap::new(),
+                },
+                events: vec![NotifyEvent::PauseResume],
+                categories: vec![],
+            }];
+            cfg.max_art_tries = 1;
+        })
+        .build()
+        .await;
+    let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(10));
 
-    let add = engine
-        .add_nzb_bytes(
+    let add = h
+        .add_nzb_with_opts(
             "escalate.nzb",
-            fix.nzb_xml.as_bytes(),
+            &fix.nzb_xml,
             AddJobOptions {
                 name: Some("escalate_job".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = add.nzo_ids[0].clone();
 
     let mut observed_pauses = Vec::new();
@@ -1315,7 +1251,7 @@ async fn test_persistent_502_limit_escalates_backoff_dedups_warnings_and_caps_au
         manual_required,
         "persistent 502 rounds must cap auto-retries and require manual resume"
     );
-    nntp.shutdown();
+    h.shutdown();
 }
 
 /// Verifies on-demand PAR2 recovery volume fetching during post-processing when the primary
@@ -1329,7 +1265,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     std::fs::create_dir_all(&src_dir).unwrap();
 
     let slice_size = 16_384usize;
-    let payload = make_deterministic_payload(6 * slice_size);
+    let payload = deterministic_bytes(6 * slice_size, 6);
     let expected_sha = sha256_hex(&payload);
     let payload_path = src_dir.join("payload.bin");
     std::fs::write(&payload_path, &payload).unwrap();
@@ -1350,16 +1286,9 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
         ("payload.bin", payload.as_slice()),
         ("recover.vol00-02.par2", vol_bytes.as_slice()),
     ];
-    let (nzb_xml, all_articles) = build_nzb_for_files(
-        "par2-backoff",
-        &files,
-        slice_size,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1_700_000_000,
-    );
-    let payload_mids = collect_file_message_ids(&nzb_xml, "payload.bin");
-    let vol_mids = collect_file_message_ids(&nzb_xml, "recover.vol00-02.par2");
+    let (nzb_xml, all_articles) = build_nzb_simple("par2-backoff", &files, slice_size);
+    let payload_mids = file_segment_message_ids(&nzb_xml, "payload.bin");
+    let vol_mids = file_segment_message_ids(&nzb_xml, "recover.vol00-02.par2");
     assert_eq!(payload_mids.len(), 6);
     assert!(!vol_mids.is_empty());
 
@@ -1368,7 +1297,6 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     let primary_state = Arc::new(MockNntpState::default());
     primary_state.insert_articles(all_articles.clone());
     primary_state.articles.lock().remove(&payload_mids[2]);
-    let primary = MockNntpServer::start_plain(primary_state.clone()).await;
 
     // Backup has the base par2 and payload (except seg 2), but does NOT have the recovery volume (430).
     let backup_state = Arc::new(MockNntpState::default());
@@ -1377,36 +1305,42 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     for mid in &vol_mids {
         backup_state.articles.lock().remove(mid);
     }
-    let backup = MockNntpServer::start_plain(backup_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("par2_backoff_recovery"));
-    let mut srv_primary = local_srv("primary_par2", primary.addr.port(), 2, 0);
-    srv_primary.username = "alice".into();
-    srv_primary.password = "secret".into();
-    let srv_backup = local_srv("backup_no_vol", backup.addr.port(), 2, 1);
-    cfg.servers = vec![srv_primary, srv_backup];
-    cfg.max_art_tries = 1;
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("par2_backoff_recovery"))
+        .with_state(primary_state.clone())
+        .server_name("primary_par2")
+        .connections(2)
+        .primary_server_cfg(|srv| {
+            srv.username = "alice".into();
+            srv.password = "secret".into();
+        })
+        .add_plain_server(backup_state, |srv| {
+            srv.name = "backup_no_vol".into();
+            srv.display_name = "backup_no_vol".into();
+        })
+        .configure(|cfg| cfg.max_art_tries = 1)
+        .build()
+        .await;
+    let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
-    let add = engine
-        .add_nzb_bytes(
+    let add = h
+        .add_nzb_with_opts(
             "par2-backoff.nzb",
-            nzb_xml.as_bytes(),
+            &nzb_xml,
             AddJobOptions {
                 name: Some("par2_backoff_job".into()),
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
     let nzo_id = add.nzo_ids[0].clone();
 
     // Download phase succeeds (with 1 missing data segment; recovery volume held back for PP).
     assert!(engine.download_next_job().await.unwrap());
-    let mid_job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let mid_job = h.job(&nzo_id);
     assert_eq!(mid_job.status, JobStatus::Verifying);
 
     // Disconnect idle connections and put primary under 502 simultaneous IP limit right before PP!
@@ -1417,7 +1351,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     // Post-processing attempts on-demand PAR2 recovery fetch; primary hits 502 and backup returns 430.
     // Job must NOT fail as unrepairable — it must pause recoverably in Verifying!
     assert!(engine.postproc_next_job().await.unwrap());
-    let paused_job = engine.get_job(&nzo_id).unwrap().unwrap();
+    let paused_job = h.job(&nzo_id);
     assert_eq!(
         paused_job.status,
         JobStatus::Verifying,
@@ -1433,9 +1367,9 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
     *primary_state.auth_error_always.lock() = None;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(engine.check_timed_pause_expiry());
-    engine.run_until_idle().await.unwrap();
+    h.run_until_idle().await;
 
-    let done = engine.get_job(&nzo_id).unwrap().unwrap();
+    let done = h.job(&nzo_id);
     assert_eq!(done.status, JobStatus::Completed);
     assert!(done.fail_message.is_empty());
     assert_eq!(
@@ -1443,8 +1377,7 @@ async fn test_par2_recovery_fetch_during_primary_backoff_does_not_fail_on_backup
         expected_sha
     );
 
-    primary.shutdown();
-    backup.shutdown();
+    h.shutdown();
 }
 
 /// Verifies that an automatic temporary provider limit pause never overwrites or shortens an
@@ -1458,34 +1391,35 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
     nntp_state.insert_articles(fix.articles.clone());
     *nntp_state.auth_error_always.lock() =
         Some("502 max number of simultaneous IP addresses reached: 2".to_string());
-    let nntp = MockNntpServer::start_plain(nntp_state.clone()).await;
 
-    let mut cfg = Config::with_base_dir(tmp.path().join("manual_pause_preserve"));
-    let mut srv = local_srv("limit_srv", nntp.addr.port(), 2, 0);
-    srv.username = "alice".into();
-    srv.password = "secret".into();
-    cfg.servers = vec![srv];
-    cfg.max_art_tries = 1;
-
-    let engine = NzbEngine::new(cfg).unwrap();
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("manual_pause_preserve"))
+        .with_state(nntp_state)
+        .server_name("limit_srv")
+        .connections(2)
+        .primary_server_cfg(|srv| {
+            srv.username = "alice".into();
+            srv.password = "secret".into();
+        })
+        .configure(|cfg| cfg.max_art_tries = 1)
+        .build()
+        .await;
+    let engine = &h.engine;
     engine.set_connection_limit_backoff_base(Duration::from_millis(15));
 
     // User manually pauses indefinitely while a Force job still executes and hits a temporary 502 limit.
     engine.pause_global(Some("Manual user pause".into())).await;
-    let add = engine
-        .add_nzb_bytes(
-            "force-during-manual-pause.nzb",
-            fix.nzb_xml.as_bytes(),
-            AddJobOptions {
-                name: Some("force_manual_pause_job".into()),
-                priority: Some(Priority::Force),
-                pp: Some(PostProcessLevel::Delete),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let _nzo_id = add.nzo_ids[0].clone();
+    h.add_nzb_with_opts(
+        "force-during-manual-pause.nzb",
+        &fix.nzb_xml,
+        AddJobOptions {
+            name: Some("force_manual_pause_job".into()),
+            priority: Some(Priority::Force),
+            pp: Some(PostProcessLevel::Delete),
+            ..Default::default()
+        },
+    )
+    .await;
 
     assert!(engine.download_next_job().await.unwrap());
 
@@ -1496,7 +1430,7 @@ async fn test_temporary_provider_limit_does_not_shorten_existing_manual_pause() 
         "automatic provider limit backoff must NOT convert an indefinite manual pause into a timed auto-resume"
     );
     assert_eq!(diag.last_pause_reason.as_deref(), Some("Manual user pause"));
-    nntp.shutdown();
+    h.shutdown();
 }
 
 #[tokio::test]
@@ -1504,7 +1438,7 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
     use nzbrush_core::rar::create_rar5_volumes;
 
     let tmp = TempDir::new().unwrap();
-    let payload = make_deterministic_payload(65536);
+    let payload = deterministic_bytes(65536, 9);
     let volumes = create_rar5_volumes(
         &[("demo.bin", &payload)],
         &tmp.path().join("archive"),
@@ -1513,32 +1447,28 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
         Some("newpass"),
     )
     .unwrap();
-    let (xml, articles) = build_nzb_for_files(
-        "demo",
-        &[("demo.rar", &std::fs::read(&volumes[0]).unwrap())],
-        8192,
-        NzbMeta::default(),
-        "alt.binaries.test",
-        1700000000,
-    );
+    let (xml, articles) = build_nzb_from_paths("demo", &volumes, 8192);
     let state = Arc::new(MockNntpState::default());
     state.insert_articles(articles);
     state.rtt_ms.store(40, Ordering::SeqCst);
-    let server = MockNntpServer::start_plain(state.clone()).await;
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
-    let engine = NzbEngine::new(cfg).unwrap();
-    let id = engine
-        .add_nzb_bytes(
+    let h = EngineTestHarness::builder()
+        .base_dir(tmp.path().join("data"))
+        .with_state(state.clone())
+        .server_name("primary")
+        .connections(1)
+        .build()
+        .await;
+    let engine = &h.engine;
+    let id = h
+        .add_nzb_with_opts(
             "demo.nzb",
-            xml.as_bytes(),
+            &xml,
             AddJobOptions {
                 pp: Some(PostProcessLevel::Delete),
                 ..Default::default()
             },
         )
         .await
-        .unwrap()
         .nzo_ids[0]
         .clone();
     let worker = engine.clone();
@@ -1550,26 +1480,20 @@ async fn downloading_job_keeps_password_edited_during_body_fetch() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        engine.get_job(&id).unwrap().unwrap().status,
-        JobStatus::Downloading
-    );
+    assert_eq!(h.job(&id).status, JobStatus::Downloading);
     assert!(engine
         .change_job_options(&id, None, None, None, Some("newpass".into()))
         .unwrap());
     assert!(download.await.unwrap());
-    assert_eq!(
-        engine.get_job(&id).unwrap().unwrap().password.as_deref(),
-        Some("newpass")
-    );
+    assert_eq!(h.job(&id).password.as_deref(), Some("newpass"));
     assert!(engine.postproc_next_job().await.unwrap());
-    let job = engine.get_job(&id).unwrap().unwrap();
+    let job = h.job(&id);
     assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
     assert_eq!(
         std::fs::read(job.final_dir.unwrap().join("demo.bin")).unwrap(),
         payload
     );
-    server.shutdown();
+    h.shutdown();
 }
 
 #[tokio::test]
@@ -1585,7 +1509,7 @@ async fn resume_and_retry_clear_only_the_paused_priority() {
     ] {
         let tmp = TempDir::new().unwrap();
         let mut cfg = Config::with_base_dir(tmp.path());
-        cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
+        cfg.servers = vec![named_server_cfg("primary", server.addr.port(), 1, 0)];
         let engine = NzbEngine::new(cfg).unwrap();
         let id = engine
             .add_nzb_bytes(
@@ -1631,46 +1555,38 @@ async fn resume_and_retry_clear_only_the_paused_priority() {
 
 #[tokio::test]
 async fn pre_check_does_not_reject_a_retry_when_the_first_segment_is_local() {
-    let tmp = TempDir::new().unwrap();
     let fix = build_three_part_fixture();
-    let first = Arc::new(MockNntpState::default());
-    first.insert_articles(fix.articles.clone());
-    first.articles.lock().remove("part2@nzbrush.invalid");
-    let server = MockNntpServer::start_plain(first).await;
-    let mut cfg = Config::with_base_dir(tmp.path());
-    cfg.servers = vec![local_srv("primary", server.addr.port(), 1, 0)];
-    cfg.pre_check = false;
-    let engine = NzbEngine::new(cfg).unwrap();
-    let id = engine
-        .add_nzb_bytes("demo.nzb", fix.nzb_xml.as_bytes(), Default::default())
-        .await
-        .unwrap()
-        .nzo_ids[0]
-        .clone();
-    engine.run_until_idle().await.unwrap();
+    let mut first_articles = fix.articles.clone();
+    first_articles.remove("part2@nzbrush.invalid");
+    let h = EngineTestHarness::builder()
+        .articles(first_articles)
+        .server_name("primary")
+        .connections(1)
+        .configure(|cfg| cfg.pre_check = false)
+        .build()
+        .await;
+    let (id, failed_job) = h.run_nzb("demo.nzb", &fix.nzb_xml).await;
+    assert_eq!(failed_job.status, JobStatus::Failed);
     assert_eq!(
-        engine.get_job(&id).unwrap().unwrap().status,
-        JobStatus::Failed
-    );
-    assert_eq!(
-        engine.get_file_segments(&id, 0).unwrap()[0].state,
+        h.engine.get_file_segments(&id, 0).unwrap()[0].state,
         SegmentState::Verified
     );
     let fill = Arc::new(MockNntpState::default());
     fill.insert_articles(fix.articles);
     fill.articles.lock().remove("part1@nzbrush.invalid");
     let replacement = MockNntpServer::start_plain(fill.clone()).await;
-    engine.upsert_server(local_srv("primary", replacement.addr.port(), 1, 0));
-    engine.update_config(|cfg| cfg.pre_check = true);
-    let retry = engine.retry_job_async(&id, None, None).await.unwrap();
-    engine.run_until_idle().await.unwrap();
-    let job = engine.get_job(retry.started().unwrap()).unwrap().unwrap();
+    h.engine
+        .upsert_server(named_server_cfg("primary", replacement.addr.port(), 1, 0));
+    h.engine.update_config(|cfg| cfg.pre_check = true);
+    let retry = h.engine.retry_job_async(&id, None, None).await.unwrap();
+    h.run_until_idle().await;
+    let job = h.job(retry.started().unwrap());
     assert_eq!(job.status, JobStatus::Completed, "{}", job.fail_message);
     assert_eq!(*fill.requested_ids.lock(), ["part2@nzbrush.invalid"]);
     assert_eq!(
         sha256_hex(&std::fs::read(job.final_dir.unwrap().join("payload.bin")).unwrap()),
         THREE_PART_SHA256
     );
-    server.shutdown();
+    h.shutdown();
     replacement.shutdown();
 }

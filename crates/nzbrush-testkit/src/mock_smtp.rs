@@ -81,7 +81,13 @@ impl MockSmtpServer {
         }
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for MockSmtpServer {
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }

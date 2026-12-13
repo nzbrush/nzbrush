@@ -1,99 +1,22 @@
+#[path = "../common/mod.rs"]
+mod common;
 mod publish_and_rar5;
 
+use common::{EngineTestHarness, PostProcEnv};
 use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
-use nzbrush_core::config::{Config, PostProcessLevel, Priority, ServerConfig};
-use nzbrush_core::error::Result;
-use nzbrush_core::nzb::{NzbDocument, NzbMeta};
+use nzbrush_core::config::PostProcessLevel;
+use nzbrush_core::nzb::parse_nzb;
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::rar_recovery::{
     append_rar4_recovery_record, append_rar5_recovery_record, create_rar4_rev_volumes,
     create_rar5_rev_volumes,
 };
-use nzbrush_core::state::{JobRecord, JobSource, JobStatus, StateStore};
-use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_engine::fault::FaultInjector;
-use nzbrush_engine::postproc::{
-    run_post_processing, Par2RecoveryFetchReport, Par2VolumeFetcher, PostProcResult,
+use nzbrush_engine::postproc::PostProcResult;
+use nzbrush_testkit::fixtures::{
+    build_nzb_from_paths, build_nzb_simple, stored_zip_entries, zip_entries,
 };
-use nzbrush_testkit::fixtures::{build_nzb_for_files, zip_entries};
-use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::path::PathBuf;
 use tempfile::tempdir;
-
-struct NoopFetcher;
-
-impl Par2VolumeFetcher for NoopFetcher {
-    async fn fetch_recovery_volumes(
-        &self,
-        _target_set_id: [u8; 16],
-        _needed_slices: usize,
-    ) -> Result<Par2RecoveryFetchReport> {
-        Ok(Par2RecoveryFetchReport::default())
-    }
-}
-
-pub(crate) fn make_test_env(
-    base: &Path,
-    name: &str,
-    keep_broken: bool,
-) -> (Config, Arc<StateStore>, JobRecord) {
-    let mut cfg = Config::with_base_dir(base);
-    cfg.keep_broken_archives = keep_broken;
-    cfg.recursive_unpack = true;
-    cfg.flat_unpack = false;
-    let work_dir = cfg.download_dir.join(name);
-    std::fs::create_dir_all(&work_dir).unwrap();
-    std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-    std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-
-    let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-    let job = JobRecord {
-        nzo_id: format!("nzo_{name}"),
-        name: name.to_string(),
-        source: JobSource {
-            kind: "local".into(),
-            origin: "test".into(),
-            original_filename: Some(format!("{name}.nzb")),
-        },
-        category: "Default".to_string(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
-        script: "None".into(),
-        password: None,
-        status: JobStatus::Verifying,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: format!("hash_{name}"),
-        failure_url: None,
-        work_dir,
-        final_dir: None,
-        queue_order: 0,
-        created_at: 1_700_000_000,
-        completed_at: None,
-        bytes_total: 0,
-        bytes_downloaded: 0,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
-    };
-    let nzb = NzbDocument {
-        meta: NzbMeta::default(),
-        files: Vec::new(),
-        content_hash: format!("hash_{name}"),
-    };
-    store.insert_job(&job, &nzb).unwrap();
-    (cfg, store, job)
-}
 
 #[tokio::test]
 async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
@@ -101,16 +24,16 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
 
     // (a) Obfuscated renamed archive with 0 recovery slices -> reconstructed, unpacked, obfuscated file cleaned up
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("case_a"), "obf_rename", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("case_a"), "obf_rename", false);
         let payload = b"OBFUSCATED_RENAME_ARCHIVE_PAYLOAD_CONTENT_1234567890".repeat(400);
         let zip_bytes = zip_entries(&[("extracted_movie.bin", payload.as_slice())]);
 
-        let canonical_zip = job.work_dir.join("release.zip");
+        let canonical_zip = env.work_dir().join("release.zip");
         std::fs::write(&canonical_zip, &zip_bytes).unwrap();
         // Generate index-only PAR2 (0 recovery slices)
         create_par2_set(
             std::slice::from_ref(&canonical_zip),
-            &job.work_dir,
+            env.work_dir(),
             "release",
             2048,
             &[],
@@ -118,27 +41,12 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
         .unwrap();
 
         // Simulate obfuscated Usenet download filename
-        let obf_path = job.work_dir.join("a9f4c12e7701.dat");
+        let obf_path = env.work_dir().join("a9f4c12e7701.dat");
         std::fs::rename(&canonical_zip, &obf_path).unwrap();
         assert!(!canonical_zip.exists());
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            zip_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = zip_bytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -171,17 +79,16 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
 
     // (b) Byte-inserted shifted file repaired via rolling CRC32 sliding window + RS
     {
-        let (cfg, store, mut job) =
-            make_test_env(&tmp.path().join("case_b"), "shifted_file", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("case_b"), "shifted_file", false);
         let orig: Vec<u8> = (0..16384u32)
             .map(|i| ((i.wrapping_mul(37).wrapping_add(19)) % 251) as u8)
             .collect();
-        let target = job.work_dir.join("shifted_movie.bin");
+        let target = env.work_dir().join("shifted_movie.bin");
         std::fs::write(&target, &orig).unwrap();
 
         create_par2_set(
             std::slice::from_ref(&target),
-            &job.work_dir,
+            env.work_dir(),
             "shifted",
             2048,
             &[(0, 2)],
@@ -195,23 +102,8 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
         shifted.extend_from_slice(&orig[120..]);
         std::fs::write(&target, &shifted).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            shifted.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = shifted.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -235,21 +127,20 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
     // (c) Real `par2create` CLI interop (when installed on host)
     if let Ok(status) = std::process::Command::new("par2create").arg("-V").output() {
         if status.status.success() {
-            let (cfg, store, mut job) =
-                make_test_env(&tmp.path().join("case_c"), "par2cli_interop", false);
+            let mut env = PostProcEnv::new(&tmp.path().join("case_c"), "par2cli_interop", false);
             let data1: Vec<u8> = (0..32768u32)
                 .map(|i| ((i.wrapping_mul(17).wrapping_add(5)) & 0xFF) as u8)
                 .collect();
             let data2: Vec<u8> = (0..24576u32)
                 .map(|i| ((i.wrapping_mul(53).wrapping_add(11)) & 0xFF) as u8)
                 .collect();
-            let p1 = job.work_dir.join("clip_a.bin");
-            let p2 = job.work_dir.join("clip_b.bin");
+            let p1 = env.work_dir().join("clip_a.bin");
+            let p2 = env.work_dir().join("clip_b.bin");
             std::fs::write(&p1, &data1).unwrap();
             std::fs::write(&p2, &data2).unwrap();
 
             let out = std::process::Command::new("par2create")
-                .current_dir(&job.work_dir)
+                .current_dir(env.work_dir())
                 .args(["-s4096", "-c4", "interop.par2", "clip_a.bin", "clip_b.bin"])
                 .output()
                 .unwrap();
@@ -260,29 +151,14 @@ async fn test_par2_obfuscated_rename_and_byte_shifted_repair_end_to_end() {
             );
 
             // Rename clip_a.bin to an obfuscated name AND shift clip_b.bin by deleting 23 bytes!
-            std::fs::rename(&p1, job.work_dir.join("obf_998877.tmp")).unwrap();
+            std::fs::rename(&p1, env.work_dir().join("obf_998877.tmp")).unwrap();
             let mut shifted_b = Vec::with_capacity(data2.len() - 23);
             shifted_b.extend_from_slice(&data2[..100]);
             shifted_b.extend_from_slice(&data2[123..]);
             std::fs::write(&p2, &shifted_b).unwrap();
 
-            let res = run_post_processing(
-                &cfg,
-                &store,
-                &mut job,
-                "alt.binaries.test",
-                1,
-                100,
-                (data1.len() + data2.len()) as u64,
-                None,
-                None,
-                None,
-                &NoopFetcher,
-                &FaultInjector::default(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap();
+            env.bytes_tried = (data1.len() + data2.len()) as u64;
+            let res = env.run_ok().await;
 
             match res {
                 PostProcResult::Completed { final_dir, .. } => {
@@ -302,13 +178,13 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
 
     // (a) RAR4 embedded Protect+ recovery record repairs corrupted sector 0 header + data sector with ZERO PAR2
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("rar4_rr"), "rar4_rr", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("rar4_rr"), "rar4_rr", false);
         let payload: Vec<u8> = (0..18_000u32)
             .map(|i| ((i.wrapping_mul(19).wrapping_add(7)) & 0xFF) as u8)
             .collect();
         let vols = create_rar4_volumes_real(
             &[("movie.bin", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["movie.rar".to_string()],
             false,
             None,
@@ -324,23 +200,8 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         raw[100] ^= 0xAA;
         std::fs::write(&vols[0], &raw).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            raw.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = raw.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -357,13 +218,13 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
 
     // (b) RAR5 embedded GF(2^8) RR repairs corrupted payload sectors with ZERO PAR2
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("rar5_rr"), "rar5_rr", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("rar5_rr"), "rar5_rr", false);
         let payload: Vec<u8> = (0..32_000u32)
             .map(|i| ((i.wrapping_mul(31).wrapping_add(13)) & 0xFF) as u8)
             .collect();
         let vols = create_rar5_volumes(
             &[("episode.mkv", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["episode.rar".to_string()],
             false,
             None,
@@ -378,23 +239,8 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         raw[8192 + 55] ^= 0x77;
         std::fs::write(&vols[0], &raw).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            raw.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = raw.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -414,13 +260,13 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
 
     // (c) Multi-volume RAR5 missing part01.rar completely, reconstructed from .rev (GF(2^16)), .rev cleaned up!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("rar5_rev"), "rar5_rev", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("rar5_rev"), "rar5_rev", false);
         let payload: Vec<u8> = (0..45_000u32)
             .map(|i| ((i.wrapping_mul(43).wrapping_add(23)) & 0xFF) as u8)
             .collect();
         let vols = create_rar5_volumes(
             &[("show.bin", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &[
                 "show.part01.rar".to_string(),
                 "show.part02.rar".to_string(),
@@ -441,23 +287,8 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         std::fs::remove_file(&vols[0]).unwrap();
         assert!(!vols[0].exists());
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = payload.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -479,13 +310,13 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
 
     // (d) Multi-volume RAR4 missing part02.rar reconstructed from official RecVol3 .rev (GF(2^8) + 7-byte footer)
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("rar4_rev"), "rar4_rev", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("rar4_rev"), "rar4_rev", false);
         let payload: Vec<u8> = (0..36_000u32)
             .map(|i| ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8)
             .collect();
         let vols = create_rar4_volumes_real(
             &[("album.bin", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &[
                 "album.part01.rar".to_string(),
                 "album.part02.rar".to_string(),
@@ -511,23 +342,8 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         );
 
         std::fs::remove_file(&vols[1]).unwrap();
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = payload.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -545,14 +361,14 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
     // (e) RAR4 final volume has HEAD_ENDARC flags 0x0006 (DATACRC|REVSPACE, NO NEXT_VOLUME 0x0001),
     //     and payload corruption inside the FINAL volume is detected via DATACRC and repaired via `.rev`!
     {
-        let (cfg, store, mut job) =
-            make_test_env(&tmp.path().join("rar4_rev_last"), "rar4_rev_last", false);
+        let mut env =
+            PostProcEnv::new(&tmp.path().join("rar4_rev_last"), "rar4_rev_last", false);
         let payload: Vec<u8> = (0..36_000u32)
             .map(|i| ((i.wrapping_mul(41).wrapping_add(5)) & 0xFF) as u8)
             .collect();
         let vols = create_rar4_volumes_real(
             &[("final_vol.bin", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &[
                 "final_vol.part01.rar".to_string(),
                 "final_vol.part02.rar".to_string(),
@@ -597,23 +413,8 @@ async fn test_rar_recovery_record_and_rev_volume_repair_end_to_end() {
         dmg_last[mid + 1] ^= 0xAA;
         std::fs::write(&vols[2], &dmg_last).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = payload.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -640,8 +441,7 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
 
     // (a) Outer ZIP contains a damaged inner RAR4 + inner PAR2 set -> nested PAR2 repairs inner RAR4 -> recursive unpack extracts final payload!
     {
-        let (cfg, store, mut job) =
-            make_test_env(&tmp.path().join("nested_ok"), "nested_ok", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("nested_ok"), "nested_ok", false);
         let inner_stage_dir = tmp.path().join("inner_build");
         std::fs::create_dir_all(&inner_stage_dir).unwrap();
 
@@ -682,25 +482,10 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
             .map(|(n, b)| (n.as_str(), b.as_slice()))
             .collect();
         let outer_zip_bytes = zip_entries(&zip_refs);
-        std::fs::write(job.work_dir.join("outer.zip"), &outer_zip_bytes).unwrap();
+        std::fs::write(env.work_dir().join("outer.zip"), &outer_zip_bytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            outer_zip_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = outer_zip_bytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -727,8 +512,7 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
 
     // (b) Unrepairable nested PAR2 fails when keep_broken_archives = false
     {
-        let (cfg, store, mut job) =
-            make_test_env(&tmp.path().join("nested_fail"), "nested_fail", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("nested_fail"), "nested_fail", false);
         let inner_dir = tmp.path().join("inner_unrep");
         std::fs::create_dir_all(&inner_dir).unwrap();
 
@@ -759,25 +543,10 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
             .map(|(n, b)| (n.as_str(), b.as_slice()))
             .collect();
         let outer_zip_bytes = zip_entries(&zip_refs);
-        std::fs::write(job.work_dir.join("outer.zip"), &outer_zip_bytes).unwrap();
+        std::fs::write(env.work_dir().join("outer.zip"), &outer_zip_bytes).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            outer_zip_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = outer_zip_bytes.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -789,21 +558,6 @@ async fn test_nested_archive_inner_par2_repair_and_recursive_unpack_end_to_end()
             other => panic!("expected Failed for unrepairable nested PAR2, got {other:?}"),
         }
     }
-}
-
-pub(crate) fn stored_zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for &(name, data) in entries {
-            zw.start_file(name, opts).unwrap();
-            zw.write_all(data).unwrap();
-        }
-        zw.finish().unwrap();
-    }
-    buf.into_inner()
 }
 
 #[tokio::test]
@@ -828,35 +582,20 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
 
     // (a) keep_broken_archives = false -> Failed, nothing published
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("kb_false"), "kb_false", false);
-        std::fs::write(job.work_dir.join("broken.zip"), &corrupt_zip).unwrap();
+        let mut env = PostProcEnv::new(&tmp.path().join("kb_false"), "kb_false", false);
+        std::fs::write(env.work_dir().join("broken.zip"), &corrupt_zip).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            corrupt_zip.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = corrupt_zip.len() as u64;
+        let res = env.run_ok().await;
 
         assert!(matches!(res, PostProcResult::Failed { .. }));
-        assert!(!cfg.complete_dir.join("kb_false").exists());
+        assert!(!env.cfg.complete_dir.join("kb_false").exists());
     }
 
     // (b) keep_broken_archives = true -> CompletedPartial, intact files keep names, corrupt file gets `.broken`,
     //     non-empty fail_message, and post-processing script receives non-zero status!
     {
-        let (mut cfg, store, mut job) = make_test_env(&tmp.path().join("kb_true"), "kb_true", true);
+        let mut env = PostProcEnv::new(&tmp.path().join("kb_true"), "kb_true", true);
         let script_dir = tmp.path().join("kb_scripts");
         std::fs::create_dir_all(&script_dir).unwrap();
         let marker_out = tmp.path().join("kb_script_env.txt");
@@ -874,27 +613,12 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        cfg.script_dir = Some(script_dir);
-        job.script = "check_partial.sh".into();
-        std::fs::write(job.work_dir.join("broken.zip"), &corrupt_zip).unwrap();
+        env.cfg.script_dir = Some(script_dir);
+        env.job.script = "check_partial.sh".into();
+        std::fs::write(env.work_dir().join("broken.zip"), &corrupt_zip).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            corrupt_zip.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = corrupt_zip.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::CompletedPartial {
@@ -904,7 +628,7 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                 ..
             } => {
                 assert!(!reason.is_empty());
-                assert!(!job.fail_message.is_empty());
+                assert!(!env.job.fail_message.is_empty());
                 assert_eq!(final_files.len(), 3);
                 assert_eq!(std::fs::read(final_dir.join("good_1.txt")).unwrap(), good_1);
                 assert_eq!(std::fs::read(final_dir.join("good_2.txt")).unwrap(), good_2);
@@ -915,7 +639,7 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                         .len(),
                     damaged_orig.len()
                 );
-                let warnings = store.list_warnings().unwrap();
+                let warnings = env.store.list_warnings().unwrap();
                 assert!(
                     warnings.iter().any(|w| w.text.contains("keep_broken")),
                     "expected keep_broken warning in store, got {warnings:?}"
@@ -936,11 +660,11 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
 
     // (c) Multi-volume RAR4 missing trailing volume (NO PAR2, NO .rev) with keep_broken_archives = true
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("kb_rar"), "kb_rar", true);
+        let mut env = PostProcEnv::new(&tmp.path().join("kb_rar"), "kb_rar", true);
         let payload = b"MULTIVOLUME_RAR_READABLE_PREFIX!!".repeat(500);
         let vols = create_rar4_volumes_real(
             &[("clip.bin", payload.as_slice())],
-            &job.work_dir,
+            env.work_dir(),
             &["clip.part01.rar".to_string(), "clip.part02.rar".to_string()],
             false,
             None,
@@ -950,23 +674,8 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         // Delete trailing volume so archive is unrepairably truncated
         std::fs::remove_file(vols.last().unwrap()).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = payload.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::CompletedPartial {
@@ -981,7 +690,7 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                 let out = std::fs::read(final_dir.join("clip.bin.broken")).unwrap();
                 assert!(!out.is_empty() && out.len() < payload.len());
                 assert_eq!(out, &payload[..out.len()]);
-                let warnings = store.list_warnings().unwrap();
+                let warnings = env.store.list_warnings().unwrap();
                 assert!(warnings.iter().any(|w| w.text.contains("keep_broken")));
             }
             other => panic!(
@@ -993,8 +702,7 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
     // (d) Unrepairable PAR2 + corrupt ZIP with keep_broken_archives = true -> CompletedPartial with
     //     intact files + damaged.txt.broken AND PP_STATUS=3 (1 | 2: both verify & unpack failed)!
     {
-        let (mut cfg, store, mut job) =
-            make_test_env(&tmp.path().join("kb_par2_zip"), "kb_par2_zip", true);
+        let mut env = PostProcEnv::new(&tmp.path().join("kb_par2_zip"), "kb_par2_zip", true);
         let script_dir = tmp.path().join("kb_par_scripts");
         std::fs::create_dir_all(&script_dir).unwrap();
         let marker_out = tmp.path().join("kb_par_script_env.txt");
@@ -1012,20 +720,20 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        cfg.script_dir = Some(script_dir);
-        job.script = "check_both.sh".into();
+        env.cfg.script_dir = Some(script_dir);
+        env.job.script = "check_both.sh".into();
 
         let orig_zip = stored_zip_entries(&[
             ("good_1.txt", good_1.as_slice()),
             ("damaged.txt", damaged_orig.as_slice()),
             ("good_2.txt", good_2.as_slice()),
         ]);
-        let zip_path: PathBuf = job.work_dir.join("bundle.zip");
+        let zip_path: PathBuf = env.work_dir().join("bundle.zip");
         std::fs::write(&zip_path, &orig_zip).unwrap();
         // Index-only PAR2 (0 recovery blocks -> unrepairable once corrupted)
         create_par2_set(
             std::slice::from_ref(&zip_path),
-            &job.work_dir,
+            env.work_dir(),
             "bundle",
             2048,
             &[],
@@ -1034,23 +742,8 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
         // Replace bundle.zip with the corrupted copy
         std::fs::write(&zip_path, &corrupt_zip).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            corrupt_zip.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = corrupt_zip.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::CompletedPartial {
@@ -1060,12 +753,12 @@ async fn test_keep_broken_archives_retains_partial_readable_output_end_to_end() 
                 ..
             } => {
                 assert!(!reason.is_empty());
-                assert!(!job.fail_message.is_empty());
+                assert!(!env.job.fail_message.is_empty());
                 assert_eq!(final_files.len(), 3);
                 assert_eq!(std::fs::read(final_dir.join("good_1.txt")).unwrap(), good_1);
                 assert_eq!(std::fs::read(final_dir.join("good_2.txt")).unwrap(), good_2);
                 assert!(final_dir.join("damaged.txt.broken").exists());
-                let warnings = store.list_warnings().unwrap();
+                let warnings = env.store.list_warnings().unwrap();
                 assert!(warnings
                     .iter()
                     .any(|w| w.text.contains("PAR2 repair failed")));
@@ -1089,15 +782,15 @@ async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
 
     // (a) Filename containing `..` (`Show..S01E01.bin`) — intact and damaged both complete cleanly!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("dd_dmg"), "dd_dmg", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("dd_dmg"), "dd_dmg", false);
         let orig: Vec<u8> = (0..12_288u32)
             .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xFF) as u8)
             .collect();
-        let target = job.work_dir.join("Show..S01E01.bin");
+        let target = env.work_dir().join("Show..S01E01.bin");
         std::fs::write(&target, &orig).unwrap();
         create_par2_set(
             std::slice::from_ref(&target),
-            &job.work_dir,
+            env.work_dir(),
             "show",
             2048,
             &[(0, 2)],
@@ -1108,23 +801,8 @@ async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
         damaged[500] ^= 0xFF;
         std::fs::write(&target, &damaged).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = orig.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -1144,17 +822,17 @@ async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
 
     // (b) PAR2 referencing relative subdirectory `sub/C.bin` — completes and publishes cleanly!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("subdir"), "subdir", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("subdir"), "subdir", false);
         let orig: Vec<u8> = (0..10_240u32)
             .map(|i| ((i.wrapping_mul(23).wrapping_add(9)) & 0xFF) as u8)
             .collect();
-        let sub_dir = job.work_dir.join("sub");
+        let sub_dir = env.work_dir().join("sub");
         std::fs::create_dir_all(&sub_dir).unwrap();
         let target = sub_dir.join("C.bin");
         std::fs::write(&target, &orig).unwrap();
         create_par2_set(
             std::slice::from_ref(&target),
-            &job.work_dir,
+            env.work_dir(),
             "sub_set",
             2048,
             &[(0, 2)],
@@ -1165,23 +843,8 @@ async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
         damaged[200] ^= 0xAA;
         std::fs::write(&target, &damaged).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = orig.len() as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed { final_files, .. } => {
@@ -1199,18 +862,18 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
 
     // (a) 4 PAR2 sets, ONLY set 0 damaged -> Phase 2 MUST NOT scan sets 1..3!
     {
-        let (cfg, store, mut job) = make_test_env(&tmp.path().join("mset41"), "mset41", false);
+        let mut env = PostProcEnv::new(&tmp.path().join("mset41"), "mset41", false);
         let payload_len = 65_536usize;
         let mut origs = Vec::new();
         for i in 0..4usize {
             let data: Vec<u8> = (0..payload_len)
                 .map(|j| ((j.wrapping_mul(13 + i * 7).wrapping_add(i * 19)) & 0xFF) as u8)
                 .collect();
-            let p = job.work_dir.join(format!("set{i}_data.bin"));
+            let p = env.work_dir().join(format!("set{i}_data.bin"));
             std::fs::write(&p, &data).unwrap();
             create_par2_set(
                 std::slice::from_ref(&p),
-                &job.work_dir,
+                env.work_dir(),
                 &format!("set{i}"),
                 4096,
                 &[(0, 2)],
@@ -1222,25 +885,10 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
         // Corrupt 1 slice in set0 only
         let mut dmg = origs[0].clone();
         dmg[100] ^= 0xFF;
-        std::fs::write(job.work_dir.join("set0_data.bin"), &dmg).unwrap();
+        std::fs::write(env.work_dir().join("set0_data.bin"), &dmg).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            100,
-            (payload_len * 4) as u64,
-            None,
-            None,
-            None,
-            &NoopFetcher,
-            &FaultInjector::default(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        env.bytes_tried = (payload_len * 4) as u64;
+        let res = env.run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -1271,8 +919,7 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
     // (b) Multi-set ALL 4 sets damaged with on-demand recovery volume fetch over NNTP (§7 fix!)
     {
         let src_dir = tempdir().unwrap();
-        let run_dir = tempdir().unwrap();
-        let mut file_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut all_paths: Vec<PathBuf> = Vec::new();
         let mut origs: Vec<Vec<u8>> = Vec::new();
         for i in 0..4usize {
             let data: Vec<u8> = (0..8192usize)
@@ -1288,66 +935,29 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
                 &[(0, 2)],
             )
             .unwrap();
-            file_entries.push((format!("multi{i}.bin"), data.clone()));
-            for pp in par2s {
-                file_entries.push((
-                    pp.file_name().unwrap().to_string_lossy().into_owned(),
-                    std::fs::read(pp).unwrap(),
-                ));
-            }
+            all_paths.push(p);
+            all_paths.extend(par2s);
             origs.push(data);
         }
 
-        let refs: Vec<(&str, &[u8])> = file_entries
-            .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
-            .collect();
-        let (nzb_xml, articles) = build_nzb_for_files(
-            "mset4-all-dmg",
-            &refs,
-            2048,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
-        );
+        let (nzb_xml, mut articles) = build_nzb_from_paths("mset4-all-dmg", &all_paths, 2048);
 
         // Drop segment 1 of each of the 4 data files (430 Not Found) so ALL 4 sets require on-demand recovery!
-        let st = Arc::new(MockNntpState::default());
-        st.insert_articles(articles.clone());
-        let doc = nzbrush_core::nzb::parse_nzb(nzb_xml.as_bytes(), false)
-            .unwrap()
-            .document;
+        let doc = parse_nzb(nzb_xml.as_bytes(), false).unwrap().document;
         for f in &doc.files {
             if f.filename.starts_with("multi") && f.filename.ends_with(".bin") {
-                st.articles.lock().remove(&f.segments[0].message_id);
+                articles.remove(&f.segments[0].message_id);
             }
         }
-        let srv = MockNntpServer::start_plain(st.clone()).await;
 
-        let mut cfg = Config::with_base_dir(run_dir.path());
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers = vec![ServerConfig {
-            name: "local".into(),
-            display_name: "Local".into(),
-            host: srv.addr.ip().to_string(),
-            port: srv.addr.port(),
-            connections: 2,
-            priority: 0,
-            timeout_secs: 5,
-            ..ServerConfig::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
-        let add = engine
-            .add_nzb_bytes(
-                "mset4-all-dmg.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        engine.run_until_idle().await.unwrap();
+        let harness = EngineTestHarness::builder()
+            .articles(articles)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (nzo_id, _) = harness.run_nzb("mset4-all-dmg.nzb", &nzb_xml).await;
 
-        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+        let h = harness.history(&nzo_id);
         assert_eq!(
             h.status, "Completed",
             "all 4 damaged PAR2 sets must repair via targeted on-demand fetch! fail_msg={}",
@@ -1360,13 +970,12 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
                 *orig
             );
         }
-        srv.shutdown();
+        harness.shutdown();
     }
 
     // (c) Full NzbEngine history verification: keep_broken_archives=true records Failed in history
     //     with non-empty fail_message and storage pointing to the published intact + `.broken` files!
     {
-        let run_dir = tempdir().unwrap();
         let good = b"ENGINE_HISTORY_INTACT_CONTENT!".repeat(80);
         let bad_orig = b"ENGINE_HISTORY_CORRUPT_MARKER!".repeat(80);
         let mut corrupt_zip = stored_zip_entries(&[
@@ -1380,43 +989,19 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
             .unwrap();
         corrupt_zip[pos] ^= 0xFF;
 
-        let refs = vec![("broken_pkg.zip", corrupt_zip.as_slice())];
-        let (nzb_xml, articles) = build_nzb_for_files(
+        let (nzb_xml, articles) = build_nzb_simple(
             "kb-engine-hist",
-            &refs,
+            &[("broken_pkg.zip", corrupt_zip.as_slice())],
             2048,
-            NzbMeta::default(),
-            "alt.binaries.test",
-            1_700_000_000,
         );
-        let st = Arc::new(MockNntpState::default());
-        st.insert_articles(articles);
-        let srv = MockNntpServer::start_plain(st).await;
+        let harness = EngineTestHarness::builder()
+            .articles(articles)
+            .configure(|cfg| cfg.keep_broken_archives = true)
+            .build()
+            .await;
+        let (nzo_id, _) = harness.run_nzb("kb-engine-hist.nzb", &nzb_xml).await;
 
-        let mut cfg = Config::with_base_dir(run_dir.path());
-        cfg.keep_broken_archives = true;
-        cfg.servers = vec![ServerConfig {
-            name: "local".into(),
-            display_name: "Local".into(),
-            host: srv.addr.ip().to_string(),
-            port: srv.addr.port(),
-            connections: 2,
-            priority: 0,
-            timeout_secs: 5,
-            ..ServerConfig::default()
-        }];
-        let engine = NzbEngine::new(cfg).unwrap();
-        let add = engine
-            .add_nzb_bytes(
-                "kb-engine-hist.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        engine.run_until_idle().await.unwrap();
-
-        let h = engine.get_history_item(&add.nzo_ids[0]).unwrap().unwrap();
+        let h = harness.history(&nzo_id);
         assert_eq!(
             h.status, "Failed",
             "partial broken output must NOT report clean Completed in history"
@@ -1435,6 +1020,6 @@ async fn test_multiset_on_demand_recovery_fetch_end_to_end() {
                 .len(),
             bad_orig.len()
         );
-        srv.shutdown();
+        harness.shutdown();
     }
 }

@@ -1,51 +1,22 @@
-use nzbrush_core::config::{Config, PostProcessLevel, ServerConfig};
+mod common;
+
+use common::EngineTestHarness;
+use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
 use nzbrush_core::par2::{create_par2_set, load_par2_files, verify_par2_set};
 use nzbrush_core::state::{JobStatus, SegmentState};
 use nzbrush_core::yenc::encode_yenc;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::sha256_hex;
+use nzbrush_testkit::fixtures::{
+    deterministic_bytes, find_published_file, named_server_cfg, sha256_hex,
+};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState, ScriptedResponse};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Notify;
-
-fn make_server_cfg(name: &str, addr: std::net::SocketAddr, prio: u8, conns: usize) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        connections: conns,
-        priority: prio,
-        timeout_secs: 10,
-        ..ServerConfig::default()
-    }
-}
-
-fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let (chunks, tail) = out.as_chunks_mut::<8>();
-    for chunk in chunks {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        *chunk = s.to_le_bytes();
-    }
-    if !tail.is_empty() {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        let rem = s.to_le_bytes();
-        tail.copy_from_slice(&rem[..tail.len()]);
-    }
-    out
-}
 
 /// Fast yEnc encoder for printable ASCII payloads (`0x00..0x3F` shifted by +42 => `42..105`,
 /// zero special bytes `[0, 10, 13, 32, 46, 61]`, zero escapes) used by the 250 MB 326-segment test
@@ -243,24 +214,6 @@ fn build_6seg_nzb_xml(
     .to_xml()
 }
 
-fn find_published_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    if !dir.exists() {
-        return None;
-    }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some(name) {
-            return Some(p);
-        }
-        if p.is_dir() {
-            if let Some(found) = find_published_file(&p, name) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
 #[tokio::test]
 async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
     let fx = build_4mib_6seg_fixture();
@@ -273,35 +226,22 @@ async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
         ("obfuscated_with_par2_dw_on", true, true),
         ("obfuscated_with_par2_dw_off", true, false),
     ] {
-        let dir = tempdir().unwrap();
-        let state = Arc::new(MockNntpState::default());
         let arts = if use_obfuscated {
             fx.obfuscated_articles.clone()
         } else {
             fx.normal_articles.clone()
         };
-        state.insert_articles(arts.clone());
-        let srv = MockNntpServer::start_plain(state).await;
-
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = direct_write;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 4));
-
         let nzb_xml = build_6seg_nzb_xml(label, "volume.r41", &arts, Some("volume.par2"));
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                &format!("{label}.nzb"),
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
+        let h = EngineTestHarness::builder()
+            .articles(arts)
+            .server_name("primary")
+            .connections(4)
+            .direct_write(direct_write)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (_, job) = h.run_nzb(&format!("{label}.nzb"), &nzb_xml).await;
 
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
             job.status,
             JobStatus::Completed,
@@ -332,7 +272,7 @@ async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
             repair_stage.actions
         );
 
-        let pub_file = find_published_file(&dir.path().join("complete"), "volume.r41")
+        let pub_file = find_published_file(&h.complete_dir(), "volume.r41")
             .unwrap_or_else(|| panic!("{label}: volume.r41 not found in complete dir"));
         let actual = std::fs::read(&pub_file).unwrap();
         assert_eq!(actual.len(), fx.payload.len(), "{label}: length mismatch");
@@ -341,42 +281,28 @@ async fn matrix_4mib_6seg_normal_and_obfuscated_with_and_without_par2_index() {
             fx.expected_sha256,
             "{label}: SHA-256 mismatch"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 
     // Case 4: Same obfuscated headers + NO PAR2 index (both Direct Write ON and OFF) -> Job MUST FAIL
     for direct_write in [true, false] {
-        let dir = tempdir().unwrap();
-        let state = Arc::new(MockNntpState::default());
-        state.insert_articles(fx.obfuscated_articles.clone());
-        let srv = MockNntpServer::start_plain(state).await;
-
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = direct_write;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 4));
-
         let nzb_xml =
             build_6seg_nzb_xml("obf_no_par2", "volume.r41", &fx.obfuscated_articles, None);
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                "obf_no_par2.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let h = EngineTestHarness::builder()
+            .articles(fx.obfuscated_articles.clone())
+            .server_name("primary")
+            .connections(4)
+            .direct_write(direct_write)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (_, job) = h.run_nzb("obf_no_par2.nzb", &nzb_xml).await;
         assert_eq!(
             job.status,
             JobStatus::Failed,
             "obfuscated headers without PAR2 must fail (direct_write={direct_write})"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 }
 
@@ -393,7 +319,8 @@ async fn legacy_poisoned_checkpoint_resume_keeps_seg1_without_double_counting_by
         let mut cfg = Config::with_base_dir(dir.path());
         cfg.direct_write = direct_write;
         cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 2));
+        cfg.servers
+            .push(named_server_cfg("primary", srv.addr.port(), 2, 0));
 
         let nzb_xml = build_6seg_nzb_xml(
             "legacy_checkpoint",
@@ -616,15 +543,6 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             );
         }
 
-        let srv = MockNntpServer::start_plain(state.clone()).await;
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = direct_write;
-        // 512 KiB cache limit ensures 4 x 700 KiB middle/tail segments spill/flush to disk before PAR2 arrives
-        cfg.article_cache_limit_bytes = 512 * 1024;
-        cfg.articles_per_request = 1;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 6));
-
         let nzb_xml = build_6seg_nzb_xml(
             "late_par2_ooo",
             "data_blob.bin",
@@ -632,16 +550,25 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             Some("idx_blob.bin"),
         );
 
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                "late_par2_ooo.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
+        let h = EngineTestHarness::builder()
+            .base_dir(dir.path())
+            .with_state(state.clone())
+            .server_name("primary")
+            .connections(6)
+            .direct_write(direct_write)
+            .articles_per_request(1)
+            .pp(PostProcessLevel::Repair)
+            .configure(|cfg| {
+                // 512 KiB cache limit ensures 4 x 700 KiB middle/tail segments spill/flush to disk before PAR2 arrives
+                cfg.article_cache_limit_bytes = 512 * 1024;
+            })
+            .build()
+            .await;
+        let nzo_id = h
+            .add_nzb("late_par2_ooo.nzb", &nzb_xml)
             .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
+            .nzo_ids[0]
+            .clone();
 
         // Wait until middle/tail segments 3, 4, 5, 6 (4 bodies) have completed, then release PAR2,
         // and after PAR2 completes (5 bodies), release segments 1 and 2!
@@ -663,9 +590,9 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             head_gate.notify_waiters();
         });
 
-        engine.run_until_idle().await.unwrap();
+        h.run_until_idle().await;
 
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let job = h.job(&nzo_id);
         assert_eq!(
             job.status,
             JobStatus::Completed,
@@ -686,14 +613,13 @@ async fn out_of_order_and_late_par2_arrival_direct_write_on_and_off() {
             repair_stage.actions
         );
 
-        let pub_file = find_published_file(&dir.path().join("complete"), "volume.r41")
-            .unwrap_or_else(|| {
-                panic!("canonical volume.r41 not published (direct_write={direct_write})")
-            });
+        let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap_or_else(|| {
+            panic!("canonical volume.r41 not published (direct_write={direct_write})")
+        });
         let actual = std::fs::read(&pub_file).unwrap();
         assert_eq!(actual.len(), fx.payload.len());
         assert_eq!(sha256_hex(&actual), fx.expected_sha256);
-        srv.shutdown();
+        h.shutdown();
     }
 }
 
@@ -782,44 +708,32 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
             ("exceeds_par2_boundary", 6u32, past_par2_arts.clone()),
             ("conflicting_overlap", 2u32, overlap_arts.clone()),
         ] {
-            let dir = tempdir().unwrap();
-            let state = Arc::new(MockNntpState::default());
-            state.insert_articles(arts.clone());
-            let srv = MockNntpServer::start_plain(state).await;
-
-            let mut cfg = Config::with_base_dir(dir.path());
-            cfg.direct_write = direct_write;
-            // Single connection guarantees deterministic ordering for the overlap test (seg 1 before seg 2)
-            cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 1));
-            cfg.default_pp = PostProcessLevel::Repair;
-
             let nzb_xml = build_6seg_nzb_xml(case_name, "volume.r41", &arts, Some("volume.par2"));
-            let engine = NzbEngine::new(cfg).unwrap();
-            let added = engine
-                .add_nzb_bytes(
-                    &format!("{case_name}.nzb"),
-                    nzb_xml.as_bytes(),
-                    AddJobOptions::default(),
-                )
-                .await
-                .unwrap();
-            let nzo_id = added.nzo_ids[0].clone();
-            engine.run_until_idle().await.unwrap();
+            // Single connection guarantees deterministic ordering for the overlap test (seg 1 before seg 2)
+            let h = EngineTestHarness::builder()
+                .articles(arts)
+                .server_name("primary")
+                .connections(1)
+                .direct_write(direct_write)
+                .pp(PostProcessLevel::Repair)
+                .build()
+                .await;
+            let (nzo_id, job) = h.run_nzb(&format!("{case_name}.nzb"), &nzb_xml).await;
 
-            let job = engine.get_job(&nzo_id).unwrap().unwrap();
             assert_eq!(
                 job.status,
                 JobStatus::Failed,
                 "{case_name} (direct_write={direct_write}): job must fail instead of falsely reporting verified"
             );
 
-            let files = engine.get_job_files(&nzo_id).unwrap();
+            let files = h.engine.get_job_files(&nzo_id).unwrap();
             let data_file = files.iter().find(|f| f.filename == "volume.r41").unwrap();
             assert!(
                 !data_file.completed,
                 "{case_name} (direct_write={direct_write}): volume.r41 must NOT be marked completed/verified"
             );
-            let segs = engine
+            let segs = h
+                .engine
                 .get_file_segments(&nzo_id, data_file.file_index)
                 .unwrap();
             let bad_seg = segs.iter().find(|s| s.seg_number == bad_seg_num).unwrap();
@@ -828,60 +742,41 @@ async fn counterexamples_bad_crc_len_mismatch_past_par2_end_and_conflicting_over
                 SegmentState::Failed,
                 "{case_name} (direct_write={direct_write}): bad segment #{bad_seg_num} must be tracked as Failed"
             );
-            srv.shutdown();
+            h.shutdown();
         }
 
         // Also verify bad-segment failover when primary returns an article exceeding PAR2 boundary
         // (`past_par2_arts`) while a backup server holds the genuine in-bounds segment 6!
-        let dir = tempdir().unwrap();
-        let st_primary = Arc::new(MockNntpState::default());
-        st_primary.insert_articles(past_par2_arts.clone());
-        let srv_primary = MockNntpServer::start_plain(st_primary).await;
-
         let st_backup = Arc::new(MockNntpState::default());
         st_backup.insert_articles(fx.obfuscated_articles.clone());
-        let srv_backup = MockNntpServer::start_plain(st_backup).await;
-
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = direct_write;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers
-            .push(make_server_cfg("primary", srv_primary.addr, 0, 2));
-        cfg.servers
-            .push(make_server_cfg("backup", srv_backup.addr, 1, 2));
-
         let nzb_xml = build_6seg_nzb_xml(
             "failover_past_par2",
             "volume.r41",
             &fx.obfuscated_articles,
             Some("volume.par2"),
         );
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                "failover_past_par2.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let h = EngineTestHarness::builder()
+            .articles(past_par2_arts.clone())
+            .server_name("primary")
+            .connections(2)
+            .add_plain_server(st_backup, |_| {})
+            .direct_write(direct_write)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (_, job) = h.run_nzb("failover_past_par2.nzb", &nzb_xml).await;
         assert_eq!(
             job.status,
             JobStatus::Completed,
             "failover failed (direct_write={direct_write}): {}",
             job.fail_message
         );
-        let pub_file = find_published_file(&dir.path().join("complete"), "volume.r41").unwrap();
+        let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap();
         assert_eq!(
             sha256_hex(&std::fs::read(pub_file).unwrap()),
             fx.expected_sha256
         );
-        srv_primary.shutdown();
-        srv_backup.shutdown();
+        h.shutdown();
     }
 }
 
@@ -1014,7 +909,8 @@ async fn field_reproduction_326_segments_250mb_volume_resumed_from_seg1() {
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.direct_write = true;
     cfg.default_pp = PostProcessLevel::Repair;
-    cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 8));
+    cfg.servers
+        .push(named_server_cfg("primary", srv.addr.port(), 8, 0));
 
     // Seed the exact broken checkpoint left after segment 1 (`1..768,000`) was saved with
     // `actual_total_size = 14,114,633` and the job paused on segment 2's conflicting total size.
@@ -1192,42 +1088,29 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         }
         .to_xml();
 
-        let dir = tempdir().unwrap();
-        let state = Arc::new(MockNntpState::default());
-        state.insert_articles(arts);
-        let srv = MockNntpServer::start_plain(state).await;
+        let h = EngineTestHarness::builder()
+            .articles(arts)
+            .server_name("primary")
+            .connections(1)
+            .direct_write(true)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (_, job) = h.run_nzb("dup_overlap.nzb", &nzb_xml).await;
 
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = true;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 1));
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                "dup_overlap.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
         assert_eq!(
             job.status, expect_status,
             "corrupt_first_seg={corrupt_first_seg}: unexpected status {:?} ({})",
             job.status, job.fail_message
         );
         if !corrupt_first_seg {
-            let pub_file = find_published_file(&dir.path().join("complete"), "volume.r41").unwrap();
+            let pub_file = find_published_file(&h.complete_dir(), "volume.r41").unwrap();
             assert_eq!(
                 sha256_hex(&std::fs::read(pub_file).unwrap()),
                 fx.expected_sha256
             );
         }
-        srv.shutdown();
+        h.shutdown();
     }
 
     // 2. Per-file unprotected size-conflicted companion file (`companion.dat`) MUST fail the job
@@ -1350,35 +1233,21 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         }
         .to_xml();
 
-        let dir = tempdir().unwrap();
-        let state = Arc::new(MockNntpState::default());
-        state.insert_articles(arts);
-        let srv = MockNntpServer::start_plain(state).await;
-
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = true;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 1));
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        let added = engine
-            .add_nzb_bytes(
-                "unprotected_companion.nzb",
-                nzb_xml.as_bytes(),
-                AddJobOptions::default(),
-            )
-            .await
-            .unwrap();
-        let nzo_id = added.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let job = engine.get_job(&nzo_id).unwrap().unwrap();
+        let h = EngineTestHarness::builder()
+            .articles(arts)
+            .server_name("primary")
+            .connections(1)
+            .direct_write(true)
+            .pp(PostProcessLevel::Repair)
+            .build()
+            .await;
+        let (_, job) = h.run_nzb("unprotected_companion.nzb", &nzb_xml).await;
         assert_eq!(
             job.status,
             JobStatus::Failed,
             "unprotected size-conflicted companion.dat must fail job instead of slipping into postproc"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 
     // 3. Quota accounting on late-PAR2 eviction: evicting a 300,000-byte out-of-bounds segment
@@ -1488,26 +1357,16 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         // - Job 1 transfers `valid_job1_bytes + 300,000` -> completes under quota!
         // - Job 2 transfers `100,000` -> total `valid_job1_bytes + 400,000 >= quota` ONLY if
         //   evicted 300,000 B were NOT mistakenly refunded from `quota_bytes_used`!
-        let dir = tempdir().unwrap();
-        let state = Arc::new(MockNntpState::default());
-        state.insert_articles(arts);
-        let srv = MockNntpServer::start_plain(state).await;
-
-        let mut cfg = Config::with_base_dir(dir.path());
-        cfg.direct_write = true;
-        cfg.default_pp = PostProcessLevel::Repair;
-        cfg.quota_size_bytes = valid_job1_bytes + 350_000;
-        cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 1));
-
-        let engine = NzbEngine::new(cfg).unwrap();
-        let a1 = engine
-            .add_nzb_bytes("quota1.nzb", job1_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        let id1 = a1.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let j1 = engine.get_job(&id1).unwrap().unwrap();
+        let h = EngineTestHarness::builder()
+            .articles(arts)
+            .server_name("primary")
+            .connections(1)
+            .direct_write(true)
+            .pp(PostProcessLevel::Repair)
+            .configure(move |cfg| cfg.quota_size_bytes = valid_job1_bytes + 350_000)
+            .build()
+            .await;
+        let (_, j1) = h.run_nzb("quota1.nzb", &job1_xml).await;
         assert_eq!(
             j1.status,
             JobStatus::Completed,
@@ -1519,16 +1378,9 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
             "evicted out-of-bounds segment must be rolled back from job.bytes_downloaded"
         );
 
-        let a2 = engine
-            .add_nzb_bytes("quota2.nzb", job2_xml.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        let id2 = a2.nzo_ids[0].clone();
-        engine.run_until_idle().await.unwrap();
-
-        let j2 = engine.get_job(&id2).unwrap().unwrap();
+        let (_, j2) = h.run_nzb("quota2.nzb", &job2_xml).await;
         assert!(
-            engine.is_global_paused(),
+            h.engine.is_global_paused(),
             "evicted wire bytes must remain counted in quota_bytes_used so global quota pause triggers"
         );
         assert_eq!(
@@ -1536,6 +1388,6 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
             JobStatus::Queued,
             "job2 must be halted in Queued state by global quota pause instead of completing"
         );
-        srv.shutdown();
+        h.shutdown();
     }
 }

@@ -1,13 +1,16 @@
-use nzbrush_core::config::{Config, PostProcessLevel, ServerConfig};
+use crate::common::EngineTestHarness;
+use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::state::JobStatus;
 use nzbrush_core::yenc::encode_yenc;
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
-use nzbrush_testkit::fixtures::sha256_hex;
+use nzbrush_testkit::fixtures::{
+    collect_all_files, find_published_file, named_server_cfg, sha256_hex,
+};
 use nzbrush_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -17,19 +20,6 @@ const C_LEN: usize = 932_768; // Smaller uncovered VHDX sharing identical non-ze
 const PAR2_SLICE_SIZE: u64 = 65_536;
 const SEG_SIZE: usize = 393_216; // 6 * 65,536 => 1 missing segment of `a.vhdx` damages <= 6 slices (<= 8 recovery blocks)
 const SHARED_HEADER_LEN: usize = 65_536;
-
-fn make_server_cfg(name: &str, addr: std::net::SocketAddr, prio: u8, conns: usize) -> ServerConfig {
-    ServerConfig {
-        name: name.into(),
-        display_name: name.into(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        connections: conns,
-        priority: prio,
-        timeout_secs: 10,
-        ..ServerConfig::default()
-    }
-}
 
 /// Build a realistic non-zero 64 KiB MS-VHDX header region (`"vhdxfile"` magic + deterministic
 /// non-zero creator/header/region table bytes across the first 64 KiB) shared verbatim by
@@ -212,24 +202,6 @@ fn push_single_file(
     });
 }
 
-fn find_published_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    if !dir.exists() {
-        return None;
-    }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some(name) {
-            return Some(p);
-        }
-        if p.is_dir() {
-            if let Some(found) = find_published_file(&p, name) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
 async fn run_case(
     label: &str,
     conns: usize,
@@ -240,18 +212,6 @@ async fn run_case(
     nzbrush_core::state::JobRecord,
     Vec<String>,
 ) {
-    let dir = tempdir().unwrap();
-    let state = Arc::new(MockNntpState::default());
-    state.insert_articles(articles);
-    let srv = MockNntpServer::start_plain(state.clone()).await;
-
-    let mut cfg = Config::with_base_dir(dir.path());
-    cfg.direct_write = true;
-    cfg.default_pp = PostProcessLevel::Repair;
-    cfg.articles_per_request = if conns == 1 { 1 } else { 4 };
-    cfg.servers
-        .push(make_server_cfg("primary", srv.addr, 0, conns));
-
     let nzb_xml = NzbDocument {
         meta: NzbMeta {
             title: Some(format!("{label}_c{conns}")),
@@ -262,37 +222,19 @@ async fn run_case(
     }
     .to_xml();
 
-    let engine = NzbEngine::new(cfg).unwrap();
-    let added = engine
-        .add_nzb_bytes(
-            &format!("{label}_c{conns}.nzb"),
-            nzb_xml.as_bytes(),
-            AddJobOptions::default(),
-        )
-        .await
-        .unwrap();
-    let nzo_id = added.nzo_ids[0].clone();
-    engine.run_until_idle().await.unwrap();
-
-    let job = engine.get_job(&nzo_id).unwrap().unwrap();
-    let requested = state.requested_ids.lock().clone();
-    srv.shutdown();
-    (dir, job, requested)
-}
-
-fn collect_all_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                out.push(p);
-            } else if p.is_dir() {
-                out.extend(collect_all_files(&p));
-            }
-        }
-    }
-    out
+    let h = EngineTestHarness::builder()
+        .articles(articles)
+        .server_name("primary")
+        .connections(conns)
+        .direct_write(true)
+        .pp(PostProcessLevel::Repair)
+        .articles_per_request(if conns == 1 { 1 } else { 4 })
+        .build()
+        .await;
+    let (_, job) = h.run_nzb(&format!("{label}_c{conns}.nzb"), &nzb_xml).await;
+    let requested = h.state.requested_ids.lock().clone();
+    h.shutdown();
+    (h.dir, job, requested)
 }
 
 fn assert_published_exact(
@@ -905,7 +847,8 @@ async fn resume_with_completed_and_partial_shared_prefix_sibling_preserves_both_
     let mut cfg = Config::with_base_dir(dir.path());
     cfg.direct_write = true;
     cfg.default_pp = PostProcessLevel::Repair;
-    cfg.servers.push(make_server_cfg("primary", srv.addr, 0, 2));
+    cfg.servers
+        .push(named_server_cfg("primary", srv.addr.port(), 2, 0));
 
     let nzb_xml = NzbDocument {
         meta: NzbMeta {
