@@ -1,6 +1,64 @@
 use super::*;
 use tempfile::tempdir;
 
+fn write_part(
+    asm: &mut FileAssembler,
+    seg_no: u32,
+    offset: u64,
+    bytes: &[u8],
+    total_size: u64,
+    file_crc: Option<u32>,
+) -> bool {
+    asm.write_segment(
+        seg_no,
+        offset,
+        bytes.to_vec(),
+        crc32fast::hash(bytes),
+        total_size,
+        file_crc,
+    )
+    .unwrap()
+}
+
+fn write_parts(
+    asm: &mut FileAssembler,
+    payload: &[u8],
+    total_size: u64,
+    parts: &[(u32, usize, usize, Option<u32>)],
+) {
+    for &(seg_no, start, end, file_crc) in parts {
+        assert!(write_part(
+            asm,
+            seg_no,
+            start as u64,
+            &payload[start..end],
+            total_size,
+            file_crc,
+        ));
+    }
+}
+
+fn write_equal_parts<I: IntoIterator<Item = usize>>(
+    asm: &mut FileAssembler,
+    payload: &[u8],
+    seg_size: usize,
+    indices: I,
+    total_size: u64,
+    last_idx_for_crc: Option<(usize, u32)>,
+) {
+    for idx in indices {
+        let fcrc = last_idx_for_crc.and_then(|(want_idx, crc)| (idx == want_idx).then_some(crc));
+        assert!(write_part(
+            asm,
+            (idx + 1) as u32,
+            (idx * seg_size) as u64,
+            &payload[idx * seg_size..(idx + 1) * seg_size],
+            total_size,
+            fcrc,
+        ));
+    }
+}
+
 #[test]
 fn test_range_set_out_of_order_and_duplicates() {
     let mut rs = RangeSet::new();
@@ -31,21 +89,15 @@ fn test_direct_write_and_crash_reconcile() {
 
     // Write part 3 and part 2 first (out of order)
     let mut asm = FileAssembler::new(path.clone(), true, 1024, metrics.clone());
-    let p2 = payload[700..1500].to_vec();
-    let p3 = payload[1500..2048].to_vec();
-    assert!(asm
-        .write_segment(
-            3,
-            1500,
-            p3.clone(),
-            crc32fast::hash(&p3),
-            2048,
-            Some(crc32fast::hash(&payload))
-        )
-        .unwrap());
-    assert!(asm
-        .write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None)
-        .unwrap());
+    write_parts(
+        &mut asm,
+        &payload,
+        2048,
+        &[
+            (3, 1500, 2048, Some(crc32fast::hash(&payload))),
+            (2, 700, 1500, None),
+        ],
+    );
     asm.flush_available().unwrap();
 
     // Simulate crash before part 1 arrives; even though file length is 2048 (sparse), it is NOT complete
@@ -64,14 +116,16 @@ fn test_direct_write_and_crash_reconcile() {
     assert!(rep.invalidated_segments.is_empty());
 
     // Write part 1 and finalize
-    let p1 = payload[0..700].to_vec();
-    assert!(asm2
-        .write_segment(1, 0, p1.clone(), crc32fast::hash(&p1), 2048, None)
-        .unwrap());
+    assert!(write_part(&mut asm2, 1, 0, &payload[0..700], 2048, None));
     // Duplicate part 2 should be no-op
-    assert!(!asm2
-        .write_segment(2, 700, p2.clone(), crc32fast::hash(&p2), 2048, None)
-        .unwrap());
+    assert!(!write_part(
+        &mut asm2,
+        2,
+        700,
+        &payload[700..1500],
+        2048,
+        None
+    ));
 
     let fin = asm2.finalize().unwrap();
     assert_eq!(fin.total_size, 2048);
@@ -97,35 +151,27 @@ fn test_sequential_mode_out_of_order_spill_and_finalize() {
 
     // Deliver segments 1..119 first while holding back segment 0, forcing multiple cache spills,
     // then deliver segment 0, then deliver segments 100..120 out of order.
-    for idx in 1..100 {
-        let off = (idx * seg_size) as u64;
-        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-        let crc = crc32fast::hash(&chunk);
-        assert!(asm
-            .write_segment((idx + 1) as u32, off, chunk, crc, total, None)
-            .unwrap());
-    }
+    write_equal_parts(&mut asm, &payload, seg_size, 1..100, total, None);
 
     // Now deliver segment 0 (bridging the spilled range 1..100)
-    let seg0 = payload[0..seg_size].to_vec();
-    assert!(asm
-        .write_segment(1, 0, seg0.clone(), crc32fast::hash(&seg0), total, None)
-        .unwrap());
+    assert!(write_part(
+        &mut asm,
+        1,
+        0,
+        &payload[0..seg_size],
+        total,
+        None
+    ));
 
     // Deliver remaining segments 100..120 in reverse order so tail sits in cache until finalize
-    for idx in (100..num_segs).rev() {
-        let off = (idx * seg_size) as u64;
-        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-        let crc = crc32fast::hash(&chunk);
-        let fcrc = if idx + 1 == num_segs {
-            Some(whole_crc)
-        } else {
-            None
-        };
-        assert!(asm
-            .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
-            .unwrap());
-    }
+    write_equal_parts(
+        &mut asm,
+        &payload,
+        seg_size,
+        (100..num_segs).rev(),
+        total,
+        Some((num_segs - 1, whole_crc)),
+    );
 
     let fin = asm.finalize().unwrap();
     assert_eq!(fin.total_size, total);
@@ -150,19 +196,14 @@ fn test_vectored_flush_over_64_contiguous_segments() {
     let whole_crc = crc32fast::hash(&payload);
 
     let mut asm = FileAssembler::new(path.clone(), true, 128 * 1024, metrics.clone());
-    for idx in 0..num_segs {
-        let off = (idx * seg_size) as u64;
-        let chunk = payload[idx * seg_size..(idx + 1) * seg_size].to_vec();
-        let crc = crc32fast::hash(&chunk);
-        let fcrc = if idx + 1 == num_segs {
-            Some(whole_crc)
-        } else {
-            None
-        };
-        assert!(asm
-            .write_segment((idx + 1) as u32, off, chunk, crc, total, fcrc)
-            .unwrap());
-    }
+    write_equal_parts(
+        &mut asm,
+        &payload,
+        seg_size,
+        0..num_segs,
+        total,
+        Some((num_segs - 1, whole_crc)),
+    );
     assert_eq!(asm.cached_bytes(), seg_size * num_segs);
 
     let fin = asm.finalize().unwrap();
@@ -189,17 +230,14 @@ fn test_preexisting_partial_file_preserved_and_resumed() {
     asm.mark_preexisting_ranges(&[(0, 2048)]);
 
     // Write the remaining second half
-    let tail = payload[2048..4096].to_vec();
-    assert!(asm
-        .write_segment(
-            2,
-            2048,
-            tail.clone(),
-            crc32fast::hash(&tail),
-            4096,
-            Some(whole_crc)
-        )
-        .unwrap());
+    assert!(write_part(
+        &mut asm,
+        2,
+        2048,
+        &payload[2048..4096],
+        4096,
+        Some(whole_crc),
+    ));
 
     let fin = asm.finalize().unwrap();
     assert_eq!(fin.total_size, 4096);
@@ -424,18 +462,23 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
     {
         let p_no_par2 = dir.path().join("no_par2_conflict.bin");
         let mut asm = FileAssembler::new(p_no_par2, true, 64 * 1024, metrics.clone());
-        let s1 = payload[0..1000].to_vec();
-        let s2 = payload[1000..2000].to_vec();
-        let s3 = payload[2000..3000].to_vec();
-        assert!(asm
-            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 1500, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(2, 1000, s2.clone(), crc32fast::hash(&s2), 900, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(3, 2000, s3.clone(), crc32fast::hash(&s3), 750, None)
-            .unwrap());
+        assert!(write_part(&mut asm, 1, 0, &payload[0..1000], 1500, None));
+        assert!(write_part(
+            &mut asm,
+            2,
+            1000,
+            &payload[1000..2000],
+            900,
+            None
+        ));
+        assert!(write_part(
+            &mut asm,
+            3,
+            2000,
+            &payload[2000..3000],
+            750,
+            None
+        ));
         assert!(asm.has_tentative_size_conflict());
         let err = asm.finalize().unwrap_err();
         assert!(
@@ -449,21 +492,15 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
     {
         let p_late = dir.path().join("late_par2.bin");
         let mut asm = FileAssembler::new(p_late.clone(), true, 4096, metrics.clone());
-        let s2 = payload[1000..2000].to_vec();
-        let bad_oob = vec![0xEEu8; 1200]; // [2000..3200) exceeds true_len=3000!
-        assert!(asm
-            .write_segment(2, 1000, s2.clone(), crc32fast::hash(&s2), 800, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(
-                99,
-                2000,
-                bad_oob.clone(),
-                crc32fast::hash(&bad_oob),
-                900,
-                None
-            )
-            .unwrap());
+        assert!(write_part(
+            &mut asm,
+            2,
+            1000,
+            &payload[1000..2000],
+            800,
+            None
+        ));
+        assert!(write_part(&mut asm, 99, 2000, &[0xEEu8; 1200], 900, None)); // [2000..3200) > true_len=3000!
         asm.flush_all().unwrap();
         assert_eq!(std::fs::metadata(&p_late).unwrap().len(), 3200);
 
@@ -480,21 +517,15 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
             .is_err());
 
         // Remaining valid segments with conflicting `=ybegin size` hints and bogus whole-file CRC succeed
-        let s1 = payload[0..1000].to_vec();
-        let s3 = payload[2000..3000].to_vec();
-        assert!(asm
-            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 1234, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(
-                3,
-                2000,
-                s3.clone(),
-                crc32fast::hash(&s3),
-                567,
-                Some(0xDEAD_BEEF),
-            )
-            .unwrap());
+        assert!(write_part(&mut asm, 1, 0, &payload[0..1000], 1234, None));
+        assert!(write_part(
+            &mut asm,
+            3,
+            2000,
+            &payload[2000..3000],
+            567,
+            Some(0xDEAD_BEEF),
+        ));
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, 3000);
         assert_eq!(std::fs::read(&p_late).unwrap(), payload);
@@ -505,22 +536,17 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
         let p_ov = dir.path().join("overlap.bin");
         let mut asm = FileAssembler::new(p_ov, true, 64 * 1024, metrics);
         asm.apply_authoritative_size(2000).unwrap();
-        let a = vec![0x11u8; 1000];
-        let b_partial = vec![0x22u8; 1000]; // [500..1500) conflicts with [0..1000)
-        let c_tail = vec![0x33u8; 1000];
-        assert!(asm
-            .write_segment(1, 0, a.clone(), crc32fast::hash(&a), 2000, None)
-            .unwrap());
+        let a = [0x11u8; 1000];
+        let b_partial = [0x22u8; 1000]; // [500..1500) conflicts with [0..1000)
+        assert!(write_part(&mut asm, 1, 0, &a, 2000, None));
         // Exact duplicate is idempotent (`Ok(false)`)
-        assert!(!asm
-            .write_segment(1, 0, a.clone(), crc32fast::hash(&a), 2000, None)
-            .unwrap());
+        assert!(!write_part(&mut asm, 1, 0, &a, 2000, None));
         // Partial conflicting overlap is rejected
         let ov_err = asm
             .write_segment(
                 2,
                 500,
-                b_partial.clone(),
+                b_partial.to_vec(),
                 crc32fast::hash(&b_partial),
                 2000,
                 None,
@@ -528,16 +554,7 @@ fn test_authoritative_size_late_revalidation_and_overlap_conflicts() {
             .unwrap_err();
         assert!(ov_err.to_string().contains("overlapping"), "got {ov_err}");
         // Even if `[1000..2000)` arrives so `[0..2000)` is covered on disk, `finalize()` still flags the conflict
-        assert!(asm
-            .write_segment(
-                3,
-                1000,
-                c_tail.clone(),
-                crc32fast::hash(&c_tail),
-                2000,
-                None
-            )
-            .unwrap());
+        assert!(write_part(&mut asm, 3, 1000, &[0x33u8; 1000], 2000, None));
         assert!(asm.finalize().is_err());
     }
 }
@@ -552,12 +569,9 @@ fn test_multipart_conflicting_per_part_file_crc_without_par2_succeeds() {
         .map(|i| (((i * 53) ^ (((i >> 8) * 17) + 11)) & 0xFF) as u8)
         .collect();
     let whole_crc = crc32fast::hash(&payload);
-    let s1 = payload[0..1024].to_vec();
-    let s2 = payload[1024..2048].to_vec();
-    let s3 = payload[2048..3072].to_vec();
-    let c1 = crc32fast::hash(&s1);
-    let c2 = crc32fast::hash(&s2);
-    let c3 = crc32fast::hash(&s3);
+    let c1 = crc32fast::hash(&payload[0..1024]);
+    let c2 = crc32fast::hash(&payload[1024..2048]);
+    let c3 = crc32fast::hash(&payload[2048..3072]);
     assert_ne!(c1, c2);
     assert_ne!(c2, c3);
     assert_ne!(c1, c3);
@@ -565,9 +579,16 @@ fn test_multipart_conflicting_per_part_file_crc_without_par2_succeeds() {
 
     // Buggy poster writes `crc32=<part_crc>` on every part without PAR2 (`z_pc1_*`).
     let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
-    assert!(asm.write_segment(1, 0, s1, c1, 3072, Some(c1)).unwrap());
-    assert!(asm.write_segment(2, 1024, s2, c2, 3072, Some(c2)).unwrap());
-    assert!(asm.write_segment(3, 2048, s3, c3, 3072, Some(c3)).unwrap());
+    write_parts(
+        &mut asm,
+        &payload,
+        3072,
+        &[
+            (1, 0, 1024, Some(c1)),
+            (2, 1024, 2048, Some(c2)),
+            (3, 2048, 3072, Some(c3)),
+        ],
+    );
 
     let fin = asm.finalize().unwrap();
     assert_eq!(fin.total_size, 3072);
@@ -582,14 +603,9 @@ fn test_multipart_non_final_bad_file_crc_order_independent() {
     let payload: Vec<u8> = (0..3072).map(|i| ((i * 37 + 23) & 0xFF) as u8).collect();
     let whole_crc = crc32fast::hash(&payload);
     let parts = [
-        (
-            1u32,
-            0u64,
-            payload[0..1024].to_vec(),
-            Some(whole_crc ^ 0xBAD1_0001),
-        ),
-        (2u32, 1024u64, payload[1024..2048].to_vec(), None),
-        (3u32, 2048u64, payload[2048..3072].to_vec(), Some(whole_crc)),
+        (1u32, 0usize, 1024usize, Some(whole_crc ^ 0xBAD1_0001)),
+        (2u32, 1024usize, 2048usize, None),
+        (3u32, 2048usize, 3072usize, Some(whole_crc)),
     ];
 
     // Forward (1, 2, 3) and reversed (3, 2, 1) arrival orders must both succeed deterministically (`z_pc2_x`).
@@ -597,19 +613,8 @@ fn test_multipart_non_final_bad_file_crc_order_independent() {
         let path = dir.path().join(format!("z_pc2_{label}.bin"));
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
-        for idx in order {
-            let (seg_no, off, ref bytes, fcrc) = parts[idx];
-            assert!(asm
-                .write_segment(
-                    seg_no,
-                    off,
-                    bytes.clone(),
-                    crc32fast::hash(bytes),
-                    3072,
-                    fcrc
-                )
-                .unwrap());
-        }
+        let ordered = order.map(|idx| parts[idx]);
+        write_parts(&mut asm, &payload, 3072, &ordered);
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, 3072, "order={label}");
         assert_eq!(fin.computed_crc32, Some(whole_crc), "order={label}");
@@ -634,25 +639,16 @@ fn test_multipart_bad_final_whole_file_crc_with_valid_parts_succeeds() {
 
     // Only the final part declares a wrong whole-file `crc32=`, while every part verified `pcrc32=`.
     let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics.clone());
-    let s1 = payload[0..1024].to_vec();
-    let s2 = payload[1024..2048].to_vec();
-    let s3 = payload[2048..3072].to_vec();
-    assert!(asm
-        .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
-        .unwrap());
-    assert!(asm
-        .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
-        .unwrap());
-    assert!(asm
-        .write_segment(
-            3,
-            2048,
-            s3.clone(),
-            crc32fast::hash(&s3),
-            3072,
-            Some(bogus_whole_crc)
-        )
-        .unwrap());
+    write_parts(
+        &mut asm,
+        &payload,
+        3072,
+        &[
+            (1, 0, 1024, None),
+            (2, 1024, 2048, None),
+            (3, 2048, 3072, Some(bogus_whole_crc)),
+        ],
+    );
 
     let fin = asm.finalize().unwrap();
     assert_eq!(fin.total_size, 3072);
@@ -675,26 +671,19 @@ fn test_multipart_missing_part_crc_still_enforces_whole_file_crc() {
         let path = dir.path().join("missing_pcrc_bad.bin");
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path, true, 64 * 1024, metrics);
-        let s1 = payload[0..1024].to_vec();
-        let s2 = payload[1024..2048].to_vec();
-        let s3 = payload[2048..3072].to_vec();
-        assert!(asm
-            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
-            .unwrap());
+        write_parts(
+            &mut asm,
+            &payload,
+            3072,
+            &[(1, 0, 1024, None), (2, 1024, 2048, None)],
+        );
         asm.mark_missing_part_crc();
-        assert!(asm
-            .write_segment(
-                3,
-                2048,
-                s3.clone(),
-                crc32fast::hash(&s3),
-                3072,
-                Some(bogus_whole_crc)
-            )
-            .unwrap());
+        write_parts(
+            &mut asm,
+            &payload,
+            3072,
+            &[(3, 2048, 3072, Some(bogus_whole_crc))],
+        );
 
         let err = asm.finalize().unwrap_err();
         assert!(
@@ -708,26 +697,19 @@ fn test_multipart_missing_part_crc_still_enforces_whole_file_crc() {
         let path = dir.path().join("missing_pcrc_ok.bin");
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
-        let s1 = payload[0..1024].to_vec();
-        let s2 = payload[1024..2048].to_vec();
-        let s3 = payload[2048..3072].to_vec();
-        assert!(asm
-            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 3072, None)
-            .unwrap());
-        assert!(asm
-            .write_segment(2, 1024, s2.clone(), crc32fast::hash(&s2), 3072, None)
-            .unwrap());
+        write_parts(
+            &mut asm,
+            &payload,
+            3072,
+            &[(1, 0, 1024, None), (2, 1024, 2048, None)],
+        );
         asm.mark_missing_part_crc();
-        assert!(asm
-            .write_segment(
-                3,
-                2048,
-                s3.clone(),
-                crc32fast::hash(&s3),
-                3072,
-                Some(whole_crc)
-            )
-            .unwrap());
+        write_parts(
+            &mut asm,
+            &payload,
+            3072,
+            &[(3, 2048, 3072, Some(whole_crc))],
+        );
 
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.computed_crc32, Some(whole_crc));
@@ -959,22 +941,23 @@ fn test_early_par2_yenc_headers_conflicted_checkpoint_persistence_and_0byte_cach
         let payload: Vec<u8> = (0..2048).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
         let mut asm = FileAssembler::new(path.clone(), true, 64 * 1024, metrics);
         asm.apply_authoritative_size(2048).unwrap();
-        let s1 = payload[0..1024].to_vec();
-        let s2 = payload[1024..2048].to_vec();
-        assert!(asm
-            .write_segment(1, 0, s1.clone(), crc32fast::hash(&s1), 9_999_999, None)
-            .unwrap());
+        assert!(write_part(
+            &mut asm,
+            1,
+            0,
+            &payload[0..1024],
+            9_999_999,
+            None
+        ));
         asm.mark_missing_part_crc();
-        assert!(asm
-            .write_segment(
-                2,
-                1024,
-                s2.clone(),
-                crc32fast::hash(&s2),
-                9_999_999,
-                Some(0xDEAD_BEEF),
-            )
-            .unwrap());
+        assert!(write_part(
+            &mut asm,
+            2,
+            1024,
+            &payload[1024..2048],
+            9_999_999,
+            Some(0xDEAD_BEEF),
+        ));
         assert!(asm.yenc_headers_conflicted());
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, 2048);
@@ -1150,34 +1133,26 @@ fn test_file_assembler_preallocation_write_and_finalize() {
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path.clone(), true, 16 * 1024, metrics);
 
-        let s1 = payload[0..seg_len].to_vec();
-        assert!(asm
-            .write_segment(
-                1,
-                0,
-                s1.clone(),
-                crc32fast::hash(&s1),
-                total_len,
-                Some(whole_crc),
-            )
-            .unwrap());
+        assert!(write_part(
+            &mut asm,
+            1,
+            0,
+            &payload[0..seg_len],
+            total_len,
+            Some(whole_crc),
+        ));
         assert_eq!(asm.preallocated_size, total_len);
         // Logical EOF reflects only written bytes (32 KiB), NOT preallocated 192 KiB!
         assert_eq!(std::fs::metadata(&path).unwrap().len(), seg_len as u64);
 
-        for idx in (1..num_segs).rev() {
-            let chunk = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    chunk.clone(),
-                    crc32fast::hash(&chunk),
-                    total_len,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(
+            &mut asm,
+            &payload,
+            seg_len,
+            (1..num_segs).rev(),
+            total_len,
+            None,
+        );
 
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, total_len);
@@ -1191,36 +1166,21 @@ fn test_file_assembler_preallocation_write_and_finalize() {
         let path = dir.path().join("prealloc_auth_grow.bin");
         let metrics = Arc::new(StorageMetrics::default());
         let mut asm = FileAssembler::new(path.clone(), false, 16 * 1024, metrics);
-        let s1 = payload[0..seg_len].to_vec();
         // Initial tentative yEnc size is bogusly smaller (128 KiB), then PAR2 confirms 192 KiB.
-        assert!(asm
-            .write_segment(
-                1,
-                0,
-                s1.clone(),
-                crc32fast::hash(&s1),
-                (seg_len * 4) as u64,
-                None,
-            )
-            .unwrap());
+        assert!(write_part(
+            &mut asm,
+            1,
+            0,
+            &payload[0..seg_len],
+            (seg_len * 4) as u64,
+            None,
+        ));
         assert_eq!(asm.preallocated_size, (seg_len * 4) as u64);
         asm.apply_authoritative_size(total_len).unwrap();
         assert_eq!(asm.preallocated_size, total_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), seg_len as u64);
 
-        for idx in 1..num_segs {
-            let chunk = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    chunk.clone(),
-                    crc32fast::hash(&chunk),
-                    total_len,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(&mut asm, &payload, seg_len, 1..num_segs, total_len, None);
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, total_len);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
@@ -1373,19 +1333,7 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
 
         let inflated_hint = 8 * 1024 * 1024u64;
         let auth_len = (seg_len * 4) as u64; // 128 KiB
-        for idx in 0..4 {
-            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    s.clone(),
-                    crc32fast::hash(&s),
-                    inflated_hint,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(&mut asm, &payload, seg_len, 0..4, inflated_hint, None);
         asm.flush_all().unwrap();
         assert_eq!(asm.preallocated_size, inflated_hint);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
@@ -1425,19 +1373,7 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
 
         let inflated_hint = 8 * 1024 * 1024u64;
         let auth_len = (seg_len * 6) as u64; // 192 KiB
-        for idx in 0..2 {
-            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    s.clone(),
-                    crc32fast::hash(&s),
-                    inflated_hint,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(&mut asm, &payload, seg_len, 0..2, inflated_hint, None);
         asm.flush_all().unwrap();
         assert_eq!(asm.preallocated_size, inflated_hint);
 
@@ -1456,19 +1392,7 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
             );
         }
 
-        for idx in 2..6 {
-            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    s.clone(),
-                    crc32fast::hash(&s),
-                    auth_len,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(&mut asm, &payload, seg_len, 2..6, auth_len, None);
         let fin = asm.finalize().unwrap();
         assert_eq!(fin.total_size, auth_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), auth_len);
@@ -1493,19 +1417,7 @@ fn test_excess_keep_size_extents_reclaimed_on_authoritative_shrink_and_finalize(
 
         let inflated_hint = 8 * 1024 * 1024u64;
         let final_len = (seg_len * 4) as u64; // 128 KiB
-        for idx in 0..4 {
-            let s = payload[idx * seg_len..(idx + 1) * seg_len].to_vec();
-            assert!(asm
-                .write_segment(
-                    (idx + 1) as u32,
-                    (idx * seg_len) as u64,
-                    s.clone(),
-                    crc32fast::hash(&s),
-                    inflated_hint,
-                    None,
-                )
-                .unwrap());
-        }
+        write_equal_parts(&mut asm, &payload, seg_len, 0..4, inflated_hint, None);
         asm.flush_all().unwrap();
         assert_eq!(asm.preallocated_size, inflated_hint);
 

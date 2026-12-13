@@ -2,7 +2,9 @@ use super::*;
 
 #[test]
 fn test_obfuscated_rar4_legacy_multifile_continuation_before_closing() {
-    use super::super::rar::{parse_rar_volume_headers_from_file, RAR4_SIGNATURE};
+    use super::super::rar::{
+        encode_rar4_raw_volume, parse_rar_volume_headers_from_file, Rar4Endarc, Rar4RawEntry,
+    };
 
     type LegacyChunkSpec<'a> = (&'a str, &'a [u8], u32, u32, bool, bool);
 
@@ -11,61 +13,19 @@ fn test_obfuscated_rar4_legacy_multifile_continuation_before_closing() {
         has_next_volume: bool,
         chunks: &[LegacyChunkSpec<'_>],
     ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(RAR4_SIGNATURE);
-
-        // MHD_VOLUME (0x0001) | optional MHD_FIRSTVOLUME (0x0100), legacy (no EARC_VOLNUMBER)
-        let mut mflags: u16 = 0x0001;
-        if is_first {
-            mflags |= 0x0100;
-        }
-        let mut mhdr = vec![0u8, 0, 0x73];
-        mhdr.extend_from_slice(&mflags.to_le_bytes());
-        mhdr.extend_from_slice(&13u16.to_le_bytes());
-        mhdr.extend_from_slice(&[0u8; 6]);
-        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
-        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
-        buf.extend_from_slice(&mhdr);
-
-        for &(name, slice, unp_size, crc, split_before, split_after) in chunks {
-            let nb = name.as_bytes();
-            let head_size = (32 + nb.len()) as u16;
-            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
-            if split_before {
-                flags |= 0x0001;
-            }
-            if split_after {
-                flags |= 0x0002;
-            }
-            let mut fhdr = Vec::with_capacity(head_size as usize);
-            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
-            fhdr.extend_from_slice(&flags.to_le_bytes());
-            fhdr.extend_from_slice(&head_size.to_le_bytes());
-            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-            fhdr.extend_from_slice(&unp_size.to_le_bytes());
-            fhdr.push(3); // Unix
-            fhdr.extend_from_slice(&crc.to_le_bytes());
-            fhdr.extend_from_slice(&0u32.to_le_bytes());
-            fhdr.push(29);
-            fhdr.push(0x30); // Stored
-            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
-            fhdr.extend_from_slice(nb);
-            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
-            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
-            buf.extend_from_slice(&fhdr);
-            buf.extend_from_slice(slice);
-        }
-
-        // Legacy minimal HEAD_ENDARC (no EARC_VOLNUMBER)
-        let eflags: u16 = if has_next_volume { 0x0001 } else { 0x0000 };
-        let mut ehdr = vec![0u8, 0, 0x7B];
-        ehdr.extend_from_slice(&eflags.to_le_bytes());
-        ehdr.extend_from_slice(&7u16.to_le_bytes());
-        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
-        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-        buf.extend_from_slice(&ehdr);
-        buf
+        let entries: Vec<Rar4RawEntry<'_>> = chunks
+            .iter()
+            .map(|&(name, slice, unp_size, crc, sb, sa)| {
+                Rar4RawEntry::stored(name, slice, unp_size, crc, sb, sa)
+            })
+            .collect();
+        encode_rar4_raw_volume(
+            0x0001 | if is_first { 0x0100 } else { 0 },
+            &entries,
+            Rar4Endarc::Minimal(u16::from(has_next_volume)),
+            None,
+            None,
+        )
     }
 
     let dir = tempdir().unwrap();
@@ -215,64 +175,20 @@ fn test_obfuscated_rar4_legacy_multifile_continuation_before_closing() {
             expected_order[1].clone(),
         ];
 
-        let eps = select_rar_entrypoints_with_passwords(&shuffled, &[], None).unwrap();
-        assert_eq!(
-            eps,
-            vec![expected_order[0].clone()],
-            "case={label}: entrypoint must be mmm_v1 only"
-        );
-
-        let discovered =
-            discover_rar_volumes_with_passwords(&expected_order[0], &shuffled, &[], None).unwrap();
-        assert_eq!(
-            discovered, expected_order,
-            "case={label}: continuation-only zzz_v2 must precede closing aaa_v3"
-        );
-
-        let discovered_from_closing =
-            discover_rar_volumes_with_passwords(&expected_order[2], &shuffled, &[], None).unwrap();
-        assert_eq!(
-            discovered_from_closing, expected_order,
-            "case={label}: discovery starting from aaa_v3 must still recover exact order"
-        );
-
         let out_dir = dir.path().join(format!("out_{label}"));
-        match extract_archive_set_with_options(
-            &eps[0],
+        assert_obfuscated_rar_discovery_and_extract(
+            label,
+            &expected_order,
             &shuffled,
-            &out_dir,
-            ExtractOptions {
-                flat: false,
-                keep_broken: false,
-            },
+            Some(2),
             &[],
-            None,
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(
-                    rep.source_volumes, expected_order,
-                    "case={label}: source_volumes mismatch"
-                );
-                assert_eq!(
-                    std::fs::read(out_dir.join(f1_first_name)).unwrap(),
-                    file1,
-                    "case={label}: extracted file1 mismatch"
-                );
-                assert_eq!(
-                    std::fs::read(out_dir.join("beta.bin")).unwrap(),
-                    file2,
-                    "case={label}: extracted beta.bin mismatch"
-                );
-                assert_eq!(
-                    std::fs::read(out_dir.join("gamma.bin")).unwrap(),
-                    file3,
-                    "case={label}: extracted gamma.bin mismatch"
-                );
-            }
-            other => panic!("case={label}: expected Success, got {other:?}"),
-        }
+            &out_dir,
+            &[
+                (f1_first_name, &file1),
+                ("beta.bin", &file2),
+                ("gamma.bin", &file3),
+            ],
+        );
     }
 
     // 2. Clean file-boundary fallback (`!last.split_after`): when volume 1 ends cleanly at a file
@@ -378,8 +294,8 @@ fn build_multifile_legacy_rar4_volumes(
     mode: LegacyMultiMode<'_>,
 ) -> Vec<PathBuf> {
     use super::super::rar::{
-        aes_cbc_encrypt, lz::compress_rar29_stream, parse_rar_volume_headers_from_file,
-        rar4_derive_aes128_key_iv, RAR4_SIGNATURE,
+        aes_cbc_encrypt, encode_rar4_raw_volume, lz::compress_rar29_stream,
+        parse_rar_volume_headers_from_file, rar4_derive_aes128_key_iv, Rar4Endarc, Rar4RawEntry,
     };
 
     assert_eq!(vol_names.len(), vol_plan.len());
@@ -439,10 +355,8 @@ fn build_multifile_legacy_rar4_volumes(
         })
         .collect();
 
-    // Reuse one header salt (distinct from every per-file salt) so real RAR4 AES-128-CBC + SHA-1
-    // header derivation is exercised while keeping debug-build RarKeyCache hit rate high.
     let hdr_salt: [u8; 8] = [0x90, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07];
-    let hdr_key_iv: Option<([u8; 16], [u8; 16])> = match mode {
+    let hdr_key_iv = match mode {
         LegacyMultiMode::HeaderEncrypted(pw) => {
             Some(rar4_derive_aes128_key_iv(pw, Some(&hdr_salt)))
         }
@@ -452,24 +366,15 @@ fn build_multifile_legacy_rar4_volumes(
     let num_vols = vol_names.len();
     let mut out_paths = Vec::with_capacity(num_vols);
     for (vidx, (&vname, plan)) in vol_names.iter().zip(vol_plan.iter()).enumerate() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(RAR4_SIGNATURE);
-
-        let mut mflags: u16 = 0x0001; // MHD_VOLUME
+        let mut mflags: u16 = 0x0001;
         if vidx == 0 {
-            mflags |= 0x0100; // MHD_FIRSTVOLUME
+            mflags |= 0x0100;
         }
         if encrypt_headers {
-            mflags |= 0x0080; // MHD_PASSWORD
+            mflags |= 0x0080;
         }
-        let mut mhdr = vec![0u8, 0, 0x73];
-        mhdr.extend_from_slice(&mflags.to_le_bytes());
-        mhdr.extend_from_slice(&13u16.to_le_bytes());
-        mhdr.extend_from_slice(&[0u8; 6]);
-        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
-        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
-        buf.extend_from_slice(&mhdr);
 
+        let mut ranges = Vec::with_capacity(plan.len());
         for &(file_idx, len_opt) in *plan {
             let entry = &mut entries[file_idx];
             let start = entry.offset;
@@ -481,72 +386,43 @@ fn build_multifile_legacy_rar4_volumes(
                 end > start,
                 "empty chunk slice for file {file_idx} in {vname}"
             );
-            let slice = &entry.payload[start..end];
-            let split_before = start > 0;
-            let split_after = end < entry.payload.len();
             entry.offset = end;
-
-            let nb = entry.name.as_bytes();
-            let salt_len = if entry.file_salt.is_some() { 8 } else { 0 };
-            let head_size = (32 + nb.len() + salt_len) as u16;
-            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
-            if split_before {
-                flags |= 0x0001;
-            }
-            if split_after {
-                flags |= 0x0002;
-            }
-            if entry.file_salt.is_some() {
-                flags |= 0x0004 | 0x0400; // LHD_PASSWORD | LHD_SALT
-            }
-            let chunk_crc = if split_after {
-                crc32fast::hash(slice)
-            } else {
-                entry.file_crc
-            };
-
-            let mut fhdr = Vec::with_capacity(head_size as usize);
-            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
-            fhdr.extend_from_slice(&flags.to_le_bytes());
-            fhdr.extend_from_slice(&head_size.to_le_bytes());
-            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-            fhdr.extend_from_slice(&entry.unp_size.to_le_bytes());
-            fhdr.push(3); // Unix
-            fhdr.extend_from_slice(&chunk_crc.to_le_bytes());
-            fhdr.extend_from_slice(&0u32.to_le_bytes());
-            fhdr.push(29);
-            fhdr.push(entry.method);
-            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
-            fhdr.extend_from_slice(nb);
-            if let Some(salt) = entry.file_salt {
-                fhdr.extend_from_slice(&salt);
-            }
-            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
-            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
-
-            if let Some((ref hkey, ref hiv)) = hdr_key_iv {
-                buf.extend_from_slice(&hdr_salt);
-                buf.extend_from_slice(&aes_cbc_encrypt(hkey, hiv, &fhdr));
-            } else {
-                buf.extend_from_slice(&fhdr);
-            }
-            buf.extend_from_slice(slice);
+            ranges.push((file_idx, start, end));
         }
 
-        // Legacy minimal HEAD_ENDARC (no EARC_VOLNUMBER)
-        let eflags: u16 = if vidx + 1 < num_vols { 0x0001 } else { 0x0000 };
-        let mut ehdr = vec![0u8, 0, 0x7B];
-        ehdr.extend_from_slice(&eflags.to_le_bytes());
-        ehdr.extend_from_slice(&7u16.to_le_bytes());
-        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
-        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-        if let Some((ref hkey, ref hiv)) = hdr_key_iv {
-            buf.extend_from_slice(&hdr_salt);
-            buf.extend_from_slice(&aes_cbc_encrypt(hkey, hiv, &ehdr));
-        } else {
-            buf.extend_from_slice(&ehdr);
-        }
+        let raw_entries: Vec<Rar4RawEntry<'_>> = ranges
+            .into_iter()
+            .map(|(file_idx, start, end)| {
+                let entry = &entries[file_idx];
+                let slice = &entry.payload[start..end];
+                let split_before = start > 0;
+                let split_after = end < entry.payload.len();
+                let chunk_crc = if split_after {
+                    crc32fast::hash(slice)
+                } else {
+                    entry.file_crc
+                };
+                Rar4RawEntry::stored(
+                    entry.name,
+                    slice,
+                    entry.unp_size,
+                    chunk_crc,
+                    split_before,
+                    split_after,
+                )
+                .with_codec(29, entry.method)
+                .with_salt(entry.file_salt)
+            })
+            .collect();
+
+        let crypt = hdr_key_iv.as_ref().map(|(k, iv)| (&hdr_salt, k, iv));
+        let buf = encode_rar4_raw_volume(
+            mflags,
+            &raw_entries,
+            Rar4Endarc::Minimal(u16::from(vidx + 1 < num_vols)),
+            crypt,
+            crypt,
+        );
 
         let path = output_dir.join(vname);
         std::fs::write(&path, &buf).unwrap();
@@ -609,63 +485,20 @@ fn assert_multifile_legacy_rar4_shape(
             ],
         };
 
-        let eps = select_rar_entrypoints_with_passwords(&shuffled, &pws, None).unwrap();
-        assert_eq!(
-            eps,
-            vec![expected_order[0].clone()],
-            "case={label}: entrypoint must be only vol 0"
-        );
-
-        let discovered =
-            discover_rar_volumes_with_passwords(&expected_order[0], &shuffled, &pws, None).unwrap();
-        assert_eq!(
-            discovered, expected_order,
-            "case={label}: discovery from vol 0 must recover exact multi-span order"
-        );
-
-        let discovered_from_mid = discover_rar_volumes_with_passwords(
-            &expected_order[mid_probe_idx],
-            &shuffled,
-            &pws,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            discovered_from_mid, expected_order,
-            "case={label}: discovery from middle volume must recover exact multi-span order"
-        );
-
         let out_dir = dir.join(format!("out_{label}"));
-        match extract_archive_set_with_options(
-            &eps[0],
+        let expected_files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|&(fname, bytes, _)| (fname, bytes))
+            .collect();
+        assert_obfuscated_rar_discovery_and_extract(
+            &label,
+            &expected_order,
             &shuffled,
-            &out_dir,
-            ExtractOptions {
-                flat: false,
-                keep_broken: false,
-            },
+            Some(mid_probe_idx),
             &pws,
-            None,
-        )
-        .unwrap()
-        {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(
-                    rep.source_volumes, expected_order,
-                    "case={label}: source_volumes mismatch"
-                );
-                for &(fname, expected_bytes, _) in files {
-                    assert_eq!(
-                        std::fs::read(out_dir.join(fname)).unwrap(),
-                        expected_bytes,
-                        "case={label}: extracted {fname} mismatch"
-                    );
-                }
-            }
-            other => panic!(
-                "case={label}: expected Success (never Corrupt or false WrongPassword), got {other:?}"
-            ),
-        }
+            &out_dir,
+            &expected_files,
+        );
     }
 }
 
@@ -986,19 +819,20 @@ fn test_duplicate_rar_d1_d1b_identical_part1_suppressed_and_in_source_volumes() 
         }
 
         // DirectUnpacker must also skip confirmed duplicate volumes and include them in source_volumes.
-        let du_dir = dir.path().join(format!("du_{label}"));
-        let mut du = DirectUnpacker::new(du_dir, false);
-        assert!(du.feed_volume(&vols[0]).unwrap());
-        assert!(du.feed_volume(&dup_p1).unwrap());
-        assert!(du.feed_volume(&vols[1]).unwrap());
-        assert!(du.feed_volume(&dup_p2).unwrap());
-        assert!(du.feed_volume(&vols[2]).unwrap());
-        assert!(du.feed_volume(&vols[3]).unwrap());
-        assert!(
-            !du.is_aborted(),
-            "{label}: DirectUnpacker must not abort on duplicate volume"
+        let du_feed = vec![
+            vols[0].clone(),
+            dup_p1.clone(),
+            vols[1].clone(),
+            dup_p2.clone(),
+            vols[2].clone(),
+            vols[3].clone(),
+        ];
+        let du_rep = feed_all_direct_unpack(
+            &du_feed,
+            &dir.path().join(format!("du_{label}")),
+            false,
+            &[],
         );
-        let du_rep = du.finish().expect("DirectUnpacker should finish cleanly");
         assert_eq!(du_rep.extracted_files.len(), 1);
         assert_eq!(std::fs::read(&du_rep.extracted_files[0]).unwrap(), payload);
         assert!(du_rep.source_volumes.contains(&dup_p1));
@@ -1350,10 +1184,7 @@ fn test_duplicate_rar_single_volume_distinct_preserved_and_identical_deduplicate
 
         // DirectUnpacker must also extract both distinct single-volume archives.
         let du_dir = dir.path().join("du_distinct");
-        let mut du = DirectUnpacker::new(du_dir.clone(), false);
-        assert!(du.feed_volume(&a_vol[0]).unwrap());
-        assert!(du.feed_volume(&b_vol[0]).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker distinct single-volume");
+        let du_rep = feed_all_direct_unpack(&all, &du_dir, false, &[]);
         assert_eq!(du_rep.extracted_files.len(), 2);
         assert_eq!(
             std::fs::read(du_dir.join("a.txt")).unwrap(),
@@ -1425,11 +1256,8 @@ fn test_duplicate_rar_single_volume_distinct_preserved_and_identical_deduplicate
         }
 
         // DirectUnpacker must also deduplicate byte-identical single-volume `pack.1.rar`.
-        let du_dir = dir.path().join("du_identical_single");
-        let mut du = DirectUnpacker::new(du_dir, false);
-        assert!(du.feed_volume(&a_vol[0]).unwrap());
-        assert!(du.feed_volume(&dup).unwrap());
-        let du_rep = du.finish().expect("DirectUnpacker identical single-volume");
+        let du_rep =
+            feed_all_direct_unpack(&all, &dir.path().join("du_identical_single"), false, &[]);
         assert_eq!(du_rep.extracted_files.len(), 1);
         assert_eq!(du_rep.collision_renames, 0);
         assert!(du_rep.source_volumes.contains(&dup));

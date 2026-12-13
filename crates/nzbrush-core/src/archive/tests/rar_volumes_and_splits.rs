@@ -262,6 +262,7 @@ fn write_raw_rar4_multivolume(
     file_crc32: u32,
     method: u8,
 ) -> Vec<PathBuf> {
+    use super::super::rar::{encode_rar4_raw_volume, Rar4Endarc, Rar4RawEntry};
     let mut out_paths = Vec::with_capacity(vol_names.len());
     let chunk_sz = compressed_stream.len().div_ceil(vol_names.len()).max(1);
     for (vidx, vname) in vol_names.iter().enumerate() {
@@ -270,60 +271,24 @@ fn write_raw_rar4_multivolume(
         let slice = &compressed_stream[start..end];
         let split_before = vidx > 0;
         let split_after = vidx + 1 < vol_names.len();
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"Rar!\x1a\x07\x00");
-
-        // Main header (0x73)
-        let mut main_body = vec![0x73u8];
-        let mut mflags: u16 = 0x0001; // MHD_VOLUME
-        if vidx == 0 {
-            mflags |= 0x0100; // MHD_FIRSTVOLUME
-        }
-        main_body.extend_from_slice(&mflags.to_le_bytes());
-        main_body.extend_from_slice(&13u16.to_le_bytes());
-        main_body.extend_from_slice(&[0u8; 6]);
-        let mcrc = (crc32fast::hash(&main_body) & 0xFFFF) as u16;
-        buf.extend_from_slice(&mcrc.to_le_bytes());
-        buf.extend_from_slice(&main_body);
-
-        // File header (0x74) with method=0x31 and unp_ver=29
-        let name_bytes = inner_name.as_bytes();
-        let hsize = (32 + name_bytes.len()) as u16;
-        let mut fflags: u16 = 0x8000 | 0x0040; // LHD_LONG_BLOCK | 1 MiB dict
-        if split_before {
-            fflags |= 0x0001;
-        }
-        if split_after {
-            fflags |= 0x0002;
-        }
-        let mut fbody = vec![0x74u8];
-        fbody.extend_from_slice(&fflags.to_le_bytes());
-        fbody.extend_from_slice(&hsize.to_le_bytes());
-        fbody.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-        fbody.extend_from_slice(&(unpacked_len as u32).to_le_bytes());
-        fbody.push(2); // host_os = Win32
-        fbody.extend_from_slice(&file_crc32.to_le_bytes());
-        fbody.extend_from_slice(&0u32.to_le_bytes()); // ftime
-        fbody.push(29); // unp_ver = 29 (RAR 2.9 / RAR4)
-        fbody.push(method); // e.g. 0x31 (Fastest)
-        fbody.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        fbody.extend_from_slice(&0x20u32.to_le_bytes()); // attr
-        fbody.extend_from_slice(name_bytes);
-        let fcrc = (crc32fast::hash(&fbody) & 0xFFFF) as u16;
-        buf.extend_from_slice(&fcrc.to_le_bytes());
-        buf.extend_from_slice(&fbody);
-        buf.extend_from_slice(slice);
-
-        // End of archive header (0x7B)
-        let mut ebody = vec![0x7Bu8];
-        let eflags: u16 = if split_after { 0x0001 } else { 0x0000 };
-        ebody.extend_from_slice(&eflags.to_le_bytes());
-        ebody.extend_from_slice(&7u16.to_le_bytes());
-        let ecrc = (crc32fast::hash(&ebody) & 0xFFFF) as u16;
-        buf.extend_from_slice(&ecrc.to_le_bytes());
-        buf.extend_from_slice(&ebody);
-
+        let mflags = 0x0001 | if vidx == 0 { 0x0100 } else { 0 };
+        let entry = Rar4RawEntry::stored(
+            inner_name,
+            slice,
+            unpacked_len as u32,
+            file_crc32,
+            split_before,
+            split_after,
+        )
+        .with_codec(29, method)
+        .with_extra_flags(0x0040);
+        let buf = encode_rar4_raw_volume(
+            mflags,
+            &[entry],
+            Rar4Endarc::Minimal(u16::from(split_after)),
+            None,
+            None,
+        );
         let p = dir.join(vname);
         std::fs::write(&p, &buf).unwrap();
         out_paths.push(p);
@@ -527,61 +492,20 @@ fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack()
     type Rar4TestEntry<'a> = (&'a str, &'a [u8], u32, u32, bool, bool);
 
     fn build_rar4_volume_with_entries(is_first: bool, entries: &[Rar4TestEntry<'_>]) -> Vec<u8> {
-        const RAR4_SIG: &[u8] = b"Rar!\x1a\x07\x00";
-        let mut buf = Vec::new();
-        buf.extend_from_slice(RAR4_SIG);
-
-        // Main header: MHD_VOLUME (0x0001) | MHD_NEWNUMBERING (0x0010) | optional MHD_FIRSTVOLUME (0x0100)
-        let mut mflags: u16 = 0x0011;
-        if is_first {
-            mflags |= 0x0100;
-        }
-        let mut mhdr = vec![0u8, 0, 0x73];
-        mhdr.extend_from_slice(&mflags.to_le_bytes());
-        mhdr.extend_from_slice(&13u16.to_le_bytes());
-        mhdr.extend_from_slice(&[0u8; 6]);
-        let mcrc = (crc32fast::hash(&mhdr[2..]) & 0xFFFF) as u16;
-        mhdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
-        buf.extend_from_slice(&mhdr);
-
-        for &(name, slice, unp_size, crc, split_before, split_after) in entries {
-            let nb = name.as_bytes();
-            let head_size = (32 + nb.len()) as u16;
-            let mut flags: u16 = 0x8000; // LHD_LONG_BLOCK
-            if split_before {
-                flags |= 0x0001;
-            }
-            if split_after {
-                flags |= 0x0002;
-            }
-            let mut fhdr = Vec::with_capacity(head_size as usize);
-            fhdr.extend_from_slice(&[0u8, 0, 0x74]);
-            fhdr.extend_from_slice(&flags.to_le_bytes());
-            fhdr.extend_from_slice(&head_size.to_le_bytes());
-            fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-            fhdr.extend_from_slice(&unp_size.to_le_bytes());
-            fhdr.push(3); // host OS Unix
-            fhdr.extend_from_slice(&crc.to_le_bytes());
-            fhdr.extend_from_slice(&0x5d73_b993u32.to_le_bytes());
-            fhdr.push(20); // unp_ver
-            fhdr.push(0x30); // Stored
-            fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
-            fhdr.extend_from_slice(nb);
-            let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
-            fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
-            buf.extend_from_slice(&fhdr);
-            buf.extend_from_slice(slice);
-        }
-
-        // End of archive header (0x7B)
-        let mut ehdr = vec![0u8, 0, 0x7B];
-        ehdr.extend_from_slice(&0x4000u16.to_le_bytes());
-        ehdr.extend_from_slice(&7u16.to_le_bytes());
-        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
-        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-        buf.extend_from_slice(&ehdr);
-        buf
+        use super::super::rar::{encode_rar4_raw_volume, Rar4Endarc, Rar4RawEntry};
+        let raw_entries: Vec<Rar4RawEntry<'_>> = entries
+            .iter()
+            .map(|&(name, slice, unp_size, crc, sb, sa)| {
+                Rar4RawEntry::stored(name, slice, unp_size, crc, sb, sa).with_codec(20, 0x30)
+            })
+            .collect();
+        encode_rar4_raw_volume(
+            0x0011 | if is_first { 0x0100 } else { 0 },
+            &raw_entries,
+            Rar4Endarc::Minimal(0x4000),
+            None,
+            None,
+        )
     }
 
     let dir = tempdir().unwrap();
@@ -673,40 +597,24 @@ fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack()
         vol_paths.push(p);
     }
 
-    // (a) Post-processing `extract_archive_set` extracts under part01's filename + trailing file.
-    let out_pp = dir.path().join("out_pp");
-    match extract_archive_set(&vol_paths[0], &vol_paths, &out_pp, false, &[]).unwrap() {
-        ExtractOutcome::Success(rep) => {
-            assert_eq!(rep.extracted_files.len(), 2);
-            assert_eq!(std::fs::read(out_pp.join(v1_name)).unwrap(), payload);
-            assert_eq!(
-                std::fs::read(out_pp.join("notes.txt")).unwrap(),
-                extra_notes
-            );
-            assert!(!out_pp.join(old_name).exists());
-        }
-        other => panic!("expected Success for renamed part01 RAR4 set, got {other:?}"),
-    }
-
-    // (b) Streaming `DirectUnpacker` extracts identically under part01's filename.
-    let out_du = dir.path().join("out_du");
-    let mut du = DirectUnpacker::new(out_du.clone(), false);
-    for vp in &vol_paths {
-        assert!(
-            du.feed_volume(vp).unwrap(),
-            "DirectUnpacker aborted on {:?}: {:?}",
-            vp,
-            du.abort_reason()
-        );
-    }
-    let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
-    assert_eq!(du_rep.extracted_files.len(), 2);
-    assert_eq!(std::fs::read(out_du.join(v1_name)).unwrap(), payload);
-    assert_eq!(
-        std::fs::read(out_du.join("notes.txt")).unwrap(),
-        extra_notes
+    // (a) + (b) Both `extract_archive_set` and streaming `DirectUnpacker` extract under part01's filename.
+    assert_extract_and_direct_unpack_parity(
+        "renamed_part01",
+        &vol_paths,
+        dir.path(),
+        &[],
+        &[(v1_name, &payload), ("notes.txt", extra_notes)],
     );
-    assert!(!out_du.join(old_name).exists());
+    assert!(!dir
+        .path()
+        .join("out_pp_renamed_part01")
+        .join(old_name)
+        .exists());
+    assert!(!dir
+        .path()
+        .join("out_du_renamed_part01")
+        .join(old_name)
+        .exists());
 
     // 2. Truly missing part01 (starting at part02 with split_before=true) MUST still fail.
     match extract_archive_set(
@@ -864,102 +772,20 @@ fn test_rar4_renamed_first_volume_split_continuation_extract_and_direct_unpack()
 fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
     use super::super::rar_extract::DirectUnpacker;
 
-    fn write_rar5_vint(mut val: u64, out: &mut Vec<u8>) {
-        loop {
-            let mut byte = (val & 0x7F) as u8;
-            val >>= 7;
-            if val != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if val == 0 {
-                break;
-            }
-        }
-    }
-
-    fn wrap_rar5_block(body: &[u8]) -> Vec<u8> {
-        let mut size_vint = Vec::new();
-        write_rar5_vint(body.len() as u64, &mut size_vint);
-        let mut to_crc = Vec::with_capacity(size_vint.len() + body.len());
-        to_crc.extend_from_slice(&size_vint);
-        to_crc.extend_from_slice(body);
-        let crc = crc32fast::hash(&to_crc);
-        let mut out = Vec::with_capacity(4 + to_crc.len());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&to_crc);
-        out
-    }
-
-    type Rar5TestEntry<'a> = (&'a str, &'a [u8], u64, u32, bool, bool);
+    use super::super::rar::{encode_rar5_raw_volume, Rar5RawEntry};
 
     fn build_rar5_volume_with_entries(
         vol_num: u64,
         has_next_vol: bool,
-        entries: &[Rar5TestEntry<'_>],
+        entries: &[Rar5RawEntry<'_>],
     ) -> Vec<u8> {
-        const RAR5_SIG: &[u8] = b"Rar!\x1a\x07\x01\x00";
-        const RAR5_HEAD_MAIN: u64 = 1;
-        const RAR5_HEAD_FILE: u64 = 2;
-        const RAR5_HEAD_ENDARC: u64 = 5;
-        const RAR5_HFL_DATA: u64 = 0x0002;
-        const RAR5_HFL_SPLITBEFORE: u64 = 0x0008;
-        const RAR5_HFL_SPLITAFTER: u64 = 0x0010;
-        const RAR5_MHFL_VOLUME: u64 = 0x0001;
-        const RAR5_MHFL_VOLNUMBER: u64 = 0x0002;
-        const RAR5_FHFL_CRC32: u64 = 0x0004;
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(RAR5_SIG);
-
-        let mut main_body = Vec::new();
-        write_rar5_vint(RAR5_HEAD_MAIN, &mut main_body);
-        write_rar5_vint(0, &mut main_body);
-        let mut arch_flags = RAR5_MHFL_VOLUME;
-        if vol_num > 0 {
-            arch_flags |= RAR5_MHFL_VOLNUMBER;
-        }
-        write_rar5_vint(arch_flags, &mut main_body);
-        if vol_num > 0 {
-            write_rar5_vint(vol_num, &mut main_body);
-        }
-        buf.extend_from_slice(&wrap_rar5_block(&main_body));
-
-        for &(name, slice, unpacked_size, crc32, split_before, split_after) in entries {
-            let mut hflags = RAR5_HFL_DATA;
-            if split_before {
-                hflags |= RAR5_HFL_SPLITBEFORE;
-            }
-            if split_after {
-                hflags |= RAR5_HFL_SPLITAFTER;
-            }
-            let mut fbody = Vec::new();
-            write_rar5_vint(RAR5_HEAD_FILE, &mut fbody);
-            write_rar5_vint(hflags, &mut fbody);
-            write_rar5_vint(slice.len() as u64, &mut fbody);
-            let file_flags = if split_after { 0 } else { RAR5_FHFL_CRC32 };
-            write_rar5_vint(file_flags, &mut fbody);
-            write_rar5_vint(unpacked_size, &mut fbody);
-            write_rar5_vint(0o644, &mut fbody);
-            if !split_after {
-                fbody.extend_from_slice(&crc32.to_le_bytes());
-            }
-            let comp_info = 1u64 << 10; // stored (method 0), dict 256 KiB
-            write_rar5_vint(comp_info, &mut fbody);
-            write_rar5_vint(1, &mut fbody); // Unix
-            let nb = name.as_bytes();
-            write_rar5_vint(nb.len() as u64, &mut fbody);
-            fbody.extend_from_slice(nb);
-            buf.extend_from_slice(&wrap_rar5_block(&fbody));
-            buf.extend_from_slice(slice);
-        }
-
-        let mut ebody = Vec::new();
-        write_rar5_vint(RAR5_HEAD_ENDARC, &mut ebody);
-        write_rar5_vint(0, &mut ebody);
-        write_rar5_vint(if has_next_vol { 1 } else { 0 }, &mut ebody);
-        buf.extend_from_slice(&wrap_rar5_block(&ebody));
-        buf
+        let arch_flags = 0x0001 | if vol_num > 0 { 0x0002 } else { 0 };
+        encode_rar5_raw_volume(
+            arch_flags,
+            (vol_num > 0).then_some(vol_num),
+            Some(has_next_vol),
+            entries,
+        )
     }
 
     let dir = tempdir().unwrap();
@@ -987,34 +813,13 @@ fn test_rar5_open_splits_interleaved_dangling_and_missing_middle_volume() {
         )
         .unwrap();
 
-        let out_pp = dir.path().join(format!("out_interleaved_pp_{label}"));
-        match extract_archive_set(&vols[0], &vols, &out_pp, false, &[]).unwrap() {
-            ExtractOutcome::Success(rep) => {
-                assert_eq!(rep.extracted_files.len(), 2);
-                assert_eq!(std::fs::read(out_pp.join("alpha.bin")).unwrap(), alpha);
-                assert_eq!(std::fs::read(out_pp.join("beta.bin")).unwrap(), beta);
-            }
-            other => {
-                panic!("interleaved RAR5 ({label}) extract_archive_set must succeed, got {other:?}")
-            }
-        }
-
-        let out_du = dir.path().join(format!("out_interleaved_du_{label}"));
-        let mut du = DirectUnpacker::new(out_du.clone(), false);
-        for vp in &vols {
-            assert!(
-                du.feed_volume(vp).unwrap(),
-                "interleaved RAR5 ({label}) DirectUnpacker aborted on {:?}: {:?}",
-                vp,
-                du.abort_reason()
-            );
-        }
-        let du_rep = du
-            .finish()
-            .expect("interleaved RAR5 DirectUnpacker must finish cleanly");
-        assert_eq!(du_rep.extracted_files.len(), 2);
-        assert_eq!(std::fs::read(out_du.join("alpha.bin")).unwrap(), alpha);
-        assert_eq!(std::fs::read(out_du.join("beta.bin")).unwrap(), beta);
+        assert_extract_and_direct_unpack_parity(
+            &format!("interleaved_{label}"),
+            &vols,
+            dir.path(),
+            &[],
+            &[("alpha.bin", &alpha), ("beta.bin", &beta)],
+        );
     }
 
     // (b) Dangling RAR5 split continuation across volumes (`part1.rar` has `split_after=true`,

@@ -109,64 +109,25 @@ impl StateStore {
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::{nzb_doc, nzb_file};
     use super::*;
-    use crate::nzb::{NzbDocument, NzbFile, NzbSegment};
     use tempfile::tempdir;
 
     fn make_test_job(nzo_id: &str, work_dir: PathBuf) -> JobRecord {
         JobRecord {
-            nzo_id: nzo_id.into(),
             name: format!("Job_{nzo_id}"),
-            source: JobSource {
-                kind: "upload".into(),
-                origin: "test.nzb".into(),
-                original_filename: Some("test.nzb".into()),
-            },
             category: "Default".into(),
-            priority: Priority::Normal,
             pp_level: PostProcessLevel::Unpack,
-            script: String::new(),
-            password: None,
             status: JobStatus::Downloading,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
             content_hash: format!("hash_{nzo_id}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 1,
-            created_at: 1_700_000_000,
-            completed_at: None,
             bytes_total: 4096,
-            bytes_downloaded: 0,
             post_date: Some(1_700_000_000),
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_new(nzo_id, work_dir)
         }
     }
 
-    fn make_nzb_file(name: &str, seg_count: u32) -> NzbFile {
-        NzbFile {
-            poster: "tester@example.com".into(),
-            date: 1_700_000_000,
-            subject: format!("\"{name}\" yEnc (1/{})", seg_count.max(1)),
-            filename: name.into(),
-            groups: vec!["alt.binaries.test".into()],
-            segments: (1..=seg_count)
-                .map(|n| NzbSegment {
-                    number: n,
-                    bytes: 128,
-                    message_id: format!("{name}-seg-{n}@example.com"),
-                })
-                .collect(),
-        }
+    fn make_nzb_file(name: &str, seg_count: u32) -> crate::nzb::NzbFile {
+        nzb_file(name, name, seg_count, 128, 1_700_000_000)
     }
 
     #[test]
@@ -174,9 +135,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-        let nzb = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let nzb = nzb_doc(
+            "h_summaries",
+            vec![
                 make_nzb_file("f0_all_verified_8b.bin", 2),
                 make_nzb_file("f1_short_prefix_7b.bin", 2),
                 make_nzb_file("f2_mixed_with_verified.bin", 4),
@@ -184,17 +145,12 @@ mod tests {
                 make_nzb_file("f4_unverified_missing_failed.bin", 3),
                 make_nzb_file("f5_empty_segments.bin", 0),
             ],
-            content_hash: "h_summaries".into(),
-        };
+        );
         let job = make_test_job("nzo_sum", dir.path().join("work_sum"));
         store.insert_job(&job, &nzb).unwrap();
 
         // Insert a second job to verify `WHERE nzo_id = ?1` isolation.
-        let other_nzb = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_nzb_file("other.bin", 2)],
-            content_hash: "h_other".into(),
-        };
+        let other_nzb = nzb_doc("h_other", vec![make_nzb_file("other.bin", 2)]);
         let other_job = make_test_job("nzo_other", dir.path().join("work_other"));
         store.insert_job(&other_job, &other_nzb).unwrap();
         store
@@ -342,15 +298,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-        let nzb = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let nzb = nzb_doc(
+            "h_meta_batch",
+            vec![
                 make_nzb_file("a.bin", 1),
                 make_nzb_file("b.bin", 1),
                 make_nzb_file("c.bin", 1),
             ],
-            content_hash: "h_meta_batch".into(),
-        };
+        );
         let job = make_test_job("nzo_meta_batch", dir.path().join("work_meta"));
         store.insert_job(&job, &nzb).unwrap();
 

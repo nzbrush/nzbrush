@@ -2,25 +2,15 @@ use super::retry_merge::{
     archive_member_key, archive_set_stem, is_deliverable_package_filename, is_sidecar_filename,
     par2_set_stem, ArchiveMemberKey,
 };
+use super::test_helpers::{
+    mark_file_completed, nzb_doc, nzb_doc_with_pw, nzb_file, nzb_file_sized,
+};
 use super::*;
-use crate::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
+use crate::nzb::{NzbDocument, NzbFile, NzbMeta};
 use tempfile::tempdir;
 
 fn make_file(filename: &str, prefix: &str, seg_count: u32, date: i64) -> NzbFile {
-    NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/{seg_count})"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: (1..=seg_count)
-            .map(|n| NzbSegment {
-                number: n,
-                bytes: 128,
-                message_id: format!("{prefix}-{n}@ex"),
-            })
-            .collect(),
-    }
+    nzb_file(filename, prefix, seg_count, 128, date)
 }
 
 fn make_job(
@@ -31,69 +21,46 @@ fn make_job(
     original_filename: Option<String>,
 ) -> JobRecord {
     JobRecord {
-        nzo_id: nzo_id.into(),
-        name: nzo_id.into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename,
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
+        source: JobSource::test_new("upload", "orig.nzb", original_filename.as_deref()),
         password,
-        status: JobStatus::Failed,
-        paused: false,
-        fail_message: "Download failed".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: content_hash.into(),
-        failure_url: None,
-        work_dir,
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
-        bytes_total: 512,
-        bytes_downloaded: 256,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_failed(nzo_id, work_dir, content_hash)
     }
-}
-
-fn mark_file_completed(store: &StateStore, nzo_id: &str, fidx: usize) {
-    let segs = store.get_file_segments(nzo_id, fidx).unwrap();
-    for s in &segs {
-        store
-            .mark_segment_verified(nzo_id, fidx, s.seg_number, 0, 120, s.seg_number)
-            .unwrap();
-    }
-    let total = (segs.len() as u64) * 120;
-    store
-        .update_job_file_meta(nzo_id, fidx, Some(total), None, true)
-        .unwrap();
 }
 
 #[test]
 fn archive_set_stem_and_par2_set_stem_parse_all_families() {
-    assert_eq!(archive_set_stem("movie.part1.rar").as_deref(), Some("movie"));
-    assert_eq!(archive_set_stem("MOVIE.PART01.RAR").as_deref(), Some("movie"));
+    assert_eq!(
+        archive_set_stem("movie.part1.rar").as_deref(),
+        Some("movie")
+    );
+    assert_eq!(
+        archive_set_stem("MOVIE.PART01.RAR").as_deref(),
+        Some("movie")
+    );
     assert_eq!(
         archive_set_stem("sub/dir/Show.S01E02.part003.rar").as_deref(),
         Some("show.s01e02")
     );
-    assert_eq!(archive_set_stem("show.s01e01.rar").as_deref(), Some("show.s01e01"));
-    assert_eq!(archive_set_stem("show.s01e01.r00").as_deref(), Some("show.s01e01"));
-    assert_eq!(archive_set_stem("show.s01e01.r001").as_deref(), Some("show.s01e01"));
-    assert_eq!(archive_set_stem("show.s01e01.s12").as_deref(), Some("show.s01e01"));
-    assert_eq!(archive_set_stem("show.s01e01.t99").as_deref(), Some("show.s01e01"));
+    assert_eq!(
+        archive_set_stem("show.s01e01.rar").as_deref(),
+        Some("show.s01e01")
+    );
+    assert_eq!(
+        archive_set_stem("show.s01e01.r00").as_deref(),
+        Some("show.s01e01")
+    );
+    assert_eq!(
+        archive_set_stem("show.s01e01.r001").as_deref(),
+        Some("show.s01e01")
+    );
+    assert_eq!(
+        archive_set_stem("show.s01e01.s12").as_deref(),
+        Some("show.s01e01")
+    );
+    assert_eq!(
+        archive_set_stem("show.s01e01.t99").as_deref(),
+        Some("show.s01e01")
+    );
     assert_eq!(archive_set_stem("pack.7z").as_deref(), Some("pack"));
     assert_eq!(archive_set_stem("pack.7z.001").as_deref(), Some("pack"));
     assert_eq!(archive_set_stem("PACK.7Z.012").as_deref(), Some("pack"));
@@ -101,7 +68,10 @@ fn archive_set_stem_and_par2_set_stem_parse_all_families() {
     assert_eq!(archive_set_stem("pack.zip.001").as_deref(), Some("pack"));
     assert_eq!(archive_set_stem("pack.z01").as_deref(), Some("pack"));
     assert_eq!(archive_set_stem("pack.z100").as_deref(), Some("pack"));
-    assert_eq!(archive_set_stem("movie.mkv.001").as_deref(), Some("movie.mkv"));
+    assert_eq!(
+        archive_set_stem("movie.mkv.001").as_deref(),
+        Some("movie.mkv")
+    );
     assert_eq!(archive_set_stem("archive.002").as_deref(), Some("archive"));
 
     assert_eq!(archive_set_stem("release.nfo"), None);
@@ -113,8 +83,14 @@ fn archive_set_stem_and_par2_set_stem_parse_all_families() {
     assert_eq!(archive_set_stem("file.0001"), None);
 
     assert_eq!(par2_set_stem("movie.par2").as_deref(), Some("movie"));
-    assert_eq!(par2_set_stem("MOVIE.VOL00+05.PAR2").as_deref(), Some("movie"));
-    assert_eq!(par2_set_stem("movie.vol01-05.par2").as_deref(), Some("movie"));
+    assert_eq!(
+        par2_set_stem("MOVIE.VOL00+05.PAR2").as_deref(),
+        Some("movie")
+    );
+    assert_eq!(
+        par2_set_stem("movie.vol01-05.par2").as_deref(),
+        Some("movie")
+    );
     assert_eq!(
         par2_set_stem("sub\\movie.part1.rar.par2").as_deref(),
         Some("movie.part1.rar")
@@ -135,15 +111,14 @@ fn p1_01a_partial_multi_volume_supplement_preserves_completed_part1() {
     // Variant 1: part1 done, part2 & part3 incomplete; retry supplies ONLY part2 + part3.
     {
         let nzo_id = "nzo_p101a_part2_part3";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_1a",
+            vec![
                 make_file("movie.part1.rar", "a-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "a-p2", 2, 1_650_000_000),
                 make_file("movie.part3.rar", "a-p3", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_1a".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w1a"), "h_orig_1a", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
@@ -154,14 +129,13 @@ fn p1_01a_partial_multi_volume_supplement_preserves_completed_part1() {
             .mark_segments_state_batch(nzo_id, 2, &[(1, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_1a",
+            vec![
                 make_file("movie.part2.rar", "b-p2", 2, 1_750_000_000),
                 make_file("movie.part3.rar", "b-p3", 2, 1_750_000_000),
             ],
-            content_hash: "h_sup_1a".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -180,14 +154,13 @@ fn p1_01a_partial_multi_volume_supplement_preserves_completed_part1() {
     // Variant 2: retry supplies ONLY part2.rar + movie.nfo (plus case-changed PART2.RAR).
     {
         let nzo_id = "nzo_p101a_part2_nfo";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_1a2",
+            vec![
                 make_file("movie.part1.rar", "a2-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "a2-p2", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_1a2".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w1a2"), "h_orig_1a2", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
@@ -195,22 +168,27 @@ fn p1_01a_partial_multi_volume_supplement_preserves_completed_part1() {
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_1a2",
+            vec![
                 make_file("MOVIE.PART2.RAR", "b2-p2", 2, 1_750_000_000),
                 make_file("movie.nfo", "b2-nfo", 1, 1_750_000_000),
             ],
-            content_hash: "h_sup_1a2".into(),
-        };
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 3);
         assert_eq!(replaced, vec!["movie.part2.rar"]);
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
-        assert_eq!(names, vec!["movie.part1.rar", "movie.part2.rar", "movie.nfo"]);
+        assert_eq!(
+            names,
+            vec!["movie.part1.rar", "movie.part2.rar", "movie.nfo"]
+        );
         assert!(files[0].completed, "movie.part1.rar must be preserved");
-        assert!(!files[1].completed, "case-changed PART2.RAR must replace in place");
+        assert!(
+            !files[1].completed,
+            "case-changed PART2.RAR must replace in place"
+        );
     }
 }
 
@@ -220,17 +198,16 @@ fn p1_01b_multi_episode_pack_replaces_only_retried_episode() {
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_p101b_multi_ep";
 
-    let orig = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_orig_1b",
+        vec![
             make_file("show.s01e01.rar", "ep1-a", 2, 1_650_000_000),
             make_file("show.s01e01.par2", "ep1-par", 1, 1_650_000_000),
             make_file("show.s01e02.part1.rar", "ep2-a1", 2, 1_650_000_000),
             make_file("show.s01e02.part2.rar", "ep2-a2", 2, 1_650_000_000),
             make_file("show.s01e02.par2", "ep2-par-a", 1, 1_650_000_000),
         ],
-        content_hash: "h_orig_1b".into(),
-    };
+    );
     let job = make_job(nzo_id, dir.path().join("w1b"), "h_orig_1b", None, None);
     store.insert_job(&job, &orig).unwrap();
     for fidx in [0usize, 1, 2, 4] {
@@ -241,15 +218,14 @@ fn p1_01b_multi_episode_pack_replaces_only_retried_episode() {
         .unwrap();
 
     // Retry with ONLY Episode 2 from a new source.
-    let sup = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_sup_1b",
+        vec![
             make_file("show.s01e02.part1.rar", "ep2-b1", 2, 1_750_000_000),
             make_file("show.s01e02.part2.rar", "ep2-b2", 2, 1_750_000_000),
             make_file("show.s01e02.par2", "ep2-par-b", 1, 1_750_000_000),
         ],
-        content_hash: "h_sup_1b".into(),
-    };
+    );
     let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     assert_eq!(added, 5);
     replaced.sort();
@@ -287,9 +263,9 @@ fn p1_02_shared_unrelated_msgid_does_not_block_episode_or_joint_par2_replacement
     // Case 1: Shared S01E01 + shared release.nfo Message-IDs; S01E02 + S01E02.par2 replaced.
     {
         let nzo_id = "nzo_p102_per_ep_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_102",
+            vec![
                 make_file("show.s01e01.rar", "shared-ep1", 2, 1_650_000_000),
                 make_file("release.nfo", "shared-nfo", 1, 1_650_000_000),
                 make_file("show.s01e02.part1.rar", "ep2-b-p1", 2, 1_650_000_000),
@@ -297,8 +273,7 @@ fn p1_02_shared_unrelated_msgid_does_not_block_episode_or_joint_par2_replacement
                 make_file("show.s01e02.par2", "ep2-b-par", 1, 1_650_000_000),
                 make_file("show.s01e02.vol00+02.par2", "ep2-b-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_orig_102".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w102"), "h_orig_102", None, None);
         store.insert_job(&job, &orig).unwrap();
         for fidx in [0usize, 1, 2, 4, 5] {
@@ -308,17 +283,16 @@ fn p1_02_shared_unrelated_msgid_does_not_block_episode_or_joint_par2_replacement
             .mark_segments_state_batch(nzo_id, 3, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_102",
+            vec![
                 make_file("show.s01e01.rar", "shared-ep1", 2, 1_750_000_000),
                 make_file("release.nfo", "shared-nfo", 1, 1_750_000_000),
                 make_file("show.s01e02.part1.rar", "ep2-c-p1", 2, 1_750_000_000),
                 make_file("show.s01e02.part2.rar", "ep2-c-p2", 2, 1_750_000_000),
                 make_file("show.s01e02.par2", "ep2-c-par", 1, 1_750_000_000),
             ],
-            content_hash: "h_sup_102".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 5);
         replaced.sort();
@@ -378,17 +352,16 @@ fn p1_02_shared_unrelated_msgid_does_not_block_episode_or_joint_par2_replacement
         // Remove recovery volume on disk to verify transitive par2_set_stem closure catches it.
         std::fs::remove_file(&par2_paths[1]).unwrap();
 
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_joint",
+            vec![
                 make_file("show.s01e01.rar", "j-ep1", 2, 1_650_000_000),
                 make_file("show.s01e02.part1.rar", "j-ep2-b1", 2, 1_650_000_000),
                 make_file("show.s01e02.part2.rar", "j-ep2-b2", 2, 1_650_000_000),
                 make_file(&index_par2, "j-par-b", 1, 1_650_000_000),
                 make_file(&vol_par2, "j-vol-b", 1, 1_650_000_000),
             ],
-            content_hash: "h_orig_joint".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_orig_joint", None, None);
         store.insert_job(&job, &orig).unwrap();
         for fidx in [0usize, 1, 3] {
@@ -398,16 +371,15 @@ fn p1_02_shared_unrelated_msgid_does_not_block_episode_or_joint_par2_replacement
             .mark_segments_state_batch(nzo_id, 2, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_joint",
+            vec![
                 make_file("show.s01e01.rar", "j-ep1", 2, 1_750_000_000),
                 make_file("show.s01e02.part1.rar", "j-ep2-c1", 2, 1_750_000_000),
                 make_file("show.s01e02.part2.rar", "j-ep2-c2", 2, 1_750_000_000),
                 make_file(&index_par2, "j-par-c", 1, 1_750_000_000),
             ],
-            content_hash: "h_sup_joint".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 5);
         replaced.sort();
@@ -437,17 +409,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
     // 1. Auto-password (`oldpass`) updated to `newpass`, nzb_xml updated, indexer_password cleared.
     {
         let nzo_id = "nzo_p201_auto_pw";
-        let orig = NzbDocument {
-            meta: NzbMeta {
-                password: Some("oldpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let orig = nzb_doc_with_pw(
+            "h_pw_a",
+            "oldpass",
+            vec![
                 make_file("movie.part1.rar", "pw-a1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "pw-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_pw_a".into(),
-        };
+        );
         let job = make_job(
             nzo_id,
             dir.path().join("wpw1"),
@@ -459,17 +428,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
         store.set_job_indexer_password(nzo_id, "idxold").unwrap();
         mark_file_completed(&store, nzo_id, 0);
 
-        let sup = NzbDocument {
-            meta: NzbMeta {
-                password: Some("newpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let sup = nzb_doc_with_pw(
+            "h_pw_b",
+            "newpass",
+            vec![
                 make_file("movie.part1.rar", "pw-b1", 2, 1_750_000_000),
                 make_file("movie.part2.rar", "pw-b2", 2, 1_750_000_000),
             ],
-            content_hash: "h_pw_b".into(),
-        };
+        );
         store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(
             store.get_job(nzo_id).unwrap().unwrap().password.as_deref(),
@@ -486,17 +452,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
     // 2. Auto-password (`oldpass`) cleared to None when replacement is unencrypted.
     {
         let nzo_id = "nzo_p201_clear_auto_pw";
-        let orig = NzbDocument {
-            meta: NzbMeta {
-                password: Some("oldpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let orig = nzb_doc_with_pw(
+            "h_pwc_a",
+            "oldpass",
+            vec![
                 make_file("movie.part1.rar", "pwc-a1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "pwc-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_pwc_a".into(),
-        };
+        );
         let job = make_job(
             nzo_id,
             dir.path().join("wpw2"),
@@ -507,14 +470,13 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_pwc_b",
+            vec![
                 make_file("movie.part1.rar", "pwc-b1", 2, 1_750_000_000),
                 make_file("movie.part2.rar", "pwc-b2", 2, 1_750_000_000),
             ],
-            content_hash: "h_pwc_b".into(),
-        };
+        );
         store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(store.get_job(nzo_id).unwrap().unwrap().password, None);
         let xml = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
@@ -524,17 +486,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
     // 3. Distinct manual password is preserved while nzb_xml is updated with replacement meta.
     {
         let nzo_id = "nzo_p201_manual_pw";
-        let orig = NzbDocument {
-            meta: NzbMeta {
-                password: Some("oldpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let orig = nzb_doc_with_pw(
+            "h_pwm_a",
+            "oldpass",
+            vec![
                 make_file("movie.part1.rar", "pwm-a1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "pwm-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_pwm_a".into(),
-        };
+        );
         let job = make_job(
             nzo_id,
             dir.path().join("wpw3"),
@@ -545,17 +504,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
 
-        let sup = NzbDocument {
-            meta: NzbMeta {
-                password: Some("newpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let sup = nzb_doc_with_pw(
+            "h_pwm_b",
+            "newpass",
+            vec![
                 make_file("movie.part1.rar", "pwm-b1", 2, 1_750_000_000),
                 make_file("movie.part2.rar", "pwm-b2", 2, 1_750_000_000),
             ],
-            content_hash: "h_pwm_b".into(),
-        };
+        );
         store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(
             store.get_job(nzo_id).unwrap().unwrap().password.as_deref(),
@@ -572,18 +528,15 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
     //    putting `newpass` in rebuilt jobs.nzb_xml so unpack tries both.
     {
         let nzo_id = "nzo_p201_partial_pw";
-        let orig = NzbDocument {
-            meta: NzbMeta {
-                password: Some("oldpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let orig = nzb_doc_with_pw(
+            "h_pwp_a",
+            "oldpass",
+            vec![
                 make_file("show.s01e01.rar", "pwp-ep1", 2, 1_650_000_000),
                 make_file("show.s01e02.part1.rar", "pwp-ep2-a1", 2, 1_650_000_000),
                 make_file("show.s01e02.part2.rar", "pwp-ep2-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_pwp_a".into(),
-        };
+        );
         let job = make_job(
             nzo_id,
             dir.path().join("wpw4"),
@@ -595,17 +548,14 @@ fn p2_01_password_and_nzb_xml_reconciliation_on_full_manual_and_partial_replacem
         mark_file_completed(&store, nzo_id, 0);
         mark_file_completed(&store, nzo_id, 1);
 
-        let sup = NzbDocument {
-            meta: NzbMeta {
-                password: Some("newpass".into()),
-                ..Default::default()
-            },
-            files: vec![
+        let sup = nzb_doc_with_pw(
+            "h_pwp_b",
+            "newpass",
+            vec![
                 make_file("show.s01e02.part1.rar", "pwp-ep2-b1", 2, 1_750_000_000),
                 make_file("show.s01e02.part2.rar", "pwp-ep2-b2", 2, 1_750_000_000),
             ],
-            content_hash: "h_pwp_b".into(),
-        };
+        );
         store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(
             store.get_job(nzo_id).unwrap().unwrap().password.as_deref(),
@@ -633,16 +583,15 @@ fn claude_p1_1_all_incomplete_partial_supplement_preserves_remaining_volumes() {
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_claude_p11_all_incomplete";
 
-    let orig = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_c_p11",
+        vec![
             make_file("movie.part1.rar", "inc-a1", 2, 1_650_000_000),
             make_file("movie.part2.rar", "inc-a2", 2, 1_650_000_000),
             make_file("movie.part3.rar", "inc-a3", 2, 1_650_000_000),
             make_file("movie.part4.rar", "inc-a4", 2, 1_650_000_000),
         ],
-        content_hash: "h_c_p11".into(),
-    };
+    );
     let job = make_job(nzo_id, dir.path().join("w_c_p11"), "h_c_p11", None, None);
     store.insert_job(&job, &orig).unwrap();
     // All 4 volumes are incomplete (e.g., failed pre-check before any volume finished).
@@ -653,14 +602,13 @@ fn claude_p1_1_all_incomplete_partial_supplement_preserves_remaining_volumes() {
     }
 
     // Retry with a partial supplement supplying ONLY part1 + part2 (different Message-IDs).
-    let sup = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_c_p11_sup",
+        vec![
             make_file("movie.part1.rar", "inc-b1", 2, 1_750_000_000),
             make_file("movie.part2.rar", "inc-b2", 2, 1_750_000_000),
         ],
-        content_hash: "h_c_p11_sup".into(),
-    };
+    );
     let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     assert_eq!(added, 4);
     replaced.sort();
@@ -700,15 +648,14 @@ fn claude_p3_1_mode_a_case3_updates_jobs_nzb_xml_with_new_msgids() {
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_claude_p31_modea_xml";
 
-    let orig = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_c_p31",
+        vec![
             make_file("movie.part1.rar", "xml-a1", 2, 1_650_000_000),
             make_file("movie.part2.rar", "xml-a2", 2, 1_650_000_000),
             make_file("movie.part3.rar", "xml-a3", 2, 1_650_000_000),
         ],
-        content_hash: "h_c_p31".into(),
-    };
+    );
     let job = make_job(nzo_id, dir.path().join("w_c_p31"), "h_c_p31", None, None);
     store.insert_job(&job, &orig).unwrap();
     mark_file_completed(&store, nzo_id, 0);
@@ -718,11 +665,10 @@ fn claude_p3_1_mode_a_case3_updates_jobs_nzb_xml_with_new_msgids() {
         .unwrap();
 
     // Mode A Case 3 in-place replacement of incomplete part3.rar only.
-    let sup = NzbDocument {
-        meta: Default::default(),
-        files: vec![make_file("movie.part3.rar", "xml-b3", 2, 1_750_000_000)],
-        content_hash: "h_c_p31_sup".into(),
-    };
+    let sup = nzb_doc(
+        "h_c_p31_sup",
+        vec![make_file("movie.part3.rar", "xml-b3", 2, 1_750_000_000)],
+    );
     let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     assert_eq!(added, 2);
     assert_eq!(replaced, vec!["movie.part3.rar"]);
@@ -800,7 +746,13 @@ fn archive_member_key_normalizes_zero_padding_and_excludes_deliverables() {
         ArchiveMemberKey::Exact(_)
     ));
 
-    for deliverable in ["comic.cbz", "comic.cbr", "book.epub", "app.apk", "sheet.xlsx"] {
+    for deliverable in [
+        "comic.cbz",
+        "comic.cbr",
+        "book.epub",
+        "app.apk",
+        "sheet.xlsx",
+    ] {
         assert!(is_deliverable_package_filename(deliverable));
         assert!(matches!(
             archive_member_key(deliverable),
@@ -819,16 +771,21 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
     // Case 1: Direct-posted movie.mkv + same-named PAR2 retried WITH new PAR2.
     {
         let nzo_id = "nzo_r6_p101a_with_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_1a_1",
+            vec![
                 make_file("movie.mkv", "v1-mkv", 2, 1_650_000_000),
                 make_file("movie.par2", "v1-par", 1, 1_650_000_000),
                 make_file("movie.vol00+05.par2", "v1-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_1a_1".into(),
-        };
-        let job = make_job(nzo_id, dir.path().join("w_r6_1a_1"), "h_r6_1a_1", None, None);
+        );
+        let job = make_job(
+            nzo_id,
+            dir.path().join("w_r6_1a_1"),
+            "h_r6_1a_1",
+            None,
+            None,
+        );
         store.insert_job(&job, &orig).unwrap();
         store
             .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
@@ -836,14 +793,13 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
         mark_file_completed(&store, nzo_id, 1);
         mark_file_completed(&store, nzo_id, 2);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_r6_1a_1_sup",
+            vec![
                 make_file("movie.mkv", "v2-mkv", 2, 1_750_000_000),
                 make_file("movie.par2", "v2-par", 1, 1_750_000_000),
             ],
-            content_hash: "h_r6_1a_1_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 3);
         replaced.sort();
@@ -860,16 +816,21 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
     // Case 2: Direct-posted movie.mkv + same-named PAR2 retried WITHOUT PAR2.
     {
         let nzo_id = "nzo_r6_p101a_no_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_1a_2",
+            vec![
                 make_file("movie.mkv", "v1b-mkv", 2, 1_650_000_000),
                 make_file("movie.par2", "v1b-par", 1, 1_650_000_000),
                 make_file("movie.vol00+05.par2", "v1b-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_1a_2".into(),
-        };
-        let job = make_job(nzo_id, dir.path().join("w_r6_1a_2"), "h_r6_1a_2", None, None);
+        );
+        let job = make_job(
+            nzo_id,
+            dir.path().join("w_r6_1a_2"),
+            "h_r6_1a_2",
+            None,
+            None,
+        );
         store.insert_job(&job, &orig).unwrap();
         store
             .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
@@ -877,11 +838,10 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
         mark_file_completed(&store, nzo_id, 1);
         mark_file_completed(&store, nzo_id, 2);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.mkv", "v2b-mkv", 2, 1_750_000_000)],
-            content_hash: "h_r6_1a_2_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_r6_1a_2_sup",
+            vec![make_file("movie.mkv", "v2b-mkv", 2, 1_750_000_000)],
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         replaced.sort();
@@ -893,7 +853,10 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
         assert_eq!(names, vec!["movie.mkv"]);
         let xml = store.get_job_nzb_xml(nzo_id).unwrap().unwrap();
-        assert!(!xml.contains("movie.par2"), "rebuilt nzb_xml must drop stale PAR2");
+        assert!(
+            !xml.contains("movie.par2"),
+            "rebuilt nzb_xml must drop stale PAR2"
+        );
     }
 
     // Case 3: Independently named on-disk `check.par2` protecting `movie.mkv` + undownloaded
@@ -912,19 +875,26 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
             &[(0, 2)],
         )
         .unwrap();
-        let idx_name = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
-        let vol_name = par2_paths[1].file_name().unwrap().to_string_lossy().to_string();
+        let idx_name = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let vol_name = par2_paths[1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         std::fs::remove_file(&par2_paths[1]).unwrap();
 
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_1a_3",
+            vec![
                 make_file("movie.mkv", "v1c-mkv", 2, 1_650_000_000),
                 make_file(&idx_name, "v1c-par", 1, 1_650_000_000),
                 make_file(&vol_name, "v1c-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_1a_3".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_r6_1a_3", None, None);
         store.insert_job(&job, &orig).unwrap();
         store
@@ -932,11 +902,10 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
             .unwrap();
         mark_file_completed(&store, nzo_id, 1);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.mkv", "v2c-mkv", 2, 1_750_000_000)],
-            content_hash: "h_r6_1a_3_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_r6_1a_3_sup",
+            vec![make_file("movie.mkv", "v2c-mkv", 2, 1_750_000_000)],
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         replaced.sort();
@@ -951,16 +920,21 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
     // Case 4: Same-source guard preserves existing PAR2 set when incoming PAR2 shares a Message-ID.
     {
         let nzo_id = "nzo_r6_p101a_same_src_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_1a_4",
+            vec![
                 make_file("movie.mkv", "v1d-mkv", 2, 1_650_000_000),
                 make_file("movie.par2", "shared-par", 1, 1_650_000_000),
                 make_file("movie.vol00+05.par2", "shared-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_1a_4".into(),
-        };
-        let job = make_job(nzo_id, dir.path().join("w_r6_1a_4"), "h_r6_1a_4", None, None);
+        );
+        let job = make_job(
+            nzo_id,
+            dir.path().join("w_r6_1a_4"),
+            "h_r6_1a_4",
+            None,
+            None,
+        );
         store.insert_job(&job, &orig).unwrap();
         store
             .mark_segments_state_batch(nzo_id, 0, &[(2, SegmentState::Missing, 1)])
@@ -968,14 +942,13 @@ fn round6_p1_01a_direct_posted_non_archive_evicts_stale_par2() {
         mark_file_completed(&store, nzo_id, 1);
         mark_file_completed(&store, nzo_id, 2);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_r6_1a_4_sup",
+            vec![
                 make_file("movie.mkv", "v2d-mkv", 2, 1_750_000_000),
                 make_file("movie.par2", "shared-par", 1, 1_750_000_000),
             ],
-            content_hash: "h_r6_1a_4_sup".into(),
-        };
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         assert_eq!(replaced, vec!["movie.mkv"]);
@@ -991,16 +964,15 @@ fn round6_p1_01b_shared_part1_msgid_replaces_part2_and_evicts_stale_par2() {
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_r6_p101b_shared_p1";
 
-    let orig = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_r6_1b",
+        vec![
             make_file("movie.part1.rar", "shared-p1", 2, 1_650_000_000),
             make_file("movie.part2.rar", "v1-p2", 2, 1_650_000_000),
             make_file("movie.par2", "v1-par", 1, 1_650_000_000),
             make_file("movie.vol00+05.par2", "v1-vol", 1, 1_650_000_000),
         ],
-        content_hash: "h_r6_1b".into(),
-    };
+    );
     let job = make_job(nzo_id, dir.path().join("w_r6_1b"), "h_r6_1b", None, None);
     store.insert_job(&job, &orig).unwrap();
     mark_file_completed(&store, nzo_id, 0);
@@ -1010,14 +982,13 @@ fn round6_p1_01b_shared_part1_msgid_replaces_part2_and_evicts_stale_par2() {
     mark_file_completed(&store, nzo_id, 2);
     mark_file_completed(&store, nzo_id, 3);
 
-    let sup = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_r6_1b_sup",
+        vec![
             make_file("movie.part1.rar", "shared-p1", 2, 1_750_000_000),
             make_file("movie.part2.rar", "v2-p2", 2, 1_750_000_000),
         ],
-        content_hash: "h_r6_1b_sup".into(),
-    };
+    );
     let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     assert_eq!(added, 2);
     replaced.sort();
@@ -1055,17 +1026,20 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
             &[(0, 2)],
         )
         .unwrap();
-        let ep2_par2 = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
+        let ep2_par2 = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_102a",
+            vec![
                 make_file(ep1_name, "ep1-a", 2, 1_650_000_000),
                 make_file(ep2_name, "ep2-a", 2, 1_650_000_000),
                 make_file(&ep2_par2, "ep2-par-a", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_102a".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_r6_102a", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
@@ -1074,14 +1048,13 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
             .unwrap();
         mark_file_completed(&store, nzo_id, 2);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_r6_102a_sup",
+            vec![
                 make_file(ep2_name, "ep2-b", 2, 1_750_000_000),
                 make_file(&ep2_par2, "ep2-par-b", 1, 1_750_000_000),
             ],
-            content_hash: "h_r6_102a_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 3);
         replaced.sort();
@@ -1092,7 +1065,10 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
         assert_eq!(names, vec![ep1_name, ep2_name, ep2_par2.as_str()]);
-        assert!(files[0].completed, "independent ep1 RAR must stay completed");
+        assert!(
+            files[0].completed,
+            "independent ep1 RAR must stay completed"
+        );
         assert!(!files[1].completed && !files[2].completed);
     }
 
@@ -1104,15 +1080,14 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
         std::fs::write(work_dir.join("book1.cbz"), b"PK\x03\x04comic_book_1").unwrap();
         std::fs::write(work_dir.join("book2.cbz"), b"PK\x03\x04comic_book_2").unwrap();
 
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_102b",
+            vec![
                 make_file("book1.cbz", "bk1-a", 2, 1_650_000_000),
                 make_file("book2.cbz", "bk2-a", 2, 1_650_000_000),
                 make_file("book2.par2", "bk2-par-a", 1, 1_650_000_000),
             ],
-            content_hash: "h_r6_102b".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_r6_102b", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
@@ -1121,14 +1096,13 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
             .unwrap();
         mark_file_completed(&store, nzo_id, 2);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_r6_102b_sup",
+            vec![
                 make_file("book2.cbz", "bk2-b", 2, 1_750_000_000),
                 make_file("book2.par2", "bk2-par-b", 1, 1_750_000_000),
             ],
-            content_hash: "h_r6_102b_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 3);
         replaced.sort();
@@ -1137,7 +1111,10 @@ fn round6_p1_02_independent_extensionless_rars_and_cbz_preserve_untouched_siblin
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
         assert_eq!(names, vec!["book1.cbz", "book2.cbz", "book2.par2"]);
-        assert!(files[0].completed, "untouched book1.cbz must stay completed");
+        assert!(
+            files[0].completed,
+            "untouched book1.cbz must stay completed"
+        );
         assert!(!files[1].completed && !files[2].completed);
     }
 }
@@ -1148,16 +1125,15 @@ fn round6_p2_01_par2_overlap_preserves_completed_part1_and_replaces_part2_and_pa
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_r6_p201_sup_par2";
 
-    let orig = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_r6_201",
+        vec![
             make_file("movie.part1.rar", "p201-a1", 2, 1_650_000_000),
             make_file("movie.part2.rar", "p201-a2", 2, 1_650_000_000),
             make_file("movie.par2", "p201-apar", 1, 1_650_000_000),
             make_file("movie.vol00+05.par2", "p201-avol", 1, 1_650_000_000),
         ],
-        content_hash: "h_r6_201".into(),
-    };
+    );
     let job = make_job(nzo_id, dir.path().join("w_r6_201"), "h_r6_201", None, None);
     store.insert_job(&job, &orig).unwrap();
     mark_file_completed(&store, nzo_id, 0);
@@ -1168,15 +1144,14 @@ fn round6_p2_01_par2_overlap_preserves_completed_part1_and_replaces_part2_and_pa
     mark_file_completed(&store, nzo_id, 3);
 
     // Supplement supplies ONLY part2.rar + re-posted movie.par2 + movie.vol00+05.par2.
-    let sup = NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_r6_201_sup",
+        vec![
             make_file("movie.part2.rar", "p201-b2", 2, 1_750_000_000),
             make_file("movie.par2", "p201-bpar", 1, 1_750_000_000),
             make_file("movie.vol00+05.par2", "p201-bvol", 1, 1_750_000_000),
         ],
-        content_hash: "h_r6_201_sup".into(),
-    };
+    );
     let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     assert_eq!(added, 4);
     replaced.sort();
@@ -1195,7 +1170,10 @@ fn round6_p2_01_par2_overlap_preserves_completed_part1_and_replaces_part2_and_pa
             "movie.vol00+05.par2",
         ]
     );
-    assert!(files[0].completed, "completed movie.part1.rar must be preserved");
+    assert!(
+        files[0].completed,
+        "completed movie.part1.rar must be preserved"
+    );
     assert!(!files[1].completed && !files[2].completed && !files[3].completed);
 }
 
@@ -1207,29 +1185,33 @@ fn round6_p2_02_zero_padding_change_evicts_old_volumes_cleanly() {
     // Case A: Full replacement movie.part1.rar + movie.part2.rar -> movie.part01.rar + movie.part02.rar.
     {
         let nzo_id = "nzo_r6_p202_full";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_202a",
+            vec![
                 make_file("movie.part1.rar", "zp-a1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "zp-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_r6_202a".into(),
-        };
-        let job = make_job(nzo_id, dir.path().join("w_r6_202a"), "h_r6_202a", None, None);
+        );
+        let job = make_job(
+            nzo_id,
+            dir.path().join("w_r6_202a"),
+            "h_r6_202a",
+            None,
+            None,
+        );
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_r6_202a_sup",
+            vec![
                 make_file("movie.part01.rar", "zp-b1", 2, 1_750_000_000),
                 make_file("movie.part02.rar", "zp-b2", 2, 1_750_000_000),
             ],
-            content_hash: "h_r6_202a_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -1242,26 +1224,30 @@ fn round6_p2_02_zero_padding_change_evicts_old_volumes_cleanly() {
     // Case B: Mode A single-volume supplement movie.part2.rar -> movie.part02.rar.
     {
         let nzo_id = "nzo_r6_p202_modea";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_r6_202b",
+            vec![
                 make_file("movie.part1.rar", "zpm-a1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "zpm-a2", 2, 1_650_000_000),
             ],
-            content_hash: "h_r6_202b".into(),
-        };
-        let job = make_job(nzo_id, dir.path().join("w_r6_202b"), "h_r6_202b", None, None);
+        );
+        let job = make_job(
+            nzo_id,
+            dir.path().join("w_r6_202b"),
+            "h_r6_202b",
+            None,
+            None,
+        );
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.part02.rar", "zpm-b2", 2, 1_750_000_000)],
-            content_hash: "h_r6_202b_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_r6_202b_sup",
+            vec![make_file("movie.part02.rar", "zpm-b2", 2, 1_750_000_000)],
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         assert_eq!(replaced, vec!["movie.part2.rar"]);
@@ -1287,17 +1273,16 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
     // Case A: Replacing incomplete `movie.nfo` must NOT evict `movie.par2` / `movie.vol00+01.par2`.
     {
         let nzo_id = "nzo_p3_1_sidecar_keeps_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_p31_a",
+            vec![
                 make_file("movie.part01.rar", "p31-a1", 2, 1_650_000_000),
                 make_file("movie.part02.rar", "p31-a2", 2, 1_650_000_000),
                 make_file("movie.nfo", "p31-anfo", 2, 1_650_000_000),
                 make_file("movie.par2", "p31-apar", 1, 1_650_000_000),
                 make_file("movie.vol00+01.par2", "p31-avol", 1, 1_650_000_000),
             ],
-            content_hash: "h_p31_a".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w_p31_a"), "h_p31_a", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
@@ -1310,11 +1295,10 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
         mark_file_completed(&store, nzo_id, 3);
         mark_file_completed(&store, nzo_id, 4);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.nfo", "p31-bnfo", 2, 1_750_000_000)],
-            content_hash: "h_p31_a_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_p31_a_sup",
+            vec![make_file("movie.nfo", "p31-bnfo", 2, 1_750_000_000)],
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         assert_eq!(
@@ -1340,14 +1324,13 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
     // Case B: If a PAR2 is literally named `movie.nfo.par2` (exact filename match), it IS evicted.
     {
         let nzo_id = "nzo_p3_1_exact_sidecar_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_p31_b",
+            vec![
                 make_file("movie.nfo", "p31b-anfo", 2, 1_650_000_000),
                 make_file("movie.nfo.par2", "p31b-apar", 1, 1_650_000_000),
             ],
-            content_hash: "h_p31_b".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w_p31_b"), "h_p31_b", None, None);
         store.insert_job(&job, &orig).unwrap();
         store
@@ -1355,11 +1338,10 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
             .unwrap();
         mark_file_completed(&store, nzo_id, 1);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.nfo", "p31b-bnfo", 2, 1_750_000_000)],
-            content_hash: "h_p31_b_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_p31_b_sup",
+            vec![make_file("movie.nfo", "p31b-bnfo", 2, 1_750_000_000)],
+        );
         let (_added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         replaced.sort();
         assert_eq!(replaced, vec!["movie.nfo", "movie.nfo.par2"]);
@@ -1380,15 +1362,18 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
             &[(0, 1)],
         )
         .unwrap();
-        let idx_name = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let idx_name = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let orig = nzb_doc(
+            "h_p31_c",
+            vec![
                 make_file("movie.nfo", "p31c-anfo", 2, 1_650_000_000),
                 make_file(&idx_name, "p31c-apar", 1, 1_650_000_000),
             ],
-            content_hash: "h_p31_c".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_p31_c", None, None);
         store.insert_job(&job, &orig).unwrap();
         store
@@ -1396,11 +1381,10 @@ fn p3_1_sidecar_replacement_does_not_evict_release_par2_by_stem() {
             .unwrap();
         mark_file_completed(&store, nzo_id, 1);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("movie.nfo", "p31c-bnfo", 2, 1_750_000_000)],
-            content_hash: "h_p31_c_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_p31_c_sup",
+            vec![make_file("movie.nfo", "p31c-bnfo", 2, 1_750_000_000)],
+        );
         let (_added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         replaced.sort();
         assert_eq!(replaced, vec!["movie.nfo", "movie.par2"]);
@@ -1413,14 +1397,11 @@ fn p3_2_password_only_supplemental_retry_rebuilds_nzb_xml() {
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_p3_2_pw_only";
 
-    let orig = NzbDocument {
-        meta: NzbMeta {
-            password: Some("OLDPW".into()),
-            ..Default::default()
-        },
-        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
-        content_hash: "h_p32".into(),
-    };
+    let orig = nzb_doc_with_pw(
+        "h_p32",
+        "OLDPW",
+        vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+    );
     let job = make_job(
         nzo_id,
         dir.path().join("w_p32"),
@@ -1432,14 +1413,11 @@ fn p3_2_password_only_supplemental_retry_rebuilds_nzb_xml() {
     mark_file_completed(&store, nzo_id, 0);
 
     // Supplemental NZB has identical Message-IDs, differing ONLY in `<meta type="password">`.
-    let sup1 = NzbDocument {
-        meta: NzbMeta {
-            password: Some("NEWPW".into()),
-            ..Default::default()
-        },
-        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
-        content_hash: "h_p32".into(),
-    };
+    let sup1 = nzb_doc_with_pw(
+        "h_p32",
+        "NEWPW",
+        vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+    );
     let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup1).unwrap();
     assert_eq!(added, 0);
     assert!(replaced.is_empty());
@@ -1451,14 +1429,11 @@ fn p3_2_password_only_supplemental_retry_rebuilds_nzb_xml() {
     );
 
     // A second password-only retry appends NEWPW2 without losing OLDPW or NEWPW.
-    let sup2 = NzbDocument {
-        meta: NzbMeta {
-            password: Some("NEWPW2".into()),
-            ..Default::default()
-        },
-        files: vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
-        content_hash: "h_p32".into(),
-    };
+    let sup2 = nzb_doc_with_pw(
+        "h_p32",
+        "NEWPW2",
+        vec![make_file("secret.rar", "p32-same", 2, 1_650_000_000)],
+    );
     let (added2, replaced2) = store.merge_retry_nzb_detailed(nzo_id, &sup2).unwrap();
     assert_eq!(added2, 0);
     assert!(replaced2.is_empty());
@@ -1479,14 +1454,11 @@ fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overw
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let nzo_id = "nzo_p3_4_ws_order";
 
-    let orig = NzbDocument {
-        meta: NzbMeta {
-            password: Some(" pass 0 ".into()),
-            ..Default::default()
-        },
-        files: vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
-        content_hash: "h_p34".into(),
-    };
+    let orig = nzb_doc_with_pw(
+        "h_p34",
+        " pass 0 ",
+        vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
+    );
     let job = make_job(
         nzo_id,
         dir.path().join("w_p34"),
@@ -1502,14 +1474,11 @@ fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overw
     for i in 1..=10usize {
         let pw = format!(" pass {i} ");
         expected.push(pw.clone());
-        let sup = NzbDocument {
-            meta: NzbMeta {
-                password: Some(pw),
-                ..Default::default()
-            },
-            files: vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
-            content_hash: "h_p34".into(),
-        };
+        let sup = nzb_doc_with_pw(
+            "h_p34",
+            &pw,
+            vec![make_file("pack.rar", "p34-same", 2, 1_650_000_000)],
+        );
         store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
     }
 
@@ -1517,9 +1486,15 @@ fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overw
     assert_eq!(crate::nzb::extract_nzb_meta_passwords(&xml), expected);
 
     // Round-trip via parse_nzb -> to_xml must preserve whitespace AND deterministic natural order.
-    let reparsed = crate::nzb::parse_nzb(xml.as_bytes(), true).unwrap().document;
+    let reparsed = crate::nzb::parse_nzb(xml.as_bytes(), true)
+        .unwrap()
+        .document;
     assert_eq!(
-        reparsed.meta.extra.get("retry_password").map(String::as_str),
+        reparsed
+            .meta
+            .extra
+            .get("retry_password")
+            .map(String::as_str),
         Some(" pass 1 ")
     );
     assert_eq!(
@@ -1531,7 +1506,10 @@ fn p3_4_retry_passwords_preserve_whitespace_deterministic_order_and_do_not_overw
         Some(" pass 10 ")
     );
     let xml_roundtrip = reparsed.to_xml();
-    assert_eq!(xml_roundtrip, xml, "to_xml() must be deterministic across round-trips");
+    assert_eq!(
+        xml_roundtrip, xml,
+        "to_xml() must be deterministic across round-trips"
+    );
     let pos_2 = xml_roundtrip.find("type=\"retry_password_2\"").unwrap();
     let pos_10 = xml_roundtrip.find("type=\"retry_password_10\"").unwrap();
     assert!(
@@ -1569,52 +1547,35 @@ fn p2_direct_posted_multifile_within_10pct_replaces_completed_file_and_evicts_pa
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_sized_file = |filename: &str, prefix: &str, seg_bytes: &[u64], date: i64| NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/{})", seg_bytes.len()),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: seg_bytes
-            .iter()
-            .enumerate()
-            .map(|(i, &bytes)| NzbSegment {
-                number: (i + 1) as u32,
-                bytes,
-                message_id: format!("{prefix}-{}@ex", i + 1),
-            })
-            .collect(),
-    };
-
     // Subcase 1: Direct-posted multi-file without PAR2.
     // V1 `movie.mkv` (65,536 B, completed) + `sample.mkv` (4,096 B, incomplete) retried with
     // incompatible V2 `movie.mkv` (64,000 B, within 10%) + `sample.mkv` (4,096 B).
     {
         let nzo_id = "nzo_p2_direct_no_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v1-mkv", &[32_768, 32_768], 1_650_000_000),
-                make_sized_file("sample.mkv", "v1-smp", &[2_048, 2_048], 1_650_000_000),
+        let orig = nzb_doc(
+            "h_p2_1_orig",
+            vec![
+                nzb_file_sized("movie.mkv", "v1-mkv", &[32_768, 32_768], 1_650_000_000),
+                nzb_file_sized("sample.mkv", "v1-smp", &[2_048, 2_048], 1_650_000_000),
             ],
-            content_hash: "h_p2_1_orig".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w_p2_1"), "h_p2_1_orig", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
-        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11)
+            .unwrap();
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v2-mkv", &[32_000, 32_000], 1_750_000_000),
-                make_sized_file("sample.mkv", "v2-smp", &[2_048, 2_048], 1_750_000_000),
+        let sup = nzb_doc(
+            "h_p2_1_sup",
+            vec![
+                nzb_file_sized("movie.mkv", "v2-mkv", &[32_000, 32_000], 1_750_000_000),
+                nzb_file_sized("sample.mkv", "v2-smp", &[2_048, 2_048], 1_750_000_000),
             ],
-            content_hash: "h_p2_1_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -1638,40 +1599,45 @@ fn p2_direct_posted_multifile_within_10pct_replaces_completed_file_and_evicts_pa
     // Subcase 2: Direct-posted multi-file with stem-matched V1 `movie.par2` retried WITHOUT PAR2.
     {
         let nzo_id = "nzo_p2_direct_movie_par2";
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v1m-mkv", &[32_768, 32_768], 1_650_000_000),
-                make_sized_file("sample.mkv", "v1m-smp", &[2_048, 2_048], 1_650_000_000),
+        let orig = nzb_doc(
+            "h_p2_2_orig",
+            vec![
+                nzb_file_sized("movie.mkv", "v1m-mkv", &[32_768, 32_768], 1_650_000_000),
+                nzb_file_sized("sample.mkv", "v1m-smp", &[2_048, 2_048], 1_650_000_000),
                 make_file("movie.par2", "v1m-par", 1, 1_650_000_000),
                 make_file("movie.vol00+02.par2", "v1m-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_p2_2_orig".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w_p2_2"), "h_p2_2_orig", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
-        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11)
+            .unwrap();
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
         mark_file_completed(&store, nzo_id, 2);
         mark_file_completed(&store, nzo_id, 3);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v2m-mkv", &[32_000, 32_000], 1_750_000_000),
-                make_sized_file("sample.mkv", "v2m-smp", &[2_048, 2_048], 1_750_000_000),
+        let sup = nzb_doc(
+            "h_p2_2_sup",
+            vec![
+                nzb_file_sized("movie.mkv", "v2m-mkv", &[32_000, 32_000], 1_750_000_000),
+                nzb_file_sized("sample.mkv", "v2m-smp", &[2_048, 2_048], 1_750_000_000),
             ],
-            content_hash: "h_p2_2_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
         assert_eq!(
             replaced,
-            vec!["movie.mkv", "movie.par2", "movie.vol00+02.par2", "sample.mkv"]
+            vec![
+                "movie.mkv",
+                "movie.par2",
+                "movie.vol00+02.par2",
+                "sample.mkv"
+            ]
         );
         let files = store.get_job_files(nzo_id).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
@@ -1699,38 +1665,46 @@ fn p2_direct_posted_multifile_within_10pct_replaces_completed_file_and_evicts_pa
             &[(0, 1)],
         )
         .unwrap();
-        let idx_name = par2_paths[0].file_name().unwrap().to_string_lossy().to_string();
-        let vol_name = par2_paths[1].file_name().unwrap().to_string_lossy().to_string();
+        let idx_name = par2_paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let vol_name = par2_paths[1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
-        let orig = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v1r-mkv", &[32_768, 32_768], 1_650_000_000),
-                make_sized_file("sample.mkv", "v1r-smp", &[2_048, 2_048], 1_650_000_000),
+        let orig = nzb_doc(
+            "h_p2_3_orig",
+            vec![
+                nzb_file_sized("movie.mkv", "v1r-mkv", &[32_768, 32_768], 1_650_000_000),
+                nzb_file_sized("sample.mkv", "v1r-smp", &[2_048, 2_048], 1_650_000_000),
                 make_file(&idx_name, "v1r-par", 1, 1_650_000_000),
                 make_file(&vol_name, "v1r-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_p2_3_orig".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_p2_3_orig", None, None);
         store.insert_job(&job, &orig).unwrap();
         mark_file_completed(&store, nzo_id, 0);
-        store.mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11).unwrap();
+        store
+            .mark_segment_verified(nzo_id, 1, 1, 0, 2_048, 11)
+            .unwrap();
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 1)])
             .unwrap();
         mark_file_completed(&store, nzo_id, 2);
         mark_file_completed(&store, nzo_id, 3);
 
-        let sup = NzbDocument {
-            meta: Default::default(),
-            files: vec![
-                make_sized_file("movie.mkv", "v2r-mkv", &[32_000, 32_000], 1_750_000_000),
-                make_sized_file("sample.mkv", "v2r-smp", &[2_048, 2_048], 1_750_000_000),
+        let sup = nzb_doc(
+            "h_p2_3_sup",
+            vec![
+                nzb_file_sized("movie.mkv", "v2r-mkv", &[32_000, 32_000], 1_750_000_000),
+                nzb_file_sized("sample.mkv", "v2r-smp", &[2_048, 2_048], 1_750_000_000),
                 make_file(&idx_name, "v2r-par", 1, 1_750_000_000),
             ],
-            content_hash: "h_p2_3_sup".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 5);
         replaced.sort();

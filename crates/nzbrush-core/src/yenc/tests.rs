@@ -1,5 +1,45 @@
 use super::*;
 
+fn decode_stream_at_steps(
+    raw: &[u8],
+    hint_len: usize,
+    steps: &[usize],
+) -> Vec<(usize, Result<YencFrame>)> {
+    steps
+        .iter()
+        .map(|&step| {
+            let mut dec = YencStreamDecoder::new(hint_len);
+            for chunk in raw.chunks(step) {
+                dec.feed(chunk);
+            }
+            (step, dec.finish())
+        })
+        .collect()
+}
+
+fn assert_stream_matches_at_steps(raw: &[u8], hint_len: usize, want: &YencFrame, steps: &[usize]) {
+    for (step, res) in decode_stream_at_steps(raw, hint_len, steps) {
+        let got = res.unwrap_or_else(|e| panic!("stream decode failed for step={step}: {e}"));
+        assert_eq!(got.name, want.name, "step={step}");
+        assert_eq!(got.part, want.part, "step={step}");
+        assert_eq!(got.total_parts, want.total_parts, "step={step}");
+        assert_eq!(got.offset, want.offset, "step={step}");
+        assert_eq!(got.total_size, want.total_size, "step={step}");
+        assert_eq!(got.expected_len, want.expected_len, "step={step}");
+        assert_eq!(got.data, want.data, "step={step}");
+        assert_eq!(got.actual_crc32, want.actual_crc32, "step={step}");
+        assert_eq!(
+            got.declared_part_crc32, want.declared_part_crc32,
+            "step={step}"
+        );
+        assert_eq!(
+            got.declared_file_crc32, want.declared_file_crc32,
+            "step={step}"
+        );
+        assert_eq!(got.warnings, want.warnings, "step={step}");
+    }
+}
+
 #[test]
 fn test_three_part_fixture_exact_hashes() {
     let mut payload = Vec::with_capacity(2048);
@@ -402,43 +442,28 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
 
     for sample in [&multipart, &single, &empty, &tricky] {
         let want = decode_yenc(sample).unwrap();
-        for step in [
-            1,
-            2,
-            3,
-            5,
-            7,
-            13,
-            16,
-            17,
-            31,
-            32,
-            63,
-            64,
-            127,
-            4096,
-            sample.len().max(1),
-        ] {
-            let mut dec = YencStreamDecoder::new(want.expected_len as usize);
-            for chunk in sample.chunks(step) {
-                dec.feed(chunk);
-            }
-            let got = dec.finish().unwrap();
-            assert_eq!(got.data, want.data, "step={step}");
-            assert_eq!(got.actual_crc32, want.actual_crc32, "step={step}");
-            assert_eq!(got.name, want.name, "step={step}");
-            assert_eq!(got.offset, want.offset, "step={step}");
-            assert_eq!(got.expected_len, want.expected_len, "step={step}");
-            assert_eq!(got.part, want.part, "step={step}");
-            assert_eq!(
-                got.declared_part_crc32, want.declared_part_crc32,
-                "step={step}"
-            );
-            assert_eq!(
-                got.declared_file_crc32, want.declared_file_crc32,
-                "step={step}"
-            );
-        }
+        assert_stream_matches_at_steps(
+            sample,
+            want.expected_len as usize,
+            &want,
+            &[
+                1,
+                2,
+                3,
+                5,
+                7,
+                13,
+                16,
+                17,
+                31,
+                32,
+                63,
+                64,
+                127,
+                4096,
+                sample.len().max(1),
+            ],
+        );
     }
 
     // Error cases must match one-shot error behavior across arbitrary splits (including 1-byte).
@@ -453,15 +478,8 @@ fn test_stream_decoder_matches_oneshot_across_chunk_sizes_and_edge_cases() {
     ];
     for &bad in bad_cases {
         assert!(decode_yenc(bad).is_err());
-        for step in [1, 3, 16, bad.len().max(1)] {
-            let mut dec = YencStreamDecoder::new(0);
-            for chunk in bad.chunks(step) {
-                dec.feed(chunk);
-            }
-            assert!(
-                dec.finish().is_err(),
-                "expected err for {bad:?} step={step}"
-            );
+        for (step, res) in decode_stream_at_steps(bad, 0, &[1, 3, 16, bad.len().max(1)]) {
+            assert!(res.is_err(), "expected err for {bad:?} step={step}");
         }
     }
 }
@@ -482,12 +500,10 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
         err.to_string().contains("exceeds maximum line length"),
         "got {err}"
     );
-    for step in [1, 1024, 16384, bad_yend.len()] {
-        let mut dec = YencStreamDecoder::new(payload.len());
-        for chunk in bad_yend.chunks(step) {
-            dec.feed(chunk);
-        }
-        let err = dec.finish().unwrap_err();
+    for (step, res) in
+        decode_stream_at_steps(&bad_yend, payload.len(), &[1, 1024, 16384, bad_yend.len()])
+    {
+        let err = res.unwrap_err();
         assert!(
             err.to_string().contains("exceeds maximum line length"),
             "overlong =yend must fail with line-length error for step={step}, got {err}"
@@ -505,12 +521,10 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
         err.to_string().contains("exceeds maximum line length"),
         "got {err}"
     );
-    for step in [3, 4096, bad_ybegin.len()] {
-        let mut dec = YencStreamDecoder::new(4);
-        for chunk in bad_ybegin.as_bytes().chunks(step) {
-            dec.feed(chunk);
-        }
-        let err = dec.finish().unwrap_err();
+    for (step, res) in
+        decode_stream_at_steps(bad_ybegin.as_bytes(), 4, &[3, 4096, bad_ybegin.len()])
+    {
+        let err = res.unwrap_err();
         assert!(
             err.to_string().contains("exceeds maximum line length"),
             "overlong =ybegin must fail with line-length error for step={step}, got {err}"
@@ -525,12 +539,9 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
         err.to_string().contains("exceeds maximum line length"),
         "got {err}"
     );
-    for step in [5, 4096, bad_ypart.len()] {
-        let mut dec = YencStreamDecoder::new(4);
-        for chunk in bad_ypart.as_bytes().chunks(step) {
-            dec.feed(chunk);
-        }
-        let err = dec.finish().unwrap_err();
+    for (step, res) in decode_stream_at_steps(bad_ypart.as_bytes(), 4, &[5, 4096, bad_ypart.len()])
+    {
+        let err = res.unwrap_err();
         assert!(
             err.to_string().contains("exceeds maximum line length"),
             "overlong =ypart must fail with line-length error for step={step}, got {err}"
@@ -542,15 +553,12 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     long_preamble.extend_from_slice(b"\r\n");
     long_preamble.extend_from_slice(&encode_yenc(payload, "ok.bin", 128, None));
     let want = decode_yenc(&long_preamble).unwrap();
-    for step in [7, 4096, long_preamble.len()] {
-        let mut dec = YencStreamDecoder::new(payload.len());
-        for chunk in long_preamble.chunks(step) {
-            dec.feed(chunk);
-        }
-        let got = dec.finish().unwrap();
-        assert_eq!(got.data, want.data);
-        assert_eq!(got.actual_crc32, want.actual_crc32);
-    }
+    assert_stream_matches_at_steps(
+        &long_preamble,
+        payload.len(),
+        &want,
+        &[7, 4096, long_preamble.len()],
+    );
 
     // Boundary check: a `=yend ` line of exact length `MAX_YENC_CONTROL_LINE` succeeds on both paths.
     let exact_crc = crc32fast::hash(payload);
@@ -562,13 +570,12 @@ fn test_overlong_yenc_control_lines_rejected_without_dropping_crc() {
     encode_yenc_body(payload, 128, &mut exact_yend);
     exact_yend.extend_from_slice(format!("{prefix}{exact_pad}{suffix}\r\n").as_bytes());
     let want_exact = decode_yenc(&exact_yend).unwrap();
-    for step in [4096, exact_yend.len()] {
-        let mut dec = YencStreamDecoder::new(payload.len());
-        for chunk in exact_yend.chunks(step) {
-            dec.feed(chunk);
-        }
-        assert_eq!(dec.finish().unwrap().data, want_exact.data);
-    }
+    assert_stream_matches_at_steps(
+        &exact_yend,
+        payload.len(),
+        &want_exact,
+        &[4096, exact_yend.len()],
+    );
 }
 
 #[test]
@@ -619,17 +626,12 @@ fn test_midline_yend_at_32k_swar_chunk_boundary_succeeds_all_simd_levels() {
             assert_eq!(one_shot.data, decoded);
             assert_eq!(one_shot.actual_crc32, crc);
 
-            for step in [17, 4096, FUSED_CRC_CHUNK_BYTES - 8, article.len()] {
-                let mut dec = YencStreamDecoder::new(decoded.len());
-                for chunk in article.chunks(step) {
-                    dec.feed(chunk);
-                }
-                let streamed = dec.finish().unwrap_or_else(|e| {
-                    panic!("stream failed under {caps:?} step={step}: {e}");
-                });
-                assert_eq!(streamed.data, decoded);
-                assert_eq!(streamed.actual_crc32, crc);
-            }
+            assert_stream_matches_at_steps(
+                &article,
+                decoded.len(),
+                &one_shot,
+                &[17, 4096, FUSED_CRC_CHUNK_BYTES - 8, article.len()],
+            );
         });
     }
 }
@@ -675,12 +677,7 @@ fn test_stream_vs_oneshot_deterministic_differential_fuzz() {
         for caps in crate::simd::all_supported() {
             crate::simd::with_caps(caps, || {
                 let want = decode_yenc(&raw);
-                for step in [1, 7, 19, 64] {
-                    let mut dec = YencStreamDecoder::new(len);
-                    for chunk in raw.chunks(step) {
-                        dec.feed(chunk);
-                    }
-                    let got = dec.finish();
+                for (step, got) in decode_stream_at_steps(&raw, len, &[1, 7, 19, 64]) {
                     match (&want, &got) {
                         (Ok(w), Ok(g)) => {
                             assert_eq!(g.data, w.data, "case={case} step={step} caps={caps:?}");
@@ -729,14 +726,10 @@ fn test_malformed_ybegin_yend_tokens_and_single_part_yend_part_mismatch_rejected
                 "expected part mismatch message, got {err}"
             );
         }
-        for step in [1, 5, 32, raw.len()] {
-            let mut dec = YencStreamDecoder::new(4);
-            for chunk in raw.chunks(step) {
-                dec.feed(chunk);
-            }
-            let serr = dec
-                .finish()
-                .expect_err(&format!("case {idx} step={step} must fail YencStreamDecoder"));
+        for (step, res) in decode_stream_at_steps(raw, 4, &[1, 5, 32, raw.len()]) {
+            let serr = res.expect_err(&format!(
+                "case {idx} step={step} must fail YencStreamDecoder"
+            ));
             assert!(
                 matches!(serr, NzbError::Integrity(_)),
                 "case {idx} step={step}: expected NzbError::Integrity, got {serr:?}"
@@ -789,26 +782,7 @@ fn test_single_part_ybegin_with_yend_part_1_allowed_and_part_ge_2_rejected() {
             one_shot.warnings
         );
 
-        for step in [1, 7, 32, raw.len()] {
-            let mut dec = YencStreamDecoder::new(payload.len());
-            for chunk in raw.chunks(step) {
-                dec.feed(chunk);
-            }
-            let streamed = dec
-                .finish()
-                .unwrap_or_else(|e| panic!("stream decode failed for step={step}: {e}"));
-            assert_eq!(streamed.name, one_shot.name);
-            assert_eq!(streamed.part, one_shot.part);
-            assert_eq!(streamed.total_parts, one_shot.total_parts);
-            assert_eq!(streamed.offset, 0);
-            assert_eq!(streamed.total_size, one_shot.total_size);
-            assert_eq!(streamed.expected_len, one_shot.expected_len);
-            assert_eq!(streamed.data, one_shot.data);
-            assert_eq!(streamed.actual_crc32, one_shot.actual_crc32);
-            assert_eq!(streamed.declared_part_crc32, one_shot.declared_part_crc32);
-            assert_eq!(streamed.declared_file_crc32, one_shot.declared_file_crc32);
-            assert_eq!(streamed.warnings, one_shot.warnings);
-        }
+        assert_stream_matches_at_steps(&raw, payload.len(), &one_shot, &[1, 7, 32, raw.len()]);
     }
 
     // Single-part `=ybegin` paired with `=yend part=2` (or higher) must still be rejected.
@@ -834,14 +808,9 @@ fn test_single_part_ybegin_with_yend_part_1_allowed_and_part_ge_2_rejected() {
             "expected =ybegin/=yend part mismatch, got {err:?}"
         );
 
-        for step in [1, 11, bad_raw.len()] {
-            let mut dec = YencStreamDecoder::new(payload.len());
-            for chunk in bad_raw.chunks(step) {
-                dec.feed(chunk);
-            }
-            let serr = dec
-                .finish()
-                .expect_err("streaming single-part =ybegin with =yend part>=2 must fail");
+        for (step, res) in decode_stream_at_steps(&bad_raw, payload.len(), &[1, 11, bad_raw.len()])
+        {
+            let serr = res.expect_err("streaming single-part =ybegin with =yend part>=2 must fail");
             assert!(
                 matches!(serr, NzbError::Integrity(ref m) if m.contains("=ybegin/=yend part mismatch")),
                 "expected =ybegin/=yend part mismatch for step={step}, got {serr:?}"

@@ -2,32 +2,67 @@ use super::rotation::format_dropped_lines_notice;
 use super::*;
 use crate::config::redact_urls_in_text;
 
+fn assert_redacted(clean: &str, leaked: &[&str], expected: &[&str]) {
+    for &secret in leaked {
+        assert!(
+            !clean.contains(secret),
+            "secret `{secret}` leaked in: {clean}"
+        );
+    }
+    for &exp in expected {
+        assert!(
+            clean.contains(exp),
+            "expected `{exp}` preserved/redacted in: {clean}"
+        );
+    }
+}
+
+fn test_entry(
+    level: u8,
+    component: &str,
+    nzo_id: Option<&str>,
+    server: Option<&str>,
+    msg: &str,
+) -> RuntimeLogEntry {
+    RuntimeLogEntry {
+        time: 1_700_000_000,
+        time_ms: 1_700_000_000_456,
+        level,
+        level_name: log_level_name(level).to_string(),
+        component: component.to_string(),
+        nzo_id: nzo_id.map(String::from),
+        server: server.map(String::from),
+        message: msg.to_string(),
+    }
+}
+
 #[test]
 fn redact_log_message_scrubs_urls_authinfo_and_inline_secrets() {
     let sample =
         "Fetching https://alice:SuperSecret99@idx.example/api?t=get&apikey=MyApiKey123&id=42";
-    let clean = redact_log_message(sample);
-    assert!(!clean.contains("SuperSecret99"), "{clean}");
-    assert!(!clean.contains("MyApiKey123"), "{clean}");
-    assert!(clean.contains("apikey=**********"), "{clean}");
+    assert_redacted(
+        &redact_log_message(sample),
+        &["SuperSecret99", "MyApiKey123"],
+        &["apikey=**********"],
+    );
 
     let auth = "NNTP tx: AUTHINFO PASS Hunter2Secret! -> 281 ok";
-    let clean_auth = redact_log_message(auth);
-    assert!(!clean_auth.contains("Hunter2Secret"), "{clean_auth}");
-    assert!(
-        clean_auth.contains("AUTHINFO PASS **********"),
-        "{clean_auth}"
+    assert_redacted(
+        &redact_log_message(auth),
+        &["Hunter2Secret"],
+        &["AUTHINFO PASS **********"],
     );
 
     let kv = "connect password=\"P@ss word!\" token=tok999 bypass=true compass=north";
-    let clean_kv = redact_log_message(kv);
-    assert!(!clean_kv.contains("P@ss word!"), "{clean_kv}");
-    assert!(!clean_kv.contains("tok999"), "{clean_kv}");
-    assert!(clean_kv.contains("password=\"**********\""), "{clean_kv}");
-    assert!(clean_kv.contains("token=**********"), "{clean_kv}");
-    assert!(
-        clean_kv.contains("bypass=true") && clean_kv.contains("compass=north"),
-        "non-secret identifiers must not be mangled: {clean_kv}"
+    assert_redacted(
+        &redact_log_message(kv),
+        &["P@ss word!", "tok999"],
+        &[
+            "password=\"**********\"",
+            "token=**********",
+            "bypass=true",
+            "compass=north",
+        ],
     );
 }
 
@@ -103,24 +138,25 @@ fn rotating_file_writer_enforces_size_and_backup_limits() {
 #[test]
 fn log_ring_filters_global_and_per_job_and_evicts_oldest_jobs() {
     let mut ring = LogRing::new(10, 5, 2);
-    let mk = |nzo: Option<&str>, comp: &str, lvl: u8, msg: &str| RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_123,
-        level: lvl,
-        level_name: log_level_name(lvl).to_string(),
-        component: comp.to_string(),
-        nzo_id: nzo.map(String::from),
-        server: None,
-        message: msg.to_string(),
-    };
-
-    ring.push(mk(Some("job1"), "download", 1, "started job1"));
-    ring.push(mk(Some("job1"), "par2", 2, "debug slice check"));
-    ring.push(mk(Some("job2"), "unpack", 0, "rar failed"));
+    ring.push(test_entry(
+        1,
+        "download",
+        Some("job1"),
+        None,
+        "started job1",
+    ));
+    ring.push(test_entry(
+        2,
+        "par2",
+        Some("job1"),
+        None,
+        "debug slice check",
+    ));
+    ring.push(test_entry(0, "unpack", Some("job2"), None, "rar failed"));
     // Push 12 noisy global messages to evict job1 from the 10-slot global ring, while
     // job1's dedicated per-job ring still retains its entries!
     for i in 0..12 {
-        ring.push(mk(None, "rss", 1, &format!("poll tick {i}")));
+        ring.push(test_entry(1, "rss", None, None, &format!("poll tick {i}")));
     }
 
     let job1_logs = ring.query(&LogQuery {
@@ -144,7 +180,7 @@ fn log_ring_filters_global_and_per_job_and_evicts_oldest_jobs() {
     assert_eq!(par2_only.len(), 1);
 
     // Pushing a 3rd distinct job evicts oldest job1 (max_jobs = 2).
-    ring.push(mk(Some("job3"), "ingest", 1, "added job3"));
+    ring.push(test_entry(1, "ingest", Some("job3"), None, "added job3"));
     assert!(ring
         .query(&LogQuery {
             max_level: 2,
@@ -167,16 +203,13 @@ fn log_ring_filters_global_and_per_job_and_evicts_oldest_jobs() {
 
 #[test]
 fn format_log_entry_supports_text_and_json() {
-    let entry = RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_456,
-        level: 1,
-        level_name: "INFO".into(),
-        component: "postproc".into(),
-        nzo_id: Some("NZBrush_nzo_abc".into()),
-        server: Some("primary".into()),
-        message: "PAR2 verified".into(),
-    };
+    let entry = test_entry(
+        1,
+        "postproc",
+        Some("NZBrush_nzo_abc"),
+        Some("primary"),
+        "PAR2 verified",
+    );
     let text = format_log_entry(&entry, LogFormat::Text);
     assert!(
         text.contains("INFO    [postproc] nzo_id=NZBrush_nzo_abc server=primary PAR2 verified"),
@@ -243,14 +276,11 @@ fn logging_config_toml_round_trip_and_legacy_defaults() {
 fn redact_log_message_braced_extended_kv_auth_and_zero_false_positives() {
     // Braced SABnzbd/NZBrush passwords
     let braced = "Downloading Release{{TopSecretPw42}}.nzb empty={{}} unclosed={{keep";
-    let clean_braced = redact_log_message(braced);
-    assert!(!clean_braced.contains("TopSecretPw42"), "{clean_braced}");
-    assert!(
-        clean_braced.contains("Release{{**********}}.nzb"),
-        "{clean_braced}"
+    assert_redacted(
+        &redact_log_message(braced),
+        &["TopSecretPw42"],
+        &["Release{{**********}}.nzb", "empty={{}}", "unclosed={{keep"],
     );
-    assert!(clean_braced.contains("empty={{}}"), "{clean_braced}");
-    assert!(clean_braced.contains("unclosed={{keep"), "{clean_braced}");
 
     // Extended prefix snake/kebab keys, `=` and `:` separators, JSON quotes, Rust Debug `Some(...)`
     assert_eq!(
@@ -269,58 +299,44 @@ fn redact_log_message_braced_extended_kv_auth_and_zero_false_positives() {
         r#"Authorization: Bearer eyJ123.abc.def authorization: basic dXNlcjpwYXNz== "#,
         r#""Authorization": "Bearer quoted_tok" Proxy-Authorization: Basic c2VjcmV0"#,
     );
-    let clean = redact_log_message(secrets);
-    for leaked in [
-        "abc",
-        "xyz",
-        "k123",
-        "k456",
-        "t789",
-        "s000",
-        "dbg_pw",
-        "json_pw",
-        "json_key",
-        "opt_pw",
-        "p\\\"ss\\\\word",
-        "eyJ123",
-        "dXNlcjpwYXNz",
-        "quoted_tok",
-        "c2VjcmV0",
-    ] {
-        assert!(
-            !clean.contains(leaked),
-            "secret `{leaked}` leaked in: {clean}"
-        );
-    }
-    assert!(clean.contains("nzb_password=**********"), "{clean}");
-    assert!(clean.contains("proxy_password=**********"), "{clean}");
-    assert!(clean.contains("x_api_key=**********"), "{clean}");
-    assert!(clean.contains("x-api-key: **********"), "{clean}");
-    assert!(clean.contains("auth_token=**********"), "{clean}");
-    assert!(clean.contains("client-secret=**********"), "{clean}");
-    assert!(clean.contains("password: \"**********\""), "{clean}");
-    assert!(clean.contains("\"password\":\"**********\""), "{clean}");
-    assert!(clean.contains("\"api_key\": \"**********\""), "{clean}");
-    assert!(clean.contains("password: Some(\"**********\")"), "{clean}");
-    assert!(
-        clean.contains("escaped_password: \"**********\""),
-        "{clean}"
+    assert_redacted(
+        &redact_log_message(secrets),
+        &[
+            "abc",
+            "xyz",
+            "k123",
+            "k456",
+            "t789",
+            "s000",
+            "dbg_pw",
+            "json_pw",
+            "json_key",
+            "opt_pw",
+            "p\\\"ss\\\\word",
+            "eyJ123",
+            "dXNlcjpwYXNz",
+            "quoted_tok",
+            "c2VjcmV0",
+            "nzb_password=true",
+        ],
+        &[
+            "nzb_password=**********",
+            "proxy_password=**********",
+            "x_api_key=**********",
+            "x-api-key: **********",
+            "auth_token=**********",
+            "client-secret=**********",
+            "password: \"**********\"",
+            "\"password\":\"**********\"",
+            "\"api_key\": \"**********\"",
+            "password: Some(\"**********\")",
+            "escaped_password: \"**********\"",
+            "Authorization: Bearer **********",
+            "authorization: basic **********",
+            "\"Authorization\": \"Bearer **********\"",
+            "Proxy-Authorization: Basic **********",
+        ],
     );
-    assert!(
-        clean.contains("Authorization: Bearer **********"),
-        "{clean}"
-    );
-    assert!(clean.contains("authorization: basic **********"), "{clean}");
-    assert!(
-        clean.contains("\"Authorization\": \"Bearer **********\""),
-        "{clean}"
-    );
-    assert!(
-        clean.contains("Proxy-Authorization: Basic **********"),
-        "{clean}"
-    );
-    // `nzb_password=true` must still be redacted (only `has_*` boolean metadata is exempt).
-    assert!(!clean.contains("nzb_password=true"), "{clean}");
 
     // Zero false positives on ordinary words, boolean presence flags, metadata fields, and Rust paths
     let benign = concat!(
@@ -334,16 +350,13 @@ fn redact_log_message_braced_extended_kv_auth_and_zero_false_positives() {
 
 #[test]
 fn format_log_entry_and_layer_prevent_newline_and_control_injection() {
-    let entry = RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_456,
-        level: 1,
-        level_name: "INFO".into(),
-        component: "post\nproc".into(),
-        nzo_id: Some("job_1\r\nFAKE".into()),
-        server: Some("srv\t1\x1b[31m".into()),
-        message: "line1\n2026-12-09T00:00:00.000Z ERROR [fake] spoof\r\0\x7fend".into(),
-    };
+    let entry = test_entry(
+        1,
+        "post\nproc",
+        Some("job_1\r\nFAKE"),
+        Some("srv\t1\x1b[31m"),
+        "line1\n2026-12-09T00:00:00.000Z ERROR [fake] spoof\r\0\x7fend",
+    );
     let text = format_log_entry(&entry, LogFormat::Text);
     assert!(
         !text.contains('\n'),
@@ -354,39 +367,27 @@ fn format_log_entry_and_layer_prevent_newline_and_control_injection() {
         !text.bytes().any(|b| b < 0x20 || b == 0x7f),
         "text log must escape all ASCII control chars: {text:?}"
     );
-    assert!(text.contains("[post\\nproc]"), "{text}");
-    assert!(text.contains("nzo_id=job_1\\r\\nFAKE"), "{text}");
-    assert!(text.contains("server=srv\\t1\\x1b[31m"), "{text}");
-    assert!(
-        text.contains("line1\\n2026-12-09T00:00:00.000Z ERROR [fake] spoof\\r\\x00\\x7fend"),
-        "{text}"
+    assert_redacted(
+        &text,
+        &[],
+        &[
+            "[post\\nproc]",
+            "nzo_id=job_1\\r\\nFAKE",
+            "server=srv\\t1\\x1b[31m",
+            "line1\\n2026-12-09T00:00:00.000Z ERROR [fake] spoof\\r\\x00\\x7fend",
+        ],
     );
 
     // Verify NzbrushLogLayer::on_event sanitizes metadata and redacts secrets in tracing events.
     let dir = tempfile::tempdir().unwrap();
-    let cfg = LoggingConfig {
-        log_to_file: false,
-        ..LoggingConfig::default()
-    };
-    let runtime = Arc::new(LoggingRuntime {
-        level: AtomicU8::new(3),
-        format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
-        console_sink: AtomicU8::new(ConsoleSink::None.encode()),
-        file_enabled: AtomicBool::new(false),
-        file_writable: AtomicBool::new(true),
-        max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
-        log_dir: Mutex::new(dir.path().to_path_buf()),
-        log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
-        last_dir_probe: Mutex::new(None),
-        warned_unwritable_dir: Mutex::new(None),
-        ring: Mutex::new(LogRing::default()),
-        file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
-            &cfg,
-            dir.path().to_path_buf(),
-        )),
-        reload_handle: Mutex::new(None),
-        custom_env_filter: None,
-    });
+    let runtime = Arc::new(LoggingRuntime::for_test(
+        &LoggingConfig {
+            log_level: 3,
+            log_to_file: false,
+            ..LoggingConfig::default()
+        },
+        dir.path().to_path_buf(),
+    ));
     let subscriber = tracing_subscriber::registry().with(NzbrushLogLayer {
         runtime: Arc::clone(&runtime),
     });
@@ -410,30 +411,14 @@ fn format_log_entry_and_layer_prevent_newline_and_control_injection() {
     assert_eq!(logs[0].component, "api\\ninjected");
     assert_eq!(logs[0].nzo_id.as_deref(), Some("nzo\\r\\n1"));
     assert_eq!(logs[0].server.as_deref(), Some("srv\\n2"));
-    assert!(
-        !logs[0].message.contains("my secret pw"),
-        "{}",
-        logs[0].message
-    );
-    assert!(
-        !logs[0].message.contains("BracedPw99"),
-        "{}",
-        logs[0].message
-    );
-    assert!(
-        logs[0].message.contains("nzb_password=**********"),
-        "{}",
-        logs[0].message
-    );
-    assert!(
-        logs[0].message.contains("has_password=true"),
-        "{}",
-        logs[0].message
-    );
-    assert!(
-        logs[0].message.contains("job{{**********}}"),
-        "{}",
-        logs[0].message
+    assert_redacted(
+        &logs[0].message,
+        &["my secret pw", "BracedPw99"],
+        &[
+            "nzb_password=**********",
+            "has_password=true",
+            "job{{**********}}",
+        ],
     );
 }
 
@@ -565,42 +550,40 @@ fn ensure_dirs_succeeds_even_when_custom_log_dir_is_unwritable() {
 fn redact_p3_3_and_p3_4_refined_keys_cli_escaped_json_and_false_positive_exemptions() {
     // Bare `pass=` preserves benign status/bool/numbers while redacting real secrets.
     let pass_sample = "pass=ok pass=true pass=false pass=1 pass=passed pass=none pass=MySecret99";
-    let pass_clean = redact_log_message(pass_sample);
-    assert!(pass_clean.contains("pass=ok"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=true"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=false"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=1"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=passed"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=none"), "{pass_clean}");
-    assert!(!pass_clean.contains("MySecret99"), "{pass_clean}");
-    assert!(pass_clean.contains("pass=**********"), "{pass_clean}");
+    assert_redacted(
+        &redact_log_message(pass_sample),
+        &["MySecret99"],
+        &[
+            "pass=ok",
+            "pass=true",
+            "pass=false",
+            "pass=1",
+            "pass=passed",
+            "pass=none",
+            "pass=**********",
+        ],
+    );
 
     // Boolean-status prefixes preserve bool/digit metadata while still redacting real secrets.
     let bool_flags = "no_password=true wrong_password=true missing_token=true has_password=true \
                       is_secret=false needs_password=1 requires_token=0 use_password=false \
                       with_token=true allow_password=true no_password=MyActualSecret";
-    let bool_clean = redact_log_message(bool_flags);
-    for kept in [
-        "no_password=true",
-        "wrong_password=true",
-        "missing_token=true",
-        "has_password=true",
-        "is_secret=false",
-        "needs_password=1",
-        "requires_token=0",
-        "use_password=false",
-        "with_token=true",
-        "allow_password=true",
-    ] {
-        assert!(
-            bool_clean.contains(kept),
-            "expected boolean flag `{kept}` preserved in: {bool_clean}"
-        );
-    }
-    assert!(!bool_clean.contains("MyActualSecret"), "{bool_clean}");
-    assert!(
-        bool_clean.contains("no_password=**********"),
-        "{bool_clean}"
+    assert_redacted(
+        &redact_log_message(bool_flags),
+        &["MyActualSecret"],
+        &[
+            "no_password=true",
+            "wrong_password=true",
+            "missing_token=true",
+            "has_password=true",
+            "is_secret=false",
+            "needs_password=1",
+            "requires_token=0",
+            "use_password=false",
+            "with_token=true",
+            "allow_password=true",
+            "no_password=**********",
+        ],
     );
 
     // Unquoted colon diagnostic prose is preserved, while unquoted secrets and quoted strings are redacted.
@@ -640,83 +623,58 @@ fn redact_p3_3_and_p3_4_refined_keys_cli_escaped_json_and_false_positive_exempti
         r#"--password "cli spaced pw" --no-password release.nzb "#,
         r#"\"password\":\"escaped\" \"api_key\": \"esc_key\" \"password\":\"a\\\"b\\\\c\""#,
     );
-    let ext_clean = redact_log_message(extended);
-    for leaked in [
-        "tok123",
-        "resp",
-        "dig_secret",
-        "rawtok",
-        "sess_abc",
-        "csrf_xyz",
-        "set_cookie_secret",
-        "abc",
-        "nzk1",
-        "xyz",
-        "pk1",
-        "ak1",
-        "auk1",
-        "sk1",
-        "ek1",
-        "pw1",
-        "pwd1",
-        "mypw",
-        "cli_ak",
-        "cli_ak2",
-        "cli_tok",
-        "cli_sec",
-        "cli spaced pw",
-        "escaped",
-        "esc_key",
-        r#"a\\\"b\\\\c"#,
-    ] {
-        assert!(
-            !ext_clean.contains(leaked),
-            "secret `{leaked}` leaked in: {ext_clean}"
-        );
-    }
-    assert!(
-        ext_clean.contains("Authorization: Token **********"),
-        "{ext_clean}"
-    );
-    assert!(
-        ext_clean.contains("Authorization: Digest **********"),
-        "{ext_clean}"
-    );
-    assert!(ext_clean.contains("status=401"), "{ext_clean}");
-    assert!(
-        ext_clean.contains("authorization=**********"),
-        "{ext_clean}"
-    );
-    assert!(ext_clean.contains("Cookie: ********** ok=1"), "{ext_clean}");
-    assert!(ext_clean.contains("Set-Cookie: **********"), "{ext_clean}");
-    assert!(ext_clean.contains("nzbkey=**********"), "{ext_clean}");
-    assert!(ext_clean.contains("secret_key=**********"), "{ext_clean}");
-    assert!(
-        ext_clean.contains("active_split_key=keep_split"),
-        "{ext_clean}"
-    );
-    assert!(ext_clean.contains("entry_key=keep_entry"), "{ext_clean}");
-    assert!(ext_clean.contains("dedup_key=keep_dedup"), "{ext_clean}");
-    assert!(ext_clean.contains("--password **********"), "{ext_clean}");
-    assert!(ext_clean.contains("--apikey **********"), "{ext_clean}");
-    assert!(ext_clean.contains("--api-key **********"), "{ext_clean}");
-    assert!(ext_clean.contains("--token **********"), "{ext_clean}");
-    assert!(ext_clean.contains("--secret **********"), "{ext_clean}");
-    assert!(
-        ext_clean.contains("--password \"**********\""),
-        "{ext_clean}"
-    );
-    assert!(
-        ext_clean.contains("--no-password release.nzb"),
-        "{ext_clean}"
-    );
-    assert!(
-        ext_clean.contains(r#"\"password\":\"**********\""#),
-        "{ext_clean}"
-    );
-    assert!(
-        ext_clean.contains(r#"\"api_key\": \"**********\""#),
-        "{ext_clean}"
+    assert_redacted(
+        &redact_log_message(extended),
+        &[
+            "tok123",
+            "resp",
+            "dig_secret",
+            "rawtok",
+            "sess_abc",
+            "csrf_xyz",
+            "set_cookie_secret",
+            "abc",
+            "nzk1",
+            "xyz",
+            "pk1",
+            "ak1",
+            "auk1",
+            "sk1",
+            "ek1",
+            "pw1",
+            "pwd1",
+            "mypw",
+            "cli_ak",
+            "cli_ak2",
+            "cli_tok",
+            "cli_sec",
+            "cli spaced pw",
+            "escaped",
+            "esc_key",
+            r#"a\\\"b\\\\c"#,
+        ],
+        &[
+            "Authorization: Token **********",
+            "Authorization: Digest **********",
+            "status=401",
+            "authorization=**********",
+            "Cookie: ********** ok=1",
+            "Set-Cookie: **********",
+            "nzbkey=**********",
+            "secret_key=**********",
+            "active_split_key=keep_split",
+            "entry_key=keep_entry",
+            "dedup_key=keep_dedup",
+            "--password **********",
+            "--apikey **********",
+            "--api-key **********",
+            "--token **********",
+            "--secret **********",
+            "--password \"**********\"",
+            "--no-password release.nzb",
+            r#"\"password\":\"**********\""#,
+            r#"\"api_key\": \"**********\""#,
+        ],
     );
 
     // Standalone CLI flag input (no `=` or `:`) must not be skipped by fast path.
@@ -768,21 +726,18 @@ fn redact_braced_passwords_preserves_category_prefixes_and_redacts_passwords() {
 
 #[test]
 fn format_log_entry_bounded_truncates_oversized_json_as_valid_json() {
-    let base_entry = RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_456,
-        level: 1,
-        level_name: "INFO".into(),
-        component: "postproc".into(),
-        nzo_id: Some("NZBrush_nzo_json".into()),
-        server: Some("primary".into()),
-        message: format!(
+    let base_entry = test_entry(
+        1,
+        "postproc",
+        Some("NZBrush_nzo_json"),
+        Some("primary"),
+        &format!(
             "{}{}{}",
             "A".repeat(300),
             "🦀\"\\\n\x01".repeat(80),
             "Z".repeat(300)
         ),
-    };
+    );
 
     for cap in [256usize, 180, 128, 64] {
         let line = format_log_entry_bounded(&base_entry, LogFormat::Json, Some(cap));
@@ -804,27 +759,17 @@ fn format_log_entry_bounded_truncates_oversized_json_as_valid_json() {
     // Verify LoggingRuntime::ingest_entry writes valid truncated JSON to disk without breaking mid-JSON.
     let dir = tempfile::tempdir().unwrap();
     let file_cap = 512u64;
-    let runtime = LoggingRuntime {
-        level: AtomicU8::new(1),
-        format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Json)),
-        console_sink: AtomicU8::new(ConsoleSink::None.encode()),
-        file_enabled: AtomicBool::new(true),
-        file_writable: AtomicBool::new(true),
-        max_file_line_bytes: AtomicU64::new(file_cap),
-        log_dir: Mutex::new(dir.path().to_path_buf()),
-        log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
-        last_dir_probe: Mutex::new(None),
-        warned_unwritable_dir: Mutex::new(None),
-        ring: Mutex::new(LogRing::default()),
-        file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings {
-            enabled: true,
-            log_dir: dir.path().to_path_buf(),
+    let runtime = LoggingRuntime::for_test(
+        &LoggingConfig {
+            log_level: 1,
+            log_to_file: true,
             max_log_size: file_cap,
             log_backups: 1,
-        }),
-        reload_handle: Mutex::new(None),
-        custom_env_filter: None,
-    };
+            log_format: LogFormat::Json,
+            ..LoggingConfig::default()
+        },
+        dir.path().to_path_buf(),
+    );
     runtime.ingest_entry(base_entry.clone());
     runtime.flush();
     let on_disk = fs::read_to_string(dir.path().join(LOG_FILE_NAME)).unwrap();
@@ -847,16 +792,13 @@ fn format_log_entry_bounded_truncates_oversized_json_as_valid_json() {
 
 #[test]
 fn format_log_entry_escapes_unicode_line_separators_c1_and_bidi_controls() {
-    let entry = RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_456,
-        level: 1,
-        level_name: "INFO".into(),
-        component: "comp\u{0085}x".into(),
-        nzo_id: Some("nzo\u{2028}y".into()),
-        server: Some("srv\u{202E}z".into()),
-        message: "a\u{0085}b\u{009B}31mc\u{2028}d\u{2029}e\u{202E}f\u{2066}g🦀".into(),
-    };
+    let entry = test_entry(
+        1,
+        "comp\u{0085}x",
+        Some("nzo\u{2028}y"),
+        Some("srv\u{202E}z"),
+        "a\u{0085}b\u{009B}31mc\u{2028}d\u{2029}e\u{202E}f\u{2066}g🦀",
+    );
     let text = format_log_entry(&entry, LogFormat::Text);
     for forbidden in [
         '\u{0085}', '\u{009B}', '\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}',
@@ -891,28 +833,13 @@ fn unwritable_log_dir_emits_one_time_warning_and_updates_output_mode_label() {
         log_to_file: true,
         ..LoggingConfig::default()
     };
-    let runtime = LoggingRuntime {
-        level: AtomicU8::new(1),
-        format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
-        console_sink: AtomicU8::new(ConsoleSink::None.encode()),
-        file_enabled: AtomicBool::new(false),
-        file_writable: AtomicBool::new(true),
-        max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
-        log_dir: Mutex::new(dir.path().to_path_buf()),
-        log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
-        last_dir_probe: Mutex::new(None),
-        warned_unwritable_dir: Mutex::new(None),
-        ring: Mutex::new(LogRing::default()),
-        file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
-            &LoggingConfig {
-                log_to_file: false,
-                ..LoggingConfig::default()
-            },
-            dir.path().to_path_buf(),
-        )),
-        reload_handle: Mutex::new(None),
-        custom_env_filter: None,
-    };
+    let runtime = LoggingRuntime::for_test(
+        &LoggingConfig {
+            log_to_file: false,
+            ..LoggingConfig::default()
+        },
+        dir.path().to_path_buf(),
+    );
 
     runtime.apply_config(&cfg, bad_dir.clone(), false);
     assert!(
@@ -1021,41 +948,26 @@ fn redact_webhook_and_apprise_url_path_tokens() {
                     tgram://777:AppriseTgSecret/42, discord://888/AppriseDiscSecret, \
                     slack://T1/B2/AppriseSlackTok, gotify://gotify.local/GotifyTok";
     let scrubbed = redact_urls_in_text(log_line);
-    for secret in [
-        "TgSecret77",
-        "DiscSecret88",
-        "SlackSecret99",
-        "AppriseTgSecret",
-        "AppriseDiscSecret",
-        "AppriseSlackTok",
-        "GotifyTok",
-    ] {
-        assert!(
-            !scrubbed.contains(secret),
-            "webhook/apprise secret `{secret}` leaked in: {scrubbed}"
-        );
-    }
-    assert!(
-        scrubbed.contains("https://api.telegram.org/bot**********/sendMessage,"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://discord.com/api/v10/webhooks/999/**********,"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://hooks.slack.com/services/T11111111/B22222222/**********,"),
-        "{scrubbed}"
-    );
-    assert!(scrubbed.contains("tgram://**********/42,"), "{scrubbed}");
-    assert!(scrubbed.contains("discord://888/**********,"), "{scrubbed}");
-    assert!(
-        scrubbed.contains("slack://**********/**********/**********,"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("gotify://gotify.local/**********"),
-        "{scrubbed}"
+    assert_redacted(
+        &scrubbed,
+        &[
+            "TgSecret77",
+            "DiscSecret88",
+            "SlackSecret99",
+            "AppriseTgSecret",
+            "AppriseDiscSecret",
+            "AppriseSlackTok",
+            "GotifyTok",
+        ],
+        &[
+            "https://api.telegram.org/bot**********/sendMessage,",
+            "https://discord.com/api/v10/webhooks/999/**********,",
+            "https://hooks.slack.com/services/T11111111/B22222222/**********,",
+            "tgram://**********/42,",
+            "discord://888/**********,",
+            "slack://**********/**********/**********,",
+            "gotify://gotify.local/**********",
+        ],
     );
     assert_eq!(redact_log_message(log_line), scrubbed);
 }
@@ -1071,28 +983,13 @@ fn unwritable_log_dir_auto_recovers_after_retry_interval() {
         log_to_file: true,
         ..LoggingConfig::default()
     };
-    let runtime = LoggingRuntime {
-        level: AtomicU8::new(1),
-        format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
-        console_sink: AtomicU8::new(ConsoleSink::None.encode()),
-        file_enabled: AtomicBool::new(false),
-        file_writable: AtomicBool::new(true),
-        max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
-        log_dir: Mutex::new(dir.path().to_path_buf()),
-        log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
-        last_dir_probe: Mutex::new(None),
-        warned_unwritable_dir: Mutex::new(None),
-        ring: Mutex::new(LogRing::default()),
-        file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
-            &LoggingConfig {
-                log_to_file: false,
-                ..LoggingConfig::default()
-            },
-            dir.path().to_path_buf(),
-        )),
-        reload_handle: Mutex::new(None),
-        custom_env_filter: None,
-    };
+    let runtime = LoggingRuntime::for_test(
+        &LoggingConfig {
+            log_to_file: false,
+            ..LoggingConfig::default()
+        },
+        dir.path().to_path_buf(),
+    );
 
     runtime.apply_config(&cfg, target_log_dir.clone(), false);
     assert!(!runtime.file_writable.load(Ordering::Relaxed));
@@ -1123,17 +1020,13 @@ fn unwritable_log_dir_auto_recovers_after_retry_interval() {
         runtime.output_mode_label()
     );
 
-    let now = Timestamp::now();
-    runtime.ingest_entry(RuntimeLogEntry {
-        time: now.as_second(),
-        time_ms: now.as_millisecond(),
-        level: 1,
-        level_name: "INFO".into(),
-        component: "test".into(),
-        nzo_id: None,
-        server: None,
-        message: "line-after-auto-recovery".into(),
-    });
+    runtime.ingest_entry(test_entry(
+        1,
+        "test",
+        None,
+        None,
+        "line-after-auto-recovery",
+    ));
     runtime.flush();
 
     let log_file = target_log_dir.join(LOG_FILE_NAME);
@@ -1202,16 +1095,7 @@ fn dropped_lines_notice_formats_valid_json_and_text() {
         log_backups: 1,
     });
     sink.set_dropped_for_test(4);
-    let sample_entry = RuntimeLogEntry {
-        time: 1_700_000_000,
-        time_ms: 1_700_000_000_123,
-        level: 1,
-        level_name: "INFO".into(),
-        component: "test".into(),
-        nzo_id: None,
-        server: None,
-        message: "after-drop".into(),
-    };
+    let sample_entry = test_entry(1, "test", None, None, "after-drop");
     sink.write_line(
         format_log_entry(&sample_entry, LogFormat::Json),
         LogFormat::Json,
@@ -1240,21 +1124,20 @@ fn redact_p3_6_tightened_numeric_cli_pass_and_session_key() {
         "pass=12345678 use_password=123456 --pass secretA --pass 987654 ",
         "session_key=sess999 user_session_key=sess888 x-session-key: sess777",
     );
-    let clean = redact_log_message(sensitive);
-    for leaked in [
-        "12345678", "123456", "secretA", "987654", "sess999", "sess888", "sess777",
-    ] {
-        assert!(
-            !clean.contains(leaked),
-            "secret `{leaked}` leaked in: {clean}"
-        );
-    }
-    assert!(clean.contains("pass=**********"), "{clean}");
-    assert!(clean.contains("use_password=**********"), "{clean}");
-    assert!(clean.contains("--pass **********"), "{clean}");
-    assert!(clean.contains("session_key=**********"), "{clean}");
-    assert!(clean.contains("user_session_key=**********"), "{clean}");
-    assert!(clean.contains("x-session-key: **********"), "{clean}");
+    assert_redacted(
+        &redact_log_message(sensitive),
+        &[
+            "12345678", "123456", "secretA", "987654", "sess999", "sess888", "sess777",
+        ],
+        &[
+            "pass=**********",
+            "use_password=**********",
+            "--pass **********",
+            "session_key=**********",
+            "user_session_key=**********",
+            "x-session-key: **********",
+        ],
+    );
 
     let benign = concat!(
         "pass=ok pass=0 pass=1 has_password=true use_password=1 use_password=0 ",
@@ -1346,48 +1229,30 @@ fn redact_p3_2_slack_bark_and_telegram_urls() {
         "bark://host/KEY1/KEY2",
     );
     let scrubbed = redact_urls_in_text(embedded);
-    for secret in [
-        "AAH_SECRET",
-        "123456789",
-        "xoxb-123-BOTTOKEN",
-        "TokenA",
-        "TokenB",
-        "TokenC",
-        "TRIGSEC",
-        "WFSEC",
-        "KEY1",
-        "KEY2",
-    ] {
-        assert!(
-            !scrubbed.contains(secret),
-            "URL secret `{secret}` leaked in: {scrubbed}"
-        );
-    }
-    assert!(scrubbed.contains("tgram://**********/987654"), "{scrubbed}");
-    assert!(scrubbed.contains("slack://**********/@user"), "{scrubbed}");
-    assert!(
-        scrubbed.contains("slack://**********@**********/C01234"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("slack://**********/**********/**********/#general"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://hooks.slack.com/services/**********/"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://hooks.slack.com/triggers/**********/**********/**********"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://hooks.slack.com/workflows/**********/**********/**********"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("bark://host/**********/**********"),
-        "{scrubbed}"
+    assert_redacted(
+        &scrubbed,
+        &[
+            "AAH_SECRET",
+            "123456789",
+            "xoxb-123-BOTTOKEN",
+            "TokenA",
+            "TokenB",
+            "TokenC",
+            "TRIGSEC",
+            "WFSEC",
+            "KEY1",
+            "KEY2",
+        ],
+        &[
+            "tgram://**********/987654",
+            "slack://**********/@user",
+            "slack://**********@**********/C01234",
+            "slack://**********/**********/**********/#general",
+            "https://hooks.slack.com/services/**********/",
+            "https://hooks.slack.com/triggers/**********/**********/**********",
+            "https://hooks.slack.com/workflows/**********/**********/**********",
+            "bark://host/**********/**********",
+        ],
     );
     assert_eq!(redact_log_message(embedded), scrubbed);
 }
@@ -1466,19 +1331,13 @@ fn redact_p2_1_malformed_and_encoded_telegram_urls() {
         "https://tg-proxy.example.com/bot123456789%3aSECRET4/sendMessage",
     );
     let scrubbed = redact_urls_in_text(embedded);
-    for leaked in ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "123456789"] {
-        assert!(
-            !scrubbed.contains(leaked),
-            "Telegram secret `{leaked}` leaked in: {scrubbed}"
-        );
-    }
-    assert!(
-        scrubbed.contains("(https://api.telegram.org/bot**********/sendMessage),"),
-        "{scrubbed}"
-    );
-    assert!(
-        scrubbed.contains("https://tg-proxy.example.com/bot**********/sendMessage"),
-        "{scrubbed}"
+    assert_redacted(
+        &scrubbed,
+        &["SECRET1", "SECRET2", "SECRET3", "SECRET4", "123456789"],
+        &[
+            "(https://api.telegram.org/bot**********/sendMessage),",
+            "https://tg-proxy.example.com/bot**********/sendMessage",
+        ],
     );
     assert_eq!(redact_log_message(embedded), scrubbed);
 }
@@ -1494,29 +1353,14 @@ fn unwritable_log_dir_auto_recovers_silently_at_log_level_zero() {
         log_to_file: true,
         ..LoggingConfig::default()
     };
-    let runtime = LoggingRuntime {
-        level: AtomicU8::new(0),
-        format: AtomicU8::new(LoggingRuntime::encode_format(LogFormat::Text)),
-        console_sink: AtomicU8::new(ConsoleSink::None.encode()),
-        file_enabled: AtomicBool::new(false),
-        file_writable: AtomicBool::new(true),
-        max_file_line_bytes: AtomicU64::new(cfg.clamped_max_log_size()),
-        log_dir: Mutex::new(dir.path().to_path_buf()),
-        log_file_path: Mutex::new(dir.path().join(LOG_FILE_NAME)),
-        last_dir_probe: Mutex::new(None),
-        warned_unwritable_dir: Mutex::new(None),
-        ring: Mutex::new(LogRing::default()),
-        file_sink: AsyncRotatingFileSink::spawn(FileSinkSettings::from_config(
-            &LoggingConfig {
-                log_level: 0,
-                log_to_file: false,
-                ..LoggingConfig::default()
-            },
-            dir.path().to_path_buf(),
-        )),
-        reload_handle: Mutex::new(None),
-        custom_env_filter: None,
-    };
+    let runtime = LoggingRuntime::for_test(
+        &LoggingConfig {
+            log_level: 0,
+            log_to_file: false,
+            ..LoggingConfig::default()
+        },
+        dir.path().to_path_buf(),
+    );
 
     runtime.apply_config(&cfg, target_log_dir.clone(), false);
     assert_eq!(runtime.level(), 0);
@@ -1540,17 +1384,13 @@ fn unwritable_log_dir_auto_recovers_silently_at_log_level_zero() {
         runtime.output_mode_label()
     );
 
-    let now = Timestamp::now();
-    runtime.ingest_entry(RuntimeLogEntry {
-        time: now.as_second(),
-        time_ms: now.as_millisecond(),
-        level: 0,
-        level_name: "WARNING".into(),
-        component: "test".into(),
-        nzo_id: None,
-        server: None,
-        message: "warning-after-level0-recovery".into(),
-    });
+    runtime.ingest_entry(test_entry(
+        0,
+        "test",
+        None,
+        None,
+        "warning-after-level0-recovery",
+    ));
     runtime.flush();
 
     let log_file = target_log_dir.join(LOG_FILE_NAME);
@@ -1593,24 +1433,23 @@ fn redact_p3_7_camelcase_session_key() {
         "x-sessionKey: MySessionSecret66 ",
         "has_sessionKey=MySessionSecret55",
     );
-    let clean = redact_log_message(sensitive);
-    for leaked in [
-        "MySessionSecret99",
-        "MySessionSecret88",
-        "MySessionSecret77",
-        "MySessionSecret66",
-        "MySessionSecret55",
-    ] {
-        assert!(
-            !clean.contains(leaked),
-            "sessionKey secret `{leaked}` leaked in: {clean}"
-        );
-    }
-    assert!(clean.contains("sessionKey=**********"), "{clean}");
-    assert!(clean.contains("\"sessionKey\":\"**********\""), "{clean}");
-    assert!(clean.contains("user_sessionKey=**********"), "{clean}");
-    assert!(clean.contains("x-sessionKey: **********"), "{clean}");
-    assert!(clean.contains("has_sessionKey=**********"), "{clean}");
+    assert_redacted(
+        &redact_log_message(sensitive),
+        &[
+            "MySessionSecret99",
+            "MySessionSecret88",
+            "MySessionSecret77",
+            "MySessionSecret66",
+            "MySessionSecret55",
+        ],
+        &[
+            "sessionKey=**********",
+            "\"sessionKey\":\"**********\"",
+            "user_sessionKey=**********",
+            "x-sessionKey: **********",
+            "has_sessionKey=**********",
+        ],
+    );
 
     let benign = "hasSessionKey=true has_sessionKey=true has_session_key=false";
     assert_eq!(redact_log_message(benign), benign);

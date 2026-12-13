@@ -703,6 +703,38 @@ impl LoggingRuntime {
     }
 
     #[cfg(test)]
+    fn for_test(cfg: &LoggingConfig, log_dir: PathBuf) -> Self {
+        let clamped_max = cfg.clamped_max_log_size();
+        let max_log_size = if cfg.max_log_size > 0 && cfg.max_log_size < clamped_max {
+            cfg.max_log_size
+        } else {
+            clamped_max
+        };
+        let sink_cfg = FileSinkSettings {
+            enabled: cfg.log_to_file,
+            log_dir: log_dir.clone(),
+            max_log_size,
+            log_backups: cfg.log_backups,
+        };
+        Self {
+            level: AtomicU8::new(cfg.clamped_log_level()),
+            format: AtomicU8::new(Self::encode_format(cfg.log_format)),
+            console_sink: AtomicU8::new(ConsoleSink::None.encode()),
+            file_enabled: AtomicBool::new(cfg.log_to_file),
+            file_writable: AtomicBool::new(true),
+            max_file_line_bytes: AtomicU64::new(max_log_size),
+            log_dir: Mutex::new(log_dir),
+            log_file_path: Mutex::new(sink_cfg.active_file_path()),
+            last_dir_probe: Mutex::new(None),
+            warned_unwritable_dir: Mutex::new(None),
+            ring: Mutex::new(LogRing::default()),
+            file_sink: AsyncRotatingFileSink::spawn(sink_cfg),
+            reload_handle: Mutex::new(None),
+            custom_env_filter: None,
+        }
+    }
+
+    #[cfg(test)]
     fn try_recover_file_sink_at(&self, now: std::time::Instant) -> bool {
         self.maybe_recover_file_sink(now)
     }

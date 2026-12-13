@@ -71,3 +71,127 @@ pub fn compute_file_prefix_16k_md5(path: &std::path::Path) -> std::io::Result<(u
     let digest: [u8; 16] = Md5::digest(&buf).into();
     Ok((len, digest))
 }
+
+#[cfg(test)]
+fn gen_par2_bytes(len: usize, mut state: u64) -> Vec<u8> {
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut out = vec![0u8; len];
+    for chunk in out.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    for b in &mut out {
+        *b |= 1;
+    }
+    out
+}
+
+#[cfg(test)]
+struct Par2TestFixture {
+    _tmp: tempfile::TempDir,
+    work_dir: std::path::PathBuf,
+    par2_paths: Vec<std::path::PathBuf>,
+    set: Par2Set,
+}
+
+#[cfg(test)]
+impl Par2TestFixture {
+    fn new(files: &[(&str, &[u8])], stem: &str, slice_size: u64, vol_specs: &[(u32, u32)]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut paths = Vec::with_capacity(files.len());
+        for &(name, bytes) in files {
+            let p = work_dir.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, bytes).unwrap();
+            paths.push(p);
+        }
+        let par2_paths = create_par2_set(&paths, &work_dir, stem, slice_size, vol_specs).unwrap();
+        let set = load_par2_files(&par2_paths)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        Self {
+            _tmp: tmp,
+            work_dir,
+            par2_paths,
+            set,
+        }
+    }
+
+    fn build_in_dir(
+        work_dir: &std::path::Path,
+        files: &[(&str, &[u8])],
+        stem: &str,
+        slice_size: u64,
+        vol_specs: &[(u32, u32)],
+    ) -> Par2Set {
+        std::fs::create_dir_all(work_dir).unwrap();
+        let mut paths = Vec::with_capacity(files.len());
+        for &(name, bytes) in files {
+            let p = work_dir.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, bytes).unwrap();
+            paths.push(p);
+        }
+        let par2_paths = create_par2_set(&paths, work_dir, stem, slice_size, vol_specs).unwrap();
+        load_par2_files(&par2_paths)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap()
+    }
+
+    fn dir(&self) -> &std::path::Path {
+        &self.work_dir
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.work_dir.join(rel)
+    }
+
+    fn par2_paths(&self) -> &[std::path::PathBuf] {
+        &self.par2_paths
+    }
+
+    fn set(&self) -> &Par2Set {
+        &self.set
+    }
+
+    fn write(&self, rel: &str, data: &[u8]) -> std::path::PathBuf {
+        let p = self.work_dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, data).unwrap();
+        p
+    }
+
+    fn read(&self, rel: &str) -> Vec<u8> {
+        std::fs::read(self.work_dir.join(rel)).unwrap()
+    }
+
+    fn remove(&self, rel: &str) {
+        std::fs::remove_file(self.work_dir.join(rel)).unwrap();
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::path::PathBuf {
+        let dst = self.work_dir.join(to);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::rename(self.work_dir.join(from), &dst).unwrap();
+        dst
+    }
+}

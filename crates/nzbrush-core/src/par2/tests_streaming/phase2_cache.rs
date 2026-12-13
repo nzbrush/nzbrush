@@ -1,28 +1,13 @@
-use super::super::packets::*;
 use super::super::repair::*;
 use super::super::streaming::*;
 use super::super::verify::*;
+use super::super::{gen_par2_bytes, Par2TestFixture};
 use std::collections::HashSet;
 use tempfile::tempdir;
 
-fn gen_unique_par2_bytes(len: usize, mut state: u64) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    for chunk in out.chunks_mut(8) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let bytes = state.to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    out
-}
-
 #[test]
 fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rename() {
-    let dir = tempdir().unwrap();
     let slice_size = 16_384u64;
-
-    // 3 files of distinct sizes (including a partial tail slice), totaling 775,163 bytes (~757 KiB).
     let files_spec: [(&str, &str, usize, u64); 3] = [
         (
             "movie.part01.rar",
@@ -44,35 +29,25 @@ fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rena
         ),
     ];
 
-    let mut canon_paths = Vec::new();
-    let mut datas = Vec::new();
-    for &(canon, _, len, seed) in &files_spec {
-        let data = gen_unique_par2_bytes(len, seed);
-        let p = dir.path().join(canon);
-        std::fs::write(&p, &data).unwrap();
-        canon_paths.push(p);
-        datas.push(data);
-    }
+    let datas: Vec<Vec<u8>> = files_spec
+        .iter()
+        .map(|&(_, _, len, seed)| gen_par2_bytes(len, seed))
+        .collect();
     let total_file_bytes: u64 = datas.iter().map(|d| d.len() as u64).sum();
-
-    let par2_paths = create_par2_set(
-        &canon_paths,
-        dir.path(),
-        "obf_multi_stream",
-        slice_size,
-        &[],
-    )
-    .unwrap();
-    let sets = load_par2_files(&par2_paths).unwrap();
-    let set = sets.values().next().unwrap();
+    let init_files: Vec<(&str, &[u8])> = files_spec
+        .iter()
+        .zip(&datas)
+        .map(|(&(canon, _, _, _), d)| (canon, d.as_slice()))
+        .collect();
+    let fx = Par2TestFixture::new(&init_files, "obf_multi_stream", slice_size, &[]);
+    let set = fx.set();
 
     // Obfuscate all 3 files on disk and populate `StreamingPar2Verifier` via `hash_16k` alias bind.
     let mut obf_paths = Vec::new();
     let mut sv = StreamingPar2Verifier::default();
     sv.register_set(set);
-    for (idx, &(_, obf, _, _)) in files_spec.iter().enumerate() {
-        let obf_path = dir.path().join(obf);
-        std::fs::rename(&canon_paths[idx], &obf_path).unwrap();
+    for (idx, &(canon, obf, _, _)) in files_spec.iter().enumerate() {
+        let obf_path = fx.rename(canon, obf);
         let bound = sv
             .try_bind_by_prefix(obf, &datas[idx][..16_384], None)
             .expect("obfuscated file must bind by unique hash_16k");
@@ -84,7 +59,7 @@ fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rena
     // Baseline without streaming cache reads all 16 KiB prefixes + full file bodies.
     let baseline = verify_par2_set_with_exclusions_and_threads_cancellable(
         set,
-        dir.path(),
+        fx.dir(),
         None,
         false,
         &HashSet::new(),
@@ -102,7 +77,7 @@ fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rena
     // Path 1: single-set combined `verify_par2_set_with_exclusions_and_threads_cancellable`.
     let vrep_combined = verify_par2_set_with_exclusions_and_threads_cancellable(
         set,
-        dir.path(),
+        fx.dir(),
         Some(&sv),
         false,
         &HashSet::new(),
@@ -138,12 +113,12 @@ fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rena
 
     // Path 2: explicit Phase 1 + `verify_par2_set_phase2_with_streaming_cancellable`.
     let mut vrep_explicit =
-        verify_par2_set_phase1_cancellable(set, dir.path(), Some(&sv), false, None).unwrap();
+        verify_par2_set_phase1_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
     assert_eq!(vrep_explicit.disk_reread_bytes, 0);
     assert!(vrep_explicit.needs_repair);
     verify_par2_set_phase2_with_streaming_cancellable(
         set,
-        dir.path(),
+        fx.dir(),
         &mut vrep_explicit,
         Some(&sv),
         &HashSet::new(),
@@ -172,47 +147,35 @@ fn test_phase2_streaming_cache_full_hit_multi_file_obfuscated_and_zero_copy_rena
 
     // Zero-copy rename via `repair_par2_set_cancellable` completes cleanly with 0 disk read bytes.
     let rrep =
-        repair_par2_set_cancellable(set, dir.path(), &vrep_explicit, true, 0, 64, None).unwrap();
+        repair_par2_set_cancellable(set, fx.dir(), &vrep_explicit, true, 0, 64, None).unwrap();
     assert_eq!(rrep.repaired_slices, 0);
     assert_eq!(rrep.disk_read_bytes, 0);
     assert!(rrep.verified_after_repair);
     assert!(rrep.all_zero_copy_renames);
-    for (idx, p) in canon_paths.iter().enumerate() {
-        assert_eq!(std::fs::read(p).unwrap(), datas[idx]);
+    for (idx, &(canon, _, _, _)) in files_spec.iter().enumerate() {
+        assert_eq!(fx.read(canon), datas[idx]);
         assert!(!obf_paths[idx].exists());
     }
 }
 
 #[test]
 fn test_phase2_streaming_cache_partial_hit_reads_only_uncached_slices() {
-    let dir = tempdir().unwrap();
     let slice_size = 16_384u64;
-    // 8 full slices + 1 partial tail slice (3,333 bytes) = 9 slices total (134,405 bytes).
     let tail_len = 3_333usize;
     let total_len = 8 * slice_size as usize + tail_len;
-    let data = gen_unique_par2_bytes(total_len, 0x243F_6A88_85A3_08D3);
+    let data = gen_par2_bytes(total_len, 0x243F_6A88_85A3_08D3);
 
-    let canon = dir.path().join("partial_target.mkv");
-    std::fs::write(&canon, &data).unwrap();
-    let par2_paths = create_par2_set(
-        std::slice::from_ref(&canon),
-        dir.path(),
+    let fx = Par2TestFixture::new(
+        &[("partial_target.mkv", &data)],
         "obf_partial",
         slice_size,
         &[],
-    )
-    .unwrap();
-    let sets = load_par2_files(&par2_paths).unwrap();
-    let set = sets.values().next().unwrap();
-
+    );
     let obf_name = "778899aabbcc.dat";
-    let obf_path = dir.path().join(obf_name);
-    std::fs::rename(&canon, &obf_path).unwrap();
+    let obf_path = fx.rename("partial_target.mkv", obf_name);
 
-    // Cache non-contiguous slices [0, 1, 2, 3, 6] -> leaves [4, 5, 7, 8] uncached
-    // (exercises both sequential uncached reads and seeking over cached slice 6 + partial tail).
     let mut sv = StreamingPar2Verifier::default();
-    sv.register_set(set);
+    sv.register_set(fx.set());
     sv.try_bind_by_prefix(obf_name, &data[..16_384], None)
         .expect("must bind obfuscated alias");
     sv.feed_contiguous_range(
@@ -229,7 +192,7 @@ fn test_phase2_streaming_cache_partial_hit_reads_only_uncached_slices() {
     );
 
     let uncached_bytes = 3 * slice_size + tail_len as u64;
-    let vrep = verify_par2_set_cancellable(set, dir.path(), Some(&sv), false, None).unwrap();
+    let vrep = verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv), false, None).unwrap();
     assert_eq!(vrep.missing_or_damaged_slices, 0);
     assert_eq!(vrep.valid_slices, 9);
     assert_eq!(
@@ -243,46 +206,36 @@ fn test_phase2_streaming_cache_partial_hit_reads_only_uncached_slices() {
     assert_eq!(vrep.files[0].matched_source_path.as_ref(), Some(&obf_path));
     assert!(vrep.files[0].damaged_slices.is_empty());
 
-    let rrep = repair_par2_set_cancellable(set, dir.path(), &vrep, true, 0, 64, None).unwrap();
+    let rrep = repair_par2_set_cancellable(fx.set(), fx.dir(), &vrep, true, 0, 64, None).unwrap();
     assert_eq!(rrep.repaired_slices, 0);
     assert_eq!(rrep.disk_read_bytes, 0);
     assert!(rrep.verified_after_repair);
-    assert_eq!(std::fs::read(&canon).unwrap(), data);
+    assert_eq!(fx.read("partial_target.mkv"), data);
     assert!(!obf_path.exists());
 }
 
 #[test]
 fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
-    let dir = tempdir().unwrap();
     let slice_size = 16_384u64;
     let total_len = 8 * slice_size as usize;
-    let data = gen_unique_par2_bytes(total_len, 0x1319_8A2E_0370_7345);
+    let data = gen_par2_bytes(total_len, 0x1319_8A2E_0370_7345);
 
-    let canon = dir.path().join("neg_ctrl.bin");
-    std::fs::write(&canon, &data).unwrap();
-    let par2_paths = create_par2_set(
-        std::slice::from_ref(&canon),
-        dir.path(),
+    let fx = Par2TestFixture::new(
+        &[("neg_ctrl.bin", &data)],
         "neg_ctrl",
         slice_size,
         &[(0, 2)],
-    )
-    .unwrap();
-    let sets = load_par2_files(&par2_paths).unwrap();
-    let set = sets.values().next().unwrap();
-
+    );
     let obf_name = "dead00beef.bin";
-    let obf_path = dir.path().join(obf_name);
-    std::fs::remove_file(&canon).unwrap();
+    let obf_path = fx.path(obf_name);
+    fx.remove("neg_ctrl.bin");
 
-    // Negative control 1: partial cache [0..4] + corrupted uncached slice 6 on disk.
-    // Fast pass must detect mismatch, fall back cleanly to full-disk check, and report exact slice 6.
     let mut corrupt_s6 = data.clone();
     corrupt_s6[6 * slice_size as usize + 123] ^= 0xFF;
     std::fs::write(&obf_path, &corrupt_s6).unwrap();
 
     let mut sv_partial = StreamingPar2Verifier::default();
-    sv_partial.register_set(set);
+    sv_partial.register_set(fx.set());
     sv_partial
         .try_bind_by_prefix(obf_name, &data[..16_384], None)
         .unwrap();
@@ -294,7 +247,7 @@ fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
     );
 
     let vrep1 =
-        verify_par2_set_cancellable(set, dir.path(), Some(&sv_partial), false, None).unwrap();
+        verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv_partial), false, None).unwrap();
     assert!(vrep1.needs_repair);
     assert!(vrep1.repairable);
     assert_eq!(vrep1.missing_or_damaged_slices, 1);
@@ -303,11 +256,9 @@ fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
     assert_eq!(vrep1.files[0].matched_source_path.as_ref(), Some(&obf_path));
     assert!(vrep1.disk_reread_bytes >= 16_384 + total_len as u64);
 
-    // Negative control 2a: `sv` contains a `false` cached slice (slice 3) while disk is actually intact.
-    // Must bypass streaming fast pass, run full-disk check, and report intact (0 damaged).
     std::fs::write(&obf_path, &data).unwrap();
     let mut sv_false = StreamingPar2Verifier::default();
-    sv_false.register_set(set);
+    sv_false.register_set(fx.set());
     sv_false
         .try_bind_by_prefix(obf_name, &data[..16_384], None)
         .unwrap();
@@ -315,7 +266,7 @@ fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
     sv_false.record_verified_slices(obf_name, &cached_with_false);
 
     let vrep2a =
-        verify_par2_set_cancellable(set, dir.path(), Some(&sv_false), false, None).unwrap();
+        verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv_false), false, None).unwrap();
     assert_eq!(vrep2a.missing_or_damaged_slices, 0);
     assert_eq!(vrep2a.valid_slices, 8);
     assert!(!vrep2a.files[0].verified_without_reread);
@@ -325,12 +276,11 @@ fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
         "cached false slice must force full-disk verification"
     );
 
-    // Negative control 2b: `sv` contains a `false` cached slice AND disk slice 3 is genuinely corrupt.
     let mut corrupt_s3 = data.clone();
     corrupt_s3[3 * slice_size as usize + 77] ^= 0xAA;
     std::fs::write(&obf_path, &corrupt_s3).unwrap();
     let vrep2b =
-        verify_par2_set_cancellable(set, dir.path(), Some(&sv_false), false, None).unwrap();
+        verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv_false), false, None).unwrap();
     assert_eq!(vrep2b.missing_or_damaged_slices, 1);
     assert_eq!(vrep2b.files[0].damaged_slices, vec![3]);
     assert!(!vrep2b.files[0].verified_without_reread);
@@ -339,55 +289,41 @@ fn test_phase2_streaming_cache_negative_corrupt_uncached_and_cached_false() {
 
 #[test]
 fn test_phase2_streaming_cache_negative_full_md5_detects_tampered_disk() {
-    let dir = tempdir().unwrap();
     let slice_size = 16_384u64;
     let total_len = 6 * slice_size as usize;
-    let data = gen_unique_par2_bytes(total_len, 0xA409_3822_299F_31D1);
+    let data = gen_par2_bytes(total_len, 0xA409_3822_299F_31D1);
 
-    let canon = dir.path().join("strict_md5.bin");
-    std::fs::write(&canon, &data).unwrap();
-    let par2_paths = create_par2_set(
-        std::slice::from_ref(&canon),
-        dir.path(),
+    let fx = Par2TestFixture::new(
+        &[("strict_md5.bin", &data)],
         "strict_md5",
         slice_size,
         &[(0, 2)],
-    )
-    .unwrap();
-    let sets = load_par2_files(&par2_paths).unwrap();
-    let set = sets.values().next().unwrap();
-
+    );
     let obf_name = "cafef00d.bin";
-    let obf_path = dir.path().join(obf_name);
-    std::fs::remove_file(&canon).unwrap();
+    fx.remove("strict_md5.bin");
 
-    // Populate `sv` with ALL slices cached `true` from the clean original bytes.
     let mut sv = StreamingPar2Verifier::default();
-    sv.register_set(set);
+    sv.register_set(fx.set());
     sv.try_bind_by_prefix(obf_name, &data[..16_384], None)
         .unwrap();
     sv.feed_contiguous_range(obf_name, 0, &data, total_len as u64);
 
-    // Tamper disk bytes past 16 KiB (slice 4) while keeping first 16 KiB intact so `hash_16k` matches!
     let mut tampered = data.clone();
     tampered[4 * slice_size as usize + 512] ^= 0xFF;
-    std::fs::write(&obf_path, &tampered).unwrap();
+    fx.write(obf_name, &tampered);
 
-    // Negative control 3: `full_md5_verify == true` MUST ignore streaming cache, read full file
-    // from disk, and catch the tampered slice!
-    let vrep = verify_par2_set_cancellable(set, dir.path(), Some(&sv), true, None).unwrap();
+    let vrep = verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv), true, None).unwrap();
     assert!(vrep.full_md5_verified);
     assert_eq!(vrep.missing_or_damaged_slices, 1);
     assert_eq!(vrep.files[0].damaged_slices, vec![4]);
     assert!(!vrep.files[0].verified_without_reread);
     assert!(vrep.disk_reread_bytes >= 16_384 + total_len as u64);
 
-    // Also verify explicit Phase 1 (`full_md5 = true`) + `verify_par2_set_phase2_with_streaming_cancellable`.
     let mut vrep_p2 =
-        verify_par2_set_phase1_cancellable(set, dir.path(), Some(&sv), true, None).unwrap();
+        verify_par2_set_phase1_cancellable(fx.set(), fx.dir(), Some(&sv), true, None).unwrap();
     verify_par2_set_phase2_with_streaming_cancellable(
-        set,
-        dir.path(),
+        fx.set(),
+        fx.dir(),
         &mut vrep_p2,
         Some(&sv),
         &HashSet::new(),
@@ -406,25 +342,14 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
 
     // Negative control 4: all-zero 16 KiB prefix (ISO-like image) refuses streaming alias cache.
     {
-        let dir = tempdir().unwrap();
         let mut iso = vec![0u8; 4 * slice_size as usize];
-        iso[16_384..].copy_from_slice(&gen_unique_par2_bytes(
+        iso[16_384..].copy_from_slice(&gen_par2_bytes(
             3 * slice_size as usize,
             0x082E_FA98_EC4E_6C89,
         ));
         iso[16_384..16_390].copy_from_slice(b"\x01CD001");
-        let canon = dir.path().join("disc.iso");
-        std::fs::write(&canon, &iso).unwrap();
-        let par2_paths = create_par2_set(
-            std::slice::from_ref(&canon),
-            dir.path(),
-            "zero_iso",
-            slice_size,
-            &[],
-        )
-        .unwrap();
-        let sets = load_par2_files(&par2_paths).unwrap();
-        let set = sets.values().next().unwrap();
+        let fx = Par2TestFixture::new(&[("disc.iso", &iso)], "zero_iso", slice_size, &[]);
+        let set = fx.set();
         let fid = set.recovery_file_ids[0];
         let desc = &set.files[&fid];
         let csums = &set.checksums[&fid];
@@ -432,8 +357,6 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
         let mut sv = StreamingPar2Verifier::default();
         sv.register_set(set);
         sv.feed_contiguous_range("disc.iso", 0, &iso, iso.len() as u64);
-        // Even for a canonically registered zero-prefix file with cached slices,
-        // `get_cached_slice_status_for_verified_alias` MUST return `None`.
         assert!(
             sv.get_cached_slice_status_for_verified_alias(
                 "disc.iso",
@@ -447,47 +370,28 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
             "all-zero 16 KiB prefix must always be refused by verified-alias cache lookup"
         );
 
-        let obf = dir.path().join("obf_iso.bin");
-        std::fs::rename(&canon, &obf).unwrap();
+        fx.rename("disc.iso", "obf_iso.bin");
         assert!(sv
             .try_bind_by_prefix("obf_iso.bin", &iso[..16_384], None)
             .is_none());
 
-        let vrep = verify_par2_set_cancellable(set, dir.path(), Some(&sv), false, None).unwrap();
+        let vrep = verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
         assert_eq!(vrep.missing_or_damaged_slices, 0);
         assert!(!vrep.files[0].verified_without_reread);
         assert_eq!(vrep.disk_reread_bytes, 16_384 + iso.len() as u64);
     }
 
-    // Negative control 5: same `file_id` across two PAR2 sets with different `slice_size` / checksums
-    // (plus snapshot-only empty `specs_by_id` guard).
+    // Negative control 5: same `file_id` across two PAR2 sets with different `slice_size` / checksums.
     {
         let root = tempdir().unwrap();
-        let dir1 = root.path().join("s1");
-        let dir2 = root.path().join("s2");
         let work = root.path().join("work");
-        std::fs::create_dir_all(&dir1).unwrap();
-        std::fs::create_dir_all(&dir2).unwrap();
         std::fs::create_dir_all(&work).unwrap();
 
-        let data = gen_unique_par2_bytes(4 * 16_384, 0x4528_21E6_38D0_1377);
-        let p1 = dir1.join("shared_target.bin");
-        let p2 = dir2.join("shared_target.bin");
-        std::fs::write(&p1, &data).unwrap();
-        std::fs::write(&p2, &data).unwrap();
-
-        let par1 = create_par2_set(&[p1], &dir1, "set16k", 16_384, &[]).unwrap();
-        let par2 = create_par2_set(&[p2], &dir2, "set32k", 32_768, &[]).unwrap();
-        let set1 = load_par2_files(&par1)
-            .unwrap()
-            .into_values()
-            .next()
-            .unwrap();
-        let set2 = load_par2_files(&par2)
-            .unwrap()
-            .into_values()
-            .next()
-            .unwrap();
+        let data = gen_par2_bytes(4 * 16_384, 0x4528_21E6_38D0_1377);
+        let fx1 = Par2TestFixture::new(&[("shared_target.bin", &data)], "set16k", 16_384, &[]);
+        let fx2 = Par2TestFixture::new(&[("shared_target.bin", &data)], "set32k", 32_768, &[]);
+        let set1 = fx1.set();
+        let set2 = fx2.set();
         let fid1 = set1.recovery_file_ids[0];
         let fid2 = set2.recovery_file_ids[0];
         assert_eq!(
@@ -498,7 +402,7 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
 
         let obf_name = "obf_shared.bin";
         let mut sv = StreamingPar2Verifier::default();
-        sv.register_set(&set1);
+        sv.register_set(set1);
         sv.try_bind_by_prefix(obf_name, &data[..16_384], None)
             .unwrap();
         sv.feed_contiguous_range(obf_name, 0, &data, data.len() as u64);
@@ -572,7 +476,7 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
         let mut tampered_s1 = data.clone();
         tampered_s1[40_000] ^= 0xFF;
         std::fs::write(work.join(obf_name), &tampered_s1).unwrap();
-        let vrep2 = verify_par2_set_cancellable(&set2, &work, Some(&sv), false, None).unwrap();
+        let vrep2 = verify_par2_set_cancellable(set2, &work, Some(&sv), false, None).unwrap();
         assert_eq!(vrep2.missing_or_damaged_slices, 1);
         assert_eq!(vrep2.files[0].damaged_slices, vec![1]);
         assert!(!vrep2.files[0].verified_without_reread);
@@ -580,42 +484,29 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
     }
 
     // Negative control 6: subdirectory obfuscated file `sub/obf.bin` vs flat `obf.bin`.
-    // Exact relative-path key is required; flat `obf.bin` cache must NOT match `sub/obf.bin`.
     {
-        let dir = tempdir().unwrap();
-        let data = gen_unique_par2_bytes(4 * slice_size as usize, 0xBE54_66CF_34E9_0C6D);
-        let canon = dir.path().join("release_video.mkv");
-        std::fs::write(&canon, &data).unwrap();
-        let par2_paths = create_par2_set(
-            std::slice::from_ref(&canon),
-            dir.path(),
+        let data = gen_par2_bytes(4 * slice_size as usize, 0xBE54_66CF_34E9_0C6D);
+        let fx = Par2TestFixture::new(
+            &[("release_video.mkv", &data)],
             "subdir_key",
             slice_size,
             &[],
-        )
-        .unwrap();
-        let sets = load_par2_files(&par2_paths).unwrap();
-        let set = sets.values().next().unwrap();
-        std::fs::remove_file(&canon).unwrap();
+        );
+        fx.remove("release_video.mkv");
 
-        // Populate `sv` under flat key `"obf.bin"` ONLY.
         let mut sv_flat = StreamingPar2Verifier::default();
-        sv_flat.register_set(set);
+        sv_flat.register_set(fx.set());
         sv_flat
             .try_bind_by_prefix("obf.bin", &data[..16_384], None)
             .unwrap();
         sv_flat.feed_contiguous_range("obf.bin", 0, &data, data.len() as u64);
 
-        // Place tampered file at `sub/obf.bin` (intact first 16 KiB, corrupt slice 2).
-        let sub_dir = dir.path().join("sub");
-        std::fs::create_dir_all(&sub_dir).unwrap();
-        let sub_obf = sub_dir.join("obf.bin");
         let mut tampered_sub = data.clone();
         tampered_sub[2 * slice_size as usize + 64] ^= 0xFF;
-        std::fs::write(&sub_obf, &tampered_sub).unwrap();
+        let sub_obf = fx.write("sub/obf.bin", &tampered_sub);
 
         let vrep_miss =
-            verify_par2_set_cancellable(set, dir.path(), Some(&sv_flat), false, None).unwrap();
+            verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv_flat), false, None).unwrap();
         assert_eq!(
             vrep_miss.missing_or_damaged_slices, 1,
             "flat obf.bin cache must NOT match sub/obf.bin"
@@ -624,17 +515,16 @@ fn test_phase2_streaming_cache_negative_zero_prefix_mismatched_set_and_subdir_ke
         assert!(!vrep_miss.files[0].verified_without_reread);
         assert!(vrep_miss.disk_reread_bytes >= 16_384 + data.len() as u64);
 
-        // When `sub/obf.bin` IS intact and bound under exact relative key `"sub/obf.bin"`, cache hits!
         std::fs::write(&sub_obf, &data).unwrap();
         let mut sv_exact = StreamingPar2Verifier::default();
-        sv_exact.register_set(set);
+        sv_exact.register_set(fx.set());
         sv_exact
             .try_bind_by_prefix("sub/obf.bin", &data[..16_384], None)
             .unwrap();
         sv_exact.feed_contiguous_range("sub/obf.bin", 0, &data, data.len() as u64);
 
         let vrep_hit =
-            verify_par2_set_cancellable(set, dir.path(), Some(&sv_exact), false, None).unwrap();
+            verify_par2_set_cancellable(fx.set(), fx.dir(), Some(&sv_exact), false, None).unwrap();
         assert_eq!(vrep_hit.missing_or_damaged_slices, 0);
         assert!(vrep_hit.files[0].verified_without_reread);
         assert_eq!(
@@ -712,41 +602,28 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
 
     // 1. Phase 1 (canonical filename): intact cache hit, mtime tamper rejection, inode-replace rejection.
     {
-        let dir = tempdir().unwrap();
-        let data = gen_unique_par2_bytes(total_len, 0x1111_2222_3333_4444);
-        let canon = dir.path().join("canon_guard.bin");
-        std::fs::write(&canon, &data).unwrap();
-
-        let par2_paths = create_par2_set(
-            std::slice::from_ref(&canon),
-            dir.path(),
+        let data = gen_par2_bytes(total_len, 0x1111_2222_3333_4444);
+        let fx = Par2TestFixture::new(
+            &[("canon_guard.bin", &data)],
             "sig_guard_p1",
             slice_size,
             &[],
-        )
-        .unwrap();
-        let set = load_par2_files(&par2_paths)
-            .unwrap()
-            .into_values()
-            .next()
-            .unwrap();
+        );
+        let canon = fx.path("canon_guard.bin");
+        let set = fx.set();
 
         let mut sv = StreamingPar2Verifier::default();
-        sv.register_set(&set);
+        sv.register_set(set);
         sv.feed_contiguous_range("canon_guard.bin", 0, &data, data.len() as u64);
-        // Unrecorded signature defaults to true for legacy callers.
         assert!(sv.disk_signature_matches("canon_guard.bin", &canon));
         sv.record_file_disk_signature("canon_guard.bin", &canon);
         assert!(sv.disk_signature_matches("canon_guard.bin", &canon));
 
-        // Intact canonical file: 0-reread streaming cache hit in Phase 1.
-        let vrep_ok =
-            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        let vrep_ok = verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
         assert_eq!(vrep_ok.missing_or_damaged_slices, 0);
         assert!(vrep_ok.files[0].verified_without_reread);
         assert_eq!(vrep_ok.disk_reread_bytes, 0);
 
-        // Tamper 1 byte in slice 2 (past first 16 KiB) IN-PLACE (same length, same inode, bumped mtime).
         let orig_meta = std::fs::metadata(&canon).unwrap();
         let orig_mtime = orig_meta.modified().unwrap();
         #[cfg(unix)]
@@ -772,13 +649,12 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
         assert!(!sv.disk_signature_matches("canon_guard.bin", &canon));
 
         let vrep_mtime =
-            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+            verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
         assert_eq!(vrep_mtime.missing_or_damaged_slices, 1);
         assert_eq!(vrep_mtime.files[0].damaged_slices, vec![2]);
         assert!(!vrep_mtime.files[0].verified_without_reread);
         assert_eq!(vrep_mtime.disk_reread_bytes, data.len() as u64);
 
-        // Replaced inode with IDENTICAL length AND IDENTICAL mtime, tampered byte in slice 3.
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -790,7 +666,7 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
 
             let mut tampered = data.clone();
             tampered[3 * slice_size as usize + 77] ^= 0xAA;
-            let sibling = dir.path().join("canon_guard.bin.replace_tmp");
+            let sibling = fx.path("canon_guard.bin.replace_tmp");
             {
                 let mut f = OpenOptions::new()
                     .create(true)
@@ -810,21 +686,20 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
             assert!(!sv.disk_signature_matches("canon_guard.bin", &canon));
 
             let vrep_ino =
-                verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+                verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
             assert_eq!(vrep_ino.missing_or_damaged_slices, 1);
             assert_eq!(vrep_ino.files[0].damaged_slices, vec![3]);
             assert!(!vrep_ino.files[0].verified_without_reread);
             assert_eq!(vrep_ino.disk_reread_bytes, data.len() as u64);
         }
 
-        // `invalidate_byte_range` and `clear_file_state` must clear recorded disk signatures.
         sv.invalidate_byte_range("canon_guard.bin", 0, 16);
         assert!(
             sv.disk_signature_matches("canon_guard.bin", &canon),
             "invalidate_byte_range must clear stale disk signature"
         );
         sv.record_file_disk_signature("canon_guard.bin", &canon);
-        let other_tmp = dir.path().join("other_missing.bin");
+        let other_tmp = fx.path("other_missing.bin");
         assert!(!sv.disk_signature_matches("canon_guard.bin", &other_tmp));
         sv.clear_file_state("canon_guard.bin");
         assert!(
@@ -835,44 +710,29 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
 
     // 2. Phase 2 (obfuscated alias file): intact cache hit, mtime tamper rejection, inode-replace rejection.
     {
-        let dir = tempdir().unwrap();
-        let data = gen_unique_par2_bytes(total_len, 0x5555_6666_7777_8888);
-        let canon = dir.path().join("release_payload.rar");
-        std::fs::write(&canon, &data).unwrap();
-
-        let par2_paths = create_par2_set(
-            std::slice::from_ref(&canon),
-            dir.path(),
+        let data = gen_par2_bytes(total_len, 0x5555_6666_7777_8888);
+        let fx = Par2TestFixture::new(
+            &[("release_payload.rar", &data)],
             "sig_guard_p2",
             slice_size,
             &[],
-        )
-        .unwrap();
-        let set = load_par2_files(&par2_paths)
-            .unwrap()
-            .into_values()
-            .next()
-            .unwrap();
-
+        );
+        let set = fx.set();
         let obf_name = "obf_payload_99.bin";
-        let obf = dir.path().join(obf_name);
-        std::fs::rename(&canon, &obf).unwrap();
+        let obf = fx.rename("release_payload.rar", obf_name);
 
         let mut sv = StreamingPar2Verifier::default();
-        sv.register_set(&set);
+        sv.register_set(set);
         sv.try_bind_by_prefix(obf_name, &data[..16_384], None)
             .unwrap();
         sv.feed_contiguous_range(obf_name, 0, &data, data.len() as u64);
         sv.record_file_disk_signature(obf_name, &obf);
 
-        // Intact obfuscated file: Phase 2 hits streaming cache with 0 body reread (only 16 KiB hash_16k).
-        let vrep_ok =
-            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+        let vrep_ok = verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
         assert_eq!(vrep_ok.missing_or_damaged_slices, 0);
         assert!(vrep_ok.files[0].verified_without_reread);
         assert_eq!(vrep_ok.disk_reread_bytes, 16_384);
 
-        // Tamper slice 2 (past first 16 KiB) IN-PLACE (same length, same inode, bumped mtime).
         let orig_meta = std::fs::metadata(&obf).unwrap();
         let orig_mtime = orig_meta.modified().unwrap();
         #[cfg(unix)]
@@ -897,13 +757,12 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
         }
 
         let vrep_mtime =
-            verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+            verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
         assert_eq!(vrep_mtime.missing_or_damaged_slices, 1);
         assert_eq!(vrep_mtime.files[0].damaged_slices, vec![2]);
         assert!(!vrep_mtime.files[0].verified_without_reread);
         assert!(vrep_mtime.disk_reread_bytes >= 16_384 + data.len() as u64);
 
-        // Replaced inode with IDENTICAL length AND IDENTICAL mtime, tampered byte in slice 3.
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -915,7 +774,7 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
 
             let mut tampered = data.clone();
             tampered[3 * slice_size as usize + 512] ^= 0x55;
-            let sibling = dir.path().join("obf_payload_99.bin.replace_tmp");
+            let sibling = fx.path("obf_payload_99.bin.replace_tmp");
             {
                 let mut f = OpenOptions::new()
                     .create(true)
@@ -934,14 +793,12 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
             assert_ne!(repl_meta.ino(), base_ino);
 
             let vrep_ino =
-                verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+                verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
             assert_eq!(vrep_ino.missing_or_damaged_slices, 1);
             assert_eq!(vrep_ino.files[0].damaged_slices, vec![3]);
             assert!(!vrep_ino.files[0].verified_without_reread);
             assert!(vrep_ino.disk_reread_bytes >= 16_384 + data.len() as u64);
 
-            // Same inode, identical length, and RESTORED identical mtime (`touch -r` / `rsync -t`
-            // pattern): Unix `ctime` still advances on write + utimensat and invalidates the cache.
             std::fs::write(&obf, &data).unwrap();
             sv.record_file_disk_signature(obf_name, &obf);
             let ctime_base_meta = std::fs::metadata(&obf).unwrap();
@@ -962,7 +819,7 @@ fn test_disk_signature_freshness_guard_phase1_and_phase2() {
             assert_eq!(ctime_after_meta.modified().unwrap(), ctime_base_mtime);
             if (ctime_after_meta.ctime(), ctime_after_meta.ctime_nsec()) != ctime_base_pair {
                 let vrep_ctime =
-                    verify_par2_set_cancellable(&set, dir.path(), Some(&sv), false, None).unwrap();
+                    verify_par2_set_cancellable(set, fx.dir(), Some(&sv), false, None).unwrap();
                 assert_eq!(vrep_ctime.missing_or_damaged_slices, 1);
                 assert_eq!(vrep_ctime.files[0].damaged_slices, vec![2]);
                 assert!(!vrep_ctime.files[0].verified_without_reread);

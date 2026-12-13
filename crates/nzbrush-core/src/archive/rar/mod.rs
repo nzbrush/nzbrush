@@ -43,4 +43,9 @@ pub use headers::{
     MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice, RarChunkHeaderRef,
     RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume, RAR4_SIGNATURE, RAR5_SIGNATURE,
 };
+#[cfg(test)]
+pub(in crate::archive) use headers_write::{
+    create_rar4_hp_volumes, create_rar5_hp_volumes, encode_rar4_raw_volume, encode_rar5_raw_volume,
+    Rar4Endarc, Rar4RawEntry, Rar5RawEntry,
+};
 pub use headers_write::{create_rar4_volumes_real, create_rar5_volumes};

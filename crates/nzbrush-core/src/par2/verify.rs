@@ -2,8 +2,8 @@ use super::packets::{load_recovery_slices_and_metadata_from_files, Par2Set};
 use super::streaming::{safe_par2_target_path, StreamingPar2Verifier};
 use super::verify_phase1::{verify_par2_set_phase1_inner, Phase1DamagedCache};
 pub use super::verify_phase1::{Par2FileVerifyStatus, Par2SliceLocation, Par2VerifyReport};
-use super::verify_phase2::verify_par2_set_phase2_inner;
 pub use super::verify_phase2::verify_file_md5_streaming;
+use super::verify_phase2::verify_par2_set_phase2_inner;
 #[cfg(test)]
 pub(super) use super::verify_phase2::{
     scan_file_range_sliding_window, FullSliceCrcMap, SlidingScanContext,
@@ -168,10 +168,9 @@ pub fn refresh_recovery_slices(
             let has_unsafe = refreshed.files.iter().any(|f| f.unsafe_path);
             refreshed.needs_repair = refreshed.missing_or_damaged_slices > 0
                 || has_unsafe
-                || refreshed
-                    .files
-                    .iter()
-                    .any(|f| !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path)));
+                || refreshed.files.iter().any(|f| {
+                    !f.ignored && (f.needs_reconstruction || (!f.present && !f.unsafe_path))
+                });
         }
         *report = refreshed;
     }

@@ -1,7 +1,36 @@
 use super::*;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
-use std::io::Read;
+use std::io::{Read, Write};
+
+fn nzb_xml_fixture(head_inner: &str, subject: &str, seg_bytes: u64, msg_id: &str) -> String {
+    let head = if head_inner.is_empty() {
+        String::new()
+    } else {
+        format!("  <head>\n{head_inner}\n  </head>\n")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+         {head}  <file poster=\"p\" date=\"1700000000\" subject='{subject}'>\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments><segment bytes=\"{seg_bytes}\" number=\"1\">{msg_id}</segment></segments>\n\
+           </file>\n\
+         </nzb>"
+    )
+}
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
+
+fn bzip2_bytes(raw: &[u8], level: bzip2::Compression) -> Vec<u8> {
+    let mut enc = bzip2::write::BzEncoder::new(Vec::new(), level);
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
 
 #[test]
 fn test_bad_utf8_rejected_in_both_strict_and_tolerant_modes() {
@@ -111,18 +140,10 @@ impl<R: Read> Read for CountingReader<R> {
 
 #[test]
 fn test_zero_byte_bzip2_bomb_rejected_immediately() {
-    use bzip2::write::BzEncoder;
-    use bzip2::Compression;
-    use std::io::Write;
     use std::time::Instant;
 
     // Build a 10 MiB all-zero bzip2 bomb
-    let mut enc = BzEncoder::new(Vec::new(), Compression::best());
-    let zeros = vec![0u8; 64 * 1024];
-    for _ in 0..(10 * 1024 * 1024 / zeros.len()) {
-        enc.write_all(&zeros).unwrap();
-    }
-    let bomb = enc.finish().unwrap();
+    let bomb = bzip2_bytes(&vec![0u8; 10 * 1024 * 1024], bzip2::Compression::best());
     assert!(bomb.len() < 4096, "bomb should compress tightly");
 
     // Verify CountingReader stops before reading 64 KiB
@@ -158,15 +179,9 @@ fn test_zero_byte_bzip2_bomb_rejected_immediately() {
 fn test_non_xml_and_oversized_xml_bombs_rejected() {
     use flate2::write::GzEncoder;
     use flate2::Compression;
-    use std::io::Write;
 
     // 1) Non-XML repeating spaces exceeding 64 KiB rejected early
-    let mut space_enc = GzEncoder::new(Vec::new(), Compression::fast());
-    let spaces = vec![b' '; 32 * 1024];
-    for _ in 0..8 {
-        space_enc.write_all(&spaces).unwrap();
-    }
-    let space_gz = space_enc.finish().unwrap();
+    let space_gz = gzip_bytes(&vec![b' '; 256 * 1024]);
     let mut counting = CountingReader {
         inner: GzDecoder::new(space_gz.as_slice()),
         bytes_read: 0,
@@ -179,16 +194,13 @@ fn test_non_xml_and_oversized_xml_bombs_rejected() {
     assert!(counting.bytes_read <= 64 * 1024);
 
     // 2) Valid-looking repeating XML exceeding custom cap rejected cleanly
-    let mut xml_enc = GzEncoder::new(Vec::new(), Compression::fast());
-    xml_enc
-        .write_all(b"<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"1\" subject=\"a.bin\"><segments>")
-        .unwrap();
-    let seg_chunk = "<segment bytes=\"100\" number=\"1\">seg@test</segment>\n".repeat(1024);
-    for _ in 0..10 {
-        xml_enc.write_all(seg_chunk.as_bytes()).unwrap();
-    }
-    xml_enc.write_all(b"</segments></file></nzb>").unwrap();
-    let xml_gz = xml_enc.finish().unwrap();
+    let repeated_segs = "<segment bytes=\"100\" number=\"1\">seg@test</segment>\n".repeat(10_240);
+    let xml_gz = gzip_bytes(
+        format!(
+            "<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"1\" subject=\"a.bin\"><segments>{repeated_segs}</segments></file></nzb>"
+        )
+        .as_bytes(),
+    );
 
     let cap = 256 * 1024;
     let err = read_bounded_nzb_stream(GzDecoder::new(xml_gz.as_slice()), cap).unwrap_err();
@@ -233,10 +245,6 @@ fn test_non_xml_and_oversized_xml_bombs_rejected() {
 
 #[test]
 fn test_legitimate_10mib_nzb_uncompressed_gzip_and_bzip2() {
-    use bzip2::write::BzEncoder;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
     let mut xml = String::with_capacity(11 * 1024 * 1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n");
     xml.push_str("<file poster=\"p\" date=\"1700000000\" subject='\"big.bin\" yEnc (1/140000)'>\n");
@@ -261,17 +269,13 @@ fn test_legitimate_10mib_nzb_uncompressed_gzip_and_bzip2() {
     assert_eq!(rep_raw.document.files[0].segments.len(), expected_segs);
 
     // Gzipped
-    let mut gz_enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz_enc.write_all(raw).unwrap();
-    let gz_bytes = gz_enc.finish().unwrap();
+    let gz_bytes = gzip_bytes(raw);
     let gz_entries = extract_nzbs_from_container("big.nzb.gz", &gz_bytes).unwrap();
     assert_eq!(gz_entries.len(), 1);
     assert_eq!(gz_entries[0].bytes.len(), raw.len());
 
     // Bzip2
-    let mut bz_enc = BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-    bz_enc.write_all(raw).unwrap();
-    let bz_bytes = bz_enc.finish().unwrap();
+    let bz_bytes = bzip2_bytes(raw, bzip2::Compression::fast());
     let bz_entries = extract_nzbs_from_container("big.nzb.bz2", &bz_bytes).unwrap();
     assert_eq!(bz_entries.len(), 1);
     assert_eq!(bz_entries[0].bytes.len(), raw.len());
@@ -488,18 +492,13 @@ fn test_orphan_release_name_and_title_conflict_helpers() {
     assert_eq!(extract_consistent_subject_release_name(&traversal), None);
 
     // Conflicting <meta type="title"> tags set title_conflict=true
-    let conflict_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <head>
-<meta type="title">Release.One</meta>
-<meta type="title">Release.Two</meta>
-  </head>
-  <file poster="p" date="1700000000" subject="&quot;a.bin&quot; yEnc (1/1)">
-<groups><group>alt.binaries.test</group></groups>
-<segments><segment bytes="10" number="1">m1@test</segment></segments>
-  </file>
-</nzb>"#;
-    let parsed = parse_nzb(conflict_xml, true).unwrap();
+    let conflict_xml = nzb_xml_fixture(
+        "<meta type=\"title\">Release.One</meta>\n<meta type=\"title\">Release.Two</meta>",
+        "\"a.bin\" yEnc (1/1)",
+        10,
+        "m1@test",
+    );
+    let parsed = parse_nzb(conflict_xml.as_bytes(), true).unwrap();
     assert!(parsed.document.meta.title_conflict);
 }
 
@@ -548,19 +547,15 @@ fn test_sanitize_filename_preserves_valid_255_and_disambiguates_overlong() {
 
 #[test]
 fn test_multiple_meta_categories_preserve_order_and_roundtrip() {
-    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <head>
-<meta type="category">Unmapped &gt; Misc</meta>
-<meta type="category">   </meta>
-<meta type="category">MOVIE &gt; HD</meta>
-  </head>
-  <file poster="a@b.com" date="1700000000" subject='test "a.bin" yEnc (1/1)'>
-<groups><group>alt.binaries.test</group></groups>
-<segments><segment bytes="100" number="1">m1@test</segment></segments>
-  </file>
-</nzb>"#;
-    let parsed = parse_nzb(xml, false).unwrap();
+    let xml = nzb_xml_fixture(
+        "<meta type=\"category\">Unmapped &gt; Misc</meta>\n\
+         <meta type=\"category\">   </meta>\n\
+         <meta type=\"category\">MOVIE &gt; HD</meta>",
+        "test \"a.bin\" yEnc (1/1)",
+        100,
+        "m1@test",
+    );
+    let parsed = parse_nzb(xml.as_bytes(), false).unwrap();
     assert_eq!(
         parsed.document.meta.category.as_deref(),
         Some("Unmapped > Misc")
@@ -637,13 +632,8 @@ fn test_looks_like_plain_nzb_xml_detection() {
 
 #[test]
 fn test_plain_nzb_xml_with_compressed_extension_not_double_decompressed() {
-    let base_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
-  <file poster="p" date="1700000000" subject='"sample.bin" yEnc (1/1)'>
-    <groups><group>alt.binaries.test</group></groups>
-    <segments><segment bytes="1234" number="1">seg1@test</segment></segments>
-  </file>
-</nzb>"#;
+    let base_xml_str = nzb_xml_fixture("", "\"sample.bin\" yEnc (1/1)", 1234, "seg1@test");
+    let base_xml = base_xml_str.as_bytes();
 
     let mut bom_ws_xml = Vec::from(b"\xEF\xBB\xBF\r\n  ".as_slice());
     bom_ws_xml.extend_from_slice(base_xml);
@@ -702,19 +692,9 @@ fn test_plain_nzb_xml_with_compressed_extension_not_double_decompressed() {
 
 #[test]
 fn test_real_gzip_and_corrupt_gzip_containers() {
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    use std::io::Write;
-
-    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb><file poster="p" date="1700000000" subject='"ok.bin" yEnc (1/1)'>
-  <groups><group>alt.binaries.test</group></groups>
-  <segments><segment bytes="512" number="1">ok1@test</segment></segments>
-</file></nzb>"#;
-
-    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(xml).unwrap();
-    let gz_bytes = enc.finish().unwrap();
+    let xml_str = nzb_xml_fixture("", "\"ok.bin\" yEnc (1/1)", 512, "ok1@test");
+    let xml = xml_str.as_bytes();
+    let gz_bytes = gzip_bytes(xml);
 
     for (filename, expected_name) in [
         ("release.nzb.gz", "release.nzb"),
@@ -762,7 +742,6 @@ fn test_real_gzip_and_corrupt_gzip_containers() {
 
 #[test]
 fn zip_nzb_skips_appledouble_without_hiding_real_dot_prefixed_entries() {
-    use std::io::Write;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, data) in [
         ("__MACOSX/._one.nzb", b"\0\x05\x16\x07\0\x02\0\0".as_slice()),
@@ -804,7 +783,11 @@ fn test_unescaped_ampersand_and_html_entities_in_file_and_meta_attributes() {
         assert!(f.subject.contains("&unknown;"));
         assert_eq!(f.poster, "Bob & Alice <bob&alice@example.com>");
         assert_eq!(
-            rep.document.meta.extra.get("title & info").map(String::as_str),
+            rep.document
+                .meta
+                .extra
+                .get("title & info")
+                .map(String::as_str),
             Some("Simon & Garfunkel   & Friends")
         );
         assert_eq!(
@@ -856,7 +839,8 @@ fn test_extract_and_strip_braced_password_with_interior_brace() {
 fn test_7z_and_rar_containers_skip_appledouble_and_enforce_rar_bounds() {
     use tempfile::tempdir;
 
-    let valid_nzb = br#"<?xml version="1.0"?><nzb><file poster="p" date="1" subject='"ok.rar" yEnc (1/1)'><groups><group>alt.test</group></groups><segments><segment bytes="100" number="1">m1@test</segment></segments></file></nzb>"#;
+    let valid_nzb_str = nzb_xml_fixture("", "\"ok.rar\" yEnc (1/1)", 100, "m1@test");
+    let valid_nzb = valid_nzb_str.as_bytes();
     let appledouble = b"\0\x05\x16\x07\0\x02\0\0macos resource fork";
 
     // 1. 7z container skips AppleDouble `._*.nzb` while keeping real dot-prefixed `.nzb`.
@@ -976,10 +960,6 @@ fn test_7z_and_rar_containers_skip_appledouble_and_enforce_rar_bounds() {
 
 #[test]
 fn test_strip_container_suffix_trims_leading_and_trailing_whitespace_on_fallbacks() {
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    use std::io::Write;
-
     assert_eq!(
         container::strip_container_suffix("  {{movies}}Release{{pw}}.nzb  ", &[".gz", ".gzip"]),
         "{{movies}}Release{{pw}}.nzb"
@@ -989,15 +969,9 @@ fn test_strip_container_suffix_trims_leading_and_trailing_whitespace_on_fallback
         "Release.nzb"
     );
 
-    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<nzb><file poster="p" date="1700000000" subject='"ok.bin" yEnc (1/1)'>
-  <groups><group>alt.binaries.test</group></groups>
-  <segments><segment bytes="512" number="1">ok1@test</segment></segments>
-</file></nzb>"#;
-
-    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(xml).unwrap();
-    let gz_bytes = enc.finish().unwrap();
+    let xml_str = nzb_xml_fixture("", "\"ok.bin\" yEnc (1/1)", 512, "ok1@test");
+    let xml = xml_str.as_bytes();
+    let gz_bytes = gzip_bytes(xml);
 
     for (raw_name, expected) in [
         (
@@ -1092,7 +1066,8 @@ fn test_corrupt_deflate_zip_entry_returns_archive_error_not_io_error() {
         "expected NzbError::Archive (not NzbError::Io), got {err:?}"
     );
 
-    let owned_err = extract_nzbs_from_container_owned("corrupt_deflate.zip", zip_bytes).unwrap_err();
+    let owned_err =
+        extract_nzbs_from_container_owned("corrupt_deflate.zip", zip_bytes).unwrap_err();
     assert!(
         matches!(owned_err, NzbError::Archive(_)),
         "expected NzbError::Archive from owned variant, got {owned_err:?}"

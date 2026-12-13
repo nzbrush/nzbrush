@@ -364,8 +364,8 @@ pub fn parse_rar5_volume_with_password(
                         })?;
                     let mut ex = extra_start;
                     while ex < head_end {
-                        let rec_size = usize::try_from(read_vint(hdr_slice, &mut ex)?)
-                            .map_err(|_| {
+                        let rec_size =
+                            usize::try_from(read_vint(hdr_slice, &mut ex)?).map_err(|_| {
                                 NzbError::Archive("RAR5 extra record size overflow".into())
                             })?;
                         if rec_size == 0 {
@@ -513,11 +513,7 @@ const RAR4_LHD_UNICODE: u16 = 0x0200;
 pub(super) const RAR4_LHD_SALT: u16 = 0x0400;
 pub(super) const RAR4_LHD_LONG_BLOCK: u16 = 0x8000;
 
-pub(crate) fn is_plausible_rar4_file_chunk_fields(
-    unp_ver: u8,
-    method: u8,
-    filename: &str,
-) -> bool {
+pub(crate) fn is_plausible_rar4_file_chunk_fields(unp_ver: u8, method: u8, filename: &str) -> bool {
     (15..=50).contains(&unp_ver)
         && (0x30..=0x35).contains(&method)
         && !filename.is_empty()
@@ -603,13 +599,15 @@ fn is_plausible_decrypted_rar4_header(
             return false;
         }
         let lo = u32::from_le_bytes(candidate[7..11].try_into().unwrap()) as u64;
-        let add_size =
-            if head_type == RAR4_HEAD_SUB && (head_flags & RAR4_LHD_LARGE) != 0 && head_size >= 36 {
-                let hi = u32::from_le_bytes(candidate[32..36].try_into().unwrap()) as u64;
-                (hi << 32) | lo
-            } else {
-                lo
-            };
+        let add_size = if head_type == RAR4_HEAD_SUB
+            && (head_flags & RAR4_LHD_LARGE) != 0
+            && head_size >= 36
+        {
+            let hi = u32::from_le_bytes(candidate[32..36].try_into().unwrap()) as u64;
+            (hi << 32) | lo
+        } else {
+            lo
+        };
         return data_start_abs
             .checked_add(add_size)
             .is_some_and(|end| end <= file_len);
@@ -1378,8 +1376,8 @@ fn parse_rar5_headers_from_file(
                         })?;
                     let mut ex = extra_start;
                     while ex < head_end {
-                        let rec_size = usize::try_from(read_vint(hdr_slice, &mut ex)?)
-                            .map_err(|_| {
+                        let rec_size =
+                            usize::try_from(read_vint(hdr_slice, &mut ex)?).map_err(|_| {
                                 NzbError::Archive("RAR5 extra record size overflow".into())
                             })?;
                         if rec_size == 0 {

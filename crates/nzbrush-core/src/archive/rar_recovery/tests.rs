@@ -1,5 +1,7 @@
-use super::super::rar::{create_rar4_volumes_real, create_rar5_volumes, parse_any_rar_volume};
-use super::super::rar::{RAR4_SIGNATURE, RAR5_SIGNATURE};
+use super::super::rar::{
+    create_rar4_volumes_real, create_rar5_volumes, encode_rar4_raw_volume, encode_rar5_raw_volume,
+    parse_any_rar_volume, Rar4Endarc, Rar4RawEntry, RAR5_SIGNATURE,
+};
 use super::galois::*;
 use super::records::*;
 use super::rev::*;
@@ -82,91 +84,45 @@ fn gf65536_mul_acc_matches_log_exp_product_at_every_simd_level() {
 }
 
 fn make_synthetic_rar4(payload_len: usize, seed: u8) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(payload_len + 96);
-    buf.extend_from_slice(RAR4_SIGNATURE);
-    // Valid RAR4 MAIN_HEAD (0x73, 13 bytes)
-    let mut main = [0u8; 13];
-    main[2] = RAR4_HEAD_MAIN;
-    main[5..7].copy_from_slice(&13u16.to_le_bytes());
-    let mcrc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
-    main[0..2].copy_from_slice(&mcrc.to_le_bytes());
-    buf.extend_from_slice(&main);
-
-    // Deterministic stored file payload wrapped in a valid RAR4 HEAD_FILE (0x74)
-    let mut payload = Vec::with_capacity(payload_len);
-    for i in 0..payload_len {
-        payload.push(seed.wrapping_add((i.wrapping_mul(37) ^ (i >> 5)) as u8));
-    }
-    let name = b"data.bin";
-    let fhead_size = (32 + name.len()) as u16;
-    let mut fhdr = Vec::with_capacity(fhead_size as usize);
-    fhdr.extend_from_slice(&[0u8, 0u8]);
-    fhdr.push(RAR4_HEAD_FILE);
-    fhdr.extend_from_slice(&RAR4_LHD_LONG_BLOCK.to_le_bytes());
-    fhdr.extend_from_slice(&fhead_size.to_le_bytes());
-    fhdr.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    fhdr.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    fhdr.push(3); // Unix
-    fhdr.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-    fhdr.extend_from_slice(&0u32.to_le_bytes());
-    fhdr.push(29); // UnpVer
-    fhdr.push(0x30); // Store
-    fhdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
-    fhdr.extend_from_slice(name);
-    let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
-    fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
-    buf.extend_from_slice(&fhdr);
-    buf.extend_from_slice(&payload);
-
-    // Valid RAR4 HEAD_ENDARC (0x7B, 18 bytes) with EARC_DATACRC | EARC_REVSPACE
-    let arc_data_crc = crc32fast::hash(&buf);
-    let eflags: u16 = RAR4_EARC_DATACRC | 0x0004;
-    let mut ehdr = Vec::with_capacity(18);
-    ehdr.extend_from_slice(&[0u8, 0u8]);
-    ehdr.push(RAR4_HEAD_ENDARC);
-    ehdr.extend_from_slice(&eflags.to_le_bytes());
-    ehdr.extend_from_slice(&18u16.to_le_bytes());
-    ehdr.extend_from_slice(&arc_data_crc.to_le_bytes());
-    ehdr.extend_from_slice(&[0u8; 7]);
-    let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
-    ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-    buf.extend_from_slice(&ehdr);
-    buf
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| seed.wrapping_add((i.wrapping_mul(37) ^ (i >> 5)) as u8))
+        .collect();
+    encode_rar4_raw_volume(
+        0,
+        &[Rar4RawEntry::stored(
+            "data.bin",
+            &payload,
+            payload.len() as u32,
+            crc32fast::hash(&payload),
+            false,
+            false,
+        )],
+        Rar4Endarc::DataCrc {
+            has_next: false,
+            vol_number: None,
+        },
+        None,
+        None,
+    )
 }
 
 fn make_synthetic_rar5(payload_len: usize, seed: u8) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(payload_len + 64);
-    buf.extend_from_slice(RAR5_SIGNATURE);
-    let mut mbody = Vec::new();
-    write_vint(RAR5_HEAD_MAIN, &mut mbody);
-    write_vint(0, &mut mbody);
-    write_vint(0, &mut mbody);
-    buf.extend_from_slice(&wrap_rar5_block(&mbody));
-    let mut payload = Vec::with_capacity(payload_len);
-    for i in 0..payload_len {
-        payload.push(seed.wrapping_add((i.wrapping_mul(53) ^ (i >> 3)) as u8));
-    }
-    let mut fbody = Vec::new();
-    write_vint(2, &mut fbody); // HEAD_FILE
-    write_vint(RAR5_HFL_DATA, &mut fbody);
-    write_vint(payload.len() as u64, &mut fbody);
-    write_vint(RAR5_FHFL_CRC32, &mut fbody);
-    write_vint(payload.len() as u64, &mut fbody);
-    write_vint(0o644, &mut fbody);
-    fbody.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-    write_vint(0, &mut fbody);
-    write_vint(1, &mut fbody);
-    write_vint(8, &mut fbody);
-    fbody.extend_from_slice(b"data.bin");
-    buf.extend_from_slice(&wrap_rar5_block(&fbody));
-    buf.extend_from_slice(&payload);
-    let mut ebody = Vec::new();
-    write_vint(RAR5_HEAD_ENDARC, &mut ebody);
-    write_vint(0, &mut ebody);
-    write_vint(0, &mut ebody);
-    buf.extend_from_slice(&wrap_rar5_block(&ebody));
-    buf
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| seed.wrapping_add((i.wrapping_mul(53) ^ (i >> 3)) as u8))
+        .collect();
+    encode_rar5_raw_volume(
+        0,
+        None,
+        Some(false),
+        &[(
+            "data.bin",
+            &payload,
+            payload.len() as u64,
+            crc32fast::hash(&payload),
+            false,
+            false,
+        )],
+    )
 }
 
 #[test]
@@ -864,33 +820,22 @@ fn test_crc64_ecma_vectors() {
 /// Builds a synthetic RAR5 protected prefix (without `HEAD_ENDARC`) suitable for attaching an
 /// official `{RB}` recovery record.
 fn make_synthetic_rar5_prefix(payload_len: usize, seed: u8) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(payload_len + 64);
-    buf.extend_from_slice(RAR5_SIGNATURE);
-    let mut mbody = Vec::new();
-    write_vint(RAR5_HEAD_MAIN, &mut mbody);
-    write_vint(0, &mut mbody);
-    write_vint(RAR5_MHFL_PROTECT, &mut mbody);
-    buf.extend_from_slice(&wrap_rar5_block(&mbody));
-
-    let mut payload = Vec::with_capacity(payload_len);
-    for i in 0..payload_len {
-        payload.push(seed.wrapping_add((i.wrapping_mul(53) ^ (i >> 3)) as u8));
-    }
-    let mut fbody = Vec::new();
-    write_vint(2, &mut fbody); // HEAD_FILE
-    write_vint(RAR5_HFL_DATA, &mut fbody);
-    write_vint(payload.len() as u64, &mut fbody);
-    write_vint(RAR5_FHFL_CRC32, &mut fbody);
-    write_vint(payload.len() as u64, &mut fbody);
-    write_vint(0o644, &mut fbody);
-    fbody.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-    write_vint(0, &mut fbody);
-    write_vint(1, &mut fbody);
-    write_vint(8, &mut fbody);
-    fbody.extend_from_slice(b"data.bin");
-    buf.extend_from_slice(&wrap_rar5_block(&fbody));
-    buf.extend_from_slice(&payload);
-    buf
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| seed.wrapping_add((i.wrapping_mul(53) ^ (i >> 3)) as u8))
+        .collect();
+    encode_rar5_raw_volume(
+        RAR5_MHFL_PROTECT,
+        None,
+        None,
+        &[(
+            "data.bin",
+            &payload,
+            payload.len() as u64,
+            crc32fast::hash(&payload),
+            false,
+            false,
+        )],
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1696,12 +1641,12 @@ fn test_rev_reconstructs_rev_only_set_alongside_other_rar_set_and_dedup_rar_name
     let payload_b: Vec<u8> = (0..4096).map(|i| ((i * 71 + 11) & 0xFF) as u8).collect();
 
     let set_a_names = vec!["setA.part1.rar".to_string(), "setA.part2.rar".to_string()];
-    let set_a = create_rar5_volumes(&[("a.bin", &payload_a)], &dir1, &set_a_names, false, None)
-        .unwrap();
+    let set_a =
+        create_rar5_volumes(&[("a.bin", &payload_a)], &dir1, &set_a_names, false, None).unwrap();
 
     let set_b_names = vec!["setB.part1.rar".to_string(), "setB.part2.rar".to_string()];
-    let set_b = create_rar5_volumes(&[("b.bin", &payload_b)], &dir1, &set_b_names, false, None)
-        .unwrap();
+    let set_b =
+        create_rar5_volumes(&[("b.bin", &payload_b)], &dir1, &set_b_names, false, None).unwrap();
     let orig_b0 = fs::read(&set_b[0]).unwrap();
     let orig_b1 = fs::read(&set_b[1]).unwrap();
     let revs_b = create_rar5_rev_volumes(&set_b, 2).unwrap();
@@ -1729,9 +1674,14 @@ fn test_rev_reconstructs_rev_only_set_alongside_other_rar_set_and_dedup_rar_name
         "movie.part2.rar".to_string(),
         "movie.part3.rar".to_string(),
     ];
-    let movie_vols =
-        create_rar5_volumes(&[("movie.bin", &payload_b)], &dir2, &movie_names, false, None)
-            .unwrap();
+    let movie_vols = create_rar5_volumes(
+        &[("movie.bin", &payload_b)],
+        &dir2,
+        &movie_names,
+        false,
+        None,
+    )
+    .unwrap();
     let orig_m3 = fs::read(&movie_vols[2]).unwrap();
     let _movie_revs = create_rar5_rev_volumes(&movie_vols, 1).unwrap();
 

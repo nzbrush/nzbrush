@@ -1,3 +1,7 @@
+use super::test_helpers::{
+    empty_nzb, nzb_doc, nzb_file, nzb_file_segs, seed_legacy_sqlite,
+    LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL,
+};
 use super::*;
 use tempfile::tempdir;
 
@@ -17,54 +21,17 @@ fn test_clean_restart_state_roundtrip_is_one_shot() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let job = JobRecord {
-        nzo_id: "nzo_clean_restart".into(),
         name: "CleanRestartJob".into(),
-        source: JobSource {
-            kind: "file".into(),
-            origin: "test.nzb".into(),
-            original_filename: Some("test.nzb".into()),
-        },
+        source: JobSource::test_new("file", "test.nzb", Some("test.nzb")),
         category: "Default".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
         script: "None".into(),
-        password: None,
-        status: JobStatus::Queued,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: dir.path().join("work"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
         bytes_total: 1024,
         bytes_downloaded: 512,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("nzo_clean_restart", dir.path().join("work"))
     };
-    let empty_nzb = crate::nzb::NzbDocument {
-        files: Vec::new(),
-        meta: Default::default(),
-        content_hash: String::new(),
-    };
-    store.insert_job(&job, &empty_nzb).unwrap();
+    store.insert_job(&job, &empty_nzb()).unwrap();
 
     let rec = CleanRestartFileRecord {
-        file_index: 1,
-        filename: "A.bin".into(),
-        completed: false,
-        file_len: 512,
-        mtime_sec: Some(1_700_000_123),
         mtime_nsec: Some(456_789),
         ctime_sec: Some(1_700_000_124),
         ctime_nsec: Some(111_222),
@@ -73,7 +40,7 @@ fn test_clean_restart_state_roundtrip_is_one_shot() {
         verified_segment_count: 2,
         total_size: Some(1024),
         declared_crc32: Some(0x1234_5678),
-        ranges: vec![(0, 512)],
+        ..CleanRestartFileRecord::test_new(1, "A.bin", 512)
     };
     store
         .save_clean_restart_state(&job.nzo_id, std::slice::from_ref(&rec), Some("{\"ok\":1}"))
@@ -98,46 +65,20 @@ fn test_clean_restart_state_roundtrip_is_one_shot() {
 fn queue_repair_resumes_postproc_and_flags_unknown_script_results() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
-    let empty_nzb = crate::nzb::NzbDocument {
-        files: Vec::new(),
-        meta: Default::default(),
-        content_hash: String::new(),
-    };
-    let make = |id: &str, status: JobStatus, paused: bool, published: bool| JobRecord {
-        nzo_id: id.into(),
-        name: id.into(),
-        source: JobSource {
-            kind: "file".into(),
-            origin: format!("{id}.nzb"),
-            original_filename: Some(format!("{id}.nzb")),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
-        script: "post.sh".into(),
-        password: None,
-        status,
-        paused,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: dir.path().join("downloads").join(id),
-        final_dir: published.then(|| dir.path().join("complete").join(id)),
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
-        bytes_total: 1024,
-        bytes_downloaded: 1024,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published,
-        stage_log: Vec::new(),
+    let empty_nzb = empty_nzb();
+    let make = |id: &str, status: JobStatus, paused: bool, published: bool| {
+        let nzb = format!("{id}.nzb");
+        JobRecord {
+            source: JobSource::test_new("file", &nzb, Some(&nzb)),
+            script: "post.sh".into(),
+            status,
+            paused,
+            final_dir: published.then(|| dir.path().join("complete").join(id)),
+            bytes_total: 1024,
+            bytes_downloaded: 1024,
+            published,
+            ..JobRecord::test_new(id, dir.path().join("downloads").join(id))
+        }
     };
     let jobs = [
         make("repairing", JobStatus::Repairing, false, false),
@@ -218,40 +159,15 @@ fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
         .unwrap()
         .document;
     let job = JobRecord {
-        nzo_id: "old_attempt".into(),
         name: "RetryJob".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: String::new(),
-            original_filename: Some("a.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
-        script: String::new(),
-        password: None,
+        source: JobSource::test_new("upload", "", Some("a.nzb")),
         status: JobStatus::Failed,
-        paused: false,
         fail_message: "Download failed".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: dir.path().join("work"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
         completed_at: Some(1_700_000_100),
         bytes_total: 200,
         bytes_downloaded: 100,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
         published: true,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("old_attempt", dir.path().join("work"))
     };
     store.insert_job(&job, &doc).unwrap();
     store
@@ -270,27 +186,11 @@ fn rekey_failed_job_for_retry_moves_rows_and_clears_published() {
         })
         .unwrap();
     let hist = HistoryRecord {
-        nzo_id: "old_attempt".into(),
-        name: "RetryJob".into(),
         nzb_name: "a.nzb".into(),
-        category: "*".into(),
-        pp: "D".into(),
-        script: String::new(),
-        status: "Failed".into(),
         fail_message: "Download failed".into(),
         bytes: 100,
-        storage: String::new(),
-        path: String::new(),
-        completed: 1_700_000_100,
         download_time: 1,
-        postproc_time: 0,
-        archived: false,
-        stage_log: vec![],
-        retry_count: 0,
-        password: None,
-        failure_url: None,
-        content_hash: String::new(),
-        perf_telemetry: None,
+        ..HistoryRecord::test_new("old_attempt", "RetryJob", "Failed")
     };
     store.upsert_history(&hist).unwrap();
     assert!(!store.history_retry_available("old_attempt").unwrap());
@@ -352,40 +252,10 @@ fn failed_fetch_placeholder_keeps_retry_source_until_history_delete() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
     let mut job = JobRecord {
-        nzo_id: "url_attempt".into(),
         name: "Trying to fetch NZB from http://idx.invalid/get".into(),
-        source: JobSource {
-            kind: "url".into(),
-            origin: "http://idx.invalid/get".into(),
-            original_filename: None,
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
-        script: String::new(),
-        password: None,
+        source: JobSource::test_new("url", "http://idx.invalid/get", None),
         status: JobStatus::Fetching,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: dir.path().join("url_attempt"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
-        bytes_total: 0,
-        bytes_downloaded: 0,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("url_attempt", dir.path().join("url_attempt"))
     };
     store
         .insert_placeholder_job_with_fetch(&job, "http://idx.invalid/get?apikey=SECRET", "{}")
@@ -401,27 +271,8 @@ fn failed_fetch_placeholder_keeps_retry_source_until_history_delete() {
 
     job.status = JobStatus::Failed;
     let hist = HistoryRecord {
-        nzo_id: "url_attempt".into(),
-        name: job.name.clone(),
-        nzb_name: String::new(),
-        category: "*".into(),
-        pp: "D".into(),
-        script: String::new(),
-        status: "Failed".into(),
         fail_message: "URL Fetching failed".into(),
-        bytes: 0,
-        storage: String::new(),
-        path: String::new(),
-        completed: 1_700_000_100,
-        download_time: 0,
-        postproc_time: 0,
-        archived: false,
-        stage_log: vec![],
-        retry_count: 0,
-        password: None,
-        failure_url: None,
-        content_hash: String::new(),
-        perf_telemetry: None,
+        ..HistoryRecord::test_new("url_attempt", &job.name, "Failed")
     };
     store.upsert_history(&hist).unwrap();
     // Re-writing the row (INSERT OR REPLACE) keeps the source.
@@ -438,47 +289,7 @@ fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
     let db_path = dir.path().join("legacy_state.db");
 
     // Create a pre-migration `jobs` table lacking `indexer_password`.
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE jobs (
-                nzo_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                source_json TEXT NOT NULL,
-                category TEXT NOT NULL,
-                priority INTEGER NOT NULL,
-                pp_level INTEGER NOT NULL,
-                script TEXT NOT NULL,
-                password TEXT,
-                status TEXT NOT NULL,
-                paused INTEGER NOT NULL,
-                fail_message TEXT NOT NULL,
-                recovered_incomplete INTEGER NOT NULL,
-                recovered_files INTEGER NOT NULL,
-                recovered_segments INTEGER NOT NULL,
-                warnings_json TEXT NOT NULL,
-                content_hash TEXT NOT NULL,
-                failure_url TEXT,
-                work_dir TEXT NOT NULL,
-                final_dir TEXT,
-                queue_order INTEGER NOT NULL,
-                created_at INTEGER NOT NULL,
-                completed_at INTEGER,
-                bytes_total INTEGER NOT NULL,
-                bytes_downloaded INTEGER NOT NULL,
-                post_date INTEGER,
-                retry_count INTEGER NOT NULL DEFAULT 0,
-                pre_check_done INTEGER NOT NULL DEFAULT 0,
-                duplicate_of TEXT,
-                published INTEGER NOT NULL DEFAULT 0,
-                stage_log_json TEXT NOT NULL DEFAULT '[]',
-                nzb_xml TEXT
-            );
-            "#,
-        )
-        .unwrap();
-    }
+    seed_legacy_sqlite(&db_path, LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL);
 
     let store = StateStore::open(&db_path).unwrap();
     {
@@ -509,40 +320,15 @@ fn indexer_password_and_nzb_xml_migrate_and_survive_reopen_and_rekey() {
         .document;
 
     let job = JobRecord {
-        nzo_id: "pw_old".into(),
         name: "PasswordJob".into(),
-        source: JobSource {
-            kind: "url".into(),
-            origin: "http://idx.invalid/get".into(),
-            original_filename: Some("pw.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
-        script: String::new(),
-        password: None,
+        source: JobSource::test_new("url", "http://idx.invalid/get", Some("pw.nzb")),
         status: JobStatus::Failed,
-        paused: false,
         fail_message: "Wrong password".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
         content_hash: doc.content_hash.clone(),
-        failure_url: None,
-        work_dir: dir.path().join("work_pw"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
         completed_at: Some(1_700_000_100),
         bytes_total: 100,
         bytes_downloaded: 100,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("pw_old", dir.path().join("work_pw"))
     };
     store.insert_job(&job, &doc).unwrap();
     assert_eq!(store.get_job_indexer_password("pw_old").unwrap(), None);
@@ -638,24 +424,10 @@ fn test_crc_flags_persistence_and_schema_migration() {
     let db_path = dir.path().join("crc_flags.db");
 
     // Pre-populate legacy schema lacking CRC flag columns to verify idempotent ALTER TABLE upgrade.
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE jobs (
-                nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, source_json TEXT NOT NULL,
-                category TEXT NOT NULL, priority INTEGER NOT NULL, pp_level INTEGER NOT NULL,
-                script TEXT NOT NULL, password TEXT, status TEXT NOT NULL, paused INTEGER NOT NULL,
-                fail_message TEXT NOT NULL, recovered_incomplete INTEGER NOT NULL,
-                recovered_files INTEGER NOT NULL, recovered_segments INTEGER NOT NULL,
-                warnings_json TEXT NOT NULL, content_hash TEXT NOT NULL, failure_url TEXT,
-                work_dir TEXT NOT NULL, final_dir TEXT, queue_order INTEGER NOT NULL,
-                created_at INTEGER NOT NULL, completed_at INTEGER, bytes_total INTEGER NOT NULL,
-                bytes_downloaded INTEGER NOT NULL, post_date INTEGER,
-                retry_count INTEGER NOT NULL DEFAULT 0, pre_check_done INTEGER NOT NULL DEFAULT 0,
-                duplicate_of TEXT, published INTEGER NOT NULL DEFAULT 0,
-                stage_log_json TEXT NOT NULL DEFAULT '[]', nzb_xml TEXT
-            );
+    seed_legacy_sqlite(
+        &db_path,
+        &format!(
+            "{LEGACY_JOBS_WITHOUT_INDEXER_PW_SQL}
             CREATE TABLE job_files (
                 nzo_id TEXT NOT NULL, file_index INTEGER NOT NULL, file_order INTEGER NOT NULL DEFAULT 0,
                 filename TEXT NOT NULL, subject TEXT NOT NULL, poster TEXT NOT NULL,
@@ -672,65 +444,27 @@ fn test_crc_flags_persistence_and_schema_migration() {
                 verified_segment_count INTEGER NOT NULL, total_size INTEGER,
                 declared_crc32 INTEGER, ranges_json TEXT NOT NULL,
                 PRIMARY KEY (nzo_id, file_index)
-            );
-            "#,
-        )
-        .unwrap();
-    }
+            );"
+        ),
+    );
 
     let store = StateStore::open(&db_path).unwrap();
     let job = JobRecord {
-        nzo_id: "nzo_crc_flags".into(),
         name: "CrcFlagsJob".into(),
-        source: JobSource {
-            kind: "file".into(),
-            origin: "crc.nzb".into(),
-            original_filename: Some("crc.nzb".into()),
-        },
+        source: JobSource::test_new("file", "crc.nzb", Some("crc.nzb")),
         category: "Default".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
         script: "None".into(),
-        password: None,
-        status: JobStatus::Queued,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: dir.path().join("work"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
         bytes_total: 2048,
-        bytes_downloaded: 0,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("nzo_crc_flags", dir.path().join("work"))
     };
-    let nzb = crate::nzb::NzbDocument {
-        files: vec![crate::nzb::NzbFile {
-            poster: "p".into(),
-            date: 1_700_000_000,
-            subject: "\"payload.bin\" (1/2)".into(),
-            filename: "payload.bin".into(),
-            groups: vec!["alt.binaries.test".into()],
-            segments: vec![crate::nzb::NzbSegment {
-                number: 1,
-                bytes: 1024,
-                message_id: "seg1@ex".into(),
-            }],
-        }],
-        meta: Default::default(),
-        content_hash: String::new(),
-    };
+    let nzb = nzb_doc(
+        "",
+        vec![nzb_file_segs(
+            "payload.bin",
+            1_700_000_000,
+            &[("seg1@ex", 1, 1024)],
+        )],
+    );
     store.insert_job(&job, &nzb).unwrap();
 
     assert!(store
@@ -763,20 +497,9 @@ fn test_crc_flags_persistence_and_schema_migration() {
 
     // Clean restart checkpoint CRC flags roundtrip and one-shot consumption.
     let rec = CleanRestartFileRecord {
-        file_index: 0,
-        filename: "payload.bin".into(),
-        completed: false,
-        file_len: 1024,
-        mtime_sec: Some(1_700_000_123),
-        mtime_nsec: Some(0),
-        ctime_sec: Some(1_700_000_123),
-        ctime_nsec: Some(0),
-        dev: Some(1),
         ino: Some(2),
-        verified_segment_count: 1,
         total_size: Some(2048),
-        declared_crc32: None,
-        ranges: vec![(0, 1024)],
+        ..CleanRestartFileRecord::test_new(0, "payload.bin", 1024)
     };
     let mut clean_flags = HashMap::new();
     clean_flags.insert(0usize, (true, false));
@@ -821,40 +544,13 @@ fn queue_repair_resets_unpaused_postproc_job_when_work_dir_missing_or_empty() {
     let parsed = crate::nzb::parse_nzb(xml, false).unwrap();
 
     let make_job = |id: &str, wd: PathBuf| JobRecord {
-        nzo_id: id.into(),
-        name: id.into(),
-        source: JobSource {
-            kind: "file".into(),
-            origin: "a.nzb".into(),
-            original_filename: Some("a.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
+        source: JobSource::test_new("file", "a.nzb", Some("a.nzb")),
         pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
         status: JobStatus::Unpacking,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: wd,
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
         bytes_total: 128,
         bytes_downloaded: 128,
-        post_date: None,
-        retry_count: 0,
         pre_check_done: true,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new(id, wd)
     };
 
     // 1. Missing work_dir -> resets to Queued (and clears stale checkpoint)
@@ -936,40 +632,11 @@ fn state_store_priority_category_guards_resume_progress_and_checkpoint_clears() 
     std::fs::create_dir_all(&wd).unwrap();
 
     let mut job = JobRecord {
-        nzo_id: "nzo_state_guards".into(),
         name: "StateGuards".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "t.nzb".into(),
-            original_filename: Some("t.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
+        source: JobSource::test_new("upload", "t.nzb", Some("t.nzb")),
         pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Queued,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir: wd.clone(),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
         bytes_total: 128,
-        bytes_downloaded: 0,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new("nzo_state_guards", wd.clone())
     };
     store.insert_job(&job, &parsed.document).unwrap();
 
@@ -1077,70 +744,29 @@ fn merge_retry_nzb_replaces_incompatible_incomplete_file_and_refreshes_metadata(
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let orig_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![crate::nzb::NzbFile {
+    let orig_nzb = nzb_doc(
+        "h_orig",
+        vec![crate::nzb::NzbFile {
             poster: "old@example.com".into(),
-            date: 1_600_000_000,
             subject: "\"data.bin\" old yEnc (1/3)".into(),
-            filename: "data.bin".into(),
             groups: vec!["alt.binaries.old".into()],
-            segments: vec![
-                crate::nzb::NzbSegment {
-                    number: 1,
-                    bytes: 128,
-                    message_id: "orig-1@ex".into(),
-                },
-                crate::nzb::NzbSegment {
-                    number: 2,
-                    bytes: 128,
-                    message_id: "orig-2@ex".into(),
-                },
-                crate::nzb::NzbSegment {
-                    number: 3,
-                    bytes: 128,
-                    message_id: "orig-3@ex".into(),
-                },
-            ],
+            ..nzb_file("data.bin", "orig", 3, 128, 1_600_000_000)
         }],
-        content_hash: "h_orig".into(),
-    };
+    );
 
     let job = JobRecord {
-        nzo_id: "nzo_p1_01_replace".into(),
         name: "ReplaceTest".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
         fail_message: "Missing segment 2".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_replace"),
-        final_dir: None,
-        queue_order: 1,
         created_at: 1_600_000_100,
         completed_at: Some(1_600_000_200),
         bytes_total: 384,
         bytes_downloaded: 240,
         post_date: Some(1_600_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_failed(
+            "nzo_p1_01_replace",
+            dir.path().join("work_replace"),
+            "h_orig",
+        )
     };
     store.insert_job(&job, &orig_nzb).unwrap();
     store
@@ -1162,54 +788,27 @@ fn merge_retry_nzb_replaces_incompatible_incomplete_file_and_refreshes_metadata(
         .save_clean_restart_state(
             &job.nzo_id,
             &[CleanRestartFileRecord {
-                file_index: 0,
-                filename: "data.bin".into(),
-                completed: false,
-                file_len: 360,
                 mtime_sec: Some(1),
-                mtime_nsec: Some(0),
                 ctime_sec: Some(1),
-                ctime_nsec: Some(0),
-                dev: Some(1),
-                ino: Some(1),
                 verified_segment_count: 2,
-                total_size: Some(360),
                 declared_crc32: Some(0xdead_beef),
                 ranges: vec![(0, 120), (240, 360)],
+                ..CleanRestartFileRecord::test_new(0, "data.bin", 360)
             }],
             None,
         )
         .unwrap();
 
     // Supplemental NZB with same filename `data.bin`, 3 segments, ZERO overlapping Message-IDs.
-    let sup_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![crate::nzb::NzbFile {
+    let sup_nzb = nzb_doc(
+        "h_sup",
+        vec![crate::nzb::NzbFile {
             poster: "new@example.com".into(),
-            date: 1_750_000_000,
             subject: "\"data.bin\" new yEnc (1/3)".into(),
-            filename: "data.bin".into(),
             groups: vec!["alt.binaries.new".into()],
-            segments: vec![
-                crate::nzb::NzbSegment {
-                    number: 1,
-                    bytes: 150,
-                    message_id: "rep-1@ex".into(),
-                },
-                crate::nzb::NzbSegment {
-                    number: 2,
-                    bytes: 150,
-                    message_id: "rep-2@ex".into(),
-                },
-                crate::nzb::NzbSegment {
-                    number: 3,
-                    bytes: 150,
-                    message_id: "rep-3@ex".into(),
-                },
-            ],
+            ..nzb_file("data.bin", "rep", 3, 150, 1_750_000_000)
         }],
-        content_hash: "h_sup".into(),
-    };
+    );
 
     let (added, replaced) = store
         .merge_retry_nzb_detailed(&job.nzo_id, &sup_nzb)
@@ -1260,24 +859,11 @@ fn merge_retry_nzb_replaces_resegmented_file_cleanly() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_doc = |filename: &str, segs: &[(&str, u32, u64)], date: i64| crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![crate::nzb::NzbFile {
-            poster: "p@ex".into(),
-            date,
-            subject: format!("\"{filename}\" yEnc (1/{})", segs.len()),
-            filename: filename.into(),
-            groups: vec!["alt.binaries.test".into()],
-            segments: segs
-                .iter()
-                .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
-                    number,
-                    bytes,
-                    message_id: mid.into(),
-                })
-                .collect(),
-        }],
-        content_hash: format!("h_{filename}_{}", segs.len()),
+    let make_doc = |filename: &str, segs: &[(&str, u32, u64)], date: i64| {
+        nzb_doc(
+            &format!("h_{filename}_{}", segs.len()),
+            vec![nzb_file_segs(filename, date, segs)],
+        )
     };
 
     for (nzo_id, new_segs, expected_count) in [
@@ -1307,40 +893,12 @@ fn merge_retry_nzb_replaces_resegmented_file_cleanly() {
             1_650_000_000,
         );
         let job = JobRecord {
-            nzo_id: nzo_id.into(),
-            name: nzo_id.into(),
-            source: JobSource {
-                kind: "upload".into(),
-                origin: "orig.nzb".into(),
-                original_filename: Some("orig.nzb".into()),
-            },
-            category: "*".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Unpack,
-            script: String::new(),
-            password: None,
-            status: JobStatus::Failed,
-            paused: false,
             fail_message: "Missing segment".into(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: orig.content_hash.clone(),
-            failure_url: None,
-            work_dir: dir.path().join(nzo_id),
-            final_dir: None,
-            queue_order: 1,
             created_at: 1_650_000_000,
             completed_at: None,
             bytes_total: 384,
             bytes_downloaded: 256,
-            post_date: Some(1_650_000_000),
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_failed(nzo_id, dir.path().join(nzo_id), &orig.content_hash)
         };
         store.insert_job(&job, &orig).unwrap();
         store
@@ -1375,84 +933,34 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let orig = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_same_orig",
+        vec![
             crate::nzb::NzbFile {
-                poster: "p@ex".into(),
-                date: 1_600_000_000,
-                subject: "\"same.bin\" yEnc (1/3)".into(),
-                filename: "same.bin".into(),
                 groups: vec!["alt.binaries.a".into()],
-                segments: vec![
-                    crate::nzb::NzbSegment {
-                        number: 1,
-                        bytes: 128,
-                        message_id: "s1@ex".into(),
-                    },
-                    crate::nzb::NzbSegment {
-                        number: 2,
-                        bytes: 128,
-                        message_id: "s2@ex".into(),
-                    },
-                    crate::nzb::NzbSegment {
-                        number: 3,
-                        bytes: 128,
-                        message_id: "s3@ex".into(),
-                    },
-                ],
+                ..nzb_file_segs(
+                    "same.bin",
+                    1_600_000_000,
+                    &[("s1@ex", 1, 128), ("s2@ex", 2, 128), ("s3@ex", 3, 128)],
+                )
             },
             crate::nzb::NzbFile {
-                poster: "p@ex".into(),
-                date: 1_700_000_000,
-                subject: "\"done.bin\" yEnc (1/1)".into(),
-                filename: "done.bin".into(),
                 groups: vec!["alt.binaries.a".into()],
-                segments: vec![crate::nzb::NzbSegment {
-                    number: 1,
-                    bytes: 100,
-                    message_id: "d1@ex".into(),
-                }],
+                ..nzb_file_segs("done.bin", 1_700_000_000, &[("d1@ex", 1, 100)])
             },
         ],
-        content_hash: "h_same_orig".into(),
-    };
+    );
 
     let job = JobRecord {
-        nzo_id: "nzo_same_src".into(),
         name: "SameSource".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "same.nzb".into(),
-            original_filename: Some("same.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
+        source: JobSource::test_new("upload", "same.nzb", Some("same.nzb")),
         fail_message: "Missing seg 2".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_same_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_same"),
-        final_dir: None,
-        queue_order: 1,
         created_at: 1_600_000_000,
         completed_at: None,
         bytes_total: 484,
         bytes_downloaded: 340,
         post_date: Some(1_600_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_failed("nzo_same_src", dir.path().join("work_same"), "h_same_orig")
     };
     store.insert_job(&job, &orig).unwrap();
     store
@@ -1479,48 +987,27 @@ fn merge_retry_nzb_same_source_preserves_verified_and_refreshes_metadata() {
     //   and provides a newer `post_date` + additional group.
     // - `done.bin`: unrelated Message-ID against already-complete verified non-PAR2 `done.bin` ->
     //   Case 3 replaces `done.bin` in place without creating a duplicate `done.1.bin`.
-    let sup = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_same_sup",
+        vec![
             crate::nzb::NzbFile {
-                poster: "p@ex".into(),
-                date: 1_760_000_000,
-                subject: "\"same.bin\" yEnc (1/3)".into(),
-                filename: "same.bin".into(),
                 groups: vec!["alt.binaries.a".into(), "alt.binaries.b".into()],
-                segments: vec![
-                    crate::nzb::NzbSegment {
-                        number: 1,
-                        bytes: 128,
-                        message_id: "<s1@ex>".into(),
-                    },
-                    crate::nzb::NzbSegment {
-                        number: 2,
-                        bytes: 128,
-                        message_id: "s2-fill@ex".into(),
-                    },
-                    crate::nzb::NzbSegment {
-                        number: 3,
-                        bytes: 128,
-                        message_id: "s3@ex".into(),
-                    },
-                ],
+                ..nzb_file_segs(
+                    "same.bin",
+                    1_760_000_000,
+                    &[
+                        ("<s1@ex>", 1, 128),
+                        ("s2-fill@ex", 2, 128),
+                        ("s3@ex", 3, 128),
+                    ],
+                )
             },
             crate::nzb::NzbFile {
-                poster: "p@ex".into(),
-                date: 1_760_000_000,
-                subject: "\"done.bin\" yEnc (1/1)".into(),
-                filename: "done.bin".into(),
                 groups: vec!["alt.binaries.a".into()],
-                segments: vec![crate::nzb::NzbSegment {
-                    number: 1,
-                    bytes: 200,
-                    message_id: "d-other@ex".into(),
-                }],
+                ..nzb_file_segs("done.bin", 1_760_000_000, &[("d-other@ex", 1, 200)])
             },
         ],
-        content_hash: "h_same_sup".into(),
-    };
+    );
 
     let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
     assert_eq!(added, 2); // seg 2 of same.bin + seg 1 of done.bin
@@ -1560,65 +1047,24 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| crate::nzb::NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/3)"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: (1..=3u32)
-            .map(|n| crate::nzb::NzbSegment {
-                number: n,
-                bytes: seg_bytes,
-                message_id: format!("{prefix}-{n}@ex"),
-            })
-            .collect(),
+    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| {
+        nzb_file(filename, prefix, 3, seg_bytes, date)
     };
 
     let setup_multifile_job = |nzo_id: &str, work_name: &str| {
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            &format!("h_{nzo_id}_orig"),
+            vec![
                 make_file("ep1.mkv", "orig-ep1", 128, 1_650_000_000),
                 make_file("ep2.mkv", "orig-ep2", 128, 1_650_000_000),
             ],
-            content_hash: format!("h_{nzo_id}_orig"),
-        };
+        );
         let job = JobRecord {
-            nzo_id: nzo_id.into(),
             name: "MultiFileRetry".into(),
-            source: JobSource {
-                kind: "upload".into(),
-                origin: "orig.nzb".into(),
-                original_filename: Some("orig.nzb".into()),
-            },
-            category: "*".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Unpack,
-            script: String::new(),
-            password: None,
-            status: JobStatus::Failed,
-            paused: false,
             fail_message: "Missing segment 2 in ep2.mkv".into(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("h_{nzo_id}_orig"),
-            failure_url: None,
-            work_dir: dir.path().join(work_name),
-            final_dir: None,
-            queue_order: 1,
-            created_at: 1_650_000_100,
-            completed_at: Some(1_650_000_200),
             bytes_total: 768,
             bytes_downloaded: 600,
-            post_date: Some(1_650_000_000),
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_failed(nzo_id, dir.path().join(work_name), &orig.content_hash)
         };
         store.insert_job(&job, &orig).unwrap();
 
@@ -1650,14 +1096,13 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
         let nzo_id = "nzo_p301_diff_source";
         setup_multifile_job(nzo_id, "work_p301_diff");
 
-        let sup_diff = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup_diff = nzb_doc(
+            "h_p301_sup_diff",
+            vec![
                 make_file("ep1.mkv", "sup-ep1", 132, 1_750_000_000),
                 make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
             ],
-            content_hash: "h_p301_sup_diff".into(),
-        };
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_diff).unwrap();
         assert_eq!(
             added, 6,
@@ -1695,14 +1140,13 @@ fn merge_retry_nzb_reuses_completed_verified_file_on_multifile_partial_failure()
         let nzo_id = "nzo_p301_same_source";
         setup_multifile_job(nzo_id, "work_p301_same");
 
-        let sup_same = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup_same = nzb_doc(
+            "h_p301_sup_same",
+            vec![
                 make_file("ep1.mkv", "orig-ep1", 128, 1_750_000_000),
                 make_file("ep2.mkv", "sup-ep2", 132, 1_750_000_000),
             ],
-            content_hash: "h_p301_sup_same".into(),
-        };
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_same).unwrap();
         assert_eq!(added, 3, "only ep2.mkv's 3 segments should be queued");
         assert_eq!(replaced, vec!["ep2.mkv".to_string()]);
@@ -1735,63 +1179,19 @@ fn merge_retry_nzb_allocates_replacement_when_all_files_already_verified() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| crate::nzb::NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/2)"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: (1..=2u32)
-            .map(|n| crate::nzb::NzbSegment {
-                number: n,
-                bytes: seg_bytes,
-                message_id: format!("{prefix}-{n}@ex"),
-            })
-            .collect(),
+    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| {
+        nzb_file(filename, prefix, 2, seg_bytes, date)
     };
 
     let make_pp_job = |nzo_id: &str, work_name: &str, files: Vec<crate::nzb::NzbFile>| {
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files,
-            content_hash: format!("h_{nzo_id}_orig"),
-        };
+        let orig = nzb_doc(&format!("h_{nzo_id}_orig"), files);
         let file_count = orig.files.len();
         let job = JobRecord {
-            nzo_id: nzo_id.into(),
             name: "PostProcFailRetry".into(),
-            source: JobSource {
-                kind: "upload".into(),
-                origin: "orig.nzb".into(),
-                original_filename: Some("orig.nzb".into()),
-            },
-            category: "*".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Unpack,
-            script: String::new(),
-            password: None,
-            status: JobStatus::Failed,
-            paused: false,
             fail_message: "PAR2 verification failed".into(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("h_{nzo_id}_orig"),
-            failure_url: None,
-            work_dir: dir.path().join(work_name),
-            final_dir: None,
-            queue_order: 1,
-            created_at: 1_650_000_100,
-            completed_at: Some(1_650_000_200),
             bytes_total: (file_count as u64) * 256,
             bytes_downloaded: (file_count as u64) * 240,
-            post_date: Some(1_650_000_000),
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_failed(nzo_id, dir.path().join(work_name), &orig.content_hash)
         };
         store.insert_job(&job, &orig).unwrap();
         for fidx in 0..file_count {
@@ -1819,11 +1219,10 @@ fn merge_retry_nzb_allocates_replacement_when_all_files_already_verified() {
             ],
         );
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("ep1.mkv", "clean-ep1", 128, 1_750_000_000)],
-            content_hash: "h_pp_sup".into(),
-        };
+        let sup = nzb_doc(
+            "h_pp_sup",
+            vec![make_file("ep1.mkv", "clean-ep1", 128, 1_750_000_000)],
+        );
 
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
@@ -1857,11 +1256,10 @@ fn merge_retry_nzb_allocates_replacement_when_all_files_already_verified() {
             ],
         );
 
-        let sup_par2 = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("extra.par2", "clean-par", 128, 1_750_000_000)],
-            content_hash: "h_pp_par2_sup".into(),
-        };
+        let sup_par2 = nzb_doc(
+            "h_pp_par2_sup",
+            vec![make_file("extra.par2", "clean-par", 128, 1_750_000_000)],
+        );
 
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup_par2).unwrap();
         assert_eq!(added, 2);
@@ -1903,30 +1301,27 @@ fn history_perf_telemetry_roundtrip_and_legacy_schema_migration() {
     let db_path = dir.path().join("legacy_history.db");
 
     // 1. Pre-migration `history` table lacking `perf_json`.
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE history (
-                nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, nzb_name TEXT NOT NULL,
-                category TEXT NOT NULL, pp TEXT NOT NULL, script TEXT NOT NULL,
-                status TEXT NOT NULL, fail_message TEXT NOT NULL, bytes INTEGER NOT NULL,
-                storage TEXT NOT NULL, path TEXT NOT NULL, completed INTEGER NOT NULL,
-                download_time INTEGER NOT NULL, postproc_time INTEGER NOT NULL,
-                archived INTEGER NOT NULL DEFAULT 0, stage_log_json TEXT NOT NULL DEFAULT '[]',
-                retry_count INTEGER NOT NULL DEFAULT 0, password TEXT, failure_url TEXT,
-                content_hash TEXT NOT NULL DEFAULT ''
-            );
-            INSERT INTO history (
-                nzo_id, name, nzb_name, category, pp, script, status, fail_message,
-                bytes, storage, path, completed, download_time, postproc_time
-            ) VALUES (
-                'legacy_hist_1', 'LegacyRelease', 'LegacyRelease.nzb', 'tv', 'D', '',
-                'Completed', '', 1048576, '/complete/LegacyRelease', '/complete/LegacyRelease',
-                1700000500, 3, 1
-            );",
-        )
-        .unwrap();
-    }
+    seed_legacy_sqlite(
+        &db_path,
+        "CREATE TABLE history (
+            nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, nzb_name TEXT NOT NULL,
+            category TEXT NOT NULL, pp TEXT NOT NULL, script TEXT NOT NULL,
+            status TEXT NOT NULL, fail_message TEXT NOT NULL, bytes INTEGER NOT NULL,
+            storage TEXT NOT NULL, path TEXT NOT NULL, completed INTEGER NOT NULL,
+            download_time INTEGER NOT NULL, postproc_time INTEGER NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0, stage_log_json TEXT NOT NULL DEFAULT '[]',
+            retry_count INTEGER NOT NULL DEFAULT 0, password TEXT, failure_url TEXT,
+            content_hash TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO history (
+            nzo_id, name, nzb_name, category, pp, script, status, fail_message,
+            bytes, storage, path, completed, download_time, postproc_time
+        ) VALUES (
+            'legacy_hist_1', 'LegacyRelease', 'LegacyRelease.nzb', 'tv', 'D', '',
+            'Completed', '', 1048576, '/complete/LegacyRelease', '/complete/LegacyRelease',
+            1700000500, 3, 1
+        );",
+    );
 
     // 2. Opening StateStore runs idempotent ALTER TABLE migration; empty `perf_json` maps to `None`.
     let store = StateStore::open(&db_path).unwrap();

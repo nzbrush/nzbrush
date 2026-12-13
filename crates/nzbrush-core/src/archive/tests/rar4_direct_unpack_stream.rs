@@ -3,8 +3,8 @@ use super::rar::lz::{
     Rar4StreamDecoder, Rar4StreamStatus,
 };
 use super::rar::{
-    aes_cbc_encrypt, create_rar4_volumes_real, rar4_derive_aes128_key_iv,
-    rar4_derive_aes128_key_iv_ex, RAR4_SIGNATURE,
+    aes_cbc_encrypt, create_rar4_volumes_real, encode_rar4_raw_volume, rar4_derive_aes128_key_iv,
+    rar4_derive_aes128_key_iv_ex, Rar4Endarc, Rar4RawEntry,
 };
 use super::*;
 use ring::digest::{digest, SHA256};
@@ -36,133 +36,79 @@ fn write_custom_rar4_volumes(
 
     let num_vols = vol_names.len();
     let is_multi = num_vols > 1;
+    let hdr_salts: [[u8; 8]; 2] = [
+        [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28],
+        [0xA2, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28],
+    ];
+    let end_salts: [[u8; 8]; 2] = [
+        [0x51, 0x62, 0x73, 0x84, 0x95, 0xA6, 0xB7, 0xC8],
+        [0x52, 0x62, 0x73, 0x84, 0x95, 0xA6, 0xB7, 0xC8],
+    ];
+    let hp_keys = hp_password.map(|pw| {
+        (
+            [
+                rar4_derive_aes128_key_iv(pw, Some(&hdr_salts[0])),
+                rar4_derive_aes128_key_iv(pw, Some(&hdr_salts[1])),
+            ],
+            [
+                rar4_derive_aes128_key_iv(pw, Some(&end_salts[0])),
+                rar4_derive_aes128_key_iv(pw, Some(&end_salts[1])),
+            ],
+        )
+    });
+
     let mut cursor = 0usize;
     let mut out_paths = Vec::with_capacity(num_vols);
-
     for (vidx, (vname, &chunk_len)) in vol_names.iter().zip(split_sizes.iter()).enumerate() {
         let slice = &packed_stream[cursor..cursor + chunk_len];
         cursor += chunk_len;
         let split_before = vidx > 0;
         let split_after = vidx + 1 < num_vols;
 
-        let mut buf = Vec::new();
-        buf.extend_from_slice(RAR4_SIGNATURE);
-
-        // Main header (0x73)
         let mut mflags: u16 = 0;
         if is_multi {
-            mflags |= 0x0001 | 0x0010; // MHD_VOLUME | MHD_NEWNUMBERING
+            mflags |= 0x0001 | 0x0010;
             if vidx == 0 {
-                mflags |= 0x0100; // MHD_FIRSTVOLUME
+                mflags |= 0x0100;
             }
         }
         if hp_password.is_some() {
-            mflags |= 0x0080; // MHD_PASSWORD
+            mflags |= 0x0080;
         }
-        let mut main_hdr = vec![0u8, 0, 0x73];
-        main_hdr.extend_from_slice(&mflags.to_le_bytes());
-        main_hdr.extend_from_slice(&13u16.to_le_bytes());
-        main_hdr.extend_from_slice(&[0u8; 6]);
-        let mcrc = (crc32fast::hash(&main_hdr[2..]) & 0xFFFF) as u16;
-        main_hdr[0..2].copy_from_slice(&mcrc.to_le_bytes());
-        buf.extend_from_slice(&main_hdr);
 
-        // File header (0x74)
-        let nb = inner_name.as_bytes();
-        let salt_bytes = if rar4_salt.is_some() { 8 } else { 0 };
-        let head_size = (32 + nb.len() + salt_bytes) as u16;
-        let mut fflags: u16 = 0x8000 | 0x00C0; // LHD_LONG_BLOCK | 4 MiB dict (0x00C0; 0x00E0 is LHD_DIRECTORY)
-        if split_before {
-            fflags |= 0x0001;
-        }
-        if split_after {
-            fflags |= 0x0002;
-        }
-        if rar4_salt.is_some() {
-            fflags |= 0x0004 | 0x0400; // LHD_PASSWORD | LHD_SALT
-        }
-        if is_solid {
-            fflags |= 0x0010; // LHD_SOLID
-        }
+        let extra_flags = 0x00C0 | if is_solid { 0x0010 } else { 0 };
         let hdr_crc_field = if split_after {
             crc32fast::hash(slice)
         } else {
             file_crc32
         };
+        let entry = Rar4RawEntry::stored(
+            inner_name,
+            slice,
+            unpacked_len as u32,
+            hdr_crc_field,
+            split_before,
+            split_after,
+        )
+        .with_codec(unp_ver, method)
+        .with_extra_flags(extra_flags)
+        .with_salt(rar4_salt);
 
-        let mut fhdr = Vec::with_capacity(head_size as usize);
-        fhdr.extend_from_slice(&[0u8, 0, 0x74]);
-        fhdr.extend_from_slice(&fflags.to_le_bytes());
-        fhdr.extend_from_slice(&head_size.to_le_bytes());
-        fhdr.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-        fhdr.extend_from_slice(&(unpacked_len as u32).to_le_bytes());
-        fhdr.push(3); // Unix
-        fhdr.extend_from_slice(&hdr_crc_field.to_le_bytes());
-        fhdr.extend_from_slice(&0u32.to_le_bytes());
-        fhdr.push(unp_ver);
-        fhdr.push(method);
-        fhdr.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        fhdr.extend_from_slice(&0o100644u32.to_le_bytes());
-        fhdr.extend_from_slice(nb);
-        if let Some(s) = rar4_salt {
-            fhdr.extend_from_slice(&s);
-        }
-        let fcrc = (crc32fast::hash(&fhdr[2..]) & 0xFFFF) as u16;
-        fhdr[0..2].copy_from_slice(&fcrc.to_le_bytes());
-
-        if let Some(pw) = hp_password {
-            let hdr_salt = [
-                0xA1u8.wrapping_add(vidx as u8),
-                0xB2,
-                0xC3,
-                0xD4,
-                0xE5,
-                0xF6,
-                0x17,
-                0x28,
-            ];
-            let (hkey, hiv) = rar4_derive_aes128_key_iv(pw, Some(&hdr_salt));
-            buf.extend_from_slice(&hdr_salt);
-            buf.extend_from_slice(&aes_cbc_encrypt(&hkey, &hiv, &fhdr));
-        } else {
-            buf.extend_from_slice(&fhdr);
-        }
-        buf.extend_from_slice(slice);
-
-        // ENDARC header (0x7B) with volume number and next-volume flag
-        let arc_data_crc = crc32fast::hash(&buf);
-        let mut eflags: u16 = 0x0002 | 0x0004 | 0x0008; // DATACRC | REVSPACE | VOLNUMBER
-        if split_after {
-            eflags |= 0x0001; // NEXT_VOLUME
-        }
-        let mut ehdr = Vec::with_capacity(20);
-        ehdr.extend_from_slice(&[0u8, 0, 0x7B]);
-        ehdr.extend_from_slice(&eflags.to_le_bytes());
-        ehdr.extend_from_slice(&20u16.to_le_bytes());
-        ehdr.extend_from_slice(&arc_data_crc.to_le_bytes());
-        ehdr.extend_from_slice(&(vidx as u16).to_le_bytes());
-        ehdr.extend_from_slice(&[0u8; 7]);
-        let ecrc = (crc32fast::hash(&ehdr[2..]) & 0xFFFF) as u16;
-        ehdr[0..2].copy_from_slice(&ecrc.to_le_bytes());
-
-        if let Some(pw) = hp_password {
-            let end_salt = [
-                0x51u8.wrapping_add(vidx as u8),
-                0x62,
-                0x73,
-                0x84,
-                0x95,
-                0xA6,
-                0xB7,
-                0xC8,
-            ];
-            let (ekey, eiv) = rar4_derive_aes128_key_iv(pw, Some(&end_salt));
-            buf.extend_from_slice(&end_salt);
-            buf.extend_from_slice(&aes_cbc_encrypt(&ekey, &eiv, &ehdr));
-        } else {
-            buf.extend_from_slice(&ehdr);
-        }
-
+        let slot = vidx & 1;
+        let buf = encode_rar4_raw_volume(
+            mflags,
+            &[entry],
+            Rar4Endarc::DataCrc {
+                has_next: split_after,
+                vol_number: Some(vidx as u16),
+            },
+            hp_keys
+                .as_ref()
+                .map(|(hk, _)| (&hdr_salts[slot], &hk[slot].0, &hk[slot].1)),
+            hp_keys
+                .as_ref()
+                .map(|(_, ek)| (&end_salts[slot], &ek[slot].0, &ek[slot].1)),
+        );
         let p = dir.join(vname);
         std::fs::write(&p, &buf).unwrap();
         out_paths.push(p);
@@ -575,51 +521,19 @@ fn test_rar4_compressed_multivolume_direct_unpack_incremental_progress_and_sha25
 
     let unpack_dir = dir.path().join("_UNPACK_rar4_inc");
     let target_path = unpack_dir.join("video/feature.mkv");
-    let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
-
-    let mut prev_on_disk = 0usize;
-    for (idx, vol) in vols[..4].iter().enumerate() {
-        assert!(
-            du.feed_volume(vol).unwrap(),
-            "volume {} should succeed",
-            idx + 1
-        );
-        assert!(
-            target_path.exists(),
-            "output file must exist immediately after volume {}",
-            idx + 1
-        );
-        let partial = std::fs::read(&target_path).unwrap();
-        assert!(
-            partial.len() > prev_on_disk,
-            "volume {} must advance decompressed bytes on disk before final volume (prev={}, now={})",
-            idx + 1,
-            prev_on_disk,
-            partial.len()
-        );
-        assert!(
-            partial.len() < expected.len(),
-            "intermediate volume {} must not have full unpacked size yet",
-            idx + 1
-        );
-        assert_eq!(
-            &partial[..],
-            &expected[..partial.len()],
-            "incrementally flushed prefix after volume {} must match exact output bytes",
-            idx + 1
-        );
-        prev_on_disk = partial.len();
-    }
-
-    // Feed final volume 5 and verify SHA-256 + byte-for-byte equality
-    assert!(du.feed_volume(&vols[4]).unwrap());
-    let rep = du.finish().unwrap();
+    let rep = assert_direct_unpack_incremental(
+        &vols,
+        &unpack_dir,
+        "video/feature.mkv",
+        &expected,
+        Vec::new(),
+    );
     assert_eq!(rep.format, ArchiveFormat::Rar4);
     assert_eq!(rep.extracted_files, vec![target_path.clone()]);
-    let final_bytes = std::fs::read(&target_path).unwrap();
-    assert_eq!(final_bytes.len(), expected.len());
-    assert_eq!(sha256_bytes(&final_bytes), expected_sha);
-    assert_eq!(final_bytes, expected);
+    assert_eq!(
+        sha256_bytes(&std::fs::read(&target_path).unwrap()),
+        expected_sha
+    );
 }
 
 #[test]
@@ -757,23 +671,16 @@ fn test_rar4_compressed_aes128_cbc_encrypted_p_and_hp_incremental_direct_unpack(
 
     // Correct password streams incrementally on Volume 1..4 before Volume 5 arrives!
     let ok_unpack = dir.path().join("_UNPACK_ok_p");
-    let ok_target = ok_unpack.join("secret_p.dat");
-    let mut du_ok =
-        DirectUnpacker::with_password_strings(ok_unpack.clone(), false, vec![pw.to_string()]);
-    let mut prev_len = 0usize;
-    for (idx, vol) in p_vols[..4].iter().enumerate() {
-        assert!(du_ok.feed_volume(vol).unwrap());
-        let partial = std::fs::read(&ok_target).unwrap();
-        assert!(
-            partial.len() > prev_len,
-            "encrypted -p volume {} must incrementally decrypt & decompress to disk",
-            idx + 1
-        );
-        assert_eq!(&partial[..], &expected[..partial.len()]);
-        prev_len = partial.len();
-    }
-    assert!(du_ok.feed_volume(&p_vols[4]).unwrap());
-    let rep_p = du_ok.finish().unwrap();
+    let rep_p = assert_direct_unpack_incremental(
+        &p_vols,
+        &ok_unpack,
+        "secret_p.dat",
+        &expected,
+        vec![PasswordCandidate {
+            source: "manual".into(),
+            value: pw.to_string(),
+        }],
+    );
     assert!(rep_p.encrypted);
     assert_eq!(
         sha256_bytes(&std::fs::read(&rep_p.extracted_files[0]).unwrap()),
@@ -803,7 +710,6 @@ fn test_rar4_compressed_aes128_cbc_encrypted_p_and_hp_incremental_direct_unpack(
     );
 
     let hp_unpack = dir.path().join("_UNPACK_ok_hp");
-    let hp_target = hp_unpack.join("nested/secret_hp.dat");
     let cands = vec![
         PasswordCandidate {
             source: "pw_list:1".into(),
@@ -814,17 +720,13 @@ fn test_rar4_compressed_aes128_cbc_encrypted_p_and_hp_incremental_direct_unpack(
             value: hp_pw.into(),
         },
     ];
-    let mut du_hp = DirectUnpacker::with_passwords(hp_unpack, false, cands);
-    let mut hp_prev = 0usize;
-    for vol in &hp_vols[..3] {
-        assert!(du_hp.feed_volume(vol).unwrap());
-        let partial = std::fs::read(&hp_target).unwrap();
-        assert!(partial.len() > hp_prev);
-        assert_eq!(&partial[..], &expected[..partial.len()]);
-        hp_prev = partial.len();
-    }
-    assert!(du_hp.feed_volume(&hp_vols[3]).unwrap());
-    let rep_hp = du_hp.finish().unwrap();
+    let rep_hp = assert_direct_unpack_incremental(
+        &hp_vols,
+        &hp_unpack,
+        "nested/secret_hp.dat",
+        &expected,
+        cands,
+    );
     assert!(rep_hp.encrypted);
     assert_eq!(rep_hp.used_password_source.as_deref(), Some("nzb_meta"));
     assert_eq!(
@@ -866,16 +768,15 @@ fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_ne
         None,
     );
 
-    let unpack_long = dir.path().join("_UNPACK_clean350");
-    let mut du_long =
-        DirectUnpacker::with_password_strings(unpack_long, false, vec![long_pw.to_string()]);
-    for vol in &long_vols {
-        assert!(
-            du_long.feed_volume(vol).unwrap(),
-            "long password clean-SHA1 fallback must not abort DirectUnpack"
-        );
-    }
-    let rep_long = du_long.finish().unwrap();
+    let rep_long = feed_all_direct_unpack(
+        &long_vols,
+        &dir.path().join("_UNPACK_clean350"),
+        false,
+        &[PasswordCandidate {
+            source: "manual".into(),
+            value: long_pw.to_string(),
+        }],
+    );
     assert_eq!(
         std::fs::read(&rep_long.extracted_files[0]).unwrap(),
         plain_long
@@ -915,12 +816,7 @@ fn test_rar4_encrypted_long_password_rar350_fallback_and_ppmd_fallback_safety_ne
         None,
     );
 
-    let unpack_ppm = dir.path().join("_UNPACK_ppmd");
-    let mut du_ppm = DirectUnpacker::new(unpack_ppm, false);
-    for vol in &ppm_vols {
-        assert!(du_ppm.feed_volume(vol).unwrap());
-    }
-    let rep_ppm = du_ppm.finish().unwrap();
+    let rep_ppm = feed_all_direct_unpack(&ppm_vols, &dir.path().join("_UNPACK_ppmd"), false, &[]);
     assert_eq!(
         std::fs::read(&rep_ppm.extracted_files[0]).unwrap(),
         plain_ppm
@@ -1223,18 +1119,13 @@ fn test_rar20_and_rar26_multivolume_lz_and_audio_incremental_direct_unpack() {
     );
 
     let unpack20 = dir.path().join("_UNPACK_rar20");
-    let target20 = unpack20.join("archive20.bin");
-    let mut du20 = DirectUnpacker::new(unpack20, false);
-    let mut prev20 = 0usize;
-    for vol in &vols20[..3] {
-        assert!(du20.feed_volume(vol).unwrap());
-        let partial = std::fs::read(&target20).unwrap();
-        assert!(partial.len() > prev20);
-        assert_eq!(&partial[..], &expected20[..partial.len()]);
-        prev20 = partial.len();
-    }
-    assert!(du20.feed_volume(&vols20[3]).unwrap());
-    let rep20 = du20.finish().unwrap();
+    let rep20 = assert_direct_unpack_incremental(
+        &vols20,
+        &unpack20,
+        "archive20.bin",
+        &expected20,
+        Vec::new(),
+    );
     assert_eq!(
         std::fs::read(&rep20.extracted_files[0]).unwrap(),
         expected20

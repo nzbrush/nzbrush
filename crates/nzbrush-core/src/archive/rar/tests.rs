@@ -463,7 +463,11 @@ fn build_rar5_test_volume_with_file_body(fbody: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn assert_rar5_malformed_volume_rejected(vol: &[u8], path: &std::path::Path, expected_substr: &str) {
+fn assert_rar5_malformed_volume_rejected(
+    vol: &[u8],
+    path: &std::path::Path,
+    expected_substr: &str,
+) {
     use crate::error::NzbError;
 
     std::fs::write(path, vol).unwrap();

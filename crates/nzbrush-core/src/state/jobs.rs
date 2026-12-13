@@ -1061,7 +1061,8 @@ impl StateStore {
             .map_err(db_err)?;
         }
 
-        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(existing_files_by_fidx.len());
+        let mut by_name: HashMap<String, usize> =
+            HashMap::with_capacity(existing_files_by_fidx.len());
         let mut by_name_lower: HashMap<String, usize> =
             HashMap::with_capacity(existing_files_by_fidx.len());
         let mut by_member_key: HashMap<ArchiveMemberKey, usize> =
@@ -1191,7 +1192,7 @@ impl StateStore {
                                         &existing_msg_id_sets[entry_idx];
                                     (existing_files_by_fidx.contains_key(existing_fidx)
                                         && is_sorted_subset(&msg_id_set, existing_sig))
-                                        .then_some((*existing_fidx, existing_name.as_str()))
+                                    .then_some((*existing_fidx, existing_name.as_str()))
                                 })
                             })
                         {
@@ -1240,9 +1241,8 @@ impl StateStore {
                             || existing_file
                                 .as_ref()
                                 .is_some_and(|f| f.completed && existing_segs.is_empty());
-                        let existing_was_par2 = existing_file
-                            .as_ref()
-                            .is_some_and(|f| disk_ctx.is_par2(f));
+                        let existing_was_par2 =
+                            existing_file.as_ref().is_some_and(|f| disk_ctx.is_par2(f));
                         let is_par2 = existing_was_par2 || file.is_par2();
                         let same_source_ok =
                             !is_deleted && is_same_source_compatible(existing_segs, file);
@@ -1429,7 +1429,13 @@ impl StateStore {
                     )?;
                     existing_files_by_fidx.insert(
                         new_fidx,
-                        job_file_from_nzb(nzo_id, new_fidx, final_name, file, file.declared_bytes()),
+                        job_file_from_nzb(
+                            nzo_id,
+                            new_fidx,
+                            final_name,
+                            file,
+                            file.declared_bytes(),
+                        ),
                     );
                     existing_segs_by_fidx.insert(new_fidx, pending_segment_infos(file));
                 }

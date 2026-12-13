@@ -759,6 +759,8 @@ pub struct QueueRepairReport {
 }
 
 #[cfg(test)]
+mod test_helpers;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_dedup;

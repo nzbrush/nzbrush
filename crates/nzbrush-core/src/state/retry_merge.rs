@@ -18,16 +18,13 @@ const DELIVERABLE_PACKAGE_EXTS: &[&str] = &[
 const KNOWN_NON_ARCHIVE_EXTS: &[&str] = &[
     // Video
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "webm", "ts", "m2ts", "mpg", "mpeg", "vob", "flv",
-    "ogv", "3gp",
-    // Audio
+    "ogv", "3gp", // Audio
     "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a", "wma", "alac", "aiff", "ape", "wv", "ac3",
-    "dts", "mka",
-    // Metadata / text / subtitles / checksums / parity
+    "dts", "mka", // Metadata / text / subtitles / checksums / parity
     "nfo", "txt", "diz", "sfv", "md5", "sha1", "sha256", "crc", "srt", "sub", "idx", "ass", "ssa",
     "vtt", "sup", "xml", "json", "yml", "yaml", "ini", "cfg", "log", "md", "csv", "html", "htm",
     "pdf", "rtf", "doc", "xls", "ppt", "cue", "m3u", "m3u8", "pls", "nzb", "srr", "srs", "par",
-    "par2", "rev",
-    // Images
+    "par2", "rev", // Images
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "avif",
     // Disk images / binaries / installers / ebooks
     "iso", "img", "bin", "dmg", "vhd", "vhdx", "vmdk", "qcow2", "exe", "msi", "dll", "so", "dylib",
@@ -44,7 +41,11 @@ const SIDECAR_EXTS: &[&str] = &[
 /// Returns `true` for common non-payload sidecar files (NFO, SFV, subtitles, artwork, checksums)
 /// whose bare stem (e.g. `movie` from `movie.nfo`) must not evict `movie.par2` via stem matching.
 pub(super) fn is_sidecar_filename(filename: &str) -> bool {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     let Some((stem, ext)) = leaf.rsplit_once('.') else {
         return false;
     };
@@ -57,7 +58,11 @@ pub(super) fn is_sidecar_filename(filename: &str) -> bool {
 /// Returns `true` for deliverable archive-backed package formats (comics, ebooks, mobile/JVM/Office
 /// bundles) that are delivered as standalone files and must never be grouped as multi-volume archives.
 pub(super) fn is_deliverable_package_filename(filename: &str) -> bool {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     let Some((stem, ext)) = leaf.rsplit_once('.') else {
         return false;
     };
@@ -74,7 +79,11 @@ fn is_obfuscated_archive_candidate_filename(filename: &str) -> bool {
     {
         return false;
     }
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     if leaf.is_empty() {
         return false;
     }
@@ -92,15 +101,40 @@ fn is_obfuscated_archive_candidate_filename(filename: &str) -> bool {
 /// Canonical archive volume identity normalizing zero-padded volume numbers and case.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum ArchiveMemberKey {
-    PartRar { stem: String, num: u32 },
-    OldRarMain { stem: String },
-    OldRarVol { stem: String, letter: char, num: u32 },
-    SevenZSplit { stem: String, num: u32 },
-    SevenZMain { stem: String },
-    ZipSplit { stem: String, num: u32 },
-    ZipVol { stem: String, num: u32 },
-    ZipMain { stem: String },
-    NumericSplit { stem: String, num: u32 },
+    PartRar {
+        stem: String,
+        num: u32,
+    },
+    OldRarMain {
+        stem: String,
+    },
+    OldRarVol {
+        stem: String,
+        letter: char,
+        num: u32,
+    },
+    SevenZSplit {
+        stem: String,
+        num: u32,
+    },
+    SevenZMain {
+        stem: String,
+    },
+    ZipSplit {
+        stem: String,
+        num: u32,
+    },
+    ZipVol {
+        stem: String,
+        num: u32,
+    },
+    ZipMain {
+        stem: String,
+    },
+    NumericSplit {
+        stem: String,
+        num: u32,
+    },
     Exact(String),
 }
 
@@ -132,7 +166,11 @@ pub(super) fn archive_member_key(filename: &str) -> ArchiveMemberKey {
     if is_deliverable_package_filename(filename) {
         return exact();
     }
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     if leaf.is_empty() {
         return exact();
     }
@@ -250,7 +288,11 @@ pub(super) fn archive_set_stem(filename: &str) -> Option<String> {
 /// Extract the lowercase PAR2 set stem from a basename, stripping `.par2` and any
 /// trailing `.vol<digits>+<digits>` or `.vol<digits>-<digits>` recovery volume suffix.
 pub(super) fn par2_set_stem(filename: &str) -> Option<String> {
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     if leaf.is_empty() {
         return None;
     }
@@ -416,8 +458,7 @@ pub(super) fn scan_retry_disk_context(
         if is_par2 && has_work_dir {
             let path = ctx.work_dir.join(&ef.filename);
             if path.is_file() {
-                if let Ok(sets) =
-                    crate::par2::load_par2_metadata_fast(std::slice::from_ref(&path))
+                if let Ok(sets) = crate::par2::load_par2_metadata_fast(std::slice::from_ref(&path))
                 {
                     for (set_id, par2_set) in sets {
                         ctx.par2_fidx_to_sets
@@ -499,8 +540,7 @@ fn expand_par2_closure(
                 .par2_fidx_to_sets
                 .get(&p.file_index)
                 .is_some_and(|ids| ids.iter().any(|sid| seed_set_ids.contains(sid)));
-            let shares_stem =
-                par2_set_stem(&p.filename).is_some_and(|s| seed_stems.contains(&s));
+            let shares_stem = par2_set_stem(&p.filename).is_some_and(|s| seed_stems.contains(&s));
             if shares_set_id || shares_stem {
                 selected.insert(p.file_index);
                 added_any = true;
@@ -669,7 +709,11 @@ pub(super) fn plan_archive_group_evictions(
         let mut e_keys: HashSet<String> = HashSet::with_capacity(e_files.len() * 2);
         for ef in e_files {
             e_keys.insert(normalized_filename_key(&ef.filename));
-            let leaf = ef.filename.rsplit(['/', '\\']).next().unwrap_or(&ef.filename);
+            let leaf = ef
+                .filename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&ef.filename);
             e_keys.insert(normalized_filename_key(leaf));
         }
 
@@ -804,7 +848,11 @@ pub(super) fn record_replaced_non_par2(
     if !full.is_empty() {
         names.insert(full);
     }
-    let leaf = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let leaf = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
     let leaf_lower = leaf.to_lowercase();
     if leaf_lower.is_empty() {
         return;
@@ -863,10 +911,9 @@ pub(super) fn evict_stale_par2_for_replaced_files_in_tx(
             .get(&p.file_index)
             .is_some_and(|ids| {
                 ids.iter().any(|sid| {
-                    disk_ctx
-                        .set_id_to_protected
-                        .get(sid)
-                        .is_some_and(|prot| prot.iter().any(|k| replaced_non_par2_names.contains(k)))
+                    disk_ctx.set_id_to_protected.get(sid).is_some_and(|prot| {
+                        prot.iter().any(|k| replaced_non_par2_names.contains(k))
+                    })
                 })
             });
         let matches_stem = par2_set_stem(&p.filename).is_some_and(|pstem| {
@@ -1224,7 +1271,8 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
         old_auto_passwords.push(pw);
     }
     if let Some(orig_name) = pre_meta.old_original_filename.as_deref() {
-        if let Some(pw) = extract_braced_password_after_cat_prefix(orig_name).filter(|s| !s.is_empty())
+        if let Some(pw) =
+            extract_braced_password_after_cat_prefix(orig_name).filter(|s| !s.is_empty())
         {
             old_auto_passwords.push(pw);
         }
@@ -1332,9 +1380,7 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             params![nzo_id, xml],
         )
         .map_err(db_err)?;
-    } else if !plan.evicted_fidxs.is_empty()
-        || any_replaced_or_evicted
-        || has_new_distinct_password
+    } else if !plan.evicted_fidxs.is_empty() || any_replaced_or_evicted || has_new_distinct_password
     {
         let rebuilt_xml = rebuild_active_nzb_xml_in_tx(
             tx,

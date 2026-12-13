@@ -1,3 +1,4 @@
+use super::test_helpers::{empty_nzb, mark_file_completed, nzb_doc, nzb_file, nzb_file_segs};
 use super::*;
 use tempfile::tempdir;
 
@@ -128,62 +129,25 @@ fn deduplicate_job_filename_handles_duplicates_case_and_special_paths() {
 fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
     use std::collections::HashSet;
 
-    let make_file = |filename: &str, msg_id: &str| crate::nzb::NzbFile {
-        poster: "tester@example.com".into(),
-        date: 1_700_000_000,
-        subject: format!("\"{filename}\" yEnc (1/1)"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: vec![crate::nzb::NzbSegment {
-            number: 1,
-            bytes: 1024,
-            message_id: msg_id.into(),
-        }],
-    };
+    let make_file =
+        |filename: &str, msg_id: &str| nzb_file_segs(filename, 1_700_000_000, &[(msg_id, 1, 1024)]);
 
     let make_job = |nzo_id: &str, work_dir: PathBuf, status: JobStatus| JobRecord {
-        nzo_id: nzo_id.into(),
         name: format!("Job-{nzo_id}"),
-        source: JobSource {
-            kind: "file".into(),
-            origin: "dup.nzb".into(),
-            original_filename: Some("dup.nzb".into()),
-        },
+        source: JobSource::test_new("file", "dup.nzb", Some("dup.nzb")),
         category: "Default".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Delete,
         script: "None".into(),
-        password: None,
         status,
-        paused: false,
-        fail_message: String::new(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: String::new(),
-        failure_url: None,
-        work_dir,
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_700_000_000,
-        completed_at: None,
         bytes_total: 4096,
-        bytes_downloaded: 0,
-        post_date: None,
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_new(nzo_id, work_dir)
     };
 
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let nzb = nzb_doc(
+        "h_dup",
+        vec![
             make_file("same.bin", "m1@example"),
             make_file("same.bin", "m2@example"),
             make_file("SAME.BIN", "m3@example"),
@@ -192,8 +156,7 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
             make_file("s.vol0+4.par2", "m6@example"),
             make_file("s.vol0+4.par2", "m7@example"),
         ],
-        content_hash: "h_dup".into(),
-    };
+    );
 
     // 1. `insert_job` deduplicates all colliding filenames and preserves PAR2 flags.
     let job = make_job("nzo_dup_1", dir.path().join("w1"), JobStatus::Failed);
@@ -227,14 +190,13 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
     let mut ph = make_job("nzo_dup_ph", dir.path().join("w_ph"), JobStatus::Fetching);
     store.insert_placeholder_job(&ph).unwrap();
     ph.status = JobStatus::Queued;
-    let ph_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let ph_nzb = nzb_doc(
+        "h_ph",
+        vec![
             make_file("same.bin", "p1@example"),
             make_file("same.bin", "p2@example"),
         ],
-        content_hash: "h_ph".into(),
-    };
+    );
     assert!(store
         .replace_placeholder_job_with_nzb(&ph, &ph_nzb)
         .unwrap());
@@ -248,14 +210,13 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
 
     // 3a. `merge_retry_nzb` retrying the same duplicate-filename pair matches existing
     //     `same.bin` and `same.1.bin` without duplicating rows.
-    let retry_same_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let retry_same_nzb = nzb_doc(
+        "h_r1",
+        vec![
             make_file("same.bin", "r1@example"),
             make_file("same.bin", "r2@example"),
         ],
-        content_hash: "h_r1".into(),
-    };
+    );
     store
         .merge_retry_nzb("nzo_dup_ph", &retry_same_nzb)
         .unwrap();
@@ -269,16 +230,15 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
 
     // 3b. `merge_retry_nzb` appending new duplicates + a case-only collision (`SAME.BIN`)
     //     against existing `same.bin`/`same.1.bin` never introduces duplicate case-folded names.
-    let append_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let append_nzb = nzb_doc(
+        "h_append",
+        vec![
             make_file("SAME.BIN", "a0@example"),
             make_file("extra.bin", "a1@example"),
             make_file("extra.bin", "a2@example"),
             make_file("EXTRA.BIN", "a3@example"),
         ],
-        content_hash: "h_append".into(),
-    };
+    );
     store.merge_retry_nzb("nzo_dup_ph", &append_nzb).unwrap();
     let after_append: Vec<String> = store
         .get_job_files("nzo_dup_ph")
@@ -303,58 +263,18 @@ fn insert_job_replace_placeholder_and_merge_retry_deduplicate_filenames() {
 
 #[test]
 fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
-    let make_file_segs = |filename: &str, segs: &[(&str, u32, u64)]| crate::nzb::NzbFile {
-        poster: "tester@example.com".into(),
-        date: 1_700_000_000,
-        subject: format!("\"{filename}\" yEnc (1/{})", segs.len().max(1)),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: segs
-            .iter()
-            .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
-                number,
-                bytes,
-                message_id: mid.into(),
-            })
-            .collect(),
-    };
+    let make_file_segs =
+        |filename: &str, segs: &[(&str, u32, u64)]| nzb_file_segs(filename, 1_700_000_000, segs);
 
     let make_job =
         |nzo_id: &str, work_dir: PathBuf, status: JobStatus, bytes_total: u64| JobRecord {
-            nzo_id: nzo_id.into(),
             name: format!("Job-{nzo_id}"),
-            source: JobSource {
-                kind: "file".into(),
-                origin: "exact_dup.nzb".into(),
-                original_filename: Some("exact_dup.nzb".into()),
-            },
+            source: JobSource::test_new("file", "exact_dup.nzb", Some("exact_dup.nzb")),
             category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Delete,
             script: "None".into(),
-            password: None,
             status,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: String::new(),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 1,
-            created_at: 1_700_000_000,
-            completed_at: None,
             bytes_total,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_new(nzo_id, work_dir)
         };
 
     let dir = tempdir().unwrap();
@@ -441,16 +361,15 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
         0,
     );
     store.insert_placeholder_job(&ph).unwrap();
-    let ph_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let ph_nzb = nzb_doc(
+        "h_exact_ph",
+        vec![
             make_file_segs("x.bin", &[("px-1@ex", 1, 600), ("px-2@ex", 2, 400)]),
             make_file_segs("x.bin", &[("px-2@ex", 1, 400), ("px-1@ex", 2, 600)]),
             make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
             make_file_segs("same.bin", &[("ps-2@ex", 1, 500)]),
         ],
-        content_hash: "h_exact_ph".into(),
-    };
+    );
     ph.status = JobStatus::Failed;
     ph.bytes_total = ph_nzb.total_declared_bytes(); // 2800 before dedup
     assert!(store
@@ -515,9 +434,9 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
     //     - replacement for existing `same.1.bin` (`ps-2-new@ex`) (must map to `same.1.bin`)
     //     - brand new file `z.bin` + intra-NZB exact dup of `z.bin` + distinct `z.bin`
     //       (must become `z.bin` and `z.1.bin` with no skipped suffix slot!)
-    let mixed_retry_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let mixed_retry_nzb = nzb_doc(
+        "h_mixed_retry",
+        vec![
             make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
             make_file_segs("same.bin", &[("ps-1@ex", 1, 300)]),
             make_file_segs("same.bin", &[("ps-2-new@ex", 1, 550)]),
@@ -525,8 +444,7 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
             make_file_segs("z.bin", &[("z1@ex", 1, 200)]),
             make_file_segs("z.bin", &[("z2@ex", 1, 250)]),
         ],
-        content_hash: "h_mixed_retry".into(),
-    };
+    );
     store
         .merge_retry_nzb("nzo_exact_ph", &mixed_retry_nzb)
         .unwrap();
@@ -564,11 +482,10 @@ fn exact_duplicate_nzb_files_are_dropped_in_insert_replace_and_merge_retry() {
     // 3c. Existing file marked `deleted = 1` does NOT block retrying those message-ids
     //     under a fresh filename in `merge_retry_nzb`.
     store.mark_job_file_deleted("nzo_exact_ph", 3).unwrap(); // delete `z.bin` (`z1@ex`)
-    let restore_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![make_file_segs("z_restored.bin", &[("z1@ex", 1, 200)])],
-        content_hash: "h_restore".into(),
-    };
+    let restore_nzb = nzb_doc(
+        "h_restore",
+        vec![make_file_segs("z_restored.bin", &[("z1@ex", 1, 200)])],
+    );
     let restored = store.merge_retry_nzb("nzo_exact_ph", &restore_nzb).unwrap();
     assert_eq!(restored, 1);
     let final_names: Vec<String> = store
@@ -690,58 +607,18 @@ fn strip_dedup_filename_suffix_inverts_dedup_and_rejects_legitimate_numbers() {
 
 #[test]
 fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry() {
-    let make_file_segs = |filename: &str, segs: &[(&str, u32, u64)]| crate::nzb::NzbFile {
-        poster: "tester@example.com".into(),
-        date: 1_700_000_000,
-        subject: format!("\"{filename}\" yEnc (1/{})", segs.len().max(1)),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: segs
-            .iter()
-            .map(|&(mid, number, bytes)| crate::nzb::NzbSegment {
-                number,
-                bytes,
-                message_id: mid.into(),
-            })
-            .collect(),
-    };
+    let make_file_segs =
+        |filename: &str, segs: &[(&str, u32, u64)]| nzb_file_segs(filename, 1_700_000_000, segs);
 
     let make_job =
         |nzo_id: &str, work_dir: PathBuf, status: JobStatus, bytes_total: u64| JobRecord {
-            nzo_id: nzo_id.into(),
             name: format!("Job-{nzo_id}"),
-            source: JobSource {
-                kind: "file".into(),
-                origin: "subset_dup.nzb".into(),
-                original_filename: Some("subset_dup.nzb".into()),
-            },
+            source: JobSource::test_new("file", "subset_dup.nzb", Some("subset_dup.nzb")),
             category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Delete,
             script: "None".into(),
-            password: None,
             status,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: String::new(),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 1,
-            created_at: 1_700_000_000,
-            completed_at: None,
             bytes_total,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
+            ..JobRecord::test_new(nzo_id, work_dir)
         };
 
     let dir = tempdir().unwrap();
@@ -912,9 +789,9 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
 
     // 2. Partial overlap that is NOT a subset (`{a, b}` vs `{b, c}`, plus `{p, q}` vs `{p, r}`
     //    and `{p, q}` vs `{p, r, s}` sharing the minimum message_id) -> ALL kept!
-    let overlap_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let overlap_nzb = nzb_doc(
+        "h_overlap",
+        vec![
             make_file_segs("ov_ab.bin", &[("a@ex", 1, 300), ("b@ex", 2, 300)]),
             make_file_segs("ov_bc.bin", &[("b@ex", 1, 300), ("c@ex", 2, 300)]),
             make_file_segs("ov_pq.bin", &[("p@ex", 1, 400), ("q@ex", 2, 400)]),
@@ -924,8 +801,7 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
                 &[("p@ex", 1, 400), ("r@ex", 2, 400), ("s@ex", 3, 400)],
             ),
         ],
-        content_hash: "h_overlap".into(),
-    };
+    );
     // Note: `ov_pr` ({p, r}) IS a strict subset of `ov_prs` ({p, r, s}), so `ov_pr` is dropped
     // while `ov_ab`, `ov_bc`, `ov_pq`, and `ov_prs` are ALL kept (none is a subset of another).
     let overlap_expected_bytes = 600 + 600 + 800 + 1200;
@@ -1106,14 +982,13 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
 
     // 4c. Deleted existing file does NOT suppress a retry file whose segments are a subset of it.
     store.mark_job_file_deleted("nzo_sub_ph", 0).unwrap(); // delete `nr.part2.rar` ({m1, m2, m3})
-    let deleted_subset_retry = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![make_file_segs(
+    let deleted_subset_retry = nzb_doc(
+        "h_sub_retry_deleted",
+        vec![make_file_segs(
             "nr.part2.restored.rar",
             &[("m1@ex", 1, 500), ("m2@ex", 2, 500)],
         )],
-        content_hash: "h_sub_retry_deleted".into(),
-    };
+    );
     let restored = store
         .merge_retry_nzb_in_place_tx("nzo_sub_ph", &deleted_subset_retry, None)
         .unwrap()
@@ -1128,12 +1003,7 @@ fn subset_duplicate_nzb_files_are_dropped_in_both_orders_chains_and_merge_retry(
     assert!(final_names.contains(&"nr.part2.restored.rar".to_string()));
 
     // 5. Empty NZB returns 0 from `nzb_deduplicated_declared_bytes`.
-    let empty_nzb = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: Vec::new(),
-        content_hash: String::new(),
-    };
-    assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb), 0);
+    assert_eq!(nzb_deduplicated_declared_bytes(&empty_nzb()), 0);
 }
 
 #[test]
@@ -1203,64 +1073,27 @@ fn merge_retry_nzb_replaces_completed_rar_volume_on_incompatible_supplemental_so
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| crate::nzb::NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/3)"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: (1..=3u32)
-            .map(|n| crate::nzb::NzbSegment {
-                number: n,
-                bytes: seg_bytes,
-                message_id: format!("{prefix}-{n}@ex"),
-            })
-            .collect(),
+    let make_file = |filename: &str, prefix: &str, seg_bytes: u64, date: i64| {
+        nzb_file(filename, prefix, 3, seg_bytes, date)
     };
 
-    let orig = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_p102_orig",
+        vec![
             make_file("rel.part01.rar", "orig-p1", 128, 1_650_000_000),
             make_file("rel.part02.rar", "orig-p2", 128, 1_650_000_000),
         ],
-        content_hash: "h_p102_orig".into(),
-    };
+    );
     let job = JobRecord {
-        nzo_id: "nzo_p102_rar_incompat".into(),
         name: "RarIncompatRetry".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
         fail_message: "Missing segment 2 in rel.part02.rar".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_p102_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_p102_incompat"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
         bytes_total: 768,
         bytes_downloaded: 600,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_failed(
+            "nzo_p102_rar_incompat",
+            dir.path().join("work_p102_incompat"),
+            "h_p102_orig",
+        )
     };
     store.insert_job(&job, &orig).unwrap();
 
@@ -1286,14 +1119,13 @@ fn merge_retry_nzb_replaces_completed_rar_volume_on_incompatible_supplemental_so
         .unwrap();
 
     // Supplemental NZB from a DIFFERENT release (different Message-IDs, identical byte sizes).
-    let sup = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_p102_sup",
+        vec![
             make_file("rel.part01.rar", "sup-p1", 128, 1_750_000_000),
             make_file("rel.part02.rar", "sup-p2", 128, 1_750_000_000),
         ],
-        content_hash: "h_p102_sup".into(),
-    };
+    );
 
     let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
     assert_eq!(
@@ -1343,25 +1175,14 @@ fn merge_retry_nzb_reuses_completed_rar_volume_on_same_source_supplemental() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_file = |filename: &str, segs: &[(u32, &str)], date: i64| crate::nzb::NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/{})", segs.len()),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: segs
-            .iter()
-            .map(|(n, mid)| crate::nzb::NzbSegment {
-                number: *n,
-                bytes: 128,
-                message_id: (*mid).into(),
-            })
-            .collect(),
+    let make_file = |filename: &str, segs: &[(u32, &str)], date: i64| {
+        let mapped: Vec<(&str, u32, u64)> = segs.iter().map(|&(n, mid)| (mid, n, 128)).collect();
+        nzb_file_segs(filename, date, &mapped)
     };
 
-    let orig = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let orig = nzb_doc(
+        "h_p102_same_orig",
+        vec![
             make_file(
                 "rel.part01.rar",
                 &[(1, "same-p1-1@ex"), (2, "same-p1-2@ex")],
@@ -1370,43 +1191,17 @@ fn merge_retry_nzb_reuses_completed_rar_volume_on_same_source_supplemental() {
             // Original NZB is missing seg 2 of rel.part02.rar
             make_file("rel.part02.rar", &[(1, "same-p2-1@ex")], 1_650_000_000),
         ],
-        content_hash: "h_p102_same_orig".into(),
-    };
+    );
     let job = JobRecord {
-        nzo_id: "nzo_p102_rar_same".into(),
         name: "RarSameSourceRetry".into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
         fail_message: "Missing segment 2 in rel.part02.rar".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: "h_p102_same_orig".into(),
-        failure_url: None,
-        work_dir: dir.path().join("work_p102_same"),
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
         bytes_total: 384,
         bytes_downloaded: 360,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+        ..JobRecord::test_failed(
+            "nzo_p102_rar_same",
+            dir.path().join("work_p102_same"),
+            "h_p102_same_orig",
+        )
     };
     store.insert_job(&job, &orig).unwrap();
 
@@ -1427,9 +1222,9 @@ fn merge_retry_nzb_reuses_completed_rar_volume_on_same_source_supplemental() {
         .unwrap();
 
     // Same-source supplemental NZB: `rel.part01.rar` shares exact Message-IDs, `rel.part02.rar` adds seg 2.
-    let sup = crate::nzb::NzbDocument {
-        meta: Default::default(),
-        files: vec![
+    let sup = nzb_doc(
+        "h_p102_same_sup",
+        vec![
             make_file(
                 "rel.part01.rar",
                 &[(1, "same-p1-1@ex"), (2, "same-p1-2@ex")],
@@ -1441,8 +1236,7 @@ fn merge_retry_nzb_reuses_completed_rar_volume_on_same_source_supplemental() {
                 1_650_000_000,
             ),
         ],
-        content_hash: "h_p102_same_sup".into(),
-    };
+    );
 
     let (added, replaced) = store.merge_retry_nzb_detailed(&job.nzo_id, &sup).unwrap();
     assert_eq!(
@@ -1478,12 +1272,20 @@ fn file_has_archive_or_par2_magic_detects_rar_7z_zip_par2_and_rejects_other() {
     let cases: &[(&str, &[u8], bool)] = &[
         ("rar4_obf", b"Rar!\x1a\x07\x00rest", true),
         ("rar5_obf", b"Rar!\x1a\x07\x01\x00rest", true),
-        ("sevenz_obf", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4], true),
+        (
+            "sevenz_obf",
+            &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4],
+            true,
+        ),
         ("zip_local", b"PK\x03\x04rest", true),
         ("zip_eocd", b"PK\x05\x06rest", true),
         ("zip_span", b"PK\x07\x08rest", true),
         ("par2_obf", b"PAR2\x00PKTrest", true),
-        ("mkv_ebml", &[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81], false),
+        (
+            "mkv_ebml",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81],
+            false,
+        ),
         ("too_short", b"PK\x03", false),
         ("empty", b"", false),
     ];
@@ -1506,96 +1308,42 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
 
-    let make_file = |filename: &str, prefix: &str, seg_count: u32, date: i64| crate::nzb::NzbFile {
-        poster: "p@ex".into(),
-        date,
-        subject: format!("\"{filename}\" yEnc (1/{seg_count})"),
-        filename: filename.into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: (1..=seg_count)
-            .map(|n| crate::nzb::NzbSegment {
-                number: n,
-                bytes: 128,
-                message_id: format!("{prefix}-{n}@ex"),
-            })
-            .collect(),
+    let make_file = |filename: &str, prefix: &str, seg_count: u32, date: i64| {
+        nzb_file(filename, prefix, seg_count, 128, date)
     };
-    let make_job = |nzo_id: &str, work_dir: PathBuf, content_hash: &str| JobRecord {
-        nzo_id: nzo_id.into(),
-        name: nzo_id.into(),
-        source: JobSource {
-            kind: "upload".into(),
-            origin: "orig.nzb".into(),
-            original_filename: Some("orig.nzb".into()),
-        },
-        category: "*".into(),
-        priority: Priority::Normal,
-        pp_level: PostProcessLevel::Unpack,
-        script: String::new(),
-        password: None,
-        status: JobStatus::Failed,
-        paused: false,
-        fail_message: "Download failed".into(),
-        recovered_incomplete: false,
-        recovered_files: 0,
-        recovered_segments: 0,
-        warnings: Vec::new(),
-        content_hash: content_hash.into(),
-        failure_url: None,
-        work_dir,
-        final_dir: None,
-        queue_order: 1,
-        created_at: 1_650_000_100,
-        completed_at: Some(1_650_000_200),
-        bytes_total: 512,
-        bytes_downloaded: 256,
-        post_date: Some(1_650_000_000),
-        retry_count: 0,
-        pre_check_done: false,
-        duplicate_of: None,
-        published: false,
-        stage_log: Vec::new(),
+    let make_job = |nzo_id: &str, work_dir: PathBuf, content_hash: &str| {
+        JobRecord::test_failed(nzo_id, work_dir, content_hash)
     };
 
     // 1. Old RAR + old PAR2 replaced cleanly with new RAR + new PAR2 (no stale .par2 or .1.par2).
     {
         let nzo_id = "nzo_modeb_rar_par2";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_1",
+            vec![
                 make_file("movie.part1.rar", "a-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "a-p2", 2, 1_650_000_000),
                 make_file("movie.par2", "a-par", 1, 1_650_000_000),
                 make_file("movie.vol00+05.par2", "a-vol", 1, 1_650_000_000),
             ],
-            content_hash: "h_orig_1".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w1"), "h_orig_1");
         store.insert_job(&job, &orig).unwrap();
         for fidx in [0usize, 2, 3] {
-            let segs = store.get_file_segments(nzo_id, fidx).unwrap();
-            for s in segs {
-                store
-                    .mark_segment_verified(nzo_id, fidx, s.seg_number, 0, 120, 1)
-                    .unwrap();
-            }
-            store
-                .update_job_file_meta(nzo_id, fidx, Some(240), None, true)
-                .unwrap();
+            mark_file_completed(&store, nzo_id, fidx);
         }
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
             .unwrap();
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_1",
+            vec![
                 make_file("movie.part1.rar", "b-p1", 2, 1_750_000_000),
                 make_file("movie.part2.rar", "b-p2", 2, 1_750_000_000),
                 make_file("movie.par2", "b-par", 1, 1_750_000_000),
             ],
-            content_hash: "h_sup_1".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 5);
         replaced.sort();
@@ -1624,39 +1372,30 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     // 2. 3-vol -> 2-vol drops obsolete part3.rar (total files == 2, replaced includes part3.rar).
     {
         let nzo_id = "nzo_modeb_3to2";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_2",
+            vec![
                 make_file("set.part1.rar", "a3-p1", 2, 1_650_000_000),
                 make_file("set.part2.rar", "a3-p2", 2, 1_650_000_000),
                 make_file("set.part3.rar", "a3-p3", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_2".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w2"), "h_orig_2");
         store.insert_job(&job, &orig).unwrap();
         for fidx in [0usize, 1] {
-            for seg in 1..=2u32 {
-                store
-                    .mark_segment_verified(nzo_id, fidx, seg, 0, 120, seg)
-                    .unwrap();
-            }
-            store
-                .update_job_file_meta(nzo_id, fidx, Some(240), None, true)
-                .unwrap();
+            mark_file_completed(&store, nzo_id, fidx);
         }
         store
             .mark_segments_state_batch(nzo_id, 2, &[(2, SegmentState::Missing, 2)])
             .unwrap();
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_2",
+            vec![
                 make_file("set.part1.rar", "b2-p1", 2, 1_750_000_000),
                 make_file("set.part2.rar", "b2-p2", 2, 1_750_000_000),
             ],
-            content_hash: "h_sup_2".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -1672,33 +1411,24 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     // 3. Case-changed MOVIE.PART1.RAR replaces movie.part1.rar cleanly.
     {
         let nzo_id = "nzo_modeb_case";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_3",
+            vec![
                 make_file("movie.part1.rar", "ac-p1", 2, 1_650_000_000),
                 make_file("movie.part2.rar", "ac-p2", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_3".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w3"), "h_orig_3");
         store.insert_job(&job, &orig).unwrap();
-        for seg in 1..=2u32 {
-            store
-                .mark_segment_verified(nzo_id, 0, seg, 0, 120, seg)
-                .unwrap();
-        }
-        store
-            .update_job_file_meta(nzo_id, 0, Some(240), None, true)
-            .unwrap();
+        mark_file_completed(&store, nzo_id, 0);
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_3",
+            vec![
                 make_file("MOVIE.PART1.RAR", "bc-p1", 2, 1_750_000_000),
                 make_file("MOVIE.PART2.RAR", "bc-p2", 2, 1_750_000_000),
             ],
-            content_hash: "h_sup_3".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -1715,33 +1445,24 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::write(work_dir.join("obf_vol_a"), b"Rar!\x1a\x07\x01\x00dummy").unwrap();
 
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_4",
+            vec![
                 make_file("obf_vol_a", "ao-1", 2, 1_650_000_000),
                 make_file("obf_vol_b", "ao-2", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_4".into(),
-        };
+        );
         let job = make_job(nzo_id, work_dir, "h_orig_4");
         store.insert_job(&job, &orig).unwrap();
-        for seg in 1..=2u32 {
-            store
-                .mark_segment_verified(nzo_id, 0, seg, 0, 120, seg)
-                .unwrap();
-        }
-        store
-            .update_job_file_meta(nzo_id, 0, Some(240), None, true)
-            .unwrap();
+        mark_file_completed(&store, nzo_id, 0);
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let sup = nzb_doc(
+            "h_sup_4",
+            vec![
                 make_file("obf_vol_a", "bo-1", 2, 1_750_000_000),
                 make_file("obf_vol_b", "bo-2", 2, 1_750_000_000),
             ],
-            content_hash: "h_sup_4".into(),
-        };
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 4);
         replaced.sort();
@@ -1759,70 +1480,55 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     // 5a. Single-missing-volume part2.rar repost stays in Mode A and preserves completed part1.rar.
     {
         let nzo_id = "nzo_modea_single_vol";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_5a",
+            vec![
                 make_file("rel.part1.rar", "as-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "as-p2", 2, 1_650_000_000),
             ],
-            content_hash: "h_orig_5a".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w5a"), "h_orig_5a");
         store.insert_job(&job, &orig).unwrap();
-        for seg in 1..=2u32 {
-            store
-                .mark_segment_verified(nzo_id, 0, seg, 0, 120, seg)
-                .unwrap();
-        }
-        store
-            .update_job_file_meta(nzo_id, 0, Some(240), None, true)
-            .unwrap();
+        mark_file_completed(&store, nzo_id, 0);
         store
             .mark_segments_state_batch(nzo_id, 1, &[(2, SegmentState::Missing, 2)])
             .unwrap();
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("rel.part2.rar", "bs-p2", 2, 1_750_000_000)],
-            content_hash: "h_sup_5a".into(),
-        };
+        let sup = nzb_doc(
+            "h_sup_5a",
+            vec![make_file("rel.part2.rar", "bs-p2", 2, 1_750_000_000)],
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         assert_eq!(replaced, vec!["rel.part2.rar".to_string()]);
         let files = store.get_job_files(nzo_id).unwrap();
         assert_eq!(files.len(), 2);
-        assert!(files[0].completed, "part1.rar must stay completed in Mode A");
+        assert!(
+            files[0].completed,
+            "part1.rar must stay completed in Mode A"
+        );
         assert!(!files[1].completed, "part2.rar must be replaced");
     }
 
     // 5b. PAR2-only supplement stays in Mode A and preserves completed part1.rar.
     {
         let nzo_id = "nzo_modea_par2_only";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_5b",
+            vec![
                 make_file("rel.part1.rar", "ap-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "ap-p2", 2, 1_650_000_000),
                 make_file("rel.par2", "ap-par", 1, 1_650_000_000),
             ],
-            content_hash: "h_orig_5b".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w5b"), "h_orig_5b");
         store.insert_job(&job, &orig).unwrap();
-        for seg in 1..=2u32 {
-            store
-                .mark_segment_verified(nzo_id, 0, seg, 0, 120, seg)
-                .unwrap();
-        }
-        store
-            .update_job_file_meta(nzo_id, 0, Some(240), None, true)
-            .unwrap();
+        mark_file_completed(&store, nzo_id, 0);
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("rel.vol05+10.par2", "bp-vol", 1, 1_750_000_000)],
-            content_hash: "h_sup_5b".into(),
-        };
+        let sup = nzb_doc(
+            "h_sup_5b",
+            vec![make_file("rel.vol05+10.par2", "bp-vol", 1, 1_750_000_000)],
+        );
         let (added, replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 1);
         assert!(replaced.is_empty());
@@ -1847,40 +1553,26 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
     //     and evicts stale rel.par2 (different Message-ID) so it cannot revert part1.rar.
     {
         let nzo_id = "nzo_modea_single_first_vol";
-        let orig = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![
+        let orig = nzb_doc(
+            "h_orig_5c",
+            vec![
                 make_file("rel.part1.rar", "af-p1", 2, 1_650_000_000),
                 make_file("rel.part2.rar", "af-p2", 2, 1_650_000_000),
                 make_file("rel.par2", "af-par", 1, 1_650_000_000),
             ],
-            content_hash: "h_orig_5c".into(),
-        };
+        );
         let job = make_job(nzo_id, dir.path().join("w5c"), "h_orig_5c");
         store.insert_job(&job, &orig).unwrap();
         store
             .mark_segments_state_batch(nzo_id, 0, &[(1, SegmentState::Missing, 2)])
             .unwrap();
-        for seg in 1..=2u32 {
-            store
-                .mark_segment_verified(nzo_id, 1, seg, 0, 120, seg)
-                .unwrap();
-        }
-        store
-            .update_job_file_meta(nzo_id, 1, Some(240), None, true)
-            .unwrap();
-        store
-            .mark_segment_verified(nzo_id, 2, 1, 0, 120, 1)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, 2, Some(120), None, true)
-            .unwrap();
+        mark_file_completed(&store, nzo_id, 1);
+        mark_file_completed(&store, nzo_id, 2);
 
-        let sup = crate::nzb::NzbDocument {
-            meta: Default::default(),
-            files: vec![make_file("rel.part1.rar", "bf-p1", 2, 1_750_000_000)],
-            content_hash: "h_sup_5c".into(),
-        };
+        let sup = nzb_doc(
+            "h_sup_5c",
+            vec![make_file("rel.part1.rar", "bf-p1", 2, 1_750_000_000)],
+        );
         let (added, mut replaced) = store.merge_retry_nzb_detailed(nzo_id, &sup).unwrap();
         assert_eq!(added, 2);
         replaced.sort();
@@ -1891,7 +1583,10 @@ fn merge_retry_nzb_mode_b_full_archive_replacement_and_mode_a_guards() {
         let files = store.get_job_files(nzo_id).unwrap();
         assert_eq!(files.len(), 2);
         assert!(!files[0].completed, "part1.rar must be replaced");
-        assert!(files[1].completed, "part2.rar must stay completed in Mode A");
+        assert!(
+            files[1].completed,
+            "part2.rar must stay completed in Mode A"
+        );
         assert!(
             !files.iter().any(|f| f.filename == "rel.par2"),
             "stale rel.par2 must be evicted so it cannot revert replaced rel.part1.rar"

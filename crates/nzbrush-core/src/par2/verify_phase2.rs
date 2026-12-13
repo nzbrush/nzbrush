@@ -964,7 +964,9 @@ pub(super) fn verify_par2_set_phase2_inner(
 
                         for &(sidx, offset, want_len) in &matched_slices {
                             if still_damaged.contains(&sidx) {
-                                donor_slices.entry(sidx).or_insert((e_idx, offset, want_len));
+                                donor_slices
+                                    .entry(sidx)
+                                    .or_insert((e_idx, offset, want_len));
                             }
                         }
 
