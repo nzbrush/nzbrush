@@ -1,8 +1,9 @@
-use super::tests::{sample_nzb, setup_test_api};
-use nzbrush_core::state::HistoryRecord;
+use super::tests::{make_stored_zip, sample_nzb, test_history_record, TestApiHarness};
+use nzbrush_core::config::{CategoryConfig, PostProcessLevel};
+use nzbrush_core::state::JobStatus;
 use nzbrush_engine::engine::AddJobOptions;
 use reqwest::multipart;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// `retry` / `retry_all` answer like RC3: a started retry returns the new attempt ID, a refused
 /// one `{"status": false, "error": ...}` with HTTP 200, and `retry_all` lists the new IDs.
@@ -12,17 +13,8 @@ async fn test_retry_and_retry_all_response_shapes() {
     use axum::Router;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let (_tmp, engine, base, handle) = setup_test_api(false).await;
-    let client = reqwest::Client::new();
-    let api = |q: &str| format!("{base}?apikey=test-api-key&output=json&{q}");
-    let get_json = |url: String| {
-        let client = client.clone();
-        async move {
-            let resp = client.get(url).send().await.unwrap();
-            assert_eq!(resp.status(), 200);
-            resp.json::<Value>().await.unwrap()
-        }
-    };
+    let api = TestApiHarness::new(false).await;
+    let engine = api.engine.clone();
 
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
@@ -39,18 +31,14 @@ async fn test_retry_and_retry_all_response_shapes() {
         let _ = axum::serve(listener, router).await;
     });
 
-    let missing = get_json(api("mode=retry")).await;
     assert_eq!(
-        missing,
-        serde_json::json!({"status": false, "error": "item does not exist"})
+        api.get_json("mode=retry").await,
+        json!({"status": false, "error": "item does not exist"})
     );
-    let bogus = get_json(api("mode=retry&value=NZBrush_nzo_bogus")).await;
+    let bogus = api.get_json("mode=retry&value=NZBrush_nzo_bogus").await;
     assert_eq!(bogus["status"], false);
     assert!(bogus["error"].is_string());
-    assert_eq!(
-        get_json(api("mode=retry_all")).await,
-        serde_json::json!({"status": []})
-    );
+    assert_eq!(api.get_json("mode=retry_all").await, json!({"status": []}));
 
     let wait_failed = |id: String| {
         let engine = engine.clone();
@@ -69,32 +57,26 @@ async fn test_retry_and_retry_all_response_shapes() {
         }
     };
     let url = format!("http://{addr}/getnzb?id=7");
-    let added = client
-        .get(api("mode=addurl"))
-        .query(&[("name", url.as_str()), ("pp", "1")])
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let added = api
+        .get_json_params("mode=addurl", &[("name", url.as_str()), ("pp", "1")])
+        .await;
     let first = added["nzo_ids"][0].as_str().unwrap().to_owned();
     wait_failed(first.clone()).await;
-    let hist = get_json(api("mode=history")).await;
+    let hist = api.get_json("mode=history").await;
     let slot = &hist["history"]["slots"][0];
     assert_eq!(slot["nzo_id"], first.as_str());
     assert_eq!(slot["retry"], true);
 
-    let retried = get_json(api(&format!("mode=retry&value={first}"))).await;
+    let retried = api.get_json(&format!("mode=retry&value={first}")).await;
     assert_eq!(retried["status"], true);
     let second = retried["nzo_id"].as_str().unwrap().to_owned();
     assert_ne!(second, first);
-    let again = get_json(api(&format!("mode=retry&value={first}"))).await;
+    let again = api.get_json(&format!("mode=retry&value={first}")).await;
     assert_eq!(again["status"], false);
     wait_failed(second.clone()).await;
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    let all = get_json(api("mode=retry_all")).await;
+    let all = api.get_json("mode=retry_all").await;
     let ids = all["status"].as_array().unwrap();
     assert_eq!(ids.len(), 1);
     let third = ids[0].as_str().unwrap().to_owned();
@@ -108,21 +90,15 @@ async fn test_retry_and_retry_all_response_shapes() {
         "nzbfile",
         multipart::Part::bytes(sample_nzb().into_bytes()).file_name("manual.nzb"),
     );
-    let replaced: Value = client
-        .post(api(&format!("mode=retry&value={third}")))
-        .multipart(form)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let replaced: Value = api
+        .post_multipart_json(&format!("mode=retry&value={third}"), form)
+        .await;
     assert_eq!(replaced["status"], true, "{replaced}");
     let manual = replaced["nzo_id"].as_str().unwrap();
     assert_ne!(manual, third.as_str());
     let job = engine.get_job(manual).unwrap().unwrap();
     assert_eq!(job.source.kind, "upload");
-    assert_eq!(job.pp_level, nzbrush_core::config::PostProcessLevel::Repair);
+    assert_eq!(job.pp_level, PostProcessLevel::Repair);
     assert!(engine.get_history_item(&third).unwrap().is_none());
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(
@@ -135,47 +111,22 @@ async fn test_retry_and_retry_all_response_shapes() {
     // A failed row with nothing left to retry from is not retryable, but an uploaded NZB
     // starts a new attempt in its place.
     let now = jiff::Timestamp::now().as_second();
-    let rec = HistoryRecord {
-        nzo_id: "hist-gone".into(),
-        name: "GoneJob".into(),
-        nzb_name: "gone.nzb".into(),
-        category: "*".into(),
-        pp: "D".into(),
-        script: String::new(),
-        status: "Failed".into(),
-        fail_message: "Download failed".into(),
-        bytes: 0,
-        storage: String::new(),
-        path: String::new(),
-        completed: now,
-        download_time: 1,
-        postproc_time: 0,
-        archived: false,
-        stage_log: Vec::new(),
-        retry_count: 0,
-        password: None,
-        failure_url: None,
-        content_hash: String::new(),
-        perf_telemetry: None,
-    };
+    let mut rec = test_history_record("hist-gone", "GoneJob", "Failed", now);
+    rec.nzb_name = "gone.nzb".into();
+    rec.fail_message = "Download failed".into();
     engine.upsert_history_record(&rec).unwrap();
-    let hist = get_json(api("mode=history&nzo_ids=hist-gone")).await;
+
+    let hist = api.get_json("mode=history&nzo_ids=hist-gone").await;
     assert_eq!(hist["history"]["slots"][0]["retry"], false);
-    let refused = get_json(api("mode=retry&value=hist-gone")).await;
+    let refused = api.get_json("mode=retry&value=hist-gone").await;
     assert_eq!(refused["status"], false);
     let form = multipart::Form::new().text("value", "hist-gone").part(
         "nzbfile",
         multipart::Part::bytes(sample_nzb().into_bytes()).file_name("gone.nzb"),
     );
-    let replaced: Value = client
-        .post(api("mode=retry&value=hist-gone"))
-        .multipart(form)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let replaced = api
+        .post_multipart_json("mode=retry&value=hist-gone", form)
+        .await;
     assert_eq!(replaced["status"], true, "{replaced}");
     let new_id = replaced["nzo_id"].as_str().unwrap();
     assert_ne!(new_id, "hist-gone");
@@ -183,53 +134,45 @@ async fn test_retry_and_retry_all_response_shapes() {
     assert_eq!(engine.get_job(new_id).unwrap().unwrap().name, "GoneJob");
 
     nf_handle.abort();
-    handle.abort();
 }
 
 #[tokio::test]
 async fn test_cancel_pp_response_shapes() {
-    let (_tmp, engine, base, handle) = setup_test_api(false).await;
-    let client = reqwest::Client::new();
-    let api = |q: &str| format!("{base}?apikey=test-api-key&output=json&{q}");
-    let get_json = |url: String| {
-        let client = client.clone();
-        async move {
-            let resp = client.get(url).send().await.unwrap();
-            assert_eq!(resp.status(), 200);
-            resp.json::<Value>().await.unwrap()
-        }
-    };
-    let not_found = serde_json::json!({"status": false, "error": "item does not exist"});
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    let not_found = json!({"status": false, "error": "item does not exist"});
 
-    assert_eq!(get_json(api("mode=cancel_pp")).await, not_found);
+    assert_eq!(api.get_json("mode=cancel_pp").await, not_found);
     assert_eq!(
-        get_json(api("mode=cancel_pp&value=NZBrush_nzo_bogus")).await,
+        api.get_json("mode=cancel_pp&value=NZBrush_nzo_bogus").await,
         not_found
     );
 
     // A job waiting for a post-processing slot is reported and left alone.
     engine.pause_global(None).await;
     engine.pause_pp();
-    let add = engine
+    let id = engine
         .add_nzb_bytes(
             "sample.nzb",
             sample_nzb().as_bytes(),
             AddJobOptions::default(),
         )
         .await
-        .unwrap();
-    let id = add.nzo_ids[0].clone();
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
     let mut job = engine.get_job(&id).unwrap().unwrap();
-    job.status = nzbrush_core::state::JobStatus::Verifying;
+    job.status = JobStatus::Verifying;
     job.paused = false;
     engine.update_job_record(&job).unwrap();
     assert_eq!(
-        get_json(api(&format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus"))).await,
-        serde_json::json!({"status": true, "nzo_ids": [id]})
+        api.get_json(&format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus"))
+            .await,
+        json!({"status": true, "nzo_ids": [id]})
     );
     assert_eq!(
         engine.get_job(&id).unwrap().unwrap().status,
-        nzbrush_core::state::JobStatus::Verifying
+        JobStatus::Verifying
     );
 
     // A queued download is not post-processing.
@@ -247,59 +190,16 @@ async fn test_cancel_pp_response_shapes() {
         .nzo_ids[0]
         .clone();
     assert_eq!(
-        get_json(api(&format!("mode=cancel_pp&value={queued}"))).await,
+        api.get_json(&format!("mode=cancel_pp&value={queued}"))
+            .await,
         not_found
     );
-
-    handle.abort();
 }
 
 #[tokio::test]
 async fn test_retry_supplemental_zip_and_replacement_category_password_preservation() {
-    use nzbrush_core::config::CategoryConfig;
-
-    fn make_stored_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        crc = !crc;
-        let name_b = entry_name.as_bytes();
-        let data_len = data.len() as u32;
-        let name_len = name_b.len() as u16;
-        let mut out = Vec::new();
-        out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name_b);
-        out.extend_from_slice(data);
-        let cd_offset = out.len() as u32;
-        out.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&[0u8; 16]);
-        out.extend_from_slice(name_b);
-        let cd_len = (out.len() as u32) - cd_offset;
-        out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
-        out.extend_from_slice(&cd_len.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
-
-    let (_tmp, engine, base, handle) = setup_test_api(false).await;
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
     engine.pause_global(None).await;
     engine.update_config(|c| {
         c.categories.push(CategoryConfig {
@@ -307,49 +207,30 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
             ..Default::default()
         });
     });
-    let client = reqwest::Client::new();
-    let api = |q: &str| format!("{base}?apikey=test-api-key&output=json&{q}");
 
     // 1. Failed unpublished job retried via `mode=retry` with an uploaded `.zip` supplemental
     //    container carrying `{{SuppPw99}}` in the uploaded filename.
-    let add = engine
+    let old_id = engine
         .add_nzb_bytes(
             "base.nzb",
             sample_nzb().as_bytes(),
             AddJobOptions::default(),
         )
         .await
-        .unwrap();
-    let old_id = add.nzo_ids[0].clone();
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
     let mut failed_job = engine.get_job(&old_id).unwrap().unwrap();
-    failed_job.status = nzbrush_core::state::JobStatus::Failed;
+    failed_job.status = JobStatus::Failed;
     failed_job.fail_message = "Missing articles".into();
     engine.update_job_record(&failed_job).unwrap();
-    engine
-        .upsert_history_record(&HistoryRecord {
-            nzo_id: old_id.clone(),
-            name: "BaseJob".into(),
-            nzb_name: "base.nzb".into(),
-            category: "*".into(),
-            pp: "U".into(),
-            script: String::new(),
-            status: "Failed".into(),
-            fail_message: "Missing articles".into(),
-            bytes: 128,
-            storage: String::new(),
-            path: String::new(),
-            completed: 1_700_000_000,
-            download_time: 1,
-            postproc_time: 0,
-            archived: false,
-            stage_log: Vec::new(),
-            retry_count: 0,
-            password: None,
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: None,
-        })
-        .unwrap();
+
+    let mut base_rec = test_history_record(&old_id, "BaseJob", "Failed", 1_700_000_000);
+    base_rec.nzb_name = "base.nzb".into();
+    base_rec.pp = "U".into();
+    base_rec.fail_message = "Missing articles".into();
+    base_rec.bytes = 128;
+    engine.upsert_history_record(&base_rec).unwrap();
 
     let zip_bytes = make_stored_zip(
         "extra_recovery.nzb",
@@ -366,15 +247,9 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
         "nzbfile",
         multipart::Part::bytes(zip_bytes).file_name("supplemental{{SuppPw99}}.zip"),
     );
-    let retry_resp: Value = client
-        .post(api(&format!("mode=retry&value={old_id}")))
-        .multipart(form)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let retry_resp = api
+        .post_multipart_json(&format!("mode=retry&value={old_id}"), form)
+        .await;
     assert_eq!(retry_resp["status"], true, "{retry_resp}");
     let new_id = retry_resp["nzo_id"].as_str().unwrap();
     let retried_job = engine.get_job(new_id).unwrap().unwrap();
@@ -382,31 +257,14 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
 
     // 2. Replacement NZB retry on a History-only failed row in default category `"*"` preserves
     //    `hist.password` AND lets `{{movies}}` auto-categorize instead of forcing `"*"`!
-    engine
-        .upsert_history_record(&HistoryRecord {
-            nzo_id: "NZBrush_nzo_hist_only".into(),
-            name: "HistOnly".into(),
-            nzb_name: "hist.nzb".into(),
-            category: "*".into(),
-            pp: "U".into(),
-            script: String::new(),
-            status: "Failed".into(),
-            fail_message: "URL fetch failed".into(),
-            bytes: 0,
-            storage: String::new(),
-            path: String::new(),
-            completed: 1_700_000_010,
-            download_time: 0,
-            postproc_time: 0,
-            archived: false,
-            stage_log: Vec::new(),
-            retry_count: 0,
-            password: Some("SavedHistPw".into()),
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: None,
-        })
-        .unwrap();
+    let mut hist_only =
+        test_history_record("NZBrush_nzo_hist_only", "HistOnly", "Failed", 1_700_000_010);
+    hist_only.nzb_name = "hist.nzb".into();
+    hist_only.pp = "U".into();
+    hist_only.fail_message = "URL fetch failed".into();
+    hist_only.download_time = 0;
+    hist_only.password = Some("SavedHistPw".into());
+    engine.upsert_history_record(&hist_only).unwrap();
 
     let repl_form = multipart::Form::new()
         .text("value", "NZBrush_nzo_hist_only")
@@ -415,20 +273,12 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
             multipart::Part::bytes(sample_nzb().into_bytes())
                 .file_name("{{movies}}Replacement.nzb"),
         );
-    let repl_resp: Value = client
-        .post(api("mode=retry&value=NZBrush_nzo_hist_only"))
-        .multipart(repl_form)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let repl_resp = api
+        .post_multipart_json("mode=retry&value=NZBrush_nzo_hist_only", repl_form)
+        .await;
     assert_eq!(repl_resp["status"], true, "{repl_resp}");
     let repl_id = repl_resp["nzo_id"].as_str().unwrap();
     let repl_job = engine.get_job(repl_id).unwrap().unwrap();
     assert_eq!(repl_job.category, "movies");
     assert_eq!(repl_job.password.as_deref(), Some("SavedHistPw"));
-
-    handle.abort();
 }

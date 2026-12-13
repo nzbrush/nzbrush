@@ -1,37 +1,15 @@
-use super::tests::setup_test_api;
-use crate::spawn_http_server;
-use nzbrush_core::{
-    config::Config,
-    state::{HistoryRecord, JobPerfTelemetry},
-};
-use nzbrush_engine::engine::NzbEngine;
+use super::tests::{sample_nzb, test_history_record, TestApiHarness};
+use nzbrush_core::state::{JobPerfTelemetry, JobStatus};
+use nzbrush_engine::engine::AddJobOptions;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-async fn call(base: &str, query: &str) -> Value {
-    reqwest::get(format!("{base}?apikey=test-api-key&{query}"))
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn sabconnect_history_and_notification_contract_under_url_base() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path());
-    cfg.url_base = "/nzb/".into();
-    cfg.config_lock = true;
-    cfg.api_key = "test-api-key".into();
-    let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let ordinary = format!("http://{addr}/nzb/api");
-    let extension = format!("http://{addr}/nzb/sabconnect/api");
+    let api = TestApiHarness::with_url_base("/nzb/", true).await;
+    let engine = &api.engine;
+    let ordinary = api.api_client();
+    let extension = api.sabconnect();
     let now = jiff::Timestamp::now().as_second();
     for (i, (name, archive, status)) in [
         ("recent", false, "Completed"),
@@ -41,33 +19,13 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
     .into_iter()
     .enumerate()
     {
-        let rec = HistoryRecord {
-            nzo_id: format!("job-{i}"),
-            name: name.into(),
-            nzb_name: format!("{name}.nzb"),
-            category: "tv".into(),
-            pp: "D".into(),
-            script: String::new(),
-            status: status.into(),
-            fail_message: if status == "Failed" {
-                "Missing articles".into()
-            } else {
-                String::new()
-            },
-            bytes: 1024,
-            storage: String::new(),
-            path: String::new(),
-            completed: now - i as i64,
-            download_time: 1,
-            postproc_time: 0,
-            archived: archive,
-            stage_log: vec![],
-            retry_count: 0,
-            password: None,
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: None,
-        };
+        let mut rec = test_history_record(&format!("job-{i}"), name, status, now - i as i64);
+        rec.category = "tv".into();
+        if status == "Failed" {
+            rec.fail_message = "Missing articles".into();
+        }
+        rec.bytes = 1024;
+        rec.archived = archive;
         engine.upsert_history_record(&rec).unwrap();
     }
     let names = |value: &Value| {
@@ -78,44 +36,54 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
             .map(|s| s["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(call(&ordinary, "mode=queue").await["queue"]["speed"], "0 B");
-    assert_eq!(call(&extension, "mode=queue").await["queue"]["speed"], "0");
-    let mixed = call(&extension, "mode=history&archive=1&start=0&limit=10").await;
+    assert_eq!(
+        ordinary.get_json("mode=queue").await["queue"]["speed"],
+        "0 B"
+    );
+    assert_eq!(
+        extension.get_json("mode=queue").await["queue"]["speed"],
+        "0"
+    );
+    let mixed = extension
+        .get_json("mode=history&archive=1&start=0&limit=10")
+        .await;
     assert_eq!(names(&mixed), ["recent", "archived", "missing"]);
-    let page = call(&extension, "mode=history&archive=1&start=1&limit=1").await;
+    let page = extension
+        .get_json("mode=history&archive=1&start=1&limit=1")
+        .await;
     assert_eq!(names(&page), ["archived"]);
     assert_eq!(page["history"]["noofslots"], 3);
     assert_eq!(page["history"]["total_bytes"], 3072);
-    let empty = call(&extension, "mode=history&archive=1&start=20&limit=1").await;
+    let empty = extension
+        .get_json("mode=history&archive=1&start=20&limit=1")
+        .await;
     assert!(names(&empty).is_empty());
     assert_eq!(empty["history"]["noofslots_total"], 3);
     assert_eq!(
         empty["history"]["last_history_update"],
         engine.history_update_seq()
     );
-    let filtered = call(
-        &extension,
-        "mode=history&archive=1&failed_only=1&cat=tv&search=missing",
-    )
-    .await;
+    let filtered = extension
+        .get_json("mode=history&archive=1&failed_only=1&cat=tv&search=missing")
+        .await;
     assert_eq!(names(&filtered), ["missing"]);
     assert_eq!(filtered["history"]["noofslots_total"], 3);
     assert_eq!(filtered["history"]["total_bytes"], 1024);
-    let locked = reqwest::get(format!(
-        "{extension}?mode=config&name=set_pause&value=15&apikey=test-api-key"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(locked.status(), 403);
     assert_eq!(
-        call(&extension, "mode=queue").await["queue"]["paused"],
+        extension
+            .get_status("mode=config&name=set_pause&value=15")
+            .await,
+        403
+    );
+    assert_eq!(
+        extension.get_json("mode=queue").await["queue"]["paused"],
         false
     );
     assert_eq!(
-        names(&call(&ordinary, "mode=history&archive=1").await),
+        names(&ordinary.get_json("mode=history&archive=1").await),
         ["archived"]
     );
-    let notifications = call(&extension, "mode=history&limit=10").await;
+    let notifications = extension.get_json("mode=history&limit=10").await;
     assert_eq!(names(&notifications), ["recent", "missing"]);
     let slots = &notifications["history"]["slots"];
     assert_eq!(slots[0]["completed"], now);
@@ -123,68 +91,71 @@ async fn sabconnect_history_and_notification_contract_under_url_base() {
     assert_eq!(slots[0]["category"], "tv");
     assert_eq!(slots[1]["status"], "Failed");
     assert_eq!(slots[1]["fail_message"], "Missing articles");
+
     // Insert in reverse ID order, with the same completion second on both pages.
     for id in ["job-2", "job-1", "job-0"] {
         let mut rec = engine.get_history_item(id).unwrap().unwrap();
         rec.completed = now;
         engine.upsert_history_record(&rec).unwrap();
     }
-    for url in [&ordinary, &extension] {
+    for ep in [&ordinary, &extension] {
         for (start, name) in [(0, "recent"), (1, "missing")] {
             let query = format!("mode=history&archive=0&cat=tv&start={start}&limit=1");
-            assert_eq!(names(&call(url, &query).await), [name]);
+            assert_eq!(names(&ep.get_json(&query).await), [name]);
         }
     }
-    let unauthorized = reqwest::get(format!("{extension}?mode=history&apikey=incorrect"))
-        .await
-        .unwrap();
-    assert_eq!(unauthorized.status(), 401);
-    task.abort();
+    assert_eq!(
+        extension.get_status("mode=history&apikey=incorrect").await,
+        401
+    );
 }
 
 #[tokio::test]
 async fn sabconnect_timed_pause_and_cancel() {
-    let (_tmp, _engine, base, task) = setup_test_api(false).await;
-    let base = base.replace("/api", "/sabconnect/api");
+    let api = TestApiHarness::new(false).await;
+    let ext = api.sabconnect();
     for cancel in ["0", "", "invalid", "15.5", "-1"] {
         assert_eq!(
-            call(&base, "mode=config&name=set_pause&value=15").await,
+            ext.get_json("mode=config&name=set_pause&value=15").await,
             json!({"status": true})
         );
-        let queue = call(&base, "mode=queue").await;
+        let queue = ext.get_json("mode=queue").await;
         assert_eq!(queue["queue"]["paused"], true);
         let time = queue["queue"]["pause_int"].as_str().unwrap();
         assert!(time.starts_with("14:") || time == "15:00", "{time}");
         assert_eq!(
-            call(&base, &format!("mode=config&name=set_pause&value={cancel}")).await["status"],
+            ext.get_json(&format!("mode=config&name=set_pause&value={cancel}"))
+                .await["status"],
             true
         );
-        let queue = call(&base, "mode=queue").await;
-        assert_eq!(queue["queue"]["paused"], false);
+        assert_eq!(ext.get_json("mode=queue").await["queue"]["paused"], false);
     }
-    call(&base, "mode=config&name=set_pause&value=1").await;
+    ext.get_json("mode=config&name=set_pause&value=1").await;
     for value in ["525601", "18446744073709551616"] {
-        let url = format!("{base}?mode=config&name=set_pause&value={value}&apikey=test-api-key");
-        assert_eq!(reqwest::get(url).await.unwrap().status(), 400);
-        assert_eq!(call(&base, "mode=queue").await["queue"]["paused"], true);
+        assert_eq!(
+            ext.get_status(&format!("mode=config&name=set_pause&value={value}"))
+                .await,
+            400
+        );
+        assert_eq!(ext.get_json("mode=queue").await["queue"]["paused"], true);
     }
-    task.abort();
 }
 
 #[tokio::test]
 async fn sabconnect_shutdown_acknowledges_then_closes_listener() {
-    let (_tmp, engine, base, task) = setup_test_api(false).await;
-    let base = base.replace("/api", "/sabconnect/api");
-    assert_eq!(call(&base, "mode=shutdown").await["status"], true);
+    let mut api = TestApiHarness::new(false).await;
+    let ext = api.sabconnect();
+    let task = api.take_server_handle();
+    assert_eq!(ext.get_json("mode=shutdown").await["status"], true);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), engine.wait_for_shutdown())
+    tokio::time::timeout(Duration::from_secs(1), api.engine.wait_for_shutdown())
         .await
         .unwrap();
-    assert!(!engine.restart_requested());
-    assert!(reqwest::get(format!("{base}?mode=version")).await.is_err());
+    assert!(!api.engine.restart_requested());
+    assert!(ext.raw_get("mode=version").send().await.is_err());
 }
 
 #[test]
@@ -205,9 +176,9 @@ fn sabconnect_speed_with_client_suffix() {
 #[tokio::test]
 async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
     use nzbrush_core::config::InetExposure::*;
-    let (_tmp, engine, base, task) = setup_test_api(false).await;
-    let base = base.replace("/api", "/sabconnect/api");
-    let client = reqwest::Client::new();
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    let ext = api.sabconnect();
     let remote = |req: reqwest::RequestBuilder| req.header("X-Forwarded-For", "203.0.113.15");
     engine.update_config(|cfg| {
         cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
@@ -222,13 +193,10 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
         (FullWeb, true),
     ] {
         engine.update_config(|cfg| cfg.inet_exposure = level);
-        let req = client.get(&base).query(&[
-            ("mode", "config"),
-            ("name", "set_pause"),
-            ("value", "1"),
-            ("apikey", "test-api-key"),
-        ]);
-        let resp = remote(req).send().await.unwrap();
+        let resp = remote(ext.authed_get("mode=config&name=set_pause&value=1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(
             resp.status().as_u16(),
             if allowed { 200 } else { 403 },
@@ -238,10 +206,8 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
         engine.resume_global().await;
     }
     engine.update_config(|cfg| cfg.inet_exposure = FullWebNoConfig);
-    let config_url = format!("{base}?mode=config&apikey=test-api-key");
     let form = |name| {
-        client
-            .post(&config_url)
+        ext.authed_post("mode=config")
             .form(&[("name", name), ("value", "15")])
     };
     assert_eq!(
@@ -254,9 +220,12 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
         remote(form("speedlimit")).send().await.unwrap().status(),
         403
     );
-    let limited = format!("{base}?mode=config&name=set_pause&value=1&apikey=add-only-key");
     assert_eq!(
-        remote(client.get(limited)).send().await.unwrap().status(),
+        remote(ext.authed_get("mode=config&name=set_pause&value=1&apikey=add-only-key"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         403
     );
     engine.update_config(|cfg| cfg.config_lock = true);
@@ -265,13 +234,15 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
         403
     );
     assert!(!engine.is_global_paused());
-    let ordinary = format!("{base}?mode=pause&apikey=test-api-key");
     assert_eq!(
-        remote(client.get(ordinary)).send().await.unwrap().status(),
+        remote(ext.authed_get("mode=pause"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         200
     );
     assert!(engine.is_global_paused());
-    task.abort();
 }
 
 /// Jobs past their transfer leave the Queue and lead History on both endpoints under a URL
@@ -279,49 +250,26 @@ async fn set_pause_through_trusted_proxy_obeys_exposure_key_and_lock() {
 /// counts matching active rows before slicing, and `last_history_update` moves with stages.
 #[tokio::test]
 async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
-    use nzbrush_core::state::JobStatus;
-    use nzbrush_engine::engine::AddJobOptions;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path());
-    cfg.url_base = "/nzb/".into();
-    cfg.api_key = "test-api-key".into();
-    let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let ordinary = format!("http://{addr}/nzb/api");
-    let extension = format!("http://{addr}/nzb/sabconnect/api");
+    let api = TestApiHarness::with_url_base("/nzb/", false).await;
+    let engine = &api.engine;
+    let ordinary = api.api_client();
+    let extension = api.sabconnect();
     let now = jiff::Timestamp::now().as_second();
     for (i, status) in ["Completed", "Failed"].into_iter().enumerate() {
-        let rec = HistoryRecord {
-            nzo_id: format!("final-{i}"),
-            name: format!("final{i}"),
-            nzb_name: format!("final{i}.nzb"),
-            category: "tv".into(),
-            pp: "D".into(),
-            script: String::new(),
-            status: status.into(),
-            fail_message: String::new(),
-            bytes: 1024,
-            storage: String::new(),
-            path: String::new(),
-            completed: now - i as i64,
-            download_time: 1,
-            postproc_time: 1,
-            archived: false,
-            stage_log: vec![],
-            retry_count: 0,
-            password: None,
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: None,
-        };
+        let mut rec = test_history_record(
+            &format!("final-{i}"),
+            &format!("final{i}"),
+            status,
+            now - i as i64,
+        );
+        rec.category = "tv".into();
+        rec.bytes = 1024;
+        rec.postproc_time = 1;
         engine.upsert_history_record(&rec).unwrap();
     }
     let mut ids = Vec::new();
     for i in 0..4 {
-        let nzb = super::tests::sample_nzb()
-            .replace("@example.invalid", &format!("-{i}@example.invalid"));
+        let nzb = sample_nzb().replace("@example.invalid", &format!("-{i}@example.invalid"));
         let opts = AddJobOptions {
             name: Some(format!("active{i}")),
             category: Some("*".into()),
@@ -351,15 +299,15 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
             .map(|s| s["nzo_id"].as_str().unwrap().to_owned())
             .collect()
     };
-    for url in [&ordinary, &extension] {
-        let queue = call(url, "mode=queue").await;
-        assert_eq!(slot_ids(&queue, "queue"), [ids[3].clone()], "{url}");
+    for ep in [&ordinary, &extension] {
+        let queue = ep.get_json("mode=queue").await;
+        assert_eq!(slot_ids(&queue, "queue"), [ids[3].clone()], "{}", ep.base);
         assert_eq!(queue["queue"]["noofslots_total"], 1);
         assert_eq!(queue["queue"]["pp_waiting"], 2);
 
-        let all = call(url, "mode=history").await;
+        let all = ep.get_json("mode=history").await;
         let h = &all["history"];
-        assert_eq!(h["ppslots"], 3, "{url}");
+        assert_eq!(h["ppslots"], 3, "{}", ep.base);
         assert_eq!(h["noofslots"], 5);
         assert_eq!(h["total_bytes"], 2048, "active rows carry no final bytes");
         let statuses: Vec<_> = h["slots"]
@@ -376,55 +324,57 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
         assert_eq!(h["slots"][0]["retry"], false);
 
         // A page straddling the active/final boundary keeps whole-query counts.
-        let page = call(url, "mode=history&start=2&limit=2").await;
+        let page = ep.get_json("mode=history&start=2&limit=2").await;
         assert_eq!(slot_ids(&page, "history"), [ids[2].as_str(), "final-0"]);
         assert_eq!(page["history"]["ppslots"], 3);
         assert_eq!(page["history"]["noofslots"], 5);
-        let tail = call(url, "mode=history&start=4&limit=5").await;
+        let tail = ep.get_json("mode=history&start=4&limit=5").await;
         assert_eq!(slot_ids(&tail, "history"), ["final-1"]);
 
-        let failed = call(url, "mode=history&failed_only=1").await;
+        let failed = ep.get_json("mode=history&failed_only=1").await;
         assert_eq!(slot_ids(&failed, "history"), ["final-1"]);
         assert_eq!(failed["history"]["ppslots"], 0);
-        let by_id = call(url, &format!("mode=history&nzo_ids={},final-0", ids[1])).await;
+        let by_id = ep
+            .get_json(&format!("mode=history&nzo_ids={},final-0", ids[1]))
+            .await;
         assert_eq!(slot_ids(&by_id, "history"), [ids[1].as_str(), "final-0"]);
         assert_eq!(by_id["history"]["ppslots"], 1);
-        let waiting = call(url, "mode=history&status=Queued").await;
+        let waiting = ep.get_json("mode=history&status=Queued").await;
         assert_eq!(
             slot_ids(&waiting, "history"),
             [ids[0].clone(), ids[1].clone()]
         );
-        let tv = call(url, "mode=history&cat=tv").await;
+        let tv = ep.get_json("mode=history&cat=tv").await;
         assert_eq!(tv["history"]["ppslots"], 0);
         assert_eq!(tv["history"]["noofslots"], 2);
-        let search = call(url, "mode=history&search=active2").await;
+        let search = ep.get_json("mode=history&search=active2").await;
         assert_eq!(slot_ids(&search, "history"), [ids[2].clone()]);
     }
     // An explicit archive query lists archived rows only; sabconnect++'s archive view is
     // the mixed list and keeps the active rows in front.
-    let archived = call(&ordinary, "mode=history&archive=1").await;
+    let archived = ordinary.get_json("mode=history&archive=1").await;
     assert_eq!(archived["history"]["ppslots"], 0);
     assert_eq!(archived["history"]["noofslots"], 0);
-    let mixed = call(&extension, "mode=history&archive=1&limit=4").await;
+    let mixed = extension.get_json("mode=history&archive=1&limit=4").await;
     assert_eq!(mixed["history"]["ppslots"], 3);
     assert_eq!(slot_ids(&mixed, "history")[3], "final-0");
 
     // The update marker answers "unchanged" and moves on every PP stage change.
-    let seq = call(&ordinary, "mode=history").await["history"]["last_history_update"]
+    let seq = ordinary.get_json("mode=history").await["history"]["last_history_update"]
         .as_i64()
         .unwrap();
-    for url in [&ordinary, &extension] {
-        let same = call(url, &format!("mode=history&last_history_update={seq}")).await;
+    for ep in [&ordinary, &extension] {
+        let same = ep
+            .get_json(&format!("mode=history&last_history_update={seq}"))
+            .await;
         assert_eq!(same, json!({ "history": false }));
     }
     let mut job = engine.get_job(&ids[2]).unwrap().unwrap();
     job.status = JobStatus::Moving;
     engine.update_job_record(&job).unwrap();
-    let moved = call(
-        &extension,
-        &format!("mode=history&last_history_update={seq}"),
-    )
-    .await;
+    let moved = extension
+        .get_json(&format!("mode=history&last_history_update={seq}"))
+        .await;
     assert!(moved["history"]["last_history_update"].as_i64().unwrap() > seq);
     assert_eq!(moved["history"]["slots"][2]["status"], "Moving");
     // Same-status writes (progress) leave it alone.
@@ -435,27 +385,18 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
     job.status = JobStatus::Completed;
     engine.update_job_record(&job).unwrap();
     assert!(engine.history_update_seq() > seq);
-    task.abort();
 }
 
 #[tokio::test]
 async fn cancel_pp_and_retry_answer_alike_on_both_endpoints_under_url_base() {
-    use nzbrush_core::state::JobStatus;
-    use nzbrush_engine::engine::AddJobOptions;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path());
-    cfg.url_base = "/nzb/".into();
-    cfg.api_key = "test-api-key".into();
-    let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
+    let api = TestApiHarness::with_url_base("/nzb/", false).await;
+    let engine = &api.engine;
     engine.pause_global(None).await;
     engine.pause_pp();
     let id = engine
         .add_nzb_bytes(
             "waiting.nzb",
-            super::tests::sample_nzb().as_bytes(),
+            sample_nzb().as_bytes(),
             AddJobOptions::default(),
         )
         .await
@@ -467,26 +408,29 @@ async fn cancel_pp_and_retry_answer_alike_on_both_endpoints_under_url_base() {
     job.paused = false;
     engine.update_job_record(&job).unwrap();
     let not_found = json!({"status": false, "error": "item does not exist"});
-    for path in ["/nzb/api", "/nzb/sabconnect/api"] {
-        let url = format!("http://{addr}{path}");
-        assert_eq!(call(&url, "mode=cancel_pp").await, not_found, "{path}");
+    for ep in [api.api_client(), api.sabconnect()] {
         assert_eq!(
-            call(
-                &url,
-                &format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus")
-            )
-            .await,
+            ep.get_json("mode=cancel_pp").await,
+            not_found,
+            "{}",
+            ep.base
+        );
+        assert_eq!(
+            ep.get_json(&format!("mode=cancel_pp&value={id},NZBrush_nzo_bogus"))
+                .await,
             json!({"status": true, "nzo_ids": [id]}),
-            "{path}"
+            "{}",
+            ep.base
         );
-        assert_eq!(call(&url, "mode=retry").await, not_found, "{path}");
+        assert_eq!(ep.get_json("mode=retry").await, not_found, "{}", ep.base);
         assert_eq!(
-            call(&url, "mode=retry_all").await,
+            ep.get_json("mode=retry_all").await,
             json!({"status": []}),
-            "{path}"
+            "{}",
+            ep.base
         );
-        let history = call(&url, "mode=history").await;
-        assert_eq!(history["history"]["ppslots"], 1, "{path}");
+        let history = ep.get_json("mode=history").await;
+        assert_eq!(history["history"]["ppslots"], 1, "{}", ep.base);
         assert_eq!(history["history"]["slots"][0]["nzo_id"], id.as_str());
         assert_eq!(history["history"]["slots"][0]["status"], "Queued");
     }
@@ -495,19 +439,12 @@ async fn cancel_pp_and_retry_answer_alike_on_both_endpoints_under_url_base() {
         engine.get_job(&id).unwrap().unwrap().status,
         JobStatus::Verifying
     );
-    task.abort();
 }
 
 #[tokio::test]
 async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(tmp.path());
-    cfg.url_base = "/nzb/".into();
-    cfg.api_key = "test-api-key".into();
-    let engine = NzbEngine::new(cfg).unwrap();
-    let (addr, task) = spawn_http_server(engine.clone(), "127.0.0.1:0")
-        .await
-        .unwrap();
+    let api = TestApiHarness::with_url_base("/nzb/", false).await;
+    let engine = &api.engine;
     let now = jiff::Timestamp::now().as_second();
 
     let telemetry = JobPerfTelemetry {
@@ -536,63 +473,26 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
         time_to_complete_wall_ms: Some(181),
     };
 
-    engine
-        .upsert_history_record(&HistoryRecord {
-            nzo_id: "job-with-perf".into(),
-            name: "perf_job".into(),
-            nzb_name: "perf_job.nzb".into(),
-            category: "tv".into(),
-            pp: "D".into(),
-            script: String::new(),
-            status: "Completed".into(),
-            fail_message: String::new(),
-            bytes: 4 * 1024 * 1024,
-            storage: "/tmp/complete/perf_job".into(),
-            path: "/tmp/incomplete/perf_job".into(),
-            completed: now,
-            download_time: 2,
-            postproc_time: 1,
-            archived: false,
-            stage_log: vec![],
-            retry_count: 0,
-            password: None,
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: Some(telemetry.clone()),
-        })
-        .unwrap();
+    let mut perf_rec = test_history_record("job-with-perf", "perf_job", "Completed", now);
+    perf_rec.category = "tv".into();
+    perf_rec.bytes = 4 * 1024 * 1024;
+    perf_rec.storage = "/tmp/complete/perf_job".into();
+    perf_rec.path = "/tmp/incomplete/perf_job".into();
+    perf_rec.download_time = 2;
+    perf_rec.postproc_time = 1;
+    perf_rec.perf_telemetry = Some(telemetry.clone());
+    engine.upsert_history_record(&perf_rec).unwrap();
 
-    engine
-        .upsert_history_record(&HistoryRecord {
-            nzo_id: "job-legacy".into(),
-            name: "legacy_job".into(),
-            nzb_name: "legacy_job.nzb".into(),
-            category: "tv".into(),
-            pp: "D".into(),
-            script: String::new(),
-            status: "Completed".into(),
-            fail_message: String::new(),
-            bytes: 1024,
-            storage: String::new(),
-            path: String::new(),
-            completed: now - 10,
-            download_time: 5,
-            postproc_time: 0,
-            archived: false,
-            stage_log: vec![],
-            retry_count: 0,
-            password: None,
-            failure_url: None,
-            content_hash: String::new(),
-            perf_telemetry: None,
-        })
-        .unwrap();
+    let mut legacy_rec = test_history_record("job-legacy", "legacy_job", "Completed", now - 10);
+    legacy_rec.category = "tv".into();
+    legacy_rec.bytes = 1024;
+    legacy_rec.download_time = 5;
+    engine.upsert_history_record(&legacy_rec).unwrap();
 
-    for path in ["/nzb/api", "/nzb/sabconnect/api"] {
-        let url = format!("http://{addr}{path}");
-        let resp = call(&url, "mode=history&limit=10").await;
+    for ep in [api.api_client(), api.sabconnect()] {
+        let resp = ep.get_json("mode=history&limit=10").await;
         let slots = resp["history"]["slots"].as_array().unwrap();
-        assert_eq!(slots.len(), 2, "{path}");
+        assert_eq!(slots.len(), 2, "{}", ep.base);
 
         let s_perf = &slots[0];
         assert_eq!(s_perf["nzo_id"], "job-with-perf");
@@ -625,6 +525,4 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
         assert!(s_legacy.get("postproc_time_ms").is_none());
         assert!(s_legacy.get("time_to_complete_ms").is_none());
     }
-
-    task.abort();
 }
