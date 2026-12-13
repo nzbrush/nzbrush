@@ -271,54 +271,27 @@ fn scan_rb_blocks_in_range(
         }
 
         // Stream-scan `[pos + 1..range_end)` in 64 KiB windows with 3-byte overlap for b"{RB}".
-        let mut chunk_pos = pos + 1;
-        let mut valid_prefix = 0usize;
-        let mut found_jump: Option<u64> = None;
-
-        while chunk_pos < range_end {
-            check_cancel(cancel)?;
-            let to_read = (range_end - chunk_pos).min(SCAN_CHUNK_SIZE as u64) as usize;
-            file.seek(SeekFrom::Start(chunk_pos))?;
-            file.read_exact(&mut scan_buf[valid_prefix..valid_prefix + to_read])?;
-            let window_len = valid_prefix + to_read;
-            let window_base = chunk_pos - (valid_prefix as u64);
-
-            let mut search_from = 0usize;
-            while search_from + RAR5_RB_MAGIC.len() <= window_len {
-                let Some(rel) = scan_buf[search_from..window_len]
-                    .windows(RAR5_RB_MAGIC.len())
-                    .position(|w| w == RAR5_RB_MAGIC)
-                else {
-                    break;
-                };
-                let match_in_window = search_from + rel;
-                let cand_off = window_base + (match_in_window as u64);
+        let found_jump = scan_file_range_for_magic_with_buf(
+            file,
+            pos + 1,
+            range_end,
+            RAR5_RB_MAGIC,
+            &mut scan_buf,
+            cancel,
+            |f, cand_off| {
                 if cand_off + (RAR5_RB_FIXED_HEADER_LEN as u64) > range_end {
-                    break;
+                    return Ok(None);
                 }
                 if let Some(blk) =
-                    validate_rb_block_at(file, file_len, range_end, cand_off, &mut scratch, cancel)?
+                    validate_rb_block_at(f, file_len, range_end, cand_off, &mut scratch, cancel)?
                 {
                     let next_pos = blk.block_offset + (blk.rec_block_size as u64);
                     blocks.push(blk);
-                    found_jump = Some(next_pos);
-                    break;
+                    return Ok(Some(next_pos));
                 }
-                search_from = match_in_window + 1;
-            }
-
-            if found_jump.is_some() {
-                break;
-            }
-
-            if window_len >= overlap {
-                scan_buf.copy_within(window_len - overlap..window_len, 0);
-                valid_prefix = overlap;
-            } else {
-                valid_prefix = window_len;
-            }
-            chunk_pos += to_read as u64;
-        }
+                Ok(None)
+            },
+        )?;
 
         match found_jump {
             Some(next_pos) => pos = next_pos,

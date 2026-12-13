@@ -1060,3 +1060,191 @@ pub enum ExtractOutcome {
     },
     Corrupt(String),
 }
+
+pub(super) const MAX_ALT_VOLUME_RETRIES: usize = 16;
+
+/// Build up to `cap` deduplicated alternate volume plans from per-slot ranked candidate lists
+/// (where `ranked_slots[i][0]` is the highest-ranked candidate for slot `i`), excluding `primary`.
+///
+/// Order of candidate plans:
+/// 1. `best_plan` (`ranked_slots[i][0]` across all slots)
+/// 2. Single-slot substitutions from `primary` and from `best_plan`
+/// 3. Bounded Cartesian combinations across differing slots when `2+` slots have alternates
+pub(super) fn build_ranked_alternate_volume_plans(
+    primary: &[PathBuf],
+    ranked_slots: &[Vec<PathBuf>],
+    cap: usize,
+) -> (Vec<PathBuf>, Vec<Vec<PathBuf>>) {
+    let diff_slot_indices: Vec<usize> = ranked_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, cands)| cands.len() > 1)
+        .map(|(i, _)| i)
+        .collect();
+    if diff_slot_indices.is_empty() {
+        return (primary.to_vec(), Vec::new());
+    }
+
+    let best_plan: Vec<PathBuf> = ranked_slots
+        .iter()
+        .filter_map(|cands| cands.first().cloned())
+        .collect();
+
+    let mut tried: HashSet<Vec<PathBuf>> = HashSet::new();
+    tried.insert(primary.to_vec());
+    let mut plans: Vec<Vec<PathBuf>> = Vec::new();
+    let mut push_plan = |plan: Vec<PathBuf>| {
+        if plans.len() < cap && tried.insert(plan.clone()) {
+            plans.push(plan);
+        }
+    };
+
+    push_plan(best_plan.clone());
+
+    for &slot_idx in &diff_slot_indices {
+        for cand in &ranked_slots[slot_idx] {
+            let mut from_primary = primary.to_vec();
+            from_primary[slot_idx] = cand.clone();
+            push_plan(from_primary);
+
+            let mut from_best = best_plan.clone();
+            from_best[slot_idx] = cand.clone();
+            push_plan(from_best);
+        }
+    }
+    drop(push_plan);
+
+    if plans.len() < cap && diff_slot_indices.len() >= 2 {
+        fn gen_combos(
+            diff_pos: usize,
+            diff_slot_indices: &[usize],
+            ranked_slots: &[Vec<PathBuf>],
+            cur: &mut Vec<PathBuf>,
+            tried: &mut HashSet<Vec<PathBuf>>,
+            plans: &mut Vec<Vec<PathBuf>>,
+            cap: usize,
+        ) {
+            if plans.len() >= cap {
+                return;
+            }
+            if diff_pos == diff_slot_indices.len() {
+                if tried.insert(cur.clone()) {
+                    plans.push(cur.clone());
+                }
+                return;
+            }
+            let slot_idx = diff_slot_indices[diff_pos];
+            for cand in &ranked_slots[slot_idx] {
+                if plans.len() >= cap {
+                    return;
+                }
+                cur[slot_idx] = cand.clone();
+                gen_combos(
+                    diff_pos + 1,
+                    diff_slot_indices,
+                    ranked_slots,
+                    cur,
+                    tried,
+                    plans,
+                    cap,
+                );
+            }
+        }
+        let mut cur = best_plan.clone();
+        gen_combos(
+            0,
+            &diff_slot_indices,
+            ranked_slots,
+            &mut cur,
+            &mut tried,
+            &mut plans,
+            cap,
+        );
+    }
+
+    (best_plan, plans)
+}
+
+/// Rank each slot by placing its largest on-disk candidate first, then generate up to `cap`
+/// alternate volume plans via [`build_ranked_alternate_volume_plans`].
+pub(super) fn build_alternate_volume_plans(
+    slots: &[Vec<PathBuf>],
+    cap: usize,
+) -> (Vec<PathBuf>, Vec<Vec<PathBuf>>) {
+    let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
+    let ranked_slots: Vec<Vec<PathBuf>> = slots
+        .iter()
+        .map(|cands| {
+            if cands.len() <= 1 {
+                return cands.clone();
+            }
+            let best = cands
+                .iter()
+                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .cloned()
+                .unwrap_or_else(|| cands[0].clone());
+            let mut ordered = Vec::with_capacity(cands.len());
+            ordered.push(best.clone());
+            for c in cands {
+                if *c != best {
+                    ordered.push(c.clone());
+                }
+            }
+            ordered
+        })
+        .collect();
+    build_ranked_alternate_volume_plans(&primary, &ranked_slots, cap)
+}
+
+/// Shared primary + dedup-alternate volume fallback + `keep_broken` final-attempt driver used by
+/// RAR, 7z, and ZIP multi-volume extractors.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_with_alternate_volume_fallback(
+    primary: &[PathBuf],
+    has_alternates: bool,
+    options: ExtractOptions,
+    cancel: Option<&AtomicBool>,
+    should_retry_primary: impl FnOnce(&ExtractOutcome) -> bool,
+    build_alt_plans: impl FnOnce() -> Result<(Vec<PathBuf>, Vec<Vec<PathBuf>>)>,
+    mut run_plan: impl FnMut(&[PathBuf], ExtractOptions) -> Result<ExtractOutcome>,
+    mut on_alt_success: impl FnMut(usize, &[PathBuf]),
+) -> Result<ExtractOutcome> {
+    if !has_alternates {
+        return run_plan(primary, options);
+    }
+
+    // Run primary cleanly (`keep_broken: false`) first so a damaged primary never leaves partial
+    // files in `dest_dir` before intact alternate volume candidates are tried.
+    let clean_opts = ExtractOptions {
+        flat: options.flat,
+        keep_broken: false,
+    };
+    let primary_outcome = run_plan(primary, clean_opts)?;
+    if matches!(primary_outcome, ExtractOutcome::Success(_)) {
+        return Ok(primary_outcome);
+    }
+    if !should_retry_primary(&primary_outcome) {
+        return Ok(primary_outcome);
+    }
+
+    let (best_plan, alt_plans) = build_alt_plans()?;
+    for (attempt_idx, plan) in alt_plans.iter().enumerate() {
+        check_cancelled(cancel)?;
+        let outcome = run_plan(plan, clean_opts)?;
+        if matches!(outcome, ExtractOutcome::Success(_)) {
+            on_alt_success(attempt_idx, plan);
+            return Ok(outcome);
+        }
+    }
+
+    if options.keep_broken {
+        let fallback = if best_plan.is_empty() {
+            primary
+        } else {
+            best_plan.as_slice()
+        };
+        return run_plan(fallback, options);
+    }
+
+    Ok(primary_outcome)
+}

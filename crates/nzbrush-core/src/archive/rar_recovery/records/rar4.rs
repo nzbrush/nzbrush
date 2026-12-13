@@ -5,7 +5,7 @@ use super::super::galois::*;
 use crate::error::{NzbError, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -329,47 +329,9 @@ pub(in super::super) fn find_rar4_protect_record(
     if file_len < 26 {
         return Ok(None);
     }
-
-    // Stream-scan for b"Protect+" in 64 KiB windows with 7-byte overlap.
-    let overlap = RAR4_PROTECT_MARK.len() - 1;
-    let mut buf = vec![0u8; SCAN_CHUNK_SIZE + overlap];
-    let mut pos = 0u64;
-    let mut valid_prefix = 0usize;
-
-    while pos < file_len {
-        check_cancel(cancel)?;
-        let to_read = (file_len - pos).min(SCAN_CHUNK_SIZE as u64) as usize;
-        file.seek(SeekFrom::Start(pos))?;
-        file.read_exact(&mut buf[valid_prefix..valid_prefix + to_read])?;
-        let window_len = valid_prefix + to_read;
-        let window_base = pos - valid_prefix as u64;
-
-        let mut search_from = 0usize;
-        while search_from + RAR4_PROTECT_MARK.len() <= window_len {
-            let Some(rel) = buf[search_from..window_len]
-                .windows(RAR4_PROTECT_MARK.len())
-                .position(|w| w == RAR4_PROTECT_MARK)
-            else {
-                break;
-            };
-            let match_in_window = search_from + rel;
-            let mark_pos = window_base + match_in_window as u64;
-            if let Some(rec) = try_parse_rar4_protect_at_mark(file, file_len, mark_pos)? {
-                return Ok(Some(rec));
-            }
-            search_from = match_in_window + 1;
-        }
-
-        if window_len >= overlap {
-            buf.copy_within(window_len - overlap..window_len, 0);
-            valid_prefix = overlap;
-        } else {
-            valid_prefix = window_len;
-        }
-        pos += to_read as u64;
-    }
-
-    Ok(None)
+    scan_file_for_magic(file, file_len, RAR4_PROTECT_MARK, cancel, |f, mark_pos| {
+        try_parse_rar4_protect_at_mark(f, file_len, mark_pos)
+    })
 }
 
 /// Inserts a spec-compliant RAR4 `0x7A` `"RR"` `Protect+` recovery record subblock before

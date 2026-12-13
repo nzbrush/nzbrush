@@ -32,7 +32,9 @@ pub use decode::{
     decode_rar_file_to_file_cancellable, decode_rar_file_to_file_with_options, RarDecodeFailure,
     RarFileStreamSpec,
 };
-pub(in crate::archive) use decode::{decode_rar_file_to_file_observed, RarDecodeWriteObserver};
+pub(in crate::archive) use decode::{
+    decode_rar_file_payload_spec, decode_rar_file_to_file_observed, RarDecodeWriteObserver,
+};
 pub(crate) use headers::{
     is_plausible_rar4_file_chunk_fields, parse_rar_volume_headers_from_file_cached,
 };
@@ -41,7 +43,8 @@ pub use headers::{
     parse_rar4_unified_with_password, parse_rar5_volume, parse_rar5_volume_with_password,
     parse_rar_volume_headers_from_file, parse_rar_volume_headers_from_file_cancellable,
     MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice, RarChunkHeaderRef,
-    RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume, RAR4_SIGNATURE, RAR5_SIGNATURE,
+    RarMemberSpec, RarVolumeHeaderInfo, UnifiedRarChunk, UnifiedRarVolume, RAR4_SIGNATURE,
+    RAR5_SIGNATURE,
 };
 #[cfg(test)]
 pub(in crate::archive) use headers_write::{

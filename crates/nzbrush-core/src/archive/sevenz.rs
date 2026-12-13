@@ -1,8 +1,9 @@
 use super::io_helpers::{
-    check_cancelled, copy_cancellable_tracked, create_unique_extract_file, is_cancelled,
+    build_alternate_volume_plans, check_cancelled, copy_cancellable_tracked,
+    create_unique_extract_file, extract_with_alternate_volume_fallback, is_cancelled,
     map_write_io_error, safe_join_extract_path, strip_split_volume_dedup_suffix, ArchiveFormat,
     CancellableReader, CancellableWriter, CopySideError, ExtractOptions, ExtractOutcome,
-    ExtractReport, PasswordCandidate, COPY_CHUNK_BYTES,
+    ExtractReport, PasswordCandidate, COPY_CHUNK_BYTES, MAX_ALT_VOLUME_RETRIES,
 };
 use crate::error::{NzbError, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -725,48 +726,6 @@ impl<W: Write> Write for Crc32Writer<W> {
     }
 }
 
-pub(super) fn build_alternate_volume_plans(
-    slots: &[Vec<PathBuf>],
-    cap: usize,
-) -> Vec<Vec<PathBuf>> {
-    let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
-    let best: Vec<PathBuf> = slots
-        .iter()
-        .map(|cands| {
-            cands
-                .iter()
-                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                .cloned()
-                .unwrap_or_else(|| cands[0].clone())
-        })
-        .collect();
-
-    let mut tried: HashSet<Vec<PathBuf>> = HashSet::new();
-    tried.insert(primary.clone());
-    let mut plans = Vec::new();
-    let mut push = |plan: Vec<PathBuf>| {
-        if plans.len() < cap && tried.insert(plan.clone()) {
-            plans.push(plan);
-        }
-    };
-    push(best.clone());
-    for (slot_idx, cands) in slots.iter().enumerate() {
-        if cands.len() <= 1 {
-            continue;
-        }
-        for cand in cands {
-            let mut from_prim = primary.clone();
-            from_prim[slot_idx] = cand.clone();
-            push(from_prim);
-
-            let mut from_best = best.clone();
-            from_best[slot_idx] = cand.clone();
-            push(from_best);
-        }
-    }
-    plans
-}
-
 /// Extract a single-volume (`.7z`) or multi-volume (`.7z.001`..`.7z.NNN`) 7z archive.
 pub(super) fn extract_7z_volumes(
     first_volume: &Path,
@@ -785,62 +744,25 @@ pub(super) fn extract_7z_volumes(
 
     let primary: Vec<PathBuf> = slots.iter().map(|s| s[0].clone()).collect();
     let has_alternates = slots.iter().any(|s| s.len() > 1);
-    if !has_alternates {
-        return extract_7z_plan(
-            &primary,
-            &all_source_volumes,
-            dest_dir,
-            options,
-            passwords,
-            cancel,
-        );
-    }
-
-    let clean_opts = ExtractOptions {
-        flat: options.flat,
-        keep_broken: false,
-    };
-    let primary_outcome = extract_7z_plan(
+    extract_with_alternate_volume_fallback(
         &primary,
-        &all_source_volumes,
-        dest_dir,
-        clean_opts,
-        passwords,
+        has_alternates,
+        options,
         cancel,
-    )?;
-    if !matches!(primary_outcome, ExtractOutcome::Corrupt(_)) {
-        return Ok(primary_outcome);
-    }
-
-    let alt_plans = build_alternate_volume_plans(&slots, 16);
-    for plan in &alt_plans {
-        check_cancelled(cancel)?;
-        let outcome = extract_7z_plan(
-            plan,
-            &all_source_volumes,
-            dest_dir,
-            clean_opts,
-            passwords,
-            cancel,
-        )?;
-        if matches!(outcome, ExtractOutcome::Success(_)) {
-            return Ok(outcome);
-        }
-    }
-
-    if options.keep_broken {
-        let fallback_plan = alt_plans.first().unwrap_or(&primary);
-        return extract_7z_plan(
-            fallback_plan,
-            &all_source_volumes,
-            dest_dir,
-            options,
-            passwords,
-            cancel,
-        );
-    }
-
-    Ok(primary_outcome)
+        |outcome| matches!(outcome, ExtractOutcome::Corrupt(_)),
+        || Ok(build_alternate_volume_plans(&slots, MAX_ALT_VOLUME_RETRIES)),
+        |vols, opts| {
+            extract_7z_plan(
+                vols,
+                &all_source_volumes,
+                dest_dir,
+                opts,
+                passwords,
+                cancel,
+            )
+        },
+        |_, _| {},
+    )
 }
 
 fn collect_kept_7z_files(

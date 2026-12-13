@@ -36,6 +36,129 @@ pub use rev::{
     attempt_rar_recovery, create_rar4_rev_volumes, create_rar5_rev_volumes, repair_rar_rev_volumes,
 };
 
+/// RAR multi-volume naming scheme recognised from a file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RarVolumeScheme {
+    /// `name.partNNN.rar`
+    NewPart,
+    /// `name.rar`, `name.r00`..`name.r99`, `name.s00`, ... `name.z99`
+    Legacy,
+}
+
+/// Set stem, naming scheme and volume order parsed from a RAR volume file name.
+///
+/// `order` is the `.partNNN` number for [`RarVolumeScheme::NewPart`]; for
+/// [`RarVolumeScheme::Legacy`] it is `0` for `.rar` and `1 + 100 * (letter - 'r') + NN`
+/// for `.rNN`..`.zNN`. `stem` keeps the original case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedRarVolume<'a> {
+    pub stem: &'a str,
+    pub scheme: RarVolumeScheme,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DetailedRarVolume<'a> {
+    NewPart {
+        stem: &'a str,
+        part_tag: &'a str,
+        width: usize,
+        order: usize,
+        rar_ext: &'a str,
+    },
+    Legacy {
+        stem: &'a str,
+        order: usize,
+        rar_ext: Option<&'a str>,
+    },
+}
+
+/// Split `<stem>.<part_tag><digits>` (case-insensitive `"part"`, non-empty ASCII digits),
+/// returning `(stem, part_tag, digit_width, parsed_number)`.
+pub(super) fn split_rar_part_suffix(name_without_ext: &str) -> Option<(&str, &str, usize, usize)> {
+    let dot = name_without_ext.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    let tag = &name_without_ext[dot + 1..];
+    if tag.len() <= 4 {
+        return None;
+    }
+    let (part_tag, digits) = tag.split_at(4);
+    if !part_tag.eq_ignore_ascii_case("part") || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let order = digits.parse::<usize>().ok()?;
+    Some((&name_without_ext[..dot], part_tag, digits.len(), order))
+}
+
+pub(super) fn parse_rar_volume_detailed(name: &str) -> Option<DetailedRarVolume<'_>> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rar") {
+        let before_rar = &name[..bytes.len() - 4];
+        let rar_ext = &name[bytes.len() - 3..];
+        if let Some((stem, part_tag, width, order)) = split_rar_part_suffix(before_rar) {
+            return Some(DetailedRarVolume::NewPart {
+                stem,
+                part_tag,
+                width,
+                order,
+                rar_ext,
+            });
+        }
+        if !before_rar.is_empty() {
+            return Some(DetailedRarVolume::Legacy {
+                stem: before_rar,
+                order: 0,
+                rar_ext: Some(rar_ext),
+            });
+        }
+        return None;
+    }
+
+    if bytes.len() > 4 {
+        let dot = bytes.len() - 4;
+        if bytes[dot] == b'.' && bytes[dot + 2].is_ascii_digit() && bytes[dot + 3].is_ascii_digit()
+        {
+            let letter = bytes[dot + 1].to_ascii_lowercase();
+            if (b'r'..=b'z').contains(&letter) {
+                let num =
+                    ((bytes[dot + 2] - b'0') as usize) * 10 + (bytes[dot + 3] - b'0') as usize;
+                let order = 1 + ((letter - b'r') as usize) * 100 + num;
+                return Some(DetailedRarVolume::Legacy {
+                    stem: &name[..dot],
+                    order,
+                    rar_ext: None,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a RAR volume file name into its set stem, naming scheme and volume order.
+pub fn parse_rar_volume_name(name: &str) -> Option<ParsedRarVolume<'_>> {
+    match parse_rar_volume_detailed(name)? {
+        DetailedRarVolume::NewPart { stem, order, .. } => Some(ParsedRarVolume {
+            stem,
+            scheme: RarVolumeScheme::NewPart,
+            order,
+        }),
+        DetailedRarVolume::Legacy { stem, order, .. } => Some(ParsedRarVolume {
+            stem,
+            scheme: RarVolumeScheme::Legacy,
+            order,
+        }),
+    }
+}
+
+pub fn rar_volume_order(name: &str) -> usize {
+    parse_rar_volume_name(name)
+        .map(|v| v.order)
+        .unwrap_or(usize::MAX)
+}
+
 /// Strip a numeric deduplication suffix `.N` (`N >= 1`, ASCII digits with no leading zero)
 /// produced by `deduplicate_job_filename` — either before the final extension
 /// (e.g. `nr.part1.1.rar` -> `("nr.part1.rar", 1)`, `foo.1.r00` -> `("foo.r00", 1)`,

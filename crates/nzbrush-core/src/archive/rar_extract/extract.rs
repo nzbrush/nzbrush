@@ -2,23 +2,23 @@
 
 use super::super::extract_observer::invalidate_extract_observer_path;
 use super::super::io_helpers::{
-    check_cancelled, create_unique_rar_extract_file, is_cancelled, map_write_io_error,
+    build_ranked_alternate_volume_plans, check_cancelled, create_unique_rar_extract_file,
+    extract_with_alternate_volume_fallback, is_cancelled, map_write_io_error,
     safe_join_extract_path, ArchiveFormat, ExtractOptions, ExtractOutcome, ExtractReport,
-    PasswordCandidate,
+    PasswordCandidate, MAX_ALT_VOLUME_RETRIES,
 };
 use super::super::rar::{
-    create_rar4_volumes_real, decode_rar_file_payload_ex, decode_rar_file_to_file_confirmed,
-    parse_any_rar_volume, parse_rar_volume_headers_from_file_cached,
-    parse_rar_volume_headers_from_file_cancellable, Rar5EncryptionInfo, RarArchiveDecoderState,
-    RarChunkDiskSlice, RarDecodeFailure, RarFileStreamSpec, RarKeyCache, RarVolumeHeaderInfo,
+    create_rar4_volumes_real, decode_rar_file_payload_spec, decode_rar_file_to_file_confirmed,
+    parse_any_rar_volume, RarArchiveDecoderState, RarChunkDiskSlice, RarDecodeFailure,
+    RarFileStreamSpec, RarKeyCache, RarMemberSpec,
 };
 use super::discovery::{compare_file_overlap, DiscoveredRarSet};
 use super::naming::{
-    is_compatible_exact_split_continuation, is_compatible_renamed_split_continuation,
     is_header_unlocked, parse_rar_volume_name_stripping_dedup, parse_rar_volume_with_candidates,
-    path_basename, rar_format_label,
+    path_basename, rar_format_label, unlock_rar_volume_set_headers, UnlockRarVolumeSetOutcome,
 };
 use crate::error::{NzbError, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -38,31 +38,18 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                 "Encrypted RAR container not supported for NZB auto-import".into(),
             ));
         }
-        let plain = decode_rar_file_payload_ex(
-            ch.is_rar5,
-            &ch.data,
-            ch.unpacked_size,
-            ch.unp_unknown,
-            ch.file_crc32,
-            ch.has_crc32,
-            ch.method,
-            ch.unp_ver,
-            ch.is_solid,
-            ch.use_large_dc,
-            ch.dict_size,
-            false,
-            ch.rar4_salt,
-            ch.rar5_crypt.as_ref(),
-            None,
-            &mut dec_state,
-        )
-        .map_err(|e| match e {
-            RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
-            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
-                NzbError::Archive(m)
-            }
-            RarDecodeFailure::Cancelled => NzbError::Cancelled,
-        })?;
+        let plain =
+            decode_rar_file_payload_spec(&ch.spec, &ch.data, None, &mut dec_state).map_err(|e| {
+                match e {
+                    RarDecodeFailure::WrongPassword => {
+                        NzbError::Archive("Encrypted RAR entry".into())
+                    }
+                    RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
+                        NzbError::Archive(m)
+                    }
+                    RarDecodeFailure::Cancelled => NzbError::Cancelled,
+                }
+            })?;
         out.push((ch.filename, plain));
     }
     Ok(out)
@@ -79,21 +66,8 @@ pub fn create_rar4_volumes(
 }
 
 struct StreamableRarFile {
-    is_rar5: bool,
+    spec: RarMemberSpec,
     slices: Vec<RarChunkDiskSlice>,
-    unpacked_size: u64,
-    unp_unknown: bool,
-    file_crc32: u32,
-    has_crc32: bool,
-    blake2sp: Option<[u8; 32]>,
-    method: u8,
-    unp_ver: u8,
-    is_solid: bool,
-    use_large_dc: bool,
-    dict_size: u64,
-    encrypted: bool,
-    rar4_salt: Option<[u8; 8]>,
-    rar5_crypt: Option<Rar5EncryptionInfo>,
     trailing_incomplete: bool,
 }
 
@@ -108,8 +82,6 @@ pub(in super::super) fn extract_rar_set_volumes(
     fmt: ArchiveFormat,
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractOutcome> {
-    const MAX_ALT_RETRIES: usize = 16;
-
     let primary = discovered.primary_volumes();
     let all_sources = discovered.all_source_volumes();
     let has_alternates = discovered.has_alternates();
@@ -128,175 +100,82 @@ pub(in super::super) fn extract_rar_set_volumes(
         }
     };
 
-    if !has_alternates {
-        let outcome = extract_rar_volumes(&primary, dest_dir, options, passwords, fmt, cancel)?;
-        return Ok(attach_sources(outcome));
-    }
-
-    // Run primary cleanly (`keep_broken: false`) first so a damaged primary does not leave
-    // partial files in `dest_dir` before intact alternate volume candidates are tried.
-    let clean_opts = ExtractOptions {
-        flat: options.flat,
-        keep_broken: false,
-    };
-    let primary_outcome =
-        extract_rar_volumes(&primary, dest_dir, clean_opts, passwords, fmt, cancel)?;
-    if matches!(primary_outcome, ExtractOutcome::Success(_)) {
-        return Ok(attach_sources(primary_outcome));
-    }
-
-    let retry_on_wrong_pw = matches!(
-        primary_outcome,
-        ExtractOutcome::WrongPassword { encrypted: true }
-    ) && !passwords.is_empty()
-        && discovered.first_slot_has_alternates();
-    if !matches!(primary_outcome, ExtractOutcome::Corrupt(_)) && !retry_on_wrong_pw {
-        return Ok(primary_outcome);
-    }
-
-    let distinct_slots = discovered.distinct_slot_candidates(cancel)?;
-
-    let diff_slot_indices: Vec<usize> = distinct_slots
-        .iter()
-        .enumerate()
-        .filter(|(_, cands)| cands.len() > 1)
-        .map(|(i, _)| i)
-        .collect();
-
-    if diff_slot_indices.is_empty() {
-        if options.keep_broken {
-            let outcome = extract_rar_volumes(&primary, dest_dir, options, passwords, fmt, cancel)?;
-            return Ok(attach_sources(outcome));
-        }
-        return Ok(primary_outcome);
-    }
-
-    // Score each differing slot by header parseability and zero-hole completeness dominance so
-    // even multi-slot damage (e.g. 2+ damaged volumes with intact `.1` copies) succeeds on the
-    // very first retry without exponential search.
-    let mut key_cache = RarKeyCache::default();
-    let mut ranked_slots: Vec<Vec<PathBuf>> = distinct_slots.clone();
-    for &slot_idx in &diff_slot_indices {
-        let cands = &distinct_slots[slot_idx];
-        let n = cands.len();
-        let mut header_fail = vec![false; n];
-        for (i, c) in cands.iter().enumerate() {
-            match parse_rar_volume_with_candidates(c, passwords, None, cancel, &mut key_cache) {
-                Ok((info, _)) => {
-                    if info.header_encrypted && !is_header_unlocked(&info) && !passwords.is_empty()
-                    {
-                        header_fail[i] = true;
+    extract_with_alternate_volume_fallback(
+        &primary,
+        has_alternates,
+        options,
+        cancel,
+        |primary_outcome| {
+            let retry_on_wrong_pw = matches!(
+                primary_outcome,
+                ExtractOutcome::WrongPassword { encrypted: true }
+            ) && !passwords.is_empty()
+                && discovered.first_slot_has_alternates();
+            matches!(primary_outcome, ExtractOutcome::Corrupt(_)) || retry_on_wrong_pw
+        },
+        || {
+            let distinct_slots = discovered.distinct_slot_candidates(cancel)?;
+            // Score each differing slot by header parseability and zero-hole completeness dominance
+            // so even multi-slot damage succeeds on the very first retry without exponential search.
+            let mut key_cache = RarKeyCache::default();
+            let mut ranked_slots: Vec<Vec<PathBuf>> = distinct_slots.clone();
+            for (slot_idx, cands) in distinct_slots.iter().enumerate() {
+                if cands.len() <= 1 {
+                    continue;
+                }
+                let n = cands.len();
+                let mut header_fail = vec![false; n];
+                for (i, c) in cands.iter().enumerate() {
+                    match parse_rar_volume_with_candidates(
+                        c,
+                        passwords,
+                        None,
+                        cancel,
+                        &mut key_cache,
+                    ) {
+                        Ok((info, _)) => {
+                            if info.header_encrypted
+                                && !is_header_unlocked(&info)
+                                && !passwords.is_empty()
+                            {
+                                header_fail[i] = true;
+                            }
+                        }
+                        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                        Err(_) => header_fail[i] = true,
                     }
                 }
-                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-                Err(_) => header_fail[i] = true,
-            }
-        }
-        let mut dominance_losses = vec![0usize; n];
-        for i in 0..n {
-            for j in (i + 1)..n {
-                match compare_file_overlap(&cands[i], &cands[j], cancel) {
-                    Ok(stats) => {
-                        if stats.b_strictly_dominates_a() {
-                            dominance_losses[i] += 1;
-                        } else if stats.a_strictly_dominates_b() {
-                            dominance_losses[j] += 1;
+                let mut dominance_losses = vec![0usize; n];
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        match compare_file_overlap(&cands[i], &cands[j], cancel) {
+                            Ok(stats) => {
+                                if stats.b_strictly_dominates_a() {
+                                    dominance_losses[i] += 1;
+                                } else if stats.a_strictly_dominates_b() {
+                                    dominance_losses[j] += 1;
+                                }
+                            }
+                            Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                            Err(_) => {}
                         }
                     }
-                    Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-                    Err(_) => {}
                 }
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by_key(|&i| (header_fail[i], dominance_losses[i], i));
+                ranked_slots[slot_idx] = order.into_iter().map(|i| cands[i].clone()).collect();
             }
-        }
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| (header_fail[i], dominance_losses[i], i));
-        ranked_slots[slot_idx] = order.into_iter().map(|i| cands[i].clone()).collect();
-    }
-
-    let best_plan: Vec<PathBuf> = ranked_slots
-        .iter()
-        .filter_map(|cands| cands.first().cloned())
-        .collect();
-
-    let mut tried: std::collections::HashSet<Vec<PathBuf>> = std::collections::HashSet::new();
-    tried.insert(primary.clone());
-    let mut plans: Vec<Vec<PathBuf>> = Vec::new();
-    let mut push_plan = |plan: Vec<PathBuf>| {
-        if plans.len() < MAX_ALT_RETRIES && tried.insert(plan.clone()) {
-            plans.push(plan);
-        }
-    };
-
-    // 1. Best-ranked combination across all differing slots.
-    push_plan(best_plan.clone());
-
-    // 2. Single-slot substitutions from primary and from best_plan.
-    for &slot_idx in &diff_slot_indices {
-        for cand in &ranked_slots[slot_idx] {
-            let mut from_primary = primary.clone();
-            from_primary[slot_idx] = cand.clone();
-            push_plan(from_primary);
-
-            let mut from_best = best_plan.clone();
-            from_best[slot_idx] = cand.clone();
-            push_plan(from_best);
-        }
-    }
-    drop(push_plan);
-
-    // 3. Bounded Cartesian combinations across differing slots (e.g. non-zero bitflips in 2+ slots).
-    if plans.len() < MAX_ALT_RETRIES && diff_slot_indices.len() >= 2 {
-        fn gen_combos(
-            diff_pos: usize,
-            diff_slot_indices: &[usize],
-            ranked_slots: &[Vec<PathBuf>],
-            cur: &mut Vec<PathBuf>,
-            tried: &mut std::collections::HashSet<Vec<PathBuf>>,
-            plans: &mut Vec<Vec<PathBuf>>,
-            cap: usize,
-        ) {
-            if plans.len() >= cap {
-                return;
-            }
-            if diff_pos == diff_slot_indices.len() {
-                if tried.insert(cur.clone()) {
-                    plans.push(cur.clone());
-                }
-                return;
-            }
-            let slot_idx = diff_slot_indices[diff_pos];
-            for cand in &ranked_slots[slot_idx] {
-                if plans.len() >= cap {
-                    return;
-                }
-                cur[slot_idx] = cand.clone();
-                gen_combos(
-                    diff_pos + 1,
-                    diff_slot_indices,
-                    ranked_slots,
-                    cur,
-                    tried,
-                    plans,
-                    cap,
-                );
-            }
-        }
-        let mut cur = best_plan.clone();
-        gen_combos(
-            0,
-            &diff_slot_indices,
-            &ranked_slots,
-            &mut cur,
-            &mut tried,
-            &mut plans,
-            MAX_ALT_RETRIES,
-        );
-    }
-
-    for (attempt_idx, plan) in plans.iter().enumerate() {
-        check_cancelled(cancel)?;
-        let outcome = extract_rar_volumes(plan, dest_dir, clean_opts, passwords, fmt, cancel)?;
-        if matches!(outcome, ExtractOutcome::Success(_)) {
+            Ok(build_ranked_alternate_volume_plans(
+                &primary,
+                &ranked_slots,
+                MAX_ALT_VOLUME_RETRIES,
+            ))
+        },
+        |plan, opts| {
+            let outcome = extract_rar_volumes(plan, dest_dir, opts, passwords, fmt, cancel)?;
+            Ok(attach_sources(outcome))
+        },
+        |attempt_idx, plan| {
             tracing::info!(
                 component = "unpack",
                 format = rar_format_label(fmt),
@@ -305,16 +184,8 @@ pub(in super::super) fn extract_rar_set_volumes(
                 total_sources = all_sources.len(),
                 "RAR extraction succeeded after substituting intact duplicate volume"
             );
-            return Ok(attach_sources(outcome));
-        }
-    }
-
-    if options.keep_broken {
-        let outcome = extract_rar_volumes(&best_plan, dest_dir, options, passwords, fmt, cancel)?;
-        return Ok(attach_sources(outcome));
-    }
-
-    Ok(primary_outcome)
+        },
+    )
 }
 
 fn extract_rar_volumes(
@@ -352,18 +223,17 @@ fn extract_rar_volumes(
         "Starting RAR volume extraction"
     );
 
-    // Probe volume 0 headers only from disk (never loads payloads into RAM)
     let mut key_cache = RarKeyCache::default();
-    let probe = match parse_rar_volume_headers_from_file_cached(
-        &volumes[0],
-        None,
+    let unlocked = match unlock_rar_volume_set_headers(
+        volumes,
+        passwords,
+        options.keep_broken,
+        true,
         cancel,
-        Some(&mut key_cache),
-    ) {
-        Ok(i) => i,
-        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-        Err(e) => {
-            let reason = e.to_string();
+        &mut key_cache,
+    )? {
+        UnlockRarVolumeSetOutcome::Unlocked(set) => set,
+        UnlockRarVolumeSetOutcome::FirstHeaderParseFailed(reason) => {
             tracing::warn!(
                 component = "unpack",
                 volume = %path_basename(&volumes[0]),
@@ -377,16 +247,9 @@ fn extract_rar_volumes(
             );
             return Ok(ExtractOutcome::Corrupt(reason));
         }
-    };
-
-    let mut parsed_vols: Vec<RarVolumeHeaderInfo> = Vec::with_capacity(volumes.len());
-    let mut any_encrypted = probe.header_encrypted;
-    let mut header_pw_used: Option<PasswordCandidate> = None;
-    let mut confirmed_rar350_mode: Option<bool> = None;
-    let mut initial_error: Option<String> = None;
-
-    if probe.header_encrypted {
-        if passwords.is_empty() {
+        UnlockRarVolumeSetOutcome::WrongPassword {
+            no_candidates: true,
+        } => {
             tracing::warn!(
                 component = "unpack",
                 volume = %path_basename(&volumes[0]),
@@ -401,129 +264,9 @@ fn extract_rar_volumes(
             );
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
-        struct RarHeaderFallback {
-            vols: Vec<RarVolumeHeaderInfo>,
-            pw: PasswordCandidate,
-            mode_hint: Option<bool>,
-            err: Option<String>,
-        }
-        let mut unlocked = false;
-        let mut partial_fallback: Option<RarHeaderFallback> = None;
-        let mut corrupt_after_hp_unlock: Option<(usize, String, String)> = None;
-        for cand in passwords {
-            check_cancelled(cancel)?;
-            let first_info = match parse_rar_volume_headers_from_file_cached(
-                &volumes[0],
-                Some(&cand.value),
-                cancel,
-                Some(&mut key_cache),
-            ) {
-                Ok(info)
-                    if info.header_decrypted_ok
-                        || !info.chunks.is_empty()
-                        || !info.header_encrypted =>
-                {
-                    info
-                }
-                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-                _ => continue,
-            };
-            let mode_hint = first_info.confirmed_rar350_mode;
-            let mut attempt_vols = Vec::with_capacity(volumes.len());
-            attempt_vols.push(first_info);
-            let mut ok = true;
-            let mut cand_error: Option<String> = None;
-            for (idx, v) in volumes[1..].iter().enumerate() {
-                let vol_index = idx + 1;
-                check_cancelled(cancel)?;
-                match parse_rar_volume_headers_from_file_cached(
-                    v,
-                    Some(&cand.value),
-                    cancel,
-                    Some(&mut key_cache),
-                ) {
-                    Ok(info)
-                        if info.header_decrypted_ok
-                            || !info.chunks.is_empty()
-                            || !info.header_encrypted =>
-                    {
-                        attempt_vols.push(info);
-                    }
-                    Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-                    Err(e) if options.keep_broken => {
-                        let err_str = e.to_string();
-                        tracing::warn!(
-                            component = "unpack",
-                            volume = %path_basename(v),
-                            vol_index,
-                            member_name = "<header>",
-                            method = 0u8,
-                            written_bytes = 0u64,
-                            expected_bytes = 0u64,
-                            reason = %err_str,
-                            "RAR encrypted continuation volume header parse failed (keep_broken)"
-                        );
-                        cand_error.get_or_insert(err_str);
-                        break;
-                    }
-                    Err(e) => {
-                        // Volume 1 already decrypted cleanly with this password, so a subsequent
-                        // volume parse error indicates volume corruption, not a wrong password.
-                        corrupt_after_hp_unlock.get_or_insert_with(|| {
-                            (vol_index, path_basename(v).into_owned(), e.to_string())
-                        });
-                        ok = false;
-                        break;
-                    }
-                    Ok(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok && attempt_vols.iter().any(|v| !v.chunks.is_empty()) {
-                if cand_error.is_none() {
-                    parsed_vols = attempt_vols;
-                    header_pw_used = Some(cand.clone());
-                    confirmed_rar350_mode = mode_hint;
-                    initial_error = None;
-                    unlocked = true;
-                    break;
-                }
-                if partial_fallback.is_none() {
-                    partial_fallback = Some(RarHeaderFallback {
-                        vols: attempt_vols,
-                        pw: cand.clone(),
-                        mode_hint,
-                        err: cand_error,
-                    });
-                }
-            }
-        }
-        if !unlocked {
-            if let Some(fb) = partial_fallback {
-                parsed_vols = fb.vols;
-                header_pw_used = Some(fb.pw);
-                confirmed_rar350_mode = fb.mode_hint;
-                initial_error = fb.err;
-                unlocked = true;
-            }
-        }
-        if !unlocked {
-            if let Some((vol_index, vol_name, err)) = corrupt_after_hp_unlock {
-                tracing::warn!(
-                    component = "unpack",
-                    volume = %vol_name,
-                    vol_index,
-                    member_name = "<header>",
-                    method = 0u8,
-                    written_bytes = 0u64,
-                    expected_bytes = 0u64,
-                    reason = %err,
-                    "RAR encrypted continuation volume corrupt"
-                );
-                return Ok(ExtractOutcome::Corrupt(err));
-            }
+        UnlockRarVolumeSetOutcome::WrongPassword {
+            no_candidates: false,
+        } => {
             tracing::warn!(
                 component = "unpack",
                 volume = %path_basename(&volumes[0]),
@@ -538,69 +281,88 @@ fn extract_rar_volumes(
             );
             return Ok(ExtractOutcome::WrongPassword { encrypted: true });
         }
-    } else {
-        if probe.chunks.iter().any(|c| c.encrypted) {
-            any_encrypted = true;
-        }
-        parsed_vols.push(probe);
-        for (idx, v) in volumes[1..].iter().enumerate() {
-            let vol_index = idx + 1;
-            check_cancelled(cancel)?;
-            match parse_rar_volume_headers_from_file_cancellable(v, None, cancel) {
-                Ok(info) => {
-                    if info.header_encrypted {
-                        tracing::warn!(
-                            component = "unpack",
-                            volume = %path_basename(v),
-                            vol_index,
-                            member_name = "<header>",
-                            method = 0u8,
-                            written_bytes = 0u64,
-                            expected_bytes = 0u64,
-                            reason = "unexpected_encrypted_continuation_header",
-                            "RAR continuation volume has encrypted header"
-                        );
-                        return Ok(ExtractOutcome::WrongPassword { encrypted: true });
-                    }
-                    if info.chunks.iter().any(|c| c.encrypted) {
-                        any_encrypted = true;
-                    }
-                    parsed_vols.push(info);
-                }
-                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
-                Err(e) if options.keep_broken => {
-                    let err_str = e.to_string();
-                    tracing::warn!(
-                        component = "unpack",
-                        volume = %path_basename(v),
-                        vol_index,
-                        member_name = "<header>",
-                        method = 0u8,
-                        written_bytes = 0u64,
-                        expected_bytes = 0u64,
-                        reason = %err_str,
-                        "RAR continuation volume header parse failed (keep_broken)"
-                    );
-                    initial_error.get_or_insert(err_str);
-                    break;
-                }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    tracing::warn!(
-                        component = "unpack",
-                        volume = %path_basename(v),
-                        vol_index,
-                        member_name = "<header>",
-                        method = 0u8,
-                        written_bytes = 0u64,
-                        expected_bytes = 0u64,
-                        reason = %err_str,
-                        "RAR continuation volume header parse failed"
-                    );
-                    return Ok(ExtractOutcome::Corrupt(err_str));
-                }
+        UnlockRarVolumeSetOutcome::ContinuationHeaderParseFailed {
+            vol_index,
+            reason,
+            after_hp_unlock,
+        } => {
+            let vol_name = path_basename(&volumes[vol_index]);
+            if after_hp_unlock {
+                tracing::warn!(
+                    component = "unpack",
+                    volume = %vol_name,
+                    vol_index,
+                    member_name = "<header>",
+                    method = 0u8,
+                    written_bytes = 0u64,
+                    expected_bytes = 0u64,
+                    reason = %reason,
+                    "RAR encrypted continuation volume corrupt"
+                );
+            } else {
+                tracing::warn!(
+                    component = "unpack",
+                    volume = %vol_name,
+                    vol_index,
+                    member_name = "<header>",
+                    method = 0u8,
+                    written_bytes = 0u64,
+                    expected_bytes = 0u64,
+                    reason = %reason,
+                    "RAR continuation volume header parse failed"
+                );
             }
+            return Ok(ExtractOutcome::Corrupt(reason));
         }
+        UnlockRarVolumeSetOutcome::UnexpectedEncryptedContinuation { vol_index } => {
+            tracing::warn!(
+                component = "unpack",
+                volume = %path_basename(&volumes[vol_index]),
+                vol_index,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                reason = "unexpected_encrypted_continuation_header",
+                "RAR continuation volume has encrypted header"
+            );
+            return Ok(ExtractOutcome::WrongPassword { encrypted: true });
+        }
+    };
+
+    let parsed_vols = unlocked.parsed_vols;
+    let any_encrypted = unlocked.any_encrypted;
+    let header_pw_used = unlocked.header_pw_used;
+    let confirmed_rar350_mode = unlocked.confirmed_rar350_mode;
+    let mut initial_error: Option<String> = None;
+    if let Some((vol_index, err_str)) = unlocked.continuation_error {
+        let vol_name = path_basename(&volumes[vol_index]);
+        if header_pw_used.is_some() {
+            tracing::warn!(
+                component = "unpack",
+                volume = %vol_name,
+                vol_index,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                reason = %err_str,
+                "RAR encrypted continuation volume header parse failed (keep_broken)"
+            );
+        } else {
+            tracing::warn!(
+                component = "unpack",
+                volume = %vol_name,
+                vol_index,
+                member_name = "<header>",
+                method = 0u8,
+                written_bytes = 0u64,
+                expected_bytes = 0u64,
+                reason = %err_str,
+                "RAR continuation volume header parse failed (keep_broken)"
+            );
+        }
+        initial_error = Some(err_str);
     }
 
     // A missing leading volume may end on a file boundary. In that case
@@ -619,8 +381,7 @@ fn extract_rar_volumes(
     }
 
     let mut file_order: Vec<String> = Vec::new();
-    let mut file_entries: std::collections::HashMap<String, StreamableRarFile> =
-        std::collections::HashMap::new();
+    let mut file_entries: HashMap<String, StreamableRarFile> = HashMap::new();
     // Open split entries (`(entry_key, last_vol_index)`). Tracking per-volume allows both standard
     // sequential RAR sets and interleaved multi-file test volumes while still catching dangling
     // splits that fail to continue in the very next volume.
@@ -702,18 +463,15 @@ fn extract_rar_volumes(
             let entry_key = if ch.split_before {
                 let matched_active = if open_splits.iter().any(|(k, _)| k == &ch.filename) {
                     if let Some(active) = file_entries.get(&ch.filename) {
-                        if !is_compatible_exact_split_continuation(
-                            active.is_rar5,
-                            active.method,
-                            active.encrypted,
-                            active.is_solid,
-                            ch,
-                        ) {
+                        if !active
+                            .spec
+                            .is_compatible_exact_split_continuation(&ch.spec)
+                        {
                             open_splits.retain(|(k, _)| k != &ch.filename);
                             let written_bytes: u64 =
                                 active.slices.iter().map(|s| s.pack_size).sum();
-                            let expected_bytes = active.unpacked_size;
-                            let active_method = active.method;
+                            let expected_bytes = active.spec.unpacked_size;
+                            let active_method = active.spec.method;
                             let msg = format!(
                                 "Incompatible RAR split continuation header for '{}'",
                                 ch.filename
@@ -744,17 +502,10 @@ fn extract_rar_volumes(
                 } else if open_splits.len() == 1 {
                     let active_key = &open_splits[0].0;
                     file_entries.get(active_key).and_then(|active| {
-                        if is_compatible_renamed_split_continuation(
-                            active.is_rar5,
-                            active.method,
-                            active.encrypted,
-                            active.is_solid,
-                            active.unpacked_size,
-                            active.unp_unknown,
-                            active.rar4_salt,
-                            active.rar5_crypt.as_ref(),
-                            ch,
-                        ) {
+                        if active
+                            .spec
+                            .is_compatible_renamed_split_continuation(&ch.spec)
+                        {
                             let bytes_so_far: u64 = active.slices.iter().map(|s| s.pack_size).sum();
                             Some((active_key.clone(), true, bytes_so_far))
                         } else {
@@ -808,8 +559,8 @@ fn extract_rar_volumes(
                         .get(&ch.filename)
                         .map(|e| {
                             (
-                                e.method,
-                                e.unpacked_size,
+                                e.spec.method,
+                                e.spec.unpacked_size,
                                 e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
                             )
                         })
@@ -840,21 +591,8 @@ fn extract_rar_volumes(
                     file_entries.insert(
                         ch.filename.clone(),
                         StreamableRarFile {
-                            is_rar5: ch.is_rar5,
+                            spec: ch.spec.clone(),
                             slices: Vec::new(),
-                            unpacked_size: ch.unpacked_size,
-                            unp_unknown: ch.unp_unknown,
-                            file_crc32: ch.file_crc32,
-                            has_crc32: ch.has_crc32,
-                            blake2sp: ch.blake2sp,
-                            method: ch.method,
-                            unp_ver: ch.unp_ver,
-                            is_solid: ch.is_solid,
-                            use_large_dc: ch.use_large_dc,
-                            dict_size: ch.dict_size,
-                            encrypted: ch.encrypted,
-                            rar4_salt: ch.rar4_salt,
-                            rar5_crypt: ch.rar5_crypt.clone(),
                             trailing_incomplete: false,
                         },
                     );
@@ -863,27 +601,8 @@ fn extract_rar_volumes(
             };
 
             let entry = file_entries.get_mut(&entry_key).unwrap();
-            entry.slices.push(RarChunkDiskSlice {
-                volume_path: ch.volume_path.clone(),
-                data_offset: ch.data_offset,
-                pack_size: ch.pack_size,
-            });
-            // Authoritative whole-file CRC32 / BLAKE2sp (and RAR5 MAC-CRC32 flag
-            // `RAR5_FHCRYPT_CHKSUM`) in multi-volume RAR4 & RAR5 lives on the final chunk (`!split_after`).
-            if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
-                entry.file_crc32 = ch.file_crc32;
-                entry.has_crc32 = ch.has_crc32;
-                entry.blake2sp = ch.blake2sp;
-                if let (Some(ref mut dst_ci), Some(ref src_ci)) =
-                    (&mut entry.rar5_crypt, &ch.rar5_crypt)
-                {
-                    dst_ci.use_hash_key = src_ci.use_hash_key;
-                }
-            }
-            if !ch.unp_unknown && ch.unpacked_size > entry.unpacked_size {
-                entry.unpacked_size = ch.unpacked_size;
-                entry.unp_unknown = false;
-            }
+            entry.slices.push(ch.disk_slice());
+            entry.spec.merge_continuation(&ch.spec, ch.split_after);
             entry.trailing_incomplete = ch.split_after;
             open_splits.retain(|(k, _)| k != &entry_key);
             if ch.split_after {
@@ -907,8 +626,8 @@ fn extract_rar_volumes(
                 .get(&prev_key)
                 .map(|e| {
                     (
-                        e.method,
-                        e.unpacked_size,
+                        e.spec.method,
+                        e.spec.unpacked_size,
                         e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
                     )
                 })
@@ -939,8 +658,8 @@ fn extract_rar_volumes(
             .get(trailing_key)
             .map(|e| {
                 (
-                    e.method,
-                    e.unpacked_size,
+                    e.spec.method,
+                    e.spec.unpacked_size,
                     e.slices.iter().map(|s| s.pack_size).sum::<u64>(),
                 )
             })
@@ -1036,7 +755,7 @@ fn extract_rar_volumes(
                 return Err(NzbError::Cancelled);
             }
             let entry = &file_entries[fname];
-            if solid_chain_broken && entry.is_solid {
+            if solid_chain_broken && entry.spec.is_solid {
                 continue;
             }
             let last_vol = entry
@@ -1052,23 +771,7 @@ fn extract_rar_volumes(
                 create_unique_rar_extract_file(&desired_target).map_err(map_write_io_error)?;
             let was_renamed = target != desired_target;
             drop(reserved_handle);
-            let spec = RarFileStreamSpec {
-                is_rar5: entry.is_rar5,
-                unpacked_size: entry.unpacked_size,
-                unp_unknown: entry.unp_unknown,
-                expected_crc32: entry.file_crc32,
-                has_crc32: entry.has_crc32,
-                expected_blake2sp: entry.blake2sp,
-                method: entry.method,
-                unp_ver: entry.unp_ver,
-                is_solid: entry.is_solid,
-                use_large_dc: entry.use_large_dc,
-                dict_size: entry.dict_size,
-                encrypted: entry.encrypted,
-                rar4_salt: entry.rar4_salt,
-                rar5_crypt: entry.rar5_crypt.as_ref(),
-                confirmed_rar350_mode,
-            };
+            let spec = RarFileStreamSpec::from_member(&entry.spec, confirmed_rar350_mode);
 
             match decode_rar_file_to_file_confirmed(
                 &entry.slices,
@@ -1084,9 +787,9 @@ fn extract_rar_volumes(
                     if was_renamed {
                         collision_renames += 1;
                     }
-                    if entry.encrypted
-                        && entry.unpacked_size > 0
-                        && (entry.has_crc32 || entry.blake2sp.is_some())
+                    if entry.spec.encrypted
+                        && entry.spec.unpacked_size > 0
+                        && (entry.spec.has_crc32 || entry.spec.blake2sp.is_some())
                     {
                         password_confirmed = true;
                     }
@@ -1114,7 +817,7 @@ fn extract_rar_volumes(
                         volume = %path_basename(last_vol),
                         vol_index,
                         member_name = %fname,
-                        method = entry.method,
+                        method = entry.spec.method,
                         password_source = %pw_opt.map(|p| p.source.as_str()).unwrap_or("none"),
                         reason = "wrong_password",
                         "RAR member password candidate rejected"
@@ -1135,9 +838,9 @@ fn extract_rar_volumes(
                         volume = %path_basename(last_vol),
                         vol_index,
                         member_name = %fname,
-                        method = entry.method,
+                        method = entry.spec.method,
                         written_bytes,
-                        expected_bytes = entry.unpacked_size,
+                        expected_bytes = entry.spec.unpacked_size,
                         reason = %msg,
                         "RAR member partially extracted with corruption"
                     );
@@ -1156,9 +859,9 @@ fn extract_rar_volumes(
                         volume = %path_basename(last_vol),
                         vol_index,
                         member_name = %fname,
-                        method = entry.method,
+                        method = entry.spec.method,
                         written_bytes,
-                        expected_bytes = entry.unpacked_size,
+                        expected_bytes = entry.spec.unpacked_size,
                         reason = %msg,
                         "RAR member extraction failed"
                     );

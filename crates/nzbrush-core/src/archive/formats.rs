@@ -1,9 +1,11 @@
 use super::io_helpers::{
-    check_cancelled, copy_cancellable_tracked, create_unique_extract_file, is_cancelled,
+    build_alternate_volume_plans, check_cancelled, copy_cancellable_tracked,
+    create_unique_extract_file, extract_with_alternate_volume_fallback, is_cancelled,
     map_write_io_error, safe_join_extract_path, ArchiveFormat, CancellableReader, CopySideError,
     ExtractOptions, ExtractOutcome, ExtractReport, PasswordCandidate, COPY_CHUNK_BYTES,
+    MAX_ALT_VOLUME_RETRIES,
 };
-use super::sevenz::{build_alternate_volume_plans, VolumeReadFault};
+use super::sevenz::VolumeReadFault;
 use super::zip_split::{discover_zip_volume_plan, SplitZipOpenError, SplitZipReader};
 use crate::error::{NzbError, Result};
 use std::io::{Read, Write};
@@ -253,66 +255,26 @@ pub(super) fn extract_zip(
     let is_multidisk = plan.is_pkware_multidisk();
     let has_alternates = plan.slots().iter().any(|s| s.len() > 1);
 
-    if !has_alternates {
-        return extract_zip_plan(
-            &primary,
-            is_multidisk,
-            all_sources,
-            dest_dir,
-            options,
-            passwords,
-            cancel,
-        );
-    }
-
-    let clean_opts = ExtractOptions {
-        flat: options.flat,
-        keep_broken: false,
-    };
-    let primary_outcome = extract_zip_plan(
+    extract_with_alternate_volume_fallback(
         &primary,
-        is_multidisk,
-        all_sources,
-        dest_dir,
-        clean_opts,
-        passwords,
+        has_alternates,
+        options,
         cancel,
-    )?;
-    if !matches!(primary_outcome, ExtractOutcome::Corrupt(_)) {
-        return Ok(primary_outcome);
-    }
-
-    let alt_plans = build_alternate_volume_plans(plan.slots(), 16);
-    for alt in &alt_plans {
-        check_cancelled(cancel)?;
-        let outcome = extract_zip_plan(
-            alt,
-            is_multidisk,
-            all_sources,
-            dest_dir,
-            clean_opts,
-            passwords,
-            cancel,
-        )?;
-        if matches!(outcome, ExtractOutcome::Success(_)) {
-            return Ok(outcome);
-        }
-    }
-
-    if options.keep_broken {
-        let fallback = alt_plans.first().unwrap_or(&primary);
-        return extract_zip_plan(
-            fallback,
-            is_multidisk,
-            all_sources,
-            dest_dir,
-            options,
-            passwords,
-            cancel,
-        );
-    }
-
-    Ok(primary_outcome)
+        |outcome| matches!(outcome, ExtractOutcome::Corrupt(_)),
+        || Ok(build_alternate_volume_plans(plan.slots(), MAX_ALT_VOLUME_RETRIES)),
+        |vols, opts| {
+            extract_zip_plan(
+                vols,
+                is_multidisk,
+                all_sources,
+                dest_dir,
+                opts,
+                passwords,
+                cancel,
+            )
+        },
+        |_, _| {},
+    )
 }
 
 fn extract_zip_plan(

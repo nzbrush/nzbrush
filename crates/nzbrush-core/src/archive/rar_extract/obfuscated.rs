@@ -5,9 +5,7 @@ use super::super::rar::{
     rar4_derive_aes128_key_iv_cached, AesCbcStreamDecryptor, RarChunkHeaderRef, RarKeyCache,
     RarVolumeHeaderInfo,
 };
-use super::naming::{
-    is_compatible_renamed_split_continuation, is_header_unlocked, parse_rar_volume_with_candidates,
-};
+use super::naming::{is_header_unlocked, parse_rar_volume_with_candidates};
 use crate::error::{NzbError, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -54,20 +52,7 @@ fn is_split_continuation_pair(prev: &RarVolumeHeaderInfo, next: &RarVolumeHeader
     if !last.split_after || !first.split_before {
         return false;
     }
-    if last.filename == first.filename {
-        return true;
-    }
-    is_compatible_renamed_split_continuation(
-        last.is_rar5,
-        last.method,
-        last.encrypted,
-        last.is_solid,
-        last.unpacked_size,
-        last.unp_unknown,
-        last.rar4_salt,
-        last.rar5_crypt.as_ref(),
-        first,
-    )
+    last.filename == first.filename || last.spec.is_compatible_renamed_split_continuation(&first.spec)
 }
 
 struct DisjointSet {
@@ -929,18 +914,7 @@ impl EncPermSearch<'_> {
 }
 
 fn rar4_split_chunks_compatible(a: &RarChunkHeaderRef, b: &RarChunkHeaderRef) -> bool {
-    a.filename == b.filename
-        || is_compatible_renamed_split_continuation(
-            a.is_rar5,
-            a.method,
-            a.encrypted,
-            a.is_solid,
-            a.unpacked_size,
-            a.unp_unknown,
-            a.rar4_salt,
-            a.rar5_crypt.as_ref(),
-            b,
-        )
+    a.filename == b.filename || a.spec.is_compatible_renamed_split_continuation(&b.spec)
 }
 
 struct Rar4SpanMatch {

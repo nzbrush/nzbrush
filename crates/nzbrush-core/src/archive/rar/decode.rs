@@ -1,16 +1,15 @@
 use super::blake2sp::Blake2spHasher;
-use super::codec::{
-    decompress_rar4_stream_to_writer, decompress_rar4_stream_with_state, RarArchiveDecoderState,
-    RAR5_DICT_UNKNOWN,
-};
+use super::codec::{decompress_rar4_stream_to_writer, RarArchiveDecoderState, RAR5_DICT_UNKNOWN};
 use super::crypto::{
-    aes_cbc_decrypt, is_cancelled, rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached,
-    rar5_mac_blake2, rar5_mac_crc32, AesCbcStreamReader, CancellableReader,
+    is_cancelled, rar4_derive_aes128_key_iv_cached, rar5_derive_keys_cached, rar5_mac_blake2,
+    rar5_mac_crc32, AesCbcStreamReader, CancellableReader,
 };
-use super::headers::{MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice};
+use super::headers::{
+    MultiVolumeChunkReader, Rar5EncryptionInfo, RarChunkDiskSlice, RarMemberSpec,
+};
 use crate::error::NzbError;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -31,6 +30,32 @@ pub struct RarFileStreamSpec<'a> {
     pub rar4_salt: Option<[u8; 8]>,
     pub rar5_crypt: Option<&'a Rar5EncryptionInfo>,
     pub confirmed_rar350_mode: Option<bool>,
+}
+
+impl<'a> RarFileStreamSpec<'a> {
+    #[inline]
+    pub fn from_member(
+        member: &'a RarMemberSpec,
+        confirmed_rar350_mode: Option<bool>,
+    ) -> RarFileStreamSpec<'a> {
+        Self {
+            is_rar5: member.is_rar5,
+            unpacked_size: member.unpacked_size,
+            unp_unknown: member.unp_unknown,
+            expected_crc32: member.file_crc32,
+            has_crc32: member.has_crc32,
+            expected_blake2sp: member.blake2sp,
+            method: member.method,
+            unp_ver: member.unp_ver,
+            is_solid: member.is_solid,
+            use_large_dc: member.use_large_dc,
+            dict_size: member.dict_size,
+            encrypted: member.encrypted,
+            rar4_salt: member.rar4_salt,
+            rar5_crypt: member.rar5_crypt.as_ref(),
+            confirmed_rar350_mode,
+        }
+    }
 }
 
 pub(in crate::archive) trait RarDecodeWriteObserver {
@@ -119,23 +144,20 @@ impl<'a, 'o, W: Write> CrcCountingWriter<'a, 'o, W> {
         Self {
             inner,
             hasher: crc32fast::Hasher::new(),
-            blake2sp: if enable_blake2sp {
-                Some(Blake2spHasher::new())
-            } else {
-                None
-            },
+            blake2sp: enable_blake2sp.then(Blake2spHasher::new),
             written: 0,
             cancel,
             observer,
         }
     }
 
-    fn finish(mut self) -> io::Result<(u64, u32, Option<[u8; 32]>)> {
+    fn finish_into_inner(mut self) -> io::Result<(W, u64, u32, Option<[u8; 32]>)> {
         if is_cancelled(self.cancel) {
             return Err(io::Error::other("cancelled"));
         }
         self.inner.flush()?;
         Ok((
+            self.inner,
             self.written,
             self.hasher.finalize(),
             self.blake2sp.map(|b| b.finalize()),
@@ -208,7 +230,7 @@ fn stream_copy_stored<R: Read, W: Write>(
     reader: &mut R,
     unpacked_size: u64,
     unp_unknown: bool,
-    encrypted: bool,
+    treat_err_as_wrong_pw: bool,
     out: &mut W,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<(), RarDecodeFailure> {
@@ -229,7 +251,7 @@ fn stream_copy_stored<R: Read, W: Write>(
         let n = reader.read(&mut buf[..max_read]).map_err(|e| {
             if is_cancelled(cancel) {
                 RarDecodeFailure::Cancelled
-            } else if encrypted {
+            } else if treat_err_as_wrong_pw {
                 RarDecodeFailure::WrongPassword
             } else {
                 RarDecodeFailure::Corrupt(format!("RAR stored read error: {e}"))
@@ -237,7 +259,7 @@ fn stream_copy_stored<R: Read, W: Write>(
         })?;
         if n == 0 {
             if !unp_unknown && remaining > 0 {
-                return Err(if encrypted {
+                return Err(if treat_err_as_wrong_pw {
                     RarDecodeFailure::WrongPassword
                 } else {
                     RarDecodeFailure::Corrupt("Truncated stored RAR payload".into())
@@ -270,17 +292,34 @@ fn stream_decode_rar5<R: Read, W: Write>(
     out: &mut W,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<(), RarDecodeFailure> {
-    let expected_opt = if spec.unp_unknown {
-        None
-    } else {
-        Some(spec.unpacked_size as usize)
-    };
+    let expected_opt = (!spec.unp_unknown).then_some(spec.unpacked_size as usize);
     state.rar5.start_next_file(
         expected_opt,
         spec.is_solid,
         spec.use_large_dc,
         spec.dict_size,
     );
+    let map_rar5_step = |res: crate::error::Result<()>,
+                         write_err: Option<io::Error>|
+     -> std::result::Result<(), RarDecodeFailure> {
+        if let Some(e) = write_err {
+            return Err(if is_cancelled(cancel) {
+                RarDecodeFailure::Cancelled
+            } else {
+                RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
+            });
+        }
+        res.map_err(|e| {
+            if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
+                RarDecodeFailure::Cancelled
+            } else if treat_err_as_wrong_pw {
+                RarDecodeFailure::WrongPassword
+            } else {
+                RarDecodeFailure::Corrupt(e.to_string())
+            }
+        })
+    };
+
     let mut buf = [0u8; 64 * 1024];
     loop {
         if is_cancelled(cancel) {
@@ -299,7 +338,7 @@ fn stream_decode_rar5<R: Read, W: Write>(
             break;
         }
         state.rar5.feed(&buf[..n]);
-        let mut write_err: Option<std::io::Error> = None;
+        let mut write_err: Option<io::Error> = None;
         let res = state.rar5.decode_available_with(cancel, |chunk| {
             if let Err(e) = out.write_all(chunk) {
                 write_err = Some(e);
@@ -307,24 +346,9 @@ fn stream_decode_rar5<R: Read, W: Write>(
             }
             Ok(())
         });
-        if let Some(e) = write_err {
-            return Err(if is_cancelled(cancel) {
-                RarDecodeFailure::Cancelled
-            } else {
-                RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
-            });
-        }
-        res.map_err(|e| {
-            if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
-                RarDecodeFailure::Cancelled
-            } else if treat_err_as_wrong_pw {
-                RarDecodeFailure::WrongPassword
-            } else {
-                RarDecodeFailure::Corrupt(e.to_string())
-            }
-        })?;
+        map_rar5_step(res, write_err)?;
     }
-    let mut write_err: Option<std::io::Error> = None;
+    let mut write_err: Option<io::Error> = None;
     let res = state.rar5.finish_with(cancel, |chunk| {
         if let Err(e) = out.write_all(chunk) {
             write_err = Some(e);
@@ -332,23 +356,277 @@ fn stream_decode_rar5<R: Read, W: Write>(
         }
         Ok(())
     });
-    if let Some(e) = write_err {
-        return Err(if is_cancelled(cancel) {
-            RarDecodeFailure::Cancelled
+    map_rar5_step(res, write_err)
+}
+
+fn decode_reader_into_writer<R: Read, W: Write>(
+    mut reader: R,
+    spec: &RarFileStreamSpec<'_>,
+    treat_err_as_wrong_pw: bool,
+    state: &mut RarArchiveDecoderState,
+    writer: &mut CrcCountingWriter<'_, '_, W>,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(), RarDecodeFailure> {
+    if spec.is_rar5 {
+        if spec.method == 0 {
+            stream_copy_stored(
+                &mut reader,
+                spec.unpacked_size,
+                spec.unp_unknown,
+                treat_err_as_wrong_pw,
+                writer,
+                cancel,
+            )
         } else {
-            RarDecodeFailure::Corrupt(format!("Output write error: {e}"))
+            stream_decode_rar5(
+                &mut reader,
+                spec,
+                treat_err_as_wrong_pw,
+                state,
+                writer,
+                cancel,
+            )
+        }
+    } else if spec.method == 0x30 {
+        stream_copy_stored(
+            &mut reader,
+            spec.unpacked_size,
+            spec.unp_unknown,
+            treat_err_as_wrong_pw,
+            writer,
+            cancel,
+        )
+    } else {
+        decompress_rar4_stream_to_writer(
+            reader,
+            spec.unpacked_size,
+            spec.unp_ver,
+            spec.is_solid,
+            state,
+            writer,
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
+                RarDecodeFailure::Cancelled
+            } else if treat_err_as_wrong_pw {
+                RarDecodeFailure::WrongPassword
+            } else {
+                RarDecodeFailure::Corrupt(e.to_string())
+            }
+        })
+    }
+}
+
+fn verify_decoded_hashes(
+    spec: &RarFileStreamSpec<'_>,
+    written: u64,
+    raw_crc: u32,
+    raw_blake2sp: Option<[u8; 32]>,
+    rar5_hash_key: Option<&[u8; 32]>,
+    treat_mismatch_as_wrong_pw: bool,
+    allow_keep_broken: bool,
+) -> std::result::Result<(), RarDecodeFailure> {
+    let fail = |msg: String| -> RarDecodeFailure {
+        if treat_mismatch_as_wrong_pw {
+            RarDecodeFailure::WrongPassword
+        } else if allow_keep_broken && written > 0 {
+            RarDecodeFailure::PartialCorrupt(msg)
+        } else {
+            RarDecodeFailure::Corrupt(msg)
+        }
+    };
+
+    if !spec.unp_unknown && written != spec.unpacked_size {
+        return Err(fail(format!(
+            "RAR unpacked length mismatch: expected {}, got {written}",
+            spec.unpacked_size
+        )));
+    }
+
+    if spec.has_crc32 {
+        let check_crc = match rar5_hash_key {
+            Some(hk) => rar5_mac_crc32(hk, raw_crc),
+            None => raw_crc,
+        };
+        if check_crc != spec.expected_crc32 {
+            return Err(fail(format!(
+                "RAR CRC32 mismatch: expected {:08x}, got {check_crc:08x}",
+                spec.expected_crc32
+            )));
+        }
+    }
+
+    if let Some(expected_b2) = spec.expected_blake2sp {
+        let computed = raw_blake2sp.unwrap_or_else(|| Blake2spHasher::new().finalize());
+        let check_b2 = match rar5_hash_key {
+            Some(hk) => rar5_mac_blake2(hk, &computed),
+            None => computed,
+        };
+        if check_b2 != expected_b2 {
+            return Err(fail("RAR5 BLAKE2sp file hash mismatch".to_string()));
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_decode_attempt<W: Write>(
+    writer: CrcCountingWriter<'_, '_, W>,
+    target_on_disk: Option<&Path>,
+    disk_fault_msg: Option<String>,
+    decode_res: std::result::Result<(), RarDecodeFailure>,
+    spec: &RarFileStreamSpec<'_>,
+    rar5_hash_key: Option<&[u8; 32]>,
+    treat_err_as_wrong_pw: bool,
+    allow_keep_broken: bool,
+    fallback_err_msg: &'static str,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<W, RarDecodeFailure> {
+    let cleanup_target = || {
+        if let Some(p) = target_on_disk {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    if let Some(fault_msg) = disk_fault_msg {
+        if is_cancelled(cancel) {
+            drop(writer);
+            cleanup_target();
+            return Err(RarDecodeFailure::Cancelled);
+        }
+        if writer.try_flush_partial(allow_keep_broken) {
+            return Err(RarDecodeFailure::PartialCorrupt(fault_msg));
+        }
+        cleanup_target();
+        return Err(RarDecodeFailure::Corrupt(fault_msg));
+    }
+
+    if let Err(e) = decode_res {
+        if matches!(e, RarDecodeFailure::Cancelled) || is_cancelled(cancel) {
+            drop(writer);
+            cleanup_target();
+            return Err(RarDecodeFailure::Cancelled);
+        }
+        if matches!(e, RarDecodeFailure::WrongPassword) && treat_err_as_wrong_pw {
+            drop(writer);
+            cleanup_target();
+            return Err(RarDecodeFailure::WrongPassword);
+        }
+        let reason = match e {
+            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
+            RarDecodeFailure::WrongPassword => fallback_err_msg.to_string(),
+            RarDecodeFailure::Cancelled => unreachable!(),
+        };
+        if writer.try_flush_partial(allow_keep_broken) {
+            return Err(RarDecodeFailure::PartialCorrupt(reason));
+        }
+        cleanup_target();
+        return Err(RarDecodeFailure::Corrupt(reason));
+    }
+
+    let (inner, written, raw_crc, raw_blake2sp) = match writer.finish_into_inner() {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_target();
+            if is_cancelled(cancel) {
+                return Err(RarDecodeFailure::Cancelled);
+            }
+            return Err(RarDecodeFailure::Corrupt(format!(
+                "Output flush error: {e}"
+            )));
+        }
+    };
+
+    if let Err(err) = verify_decoded_hashes(
+        spec,
+        written,
+        raw_crc,
+        raw_blake2sp,
+        rar5_hash_key,
+        treat_err_as_wrong_pw,
+        allow_keep_broken,
+    ) {
+        if !matches!(err, RarDecodeFailure::PartialCorrupt(_)) {
+            drop(inner);
+            cleanup_target();
+        }
+        return Err(err);
+    }
+
+    Ok(inner)
+}
+
+fn rar4_modes_to_try(
+    pw: &str,
+    spec: &RarFileStreamSpec<'_>,
+    state: &RarArchiveDecoderState,
+) -> (&'static [bool], Option<bool>) {
+    let effective_rar350 = spec.confirmed_rar350_mode.or(state.confirmed_rar350_mode);
+    let modes: &'static [bool] = if let Some(m) = effective_rar350 {
+        if m {
+            &[true]
+        } else {
+            &[false]
+        }
+    } else if pw.encode_utf16().count() >= 28 {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    (modes, effective_rar350)
+}
+
+struct DerivedRar5FileKeys {
+    aes_key_iv: Option<([u8; 32], [u8; 16])>,
+    hash_key: Option<[u8; 32]>,
+    pw_verified: bool,
+}
+
+fn derive_rar5_file_keys(
+    spec: &RarFileStreamSpec<'_>,
+    password: Option<&str>,
+    password_confirmed: bool,
+    cancel: Option<&AtomicBool>,
+    state: &mut RarArchiveDecoderState,
+) -> std::result::Result<DerivedRar5FileKeys, RarDecodeFailure> {
+    if !spec.encrypted {
+        return Ok(DerivedRar5FileKeys {
+            aes_key_iv: None,
+            hash_key: None,
+            pw_verified: password_confirmed,
         });
     }
-    res.map_err(|e| {
-        if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
-            RarDecodeFailure::Cancelled
-        } else if treat_err_as_wrong_pw {
-            RarDecodeFailure::WrongPassword
-        } else {
-            RarDecodeFailure::Corrupt(e.to_string())
-        }
+    let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
+    let ci = spec.rar5_crypt.ok_or_else(|| {
+        RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
     })?;
-    Ok(())
+    let (aes_key, hash_key, pw_check, pw_check_csum) = rar5_derive_keys_cached(
+        pw,
+        &ci.salt,
+        ci.lg2_count,
+        cancel,
+        Some(&mut state.key_cache),
+    )
+    .map_err(|_| RarDecodeFailure::Cancelled)?;
+    let mut pw_verified = password_confirmed;
+    if let Some((exp_chk, exp_csum)) = ci.pw_check {
+        if pw_check != exp_chk || pw_check_csum != exp_csum {
+            if password_confirmed {
+                return Err(RarDecodeFailure::Corrupt(
+                    "Corrupted RAR5 file encryption check header".into(),
+                ));
+            }
+            return Err(RarDecodeFailure::WrongPassword);
+        }
+        pw_verified = true;
+    }
+    Ok(DerivedRar5FileKeys {
+        aes_key_iv: Some((aes_key, ci.iv)),
+        hash_key: ci.use_hash_key.then_some(hash_key),
+        pw_verified,
+    })
 }
 
 /// Stream-decrypt and stream-decompress a RAR4 or RAR5 entry from multi-volume disk slices
@@ -460,22 +738,10 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
 
     if !spec.is_rar5 && spec.encrypted {
         let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
-        let pw_long = pw.encode_utf16().count() >= 28;
-        let effective_rar350 = spec.confirmed_rar350_mode.or(state.confirmed_rar350_mode);
-        let modes: &[bool] = if let Some(m) = effective_rar350 {
-            if m {
-                &[true]
-            } else {
-                &[false]
-            }
-        } else if pw_long {
-            &[true, false]
-        } else {
-            &[true]
-        };
-
+        let (modes, effective_rar350) = rar4_modes_to_try(pw, spec, state);
         let rar4_pw_verified = effective_rar350.is_some() || password_confirmed;
         let mut last_err = RarDecodeFailure::WrongPassword;
+
         for (mode_idx, &mode) in modes.iter().enumerate() {
             let is_last_mode = mode_idx + 1 == modes.len();
             if is_cancelled(cancel) {
@@ -491,7 +757,7 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
             .map_err(|_| RarDecodeFailure::Cancelled)?;
             let chunk_reader = MultiVolumeChunkReader::new(slices.to_vec());
             let disk_fault = chunk_reader.disk_fault_handle();
-            let mut reader = AesCbcStreamReader::new(
+            let reader = AesCbcStreamReader::new(
                 CancellableReader::new(chunk_reader, cancel),
                 &aes_key,
                 &iv,
@@ -503,164 +769,53 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
                 cancel,
                 obs_guard.as_observer_mut(),
             )?;
-            let decode_res = if spec.method == 0x30 {
-                stream_copy_stored(
-                    &mut reader,
-                    spec.unpacked_size,
-                    spec.unp_unknown,
-                    !rar4_pw_verified,
-                    &mut writer,
-                    cancel,
-                )
-            } else {
-                decompress_rar4_stream_to_writer(
-                    reader,
-                    spec.unpacked_size,
-                    spec.unp_ver,
-                    spec.is_solid,
-                    state,
-                    &mut writer,
-                )
-                .map(|_| ())
-                .map_err(|e| {
-                    if matches!(e, NzbError::Cancelled) || is_cancelled(cancel) {
-                        RarDecodeFailure::Cancelled
-                    } else if rar4_pw_verified {
-                        RarDecodeFailure::Corrupt(e.to_string())
-                    } else {
-                        RarDecodeFailure::WrongPassword
-                    }
-                })
-            };
-
+            let decode_res = decode_reader_into_writer(
+                reader,
+                spec,
+                !rar4_pw_verified,
+                state,
+                &mut writer,
+                cancel,
+            );
             let disk_fault_msg = disk_fault.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(fault_msg) = disk_fault_msg {
-                if is_cancelled(cancel) {
-                    drop(writer);
-                    let _ = std::fs::remove_file(target);
-                    return Err(RarDecodeFailure::Cancelled);
-                }
-                if writer.try_flush_partial(keep_broken && rar4_pw_verified) {
-                    return Err(RarDecodeFailure::PartialCorrupt(fault_msg));
-                }
-                let _ = std::fs::remove_file(target);
-                return Err(RarDecodeFailure::Corrupt(fault_msg));
-            }
+            let had_disk_fault = disk_fault_msg.is_some();
+            let allow_kb =
+                keep_broken && rar4_pw_verified && (is_last_mode || had_disk_fault);
 
-            match decode_res {
-                Ok(()) => {
-                    let (written, raw_crc, _) = match writer.finish() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = std::fs::remove_file(target);
-                            if is_cancelled(cancel) {
-                                return Err(RarDecodeFailure::Cancelled);
-                            }
-                            return Err(RarDecodeFailure::Corrupt(format!("Flush error: {e}")));
-                        }
-                    };
-                    if !spec.unp_unknown && written != spec.unpacked_size {
-                        let msg = format!(
-                            "RAR unpacked length mismatch: expected {}, got {written}",
-                            spec.unpacked_size
-                        );
-                        if keep_broken && rar4_pw_verified && is_last_mode && written > 0 {
-                            return Err(RarDecodeFailure::PartialCorrupt(msg));
-                        }
-                        let _ = std::fs::remove_file(target);
-                        last_err = if rar4_pw_verified {
-                            RarDecodeFailure::Corrupt(msg)
-                        } else {
-                            RarDecodeFailure::WrongPassword
-                        };
-                        continue;
-                    }
-                    if spec.has_crc32 && raw_crc != spec.expected_crc32 {
-                        let msg = format!(
-                            "RAR CRC32 mismatch: expected {:08x}, got {raw_crc:08x}",
-                            spec.expected_crc32
-                        );
-                        if keep_broken && rar4_pw_verified && is_last_mode && written > 0 {
-                            return Err(RarDecodeFailure::PartialCorrupt(msg));
-                        }
-                        let _ = std::fs::remove_file(target);
-                        last_err = if rar4_pw_verified {
-                            RarDecodeFailure::Corrupt(msg)
-                        } else {
-                            RarDecodeFailure::WrongPassword
-                        };
-                        continue;
-                    }
+            match finalize_decode_attempt(
+                writer,
+                Some(target),
+                disk_fault_msg,
+                decode_res,
+                spec,
+                None,
+                !rar4_pw_verified,
+                allow_kb,
+                "RAR4 encrypted decode error",
+                cancel,
+            ) {
+                Ok(_) => {
                     if spec.unpacked_size > 0 {
                         state.confirmed_rar350_mode = Some(mode);
                     }
                     obs_guard.commit();
                     return Ok(());
                 }
-                Err(RarDecodeFailure::Cancelled) => {
-                    drop(writer);
-                    let _ = std::fs::remove_file(target);
-                    return Err(RarDecodeFailure::Cancelled);
+                Err(e @ (RarDecodeFailure::Cancelled | RarDecodeFailure::PartialCorrupt(_))) => {
+                    return Err(e);
                 }
-                Err(e) => {
-                    if is_cancelled(cancel) {
-                        drop(writer);
-                        let _ = std::fs::remove_file(target);
-                        return Err(RarDecodeFailure::Cancelled);
-                    }
-                    if writer.try_flush_partial(keep_broken && rar4_pw_verified && is_last_mode) {
-                        let msg = match e {
-                            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
-                            _ => "RAR4 encrypted decode error".into(),
-                        };
-                        return Err(RarDecodeFailure::PartialCorrupt(msg));
-                    }
-                    let _ = std::fs::remove_file(target);
-                    last_err = if rar4_pw_verified && matches!(e, RarDecodeFailure::WrongPassword) {
-                        RarDecodeFailure::Corrupt("RAR4 encrypted decode error".into())
-                    } else {
-                        e
-                    };
-                }
+                Err(e) if had_disk_fault => return Err(e),
+                Err(e) => last_err = e,
             }
         }
         return Err(last_err);
     }
 
-    let mut rar5_hash_key: Option<[u8; 32]> = None;
-    let mut rar5_pw_verified = password_confirmed;
-    let rar5_aes_key_iv: Option<([u8; 32], [u8; 16])> = if spec.encrypted {
-        let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
-        let ci = spec.rar5_crypt.ok_or_else(|| {
-            RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
-        })?;
-        let (aes_key, hash_key, pw_check, pw_check_csum) = rar5_derive_keys_cached(
-            pw,
-            &ci.salt,
-            ci.lg2_count,
-            cancel,
-            Some(&mut state.key_cache),
-        )
-        .map_err(|_| RarDecodeFailure::Cancelled)?;
-        if let Some((exp_chk, exp_csum)) = ci.pw_check {
-            if pw_check != exp_chk || pw_check_csum != exp_csum {
-                if password_confirmed {
-                    return Err(RarDecodeFailure::Corrupt(
-                        "Corrupted RAR5 file encryption check header".into(),
-                    ));
-                }
-                return Err(RarDecodeFailure::WrongPassword);
-            }
-            rar5_pw_verified = true;
-        }
-        if ci.use_hash_key {
-            rar5_hash_key = Some(hash_key);
-        }
-        Some((aes_key, ci.iv))
-    } else {
-        None
-    };
-
+    let DerivedRar5FileKeys {
+        aes_key_iv: rar5_aes_key_iv,
+        hash_key: rar5_hash_key,
+        pw_verified: rar5_pw_verified,
+    } = derive_rar5_file_keys(spec, password, password_confirmed, cancel, state)?;
     let mut writer = open_rar_output_writer(
         target,
         spec,
@@ -668,185 +823,136 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         cancel,
         obs_guard.as_observer_mut(),
     )?;
-    let treat_rar5_err_as_wrong_pw = spec.encrypted && !rar5_pw_verified;
+    let treat_err_as_wrong_pw = spec.encrypted && !rar5_pw_verified;
     let chunk_reader = MultiVolumeChunkReader::new(slices.to_vec());
     let disk_fault = chunk_reader.disk_fault_handle();
     let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
-        let mut reader =
+        let reader =
             AesCbcStreamReader::new(CancellableReader::new(chunk_reader, cancel), key, iv);
-        if spec.method == 0 {
-            stream_copy_stored(
-                &mut reader,
-                spec.unpacked_size,
-                spec.unp_unknown,
-                treat_rar5_err_as_wrong_pw,
-                &mut writer,
-                cancel,
-            )
-        } else {
-            stream_decode_rar5(
-                &mut reader,
-                spec,
-                treat_rar5_err_as_wrong_pw,
-                state,
-                &mut writer,
-                cancel,
-            )
-        }
+        decode_reader_into_writer(
+            reader,
+            spec,
+            treat_err_as_wrong_pw,
+            state,
+            &mut writer,
+            cancel,
+        )
     } else {
-        let mut reader = CancellableReader::new(chunk_reader, cancel);
-        if spec.is_rar5 {
-            if spec.method == 0 {
-                stream_copy_stored(
-                    &mut reader,
-                    spec.unpacked_size,
-                    spec.unp_unknown,
-                    false,
-                    &mut writer,
-                    cancel,
-                )
-            } else {
-                stream_decode_rar5(&mut reader, spec, false, state, &mut writer, cancel)
-            }
-        } else if spec.method == 0x30 {
-            stream_copy_stored(
-                &mut reader,
-                spec.unpacked_size,
-                spec.unp_unknown,
-                false,
-                &mut writer,
-                cancel,
-            )
-        } else {
-            decompress_rar4_stream_to_writer(
-                reader,
-                spec.unpacked_size,
-                spec.unp_ver,
-                spec.is_solid,
-                state,
-                &mut writer,
-            )
-            .map(|_| ())
-            .map_err(|e| {
-                if is_cancelled(cancel) {
-                    RarDecodeFailure::Cancelled
-                } else {
-                    RarDecodeFailure::Corrupt(e.to_string())
-                }
-            })
-        }
+        let reader = CancellableReader::new(chunk_reader, cancel);
+        decode_reader_into_writer(reader, spec, false, state, &mut writer, cancel)
     };
-
     let disk_fault_msg = disk_fault.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(fault_msg) = disk_fault_msg {
-        if is_cancelled(cancel) {
-            drop(writer);
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::Cancelled);
-        }
-        if writer.try_flush_partial(keep_broken && (!spec.encrypted || rar5_pw_verified)) {
-            return Err(RarDecodeFailure::PartialCorrupt(fault_msg));
-        }
-        let _ = std::fs::remove_file(target);
-        return Err(RarDecodeFailure::Corrupt(fault_msg));
-    }
-
-    if let Err(e) = decode_res {
-        if matches!(e, RarDecodeFailure::Cancelled) || is_cancelled(cancel) {
-            drop(writer);
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::Cancelled);
-        }
-        if matches!(e, RarDecodeFailure::WrongPassword) && !rar5_pw_verified {
-            drop(writer);
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::WrongPassword);
-        }
-        let reason = match e {
-            RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => m,
-            RarDecodeFailure::WrongPassword => "RAR5 decode error on encrypted stream".into(),
-            RarDecodeFailure::Cancelled => unreachable!(),
-        };
-        if writer.try_flush_partial(keep_broken) {
-            return Err(RarDecodeFailure::PartialCorrupt(reason));
-        }
-        let _ = std::fs::remove_file(target);
-        return Err(RarDecodeFailure::Corrupt(reason));
-    }
-
-    let (written, raw_crc, raw_blake2sp) = match writer.finish() {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(target);
-            if is_cancelled(cancel) {
-                return Err(RarDecodeFailure::Cancelled);
-            }
-            return Err(RarDecodeFailure::Corrupt(format!(
-                "Output flush error: {e}"
-            )));
-        }
-    };
-
-    if !spec.unp_unknown && written != spec.unpacked_size {
-        if spec.encrypted && !rar5_pw_verified {
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::WrongPassword);
-        }
-        let msg = format!(
-            "RAR unpacked length mismatch: expected {}, got {written}",
-            spec.unpacked_size
-        );
-        if keep_broken && written > 0 {
-            return Err(RarDecodeFailure::PartialCorrupt(msg));
-        }
-        let _ = std::fs::remove_file(target);
-        return Err(RarDecodeFailure::Corrupt(msg));
-    }
-
-    if spec.has_crc32 {
-        let check_crc = match rar5_hash_key {
-            Some(ref hk) => rar5_mac_crc32(hk, raw_crc),
-            None => raw_crc,
-        };
-        if check_crc != spec.expected_crc32 {
-            if spec.encrypted && !rar5_pw_verified {
-                let _ = std::fs::remove_file(target);
-                return Err(RarDecodeFailure::WrongPassword);
-            }
-            let msg = format!(
-                "RAR CRC32 mismatch: expected {:08x}, got {check_crc:08x}",
-                spec.expected_crc32
-            );
-            if keep_broken && written > 0 {
-                return Err(RarDecodeFailure::PartialCorrupt(msg));
-            }
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::Corrupt(msg));
-        }
-    }
-
-    if let Some(expected_b2) = spec.expected_blake2sp {
-        let computed = raw_blake2sp.unwrap_or_else(|| Blake2spHasher::new().finalize());
-        let check_b2 = match rar5_hash_key {
-            Some(ref hk) => rar5_mac_blake2(hk, &computed),
-            None => computed,
-        };
-        if check_b2 != expected_b2 {
-            if spec.encrypted && !rar5_pw_verified {
-                let _ = std::fs::remove_file(target);
-                return Err(RarDecodeFailure::WrongPassword);
-            }
-            let msg = "RAR5 BLAKE2sp file hash mismatch".to_string();
-            if keep_broken && written > 0 {
-                return Err(RarDecodeFailure::PartialCorrupt(msg));
-            }
-            let _ = std::fs::remove_file(target);
-            return Err(RarDecodeFailure::Corrupt(msg));
-        }
-    }
+    finalize_decode_attempt(
+        writer,
+        Some(target),
+        disk_fault_msg,
+        decode_res,
+        spec,
+        rar5_hash_key.as_ref(),
+        treat_err_as_wrong_pw,
+        keep_broken && !treat_err_as_wrong_pw,
+        "RAR5 decode error on encrypted stream",
+        cancel,
+    )?;
 
     obs_guard.commit();
     Ok(())
+}
+
+pub(in crate::archive) fn decode_rar_file_payload_spec(
+    member: &RarMemberSpec,
+    raw_packed: &[u8],
+    password: Option<&str>,
+    state: &mut RarArchiveDecoderState,
+) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
+    let mut stream_spec = RarFileStreamSpec::from_member(member, None);
+    // Preserve in-memory API contract (`decode_rar_file_payload_ex` historically verifies size & CRC32 only).
+    stream_spec.expected_blake2sp = None;
+    let cap = if stream_spec.unp_unknown {
+        raw_packed.len()
+    } else {
+        (stream_spec.unpacked_size as usize).min(64 * 1024 * 1024)
+    };
+
+    if !stream_spec.is_rar5 && stream_spec.encrypted {
+        let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
+        let modes: &[bool] = if pw.encode_utf16().count() >= 28 {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        let mut last_err = RarDecodeFailure::WrongPassword;
+        for &mode in modes {
+            let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
+                pw,
+                stream_spec.rar4_salt.as_ref(),
+                mode,
+                None,
+                Some(&mut state.key_cache),
+            )
+            .map_err(|_| RarDecodeFailure::Cancelled)?;
+            let reader = AesCbcStreamReader::new(Cursor::new(raw_packed), &aes_key, &iv);
+            let mut writer = CrcCountingWriter::new(Vec::with_capacity(cap), false, None, None);
+            let decode_res =
+                decode_reader_into_writer(reader, &stream_spec, true, state, &mut writer, None);
+            match finalize_decode_attempt(
+                writer,
+                None,
+                None,
+                decode_res,
+                &stream_spec,
+                None,
+                true,
+                false,
+                "RAR4 encrypted decode error",
+                None,
+            ) {
+                Ok(plain) => return Ok(plain),
+                Err(e) => last_err = e,
+            }
+        }
+        return Err(last_err);
+    }
+
+    let DerivedRar5FileKeys {
+        aes_key_iv: rar5_aes_key_iv,
+        hash_key: rar5_hash_key,
+        ..
+    } = derive_rar5_file_keys(&stream_spec, password, false, None, state)?;
+    let treat_err_as_wrong_pw = stream_spec.encrypted;
+    let mut writer = CrcCountingWriter::new(Vec::with_capacity(cap), false, None, None);
+    let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
+        let reader = AesCbcStreamReader::new(Cursor::new(raw_packed), key, iv);
+        decode_reader_into_writer(
+            reader,
+            &stream_spec,
+            treat_err_as_wrong_pw,
+            state,
+            &mut writer,
+            None,
+        )
+    } else {
+        decode_reader_into_writer(
+            Cursor::new(raw_packed),
+            &stream_spec,
+            false,
+            state,
+            &mut writer,
+            None,
+        )
+    };
+    finalize_decode_attempt(
+        writer,
+        None,
+        None,
+        decode_res,
+        &stream_spec,
+        rar5_hash_key.as_ref(),
+        treat_err_as_wrong_pw,
+        false,
+        "RAR5 decode error on encrypted stream",
+        None,
+    )
 }
 
 /// Decrypt and decompress a reassembled RAR4 or RAR5 file stream with full support for
@@ -870,183 +976,23 @@ pub fn decode_rar_file_payload_ex(
     password: Option<&str>,
     state: &mut RarArchiveDecoderState,
 ) -> std::result::Result<Vec<u8>, RarDecodeFailure> {
-    if !is_rar5 && encrypted {
-        let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
-        let pw_long = pw.encode_utf16().count() >= 28;
-        let modes: &[bool] = if pw_long { &[true, false] } else { &[true] };
-        let mut last_err = RarDecodeFailure::WrongPassword;
-        for &mode in modes {
-            let (aes_key, iv) = rar4_derive_aes128_key_iv_cached(
-                pw,
-                rar4_salt.as_ref(),
-                mode,
-                None,
-                Some(&mut state.key_cache),
-            )
-            .map_err(|_| RarDecodeFailure::Cancelled)?;
-            let decrypted = aes_cbc_decrypt(&aes_key, &iv, raw_packed);
-            let plain_res = if method == 0x30 {
-                if decrypted.len() < unpacked_size as usize {
-                    Err(RarDecodeFailure::WrongPassword)
-                } else {
-                    Ok(decrypted[..unpacked_size as usize].to_vec())
-                }
-            } else if unp_ver == 20 || unp_ver == 26 {
-                state
-                    .rar20
-                    .decode_file(&decrypted, unpacked_size as usize, is_solid)
-                    .map_err(|_| RarDecodeFailure::WrongPassword)
-            } else {
-                decompress_rar4_stream_with_state(
-                    &decrypted,
-                    unpacked_size as usize,
-                    unp_ver,
-                    is_solid,
-                    &mut state.rar29,
-                )
-                .map_err(|_| RarDecodeFailure::WrongPassword)
-            };
-            match plain_res {
-                Ok(plain) => {
-                    if !unp_unknown && plain.len() as u64 != unpacked_size {
-                        last_err = RarDecodeFailure::WrongPassword;
-                        continue;
-                    }
-                    if has_crc32 && crc32fast::hash(&plain) != expected_crc32 {
-                        last_err = RarDecodeFailure::WrongPassword;
-                        continue;
-                    }
-                    return Ok(plain);
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
-        }
-        return Err(last_err);
-    }
-
-    let mut rar5_hash_key: Option<[u8; 32]> = None;
-    let decrypted = if encrypted {
-        let pw = password.ok_or(RarDecodeFailure::WrongPassword)?;
-        let ci = rar5_crypt.ok_or_else(|| {
-            RarDecodeFailure::Corrupt("Encrypted RAR5 entry missing crypto extra record".into())
-        })?;
-        let (aes_key, hash_key, pw_check, pw_check_csum) =
-            rar5_derive_keys_cached(pw, &ci.salt, ci.lg2_count, None, Some(&mut state.key_cache))
-                .map_err(|_| RarDecodeFailure::Cancelled)?;
-        if let Some((exp_chk, exp_csum)) = ci.pw_check {
-            if pw_check != exp_chk || pw_check_csum != exp_csum {
-                return Err(RarDecodeFailure::WrongPassword);
-            }
-        }
-        if ci.use_hash_key {
-            rar5_hash_key = Some(hash_key);
-        }
-        aes_cbc_decrypt(&aes_key, &ci.iv, raw_packed)
-    } else {
-        raw_packed.to_vec()
+    let member = RarMemberSpec {
+        is_rar5,
+        unpacked_size,
+        unp_unknown,
+        file_crc32: expected_crc32,
+        has_crc32,
+        blake2sp: None,
+        method,
+        unp_ver,
+        is_solid,
+        use_large_dc,
+        dict_size,
+        encrypted,
+        rar4_salt,
+        rar5_crypt: rar5_crypt.cloned(),
     };
-
-    let expected_opt = if unp_unknown {
-        None
-    } else {
-        Some(unpacked_size as usize)
-    };
-
-    let plain = if is_rar5 {
-        if method == 0 {
-            if !unp_unknown && decrypted.len() < unpacked_size as usize {
-                return Err(if encrypted {
-                    RarDecodeFailure::WrongPassword
-                } else {
-                    RarDecodeFailure::Corrupt("Truncated stored RAR5 payload".into())
-                });
-            }
-            if unp_unknown {
-                decrypted
-            } else {
-                decrypted[..unpacked_size as usize].to_vec()
-            }
-        } else {
-            state
-                .rar5
-                .start_next_file(expected_opt, is_solid, use_large_dc, dict_size);
-            state.rar5.feed(&decrypted);
-            state.rar5.finish().map_err(|e| {
-                if encrypted {
-                    RarDecodeFailure::WrongPassword
-                } else {
-                    RarDecodeFailure::Corrupt(e.to_string())
-                }
-            })?
-        }
-    } else if method == 0x30 {
-        if decrypted.len() < unpacked_size as usize {
-            return Err(if encrypted {
-                RarDecodeFailure::WrongPassword
-            } else {
-                RarDecodeFailure::Corrupt("Truncated stored RAR4 payload".into())
-            });
-        }
-        decrypted[..unpacked_size as usize].to_vec()
-    } else if unp_ver == 20 || unp_ver == 26 {
-        state
-            .rar20
-            .decode_file(&decrypted, unpacked_size as usize, is_solid)
-            .map_err(|e| {
-                if encrypted {
-                    RarDecodeFailure::WrongPassword
-                } else {
-                    RarDecodeFailure::Corrupt(e.to_string())
-                }
-            })?
-    } else {
-        decompress_rar4_stream_with_state(
-            &decrypted,
-            unpacked_size as usize,
-            unp_ver,
-            is_solid,
-            &mut state.rar29,
-        )
-        .map_err(|e| {
-            if encrypted {
-                RarDecodeFailure::WrongPassword
-            } else {
-                RarDecodeFailure::Corrupt(e.to_string())
-            }
-        })?
-    };
-
-    if !unp_unknown && plain.len() as u64 != unpacked_size {
-        return Err(if encrypted {
-            RarDecodeFailure::WrongPassword
-        } else {
-            RarDecodeFailure::Corrupt(format!(
-                "RAR unpacked length mismatch: expected {unpacked_size}, got {}",
-                plain.len()
-            ))
-        });
-    }
-
-    if has_crc32 {
-        let raw_crc = crc32fast::hash(&plain);
-        let check_crc = match rar5_hash_key {
-            Some(ref hk) => rar5_mac_crc32(hk, raw_crc),
-            None => raw_crc,
-        };
-        if check_crc != expected_crc32 {
-            return Err(if encrypted {
-                RarDecodeFailure::WrongPassword
-            } else {
-                RarDecodeFailure::Corrupt(format!(
-                    "RAR CRC32 mismatch: expected {expected_crc32:08x}, got {check_crc:08x}"
-                ))
-            });
-        }
-    }
-
-    Ok(plain)
+    decode_rar_file_payload_spec(&member, raw_packed, password, state)
 }
 
 /// Decrypt and decompress a single non-solid RAR4 or RAR5 file stream.

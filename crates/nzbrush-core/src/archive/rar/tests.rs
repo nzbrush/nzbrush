@@ -170,7 +170,7 @@ fn test_rar5_compressed_and_aes256_pbkdf2_multivolume_roundtrip() {
                 final_crc = ch.file_crc32;
             }
             if meta.is_none() {
-                meta = Some((ch.unpacked_size, ch.method, ch.rar5_crypt));
+                meta = Some((ch.unpacked_size, ch.method, ch.spec.rar5_crypt));
             }
         }
     }

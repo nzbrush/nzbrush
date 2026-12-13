@@ -421,26 +421,6 @@ impl VolumeNamingScheme {
     }
 }
 
-fn split_part_suffix(name_without_ext: &str) -> Option<(&str, &str, usize, usize)> {
-    let dot = name_without_ext.rfind('.')?;
-    let suffix = &name_without_ext[dot + 1..];
-    if suffix.len() <= 4 {
-        return None;
-    }
-    let (prefix, digits) = suffix.split_at(4);
-    if !prefix.eq_ignore_ascii_case("part")
-        || digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let part_num: usize = digits.parse().ok()?;
-    if part_num == 0 {
-        return None;
-    }
-    Some((&name_without_ext[..dot], prefix, digits.len(), part_num))
-}
-
 fn is_dedup_rar_filename(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
@@ -456,53 +436,47 @@ fn classify_rar_volume(path: &Path) -> Option<(String, VolumeNamingScheme, usize
         .as_ref()
         .map(|(s, _)| s.as_str())
         .unwrap_or(raw_fname);
-    let dot = fname.rfind('.')?;
-    let base = &fname[..dot];
-    let ext = &fname[dot + 1..];
-
-    if ext.eq_ignore_ascii_case("rar") {
-        if let Some((stem, part_tag, width, part_num)) = split_part_suffix(base) {
-            return Some((
-                stem.to_ascii_lowercase(),
-                VolumeNamingScheme::Part {
-                    stem: stem.to_string(),
-                    part_tag: part_tag.to_string(),
-                    width,
-                    ext: ext.to_string(),
-                },
-                part_num - 1,
-            ));
-        }
-        return Some((
-            base.to_ascii_lowercase(),
-            VolumeNamingScheme::OldStyle {
-                stem: base.to_string(),
-                rar_ext: ext.to_string(),
+    match super::parse_rar_volume_detailed(fname)? {
+        super::DetailedRarVolume::NewPart {
+            stem,
+            part_tag,
+            width,
+            order,
+            rar_ext,
+        } if order >= 1 => Some((
+            stem.to_ascii_lowercase(),
+            VolumeNamingScheme::Part {
+                stem: stem.to_string(),
+                part_tag: part_tag.to_string(),
+                width,
+                ext: rar_ext.to_string(),
             },
-            0,
-        ));
-    }
-
-    // Old-style `.r00`..`.r99`, `.s00`..`.s99`, etc.
-    if ext.len() == 3 {
-        let bytes = ext.as_bytes();
-        let letter = bytes[0].to_ascii_lowercase();
-        if (b'r'..=b'z').contains(&letter) && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit()
-        {
-            let num: usize = ext[1..].parse().ok()?;
-            let idx = 1 + ((letter - b'r') as usize) * 100 + num;
-            return Some((
+            order - 1,
+        )),
+        super::DetailedRarVolume::NewPart { rar_ext, .. } => {
+            let base = &fname[..fname.len() - 4];
+            Some((
                 base.to_ascii_lowercase(),
                 VolumeNamingScheme::OldStyle {
                     stem: base.to_string(),
-                    rar_ext: "rar".to_string(),
+                    rar_ext: rar_ext.to_string(),
                 },
-                idx,
-            ));
+                0,
+            ))
         }
+        super::DetailedRarVolume::Legacy {
+            stem,
+            order,
+            rar_ext,
+        } => Some((
+            stem.to_ascii_lowercase(),
+            VolumeNamingScheme::OldStyle {
+                stem: stem.to_string(),
+                rar_ext: rar_ext.unwrap_or("rar").to_string(),
+            },
+            order,
+        )),
     }
-
-    None
 }
 
 /// Extracts `(normalized_base_stem, original_stem, optional_part_width)` for a `.rev` file.
@@ -514,10 +488,12 @@ fn classify_rev_file(path: &Path) -> Option<(String, String, Option<usize>)> {
     let dot = raw_fname.rfind('.')?;
     let raw_base = &raw_fname[..dot];
 
-    if let Some((stem, _tag, width, _num)) = split_part_suffix(raw_base) {
-        return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(width)));
+    if let Some((stem, _tag, width, num)) = super::split_rar_part_suffix(raw_base) {
+        if num >= 1 {
+            return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(width)));
+        }
     }
-    let stripped = super::super::rar_extract::strip_dedup_numeric_suffix(raw_fname);
+    let stripped = super::strip_dedup_numeric_suffix(raw_fname);
     let fname = stripped
         .as_ref()
         .map(|(s, _)| s.as_str())
@@ -525,8 +501,10 @@ fn classify_rev_file(path: &Path) -> Option<(String, String, Option<usize>)> {
     let dot = fname.rfind('.')?;
     let base = &fname[..dot];
 
-    if let Some((stem, _tag, width, _num)) = split_part_suffix(base) {
-        return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(width)));
+    if let Some((stem, _tag, width, num)) = super::split_rar_part_suffix(base) {
+        if num >= 1 {
+            return Some((stem.to_ascii_lowercase(), stem.to_string(), Some(width)));
+        }
     }
     // Also handle `<stem>.01.rev` style.
     if let Some(d2) = base.rfind('.') {

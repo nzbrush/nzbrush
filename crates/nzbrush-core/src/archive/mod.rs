@@ -42,7 +42,10 @@ use extract_observer::{lookup_unpack_par2_cache, ExtractWriteObserverGuard};
 use flate2::read::GzDecoder;
 use formats::{extract_tar, extract_zip};
 use io_helpers::{check_cancelled, is_cancelled, CancellableReader};
-use rar_extract::{discover_rar_set_with_passwords, extract_rar_set_volumes};
+use rar_extract::{
+    discover_rar_set_with_passwords, extract_rar_set_volumes, unlock_rar_volume_set_headers,
+    UnlockRarVolumeSetOutcome,
+};
 use sevenz::{extract_7z_volumes, MultiVolumeReader};
 use std::collections::HashSet;
 use std::fs::File;
@@ -583,106 +586,27 @@ fn prescan_rar_par2(
     }
 
     let mut dec_state = rar::RarArchiveDecoderState::new();
-    let Ok(probe) = rar::parse_rar_volume_headers_from_file_cached(
-        &volumes[0],
-        None,
+    let Ok(UnlockRarVolumeSetOutcome::Unlocked(unlocked)) = unlock_rar_volume_set_headers(
+        &volumes,
+        passwords,
+        true,
+        false,
         cancel,
-        Some(&mut dec_state.key_cache),
+        &mut dec_state.key_cache,
     ) else {
         return 0;
     };
-    let mut header_pw: Option<&str> = None;
-    let mut parsed_vols = Vec::with_capacity(volumes.len());
-    if probe.header_encrypted {
-        for cand in passwords {
-            if is_cancelled(cancel) {
-                return 0;
-            }
-            let Ok(first_info) = rar::parse_rar_volume_headers_from_file_cached(
-                &volumes[0],
-                Some(&cand.value),
-                cancel,
-                Some(&mut dec_state.key_cache),
-            ) else {
-                continue;
-            };
-            if !(first_info.header_decrypted_ok
-                || !first_info.chunks.is_empty()
-                || !first_info.header_encrypted)
-            {
-                continue;
-            }
-            let mut attempt_vols = Vec::with_capacity(volumes.len());
-            attempt_vols.push(first_info);
-            let mut all_unlocked = true;
-            for v in &volumes[1..] {
-                if is_cancelled(cancel) {
-                    return 0;
-                }
-                match rar::parse_rar_volume_headers_from_file_cached(
-                    v,
-                    Some(&cand.value),
-                    cancel,
-                    Some(&mut dec_state.key_cache),
-                ) {
-                    Ok(info)
-                        if info.header_decrypted_ok
-                            || !info.chunks.is_empty()
-                            || !info.header_encrypted =>
-                    {
-                        attempt_vols.push(info);
-                    }
-                    _ => {
-                        all_unlocked = false;
-                        break;
-                    }
-                }
-            }
-            if all_unlocked {
-                header_pw = Some(cand.value.as_str());
-                parsed_vols = attempt_vols;
-                break;
-            } else if parsed_vols.is_empty() {
-                header_pw = Some(cand.value.as_str());
-                parsed_vols = attempt_vols;
-            }
-        }
-        if parsed_vols.is_empty() {
-            return 0;
-        }
-    } else {
-        parsed_vols.push(probe);
-        for v in &volumes[1..] {
-            if is_cancelled(cancel) {
-                return 0;
-            }
-            let Ok(info) = rar::parse_rar_volume_headers_from_file_cached(
-                v,
-                None,
-                cancel,
-                Some(&mut dec_state.key_cache),
-            ) else {
-                break;
-            };
-            parsed_vols.push(info);
-        }
+    if unlocked.parsed_vols.is_empty() {
+        return 0;
     }
+    let header_pw = unlocked.header_pw_used.as_ref().map(|p| p.value.as_str());
+    let parsed_vols = unlocked.parsed_vols;
 
     struct RarPar2Candidate {
         target_dir: PathBuf,
         is_rec: bool,
-        is_rar5: bool,
         slices: Vec<rar::RarChunkDiskSlice>,
-        unpacked_size: u64,
-        file_crc32: u32,
-        has_crc32: bool,
-        method: u8,
-        unp_ver: u8,
-        use_large_dc: bool,
-        dict_size: u64,
-        encrypted: bool,
-        rar4_salt: Option<[u8; 8]>,
-        rar5_crypt: Option<rar::Rar5EncryptionInfo>,
+        spec: rar::RarMemberSpec,
         complete: bool,
     }
 
@@ -707,44 +631,15 @@ fn prescan_rar_par2(
                     RarPar2Candidate {
                         target_dir,
                         is_rec,
-                        is_rar5: ch.is_rar5,
-                        slices: vec![rar::RarChunkDiskSlice {
-                            volume_path: ch.volume_path.clone(),
-                            data_offset: ch.data_offset,
-                            pack_size: ch.pack_size,
-                        }],
-                        unpacked_size: ch.unpacked_size,
-                        file_crc32: ch.file_crc32,
-                        has_crc32: ch.has_crc32,
-                        method: ch.method,
-                        unp_ver: ch.unp_ver,
-                        use_large_dc: ch.use_large_dc,
-                        dict_size: ch.dict_size,
-                        encrypted: ch.encrypted,
-                        rar4_salt: ch.rar4_salt,
-                        rar5_crypt: ch.rar5_crypt.clone(),
+                        slices: vec![ch.disk_slice()],
+                        spec: ch.spec.clone(),
                         complete: !ch.split_after,
                     },
                 );
             } else if let Some(existing) = by_name.get_mut(&ch.filename) {
                 if !existing.complete {
-                    existing.slices.push(rar::RarChunkDiskSlice {
-                        volume_path: ch.volume_path.clone(),
-                        data_offset: ch.data_offset,
-                        pack_size: ch.pack_size,
-                    });
-                    if ch.has_crc32 || ch.blake2sp.is_some() || !ch.split_after {
-                        existing.file_crc32 = ch.file_crc32;
-                        existing.has_crc32 = ch.has_crc32;
-                        if let (Some(ref mut dst_ci), Some(ref src_ci)) =
-                            (&mut existing.rar5_crypt, &ch.rar5_crypt)
-                        {
-                            dst_ci.use_hash_key = src_ci.use_hash_key;
-                        }
-                    }
-                    if ch.unpacked_size > existing.unpacked_size {
-                        existing.unpacked_size = ch.unpacked_size;
-                    }
+                    existing.slices.push(ch.disk_slice());
+                    existing.spec.merge_continuation(&ch.spec, ch.split_after);
                     existing.complete = !ch.split_after;
                 }
             }
@@ -753,7 +648,7 @@ fn prescan_rar_par2(
 
     let mut cands: Vec<RarPar2Candidate> = by_name
         .into_values()
-        .filter(|c| c.complete && c.unpacked_size <= MAX_PRESCAN_PAR2_ENTRY_BYTES)
+        .filter(|c| c.complete && c.spec.unpacked_size <= MAX_PRESCAN_PAR2_ENTRY_BYTES)
         .collect();
     if cands.is_empty() {
         return 0;
@@ -761,7 +656,7 @@ fn prescan_rar_par2(
     cands.sort_by(|a, b| {
         a.is_rec
             .cmp(&b.is_rec)
-            .then_with(|| a.unpacked_size.cmp(&b.unpacked_size))
+            .then_with(|| a.spec.unpacked_size.cmp(&b.spec.unpacked_size))
     });
 
     let mut budget_used = 0u64;
@@ -775,7 +670,7 @@ fn prescan_rar_par2(
         if cand.is_rec && dirs_with_index.contains(&cand.target_dir) {
             continue;
         }
-        if budget_used.saturating_add(cand.unpacked_size) > MAX_PRESCAN_TOTAL_BYTES {
+        if budget_used.saturating_add(cand.spec.unpacked_size) > MAX_PRESCAN_TOTAL_BYTES {
             continue;
         }
         let pack_total: u64 = cand.slices.iter().map(|s| s.pack_size).sum();
@@ -788,7 +683,7 @@ fn prescan_rar_par2(
             continue;
         }
 
-        let pw_tries: Vec<Option<&str>> = if !cand.encrypted {
+        let pw_tries: Vec<Option<&str>> = if !cand.spec.encrypted {
             vec![None]
         } else if let Some(hpw) = header_pw {
             vec![Some(hpw)]
@@ -796,25 +691,10 @@ fn prescan_rar_par2(
             passwords.iter().map(|p| Some(p.value.as_str())).collect()
         };
         for pw_try in pw_tries {
-            if let Ok(plain) = rar::decode_rar_file_payload_ex(
-                cand.is_rar5,
-                &packed,
-                cand.unpacked_size,
-                false,
-                cand.file_crc32,
-                cand.has_crc32,
-                cand.method,
-                cand.unp_ver,
-                false,
-                cand.use_large_dc,
-                cand.dict_size,
-                cand.encrypted,
-                cand.rar4_salt,
-                cand.rar5_crypt.as_ref(),
-                pw_try,
-                &mut dec_state,
-            ) {
-                budget_used += cand.unpacked_size;
+            if let Ok(plain) =
+                rar::decode_rar_file_payload_spec(&cand.spec, &packed, pw_try, &mut dec_state)
+            {
+                budget_used += cand.spec.unpacked_size;
                 let added = cache.register_par2_index_bytes(&cand.target_dir, &plain);
                 if added > 0 {
                     if !cand.is_rec {

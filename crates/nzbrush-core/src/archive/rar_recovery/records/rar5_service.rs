@@ -4,7 +4,7 @@ use super::super::super::rar::{parse_rar_volume_headers_from_file_cancellable, R
 use super::super::galois::*;
 use crate::error::{NzbError, Result};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -471,55 +471,20 @@ pub(in super::super) fn find_rar5_rr_record(
     // Fallback scan: locate b"RR5\0" directly and validate the preceding CRC32-verified
     // RAR5 HEAD_SERVICE "RR" header so earlier corrupted bytes (including sector 0) cannot
     // prevent finding the recovery record.
-    let overlap = RAR5_RR_MAGIC.len() - 1;
-    let mut buf = vec![0u8; SCAN_CHUNK_SIZE + overlap];
-    let mut pos = 0u64;
-    let mut valid_prefix = 0usize;
-
-    while pos < file_len {
-        check_cancel(cancel)?;
-        let to_read = (file_len - pos).min(SCAN_CHUNK_SIZE as u64) as usize;
-        file.seek(SeekFrom::Start(pos))?;
-        file.read_exact(&mut buf[valid_prefix..valid_prefix + to_read])?;
-        let window_len = valid_prefix + to_read;
-        let window_base = pos - valid_prefix as u64;
-
-        let mut search_from = 0usize;
-        while search_from + RAR5_RR_MAGIC.len() <= window_len {
-            let Some(rel) = buf[search_from..window_len]
-                .windows(RAR5_RR_MAGIC.len())
-                .position(|w| w == RAR5_RR_MAGIC)
-            else {
-                break;
-            };
-            let match_in_window = search_from + rel;
-            let payload_off = window_base + match_in_window as u64;
-
-            let max_back = payload_off.min(512);
-            for back in 16..=max_back {
-                let cand_off = payload_off - back;
-                if let Some((svc, _)) = parse_rar5_service_header_at(file, file_len, cand_off)? {
-                    if svc.payload_offset == payload_off && svc.name == b"RR" {
-                        if let Some(rr) = validate_rar5_rr_service(file, file_len, &svc)? {
-                            return Ok(Some(rr));
-                        }
+    scan_file_for_magic(file, file_len, RAR5_RR_MAGIC, cancel, |f, payload_off| {
+        let max_back = payload_off.min(512);
+        for back in 16..=max_back {
+            let cand_off = payload_off - back;
+            if let Some((svc, _)) = parse_rar5_service_header_at(f, file_len, cand_off)? {
+                if svc.payload_offset == payload_off && svc.name == b"RR" {
+                    if let Some(rr) = validate_rar5_rr_service(f, file_len, &svc)? {
+                        return Ok(Some(rr));
                     }
                 }
             }
-
-            search_from = match_in_window + 1;
         }
-
-        if window_len >= overlap {
-            buf.copy_within(window_len - overlap..window_len, 0);
-            valid_prefix = overlap;
-        } else {
-            valid_prefix = window_len;
-        }
-        pos += to_read as u64;
-    }
-
-    Ok(None)
+        Ok(None)
+    })
 }
 
 /// Inserts a RAR5 `HEAD_SERVICE` `"RR"` Reed-Solomon (GF(2^8), 4096-byte sectors) recovery

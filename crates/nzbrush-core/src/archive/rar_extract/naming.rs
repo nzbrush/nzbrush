@@ -1,14 +1,19 @@
-//! RAR volume filename parsing, ordering, header-unlock helpers, and split-continuation checks.
+//! RAR volume filename parsing, ordering, and unified `-hp` encrypted-header unlocking helpers.
 
 use super::super::io_helpers::{check_cancelled, ArchiveFormat, PasswordCandidate};
 use super::super::rar::{
     is_plausible_rar4_file_chunk_fields, parse_rar_volume_headers_from_file,
-    parse_rar_volume_headers_from_file_cached, Rar5EncryptionInfo, RarChunkHeaderRef, RarKeyCache,
-    RarVolumeHeaderInfo,
+    parse_rar_volume_headers_from_file_cached, RarKeyCache, RarVolumeHeaderInfo,
 };
 use crate::error::{NzbError, Result};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+pub use super::super::rar_recovery::{
+    parse_rar_volume_name, rar_volume_order, strip_dedup_numeric_suffix, ParsedRarVolume,
+    RarVolumeScheme,
+};
 
 pub(super) fn rar_format_label(fmt: ArchiveFormat) -> &'static str {
     match fmt {
@@ -22,66 +27,6 @@ pub(super) fn path_basename(path: &Path) -> std::borrow::Cow<'_, str> {
     path.file_name()
         .map(|s| s.to_string_lossy())
         .unwrap_or_else(|| path.to_string_lossy())
-}
-
-/// Returns true when an exact-filename `split_before` continuation chunk matches the format,
-/// compression method, encryption flag, and solid flag of the active in-flight split entry.
-pub(super) fn is_compatible_exact_split_continuation(
-    entry_is_rar5: bool,
-    entry_method: u8,
-    entry_encrypted: bool,
-    entry_is_solid: bool,
-    ch: &RarChunkHeaderRef,
-) -> bool {
-    entry_is_rar5 == ch.is_rar5
-        && entry_method == ch.method
-        && entry_encrypted == ch.encrypted
-        && entry_is_solid == ch.is_solid
-}
-
-/// Returns true when a `split_before` continuation chunk whose header filename differs from the
-/// active in-flight split entry (for example, when a release tool renames the entry only in
-/// `part01.rar` while `part02..partN` retain the pre-rename name) is structurally compatible with
-/// the active entry and can safely continue streaming under `part01.rar`'s filename (matching
-/// official UnRAR behavior).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn is_compatible_renamed_split_continuation(
-    entry_is_rar5: bool,
-    entry_method: u8,
-    entry_encrypted: bool,
-    entry_is_solid: bool,
-    entry_unpacked_size: u64,
-    entry_unp_unknown: bool,
-    entry_rar4_salt: Option<[u8; 8]>,
-    entry_rar5_crypt: Option<&Rar5EncryptionInfo>,
-    ch: &RarChunkHeaderRef,
-) -> bool {
-    if !is_compatible_exact_split_continuation(
-        entry_is_rar5,
-        entry_method,
-        entry_encrypted,
-        entry_is_solid,
-        ch,
-    ) {
-        return false;
-    }
-    if !entry_unp_unknown
-        && !ch.unp_unknown
-        && entry_unpacked_size > 0
-        && ch.unpacked_size > 0
-        && entry_unpacked_size != ch.unpacked_size
-    {
-        return false;
-    }
-    if entry_rar4_salt != ch.rar4_salt {
-        return false;
-    }
-    if let (Some(a), Some(b)) = (entry_rar5_crypt, ch.rar5_crypt.as_ref()) {
-        if a.salt != b.salt || a.iv != b.iv || a.lg2_count != b.lg2_count {
-            return false;
-        }
-    }
-    true
 }
 
 pub(super) fn is_header_unlocked(info: &RarVolumeHeaderInfo) -> bool {
@@ -100,32 +45,60 @@ pub(super) fn is_header_unlocked(info: &RarVolumeHeaderInfo) -> bool {
     true
 }
 
-pub(super) fn parse_rar_volume_with_candidates(
+#[inline]
+fn is_volume_header_usable(info: &RarVolumeHeaderInfo) -> bool {
+    info.header_decrypted_ok || !info.chunks.is_empty() || !info.header_encrypted
+}
+
+pub(super) enum SingleVolumeHeaderProbe {
+    Unencrypted(RarVolumeHeaderInfo),
+    Unlocked {
+        info: RarVolumeHeaderInfo,
+        password: PasswordCandidate,
+    },
+    Locked(RarVolumeHeaderInfo),
+}
+
+/// Probe a single RAR volume's headers without password first; if `-hp` encrypted, test
+/// `preferred` (when provided) followed by deduplicated `passwords`.
+pub(super) fn probe_rar_volume_header(
     path: &Path,
     passwords: &[PasswordCandidate],
-    preferred_pw: Option<&str>,
+    preferred: Option<&PasswordCandidate>,
+    require_strict_unlock: bool,
     cancel: Option<&AtomicBool>,
     key_cache: &mut RarKeyCache,
-) -> Result<(RarVolumeHeaderInfo, Option<String>)> {
+) -> Result<SingleVolumeHeaderProbe> {
     check_cancelled(cancel)?;
     let info =
         parse_rar_volume_headers_from_file_cached(path, None, cancel, Some(&mut *key_cache))?;
     if !info.header_encrypted {
-        return Ok((info, None));
+        return Ok(SingleVolumeHeaderProbe::Unencrypted(info));
     }
 
-    let mut tried: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if let Some(pw) = preferred_pw {
-        tried.insert(pw);
+    let accepted = |dec: &RarVolumeHeaderInfo| -> bool {
+        if require_strict_unlock {
+            is_header_unlocked(dec)
+        } else {
+            is_volume_header_usable(dec)
+        }
+    };
+
+    let mut tried: HashSet<&str> = HashSet::new();
+    if let Some(pref) = preferred {
+        tried.insert(pref.value.as_str());
         check_cancelled(cancel)?;
         match parse_rar_volume_headers_from_file_cached(
             path,
-            Some(pw),
+            Some(&pref.value),
             cancel,
             Some(&mut *key_cache),
         ) {
-            Ok(dec) if is_header_unlocked(&dec) => {
-                return Ok((dec, Some(pw.to_string())));
+            Ok(dec) if accepted(&dec) => {
+                return Ok(SingleVolumeHeaderProbe::Unlocked {
+                    info: dec,
+                    password: pref.clone(),
+                });
             }
             Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
             _ => {}
@@ -143,96 +116,242 @@ pub(super) fn parse_rar_volume_with_candidates(
             cancel,
             Some(&mut *key_cache),
         ) {
-            Ok(dec) if is_header_unlocked(&dec) => {
-                return Ok((dec, Some(cand.value.clone())));
+            Ok(dec) if accepted(&dec) => {
+                return Ok(SingleVolumeHeaderProbe::Unlocked {
+                    info: dec,
+                    password: cand.clone(),
+                });
             }
             Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
             _ => {}
         }
     }
 
-    Ok((info, None))
+    Ok(SingleVolumeHeaderProbe::Locked(info))
 }
 
-pub use super::super::rar_recovery::strip_dedup_numeric_suffix;
-
-/// RAR multi-volume naming scheme recognised from a file name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RarVolumeScheme {
-    /// `name.partNNN.rar`
-    NewPart,
-    /// `name.rar`, `name.r00`..`name.r99`, `name.s00`, ... `name.z99`
-    Legacy,
+pub(super) fn parse_rar_volume_with_candidates(
+    path: &Path,
+    passwords: &[PasswordCandidate],
+    preferred_pw: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    key_cache: &mut RarKeyCache,
+) -> Result<(RarVolumeHeaderInfo, Option<String>)> {
+    let pref_cand = preferred_pw.map(|pw| PasswordCandidate {
+        source: String::new(),
+        value: pw.to_string(),
+    });
+    match probe_rar_volume_header(
+        path,
+        passwords,
+        pref_cand.as_ref(),
+        true,
+        cancel,
+        key_cache,
+    )? {
+        SingleVolumeHeaderProbe::Unencrypted(info) | SingleVolumeHeaderProbe::Locked(info) => {
+            Ok((info, None))
+        }
+        SingleVolumeHeaderProbe::Unlocked { info, password } => Ok((info, Some(password.value))),
+    }
 }
 
-/// Set stem, naming scheme and volume order parsed from a RAR volume file name.
-///
-/// `order` is the `.partNNN` number for [`RarVolumeScheme::NewPart`]; for
-/// [`RarVolumeScheme::Legacy`] it is `0` for `.rar` and `1 + 100 * (letter - 'r') + NN`
-/// for `.rNN`..`.zNN`. `stem` keeps the original case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedRarVolume<'a> {
-    pub stem: &'a str,
-    pub scheme: RarVolumeScheme,
-    pub order: usize,
+pub(in crate::archive) struct UnlockedRarVolumeSet {
+    pub parsed_vols: Vec<RarVolumeHeaderInfo>,
+    pub any_encrypted: bool,
+    pub header_pw_used: Option<PasswordCandidate>,
+    pub confirmed_rar350_mode: Option<bool>,
+    pub continuation_error: Option<(usize, String)>,
 }
 
-/// Parses a RAR volume file name into its set stem, naming scheme and volume order.
-pub fn parse_rar_volume_name(name: &str) -> Option<ParsedRarVolume<'_>> {
-    let bytes = name.as_bytes();
-    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rar") {
-        let before_rar = &name[..bytes.len() - 4];
-        if let Some(dot) = before_rar.rfind('.') {
-            let tag = &before_rar[dot + 1..];
-            if dot > 0
-                && tag.len() > 4
-                && tag.as_bytes()[..4].eq_ignore_ascii_case(b"part")
-                && tag.as_bytes()[4..].iter().all(|b| b.is_ascii_digit())
+pub(in crate::archive) enum UnlockRarVolumeSetOutcome {
+    Unlocked(UnlockedRarVolumeSet),
+    FirstHeaderParseFailed(String),
+    ContinuationHeaderParseFailed {
+        vol_index: usize,
+        reason: String,
+        after_hp_unlock: bool,
+    },
+    UnexpectedEncryptedContinuation {
+        vol_index: usize,
+    },
+    WrongPassword {
+        no_candidates: bool,
+    },
+}
+
+/// Shared multi-volume RAR set header parser & `-hp` password unlock driver used by full
+/// extraction (`extract_rar_volumes`) and inner-PAR2 pre-scan (`prescan_rar_par2`).
+pub(in crate::archive) fn unlock_rar_volume_set_headers(
+    volumes: &[PathBuf],
+    passwords: &[PasswordCandidate],
+    allow_partial_continuation: bool,
+    require_nonempty_chunks: bool,
+    cancel: Option<&AtomicBool>,
+    key_cache: &mut RarKeyCache,
+) -> Result<UnlockRarVolumeSetOutcome> {
+    check_cancelled(cancel)?;
+    let probe = match parse_rar_volume_headers_from_file_cached(
+        &volumes[0],
+        None,
+        cancel,
+        Some(&mut *key_cache),
+    ) {
+        Ok(i) => i,
+        Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+        Err(e) => {
+            return Ok(UnlockRarVolumeSetOutcome::FirstHeaderParseFailed(
+                e.to_string(),
+            ));
+        }
+    };
+
+    if !probe.header_encrypted {
+        let mut any_encrypted = probe.chunks.iter().any(|c| c.encrypted);
+        let mut parsed_vols = Vec::with_capacity(volumes.len());
+        parsed_vols.push(probe);
+        let mut continuation_error: Option<(usize, String)> = None;
+        for (idx, v) in volumes[1..].iter().enumerate() {
+            let vol_index = idx + 1;
+            check_cancelled(cancel)?;
+            match parse_rar_volume_headers_from_file_cached(v, None, cancel, Some(&mut *key_cache))
             {
-                if let Ok(order) = tag[4..].parse::<usize>() {
-                    return Some(ParsedRarVolume {
-                        stem: &before_rar[..dot],
-                        scheme: RarVolumeScheme::NewPart,
-                        order,
+                Ok(info) => {
+                    if info.header_encrypted {
+                        if !require_nonempty_chunks && allow_partial_continuation {
+                            break;
+                        }
+                        return Ok(
+                            UnlockRarVolumeSetOutcome::UnexpectedEncryptedContinuation {
+                                vol_index,
+                            },
+                        );
+                    }
+                    if info.chunks.iter().any(|c| c.encrypted) {
+                        any_encrypted = true;
+                    }
+                    parsed_vols.push(info);
+                }
+                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                Err(e) if allow_partial_continuation => {
+                    continuation_error = Some((vol_index, e.to_string()));
+                    break;
+                }
+                Err(e) => {
+                    return Ok(UnlockRarVolumeSetOutcome::ContinuationHeaderParseFailed {
+                        vol_index,
+                        reason: e.to_string(),
+                        after_hp_unlock: false,
                     });
                 }
             }
         }
-        if !before_rar.is_empty() {
-            return Some(ParsedRarVolume {
-                stem: before_rar,
-                scheme: RarVolumeScheme::Legacy,
-                order: 0,
-            });
-        }
-        return None;
+        return Ok(UnlockRarVolumeSetOutcome::Unlocked(UnlockedRarVolumeSet {
+            parsed_vols,
+            any_encrypted,
+            header_pw_used: None,
+            confirmed_rar350_mode: None,
+            continuation_error,
+        }));
     }
 
-    if bytes.len() > 4 {
-        let dot = bytes.len() - 4;
-        if bytes[dot] == b'.' && bytes[dot + 2].is_ascii_digit() && bytes[dot + 3].is_ascii_digit()
-        {
-            let letter = bytes[dot + 1].to_ascii_lowercase();
-            if (b'r'..=b'z').contains(&letter) {
-                let num =
-                    ((bytes[dot + 2] - b'0') as usize) * 10 + (bytes[dot + 3] - b'0') as usize;
-                let order = 1 + ((letter - b'r') as usize) * 100 + num;
-                return Some(ParsedRarVolume {
-                    stem: &name[..dot],
-                    scheme: RarVolumeScheme::Legacy,
-                    order,
+    if passwords.is_empty() {
+        return Ok(UnlockRarVolumeSetOutcome::WrongPassword {
+            no_candidates: true,
+        });
+    }
+
+    let mut partial_fallback: Option<UnlockedRarVolumeSet> = None;
+    let mut corrupt_after_hp_unlock: Option<(usize, String)> = None;
+
+    for cand in passwords {
+        check_cancelled(cancel)?;
+        let first_info = match parse_rar_volume_headers_from_file_cached(
+            &volumes[0],
+            Some(&cand.value),
+            cancel,
+            Some(&mut *key_cache),
+        ) {
+            Ok(info) if is_volume_header_usable(&info) => info,
+            Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+            _ => continue,
+        };
+        let mode_hint = first_info.confirmed_rar350_mode;
+        let mut attempt_vols = Vec::with_capacity(volumes.len());
+        attempt_vols.push(first_info);
+        let mut ok = true;
+        let mut cand_error: Option<(usize, String)> = None;
+
+        for (idx, v) in volumes[1..].iter().enumerate() {
+            let vol_index = idx + 1;
+            check_cancelled(cancel)?;
+            match parse_rar_volume_headers_from_file_cached(
+                v,
+                Some(&cand.value),
+                cancel,
+                Some(&mut *key_cache),
+            ) {
+                Ok(info) if is_volume_header_usable(&info) => {
+                    attempt_vols.push(info);
+                }
+                Err(NzbError::Cancelled) => return Err(NzbError::Cancelled),
+                Err(e) if allow_partial_continuation => {
+                    cand_error = Some((vol_index, e.to_string()));
+                    break;
+                }
+                Err(e) => {
+                    corrupt_after_hp_unlock
+                        .get_or_insert_with(|| (vol_index, e.to_string()));
+                    ok = false;
+                    break;
+                }
+                Ok(_) => {
+                    if !require_nonempty_chunks && allow_partial_continuation {
+                        cand_error = Some((vol_index, "Locked continuation header".into()));
+                    } else {
+                        ok = false;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let has_chunks = !require_nonempty_chunks || attempt_vols.iter().any(|v| !v.chunks.is_empty());
+        if ok && has_chunks {
+            if cand_error.is_none() {
+                return Ok(UnlockRarVolumeSetOutcome::Unlocked(UnlockedRarVolumeSet {
+                    parsed_vols: attempt_vols,
+                    any_encrypted: true,
+                    header_pw_used: Some(cand.clone()),
+                    confirmed_rar350_mode: mode_hint,
+                    continuation_error: None,
+                }));
+            }
+            if partial_fallback.is_none() {
+                partial_fallback = Some(UnlockedRarVolumeSet {
+                    parsed_vols: attempt_vols,
+                    any_encrypted: true,
+                    header_pw_used: Some(cand.clone()),
+                    confirmed_rar350_mode: mode_hint,
+                    continuation_error: cand_error,
                 });
             }
         }
     }
 
-    None
-}
-
-pub fn rar_volume_order(name: &str) -> usize {
-    parse_rar_volume_name(name)
-        .map(|v| v.order)
-        .unwrap_or(usize::MAX)
+    if let Some(fb) = partial_fallback {
+        return Ok(UnlockRarVolumeSetOutcome::Unlocked(fb));
+    }
+    if let Some((vol_index, reason)) = corrupt_after_hp_unlock {
+        return Ok(UnlockRarVolumeSetOutcome::ContinuationHeaderParseFailed {
+            vol_index,
+            reason,
+            after_hp_unlock: true,
+        });
+    }
+    Ok(UnlockRarVolumeSetOutcome::WrongPassword {
+        no_candidates: false,
+    })
 }
 
 pub(super) fn parse_rar_volume_name_stripping_dedup(
@@ -304,8 +423,7 @@ pub fn is_first_rar_volume(path: &Path) -> bool {
 /// `name_of` returns `None`, keeps its position. Used to feed DirectUnpack in volume order
 /// when the NZB lists `.r00`..`.r99` before `.rar`, or `.s00` before `.r99`.
 pub fn sort_rar_volumes_within_sets<T>(items: &mut Vec<T>, name_of: impl Fn(&T) -> Option<&str>) {
-    let mut sets: std::collections::HashMap<(RarVolumeScheme, String), Vec<(usize, usize)>> =
-        std::collections::HashMap::new();
+    let mut sets: HashMap<(RarVolumeScheme, String), Vec<(usize, usize)>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if let Some(v) = name_of(item).and_then(parse_rar_volume_name) {
             sets.entry((v.scheme, v.stem.to_ascii_lowercase()))

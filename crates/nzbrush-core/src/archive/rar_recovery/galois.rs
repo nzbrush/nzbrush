@@ -337,32 +337,66 @@ pub(super) fn build_rar4_bch_rows_gf256(
     Ok(rows)
 }
 
-/// Inverts a square matrix over GF(2^8) using Gauss-Jordan elimination with cancellation checks.
-pub(super) fn invert_matrix_gf256(
-    mut mat: Vec<Vec<u8>>,
+trait GaloisField {
+    type Elem: Copy + Eq;
+    const INVALID_SHAPE_ERR: &'static str;
+    const SINGULAR_ERR: &'static str;
+    const ZERO: Self::Elem;
+    const ONE: Self::Elem;
+
+    fn mul(&self, a: Self::Elem, b: Self::Elem) -> Self::Elem;
+    fn inv(&self, a: Self::Elem) -> Result<Self::Elem>;
+    fn xor(a: Self::Elem, b: Self::Elem) -> Self::Elem;
+}
+
+impl GaloisField for Gf256 {
+    type Elem = u8;
+    const INVALID_SHAPE_ERR: &'static str = "Invalid GF(2^8) matrix shape";
+    const SINGULAR_ERR: &'static str = "Singular GF(2^8) recovery matrix";
+    const ZERO: u8 = 0;
+    const ONE: u8 = 1;
+
+    #[inline]
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        Gf256::mul(self, a, b)
+    }
+
+    #[inline]
+    fn inv(&self, a: u8) -> Result<u8> {
+        Gf256::inv(self, a)
+    }
+
+    #[inline]
+    fn xor(a: u8, b: u8) -> u8 {
+        a ^ b
+    }
+}
+
+fn invert_matrix<F: GaloisField>(
+    gf: &F,
+    mut mat: Vec<Vec<F::Elem>>,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Vec<Vec<F::Elem>>> {
     let n = mat.len();
     if n == 0 || mat.iter().any(|row| row.len() != n) {
-        return Err(NzbError::Archive("Invalid GF(2^8) matrix shape".into()));
+        return Err(NzbError::Archive(F::INVALID_SHAPE_ERR.into()));
     }
-    let gf = gf256();
-    let mut inv = vec![vec![0u8; n]; n];
+    let mut inv = vec![vec![F::ZERO; n]; n];
     for (i, row) in inv.iter_mut().enumerate() {
-        row[i] = 1;
+        row[i] = F::ONE;
     }
 
     for col in 0..n {
         check_cancel(cancel)?;
         let pivot_row = (col..n)
-            .find(|&r| mat[r][col] != 0)
-            .ok_or_else(|| NzbError::Archive("Singular GF(2^8) recovery matrix".into()))?;
+            .find(|&r| mat[r][col] != F::ZERO)
+            .ok_or_else(|| NzbError::Archive(F::SINGULAR_ERR.into()))?;
         if pivot_row != col {
             mat.swap(col, pivot_row);
             inv.swap(col, pivot_row);
         }
         let pivot_inv = gf.inv(mat[col][col])?;
-        if pivot_inv != 1 {
+        if pivot_inv != F::ONE {
             for val in &mut mat[col] {
                 *val = gf.mul(*val, pivot_inv);
             }
@@ -371,68 +405,106 @@ pub(super) fn invert_matrix_gf256(
             }
         }
         for r in 0..n {
+            if (r & 0x3F) == 0 {
+                check_cancel(cancel)?;
+            }
             if r == col {
                 continue;
             }
             let factor = mat[r][col];
-            if factor == 0 {
+            if factor == F::ZERO {
                 continue;
             }
             for c in 0..n {
-                mat[r][c] ^= gf.mul(factor, mat[col][c]);
-                inv[r][c] ^= gf.mul(factor, inv[col][c]);
+                mat[r][c] = F::xor(mat[r][c], gf.mul(factor, mat[col][c]));
+                inv[r][c] = F::xor(inv[r][c], gf.mul(factor, inv[col][c]));
             }
         }
     }
     Ok(inv)
 }
 
+/// Inverts a square matrix over GF(2^8) using Gauss-Jordan elimination with cancellation checks.
+pub(super) fn invert_matrix_gf256(
+    mat: Vec<Vec<u8>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<u8>>> {
+    invert_matrix(gf256(), mat, cancel)
+}
+
 // ============================================================================
 // GF(2^16) (polynomial 0x1100B) Cauchy Reed-Solomon Codec (RAR5 RecVol5)
 // ============================================================================
 
-pub(super) struct Gf65536 {
-    exp: Vec<u16>,
-    log: Vec<u16>,
+/// Zero-allocation GF(2^16) (`0x1100B`) field implementation: bulk slice multiply-accumulate
+/// delegates directly to `crate::par2::gf_mul_add_slice` (sharing PAR2's GF(2^16) tables and
+/// SIMD kernels without building a duplicate `OnceLock` log/exp table), while scalar matrix
+/// arithmetic uses table-free polynomial multiplication and Fermat inversion (`a^65534`).
+pub(super) struct Gf65536;
+
+#[cfg(test)]
+#[inline]
+pub(super) fn gf65536() -> Gf65536 {
+    Gf65536
 }
 
-pub(super) fn gf65536() -> &'static Gf65536 {
-    static TABLES: OnceLock<Gf65536> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut exp = vec![0u16; 65536];
-        let mut log = vec![0u16; 65536];
-        let mut v: u32 = 1;
-        for (i, slot) in exp.iter_mut().enumerate().take(65535) {
-            *slot = v as u16;
-            log[v as usize] = i as u16;
-            v <<= 1;
-            if (v & 0x10000) != 0 {
-                v ^= 0x1100B;
-            }
-        }
-        exp[65535] = exp[0];
-        Gf65536 { exp, log }
-    })
-}
-
+#[cfg(test)]
 impl Gf65536 {
     #[inline]
     pub(super) fn mul(&self, a: u16, b: u16) -> u16 {
-        if a == 0 || b == 0 {
-            return 0;
-        }
-        let sum = (self.log[a as usize] as u32) + (self.log[b as usize] as u32);
-        let idx = if sum >= 65535 { sum - 65535 } else { sum };
-        self.exp[idx as usize]
+        gf65536_mul(a, b)
+    }
+}
+
+#[inline]
+fn gf65536_mul(a: u16, b: u16) -> u16 {
+    let mut acc: u32 = 0;
+    let mut aa: u32 = a as u32;
+    let mut bb: u32 = b as u32;
+    for _ in 0..16 {
+        acc ^= aa & 0u32.wrapping_sub(bb & 1);
+        bb >>= 1;
+        aa <<= 1;
+        aa ^= 0x1100B & 0u32.wrapping_sub((aa >> 16) & 1);
+    }
+    acc as u16
+}
+
+#[inline]
+fn gf65536_inv(a: u16) -> Result<u16> {
+    if a == 0 {
+        return Err(NzbError::Archive("GF(2^16) inverse of zero".into()));
+    }
+    // In GF(2^16), a^(-1) = a^(2^16 - 2) = a^2 * a^4 * a^8 * ... * a^32768 (15 squarings).
+    let mut sq = gf65536_mul(a, a);
+    let mut acc = sq;
+    for _ in 0..14 {
+        sq = gf65536_mul(sq, sq);
+        acc = gf65536_mul(acc, sq);
+    }
+    Ok(acc)
+}
+
+impl GaloisField for Gf65536 {
+    type Elem = u16;
+    const INVALID_SHAPE_ERR: &'static str = "Invalid GF(2^16) matrix shape";
+    const SINGULAR_ERR: &'static str = "Singular GF(2^16) recovery matrix";
+    const ZERO: u16 = 0;
+    const ONE: u16 = 1;
+
+    #[inline]
+    fn mul(&self, a: u16, b: u16) -> u16 {
+        gf65536_mul(a, b)
     }
 
     #[inline]
-    pub(super) fn inv(&self, a: u16) -> Result<u16> {
-        if a == 0 {
-            return Err(NzbError::Archive("GF(2^16) inverse of zero".into()));
-        }
-        let idx = (65535 - (self.log[a as usize] as usize)) % 65535;
-        Ok(self.exp[idx])
+    fn inv(&self, a: u16) -> Result<u16> {
+        gf65536_inv(a)
+    }
+
+    #[inline]
+    fn xor(a: u16, b: u16) -> u16 {
+        a ^ b
     }
 }
 
@@ -481,14 +553,13 @@ pub(super) fn build_cauchy_rows_gf65536(
         ));
     }
 
-    let gf = gf65536();
     let mut rows = Vec::with_capacity(rev_indices.len());
     for &r in rev_indices {
         check_cancel(cancel)?;
         let rec_num = data_count + r;
         let mut row = Vec::with_capacity(data_count);
         for d in 0..data_count {
-            row.push(gf.inv((rec_num ^ d) as u16)?);
+            row.push(gf65536_inv((rec_num ^ d) as u16)?);
         }
         rows.push(row);
     }
@@ -498,55 +569,10 @@ pub(super) fn build_cauchy_rows_gf65536(
 /// Inverts a square matrix over GF(2^16) using Gauss-Jordan elimination, checking `cancel`
 /// on every outer pivot iteration and periodically inside elimination loops.
 pub(super) fn invert_matrix_gf65536(
-    mut mat: Vec<Vec<u16>>,
+    mat: Vec<Vec<u16>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<u16>>> {
-    let n = mat.len();
-    if n == 0 || mat.iter().any(|row| row.len() != n) {
-        return Err(NzbError::Archive("Invalid GF(2^16) matrix shape".into()));
-    }
-    let gf = gf65536();
-    let mut inv = vec![vec![0u16; n]; n];
-    for (i, row) in inv.iter_mut().enumerate() {
-        row[i] = 1;
-    }
-
-    for col in 0..n {
-        check_cancel(cancel)?;
-        let pivot_row = (col..n)
-            .find(|&r| mat[r][col] != 0)
-            .ok_or_else(|| NzbError::Archive("Singular GF(2^16) recovery matrix".into()))?;
-        if pivot_row != col {
-            mat.swap(col, pivot_row);
-            inv.swap(col, pivot_row);
-        }
-        let pivot_inv = gf.inv(mat[col][col])?;
-        if pivot_inv != 1 {
-            for val in &mut mat[col] {
-                *val = gf.mul(*val, pivot_inv);
-            }
-            for val in &mut inv[col] {
-                *val = gf.mul(*val, pivot_inv);
-            }
-        }
-        for r in 0..n {
-            if (r & 0x3F) == 0 {
-                check_cancel(cancel)?;
-            }
-            if r == col {
-                continue;
-            }
-            let factor = mat[r][col];
-            if factor == 0 {
-                continue;
-            }
-            for c in 0..n {
-                mat[r][c] ^= gf.mul(factor, mat[col][c]);
-                inv[r][c] ^= gf.mul(factor, inv[col][c]);
-            }
-        }
-    }
-    Ok(inv)
+    invert_matrix(&Gf65536, mat, cancel)
 }
 
 // ============================================================================
@@ -656,6 +682,76 @@ pub(super) fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Res
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)?;
     Ok(())
+}
+
+/// Stream-scans `[range_start..range_end)` in 64 KiB windows with `(magic.len() - 1)`-byte overlap,
+/// invoking `on_hit(file, match_offset)` at every occurrence of `magic` until `Some(val)` is returned.
+pub(super) fn scan_file_range_for_magic_with_buf<T>(
+    file: &mut File,
+    range_start: u64,
+    range_end: u64,
+    magic: &[u8],
+    scan_buf: &mut Vec<u8>,
+    cancel: Option<&AtomicBool>,
+    mut on_hit: impl FnMut(&mut File, u64) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if magic.is_empty() || range_end <= range_start || range_end - range_start < magic.len() as u64
+    {
+        return Ok(None);
+    }
+    let overlap = magic.len() - 1;
+    let needed = SCAN_CHUNK_SIZE + overlap;
+    if scan_buf.len() < needed {
+        scan_buf.resize(needed, 0);
+    }
+    let mut pos = range_start;
+    let mut valid_prefix = 0usize;
+
+    while pos < range_end {
+        check_cancel(cancel)?;
+        let to_read = (range_end - pos).min(SCAN_CHUNK_SIZE as u64) as usize;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut scan_buf[valid_prefix..valid_prefix + to_read])?;
+        let window_len = valid_prefix + to_read;
+        let window_base = pos - valid_prefix as u64;
+
+        let mut search_from = 0usize;
+        while search_from + magic.len() <= window_len {
+            let Some(rel) = scan_buf[search_from..window_len]
+                .windows(magic.len())
+                .position(|w| w == magic)
+            else {
+                break;
+            };
+            let match_in_window = search_from + rel;
+            let match_offset = window_base + match_in_window as u64;
+            if let Some(found) = on_hit(file, match_offset)? {
+                return Ok(Some(found));
+            }
+            search_from = match_in_window + 1;
+        }
+
+        if window_len >= overlap {
+            scan_buf.copy_within(window_len - overlap..window_len, 0);
+            valid_prefix = overlap;
+        } else {
+            valid_prefix = window_len;
+        }
+        pos += to_read as u64;
+    }
+
+    Ok(None)
+}
+
+pub(super) fn scan_file_for_magic<T>(
+    file: &mut File,
+    file_len: u64,
+    magic: &[u8],
+    cancel: Option<&AtomicBool>,
+    on_hit: impl FnMut(&mut File, u64) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut buf = Vec::new();
+    scan_file_range_for_magic_with_buf(file, 0, file_len, magic, &mut buf, cancel, on_hit)
 }
 
 pub(super) fn read_sector_padded(
