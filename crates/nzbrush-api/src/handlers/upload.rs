@@ -2,7 +2,7 @@ use crate::format::format_api_response;
 use axum::http::StatusCode;
 use axum::response::Response;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, PostProcessLevel, Priority};
-use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -377,6 +377,42 @@ fn parse_add_opts(params: &HashMap<String, String>, kind: &str, origin: &str) ->
     }
 }
 
+fn add_nzb_outcome_response(
+    engine: &NzbEngine,
+    fname: &str,
+    out: AddJobOutcome,
+    default_invalid_msg: &str,
+) -> (StatusCode, Value) {
+    let safe_warnings: Vec<String> = out
+        .warnings
+        .iter()
+        .map(|w| redact_urls_in_text(w))
+        .collect();
+    let safe_rejected = out.rejected_reason.as_deref().map(redact_urls_in_text);
+    if !out.accepted {
+        let msg = safe_rejected.as_deref().unwrap_or(default_invalid_msg);
+        let _ = engine.record_warning("WARNING", msg);
+    } else if safe_warnings
+        .iter()
+        .any(|w| w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing"))
+    {
+        let detail = safe_warnings.join("; ");
+        let _ = engine.record_warning(
+            "WARNING",
+            &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
+        );
+    }
+    (
+        StatusCode::OK,
+        json!({
+            "status": out.accepted,
+            "nzo_ids": out.nzo_ids,
+            "warnings": safe_warnings,
+            "error": safe_rejected,
+        }),
+    )
+}
+
 pub(super) async fn handle_addfile(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
@@ -396,35 +432,7 @@ pub(super) async fn handle_addfile(
     }
     match engine.add_nzb_bytes_owned(&fname, bytes, opts).await {
         Ok(out) => {
-            let safe_warnings: Vec<String> = out
-                .warnings
-                .iter()
-                .map(|w| redact_urls_in_text(w))
-                .collect();
-            let safe_rejected = out.rejected_reason.as_deref().map(redact_urls_in_text);
-            if !out.accepted {
-                let msg = safe_rejected
-                    .clone()
-                    .unwrap_or_else(|| format!("Invalid NZB file '{fname}'"));
-                let _ = engine.record_warning("WARNING", &msg);
-            } else if safe_warnings.iter().any(|w| {
-                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
-            }) {
-                let detail = safe_warnings.join("; ");
-                let _ = engine.record_warning(
-                    "WARNING",
-                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
-                );
-            }
-            (
-                StatusCode::OK,
-                json!({
-                    "status": out.accepted,
-                    "nzo_ids": out.nzo_ids,
-                    "warnings": safe_warnings,
-                    "error": safe_rejected,
-                }),
-            )
+            add_nzb_outcome_response(engine, &fname, out, &format!("Invalid NZB file '{fname}'"))
         }
         Err(e) => {
             let err_str = redact_urls_in_text(&e.to_string());
@@ -492,35 +500,7 @@ pub(super) async fn handle_addlocalfile(
     let opts = parse_add_opts(params, "local", path_str);
     match engine.add_local_file(path, opts).await {
         Ok(out) => {
-            let safe_warnings: Vec<String> = out
-                .warnings
-                .iter()
-                .map(|w| redact_urls_in_text(w))
-                .collect();
-            let safe_rejected = out.rejected_reason.as_deref().map(redact_urls_in_text);
-            if !out.accepted {
-                let msg = safe_rejected
-                    .clone()
-                    .unwrap_or_else(|| format!("Invalid NZB file {fname}"));
-                let _ = engine.record_warning("WARNING", &msg);
-            } else if safe_warnings.iter().any(|w| {
-                w.contains("salvaged") || w.contains("Truncated") || w.contains("trailing")
-            }) {
-                let detail = safe_warnings.join("; ");
-                let _ = engine.record_warning(
-                    "WARNING",
-                    &format!("Incomplete NZB file '{fname}' salvaged: {detail}"),
-                );
-            }
-            (
-                StatusCode::OK,
-                json!({
-                    "status": out.accepted,
-                    "nzo_ids": out.nzo_ids,
-                    "warnings": safe_warnings,
-                    "error": safe_rejected,
-                }),
-            )
+            add_nzb_outcome_response(engine, &fname, out, &format!("Invalid NZB file {fname}"))
         }
         Err(e) => {
             let err_str = redact_urls_in_text(&e.to_string());

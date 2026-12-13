@@ -1,3 +1,11 @@
+macro_rules! json_map {
+    ($($k:literal : $v:expr),* $(,)?) => {
+        serde_json::Map::from_iter([
+            $(($k.to_string(), serde_json::json!($v)),)*
+        ])
+    };
+}
+
 mod config;
 mod history;
 mod queue;
@@ -571,54 +579,29 @@ pub async fn api_post_handler(
                 }
 
                 let mut streamed: Option<StreamedUpload> = None;
-                loop {
-                    let Some(wait) = rate_tracker
-                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
-                    else {
-                        drop(streamed);
-                        drop(streamed_file);
-                        return upload_timeout_response(&params);
+                let read_res = read_field_chunks_timed(
+                    &mut field,
+                    &mut rate_tracker,
+                    state.upload_chunk_idle_timeout,
+                    upload_deadline,
+                    |chunk| {
+                        let target = streamed.get_or_insert_with(|| {
+                            streamed_file = None;
+                            StreamedUpload::new()
+                        });
+                        target.append(chunk, MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
+                    },
+                )
+                .await;
+                if let Err(err) = read_res {
+                    drop(streamed);
+                    drop(streamed_file);
+                    return match err {
+                        FieldReadError::Timeout => upload_timeout_response(&params),
+                        FieldReadError::Multipart(msg) => {
+                            multipart_error_response(&engine, &params, msg, authenticated)
+                        }
                     };
-                    match tokio::time::timeout(wait, field.chunk()).await {
-                        Err(_) => {
-                            drop(streamed);
-                            drop(streamed_file);
-                            return upload_timeout_response(&params);
-                        }
-                        Ok(Ok(Some(chunk))) => {
-                            if chunk.is_empty() {
-                                continue;
-                            }
-                            if !rate_tracker.record_bytes(chunk.len(), tokio::time::Instant::now())
-                            {
-                                drop(streamed);
-                                drop(streamed_file);
-                                return upload_timeout_response(&params);
-                            }
-                            let target = streamed.get_or_insert_with(|| {
-                                streamed_file = None;
-                                StreamedUpload::new()
-                            });
-                            if let Err(e) =
-                                target.append(&chunk, MAX_UPLOAD_FILE_BYTES, &upload_tmp_dir)
-                            {
-                                drop(streamed);
-                                drop(streamed_file);
-                                return multipart_error_response(
-                                    &engine,
-                                    &params,
-                                    e,
-                                    authenticated,
-                                );
-                            }
-                        }
-                        Ok(Ok(None)) => break,
-                        Ok(Err(e)) => {
-                            drop(streamed);
-                            drop(streamed_file);
-                            return multipart_error_response(&engine, &params, e, authenticated);
-                        }
-                    }
                 }
 
                 let fname = file_name.unwrap_or_else(|| "upload.nzb".to_string());
@@ -629,48 +612,33 @@ pub async fn api_post_handler(
                 }
             } else {
                 let mut text_buf = Vec::new();
-                loop {
-                    let Some(wait) = rate_tracker
-                        .next_read_timeout(state.upload_chunk_idle_timeout, upload_deadline)
-                    else {
-                        drop(streamed_file);
-                        return upload_timeout_response(&params);
+                let read_res = read_field_chunks_timed(
+                    &mut field,
+                    &mut rate_tracker,
+                    state.upload_chunk_idle_timeout,
+                    upload_deadline,
+                    |chunk| {
+                        text_bytes_total = text_bytes_total
+                            .checked_add(chunk.len())
+                            .filter(|&n| n <= MAX_FORM_TEXT_BYTES)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Form fields exceed maximum cumulative size of {MAX_FORM_TEXT_BYTES} bytes"
+                                )
+                            })?;
+                        text_buf.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )
+                .await;
+                if let Err(err) = read_res {
+                    drop(streamed_file);
+                    return match err {
+                        FieldReadError::Timeout => upload_timeout_response(&params),
+                        FieldReadError::Multipart(msg) => {
+                            multipart_error_response(&engine, &params, msg, authenticated)
+                        }
                     };
-                    match tokio::time::timeout(wait, field.chunk()).await {
-                        Err(_) => {
-                            drop(streamed_file);
-                            return upload_timeout_response(&params);
-                        }
-                        Ok(Ok(Some(chunk))) => {
-                            if !chunk.is_empty()
-                                && !rate_tracker
-                                    .record_bytes(chunk.len(), tokio::time::Instant::now())
-                            {
-                                drop(streamed_file);
-                                return upload_timeout_response(&params);
-                            }
-                            text_bytes_total = match text_bytes_total.checked_add(chunk.len()) {
-                                Some(n) if n <= MAX_FORM_TEXT_BYTES => n,
-                                _ => {
-                                    drop(streamed_file);
-                                    return multipart_error_response(
-                                        &engine,
-                                        &params,
-                                        format!(
-                                            "Form fields exceed maximum cumulative size of {MAX_FORM_TEXT_BYTES} bytes"
-                                        ),
-                                        authenticated,
-                                    );
-                                }
-                            };
-                            text_buf.extend_from_slice(&chunk);
-                        }
-                        Ok(Ok(None)) => break,
-                        Ok(Err(e)) => {
-                            drop(streamed_file);
-                            return multipart_error_response(&engine, &params, e, authenticated);
-                        }
-                    }
                 }
                 let text = match String::from_utf8(text_buf) {
                     Ok(s) => s,
@@ -773,6 +741,39 @@ pub async fn api_post_handler(
     // Any other Content-Type, empty body, or missing Content-Type: do not read the body.
     drop(req);
     dispatch_api(state, peer, headers, params, None, true).await
+}
+
+enum FieldReadError {
+    Timeout,
+    Multipart(String),
+}
+
+async fn read_field_chunks_timed(
+    field: &mut axum::extract::multipart::Field<'_>,
+    rate_tracker: &mut UploadRateTracker,
+    chunk_idle_timeout: Duration,
+    upload_deadline: tokio::time::Instant,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), FieldReadError> {
+    loop {
+        let Some(wait) = rate_tracker.next_read_timeout(chunk_idle_timeout, upload_deadline) else {
+            return Err(FieldReadError::Timeout);
+        };
+        match tokio::time::timeout(wait, field.chunk()).await {
+            Err(_) => return Err(FieldReadError::Timeout),
+            Ok(Ok(Some(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if !rate_tracker.record_bytes(chunk.len(), tokio::time::Instant::now()) {
+                    return Err(FieldReadError::Timeout);
+                }
+                on_chunk(&chunk).map_err(FieldReadError::Multipart)?;
+            }
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(e)) => return Err(FieldReadError::Multipart(e.to_string())),
+        }
+    }
 }
 
 fn resolve_session_scope(
@@ -1458,12 +1459,109 @@ fn format_pause_int(remaining_secs: u64) -> String {
     }
 }
 
-fn parse_bool_param(val: Option<&String>, default: bool) -> bool {
-    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "true" | "yes" | "on") => true,
-        Some("0" | "false" | "no" | "off") => false,
-        _ => default,
+pub(super) fn run_batch_delete<E: std::fmt::Display>(
+    target_ids: Vec<String>,
+    del_files: bool,
+    record_kind: &str,
+    mut delete_one: impl FnMut(&str, bool) -> Result<nzbrush_engine::engine::DeleteItemReport, E>,
+) -> Value {
+    let mut results = Vec::with_capacity(target_ids.len());
+    let mut failed_ids = Vec::new();
+    let mut errors = Vec::new();
+    for id in target_ids {
+        match delete_one(&id, del_files) {
+            Ok(rep) => {
+                let item_ok = rep.record_removed && (!del_files || rep.files_deleted);
+                if !item_ok {
+                    failed_ids.push(id.clone());
+                    if let Some(ref fe) = rep.file_error {
+                        let label = if rep.name.is_empty() {
+                            id.as_str()
+                        } else {
+                            rep.name.as_str()
+                        };
+                        errors.push(format!("{label}: {fe}"));
+                    } else {
+                        errors.push(format!("{id}: failed to remove {record_kind} record"));
+                    }
+                }
+                results.push(rep);
+            }
+            Err(e) => {
+                failed_ids.push(id.clone());
+                errors.push(format!("{id}: {e}"));
+                results.push(nzbrush_engine::engine::DeleteItemReport {
+                    nzo_id: id,
+                    name: String::new(),
+                    record_removed: false,
+                    files_requested: del_files,
+                    files_deleted: false,
+                    target_path: None,
+                    file_error: Some(e.to_string()),
+                });
+            }
+        }
     }
+    let all_ok = failed_ids.is_empty();
+    let mut body = json!({
+        "status": all_ok,
+        "del_files": del_files,
+        "results": results,
+        "failed_ids": failed_ids,
+    });
+    if !errors.is_empty() {
+        body["error"] = json!(errors.join("; "));
+    }
+    body
+}
+
+pub(super) fn build_shared_runtime_fields(
+    cfg: &Config,
+    diag: &nzbrush_engine::engine::EngineDiagnostics,
+    warnings_count: usize,
+) -> (u64, serde_json::Map<String, Value>) {
+    let (free1_gb, total1_gb) = query_disk_space_gb(&cfg.download_dir);
+    let (free2_gb, total2_gb) = if cfg.complete_dir == cfg.download_dir {
+        (free1_gb, total1_gb)
+    } else {
+        query_disk_space_gb(&cfg.complete_dir)
+    };
+    let effective_limit_bps = effective_speedlimit_bps(cfg, diag.bandwidth_limit_bps);
+    let speedlimit_display = compute_speedlimit_display(cfg, effective_limit_bps);
+    let have_quota = cfg.quota_size_bytes > 0;
+    let left_quota_bytes = if have_quota {
+        cfg.quota_size_bytes
+            .saturating_sub(diag.total_bytes_downloaded)
+    } else {
+        0
+    };
+    let map = json_map! {
+        "version": API_VERSION,
+        "paused": diag.global_paused,
+        "pause_int": format_pause_int(diag.pause_remaining_secs),
+        "pause_until": diag.pause_until_ts,
+        "paused_all": diag.global_paused && diag.pp_paused,
+        "pp_paused": diag.pp_paused,
+        "diskspace1": format!("{free1_gb:.2}"),
+        "diskspace1_norm": format_disk_norm(free1_gb),
+        "diskspace2": format!("{free2_gb:.2}"),
+        "diskspace2_norm": format_disk_norm(free2_gb),
+        "diskspacetotal1": format!("{total1_gb:.2}"),
+        "diskspacetotal2": format!("{total2_gb:.2}"),
+        "download_dir": cfg.download_dir.to_string_lossy(),
+        "complete_dir": cfg.complete_dir.to_string_lossy(),
+        "speedlimit": speedlimit_display,
+        "speedlimit_abs": effective_limit_bps.to_string(),
+        "have_warnings": warnings_count.to_string(),
+        "finishaction": Value::Null,
+        "quota": format_short_bytes(cfg.quota_size_bytes),
+        "have_quota": have_quota,
+        "left_quota": format_short_bytes(left_quota_bytes),
+        "cache_art": estimate_cache_art(diag.current_cache_bytes),
+        "cache_size": format_short_bytes(diag.current_cache_bytes as u64),
+        "kbpersec": format!("{:.2}", diag.current_bytes_per_sec / 1024.0),
+    };
+    (left_quota_bytes, map)
 }
 
 pub(super) fn parse_log_level_param(raw: &str) -> Option<u8> {
@@ -1483,6 +1581,51 @@ pub(super) fn parse_log_level_param(raw: &str) -> Option<u8> {
     }
 }
 
+const BYTE_UNIT_MULTIPLIERS: [(&str, u64); 9] = [
+    ("GIB", 1024 * 1024 * 1024),
+    ("GB", 1024 * 1024 * 1024),
+    ("G", 1024 * 1024 * 1024),
+    ("MIB", 1024 * 1024),
+    ("MB", 1024 * 1024),
+    ("M", 1024 * 1024),
+    ("KIB", 1024),
+    ("KB", 1024),
+    ("K", 1024),
+];
+
+/// Parse a non-negative integer or unit-suffixed byte count (`K`/`KB`/`KiB`/`M`/`MB`/`MiB`/`G`/`GB`/`GiB`,
+/// plus optional trailing `B`). Rejects empty, negative, or `%` inputs.
+pub(super) fn parse_byte_size_with_units(raw: &str, allow_b_suffix: bool) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.ends_with('%') {
+        return None;
+    }
+    if let Ok(bytes) = s.parse::<u64>() {
+        return Some(bytes);
+    }
+    let up = s.to_ascii_uppercase();
+    for (suffix, mult) in BYTE_UNIT_MULTIPLIERS {
+        if let Some(num) = up.strip_suffix(suffix) {
+            let v: f64 = num.trim().parse().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            let scaled = (v * mult as f64).round();
+            return Some(if scaled >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                scaled as u64
+            });
+        }
+    }
+    if allow_b_suffix {
+        if let Some(num) = up.strip_suffix('B') {
+            return num.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 /// Parse speedlimit value into `(effective_bps, optional_percent)`:
 /// - `"0"` or `"0%"` -> `(0, Some(0))` (unlimited)
 /// - `<N>%` or bare `1..=100` (when `allow_bare_percent`) -> percentage of `bandwidth_max_bps`
@@ -1496,8 +1639,7 @@ fn parse_speed_limit_spec(
     if s.is_empty() {
         return None;
     }
-    let up = s.to_ascii_uppercase();
-    if let Some(num) = up.strip_suffix('%') {
+    if let Some(num) = s.strip_suffix('%') {
         let pct_f: f64 = num.trim().parse().ok()?;
         let pct = pct_f.round().clamp(0.0, 100.0) as u8;
         if pct == 0 {
@@ -1510,36 +1652,22 @@ fn parse_speed_limit_spec(
         };
         return Some((eff, Some(pct)));
     }
-    for (suffix, mult) in [
-        ("GIB", 1024u64 * 1024 * 1024),
-        ("GB", 1024u64 * 1024 * 1024),
-        ("G", 1024u64 * 1024 * 1024),
-        ("MIB", 1024u64 * 1024),
-        ("MB", 1024u64 * 1024),
-        ("M", 1024u64 * 1024),
-        ("KIB", 1024u64),
-        ("KB", 1024u64),
-        ("K", 1024u64),
-    ] {
-        if let Some(num) = up.strip_suffix(suffix) {
-            let v: f64 = num.trim().parse().ok()?;
-            return Some(((v * mult as f64).round().max(0.0) as u64, None));
+    if let Ok(n) = s.parse::<u64>() {
+        if n == 0 {
+            return Some((0, Some(0)));
         }
+        if allow_bare_percent && n <= 100 {
+            let pct = n as u8;
+            let eff = if bandwidth_max_bps > 0 {
+                ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+            } else {
+                0
+            };
+            return Some((eff, Some(pct)));
+        }
+        return Some((n, None));
     }
-    let n = s.parse::<u64>().ok()?;
-    if n == 0 {
-        return Some((0, Some(0)));
-    }
-    if allow_bare_percent && n <= 100 {
-        let pct = n as u8;
-        let eff = if bandwidth_max_bps > 0 {
-            ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64
-        } else {
-            0
-        };
-        return Some((eff, Some(pct)));
-    }
-    Some((n, None))
+    parse_byte_size_with_units(s, false).map(|b| (b, None))
 }
 
 fn format_speed(bps: f64) -> String {

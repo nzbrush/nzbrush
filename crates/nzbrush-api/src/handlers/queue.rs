@@ -1,14 +1,13 @@
 use super::{
-    compute_speedlimit_display, effective_speedlimit_bps, estimate_cache_art, format_disk_norm,
-    format_mb, format_pause_int, format_short_bytes, format_speed, parse_pause_duration_secs,
-    parse_speed_limit_spec, query_disk_space_gb, API_VERSION,
+    build_shared_runtime_fields, format_mb, format_speed, parse_pause_duration_secs,
+    parse_speed_limit_spec, run_batch_delete,
 };
 use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{redact_urls_in_text, PostProcessLevel, Priority};
 use nzbrush_core::state::{JobRecord, JobStatus};
-use nzbrush_engine::engine::{DeleteItemReport, NzbEngine};
-use serde_json::{json, Map, Value};
+use nzbrush_engine::engine::NzbEngine;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub(super) fn queue_speed(bps: f64, sabconnect: bool) -> String {
@@ -85,56 +84,12 @@ pub(super) async fn handle_queue(
                         }),
                     );
                 }
-                let mut results: Vec<DeleteItemReport> = Vec::with_capacity(target_ids.len());
-                let mut failed_ids: Vec<String> = Vec::new();
-                let mut errors: Vec<String> = Vec::new();
-                for id in target_ids {
-                    match engine.delete_job_detailed(&id, del_files) {
-                        Ok(rep) => {
-                            let item_ok = rep.record_removed && (!del_files || rep.files_deleted);
-                            if !item_ok {
-                                failed_ids.push(id.clone());
-                                if let Some(ref fe) = rep.file_error {
-                                    errors.push(format!(
-                                        "{}: {fe}",
-                                        if rep.name.is_empty() {
-                                            id.as_str()
-                                        } else {
-                                            rep.name.as_str()
-                                        }
-                                    ));
-                                } else {
-                                    errors.push(format!("{id}: failed to remove queue record"));
-                                }
-                            }
-                            results.push(rep);
-                        }
-                        Err(e) => {
-                            failed_ids.push(id.clone());
-                            errors.push(format!("{id}: {e}"));
-                            results.push(DeleteItemReport {
-                                nzo_id: id,
-                                name: String::new(),
-                                record_removed: false,
-                                files_requested: del_files,
-                                files_deleted: false,
-                                target_path: None,
-                                file_error: Some(e.to_string()),
-                            });
-                        }
-                    }
-                }
-                let all_ok = failed_ids.is_empty();
-                let mut body = json!({
-                    "status": all_ok,
-                    "del_files": del_files,
-                    "results": results,
-                    "failed_ids": failed_ids,
-                });
-                if !errors.is_empty() {
-                    body["error"] = json!(errors.join("; "));
-                }
-                return (StatusCode::OK, body);
+                return (
+                    StatusCode::OK,
+                    run_batch_delete(target_ids, del_files, "queue", |id, df| {
+                        engine.delete_job_detailed(id, df)
+                    }),
+                );
             }
             "change_cat" => {
                 let mut ok = !ids.is_empty();
@@ -412,12 +367,10 @@ pub(super) async fn handle_queue(
 
     let cfg_snap = engine.config_snapshot();
     let diag = engine.diagnostics();
-    let effective_limit_bps = effective_speedlimit_bps(&cfg_snap, diag.bandwidth_limit_bps);
-    let speedlimit_display = compute_speedlimit_display(&cfg_snap, effective_limit_bps);
     let bps = diag.current_bytes_per_sec;
-    let kbps = bps / 1024.0;
     let queue_timeleft = engine.format_timeleft(left_bytes);
-    let eta = if bps >= 1.0 && left_bytes > 0 {
+    let eta_known = bps >= 1.0 && left_bytes > 0;
+    let eta = if eta_known {
         let secs = ((left_bytes as f64) / bps).ceil() as i64;
         (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs))
             .strftime("%H:%M %a %d %b")
@@ -425,27 +378,14 @@ pub(super) async fn handle_queue(
     } else {
         "unknown".to_string()
     };
-    let (free1_gb, total1_gb) = query_disk_space_gb(&cfg_snap.download_dir);
-    let (free2_gb, total2_gb) = if cfg_snap.complete_dir == cfg_snap.download_dir {
-        (free1_gb, total1_gb)
-    } else {
-        query_disk_space_gb(&cfg_snap.complete_dir)
-    };
     let warnings_count = engine.list_warnings().map(|w| w.len()).unwrap_or(0);
-    let have_quota = cfg_snap.quota_size_bytes > 0;
-    let left_quota_bytes = if have_quota {
-        cfg_snap
-            .quota_size_bytes
-            .saturating_sub(diag.total_bytes_downloaded)
-    } else {
-        0
-    };
+    let (left_quota_bytes, mut qobj) =
+        build_shared_runtime_fields(&cfg_snap, &diag, warnings_count);
     let finish = if limit == 0 {
         0
     } else {
         effective_start + paged.len()
     };
-
     let queue_status = if diag.global_paused {
         "Paused"
     } else if has_active_download {
@@ -453,12 +393,6 @@ pub(super) async fn handle_queue(
     } else {
         "Idle"
     };
-    let eta_known = bps >= 1.0 && left_bytes > 0;
-    let pause_int = format_pause_int(diag.pause_remaining_secs);
-
-    let mut qobj = Map::new();
-    qobj.insert("version".into(), json!(API_VERSION));
-    qobj.insert("status".into(), json!(queue_status));
     let activity = match queue_status {
         "Downloading" if !download_activity && has_local_unpack => "UnpackingLocal",
         "Downloading" if !download_activity && has_active_postproc => "PostProcessing",
@@ -466,93 +400,41 @@ pub(super) async fn handle_queue(
         "Idle" if has_active_postproc => "PostProcessing",
         status => status,
     };
-    qobj.insert("activity".into(), json!(activity));
-    qobj.insert("pp_waiting".into(), json!(pp_waiting));
-    qobj.insert("pp_running".into(), json!(pp_running));
     let download_estimate = (transfer_total > 0)
         .then(|| json!({ "bytes_total": transfer_total, "bytes_left": transfer_left }));
-    qobj.insert("download_estimate".into(), json!(download_estimate));
-    qobj.insert("paused".into(), json!(diag.global_paused));
-    qobj.insert("pause_int".into(), json!(pause_int));
-    qobj.insert("pause_until".into(), json!(diag.pause_until_ts));
-    qobj.insert("pause_reason".into(), json!(diag.last_pause_reason));
-    qobj.insert("quota_paused".into(), json!(diag.quota_paused));
-    qobj.insert(
-        "paused_all".into(),
-        json!(diag.global_paused && diag.pp_paused),
-    );
-    qobj.insert("pp_paused".into(), json!(diag.pp_paused));
-    qobj.insert("diskspace1".into(), json!(format!("{free1_gb:.2}")));
-    qobj.insert("diskspace1_norm".into(), json!(format_disk_norm(free1_gb)));
-    qobj.insert("diskspace2".into(), json!(format!("{free2_gb:.2}")));
-    qobj.insert("diskspace2_norm".into(), json!(format_disk_norm(free2_gb)));
-    qobj.insert("diskspacetotal1".into(), json!(format!("{total1_gb:.2}")));
-    qobj.insert("diskspacetotal2".into(), json!(format!("{total2_gb:.2}")));
-    qobj.insert(
-        "download_dir".into(),
-        json!(cfg_snap.download_dir.to_string_lossy()),
-    );
-    qobj.insert(
-        "complete_dir".into(),
-        json!(cfg_snap.complete_dir.to_string_lossy()),
-    );
-    qobj.insert("speedlimit".into(), json!(speedlimit_display));
-    qobj.insert(
-        "speedlimit_abs".into(),
-        json!(effective_limit_bps.to_string()),
-    );
-    qobj.insert("bandwidth_max".into(), json!(cfg_snap.bandwidth_max_bps));
-    qobj.insert("have_warnings".into(), json!(warnings_count.to_string()));
-    qobj.insert("finishaction".into(), Value::Null);
-    qobj.insert(
-        "quota".into(),
-        json!(format_short_bytes(cfg_snap.quota_size_bytes)),
-    );
-    qobj.insert("quota_period".into(), json!(cfg_snap.quota_period));
-    qobj.insert("have_quota".into(), json!(have_quota));
-    qobj.insert(
-        "left_quota".into(),
-        json!(format_short_bytes(left_quota_bytes)),
-    );
-    qobj.insert("left_quota_bytes".into(), json!(left_quota_bytes));
-    qobj.insert("quota_bytes".into(), json!(cfg_snap.quota_size_bytes));
-    qobj.insert(
-        "cache_art".into(),
-        json!(estimate_cache_art(diag.current_cache_bytes)),
-    );
-    qobj.insert(
-        "cache_size".into(),
-        json!(format_short_bytes(diag.current_cache_bytes as u64)),
-    );
-    qobj.insert("kbpersec".into(), json!(format!("{kbps:.2}")));
-    qobj.insert("bytespersec".into(), json!(bps));
-    qobj.insert("speed".into(), json!(queue_speed(bps, sabconnect)));
-    qobj.insert("timeleft".into(), json!(queue_timeleft));
-    qobj.insert("eta".into(), json!(eta));
-    qobj.insert("eta_known".into(), json!(eta_known));
-    qobj.insert("size".into(), json!(format_mb(total_bytes)));
-    qobj.insert("sizeleft".into(), json!(format_mb(left_bytes)));
-    qobj.insert("bytes_total".into(), json!(total_bytes));
-    qobj.insert("bytes_left".into(), json!(left_bytes));
-    qobj.insert("page_bytes_total".into(), json!(page_bytes_total));
-    qobj.insert("page_bytes_left".into(), json!(page_bytes_left));
-    qobj.insert(
-        "mb".into(),
-        json!(format!("{:.2}", total_bytes as f64 / 1_048_576.0)),
-    );
-    qobj.insert(
-        "mbleft".into(),
-        json!(format!("{:.2}", left_bytes as f64 / 1_048_576.0)),
-    );
-    qobj.insert("noofslots".into(), json!(total_slots));
-    qobj.insert("noofslots_total".into(), json!(total_unfiltered));
-    qobj.insert("start".into(), json!(effective_start));
-    qobj.insert(
-        "limit".into(),
-        json!(if limit == 0 { total_slots } else { limit }),
-    );
-    qobj.insert("finish".into(), json!(finish));
-    qobj.insert("slots".into(), Value::Array(paged));
+
+    qobj.extend(json_map! {
+        "status": queue_status,
+        "activity": activity,
+        "pp_waiting": pp_waiting,
+        "pp_running": pp_running,
+        "download_estimate": download_estimate,
+        "pause_reason": diag.last_pause_reason,
+        "quota_paused": diag.quota_paused,
+        "bandwidth_max": cfg_snap.bandwidth_max_bps,
+        "quota_period": cfg_snap.quota_period,
+        "left_quota_bytes": left_quota_bytes,
+        "quota_bytes": cfg_snap.quota_size_bytes,
+        "bytespersec": bps,
+        "speed": queue_speed(bps, sabconnect),
+        "timeleft": queue_timeleft,
+        "eta": eta,
+        "eta_known": eta_known,
+        "size": format_mb(total_bytes),
+        "sizeleft": format_mb(left_bytes),
+        "bytes_total": total_bytes,
+        "bytes_left": left_bytes,
+        "page_bytes_total": page_bytes_total,
+        "page_bytes_left": page_bytes_left,
+        "mb": format!("{:.2}", total_bytes as f64 / 1_048_576.0),
+        "mbleft": format!("{:.2}", left_bytes as f64 / 1_048_576.0),
+        "noofslots": total_slots,
+        "noofslots_total": total_unfiltered,
+        "start": effective_start,
+        "limit": if limit == 0 { total_slots } else { limit },
+        "finish": finish,
+        "slots": paged,
+    });
 
     (StatusCode::OK, json!({ "queue": Value::Object(qobj) }))
 }

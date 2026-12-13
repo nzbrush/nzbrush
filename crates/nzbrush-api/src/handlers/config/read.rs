@@ -8,6 +8,7 @@ use nzbrush_core::config::{
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub(super) fn server_to_config_json(s: &ServerConfig, cfg: &Config) -> Value {
     json!({
@@ -63,210 +64,105 @@ pub(super) fn category_to_config_json(c: &CategoryConfig) -> Value {
     })
 }
 
+fn opt_path_str(p: &Option<PathBuf>) -> String {
+    p.as_ref()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn opt_redacted_url(u: &Option<String>) -> String {
+    u.as_deref().map(redact_url_secrets).unwrap_or_default()
+}
+
 fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert(
-        "download_dir".into(),
-        json!(cfg.download_dir.to_string_lossy()),
-    );
-    m.insert(
-        "complete_dir".into(),
-        json!(cfg.complete_dir.to_string_lossy()),
-    );
-    m.insert("admin_dir".into(), json!(cfg.admin_dir.to_string_lossy()));
-    m.insert(
-        "script_dir".into(),
-        json!(cfg
-            .script_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "dirscan_dir".into(),
-        json!(cfg
-            .watch_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "nzb_backup_dir".into(),
-        json!(cfg
-            .nzb_backup_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()),
-    );
-    m.insert("host".into(), json!(cfg.host));
-    m.insert("port".into(), json!(cfg.port));
-    m.insert("url_base".into(), json!(cfg.url_base));
-    m.insert(
-        "allow_incomplete_nzb".into(),
-        json!(cfg.allow_incomplete_nzb),
-    );
-    m.insert("direct_write".into(), json!(cfg.direct_write));
-    m.insert("direct_unpack".into(), json!(cfg.direct_unpack));
-    m.insert(
-        "deobfuscate_final_filenames".into(),
-        json!(cfg.deobfuscate_final_filenames),
-    );
-    m.insert("bandwidth_limit_bps".into(), json!(cfg.bandwidth_limit_bps));
-    m.insert(
-        "bandwidth_max".into(),
-        json!(format_bandwidth_max(cfg.bandwidth_max_bps)),
-    );
-    m.insert(
-        "bandwidth_perc".into(),
-        json!(cfg.speedlimit_percent.unwrap_or(100)),
-    );
-    m.insert(
-        "cache_limit".into(),
-        json!(format_bandwidth_max(cfg.article_cache_limit_bytes as u64)),
-    );
-    m.insert("config_lock".into(), json!(cfg.config_lock));
-    m.insert("top_only".into(), json!(cfg.top_only));
-    m.insert("sfv_check".into(), json!(cfg.sfv_check));
-    m.insert("flat_unpack".into(), json!(cfg.flat_unpack));
-    m.insert("enable_recursive".into(), json!(cfg.recursive_unpack));
-    m.insert(
-        "keep_broken_archives".into(),
-        json!(cfg.keep_broken_archives),
-    );
-    m.insert("fail_hopeless_jobs".into(), json!(cfg.fail_hopeless_jobs));
-    m.insert("max_art_tries".into(), json!(cfg.max_art_tries));
-    m.insert("pre_check".into(), json!(cfg.pre_check));
-    m.insert(
-        "propagation_delay".into(),
-        json!(cfg.propagation_delay_mins),
-    );
-    m.insert("rss_rate".into(), json!(cfg.rss_rate_mins));
-    m.insert("script_can_fail".into(), json!(cfg.script_can_fail));
-    m.insert("replace_spaces".into(), json!(cfg.replace_spaces));
-    m.insert("replace_dots".into(), json!(cfg.replace_dots));
-    m.insert(
-        "quota_size".into(),
-        json!(if cfg.quota_size_bytes == 0 {
+    json_map! {
+        "download_dir": cfg.download_dir.to_string_lossy(),
+        "complete_dir": cfg.complete_dir.to_string_lossy(),
+        "admin_dir": cfg.admin_dir.to_string_lossy(),
+        "script_dir": opt_path_str(&cfg.script_dir),
+        "dirscan_dir": opt_path_str(&cfg.watch_dir),
+        "nzb_backup_dir": opt_path_str(&cfg.nzb_backup_dir),
+        "host": cfg.host,
+        "port": cfg.port,
+        "url_base": cfg.url_base,
+        "allow_incomplete_nzb": cfg.allow_incomplete_nzb,
+        "direct_write": cfg.direct_write,
+        "direct_unpack": cfg.direct_unpack,
+        "deobfuscate_final_filenames": cfg.deobfuscate_final_filenames,
+        "bandwidth_limit_bps": cfg.bandwidth_limit_bps,
+        "bandwidth_max": format_bandwidth_max(cfg.bandwidth_max_bps),
+        "bandwidth_perc": cfg.speedlimit_percent.unwrap_or(100),
+        "cache_limit": format_bandwidth_max(cfg.article_cache_limit_bytes as u64),
+        "config_lock": cfg.config_lock,
+        "top_only": cfg.top_only,
+        "sfv_check": cfg.sfv_check,
+        "flat_unpack": cfg.flat_unpack,
+        "enable_recursive": cfg.recursive_unpack,
+        "keep_broken_archives": cfg.keep_broken_archives,
+        "fail_hopeless_jobs": cfg.fail_hopeless_jobs,
+        "max_art_tries": cfg.max_art_tries,
+        "pre_check": cfg.pre_check,
+        "propagation_delay": cfg.propagation_delay_mins,
+        "rss_rate": cfg.rss_rate_mins,
+        "script_can_fail": cfg.script_can_fail,
+        "replace_spaces": cfg.replace_spaces,
+        "replace_dots": cfg.replace_dots,
+        "quota_size": if cfg.quota_size_bytes == 0 {
             String::new()
         } else {
             format_bandwidth_max(cfg.quota_size_bytes)
-        }),
-    );
-    m.insert("quota_resume".into(), json!(cfg.quota_resume));
-    m.insert(
-        "socks5_proxy_url".into(),
-        json!(cfg
-            .proxy
-            .socks5_url
-            .as_deref()
-            .map(redact_url_secrets)
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "http_proxy".into(),
-        json!(cfg
-            .proxy
-            .http_proxy
-            .as_deref()
-            .map(redact_url_secrets)
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "https_proxy".into(),
-        json!(cfg
-            .proxy
-            .https_proxy
-            .as_deref()
-            .map(redact_url_secrets)
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "pre_script".into(),
-        json!(cfg.pre_script.as_deref().unwrap_or("None")),
-    );
-    m.insert(
-        "end_queue_script".into(),
-        json!(cfg.end_queue_script.as_deref().unwrap_or("None")),
-    );
-    m.insert("script_env_prefixes".into(), json!(cfg.script_env_prefixes));
-    m.insert("inet_exposure".into(), json!(cfg.inet_exposure as u8));
-    m.insert("xff_trusted_hosts".into(), json!(cfg.xff_trusted_hosts));
-    m.insert("api_key".into(), json!(mask_secret(&cfg.api_key)));
-    m.insert("nzb_key".into(), json!(mask_secret(&cfg.nzb_key)));
-    m.insert("web_username".into(), json!(cfg.web_username));
-    m.insert("web_password".into(), json!(mask_secret(&cfg.web_password)));
-    m.insert(
-        "has_web_login".into(),
-        json!(!cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty()),
-    );
-    m.insert("search_enabled".into(), json!(cfg.search_enabled));
-    m.insert("language".into(), json!(cfg.language));
-    m.insert("ui_color_scheme".into(), json!(cfg.ui_color_scheme));
-    m.insert("ui_refresh_secs".into(), json!(cfg.ui_refresh_secs));
-    m.insert("history_retention".into(), json!(cfg.history_retention));
-    m.insert("default_pp".into(), json!(cfg.default_pp.as_i32()));
-    m.insert("new_nzb_on_failure".into(), json!(cfg.new_nzb_on_failure));
-    m.insert(
-        "par2_streaming_verify".into(),
-        json!(cfg.par2_streaming_verify),
-    );
-    m.insert(
-        "par2_full_md5_verify".into(),
-        json!(cfg.par2_full_md5_verify),
-    );
-    m.insert("par2_inplace".into(), json!(cfg.par2_inplace));
-    m.insert("par2_threads".into(), json!(cfg.par2_threads));
-    m.insert("par2_memory_mb".into(), json!(cfg.par2_memory_mb));
-    m.insert(
-        "quick_check_ext_ignore".into(),
-        json!(cfg.quick_check_ext_ignore),
-    );
-    m.insert(
-        "only_process_verified".into(),
-        json!(cfg.only_process_verified),
-    );
-    m.insert("pause_on_pwrar".into(), json!(cfg.pause_on_pwrar as u8));
-    m.insert("replace_illegal".into(), json!(cfg.replace_illegal));
-    m.insert("cleanup_list".into(), json!(cfg.cleanup_list));
-    m.insert("unwanted_extensions".into(), json!(cfg.unwanted_extensions));
-    m.insert(
-        "unwanted_extensions_mode".into(),
-        json!(cfg.unwanted_extensions_mode as u8),
-    );
-    m.insert("ignore_samples".into(), json!(cfg.ignore_samples));
-    m.insert("no_dupes".into(), json!(cfg.no_dupes as u8));
-    m.insert("no_series_dupes".into(), json!(cfg.no_series_dupes as u8));
-    m.insert("no_smart_dupes".into(), json!(cfg.no_smart_dupes as u8));
-    m.insert("quota_period".into(), json!(cfg.quota_period));
-    m.insert(
-        "disconnect_on_empty_queue".into(),
-        json!(cfg.disconnect_on_empty_queue),
-    );
-    m.insert("watch_dir_scan_secs".into(), json!(cfg.watch_dir_scan_secs));
-    m.insert(
-        "min_free_space_bytes".into(),
-        json!(cfg.min_free_space_bytes),
-    );
-    m.insert(
-        "password_file".into(),
-        json!(cfg
-            .password_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()),
-    );
-    m.insert(
-        "allowed_root_dirs".into(),
-        json!(cfg
+        },
+        "quota_resume": cfg.quota_resume,
+        "socks5_proxy_url": opt_redacted_url(&cfg.proxy.socks5_url),
+        "http_proxy": opt_redacted_url(&cfg.proxy.http_proxy),
+        "https_proxy": opt_redacted_url(&cfg.proxy.https_proxy),
+        "pre_script": cfg.pre_script.as_deref().unwrap_or("None"),
+        "end_queue_script": cfg.end_queue_script.as_deref().unwrap_or("None"),
+        "script_env_prefixes": cfg.script_env_prefixes,
+        "inet_exposure": cfg.inet_exposure as u8,
+        "xff_trusted_hosts": cfg.xff_trusted_hosts,
+        "api_key": mask_secret(&cfg.api_key),
+        "nzb_key": mask_secret(&cfg.nzb_key),
+        "web_username": cfg.web_username,
+        "web_password": mask_secret(&cfg.web_password),
+        "has_web_login": !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty(),
+        "search_enabled": cfg.search_enabled,
+        "language": cfg.language,
+        "ui_color_scheme": cfg.ui_color_scheme,
+        "ui_refresh_secs": cfg.ui_refresh_secs,
+        "history_retention": cfg.history_retention,
+        "default_pp": cfg.default_pp.as_i32(),
+        "new_nzb_on_failure": cfg.new_nzb_on_failure,
+        "par2_streaming_verify": cfg.par2_streaming_verify,
+        "par2_full_md5_verify": cfg.par2_full_md5_verify,
+        "par2_inplace": cfg.par2_inplace,
+        "par2_threads": cfg.par2_threads,
+        "par2_memory_mb": cfg.par2_memory_mb,
+        "quick_check_ext_ignore": cfg.quick_check_ext_ignore,
+        "only_process_verified": cfg.only_process_verified,
+        "pause_on_pwrar": cfg.pause_on_pwrar as u8,
+        "replace_illegal": cfg.replace_illegal,
+        "cleanup_list": cfg.cleanup_list,
+        "unwanted_extensions": cfg.unwanted_extensions,
+        "unwanted_extensions_mode": cfg.unwanted_extensions_mode as u8,
+        "ignore_samples": cfg.ignore_samples,
+        "no_dupes": cfg.no_dupes as u8,
+        "no_series_dupes": cfg.no_series_dupes as u8,
+        "no_smart_dupes": cfg.no_smart_dupes as u8,
+        "quota_period": cfg.quota_period,
+        "disconnect_on_empty_queue": cfg.disconnect_on_empty_queue,
+        "watch_dir_scan_secs": cfg.watch_dir_scan_secs,
+        "min_free_space_bytes": cfg.min_free_space_bytes,
+        "password_file": opt_path_str(&cfg.password_file),
+        "allowed_root_dirs": cfg
             .allowed_root_dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()),
-    );
-    m.insert("script_timeout_secs".into(), json!(cfg.script_timeout_secs));
-    m.insert("nscript_parameters".into(), json!(cfg.nscript_parameters));
-    m.insert("api_logging".into(), json!(cfg.logging.api_logging));
-    m
+            .collect::<Vec<_>>(),
+        "script_timeout_secs": cfg.script_timeout_secs,
+        "nscript_parameters": cfg.nscript_parameters,
+        "api_logging": cfg.logging.api_logging,
+    }
 }
 
 fn build_rss_config(cfg: &Config) -> Vec<Value> {
@@ -352,13 +248,10 @@ fn notification_channel_to_config_json(ch: &NotificationChannel) -> Value {
                 "headers": masked_headers,
             })
         }
-        NotificationChannelKind::Apprise { urls } => {
-            let masked_urls: Vec<&str> = urls.iter().map(|_| SECRET_MASK).collect();
-            json!({
-                "type": "apprise",
-                "urls": masked_urls,
-            })
-        }
+        NotificationChannelKind::Apprise { urls } => json!({
+            "type": "apprise",
+            "urls": urls.iter().map(|_| SECRET_MASK).collect::<Vec<_>>(),
+        }),
         NotificationChannelKind::Script { script_name } => json!({
             "type": "script",
             "script_name": script_name,
@@ -409,51 +302,50 @@ fn build_nscript_config(cfg: &Config) -> Value {
         NotificationChannelKind::Script { script_name } => Some((n, script_name.as_str())),
         _ => None,
     });
-    if let Some((chan, script_name)) = script_chan {
-        let cats: Vec<String> = if chan.categories.is_empty() {
-            vec!["*".to_string()]
-        } else {
-            chan.categories.clone()
-        };
-        json!({
-            "nscript_enable": chan.enabled,
-            "nscript_cats": cats,
-            "nscript_script": script_name,
-            "nscript_parameters": cfg.nscript_parameters,
-        })
-    } else {
-        json!({
-            "nscript_enable": false,
-            "nscript_cats": ["*"],
-            "nscript_script": "",
-            "nscript_parameters": cfg.nscript_parameters,
-        })
-    }
+    let (enabled, cats, script_name) = match script_chan {
+        Some((chan, name)) => {
+            let cats = if chan.categories.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                chan.categories.clone()
+            };
+            (chan.enabled, cats, name)
+        }
+        None => (false, vec!["*".to_string()], ""),
+    };
+    json!({
+        "nscript_enable": enabled,
+        "nscript_cats": cats,
+        "nscript_script": script_name,
+        "nscript_parameters": cfg.nscript_parameters,
+    })
 }
 
-fn build_logging_config_map(cfg: &Config) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("log_level".into(), json!(cfg.logging.clamped_log_level()));
-    m.insert(
-        "log_dir".into(),
-        json!(cfg.effective_log_dir().to_string_lossy()),
-    );
-    m.insert(
-        "max_log_size".into(),
-        json!(cfg.logging.clamped_max_log_size()),
-    );
-    m.insert(
-        "log_backups".into(),
-        json!(cfg.logging.clamped_log_backups()),
-    );
-    m.insert("log_to_file".into(), json!(cfg.logging.log_to_file));
-    m.insert("log_format".into(), json!(cfg.logging.log_format.as_str()));
-    m.insert("api_logging".into(), json!(cfg.logging.api_logging));
-    m.insert(
-        "logfile".into(),
-        json!(cfg.log_file_path().to_string_lossy()),
-    );
-    m
+fn build_logging_config(cfg: &Config) -> Value {
+    json!({
+        "log_level": cfg.logging.clamped_log_level(),
+        "log_dir": cfg.effective_log_dir().to_string_lossy(),
+        "max_log_size": cfg.logging.clamped_max_log_size(),
+        "log_backups": cfg.logging.clamped_log_backups(),
+        "log_to_file": cfg.logging.log_to_file,
+        "log_format": cfg.logging.log_format.as_str(),
+        "api_logging": cfg.logging.api_logging,
+        "logfile": cfg.log_file_path().to_string_lossy(),
+    })
+}
+
+fn filter_object_keyword(mut val: Value, keyword: Option<&str>) -> Value {
+    let Some(kw) = keyword else {
+        return val;
+    };
+    let mut filtered = Map::new();
+    if let Some(map) = val.as_object_mut() {
+        let kl = kw.to_ascii_lowercase();
+        if let Some(v) = map.remove(&kl) {
+            filtered.insert(kl, v);
+        }
+    }
+    Value::Object(filtered)
 }
 
 pub(in super::super) fn handle_get_config(
@@ -470,30 +362,21 @@ pub(in super::super) fn handle_get_config(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
+    let matches_kw = |name: &str| keyword.is_none_or(|kw| name.eq_ignore_ascii_case(kw));
+
     let mut root = Map::new();
     match section.as_deref() {
         Some("misc") => {
-            let mut misc = build_misc_config_map(cfg);
-            if let Some(kw) = keyword {
-                let mut filtered = Map::new();
-                let kl = kw.to_ascii_lowercase();
-                if let Some(v) = misc.remove(&kl) {
-                    filtered.insert(kl, v);
-                }
-                root.insert("misc".into(), Value::Object(filtered));
-            } else {
-                root.insert("misc".into(), Value::Object(misc));
-            }
+            root.insert(
+                "misc".into(),
+                filter_object_keyword(Value::Object(build_misc_config_map(cfg)), keyword),
+            );
         }
         Some("servers") => {
             let servers: Vec<Value> = cfg
                 .servers
                 .iter()
-                .filter(|s| {
-                    keyword
-                        .map(|kw| s.name.eq_ignore_ascii_case(kw))
-                        .unwrap_or(true)
-                })
+                .filter(|s| matches_kw(&s.name))
                 .map(|s| server_to_config_json(s, cfg))
                 .collect();
             root.insert("servers".into(), Value::Array(servers));
@@ -502,11 +385,7 @@ pub(in super::super) fn handle_get_config(
             let cats: Vec<Value> = cfg
                 .categories
                 .iter()
-                .filter(|c| {
-                    keyword
-                        .map(|kw| c.name.eq_ignore_ascii_case(kw))
-                        .unwrap_or(true)
-                })
+                .filter(|c| matches_kw(&c.name))
                 .map(category_to_config_json)
                 .collect();
             root.insert("categories".into(), Value::Array(cats));
@@ -529,14 +408,11 @@ pub(in super::super) fn handle_get_config(
             let feeds: Vec<Value> = build_rss_config(cfg)
                 .into_iter()
                 .filter(|f| {
-                    keyword
-                        .map(|kw| {
-                            f.get("name")
-                                .and_then(|v| v.as_str())
-                                .map(|n| n.eq_ignore_ascii_case(kw))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(true)
+                    keyword.is_none_or(|kw| {
+                        f.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(kw))
+                    })
                 })
                 .collect();
             root.insert("rss".into(), Value::Array(feeds));
@@ -548,45 +424,22 @@ pub(in super::super) fn handle_get_config(
             );
         }
         Some("logging") => {
-            let mut logging = build_logging_config_map(cfg);
-            if let Some(kw) = keyword {
-                let mut filtered = Map::new();
-                let kl = kw.to_ascii_lowercase();
-                if let Some(v) = logging.remove(&kl) {
-                    filtered.insert(kl, v);
-                }
-                root.insert("logging".into(), Value::Object(filtered));
-            } else {
-                root.insert("logging".into(), Value::Object(logging));
-            }
+            root.insert(
+                "logging".into(),
+                filter_object_keyword(build_logging_config(cfg), keyword),
+            );
         }
         Some("ncenter") => {
-            let mut obj = build_ncenter_config(cfg);
-            if let Some(kw) = keyword {
-                if let Some(map) = obj.as_object_mut() {
-                    let mut filtered = Map::new();
-                    let kl = kw.to_ascii_lowercase();
-                    if let Some(v) = map.remove(&kl) {
-                        filtered.insert(kl, v);
-                    }
-                    obj = Value::Object(filtered);
-                }
-            }
-            root.insert("ncenter".into(), obj);
+            root.insert(
+                "ncenter".into(),
+                filter_object_keyword(build_ncenter_config(cfg), keyword),
+            );
         }
         Some("nscript") => {
-            let mut obj = build_nscript_config(cfg);
-            if let Some(kw) = keyword {
-                if let Some(map) = obj.as_object_mut() {
-                    let mut filtered = Map::new();
-                    let kl = kw.to_ascii_lowercase();
-                    if let Some(v) = map.remove(&kl) {
-                        filtered.insert(kl, v);
-                    }
-                    obj = Value::Object(filtered);
-                }
-            }
-            root.insert("nscript".into(), obj);
+            root.insert(
+                "nscript".into(),
+                filter_object_keyword(build_nscript_config(cfg), keyword),
+            );
         }
         Some("proxy") => {
             root.insert("proxy".into(), web_api::proxy_to_safe_json(&cfg.proxy));
@@ -595,11 +448,7 @@ pub(in super::super) fn handle_get_config(
             let idxs: Vec<Value> = cfg
                 .indexers
                 .iter()
-                .filter(|i| {
-                    keyword
-                        .map(|kw| i.name.eq_ignore_ascii_case(kw))
-                        .unwrap_or(true)
-                })
+                .filter(|i| matches_kw(&i.name))
                 .map(indexer_to_config_json)
                 .collect();
             root.insert("indexers".into(), Value::Array(idxs));
@@ -608,37 +457,44 @@ pub(in super::super) fn handle_get_config(
             root.insert(other.to_string(), json!({}));
         }
         None => {
-            let cats: Vec<Value> = cfg.categories.iter().map(category_to_config_json).collect();
-            let servers: Vec<Value> = cfg
-                .servers
-                .iter()
-                .map(|s| server_to_config_json(s, cfg))
-                .collect();
-            let idxs: Vec<Value> = cfg.indexers.iter().map(indexer_to_config_json).collect();
-            let notifs: Vec<Value> = cfg
-                .notifications
-                .iter()
-                .map(notification_channel_to_config_json)
-                .collect();
             root.insert("misc".into(), Value::Object(build_misc_config_map(cfg)));
-            root.insert("categories".into(), Value::Array(cats));
-            root.insert("servers".into(), Value::Array(servers));
+            root.insert(
+                "categories".into(),
+                Value::Array(cfg.categories.iter().map(category_to_config_json).collect()),
+            );
+            root.insert(
+                "servers".into(),
+                Value::Array(
+                    cfg.servers
+                        .iter()
+                        .map(|s| server_to_config_json(s, cfg))
+                        .collect(),
+                ),
+            );
             root.insert(
                 "sorting".into(),
                 serde_json::to_value(&cfg.sorting).unwrap_or_else(|_| json!([])),
             );
-            root.insert("notifications".into(), Value::Array(notifs));
-            root.insert("indexers".into(), Value::Array(idxs));
+            root.insert(
+                "notifications".into(),
+                Value::Array(
+                    cfg.notifications
+                        .iter()
+                        .map(notification_channel_to_config_json)
+                        .collect(),
+                ),
+            );
+            root.insert(
+                "indexers".into(),
+                Value::Array(cfg.indexers.iter().map(indexer_to_config_json).collect()),
+            );
             root.insert("proxy".into(), web_api::proxy_to_safe_json(&cfg.proxy));
             root.insert("rss".into(), Value::Array(build_rss_config(cfg)));
             root.insert(
                 "scheduling".into(),
                 serde_json::to_value(&cfg.schedules).unwrap_or_else(|_| json!([])),
             );
-            root.insert(
-                "logging".into(),
-                Value::Object(build_logging_config_map(cfg)),
-            );
+            root.insert("logging".into(), build_logging_config(cfg));
             root.insert("ncenter".into(), build_ncenter_config(cfg));
             root.insert("nscript".into(), build_nscript_config(cfg));
         }

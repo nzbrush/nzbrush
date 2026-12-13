@@ -1,10 +1,11 @@
 mod helpers;
 mod integrations;
 
+use helpers::resolve_path_within_roots;
 pub(crate) use helpers::{
-    matches_history_search, matches_queue_search, parse_ip_version, rehydrate_masked_url,
+    matches_history_search, matches_queue_search, parse_bool_opt, parse_bool_param,
+    parse_ip_version, rehydrate_masked_url,
 };
-use helpers::{parse_bool_opt, resolve_path_within_roots};
 use integrations::{
     handle_del_indexer, handle_del_notification, handle_del_rss, handle_del_schedule,
     handle_del_sorting, handle_preview_sorting, handle_reorder_sorting,
@@ -219,20 +220,7 @@ pub(crate) fn handle_login(
             },
         );
     }
-    let base = crate::ui::normalize_url_base(&cfg.url_base);
-    let cookie_path = if base.is_empty() {
-        "/".to_string()
-    } else {
-        base
-    };
-    let secure_attr = if is_https_request(headers, client) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECS}{secure_attr}"
-    );
+    let cookie = format_session_cookie(&cfg, headers, client, Some((&sid, SESSION_TTL_SECS)));
     (
         StatusCode::OK,
         json!({
@@ -254,21 +242,27 @@ pub(crate) fn handle_logout(
         state.sessions.lock().remove(sid);
     }
     let cfg = state.engine.config_snapshot();
+    let clear = format_session_cookie(&cfg, headers, client, None);
+    (StatusCode::OK, json!({ "status": true }), Some(clear))
+}
+
+fn format_session_cookie(
+    cfg: &Config,
+    headers: &HeaderMap,
+    client: &ClientAccess,
+    session: Option<(&str, i64)>,
+) -> String {
     let base = crate::ui::normalize_url_base(&cfg.url_base);
-    let cookie_path = if base.is_empty() {
-        "/".to_string()
-    } else {
-        base
-    };
+    let cookie_path = if base.is_empty() { "/" } else { base.as_str() };
     let secure_attr = if is_https_request(headers, client) {
         "; Secure"
     } else {
         ""
     };
-    let clear = format!(
-        "nzbrush_session=; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=0{secure_attr}"
-    );
-    (StatusCode::OK, json!({ "status": true }), Some(clear))
+    let (sid, max_age) = session.unwrap_or(("", 0));
+    format!(
+        "nzbrush_session={sid}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure_attr}"
+    )
 }
 
 pub(crate) fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
@@ -511,7 +505,10 @@ pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), St
         };
         after_bracket
     } else {
-        host_port.find(':').map(|idx| &host_port[idx..]).unwrap_or("")
+        host_port
+            .find(':')
+            .map(|idx| &host_port[idx..])
+            .unwrap_or("")
     };
     if let Some(port_str) = after_host.strip_prefix(':') {
         if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -525,8 +522,7 @@ pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), St
         return Err("Invalid SOCKS5 proxy URL: malformed host or port".into());
     }
 
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|_| "Invalid SOCKS5 proxy URL".to_string())?;
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid SOCKS5 proxy URL".to_string())?;
     match parsed.scheme().to_ascii_lowercase().as_str() {
         "socks5" | "socks5h" => {}
         "socks4" | "socks4a" => {
@@ -631,8 +627,9 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         .flatten()
         .find(|s| !s.trim().is_empty());
         if selected.is_some_and(|s| {
-            !url::Url::parse(s.trim())
-                .is_ok_and(|u| u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some())
+            !url::Url::parse(s.trim()).is_ok_and(|u| {
+                u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
+            })
         }) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -741,55 +738,105 @@ async fn handle_proxy_test(
     }
 }
 
+struct SpecialSettingSpec {
+    key: &'static str,
+    value_type: &'static str,
+    effect: &'static str,
+    description: &'static str,
+    project: fn(&Config) -> Value,
+    reset: fn(&mut Config, &Config),
+}
+
+macro_rules! special_spec {
+    ($key:expr, $vtype:expr, $effect:expr, $desc:expr, $field:ident) => {
+        SpecialSettingSpec {
+            key: $key,
+            value_type: $vtype,
+            effect: $effect,
+            description: $desc,
+            project: |c| json!(c.$field),
+            reset: |c, d| c.$field = d.$field.clone(),
+        }
+    };
+    (csv $key:expr, $effect:expr, $desc:expr, $field:ident) => {
+        SpecialSettingSpec {
+            key: $key,
+            value_type: "csv",
+            effect: $effect,
+            description: $desc,
+            project: |c| json!(c.$field.join(",")),
+            reset: |c, d| c.$field = d.$field.clone(),
+        }
+    };
+}
+
+const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
+    special_spec!("articles_per_request", "integer", "hot", "NNTP pipelining depth (articles queued per connection before flushing)", articles_per_request),
+    special_spec!("article_cache_limit_bytes", "bytes", "hot", "In-memory article cache budget in bytes before spilling to disk", article_cache_limit_bytes),
+    special_spec!("max_inflight_articles", "integer", "restart", "Maximum concurrent in-flight NNTP article requests across workers", max_inflight_articles),
+    special_spec!("max_open_file_handles", "integer", "restart", "Semaphore limit for simultaneously open partial output file descriptors", max_open_file_handles),
+    special_spec!("par2_streaming_verify", "boolean", "hot", "Verify PAR2 slices incrementally while downloading articles", par2_streaming_verify),
+    special_spec!("par2_full_md5_verify", "boolean", "hot", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", par2_full_md5_verify),
+    special_spec!("par2_inplace", "boolean", "hot", "Repair damaged files in-place when safe", par2_inplace),
+    special_spec!("par2_threads", "integer", "hot", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", par2_threads),
+    special_spec!("par2_memory_mb", "integer", "hot", "PAR2 repair stripe memory budget in MiB", par2_memory_mb),
+    special_spec!(csv "quick_check_ext_ignore", "hot", "Comma-separated file extensions ignored during PAR2 quick-check when all non-ignored files are intact", quick_check_ext_ignore),
+    special_spec!("rss_rate_mins", "integer", "hot", "Default RSS polling interval in minutes", rss_rate_mins),
+    special_spec!("rss_rate_secs", "optional_integer", "hot", "Optional sub-minute RSS poll override in seconds", rss_rate_secs),
+    special_spec!("schedule_poll_ms", "integer", "hot", "Schedule evaluation poll interval in milliseconds", schedule_poll_ms),
+    special_spec!("watch_dir_scan_secs", "integer", "hot", "Watch directory scan cadence in seconds", watch_dir_scan_secs),
+    special_spec!("script_timeout_secs", "integer", "hot", "Maximum runtime in seconds for pre-queue, post-processing, and notification scripts", script_timeout_secs),
+    special_spec!(csv "script_env_prefixes", "hot", "Comma-separated environment variable prefixes exported to scripts", script_env_prefixes),
+    special_spec!("unrar_bin", "optional_path", "hot", "Optional external unrar binary path override (built-in native RAR4/RAR5 used by default)", unrar_bin),
+    special_spec!("sevenz_bin", "optional_path", "hot", "Optional external 7z binary path override (built-in native 7z used by default)", sevenz_bin),
+    special_spec!("par2_bin", "optional_path", "hot", "Optional external par2 binary path override (built-in native PAR2 used by default)", par2_bin),
+    SpecialSettingSpec {
+        key: "allowed_root_dirs",
+        value_type: "csv",
+        effect: "hot",
+        description: "Explicit filesystem boundary roots permitted for writes and cleanup",
+        project: |c| {
+            json!(c
+                .allowed_root_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(","))
+        },
+        reset: |c, d| c.allowed_root_dirs = d.allowed_root_dirs.clone(),
+    },
+    SpecialSettingSpec {
+        key: "api_logging",
+        value_type: "boolean",
+        effect: "hot",
+        description: "Emit per-request HTTP API audit logs at DEBUG level (TRACE for noisy polling modes)",
+        project: |c| json!(c.logging.api_logging),
+        reset: |c, d| c.logging.api_logging = d.logging.api_logging,
+    },
+];
+
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
 fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
     let def = Config::with_base_dir(&cfg.admin_dir);
-    let items = vec![
-        special_entry("articles_per_request", "integer", json!(def.articles_per_request), json!(cfg.articles_per_request), "hot", "NNTP pipelining depth (articles queued per connection before flushing)", "supported"),
-        special_entry("article_cache_limit_bytes", "bytes", json!(def.article_cache_limit_bytes), json!(cfg.article_cache_limit_bytes), "hot", "In-memory article cache budget in bytes before spilling to disk", "supported"),
-        special_entry("max_inflight_articles", "integer", json!(def.max_inflight_articles), json!(cfg.max_inflight_articles), "restart", "Maximum concurrent in-flight NNTP article requests across workers", "supported"),
-        special_entry("max_open_file_handles", "integer", json!(def.max_open_file_handles), json!(cfg.max_open_file_handles), "restart", "Semaphore limit for simultaneously open partial output file descriptors", "supported"),
-        special_entry("par2_streaming_verify", "boolean", json!(def.par2_streaming_verify), json!(cfg.par2_streaming_verify), "hot", "Verify PAR2 slices incrementally while downloading articles", "supported"),
-        special_entry("par2_full_md5_verify", "boolean", json!(def.par2_full_md5_verify), json!(cfg.par2_full_md5_verify), "hot", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", "supported"),
-        special_entry("par2_inplace", "boolean", json!(def.par2_inplace), json!(cfg.par2_inplace), "hot", "Repair damaged files in-place when safe", "supported"),
-        special_entry("par2_threads", "integer", json!(def.par2_threads), json!(cfg.par2_threads), "hot", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", "supported"),
-        special_entry("par2_memory_mb", "integer", json!(def.par2_memory_mb), json!(cfg.par2_memory_mb), "hot", "PAR2 repair stripe memory budget in MiB", "supported"),
-        special_entry("quick_check_ext_ignore", "csv", json!(def.quick_check_ext_ignore.join(",")), json!(cfg.quick_check_ext_ignore.join(",")), "hot", "Comma-separated file extensions ignored during PAR2 quick-check when all non-ignored files are intact", "supported"),
-        special_entry("rss_rate_mins", "integer", json!(def.rss_rate_mins), json!(cfg.rss_rate_mins), "hot", "Default RSS polling interval in minutes", "supported"),
-        special_entry("rss_rate_secs", "optional_integer", json!(def.rss_rate_secs), json!(cfg.rss_rate_secs), "hot", "Optional sub-minute RSS poll override in seconds", "supported"),
-        special_entry("schedule_poll_ms", "integer", json!(def.schedule_poll_ms), json!(cfg.schedule_poll_ms), "hot", "Schedule evaluation poll interval in milliseconds", "supported"),
-        special_entry("watch_dir_scan_secs", "integer", json!(def.watch_dir_scan_secs), json!(cfg.watch_dir_scan_secs), "hot", "Watch directory scan cadence in seconds", "supported"),
-        special_entry("script_timeout_secs", "integer", json!(def.script_timeout_secs), json!(cfg.script_timeout_secs), "hot", "Maximum runtime in seconds for pre-queue, post-processing, and notification scripts", "supported"),
-        special_entry("script_env_prefixes", "csv", json!(def.script_env_prefixes.join(",")), json!(cfg.script_env_prefixes.join(",")), "hot", "Comma-separated environment variable prefixes exported to scripts", "supported"),
-        special_entry("unrar_bin", "optional_path", json!(def.unrar_bin), json!(cfg.unrar_bin), "hot", "Optional external unrar binary path override (built-in native RAR4/RAR5 used by default)", "supported"),
-        special_entry("sevenz_bin", "optional_path", json!(def.sevenz_bin), json!(cfg.sevenz_bin), "hot", "Optional external 7z binary path override (built-in native 7z used by default)", "supported"),
-        special_entry("par2_bin", "optional_path", json!(def.par2_bin), json!(cfg.par2_bin), "hot", "Optional external par2 binary path override (built-in native PAR2 used by default)", "supported"),
-        special_entry("allowed_root_dirs", "csv", json!(def.allowed_root_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(",")), json!(cfg.allowed_root_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(",")), "hot", "Explicit filesystem boundary roots permitted for writes and cleanup", "supported"),
-        special_entry("api_logging", "boolean", json!(def.logging.api_logging), json!(cfg.logging.api_logging), "hot", "Emit per-request HTTP API audit logs at DEBUG level (TRACE for noisy polling modes)", "supported"),
-    ];
+    let items: Vec<Value> = SPECIAL_SETTINGS
+        .iter()
+        .map(|spec| {
+            let default = (spec.project)(&def);
+            let current = (spec.project)(cfg);
+            let is_default = default == current;
+            json!({
+                "key": spec.key,
+                "type": spec.value_type,
+                "default": default,
+                "current": current,
+                "is_default": is_default,
+                "effect": spec.effect,
+                "description": spec.description,
+                "support": "supported",
+            })
+        })
+        .collect();
     (StatusCode::OK, json!({ "status": true, "items": items }))
-}
-
-fn special_entry(
-    key: &str,
-    value_type: &str,
-    default: Value,
-    current: Value,
-    effect: &str,
-    description: &str,
-    support: &str,
-) -> Value {
-    let is_default = default == current;
-    json!({
-        "key": key,
-        "type": value_type,
-        "default": default,
-        "current": current,
-        "is_default": is_default,
-        "effect": effect,
-        "description": description,
-        "support": support,
-    })
 }
 
 fn handle_reset_special(
@@ -802,46 +849,19 @@ fn handle_reset_special(
         .or_else(|| params.get("value"))
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let cfg_now = engine.config_snapshot();
-    let def = Config::with_base_dir(&cfg_now.admin_dir);
-    let mut ok = true;
-    engine.update_config(|cfg| match key.as_str() {
-        "articles_per_request" => cfg.articles_per_request = def.articles_per_request,
-        "article_cache_limit_bytes" => {
-            cfg.article_cache_limit_bytes = def.article_cache_limit_bytes
-        }
-        "max_inflight_articles" => cfg.max_inflight_articles = def.max_inflight_articles,
-        "max_open_file_handles" => cfg.max_open_file_handles = def.max_open_file_handles,
-        "par2_streaming_verify" => cfg.par2_streaming_verify = def.par2_streaming_verify,
-        "par2_full_md5_verify" => cfg.par2_full_md5_verify = def.par2_full_md5_verify,
-        "par2_inplace" => cfg.par2_inplace = def.par2_inplace,
-        "par2_threads" => cfg.par2_threads = def.par2_threads,
-        "par2_memory_mb" => cfg.par2_memory_mb = def.par2_memory_mb,
-        "quick_check_ext_ignore" => cfg.quick_check_ext_ignore = def.quick_check_ext_ignore,
-        "rss_rate_mins" => cfg.rss_rate_mins = def.rss_rate_mins,
-        "rss_rate_secs" => cfg.rss_rate_secs = def.rss_rate_secs,
-        "schedule_poll_ms" => cfg.schedule_poll_ms = def.schedule_poll_ms,
-        "watch_dir_scan_secs" => cfg.watch_dir_scan_secs = def.watch_dir_scan_secs,
-        "script_timeout_secs" => cfg.script_timeout_secs = def.script_timeout_secs,
-        "script_env_prefixes" => cfg.script_env_prefixes = def.script_env_prefixes,
-        "unrar_bin" => cfg.unrar_bin = None,
-        "sevenz_bin" => cfg.sevenz_bin = None,
-        "par2_bin" => cfg.par2_bin = None,
-        "allowed_root_dirs" => cfg.allowed_root_dirs = def.allowed_root_dirs,
-        "api_logging" => cfg.logging.api_logging = def.logging.api_logging,
-        _ => ok = false,
-    });
-    if ok {
-        if key == "api_logging" {
-            engine.apply_logging_config();
-        }
-        (StatusCode::OK, json!({ "status": true, "key": key }))
-    } else {
-        (
+    let Some(spec) = SPECIAL_SETTINGS.iter().find(|s| s.key == key) else {
+        return (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": format!("Unknown special key '{key}'") }),
-        )
+        );
+    };
+    let admin_dir = engine.config_snapshot().admin_dir;
+    let def = Config::with_base_dir(&admin_dir);
+    engine.update_config(|cfg| (spec.reset)(cfg, &def));
+    if spec.key == "api_logging" {
+        engine.apply_logging_config();
     }
+    (StatusCode::OK, json!({ "status": true, "key": key }))
 }
 
 /// Browse directories strictly within the server's configured allowed root directories.
@@ -937,16 +957,19 @@ fn handle_browse_dir(engine: &NzbEngine, params: &HashMap<String, String>) -> (S
     )
 }
 
-/// Backup TOML configuration file strictly inside `admin_dir` with `0600` permissions on Unix.
-fn handle_backup_state_db(
+fn resolve_backup_or_restore_path(
     engine: &NzbEngine,
     cfg: &Config,
     params: &HashMap<String, String>,
-) -> (StatusCode, Value) {
-    let _ = std::fs::create_dir_all(&cfg.admin_dir);
-    let mut roots = vec![cfg.admin_dir.clone()];
-    roots.extend(cfg.allowed_root_dirs.iter().cloned());
-    let raw_dest = params
+    default_filename: &str,
+    include_allowed_roots: bool,
+    must_exist: bool,
+    reject_label: &str,
+) -> std::result::Result<PathBuf, (StatusCode, Value)> {
+    if !must_exist {
+        let _ = std::fs::create_dir_all(&cfg.admin_dir);
+    }
+    let raw = params
         .get("value")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -958,34 +981,60 @@ fn handle_backup_state_db(
                 p
             }
         })
-        .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-    match resolve_path_within_roots(&raw_dest, &roots, false) {
-        Err(e) => (
+        .unwrap_or_else(|| cfg.admin_dir.join(default_filename));
+    let mut roots = vec![cfg.admin_dir.clone()];
+    if include_allowed_roots {
+        roots.extend(cfg.allowed_root_dirs.iter().cloned());
+    }
+    let resolved = resolve_path_within_roots(&raw, &roots, must_exist).map_err(|e| {
+        (
             StatusCode::FORBIDDEN,
-            json!({ "status": false, "error": format!("Backup path rejected: {e}") }),
-        ),
-        Ok(dest) => match validate_backup_destination(&dest, engine, cfg) {
-            Err(e) => (
+            json!({ "status": false, "error": format!("{reject_label}: {e}") }),
+        )
+    })?;
+    if !must_exist {
+        validate_backup_destination(&resolved, engine, cfg).map_err(|e| {
+            (
                 StatusCode::BAD_REQUEST,
                 json!({ "status": false, "error": e }),
-            ),
-            Ok(()) => match engine.backup_state_db(&dest) {
-                Ok(()) => (
-                    StatusCode::OK,
-                    json!({
-                        "status": true,
-                        "scope": "state_database",
-                        "path": dest.to_string_lossy(),
-                        "timestamp": Timestamp::now().as_second(),
-                        "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
-                    }),
-                ),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "status": false, "error": e.to_string() }),
-                ),
-            },
-        },
+            )
+        })?;
+    }
+    Ok(resolved)
+}
+
+fn handle_backup_state_db(
+    engine: &NzbEngine,
+    cfg: &Config,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let dest = match resolve_backup_or_restore_path(
+        engine,
+        cfg,
+        params,
+        "manual_backup.db",
+        true,
+        false,
+        "Backup path rejected",
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match engine.backup_state_db(&dest) {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "scope": "state_database",
+                "path": dest.to_string_lossy(),
+                "timestamp": Timestamp::now().as_second(),
+                "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
+            }),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": e.to_string() }),
+        ),
     }
 }
 
@@ -994,82 +1043,53 @@ fn handle_restore_state_db(
     cfg: &Config,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    let mut roots = vec![cfg.admin_dir.clone()];
-    roots.extend(cfg.allowed_root_dirs.iter().cloned());
-    let raw_src = params
-        .get("value")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_relative() {
-                cfg.admin_dir.join(p)
-            } else {
-                p
-            }
-        })
-        .unwrap_or_else(|| cfg.admin_dir.join("manual_backup.db"));
-    match resolve_path_within_roots(&raw_src, &roots, true) {
-        Err(e) => (
-            StatusCode::FORBIDDEN,
-            json!({ "status": false, "error": format!("Restore path rejected: {e}") }),
+    let src = match resolve_backup_or_restore_path(
+        engine,
+        cfg,
+        params,
+        "manual_backup.db",
+        true,
+        true,
+        "Restore path rejected",
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match engine.restore_state_db(&src) {
+        Ok(()) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "scope": "state_database",
+                "path": src.to_string_lossy(),
+                "restart_required": false,
+            }),
         ),
-        Ok(src) => match engine.restore_state_db(&src) {
-            Ok(()) => (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "scope": "state_database",
-                    "path": src.to_string_lossy(),
-                    "restart_required": false,
-                }),
-            ),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                json!({ "status": false, "error": e.to_string() }),
-            ),
-        },
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": e.to_string() }),
+        ),
     }
 }
 
+/// Backup TOML configuration file strictly inside `admin_dir` with `0600` permissions on Unix.
 fn handle_backup_config(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
-    let _ = std::fs::create_dir_all(&cfg.admin_dir);
-    let raw_dest = params
-        .get("value")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_relative() {
-                cfg.admin_dir.join(p)
-            } else {
-                p
-            }
-        })
-        .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
-    let dest = match resolve_path_within_roots(
-        &raw_dest,
-        std::slice::from_ref(&cfg.admin_dir),
+    let dest = match resolve_backup_or_restore_path(
+        engine,
+        &cfg,
+        params,
+        "nzbrush_config_backup.toml",
         false,
+        false,
+        "Config backup path rejected",
     ) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({ "status": false, "error": format!("Config backup path rejected: {e}") }),
-            );
-        }
+        Err(resp) => return resp,
     };
-    if let Err(e) = validate_backup_destination(&dest, engine, &cfg) {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": e }),
-        );
-    }
     match cfg.save_toml(&dest) {
         Ok(()) => (
             StatusCode::OK,
@@ -1152,28 +1172,17 @@ fn handle_restore_config(
 ) -> (StatusCode, Value) {
     let engine = &state.engine;
     let cfg = engine.config_snapshot();
-    let raw_src = params
-        .get("value")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_relative() {
-                cfg.admin_dir.join(p)
-            } else {
-                p
-            }
-        })
-        .unwrap_or_else(|| cfg.admin_dir.join("nzbrush_config_backup.toml"));
-    let src = match resolve_path_within_roots(&raw_src, std::slice::from_ref(&cfg.admin_dir), true)
-    {
+    let src = match resolve_backup_or_restore_path(
+        engine,
+        &cfg,
+        params,
+        "nzbrush_config_backup.toml",
+        false,
+        true,
+        "Config restore path rejected",
+    ) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                json!({ "status": false, "error": format!("Config restore path rejected: {e}") }),
-            );
-        }
+        Err(resp) => return resp,
     };
     let preserve_keys = parse_bool_opt(params.get("preserve_keys")).unwrap_or(true);
     match Config::load_toml(&src) {

@@ -345,12 +345,16 @@ pub(super) fn resolve_path_within_roots(
     }
 }
 
-pub(super) fn parse_bool_opt(val: Option<&String>) -> Option<bool> {
-    match val?.trim().to_ascii_lowercase().as_str() {
+pub(crate) fn parse_bool_opt<S: AsRef<str>>(val: Option<S>) -> Option<bool> {
+    match val?.as_ref().trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn parse_bool_param<S: AsRef<str>>(val: Option<S>, default: bool) -> bool {
+    parse_bool_opt(val).unwrap_or(default)
 }
 
 pub(crate) fn parse_ip_version(val: &str) -> IpVersion {

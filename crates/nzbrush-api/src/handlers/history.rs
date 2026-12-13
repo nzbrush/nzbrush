@@ -1,9 +1,9 @@
-use super::{format_mb, format_short_bytes, API_VERSION};
+use super::{format_mb, format_short_bytes, run_batch_delete, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
 use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
-use nzbrush_engine::engine::{ActiveHistoryRow, DeleteItemReport, NzbEngine, RetryOutcome};
+use nzbrush_engine::engine::{ActiveHistoryRow, NzbEngine, RetryOutcome};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,107 +49,42 @@ pub(super) fn handle_history(
                     .get("archive")
                     .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
+                let load_hist = |failed_only: bool| {
+                    let mut list = engine
+                        .list_history(false, failed_only, None, None)
+                        .unwrap_or_default();
+                    if include_archived {
+                        list.extend(
+                            engine
+                                .list_history(true, failed_only, None, None)
+                                .unwrap_or_default(),
+                        );
+                    }
+                    list
+                };
                 let target_ids: Vec<String> = match value {
-                    "all" => {
-                        let mut list = engine
-                            .list_history(false, false, None, None)
-                            .unwrap_or_default();
-                        if include_archived {
-                            list.extend(
-                                engine
-                                    .list_history(true, false, None, None)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                        list.into_iter().map(|h| h.nzo_id).collect()
-                    }
-                    "failed" => {
-                        let mut list = engine
-                            .list_history(false, true, None, None)
-                            .unwrap_or_default();
-                        if include_archived {
-                            list.extend(
-                                engine
-                                    .list_history(true, true, None, None)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                        list.into_iter().map(|h| h.nzo_id).collect()
-                    }
-                    "completed" => {
-                        let mut list = engine
-                            .list_history(false, false, None, None)
-                            .unwrap_or_default();
-                        if include_archived {
-                            list.extend(
-                                engine
-                                    .list_history(true, false, None, None)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                        list.into_iter()
-                            .filter(|h| h.status.eq_ignore_ascii_case("completed"))
-                            .map(|h| h.nzo_id)
-                            .collect()
-                    }
+                    "all" => load_hist(false).into_iter().map(|h| h.nzo_id).collect(),
+                    "failed" => load_hist(true).into_iter().map(|h| h.nzo_id).collect(),
+                    "completed" => load_hist(false)
+                        .into_iter()
+                        .filter(|h| h.status.eq_ignore_ascii_case("completed"))
+                        .map(|h| h.nzo_id)
+                        .collect(),
                     _ => value
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect(),
                 };
-                let mut results: Vec<DeleteItemReport> = Vec::with_capacity(target_ids.len());
-                let mut failed_ids: Vec<String> = Vec::new();
-                let mut errors: Vec<String> = Vec::new();
-                for id in target_ids {
-                    match engine.delete_history_item_detailed(&id, del_files) {
-                        Ok(rep) => {
-                            let item_ok = rep.record_removed && (!del_files || rep.files_deleted);
-                            if !item_ok {
-                                failed_ids.push(id.clone());
-                                if let Some(ref fe) = rep.file_error {
-                                    errors.push(format!(
-                                        "{}: {fe}",
-                                        if rep.name.is_empty() {
-                                            id.as_str()
-                                        } else {
-                                            rep.name.as_str()
-                                        }
-                                    ));
-                                } else {
-                                    errors.push(format!("{id}: failed to remove history record"));
-                                }
-                            }
-                            results.push(rep);
-                        }
-                        Err(e) => {
-                            failed_ids.push(id.clone());
-                            errors.push(format!("{id}: {e}"));
-                            results.push(DeleteItemReport {
-                                nzo_id: id,
-                                name: String::new(),
-                                record_removed: false,
-                                files_requested: del_files,
-                                files_deleted: false,
-                                target_path: None,
-                                file_error: Some(e.to_string()),
-                            });
-                        }
-                    }
-                }
-                let all_ok = failed_ids.is_empty();
-                let mut body = json!({
-                    "status": all_ok,
-                    "del_files": del_files,
-                    "results": results,
-                    "failed_ids": failed_ids,
-                });
-                if !errors.is_empty() {
-                    body["error"] = json!(errors.join("; "));
-                }
-                return (StatusCode::OK, body);
+                return (
+                    StatusCode::OK,
+                    run_batch_delete(target_ids, del_files, "history", |id, df| {
+                        engine.delete_history_item_detailed(id, df)
+                    }),
+                );
             }
-            "archive" => {
+            "archive" | "unarchive" => {
+                let archive = action == "archive";
                 let ids: Vec<&str> = value
                     .split(',')
                     .map(|s| s.trim())
@@ -157,19 +92,7 @@ pub(super) fn handle_history(
                     .collect();
                 let mut ok = !ids.is_empty();
                 for id in ids {
-                    ok &= engine.archive_history_item(id, true).unwrap_or(false);
-                }
-                return (StatusCode::OK, json!({ "status": ok }));
-            }
-            "unarchive" => {
-                let ids: Vec<&str> = value
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let mut ok = !ids.is_empty();
-                for id in ids {
-                    ok &= engine.archive_history_item(id, false).unwrap_or(false);
+                    ok &= engine.archive_history_item(id, archive).unwrap_or(false);
                 }
                 return (StatusCode::OK, json!({ "status": ok }));
             }
