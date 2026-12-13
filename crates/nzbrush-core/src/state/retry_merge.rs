@@ -1,4 +1,7 @@
-use super::sql::{db_err, normalize_message_id, normalized_filename_key, query_rows, row_to_job_file, ExistingSegmentInfo};
+use super::sql::{
+    db_err, normalize_message_id, normalized_filename_key, query_rows, row_to_job_file,
+    ExistingSegmentInfo, JOB_FILE_SELECT_COLS,
+};
 use super::{JobFileRecord, JobSource, SegmentState};
 use crate::error::Result;
 use crate::nzb::{NzbDocument, NzbFile, NzbSegment};
@@ -371,15 +374,11 @@ pub(super) fn load_retry_disk_inputs(
     let Some(work_dir) = work_dir else {
         return Ok(None);
     };
-    let files: Vec<JobFileRecord> = query_rows(
-        conn,
-        "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
-                actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
-                completed, deleted
-         FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
-        params![nzo_id],
-        row_to_job_file,
-    )?;
+    let sql = format!(
+        "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
+         WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC"
+    );
+    let files: Vec<JobFileRecord> = query_rows(conn, &sql, params![nzo_id], row_to_job_file)?;
     Ok(Some((PathBuf::from(work_dir), files)))
 }
 
@@ -1109,17 +1108,13 @@ fn rebuild_active_nzb_xml_in_tx(
     new_auto_pw: Option<&str>,
     all_archive_groups_replaced: bool,
 ) -> Result<String> {
-    let active_files: Vec<JobFileRecord> = query_rows(
-        tx,
-        "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
-                actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
-                completed, deleted
-         FROM job_files
+    let files_sql = format!(
+        "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
          WHERE nzo_id = ?1 AND deleted = 0
-         ORDER BY file_order ASC, file_index ASC",
-        params![nzo_id],
-        row_to_job_file,
-    )?;
+         ORDER BY file_order ASC, file_index ASC"
+    );
+    let active_files: Vec<JobFileRecord> =
+        query_rows(tx, &files_sql, params![nzo_id], row_to_job_file)?;
     let seg_rows: Vec<(usize, NzbSegment)> = query_rows(
         tx,
         "SELECT file_index, seg_number, message_id, declared_bytes

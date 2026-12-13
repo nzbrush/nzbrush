@@ -11,10 +11,57 @@ pub(super) const JOB_SELECT_COLS: &str =
      bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
      published, stage_log_json";
 
+pub(super) const JOB_FILE_SELECT_COLS: &str =
+    "nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
+     actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
+     completed, deleted";
+
 pub(super) const HISTORY_SELECT_COLS: &str =
     "nzo_id, name, nzb_name, category, pp, script, status, fail_message,
      bytes, storage, path, completed, download_time, postproc_time,
      archived, stage_log_json, retry_count, password, failure_url, content_hash, perf_json";
+
+pub(super) fn ensure_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+    for &(col, def) in columns {
+        if !existing.contains(col) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn query_file_crc_flags(
+    conn: &Connection,
+    table: &str,
+    nzo_id: &str,
+) -> Result<HashMap<usize, (bool, bool)>> {
+    let sql = format!(
+        "SELECT file_index, has_unverified_part_crc, declared_file_crc_conflicted
+         FROM {table}
+         WHERE nzo_id = ?1
+           AND (has_unverified_part_crc != 0 OR declared_file_crc_conflicted != 0)"
+    );
+    let rows = query_rows(conn, &sql, params![nzo_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as usize,
+            (r.get::<_, i32>(1)? != 0, r.get::<_, i32>(2)? != 0),
+        ))
+    })?;
+    Ok(rows.into_iter().collect())
+}
 
 pub(super) fn normalize_work_dir_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
@@ -310,63 +357,190 @@ pub(super) fn row_to_watch_file_state(r: &Row<'_>) -> rusqlite::Result<WatchFile
     })
 }
 
-pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) -> Result<()> {
-    let source_json = serde_json::to_string(&job.source).unwrap_or_default();
-    let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
-    let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
+struct EncodedJob<'a> {
+    job: &'a JobRecord,
+    nzb_xml: &'a str,
+    source_json: String,
+    priority: i32,
+    pp_level: i32,
+    status: &'static str,
+    paused: i32,
+    recovered_incomplete: i32,
+    recovered_files: i64,
+    recovered_segments: i64,
+    warnings_json: String,
+    work_dir: String,
+    final_dir: Option<String>,
+    bytes_total: i64,
+    bytes_downloaded: i64,
+    retry_count: i64,
+    pre_check_done: i32,
+    published: i32,
+    stage_log_json: String,
+}
 
-    conn.execute(
-        r#"
-        INSERT INTO jobs (
-            nzo_id, name, source_json, category, priority, pp_level, script, password,
-            status, paused, fail_message, recovered_incomplete, recovered_files,
-            recovered_segments, warnings_json, content_hash, failure_url, work_dir,
-            final_dir, queue_order, created_at, completed_at, bytes_total,
-            bytes_downloaded, post_date, retry_count, pre_check_done, duplicate_of,
-            published, stage_log_json, nzb_xml
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-            ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28,
-            ?29, ?30, ?31
-        )
-        "#,
-        params![
-            job.nzo_id,
-            job.name,
-            source_json,
-            job.category,
-            job.priority.as_i32(),
-            job.pp_level.as_i32(),
-            job.script,
-            job.password,
-            job.status.as_str(),
-            job.paused as i32,
-            job.fail_message,
-            job.recovered_incomplete as i32,
-            job.recovered_files as i64,
-            job.recovered_segments as i64,
-            warnings_json,
-            job.content_hash,
-            job.failure_url,
-            job.work_dir.to_string_lossy().to_string(),
-            job.final_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            job.queue_order,
-            job.created_at,
-            job.completed_at,
-            job.bytes_total as i64,
-            job.bytes_downloaded as i64,
-            job.post_date,
-            job.retry_count as i64,
-            job.pre_check_done as i32,
-            job.duplicate_of,
-            job.published as i32,
-            stage_log_json,
+impl<'a> EncodedJob<'a> {
+    fn new(job: &'a JobRecord) -> Self {
+        Self::with_xml(job, "")
+    }
+
+    fn with_xml(job: &'a JobRecord, nzb_xml: &'a str) -> Self {
+        Self {
+            job,
             nzb_xml,
+            source_json: serde_json::to_string(&job.source).unwrap_or_default(),
+            priority: job.priority.as_i32(),
+            pp_level: job.pp_level.as_i32(),
+            status: job.status.as_str(),
+            paused: i32::from(job.paused),
+            recovered_incomplete: i32::from(job.recovered_incomplete),
+            recovered_files: job.recovered_files as i64,
+            recovered_segments: job.recovered_segments as i64,
+            warnings_json: serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into()),
+            work_dir: job.work_dir.to_string_lossy().into_owned(),
+            final_dir: job
+                .final_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            bytes_total: job.bytes_total as i64,
+            bytes_downloaded: job.bytes_downloaded as i64,
+            retry_count: i64::from(job.retry_count),
+            pre_check_done: i32::from(job.pre_check_done),
+            published: i32::from(job.published),
+            stage_log_json: serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into()),
+        }
+    }
+
+    fn full_params(&self) -> [&dyn rusqlite::ToSql; 31] {
+        [
+            &self.job.nzo_id,
+            &self.job.name,
+            &self.source_json,
+            &self.job.category,
+            &self.priority,
+            &self.pp_level,
+            &self.job.script,
+            &self.job.password,
+            &self.status,
+            &self.paused,
+            &self.job.fail_message,
+            &self.recovered_incomplete,
+            &self.recovered_files,
+            &self.recovered_segments,
+            &self.warnings_json,
+            &self.job.content_hash,
+            &self.job.failure_url,
+            &self.work_dir,
+            &self.final_dir,
+            &self.job.queue_order,
+            &self.job.created_at,
+            &self.job.completed_at,
+            &self.bytes_total,
+            &self.bytes_downloaded,
+            &self.job.post_date,
+            &self.retry_count,
+            &self.pre_check_done,
+            &self.job.duplicate_of,
+            &self.published,
+            &self.stage_log_json,
+            &self.nzb_xml,
+        ]
+    }
+}
+
+pub(super) fn insert_job_row(conn: &Connection, job: &JobRecord, nzb_xml: &str) -> Result<()> {
+    let enc = EncodedJob::with_xml(job, nzb_xml);
+    let sql = format!(
+        "INSERT INTO jobs ({JOB_SELECT_COLS}, nzb_xml) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
+        )"
+    );
+    conn.execute(&sql, enc.full_params()).map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn replace_fetching_job_row(
+    conn: &Connection,
+    job: &JobRecord,
+    nzb_xml: &str,
+) -> Result<()> {
+    let enc = EncodedJob::with_xml(job, nzb_xml);
+    conn.execute(
+        "UPDATE jobs SET
+            name = ?2, source_json = ?3, category = ?4, priority = ?5, pp_level = ?6,
+            script = ?7, password = ?8, status = ?9, paused = ?10, fail_message = ?11,
+            recovered_incomplete = ?12, recovered_files = ?13, recovered_segments = ?14,
+            warnings_json = ?15, content_hash = ?16, failure_url = ?17, work_dir = ?18,
+            final_dir = ?19, queue_order = ?20, created_at = ?21, completed_at = ?22,
+            bytes_total = ?23, bytes_downloaded = ?24, post_date = ?25, retry_count = ?26,
+            pre_check_done = ?27, duplicate_of = ?28, published = ?29, stage_log_json = ?30,
+            nzb_xml = ?31
+         WHERE nzo_id = ?1 AND status = 'Fetching'",
+        enc.full_params(),
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
+    let enc = EncodedJob::new(job);
+    conn.execute(
+        "UPDATE jobs SET
+            name = ?2, category = ?3, priority = ?4, pp_level = ?5, script = ?6,
+            password = ?7, status = ?8, paused = ?9, fail_message = ?10,
+            warnings_json = ?11, final_dir = ?12, queue_order = ?13,
+            completed_at = ?14, bytes_total = ?15, bytes_downloaded = ?16,
+            retry_count = ?17, pre_check_done = ?18, published = ?19,
+            stage_log_json = ?20
+         WHERE nzo_id = ?1",
+        params![
+            enc.job.nzo_id,
+            enc.job.name,
+            enc.job.category,
+            enc.priority,
+            enc.pp_level,
+            enc.job.script,
+            enc.job.password,
+            enc.status,
+            enc.paused,
+            enc.job.fail_message,
+            enc.warnings_json,
+            enc.final_dir,
+            enc.job.queue_order,
+            enc.job.completed_at,
+            enc.bytes_total,
+            enc.bytes_downloaded,
+            enc.retry_count,
+            enc.pre_check_done,
+            enc.published,
+            enc.stage_log_json,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(super) fn update_job_progress_row(conn: &Connection, job: &JobRecord) -> Result<()> {
+    let enc = EncodedJob::new(job);
+    conn.execute(
+        "UPDATE jobs SET status = ?2, paused = ?3, fail_message = ?4, warnings_json = ?5,
+            final_dir = ?6, completed_at = ?7, bytes_total = ?8, bytes_downloaded = ?9,
+            pre_check_done = ?10, published = ?11, stage_log_json = ?12
+         WHERE nzo_id = ?1",
+        params![
+            enc.job.nzo_id,
+            enc.status,
+            enc.paused,
+            enc.job.fail_message,
+            enc.warnings_json,
+            enc.final_dir,
+            enc.job.completed_at,
+            enc.bytes_total,
+            enc.bytes_downloaded,
+            enc.pre_check_done,
+            enc.published,
+            enc.stage_log_json,
         ],
     )
     .map_err(db_err)?;
@@ -386,27 +560,30 @@ pub(super) const INSERT_JOB_SEGMENT_SQL: &str = r#"
     ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
 "#;
 
-const INSERT_JOB_SEGMENTS_16_SQL: &str = r#"
-    INSERT INTO job_segments (
-        nzo_id, file_index, seg_number, message_id, declared_bytes, state
-    ) VALUES
-        (?1, ?2, ?3, ?4, ?5, 'pending'),
-        (?1, ?2, ?6, ?7, ?8, 'pending'),
-        (?1, ?2, ?9, ?10, ?11, 'pending'),
-        (?1, ?2, ?12, ?13, ?14, 'pending'),
-        (?1, ?2, ?15, ?16, ?17, 'pending'),
-        (?1, ?2, ?18, ?19, ?20, 'pending'),
-        (?1, ?2, ?21, ?22, ?23, 'pending'),
-        (?1, ?2, ?24, ?25, ?26, 'pending'),
-        (?1, ?2, ?27, ?28, ?29, 'pending'),
-        (?1, ?2, ?30, ?31, ?32, 'pending'),
-        (?1, ?2, ?33, ?34, ?35, 'pending'),
-        (?1, ?2, ?36, ?37, ?38, 'pending'),
-        (?1, ?2, ?39, ?40, ?41, 'pending'),
-        (?1, ?2, ?42, ?43, ?44, 'pending'),
-        (?1, ?2, ?45, ?46, ?47, 'pending'),
-        (?1, ?2, ?48, ?49, ?50, 'pending')
-"#;
+const SEGMENT_INSERT_BATCH: usize = 16;
+
+fn insert_job_segments_batch_sql() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| {
+        use std::fmt::Write;
+        let mut s = String::from(
+            "INSERT INTO job_segments (nzo_id, file_index, seg_number, message_id, declared_bytes, state) VALUES ",
+        );
+        for i in 0..SEGMENT_INSERT_BATCH {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let base = 3 + i * 3;
+            let _ = write!(
+                s,
+                "(?1, ?2, ?{base}, ?{}, ?{}, 'pending')",
+                base + 1,
+                base + 2
+            );
+        }
+        s
+    })
+}
 
 pub(crate) fn normalized_filename_key(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
@@ -694,8 +871,8 @@ pub(super) fn insert_nzb_files_and_segments(
     nzb: &NzbDocument,
 ) -> Result<InsertedNzbStats> {
     let mut file_stmt = tx.prepare_cached(INSERT_JOB_FILE_SQL).map_err(db_err)?;
-    let mut seg16_stmt = tx
-        .prepare_cached(INSERT_JOB_SEGMENTS_16_SQL)
+    let mut seg_batch_stmt = tx
+        .prepare_cached(insert_job_segments_batch_sql())
         .map_err(db_err)?;
     let mut seg1_stmt = tx.prepare_cached(INSERT_JOB_SEGMENT_SQL).map_err(db_err)?;
     let kept_indices = select_non_redundant_nzb_file_indices(&nzb.files);
@@ -730,61 +907,23 @@ pub(super) fn insert_nzb_files_and_segments(
             ])
             .map_err(db_err)?;
 
-        let (chunks, remainder) = file.segments.as_chunks::<16>();
+        let (chunks, remainder) = file.segments.as_chunks::<SEGMENT_INSERT_BATCH>();
         for c in chunks {
-            seg16_stmt
-                .execute(params![
-                    nzo_id,
-                    fidx_i64,
-                    c[0].number as i64,
-                    c[0].message_id,
-                    c[0].bytes as i64,
-                    c[1].number as i64,
-                    c[1].message_id,
-                    c[1].bytes as i64,
-                    c[2].number as i64,
-                    c[2].message_id,
-                    c[2].bytes as i64,
-                    c[3].number as i64,
-                    c[3].message_id,
-                    c[3].bytes as i64,
-                    c[4].number as i64,
-                    c[4].message_id,
-                    c[4].bytes as i64,
-                    c[5].number as i64,
-                    c[5].message_id,
-                    c[5].bytes as i64,
-                    c[6].number as i64,
-                    c[6].message_id,
-                    c[6].bytes as i64,
-                    c[7].number as i64,
-                    c[7].message_id,
-                    c[7].bytes as i64,
-                    c[8].number as i64,
-                    c[8].message_id,
-                    c[8].bytes as i64,
-                    c[9].number as i64,
-                    c[9].message_id,
-                    c[9].bytes as i64,
-                    c[10].number as i64,
-                    c[10].message_id,
-                    c[10].bytes as i64,
-                    c[11].number as i64,
-                    c[11].message_id,
-                    c[11].bytes as i64,
-                    c[12].number as i64,
-                    c[12].message_id,
-                    c[12].bytes as i64,
-                    c[13].number as i64,
-                    c[13].message_id,
-                    c[13].bytes as i64,
-                    c[14].number as i64,
-                    c[14].message_id,
-                    c[14].bytes as i64,
-                    c[15].number as i64,
-                    c[15].message_id,
-                    c[15].bytes as i64,
-                ])
+            use rusqlite::types::{ToSqlOutput, ValueRef};
+            let iter = [
+                ToSqlOutput::Borrowed(ValueRef::Text(nzo_id.as_bytes())),
+                ToSqlOutput::Borrowed(ValueRef::Integer(fidx_i64)),
+            ]
+            .into_iter()
+            .chain(c.iter().flat_map(|seg| {
+                [
+                    ToSqlOutput::Borrowed(ValueRef::Integer(seg.number as i64)),
+                    ToSqlOutput::Borrowed(ValueRef::Text(seg.message_id.as_bytes())),
+                    ToSqlOutput::Borrowed(ValueRef::Integer(seg.bytes as i64)),
+                ]
+            }));
+            seg_batch_stmt
+                .execute(rusqlite::params_from_iter(iter))
                 .map_err(db_err)?;
         }
         for seg in remainder {

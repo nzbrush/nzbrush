@@ -1,5 +1,5 @@
 use super::sql::{
-    build_orphan_job_record, db_err, delete_clean_restart_rows, query_rows,
+    build_orphan_job_record, db_err, delete_clean_restart_rows, query_file_crc_flags, query_rows,
     resolve_safe_backup_dest, row_to_clean_restart_file, row_to_history, row_to_rss_item,
     row_to_script_log, row_to_server_stats, row_to_warning, row_to_watch_file_state,
     run_sqlite_backup, HISTORY_SELECT_COLS,
@@ -897,22 +897,7 @@ impl StateStore {
         &self,
         nzo_id: &str,
     ) -> Result<HashMap<usize, (bool, bool)>> {
-        let conn = self.conn.lock();
-        let rows = query_rows(
-            &conn,
-            "SELECT file_index, has_unverified_part_crc, declared_file_crc_conflicted
-             FROM clean_restart_files
-             WHERE nzo_id = ?1
-               AND (has_unverified_part_crc != 0 OR declared_file_crc_conflicted != 0)",
-            params![nzo_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as usize,
-                    (r.get::<_, i32>(1)? != 0, r.get::<_, i32>(2)? != 0),
-                ))
-            },
-        )?;
-        Ok(rows.into_iter().collect())
+        query_file_crc_flags(&self.conn.lock(), "clean_restart_files", nzo_id)
     }
 
     /// Atomically load and consume (delete) any persisted clean-shutdown state for `nzo_id`.

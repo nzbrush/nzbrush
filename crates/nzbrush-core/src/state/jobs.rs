@@ -9,9 +9,10 @@ use super::sql::{
     insert_job_row, insert_nzb_files_and_segments, is_archive_or_split_member_filename,
     is_same_source_compatible, is_sorted_subset, job_file_from_nzb, normalize_message_id,
     normalized_filename_key, nzb_file_message_id_set, pending_segment_infos,
-    persist_job_file_order, query_rows, refresh_file_metadata_in_tx, row_to_fetching_job,
-    row_to_job, row_to_job_file, row_to_segment, select_non_redundant_nzb_file_indices,
-    upsert_file_segments, ExistingSegmentInfo, JOB_SELECT_COLS,
+    persist_job_file_order, query_file_crc_flags, query_rows, refresh_file_metadata_in_tx,
+    replace_fetching_job_row, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
+    select_non_redundant_nzb_file_indices, update_job_progress_row, update_job_row,
+    upsert_file_segments, ExistingSegmentInfo, JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
 };
 use super::*;
 use std::collections::HashSet;
@@ -63,21 +64,13 @@ impl StateStore {
     /// List all `Fetching` placeholder jobs along with their persisted [`PendingFetch`], if any.
     pub fn list_fetching_jobs_with_urls(&self) -> Result<Vec<(JobRecord, Option<PendingFetch>)>> {
         let conn = self.conn.lock();
-        query_rows(
-            &conn,
-            "SELECT j.nzo_id, j.name, j.source_json, j.category, j.priority, j.pp_level, j.script, j.password,
-                    j.status, j.paused, j.fail_message, j.recovered_incomplete, j.recovered_files,
-                    j.recovered_segments, j.warnings_json, j.content_hash, j.failure_url, j.work_dir,
-                    j.final_dir, j.queue_order, j.created_at, j.completed_at, j.bytes_total,
-                    j.bytes_downloaded, j.post_date, j.retry_count, j.pre_check_done, j.duplicate_of,
-                    j.published, j.stage_log_json, pf.raw_url, pf.opts_json
-             FROM jobs j
+        let sql = format!(
+            "SELECT j.*, pf.raw_url, pf.opts_json
+             FROM (SELECT {JOB_SELECT_COLS} FROM jobs WHERE status = 'Fetching') j
              LEFT JOIN pending_fetches pf ON pf.nzo_id = j.nzo_id
-             WHERE j.status = 'Fetching'
-             ORDER BY j.queue_order ASC, j.created_at ASC",
-            [],
-            row_to_fetching_job,
-        )
+             ORDER BY j.queue_order ASC, j.created_at ASC"
+        );
+        query_rows(&conn, &sql, [], row_to_fetching_job)
     }
 
     /// Atomically replace an existing `Fetching` placeholder job with a parsed NZB under the same `nzo_id`.
@@ -103,61 +96,8 @@ impl StateStore {
             return Ok(false);
         }
 
-        let source_json = serde_json::to_string(&job.source).unwrap_or_default();
-        let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
-        let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
         let nzb_xml = nzb.to_xml();
-
-        tx.execute(
-            r#"
-            UPDATE jobs SET
-                name = ?2, source_json = ?3, category = ?4, priority = ?5, pp_level = ?6,
-                script = ?7, password = ?8, status = ?9, paused = ?10, fail_message = ?11,
-                recovered_incomplete = ?12, recovered_files = ?13, recovered_segments = ?14,
-                warnings_json = ?15, content_hash = ?16, failure_url = ?17, work_dir = ?18,
-                final_dir = ?19, queue_order = ?20, created_at = ?21, completed_at = ?22,
-                bytes_total = ?23, bytes_downloaded = ?24, post_date = ?25, retry_count = ?26,
-                pre_check_done = ?27, duplicate_of = ?28, published = ?29, stage_log_json = ?30,
-                nzb_xml = ?31
-            WHERE nzo_id = ?1 AND status = 'Fetching'
-            "#,
-            params![
-                job.nzo_id,
-                job.name,
-                source_json,
-                job.category,
-                job.priority.as_i32(),
-                job.pp_level.as_i32(),
-                job.script,
-                job.password,
-                job.status.as_str(),
-                job.paused as i32,
-                job.fail_message,
-                job.recovered_incomplete as i32,
-                job.recovered_files as i64,
-                job.recovered_segments as i64,
-                warnings_json,
-                job.content_hash,
-                job.failure_url,
-                job.work_dir.to_string_lossy().to_string(),
-                job.final_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                job.queue_order,
-                job.created_at,
-                job.completed_at,
-                job.bytes_total as i64,
-                job.bytes_downloaded as i64,
-                job.post_date,
-                job.retry_count as i64,
-                job.pre_check_done as i32,
-                job.duplicate_of,
-                job.published as i32,
-                stage_log_json,
-                nzb_xml,
-            ],
-        )
-        .map_err(db_err)?;
+        replace_fetching_job_row(&tx, job, &nzb_xml)?;
 
         tx.execute(
             "DELETE FROM pending_fetches WHERE nzo_id = ?1",
@@ -366,34 +306,7 @@ impl StateStore {
     /// Persist worker state without replaying the queue settings captured when the
     /// download started. Users can edit those settings while articles are in flight.
     pub fn update_job_progress(&self, job: &JobRecord) -> Result<()> {
-        let warnings = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
-        let stages = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
-        self.conn
-            .lock()
-            .execute(
-                "UPDATE jobs SET status = ?2, paused = ?3, fail_message = ?4, warnings_json = ?5,
-                final_dir = ?6, completed_at = ?7, bytes_total = ?8, bytes_downloaded = ?9,
-                pre_check_done = ?10, published = ?11, stage_log_json = ?12
-             WHERE nzo_id = ?1",
-                params![
-                    job.nzo_id,
-                    job.status.as_str(),
-                    job.paused,
-                    job.fail_message,
-                    warnings,
-                    job.final_dir
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    job.completed_at,
-                    job.bytes_total as i64,
-                    job.bytes_downloaded as i64,
-                    job.pre_check_done,
-                    job.published,
-                    stages,
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        update_job_progress_row(&self.conn.lock(), job)
     }
 
     /// Category changes inherit these four settings, never progress or ordering.
@@ -513,47 +426,7 @@ impl StateStore {
     }
 
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
-        let conn = self.conn.lock();
-        let warnings_json = serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into());
-        let stage_log_json = serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into());
-        conn.execute(
-            r#"
-            UPDATE jobs SET
-                name = ?2, category = ?3, priority = ?4, pp_level = ?5, script = ?6,
-                password = ?7, status = ?8, paused = ?9, fail_message = ?10,
-                warnings_json = ?11, final_dir = ?12, queue_order = ?13,
-                completed_at = ?14, bytes_total = ?15, bytes_downloaded = ?16,
-                retry_count = ?17, pre_check_done = ?18, published = ?19,
-                stage_log_json = ?20
-            WHERE nzo_id = ?1
-            "#,
-            params![
-                job.nzo_id,
-                job.name,
-                job.category,
-                job.priority.as_i32(),
-                job.pp_level.as_i32(),
-                job.script,
-                job.password,
-                job.status.as_str(),
-                job.paused as i32,
-                job.fail_message,
-                warnings_json,
-                job.final_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                job.queue_order,
-                job.completed_at,
-                job.bytes_total as i64,
-                job.bytes_downloaded as i64,
-                job.retry_count as i64,
-                job.pre_check_done as i32,
-                job.published as i32,
-                stage_log_json,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        update_job_row(&self.conn.lock(), job)
     }
 
     pub fn delete_job(&self, nzo_id: &str) -> Result<bool> {
@@ -606,15 +479,11 @@ impl StateStore {
 
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
         let conn = self.conn.lock();
-        query_rows(
-            &conn,
-            "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
-                    actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
-                    completed, deleted
-             FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
-            params![nzo_id],
-            row_to_job_file,
-        )
+        let sql = format!(
+            "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
+             WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC"
+        );
+        query_rows(&conn, &sql, params![nzo_id], row_to_job_file)
     }
 
     pub fn update_job_file_meta(
@@ -646,22 +515,7 @@ impl StateStore {
     /// Load persisted `(has_unverified_part_crc, declared_file_crc_conflicted)` flags
     /// for all files of `nzo_id` where either flag is set.
     pub fn get_job_file_crc_flags(&self, nzo_id: &str) -> Result<HashMap<usize, (bool, bool)>> {
-        let conn = self.conn.lock();
-        let rows = query_rows(
-            &conn,
-            "SELECT file_index, has_unverified_part_crc, declared_file_crc_conflicted
-             FROM job_files
-             WHERE nzo_id = ?1
-               AND (has_unverified_part_crc != 0 OR declared_file_crc_conflicted != 0)",
-            params![nzo_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as usize,
-                    (r.get::<_, i32>(1)? != 0, r.get::<_, i32>(2)? != 0),
-                ))
-            },
-        )?;
-        Ok(rows.into_iter().collect())
+        query_file_crc_flags(&self.conn.lock(), "job_files", nzo_id)
     }
 
     /// Monotonically set `has_unverified_part_crc` / `declared_file_crc_conflicted` on `job_files`.
@@ -1127,15 +981,12 @@ impl StateStore {
         clear_postproc_checkpoint: bool,
         disk_ctx: &DiskRetryContext,
     ) -> Result<(usize, Vec<String>)> {
-        let existing_files: Vec<JobFileRecord> = query_rows(
-            tx,
-            "SELECT nzo_id, file_index, filename, subject, poster, post_date, declared_bytes,
-                    actual_total_size, declared_crc32, groups_json, is_par2, is_par2_recovery,
-                    completed, deleted
-             FROM job_files WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC",
-            params![nzo_id],
-            row_to_job_file,
-        )?;
+        let files_sql = format!(
+            "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
+             WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC"
+        );
+        let existing_files: Vec<JobFileRecord> =
+            query_rows(tx, &files_sql, params![nzo_id], row_to_job_file)?;
         let pre_meta = load_pre_retry_job_meta(tx, nzo_id)?;
         let mut existing_files_by_fidx: HashMap<usize, JobFileRecord> = existing_files
             .iter()
@@ -1593,29 +1444,11 @@ impl StateStore {
             .map_err(db_err)?;
         }
 
-        // Reconcile historical PAR2 recovery volume flags while preserving verified segments
-        Self::reconcile_par2_recovery_flags_on_conn(tx, Some(nzo_id))?;
-
-        // Also reset any non-verified segments in existing files back to pending so retry fetches only missing
-        let reset_segments = tx
-            .execute(
-                "UPDATE job_segments SET state = 'pending', attempts = 0
-                 WHERE nzo_id = ?1 AND state != 'verified'",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-
-        if clear_postproc_checkpoint
-            || added_segments > 0
-            || reset_segments > 0
-            || !replaced_filenames.is_empty()
-        {
-            tx.execute(
-                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-        }
+        Self::reconcile_and_reset_retry_segments_in_tx(
+            tx,
+            nzo_id,
+            clear_postproc_checkpoint || added_segments > 0 || !replaced_filenames.is_empty(),
+        )?;
 
         let total: i64 = tx
             .query_row(
@@ -1655,19 +1488,68 @@ impl StateStore {
 
         tx.execute(
             "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(?3, ?2),
-                             post_date = COALESCE(?4, post_date),
-                             status = 'Queued', paused = 0, fail_message = '',
-                             completed_at = NULL, published = 0, retry_count = retry_count + 1
+                             post_date = COALESCE(?4, post_date)
              WHERE nzo_id = ?1 AND published = 0",
             params![nzo_id, total, downloaded, refreshed_post_date],
         )
         .map_err(db_err)?;
 
+        Self::finalize_retry_queue_reset_in_tx(tx, nzo_id, None, "Queued")?;
+
+        Ok((added_segments, replaced_filenames))
+    }
+
+    /// Reconcile PAR2 recovery flags, reset non-verified segments back to `pending`, and
+    /// drop stale post-processing checkpoints when segments changed or `force_clear_checkpoint` is set.
+    fn reconcile_and_reset_retry_segments_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        nzo_id: &str,
+        force_clear_checkpoint: bool,
+    ) -> Result<usize> {
+        Self::reconcile_par2_recovery_flags_on_conn(tx, Some(nzo_id))?;
+        let reset_count = tx
+            .execute(
+                "UPDATE job_segments SET state = 'pending', attempts = 0
+                 WHERE nzo_id = ?1 AND state != 'verified'",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        if force_clear_checkpoint || reset_count > 0 {
+            tx.execute(
+                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(reset_count)
+    }
+
+    /// Apply optional retry password override, transition an unpublished job to `target_status`
+    /// while bumping `retry_count`, clear enqueue-only `Paused` priority, and remove stale history.
+    fn finalize_retry_queue_reset_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        nzo_id: &str,
+        new_password: Option<&str>,
+        target_status: &str,
+    ) -> Result<()> {
+        if let Some(pw) = new_password {
+            tx.execute(
+                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
+                params![nzo_id, pw],
+            )
+            .map_err(db_err)?;
+        }
+        tx.execute(
+            "UPDATE jobs SET status = ?2, paused = 0, fail_message = '',
+                             completed_at = NULL, published = 0, retry_count = retry_count + 1
+             WHERE nzo_id = ?1 AND published = 0",
+            params![nzo_id, target_status],
+        )
+        .map_err(db_err)?;
         Self::clear_paused_priority(tx, nzo_id)?;
         tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
-
-        Ok((added_segments, replaced_filenames))
+        Ok(())
     }
 
     /// Paused is an enqueue-only priority. A resumed job must be schedulable
@@ -1759,43 +1641,8 @@ impl StateStore {
             return Err(NzbError::Database(reason));
         }
 
-        Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
-
-        let reset_count = tx
-            .execute(
-                "UPDATE job_segments SET state = 'pending', attempts = 0
-                 WHERE nzo_id = ?1 AND state != 'verified'",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-
-        if reset_count > 0 {
-            tx.execute(
-                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-        }
-
-        if let Some(pw) = new_password {
-            tx.execute(
-                "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
-                params![nzo_id, pw],
-            )
-            .map_err(db_err)?;
-        }
-
-        tx.execute(
-            "UPDATE jobs SET status = 'Queued', paused = 0, fail_message = '',
-                             completed_at = NULL, published = 0, retry_count = retry_count + 1
-             WHERE nzo_id = ?1 AND published = 0",
-            params![nzo_id],
-        )
-        .map_err(db_err)?;
-
-        Self::clear_paused_priority(&tx, nzo_id)?;
-        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
-            .map_err(db_err)?;
+        let reset_count = Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, false)?;
+        Self::finalize_retry_queue_reset_in_tx(&tx, nzo_id, new_password.as_deref(), "Queued")?;
 
         tx.commit().map_err(db_err)?;
         Ok(reset_count)
@@ -1820,53 +1667,18 @@ impl StateStore {
                 Err(reason) => return Ok(Err(reason)),
             };
 
-        if resume_in_postproc && current_status == "Paused" {
-            if let Some(pw) = new_password {
-                tx.execute(
-                    "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
-                    params![nzo_id, pw],
-                )
-                .map_err(db_err)?;
-            }
-            tx.execute(
-                "UPDATE jobs SET status = 'Verifying', paused = 0, fail_message = '',
-                                 completed_at = NULL, retry_count = retry_count + 1
-                 WHERE nzo_id = ?1 AND status = 'Paused' AND published = 0",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
+        let target_status = if resume_in_postproc && current_status == "Paused" {
+            "Verifying"
         } else {
-            tx.execute(
-                "DELETE FROM postproc_checkpoints WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-            Self::reconcile_par2_recovery_flags_on_conn(&tx, Some(nzo_id))?;
-            tx.execute(
-                "UPDATE job_segments SET state = 'pending', attempts = 0
-                 WHERE nzo_id = ?1 AND state != 'verified'",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-            if let Some(pw) = new_password {
-                tx.execute(
-                    "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
-                    params![nzo_id, pw],
-                )
-                .map_err(db_err)?;
-            }
-            tx.execute(
-                "UPDATE jobs SET status = 'Queued', paused = 0, fail_message = '',
-                                 completed_at = NULL, published = 0, retry_count = retry_count + 1
-                 WHERE nzo_id = ?1 AND status IN ('Queued', 'Paused') AND published = 0",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-        }
-
-        Self::clear_paused_priority(&tx, nzo_id)?;
-        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
-            .map_err(db_err)?;
+            Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, true)?;
+            "Queued"
+        };
+        Self::finalize_retry_queue_reset_in_tx(
+            &tx,
+            nzo_id,
+            new_password.as_deref(),
+            target_status,
+        )?;
 
         tx.commit().map_err(db_err)?;
         Ok(Ok(()))

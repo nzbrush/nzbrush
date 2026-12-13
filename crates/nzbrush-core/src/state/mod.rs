@@ -8,7 +8,7 @@ mod sql;
 pub use perf::JobPerfTelemetry;
 pub use segments::FileSegmentSummary;
 
-use sql::{collect_par2_flag_updates, db_err};
+use sql::{collect_par2_flag_updates, db_err, ensure_columns};
 pub use sql::{
     deduplicate_job_filename, nzb_deduplicated_declared_bytes, strip_dedup_filename_suffix,
 };
@@ -700,135 +700,36 @@ impl StateStore {
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
-        // Idempotent schema upgrade for pre-existing databases lacking ctime columns.
-        let mut existing_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(clean_restart_files)")
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                existing_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
-            }
-        }
-        if !existing_cols.contains("ctime_sec") {
-            conn.execute(
-                "ALTER TABLE clean_restart_files ADD COLUMN ctime_sec INTEGER",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-        if !existing_cols.contains("ctime_nsec") {
-            conn.execute(
-                "ALTER TABLE clean_restart_files ADD COLUMN ctime_nsec INTEGER",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-        if !existing_cols.contains("has_unverified_part_crc") {
-            conn.execute(
-                "ALTER TABLE clean_restart_files ADD COLUMN has_unverified_part_crc INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-        if !existing_cols.contains("declared_file_crc_conflicted") {
-            conn.execute(
-                "ALTER TABLE clean_restart_files ADD COLUMN declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-
-        // Idempotent schema upgrade for pre-existing databases lacking job_files CRC flags.
-        let mut job_file_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(job_files)")
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                job_file_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
-            }
-        }
-        if !job_file_cols.contains("has_unverified_part_crc") {
-            conn.execute(
-                "ALTER TABLE job_files ADD COLUMN has_unverified_part_crc INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-        if !job_file_cols.contains("declared_file_crc_conflicted") {
-            conn.execute(
-                "ALTER TABLE job_files ADD COLUMN declared_file_crc_conflicted INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-
-        // Idempotent schema upgrade for pre-existing databases lacking jobs.indexer_password.
-        let mut job_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(jobs)")
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                job_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
-            }
-        }
-        if !job_cols.contains("indexer_password") {
-            conn.execute("ALTER TABLE jobs ADD COLUMN indexer_password TEXT", [])
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-
-        // Idempotent schema upgrade for pre-existing databases lacking server_stats.quota_baseline_bytes.
-        let mut server_stat_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(server_stats)")
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                server_stat_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
-            }
-        }
-        if !server_stat_cols.contains("quota_baseline_bytes") {
-            conn.execute(
-                "ALTER TABLE server_stats ADD COLUMN quota_baseline_bytes INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
-
-        // Idempotent schema upgrade for pre-existing databases lacking history.perf_json.
-        let mut history_cols = std::collections::HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(history)")
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| NzbError::Database(e.to_string()))?;
-            for row in rows {
-                history_cols.insert(row.map_err(|e| NzbError::Database(e.to_string()))?);
-            }
-        }
-        if !history_cols.contains("perf_json") {
-            conn.execute(
-                "ALTER TABLE history ADD COLUMN perf_json TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .map_err(|e| NzbError::Database(e.to_string()))?;
-        }
+        // Idempotent schema upgrades for pre-existing databases.
+        ensure_columns(
+            &conn,
+            "clean_restart_files",
+            &[
+                ("ctime_sec", "INTEGER"),
+                ("ctime_nsec", "INTEGER"),
+                ("has_unverified_part_crc", "INTEGER NOT NULL DEFAULT 0"),
+                ("declared_file_crc_conflicted", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )?;
+        ensure_columns(
+            &conn,
+            "job_files",
+            &[
+                ("has_unverified_part_crc", "INTEGER NOT NULL DEFAULT 0"),
+                ("declared_file_crc_conflicted", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )?;
+        ensure_columns(&conn, "jobs", &[("indexer_password", "TEXT")])?;
+        ensure_columns(
+            &conn,
+            "server_stats",
+            &[("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0")],
+        )?;
+        ensure_columns(
+            &conn,
+            "history",
+            &[("perf_json", "TEXT NOT NULL DEFAULT ''")],
+        )?;
         Ok(())
     }
 }

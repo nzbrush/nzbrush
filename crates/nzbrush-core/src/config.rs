@@ -170,11 +170,11 @@ impl Default for ServerConfig {
             name: "default".to_string(),
             display_name: "Default".to_string(),
             host: "127.0.0.1".to_string(),
-            port: 119,
+            port: default_nntp_port(),
             username: String::new(),
             password: String::new(),
-            connections: 4,
-            timeout_secs: 60,
+            connections: default_connections(),
+            timeout_secs: default_timeout_secs(),
             ssl: false,
             ssl_verify: TlsVerifyLevel::Medium,
             ssl_ciphers: String::new(),
@@ -988,20 +988,16 @@ pub enum QuotaPeriod {
 
 /// Proxy settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProxyConfig {
     /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
-    #[serde(default)]
     pub socks5_url: Option<String>,
     /// HTTP/HTTPS forward proxy URL (NZBrush extension).
-    #[serde(default)]
     pub http_proxy: Option<String>,
-    #[serde(default)]
     pub https_proxy: Option<String>,
     /// Comma-separated host patterns bypassing proxy.
-    #[serde(default)]
     pub no_proxy: Vec<String>,
     /// Whether NNTP connections use HTTP CONNECT when http_proxy is configured.
-    #[serde(default)]
     pub nntp_over_http_connect: bool,
 }
 
@@ -1063,27 +1059,21 @@ impl StorageIoProfile {
 
 /// Persistent logging and log-rotation settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingConfig {
     /// SABnzbd-compatible verbosity level: `0` = WARN/ERROR, `1` = INFO, `2` = DEBUG, `3` = TRACE.
-    #[serde(default = "default_log_level")]
     pub log_level: u8,
     /// Write rotated logs to `<log_dir>/nzbrush.log` (enabled by default).
-    #[serde(default = "default_true")]
     pub log_to_file: bool,
     /// Optional custom log directory (defaults to `<admin_dir>/logs`).
-    #[serde(default)]
     pub log_dir: Option<PathBuf>,
     /// Maximum size in bytes of the active `nzbrush.log` before rotation (default 5 MiB).
-    #[serde(default = "default_max_log_size")]
     pub max_log_size: u64,
     /// Maximum number of rotated backup files `nzbrush.log.1..N` to retain (default 5).
-    #[serde(default = "default_log_backups")]
     pub log_backups: usize,
     /// Output format for stderr and file logs (`"text"` or `"json"`).
-    #[serde(default)]
     pub log_format: LogFormat,
     /// Emit per-request HTTP API audit logs at `DEBUG` level.
-    #[serde(default)]
     pub api_logging: bool,
 }
 
@@ -1125,162 +1115,102 @@ impl Default for LoggingConfig {
 
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     // Directories
     pub download_dir: PathBuf,
     pub complete_dir: PathBuf,
     pub admin_dir: PathBuf,
-    #[serde(default)]
     pub nzb_backup_dir: Option<PathBuf>,
-    #[serde(default)]
     pub watch_dir: Option<PathBuf>,
-    #[serde(default)]
     pub script_dir: Option<PathBuf>,
-    #[serde(default)]
     pub password_file: Option<PathBuf>,
     /// Explicit root boundary directories for cleanup/write security checks.
-    #[serde(default)]
     pub allowed_root_dirs: Vec<PathBuf>,
 
     // HTTP / API / Reverse proxy
-    #[serde(default = "default_host")]
     pub host: String,
-    #[serde(default = "default_port")]
     pub port: u16,
-    #[serde(default)]
     pub url_base: String,
-    #[serde(default = "default_api_key")]
     pub api_key: String,
-    #[serde(default = "default_nzb_key")]
     pub nzb_key: String,
     /// Optional web login username for cookie-backed UI sessions (empty = API key auth only).
-    #[serde(default)]
     pub web_username: String,
     /// Optional web login password (masked in API reads; empty disables web login).
-    #[serde(default)]
     pub web_password: String,
     /// Global toggle enabling built-in indexer search.
-    #[serde(default = "default_true")]
     pub search_enabled: bool,
     /// Preferred UI language code (e.g. "en", "zh").
-    #[serde(default = "default_language")]
     pub language: String,
     /// Preferred UI color scheme ("auto", "dark", "light").
-    #[serde(default = "default_color_scheme")]
     pub ui_color_scheme: String,
     /// Default UI auto-refresh interval in seconds (0 = off).
-    #[serde(default = "default_ui_refresh_secs")]
     pub ui_refresh_secs: u64,
     /// History retention policy ("all", "keep:<N>", "days:<N>", "archive").
-    #[serde(default = "default_history_retention")]
     pub history_retention: String,
-    #[serde(default)]
     pub config_lock: bool,
-    #[serde(default)]
     pub inet_exposure: InetExposure,
     /// Trusted reverse-proxy IPs/CIDRs for X-Forwarded-For.
-    #[serde(default)]
     pub xff_trusted_hosts: Vec<String>,
 
     // Proxy
-    #[serde(default)]
     pub proxy: ProxyConfig,
 
     // Logging
-    #[serde(default)]
     pub logging: LoggingConfig,
 
     // NNTP servers
-    #[serde(default)]
     pub servers: Vec<ServerConfig>,
 
     // Download & performance settings
-    #[serde(default)]
     pub allow_incomplete_nzb: bool,
-    #[serde(default)]
     pub new_nzb_on_failure: bool,
-    #[serde(default = "default_pipeline_depth")]
     pub articles_per_request: usize,
-    #[serde(default = "default_article_cache")]
     pub article_cache_limit_bytes: usize,
-    #[serde(default = "default_max_inflight")]
     pub max_inflight_articles: usize,
-    #[serde(default = "default_max_open_handles")]
     pub max_open_file_handles: usize,
-    #[serde(default = "default_true")]
     pub direct_write: bool,
-    #[serde(default)]
     pub storage_io_profile: StorageIoProfile,
-    #[serde(default)]
     pub propagation_delay_mins: u64,
-    #[serde(default)]
     pub pre_check: bool,
-    #[serde(default = "default_true")]
     pub fail_hopeless_jobs: bool,
-    #[serde(default = "default_art_tries")]
     pub max_art_tries: u32,
-    #[serde(default)]
     pub top_only: bool,
-    #[serde(default)]
     pub bandwidth_limit_bps: u64,
     /// Configured maximum line speed in bytes/sec (100% reference for percentage `speedlimit`).
-    #[serde(default)]
     pub bandwidth_max_bps: u64,
     /// Active percentage speed limit (1..=100) when set via percentage `speedlimit`.
-    #[serde(default)]
     pub speedlimit_percent: Option<u8>,
     /// Environment variable prefixes exported to pre-queue, post-processing, and notification scripts.
-    #[serde(default = "default_script_env_prefixes")]
     pub script_env_prefixes: Vec<String>,
-    #[serde(default)]
     pub quota_size_bytes: u64,
-    #[serde(default)]
     pub quota_period: QuotaPeriod,
-    #[serde(default)]
     pub quota_resume: bool,
-    #[serde(default = "default_true")]
     pub disconnect_on_empty_queue: bool,
-    #[serde(default = "default_watch_interval")]
     pub watch_dir_scan_secs: u64,
-    #[serde(default = "default_rss_interval")]
     pub rss_rate_mins: u64,
     /// Optional sub-minute RSS poll interval override in seconds (takes precedence over rss_rate_mins if set).
-    #[serde(default)]
     pub rss_rate_secs: Option<u64>,
-    #[serde(default = "default_schedule_poll_ms")]
     pub schedule_poll_ms: u64,
-    #[serde(default)]
     pub min_free_space_bytes: u64,
 
     // Post-processing settings
-    #[serde(default)]
     pub default_pp: PostProcessLevel,
-    #[serde(default = "default_true")]
     pub par2_streaming_verify: bool,
     /// When true, require full MD5 + CRC32 verification on every PAR2 slice instead of
     /// CRC32-first quick verification for intact expected-size files.
-    #[serde(default)]
     pub par2_full_md5_verify: bool,
-    #[serde(default = "default_true")]
     pub par2_inplace: bool,
-    #[serde(default = "default_par2_threads")]
     pub par2_threads: usize,
-    #[serde(default = "default_par2_mem")]
     pub par2_memory_mb: usize,
     /// File extensions (case-insensitive, with or without leading `.`) ignored during PAR2
     /// quick-check verification when every non-ignored file in the PAR2 set is intact
     /// (SABnzbd `quick_check_ext_ignore` parity; defaults to `["nfo", "sfv", "srr"]`).
-    #[serde(default = "default_quick_check_ext_ignore")]
     pub quick_check_ext_ignore: Vec<String>,
-    #[serde(default)]
     pub only_process_verified: bool,
-    #[serde(default = "default_true")]
     pub sfv_check: bool,
-    #[serde(default = "default_true")]
     pub direct_unpack: bool,
-    #[serde(default)]
     pub flat_unpack: bool,
-    #[serde(default = "default_true")]
     pub recursive_unpack: bool,
     /// When true, retain intact and partially-extracted files from corrupt or incomplete archives
     /// during post-processing (marking only damaged/truncated files with `.broken` and recording
@@ -1289,92 +1219,64 @@ pub struct Config {
     /// Note: applies to post-processing PAR2/archive corruption (including unrepairable PAR2 with
     /// damaged archives and truncated/corrupt ZIP/RAR/7z/TAR). It does not override download-phase
     /// failures caused by missing Usenet articles when no PAR2 recovery set is present.
-    #[serde(default)]
     pub keep_broken_archives: bool,
-    #[serde(default)]
     pub pause_on_pwrar: EncryptedArchivePolicy,
-    #[serde(default = "default_true")]
     pub deobfuscate_final_filenames: bool,
-    #[serde(default)]
     pub replace_spaces: bool,
-    #[serde(default)]
     pub replace_dots: bool,
-    #[serde(default = "default_true")]
     pub replace_illegal: bool,
-    #[serde(default)]
     pub cleanup_list: Vec<String>,
-    #[serde(default)]
     pub unwanted_extensions: Vec<String>,
-    #[serde(default)]
     pub unwanted_extensions_mode: UnwantedExtAction,
-    #[serde(default)]
     pub ignore_samples: u8,
-    #[serde(default)]
     pub script_can_fail: bool,
-    #[serde(default)]
     pub pre_script: Option<String>,
-    #[serde(default)]
     pub end_queue_script: Option<String>,
-    #[serde(default = "default_script_timeout")]
     pub script_timeout_secs: u64,
-    #[serde(default)]
     pub unrar_bin: Option<PathBuf>,
-    #[serde(default)]
     pub sevenz_bin: Option<PathBuf>,
-    #[serde(default)]
     pub par2_bin: Option<PathBuf>,
 
     // Categories, Sorting, Dedup, RSS, Indexers, Notifications, Schedules
-    #[serde(default)]
     pub categories: Vec<CategoryConfig>,
-    #[serde(default)]
     pub sorting: Vec<SortingRule>,
-    #[serde(default)]
     pub no_dupes: DupAction,
-    #[serde(default)]
     pub no_series_dupes: DupAction,
-    #[serde(default)]
     pub no_smart_dupes: DupAction,
-    #[serde(default)]
     pub rss_feeds: Vec<RssFeedConfig>,
-    #[serde(default)]
     pub indexers: Vec<IndexerConfig>,
-    #[serde(default)]
     pub notifications: Vec<NotificationChannel>,
     /// Extra parameters passed to notification scripts via `<PREFIX>NOTIFICATION_PARAMETERS`.
-    #[serde(default)]
     pub nscript_parameters: String,
-    #[serde(default)]
     pub schedules: Vec<ScheduleItem>,
 }
 
 /// Default filename for the active rotating log file.
 pub const LOG_FILE_NAME: &str = "nzbrush.log";
 
-impl Config {
-    pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
-        let base = base.as_ref();
+impl Default for Config {
+    fn default() -> Self {
         Self {
-            download_dir: base.join("incomplete"),
-            complete_dir: base.join("complete"),
-            admin_dir: base.join("admin"),
-            nzb_backup_dir: Some(base.join("nzb_backup")),
-            watch_dir: Some(base.join("watch")),
-            script_dir: Some(base.join("scripts")),
+            download_dir: PathBuf::new(),
+            complete_dir: PathBuf::new(),
+            admin_dir: PathBuf::new(),
+            nzb_backup_dir: None,
+            watch_dir: None,
+            script_dir: None,
             password_file: None,
-            allowed_root_dirs: vec![base.to_path_buf()],
-            host: default_host(),
-            port: default_port(),
+            allowed_root_dirs: Vec::new(),
+            host: "127.0.0.1".to_string(),
+            port: 8080,
             url_base: String::new(),
-            api_key: default_api_key(),
-            nzb_key: default_nzb_key(),
+            api_key: "nzbrush-api-key".to_string(),
+            nzb_key: "nzbrush-nzb-key".to_string(),
             web_username: String::new(),
             web_password: String::new(),
             search_enabled: true,
-            language: default_language(),
-            ui_color_scheme: default_color_scheme(),
-            ui_refresh_secs: default_ui_refresh_secs(),
-            history_retention: default_history_retention(),
+            language: "en".to_string(),
+            ui_color_scheme: "auto".to_string(),
+            ui_refresh_secs: 2,
+            history_retention: "all".to_string(),
             config_lock: false,
             inet_exposure: InetExposure::FullWeb,
             xff_trusted_hosts: Vec::new(),
@@ -1383,37 +1285,37 @@ impl Config {
             servers: Vec::new(),
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
-            articles_per_request: default_pipeline_depth(),
-            article_cache_limit_bytes: default_article_cache(),
-            max_inflight_articles: default_max_inflight(),
-            max_open_file_handles: default_max_open_handles(),
+            articles_per_request: 2,
+            article_cache_limit_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_inflight_articles: 256,
+            max_open_file_handles: 64,
             direct_write: true,
             storage_io_profile: StorageIoProfile::Auto,
             propagation_delay_mins: 0,
             pre_check: false,
             fail_hopeless_jobs: true,
-            max_art_tries: default_art_tries(),
+            max_art_tries: 3,
             top_only: false,
             bandwidth_limit_bps: 0,
             bandwidth_max_bps: 0,
             speedlimit_percent: None,
-            script_env_prefixes: default_script_env_prefixes(),
+            script_env_prefixes: vec!["NZBRUSH_".to_string()],
             quota_size_bytes: 0,
             quota_period: QuotaPeriod::None,
             quota_resume: false,
             disconnect_on_empty_queue: true,
-            watch_dir_scan_secs: default_watch_interval(),
-            rss_rate_mins: default_rss_interval(),
+            watch_dir_scan_secs: 5,
+            rss_rate_mins: 60,
             rss_rate_secs: None,
-            schedule_poll_ms: default_schedule_poll_ms(),
+            schedule_poll_ms: 1000,
             min_free_space_bytes: 0,
             default_pp: PostProcessLevel::Delete,
             par2_streaming_verify: true,
             par2_full_md5_verify: false,
             par2_inplace: true,
-            par2_threads: default_par2_threads(),
-            par2_memory_mb: default_par2_mem(),
-            quick_check_ext_ignore: default_quick_check_ext_ignore(),
+            par2_threads: 0,
+            par2_memory_mb: 256,
+            quick_check_ext_ignore: vec!["nfo".into(), "sfv".into(), "srr".into()],
             only_process_verified: false,
             sfv_check: true,
             direct_unpack: true,
@@ -1432,11 +1334,11 @@ impl Config {
             script_can_fail: false,
             pre_script: None,
             end_queue_script: None,
-            script_timeout_secs: default_script_timeout(),
+            script_timeout_secs: 300,
             unrar_bin: None,
             sevenz_bin: None,
             par2_bin: None,
-            categories: vec![CategoryConfig::default()],
+            categories: Vec::new(),
             sorting: Vec::new(),
             no_dupes: DupAction::Off,
             no_series_dupes: DupAction::Off,
@@ -1448,10 +1350,40 @@ impl Config {
             schedules: Vec::new(),
         }
     }
+}
+
+impl Config {
+    pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
+        let base = base.as_ref();
+        Self {
+            download_dir: base.join("incomplete"),
+            complete_dir: base.join("complete"),
+            admin_dir: base.join("admin"),
+            nzb_backup_dir: Some(base.join("nzb_backup")),
+            watch_dir: Some(base.join("watch")),
+            script_dir: Some(base.join("scripts")),
+            allowed_root_dirs: vec![base.to_path_buf()],
+            categories: vec![CategoryConfig::default()],
+            ..Self::default()
+        }
+    }
 
     pub fn load_toml(path: &Path) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        toml::from_str(&content).map_err(|e| crate::error::NzbError::Config(e.to_string()))
+        let cfg: Self =
+            toml::from_str(&content).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
+        for (name, dir) in [
+            ("download_dir", &cfg.download_dir),
+            ("complete_dir", &cfg.complete_dir),
+            ("admin_dir", &cfg.admin_dir),
+        ] {
+            if dir.as_os_str().is_empty() {
+                return Err(crate::error::NzbError::Config(format!(
+                    "missing field `{name}`"
+                )));
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn save_toml(&self, path: &Path) -> crate::error::Result<()> {
@@ -1564,78 +1496,6 @@ fn default_timeout_secs() -> u64 {
 }
 fn default_true() -> bool {
     true
-}
-fn default_host() -> String {
-    "127.0.0.1".to_string()
-}
-fn default_port() -> u16 {
-    8080
-}
-fn default_api_key() -> String {
-    "nzbrush-api-key".to_string()
-}
-fn default_nzb_key() -> String {
-    "nzbrush-nzb-key".to_string()
-}
-fn default_pipeline_depth() -> usize {
-    2
-}
-fn default_article_cache() -> usize {
-    64 * 1024 * 1024 // 64 MiB
-}
-fn default_max_inflight() -> usize {
-    256
-}
-fn default_max_open_handles() -> usize {
-    64
-}
-fn default_art_tries() -> u32 {
-    3
-}
-fn default_script_env_prefixes() -> Vec<String> {
-    vec!["NZBRUSH_".to_string()]
-}
-fn default_watch_interval() -> u64 {
-    5
-}
-fn default_rss_interval() -> u64 {
-    60
-}
-fn default_schedule_poll_ms() -> u64 {
-    1000
-}
-fn default_par2_threads() -> usize {
-    0
-}
-fn default_par2_mem() -> usize {
-    256
-}
-fn default_quick_check_ext_ignore() -> Vec<String> {
-    vec!["nfo".into(), "sfv".into(), "srr".into()]
-}
-fn default_script_timeout() -> u64 {
-    300
-}
-fn default_language() -> String {
-    "en".to_string()
-}
-fn default_color_scheme() -> String {
-    "auto".to_string()
-}
-fn default_ui_refresh_secs() -> u64 {
-    2
-}
-fn default_history_retention() -> String {
-    "all".to_string()
-}
-fn default_log_level() -> u8 {
-    LoggingConfig::DEFAULT_LOG_LEVEL
-}
-fn default_max_log_size() -> u64 {
-    LoggingConfig::DEFAULT_MAX_LOG_SIZE
-}
-fn default_log_backups() -> usize {
-    LoggingConfig::DEFAULT_LOG_BACKUPS
 }
 
 #[cfg(test)]
