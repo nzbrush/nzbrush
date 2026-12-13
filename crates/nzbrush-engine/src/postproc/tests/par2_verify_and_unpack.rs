@@ -51,13 +51,7 @@ fn sevenz_multivolume_entrypoints_cover_complete_and_missing_first_sets() {
     use nzbrush_core::archive::create_7z_volumes;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut s = 0x1234_5678u64;
-    let payload: Vec<u8> = (0..10_240)
-        .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (s >> 33) as u8
-        })
-        .collect();
+    let payload = deterministic_payload(10_240, 0x1234_5678);
     let vols = create_7z_volumes(
         &[("item.bin", &payload)],
         dir.path(),
@@ -107,34 +101,16 @@ async fn par2_verify_does_not_delete_independent_file_with_identical_bytes() {
     // `named.nfo`) alongside an independent user file (`preview.nfo`) whose bytes happen to match
     // `named.nfo`. Post-PAR2 processing must NEVER heuristically delete `preview.nfo` or rename
     // its `job_files` row to `named.nfo`.
-    let (cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         tmp.path(),
         "identical_nfo_job",
         &[par2_name, "obf_named.bin", "preview.nfo"],
     );
-    std::fs::copy(&par2_paths[0], job.work_dir.join(par2_name)).unwrap();
-    std::fs::write(job.work_dir.join("named.nfo"), &payload).unwrap();
-    std::fs::write(job.work_dir.join("preview.nfo"), &payload).unwrap();
+    std::fs::copy(&par2_paths[0], h.work_dir().join(par2_name)).unwrap();
+    h.write_work_file("named.nfo", &payload);
+    h.write_work_file("preview.nfo", &payload);
 
-    let faults = FaultInjector::new();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        (payload.len() * 2) as u64,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &faults,
-        cancel,
-    )
-    .await
-    .unwrap();
+    let res = h.bytes_tried((payload.len() * 2) as u64).run_ok().await;
 
     match res {
         PostProcResult::Completed {
@@ -156,8 +132,9 @@ async fn par2_verify_does_not_delete_independent_file_with_identical_bytes() {
         other => panic!("expected Completed, got {other:?}"),
     }
 
-    let job_files: Vec<String> = store
-        .get_job_files(&job.nzo_id)
+    let job_files: Vec<String> = h
+        .store
+        .get_job_files(h.nzo_id())
         .unwrap()
         .into_iter()
         .filter(|f| !f.deleted)
@@ -199,33 +176,15 @@ async fn par2_verify_preserves_unicode_nfd_and_non_ascii_case_files() {
         .unwrap();
         let par2_name = par2_paths[0].file_name().unwrap().to_str().unwrap();
 
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             tmp.path(),
             &format!("unicode_{tag}"),
             &[par2_name, disk_name],
         );
-        std::fs::copy(&par2_paths[0], job.work_dir.join(par2_name)).unwrap();
-        std::fs::write(job.work_dir.join(disk_name), &payload).unwrap();
+        std::fs::copy(&par2_paths[0], h.work_dir().join(par2_name)).unwrap();
+        h.write_work_file(disk_name, &payload);
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_files, .. } => {
@@ -251,32 +210,28 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
     use std::collections::BTreeMap;
 
     let tmp = tempfile::tempdir().unwrap();
-    let (_cfg, store, job) = make_postproc_test_env(
+    let h = PostProcTestHarness::new(
         tmp.path(),
         "sync_inode_job",
         &["distinct_src.bin", "alias_src.bin", "moved_src.bin"],
     );
 
     // 1. Distinct files on disk at both `src_path` and `target_path` -> MUST skip syncing.
-    let distinct_src = job.work_dir.join("distinct_src.bin");
-    let distinct_dst = job.work_dir.join("distinct_dst.bin");
-    std::fs::write(&distinct_src, b"payload-distinct").unwrap();
-    std::fs::write(&distinct_dst, b"payload-distinct").unwrap();
+    let distinct_src = h.write_work_file("distinct_src.bin", b"payload-distinct");
+    let distinct_dst = h.write_work_file("distinct_dst.bin", b"payload-distinct");
     assert!(!paths_refer_to_same_file(&distinct_src, &distinct_dst));
 
     // 2. Same underlying file (hardlink / case- or NFD/NFC-alias) -> MUST sync safely.
-    let alias_src = job.work_dir.join("alias_src.bin");
-    let alias_dst = job.work_dir.join("alias_dst.bin");
-    std::fs::write(&alias_src, b"payload-alias").unwrap();
+    let alias_src = h.write_work_file("alias_src.bin", b"payload-alias");
+    let alias_dst = h.work_dir().join("alias_dst.bin");
     #[cfg(unix)]
     std::fs::hard_link(&alias_src, &alias_dst).unwrap();
     #[cfg(not(unix))]
     std::fs::write(&alias_dst, b"payload-alias").unwrap();
 
     // 3. Source already renamed away (`!src_path.exists()`) -> MUST sync.
-    let moved_src = job.work_dir.join("moved_src.bin");
-    let moved_dst = job.work_dir.join("moved_dst.bin");
-    std::fs::write(&moved_dst, b"payload-moved").unwrap();
+    let moved_src = h.work_dir().join("moved_src.bin");
+    h.write_work_file("moved_dst.bin", b"payload-moved");
 
     let mk_status = |filename: &str, src: PathBuf| Par2FileVerifyStatus {
         filename: filename.to_string(),
@@ -308,10 +263,11 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
         full_md5_verified: true,
     };
 
-    sync_par2_renamed_job_files(&store, &job.nzo_id, &job.work_dir, &vrep);
+    sync_par2_renamed_job_files(&h.store, h.nzo_id(), h.work_dir(), &vrep);
 
-    let names: Vec<String> = store
-        .get_job_files(&job.nzo_id)
+    let names: Vec<String> = h
+        .store
+        .get_job_files(h.nzo_id())
         .unwrap()
         .into_iter()
         .map(|f| f.filename)
@@ -337,18 +293,16 @@ fn sync_par2_renamed_job_files_checks_same_inode_and_skips_distinct_files() {
 
     // 4. On normalization- or case-insensitive filesystems (e.g. macOS APFS), NFD/NFC and
     //    non-ASCII case aliases resolve to the same file and sync safely without deleting anything.
-    let nfd_path = job.work_dir.join("e\u{0301}te\u{0301}.mkv");
-    let nfc_path = job.work_dir.join("\u{00e9}t\u{00e9}.mkv");
-    std::fs::write(&nfd_path, b"unicode-inode-check").unwrap();
+    let nfd_path = h.write_work_file("e\u{0301}te\u{0301}.mkv", b"unicode-inode-check");
+    let nfc_path = h.work_dir().join("\u{00e9}t\u{00e9}.mkv");
     if nfc_path.exists() {
         assert!(
             paths_refer_to_same_file(&nfd_path, &nfc_path),
             "NFD and NFC paths resolving to the same entry must report same file"
         );
     }
-    let upper_path = job.work_dir.join("\u{00c9}T\u{00c9}_case.mkv");
-    let lower_path = job.work_dir.join("\u{00e9}t\u{00e9}_case.mkv");
-    std::fs::write(&upper_path, b"unicode-case-inode-check").unwrap();
+    let upper_path = h.write_work_file("\u{00c9}T\u{00c9}_case.mkv", b"unicode-case-inode-check");
+    let lower_path = h.work_dir().join("\u{00e9}t\u{00e9}_case.mkv");
     if lower_path.exists() {
         assert!(
             paths_refer_to_same_file(&upper_path, &lower_path),
@@ -363,15 +317,7 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
 
     let tmp = tempfile::tempdir().unwrap();
     let inner_dir = tmp.path().join("inner_src");
-    let mut seed: u64 = 0x51A7_9901_0000_0001;
-    let inner_payload: Vec<u8> = (0..18_000)
-        .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) as u8
-        })
-        .collect();
+    let inner_payload = deterministic_payload(18_000, 0x51A7_9901_0000_0001);
     let inner_vols = create_7z_volumes(
         &[("episode.mkv", &inner_payload)],
         &inner_dir,
@@ -404,33 +350,15 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
 
     // (a) keep_broken_archives = false -> MUST return Failed (not Completed) with truncation detail.
     {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("fail_case"),
             "nested_trunc_fail",
             &["outer.7z"],
         );
-        cfg.keep_broken_archives = false;
-        create_7z_volumes(&truncated_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+        h.cfg.keep_broken_archives = false;
+        create_7z_volumes(&truncated_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            10_000,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(10_000).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -438,18 +366,18 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
                     reason.contains("truncated") || reason.contains("incomplete"),
                     "expected truncated/incomplete tail detail, got {reason:?}"
                 );
-                assert_eq!(job.fail_message, reason);
+                assert_eq!(h.job.fail_message, reason);
             }
             other => panic!("expected Failed for truncated inner 7z, got {other:?}"),
         }
         assert!(
-            !job.work_dir
-                .join(format!("_UNPACK_{}", job.nzo_id))
+            !h.work_dir()
+                .join(format!("_UNPACK_{}", h.nzo_id()))
                 .exists(),
             "_UNPACK_ staging must be cleaned up on recursive unpack failure"
         );
         assert!(
-            std::fs::read_dir(&cfg.complete_dir)
+            std::fs::read_dir(&h.cfg.complete_dir)
                 .unwrap()
                 .next()
                 .is_none(),
@@ -459,33 +387,15 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
 
     // (b) keep_broken_archives = true -> MUST return CompletedPartial (not plain Completed).
     {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("partial_case"),
             "nested_trunc_partial",
             &["outer.7z"],
         );
-        cfg.keep_broken_archives = true;
-        create_7z_volumes(&truncated_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+        h.cfg.keep_broken_archives = true;
+        create_7z_volumes(&truncated_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            10_000,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(10_000).run_ok().await;
 
         match res {
             PostProcResult::CompletedPartial {
@@ -518,15 +428,7 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
 
     let tmp = tempfile::tempdir().unwrap();
     let inner_dir = tmp.path().join("inner_enc_src");
-    let mut seed: u64 = 0xBEEF_4242_0000_0001;
-    let inner_payload: Vec<u8> = (0..18_000)
-        .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) as u8
-        })
-        .collect();
+    let inner_payload = deterministic_payload(18_000, 0xBEEF_4242_0000_0001);
     let real_pw = "CorrectInner7zPass#2026";
     let wrong_pw = "WrongInner7zSecret#9999";
     let inner_vols = create_7z_volumes(
@@ -556,34 +458,16 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
 
     // (a) pause_on_pwrar = Pause -> MUST return Paused, never leak password, mention source.
     {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("pause_case"),
             "nested_pw_pause",
             &["outer.7z"],
         );
-        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-        job.password = Some(wrong_pw.into());
-        create_7z_volumes(&enc_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+        h.cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+        h.job.password = Some(wrong_pw.into());
+        create_7z_volumes(&enc_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            10_000,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(10_000).run_ok().await;
 
         match res {
             PostProcResult::Paused { reason, .. } => {
@@ -601,13 +485,13 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
             }
         }
         assert!(
-            !job.work_dir
-                .join(format!("_UNPACK_{}", job.nzo_id))
+            !h.work_dir()
+                .join(format!("_UNPACK_{}", h.nzo_id()))
                 .exists(),
             "_UNPACK_ staging must be cleaned up when pausing on inner WrongPassword"
         );
         assert!(
-            std::fs::read_dir(&cfg.complete_dir)
+            std::fs::read_dir(&h.cfg.complete_dir)
                 .unwrap()
                 .next()
                 .is_none(),
@@ -620,34 +504,16 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
         ("abort", EncryptedArchivePolicy::Abort),
         ("ignore", EncryptedArchivePolicy::Ignore),
     ] {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join(format!("{tag}_case")),
             &format!("nested_pw_{tag}"),
             &["outer.7z"],
         );
-        cfg.pause_on_pwrar = policy;
-        job.password = Some(wrong_pw.into());
-        create_7z_volumes(&enc_entries, &job.work_dir, "outer", 0, None, false).unwrap();
+        h.cfg.pause_on_pwrar = policy;
+        h.job.password = Some(wrong_pw.into());
+        create_7z_volumes(&enc_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            10_000,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(10_000).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -659,7 +525,7 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
                     reason.contains("manual"),
                     "{tag}: Failed reason must mention password source: {reason:?}"
                 );
-                assert_eq!(job.fail_message, reason);
+                assert_eq!(h.job.fail_message, reason);
             }
             other => panic!("{tag}: expected Failed for encrypted inner 7z, got {other:?}"),
         }
@@ -692,27 +558,26 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
     // (a) Default quick_check_ext_ignore = ["nfo", "sfv", "srr"]: missing 479B .nfo is skipped
     //     BEFORE fetching extra PAR2 volumes, and the archive extracts cleanly.
     {
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("ignore_on"),
             "missing_nfo_ok",
             &["release.7z", "release.par2"],
         );
-        assert!(cfg.quick_check_ext_ignore.iter().any(|e| e == "nfo"));
+        assert!(h.cfg.quick_check_ext_ignore.iter().any(|e| e == "nfo"));
         create_7z_volumes(
             &[("video.mp4", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             "release",
             0,
             None,
             false,
         )
         .unwrap();
-        let archive_path = job.work_dir.join("release.7z");
-        let nfo_path = job.work_dir.join("release.nfo");
-        std::fs::write(&nfo_path, vec![b'N'; 479]).unwrap();
+        let archive_path = h.work_dir().join("release.7z");
+        let nfo_path = h.write_work_file("release.nfo", &[b'N'; 479]);
         create_par2_set(
             &[archive_path, nfo_path.clone()],
-            &job.work_dir,
+            h.work_dir(),
             "release",
             1024,
             &[],
@@ -723,23 +588,7 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
         let fetcher = CountingFetcher {
             calls: AtomicUsize::new(0),
         };
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            4096,
-            None,
-            None,
-            None,
-            &fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(4096).run_with_fetcher_ok(&fetcher).await;
 
         assert_eq!(
             fetcher.calls.load(Ordering::SeqCst),
@@ -749,7 +598,7 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("video.mp4")).unwrap(), payload);
-                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(
                     slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"),
                     "stage log should document skipped .nfo: {slog}"
@@ -762,27 +611,26 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
     // (b) When quick_check_ext_ignore is explicitly cleared, missing .nfo still triggers recovery
     //     fetch and fails if no recovery blocks are available.
     {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("ignore_off"),
             "missing_nfo_fail",
             &["release.7z", "release.par2"],
         );
-        cfg.quick_check_ext_ignore.clear();
+        h.cfg.quick_check_ext_ignore.clear();
         create_7z_volumes(
             &[("video.mp4", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             "release",
             0,
             None,
             false,
         )
         .unwrap();
-        let archive_path = job.work_dir.join("release.7z");
-        let nfo_path = job.work_dir.join("release.nfo");
-        std::fs::write(&nfo_path, vec![b'N'; 479]).unwrap();
+        let archive_path = h.work_dir().join("release.7z");
+        let nfo_path = h.write_work_file("release.nfo", &[b'N'; 479]);
         create_par2_set(
             &[archive_path, nfo_path.clone()],
-            &job.work_dir,
+            h.work_dir(),
             "release",
             1024,
             &[],
@@ -793,23 +641,7 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
         let fetcher = CountingFetcher {
             calls: AtomicUsize::new(0),
         };
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            4096,
-            None,
-            None,
-            None,
-            &fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(4096).run_with_fetcher_ok(&fetcher).await;
 
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
         match res {
@@ -852,14 +684,13 @@ async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         &tmp.path().join("partial_log"),
         "partial_vols",
         &["payload.bin", "damaged.par2"],
     );
-    let data_path = job.work_dir.join("payload.bin");
     let orig = vec![0x42u8; 8192];
-    std::fs::write(&data_path, &orig).unwrap();
+    let data_path = h.write_work_file("payload.bin", &orig);
 
     // Generate index + 1 vol in a staging dir so we can grab a real truncated vol prefix (no
     // complete recovery packet) and keep only the index in work_dir.
@@ -881,7 +712,7 @@ async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks
         .iter()
         .find(|p| p.file_name().unwrap().to_string_lossy().contains(".vol"))
         .unwrap();
-    std::fs::copy(index_src, job.work_dir.join("damaged.par2")).unwrap();
+    std::fs::copy(index_src, h.work_dir().join("damaged.par2")).unwrap();
     let full_vol = std::fs::read(vol_src).unwrap();
     let trunc_vol = full_vol[..512].to_vec();
 
@@ -891,26 +722,10 @@ async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks
     std::fs::write(&data_path, &bad).unwrap();
 
     let fetcher = PartialOnlyFetcher {
-        work_dir: job.work_dir.clone(),
+        work_dir: h.work_dir().to_path_buf(),
         partial_bytes: trunc_vol,
     };
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        8192,
-        None,
-        None,
-        None,
-        &fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h.bytes_tried(8192).run_with_fetcher_ok(&fetcher).await;
 
     match res {
         PostProcResult::Failed { reason, stages, .. } => {
@@ -937,7 +752,6 @@ async fn par2_recovery_fetch_log_distinguishes_partial_volumes_and_usable_blocks
 #[tokio::test]
 async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_missing() {
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::SegmentState;
     use std::sync::atomic::AtomicUsize;
 
     struct BootstrapMockFetcher {
@@ -975,14 +789,13 @@ async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_m
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         &tmp.path().join("bootstrap_unit"),
         "bootstrap_unit",
         &["y.bin", "y.par2", "y.vol0+4.par2"],
     );
     let orig: Vec<u8> = (0..16_384).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
-    let y_path = job.work_dir.join("y.bin");
-    std::fs::write(&y_path, &orig).unwrap();
+    let y_path = h.write_work_file("y.bin", &orig);
 
     let stage = tmp.path().join("par2_stage");
     std::fs::create_dir_all(&stage).unwrap();
@@ -998,33 +811,18 @@ async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_m
     let mut damaged = orig.clone();
     damaged[2048..4096].fill(0);
     std::fs::write(&y_path, &damaged).unwrap();
-    store
-        .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
-        .unwrap();
+    h.mark_segment_missing(0, 1);
 
     let fetcher = BootstrapMockFetcher {
-        work_dir: job.work_dir.clone(),
+        work_dir: h.work_dir().to_path_buf(),
         vol_name: "y.vol0+4.par2".into(),
         vol_bytes,
         bootstrap_calls: AtomicUsize::new(0),
     };
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        orig.len() as u64,
-        None,
-        None,
-        None,
-        &fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h
+        .bytes_tried(orig.len() as u64)
+        .run_with_fetcher_ok(&fetcher)
+        .await;
 
     assert_eq!(fetcher.bootstrap_calls.load(Ordering::SeqCst), 1);
     match res {
@@ -1036,7 +834,7 @@ async fn missing_index_bootstrap_invokes_fetcher_and_repairs_when_initial_par2_m
             assert_eq!(par2_repair.len(), 1);
             assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), orig);
             assert!(!final_dir.join("y.vol0+4.par2").exists());
-            let slog = serde_json::to_string(&job.stage_log).unwrap();
+            let slog = serde_json::to_string(&h.job.stage_log).unwrap();
             assert!(
                 slog.contains("PAR2 missing-index bootstrap: 1 complete volume(s)"),
                 "stage log should record bootstrap fetch: {slog}"
@@ -1052,15 +850,7 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
     use nzbrush_core::par2::create_par2_set;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut state: u64 = 0x1234_5678_9abc_def0;
-    let payload: Vec<u8> = (0..48 * 1024)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 32) as u8
-        })
-        .collect();
+    let payload = deterministic_payload(48 * 1024, 0x1234_5678_9abc_def0);
 
     // Unit verification for `apply_nested_par2_mutations`:
     // Only intentionally removed `.par2`, zero-copy rename sources, and consumed extra sources are
@@ -1128,11 +918,8 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
             .into_owned();
 
         let nzb_files = ["outer.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        job.pp_level = pp_level;
-        store.update_job(&job).unwrap();
+        let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &nzb_files);
+        h.no_deobfuscate().set_pp(pp_level);
 
         create_rar5_volumes(
             &[
@@ -1140,36 +927,22 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
                 (par2_idx_name.as_str(), par2_idx_bytes.as_slice()),
                 (par2_vol_name.as_str(), par2_vol_bytes.as_slice()),
             ],
-            &job.work_dir,
+            h.work_dir(),
             &["outer.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
-
-        let faults = FaultInjector::new();
-        faults
+        h.mark_all_completed(&nzb_files);
+        h.faults
             .simulate_different_target_fs
             .store(cross_fs, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            4,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .download_timing(1, 4)
+            .bytes_tried(payload.len() as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_files, .. } => {
@@ -1188,7 +961,7 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
     }
 
     // Case 2: Outer archive containing an inner RAR + intact inner `.par2` (recursive unpack +
@@ -1223,47 +996,30 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
             .into_owned();
 
         let nzb_files = ["outer.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        job.pp_level = PostProcessLevel::Delete;
-        store.update_job(&job).unwrap();
+        let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &nzb_files);
+        h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
 
         create_rar5_volumes(
             &[
                 ("inner.rar", inner_rar_bytes.as_slice()),
                 (par2_idx_name.as_str(), par2_idx_bytes.as_slice()),
             ],
-            &job.work_dir,
+            h.work_dir(),
             &["outer.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
-
-        let faults = FaultInjector::new();
-        faults
+        h.mark_all_completed(&nzb_files);
+        h.faults
             .simulate_different_target_fs
             .store(cross_fs, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            4,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .download_timing(1, 4)
+            .bytes_tried(payload.len() as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_files, .. } => {
@@ -1275,7 +1031,7 @@ async fn nested_par2_clean_verify_and_exact_mutation_tracking() {
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
     }
 }
 
@@ -1307,10 +1063,10 @@ fn assert_no_parallel_slot_dirs_anywhere(root: &Path) {
 async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_deterministically() {
     let tmp = tempfile::tempdir().unwrap();
     let nzb_files = ["ep01.zip", "ep02.zip", "ep03.zip", "ep04.zip", "ep05.zip"];
-    let (mut cfg, store, mut job) =
-        make_postproc_test_env(&tmp.path().join("par_zip_pack"), "Season.Pack", &nzb_files);
-    cfg.deobfuscate_final_filenames = false;
-    cfg.flat_unpack = false;
+    let mut h =
+        PostProcTestHarness::new(&tmp.path().join("par_zip_pack"), "Season.Pack", &nzb_files);
+    h.no_deobfuscate();
+    h.cfg.flat_unpack = false;
 
     // Make ep01 significantly larger (>= 256 KiB, also exercising ZIP preallocation) so ep02..ep05
     // finish faster on parallel workers while deterministic 0..N merge still gives ep01 `info.nfo`.
@@ -1324,33 +1080,17 @@ async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_de
         let ep_filename = format!("S01E0{ep_num}.mkv");
         let nfo_bytes = format!("nfo-ep{ep_num}").into_bytes();
         let sub_bytes = format!("sub-ep{ep_num}").into_bytes();
-        let zip_bytes = build_stored_zip_bytes(&[
+        let zip_bytes = build_test_stored_zip_archive(&[
             (ep_filename.as_str(), ep_payload.as_slice()),
             ("info.nfo", nfo_bytes.as_slice()),
             ("Subs/en.srt", sub_bytes.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join(zip_name), zip_bytes).unwrap();
+        h.write_work_file(zip_name, &zip_bytes);
         expected_episodes.push((ep_filename, ep_payload));
     }
-    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+    h.mark_all_completed(&nzb_files);
 
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        300 * 1024,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h.bytes_tried(300 * 1024).run_ok().await;
 
     match res {
         PostProcResult::Completed { final_dir, .. } => {
@@ -1405,7 +1145,8 @@ async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_de
                 b"sub-ep5"
             );
 
-            let unpack_stage = job
+            let unpack_stage = h
+                .job
                 .stage_log
                 .iter()
                 .find(|s| s.name == "Unpack")
@@ -1428,7 +1169,6 @@ async fn parallel_multi_archive_zip_pack_extracts_all_and_resolves_collisions_de
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::EncryptedArchivePolicy;
 
     let tmp = tempfile::tempdir().unwrap();
 
@@ -1436,9 +1176,9 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
     //    and preallocate `>= 64 KiB` episode payloads cleanly.
     {
         let nzb_files = ["S01E01.rar", "S01E02.rar", "S01E03.rar", "S01E04.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join("par_rar_ok"), "Rar.Season", &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h =
+            PostProcTestHarness::new(&tmp.path().join("par_rar_ok"), "Rar.Season", &nzb_files);
+        h.no_deobfuscate();
 
         for (idx, rar_name) in nzb_files.iter().enumerate() {
             let ep = idx + 1;
@@ -1453,32 +1193,20 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
                     (member.as_str(), data.as_slice()),
                     ("release.nfo", nfo.as_slice()),
                 ],
-                &job.work_dir,
+                h.work_dir(),
                 &[(*rar_name).to_string()],
                 false,
                 None,
             )
             .unwrap();
         }
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            8,
-            400 * 1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .download_timing(1, 8)
+            .bytes_tried(400 * 1024)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1509,11 +1237,10 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
     for policy in [EncryptedArchivePolicy::Pause, EncryptedArchivePolicy::Abort] {
         let tag = format!("par_rar_pw_{policy:?}");
         let nzb_files = ["S01E01.rar", "S01E02.rar", "S01E03.rar", "S01E04.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
-        cfg.pause_on_pwrar = policy;
-        job.password = Some("wrong_pw".into());
-        store.update_job(&job).unwrap();
+        let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &nzb_files);
+        h.cfg.pause_on_pwrar = policy;
+        h.job.password = Some("wrong_pw".into());
+        h.sync_job();
 
         for (idx, rar_name) in nzb_files.iter().enumerate() {
             let ep = idx + 1;
@@ -1522,33 +1249,22 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
             let pw = if ep == 3 { Some("actual_secret") } else { None };
             create_rar5_volumes(
                 &[(member.as_str(), payload.as_slice())],
-                &job.work_dir,
+                h.work_dir(),
                 &[(*rar_name).to_string()],
                 false,
                 pw,
             )
             .unwrap();
         }
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            8,
-            256 * 1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .expect("WrongPassword must not return Err(NzbError::Cancelled)");
+        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
+        let res = h
+            .download_timing(1, 8)
+            .bytes_tried(256 * 1024)
+            .run()
+            .await
+            .expect("WrongPassword must not return Err(NzbError::Cancelled)");
 
         match (policy, res) {
             (EncryptedArchivePolicy::Pause, PostProcResult::Paused { reason, .. }) => {
@@ -1570,7 +1286,7 @@ async fn parallel_multi_archive_rar5_collisions_and_wrong_password_cleanup() {
             "unpack_staging should be removed on WrongPassword: {}",
             unpack_staging.display()
         );
-        assert_no_parallel_slot_dirs_anywhere(&job.work_dir);
+        assert_no_parallel_slot_dirs_anywhere(h.work_dir());
     }
 }
 
@@ -1587,39 +1303,23 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
     //    genuine `01_1.flac` member!) — NEVER `01_1_1.flac` for `album2/CD2/01.flac`!
     {
         let nzb_files = ["album1.zip", "album2.zip"];
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("flat_zip_albums"),
             "Music.Pack",
             &nzb_files,
         );
-        cfg.deobfuscate_final_filenames = false;
-        cfg.flat_unpack = true;
+        h.no_deobfuscate();
+        h.cfg.flat_unpack = true;
 
         let zip1 =
-            build_stored_zip_bytes(&[("CD1/01.flac", b"a1-cd1"), ("CD2/01.flac", b"a1-cd2")]);
+            build_test_stored_zip_archive(&[("CD1/01.flac", b"a1-cd1"), ("CD2/01.flac", b"a1-cd2")]);
         let zip2 =
-            build_stored_zip_bytes(&[("CD1/01.flac", b"a2-cd1"), ("CD2/01.flac", b"a2-cd2")]);
-        std::fs::write(job.work_dir.join("album1.zip"), zip1).unwrap();
-        std::fs::write(job.work_dir.join("album2.zip"), zip2).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+            build_test_stored_zip_archive(&[("CD1/01.flac", b"a2-cd1"), ("CD2/01.flac", b"a2-cd2")]);
+        h.write_work_file("album1.zip", &zip1);
+        h.write_work_file("album2.zip", &zip2);
+        h.mark_all_completed(&nzb_files);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            4,
-            1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.download_timing(1, 4).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -1658,7 +1358,8 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
                 );
 
                 // Verify exact collision_renames counts match sequential extraction (1 for album1, 2 for album2).
-                let unpack_stage = job
+                let unpack_stage = h
+                    .job
                     .stage_log
                     .iter()
                     .find(|s| s.name == "Unpack")
@@ -1688,14 +1389,14 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
     //    `CD1/track.wav` and `CD2/track.wav` -> `track.wav`, `track(1).wav`, `track(2).wav`, `track(3).wav`.
     {
         let nzb_files = ["disc1.rar", "disc2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join("flat_rar_discs"), "Rar.Music", &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.flat_unpack = true;
+        let mut h =
+            PostProcTestHarness::new(&tmp.path().join("flat_rar_discs"), "Rar.Music", &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.flat_unpack = true;
 
         create_rar5_volumes(
             &[("CD1/track.wav", b"d1-c1"), ("CD2/track.wav", b"d1-c2")],
-            &job.work_dir,
+            h.work_dir(),
             &["disc1.rar".to_string()],
             false,
             None,
@@ -1703,31 +1404,15 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
         .unwrap();
         create_rar5_volumes(
             &[("CD1/track.wav", b"d2-c1"), ("CD2/track.wav", b"d2-c2")],
-            &job.work_dir,
+            h.work_dir(),
             &["disc2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            4,
-            1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.download_timing(1, 4).run_ok().await;
 
         match res {
             PostProcResult::Completed {

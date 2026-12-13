@@ -1185,11 +1185,11 @@ mod tests {
         assert_eq!(format_rfc5322_utc(ts), "Thu, 03 Dec 2026 16:00:00 +0000");
     }
 
-    #[tokio::test]
-    async fn smtp_email_contains_rfc5322_headers() {
+    async fn spawn_mock_smtp_capture(
+        ehlo_reply: &'static [u8],
+    ) -> (u16, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
+        let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
@@ -1216,10 +1216,9 @@ mod tests {
                     continue;
                 }
                 let upper = line.trim().to_ascii_uppercase();
-                if upper.starts_with("EHLO")
-                    || upper.starts_with("MAIL FROM")
-                    || upper.starts_with("RCPT TO")
-                {
+                if upper.starts_with("EHLO") {
+                    reader.get_mut().write_all(ehlo_reply).await.unwrap();
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
                     reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
                 } else if upper == "DATA" {
                     in_data = true;
@@ -1235,10 +1234,16 @@ mod tests {
             }
             captured_data
         });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn smtp_email_contains_rfc5322_headers() {
+        let (port, server) = spawn_mock_smtp_capture(b"250 OK\r\n").await;
 
         send_smtp_email(
             "127.0.0.1",
-            addr.port(),
+            port,
             "",
             "",
             "sender@local",
@@ -1332,62 +1337,13 @@ mod tests {
 
     #[tokio::test]
     async fn smtp_uses_rfc2047_subject_and_quoted_printable_without_8bitmime() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            reader
-                .get_mut()
-                .write_all(b"220 local.test ESMTP\r\n")
-                .await
-                .unwrap();
-            let mut captured_data = String::new();
-            let mut in_data = false;
-            loop {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                if in_data {
-                    if line == ".\r\n" {
-                        in_data = false;
-                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                    } else {
-                        captured_data.push_str(&line);
-                    }
-                    continue;
-                }
-                let upper = line.trim().to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    // Explicitly advertise extensions WITHOUT 8BITMIME
-                    reader
-                        .get_mut()
-                        .write_all(b"250-local.test\r\n250 SIZE 10485760\r\n")
-                        .await
-                        .unwrap();
-                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
-                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                } else if upper == "DATA" {
-                    in_data = true;
-                    reader
-                        .get_mut()
-                        .write_all(b"354 Go ahead\r\n")
-                        .await
-                        .unwrap();
-                } else if upper == "QUIT" {
-                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
-                    break;
-                }
-            }
-            captured_data
-        });
+        // Explicitly advertise extensions WITHOUT 8BITMIME
+        let (port, server) =
+            spawn_mock_smtp_capture(b"250-local.test\r\n250 SIZE 10485760\r\n").await;
 
         send_smtp_email(
             "127.0.0.1",
-            addr.port(),
+            port,
             "",
             "",
             "sender@local",
@@ -1421,61 +1377,12 @@ mod tests {
 
     #[tokio::test]
     async fn smtp_uses_8bit_when_ehlo_advertises_8bitmime() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            reader
-                .get_mut()
-                .write_all(b"220 local.test ESMTP\r\n")
-                .await
-                .unwrap();
-            let mut captured_data = String::new();
-            let mut in_data = false;
-            loop {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                if in_data {
-                    if line == ".\r\n" {
-                        in_data = false;
-                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                    } else {
-                        captured_data.push_str(&line);
-                    }
-                    continue;
-                }
-                let upper = line.trim().to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    reader
-                        .get_mut()
-                        .write_all(b"250-local.test\r\n250-8BITMIME\r\n250 OK\r\n")
-                        .await
-                        .unwrap();
-                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
-                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                } else if upper == "DATA" {
-                    in_data = true;
-                    reader
-                        .get_mut()
-                        .write_all(b"354 Go ahead\r\n")
-                        .await
-                        .unwrap();
-                } else if upper == "QUIT" {
-                    reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
-                    break;
-                }
-            }
-            captured_data
-        });
+        let (port, server) =
+            spawn_mock_smtp_capture(b"250-local.test\r\n250-8BITMIME\r\n250 OK\r\n").await;
 
         send_smtp_email(
             "127.0.0.1",
-            addr.port(),
+            port,
             "",
             "",
             "sender@local",

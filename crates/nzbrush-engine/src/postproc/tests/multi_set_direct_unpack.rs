@@ -1,99 +1,10 @@
 use super::*;
 use crate::engine::{AddJobOptions, NzbEngine};
 use nzbrush_core::archive::{create_rar5_volumes, DirectUnpacker};
-use nzbrush_core::config::ServerConfig;
 use nzbrush_core::par2::create_par2_set;
 use nzbrush_core::sorting::collect_files_recursive;
-use nzbrush_core::state::HistoryRecord;
-use nzbrush_core::yenc::encode_yenc;
-use nzbrush_nntp::protocol::dot_stuff_body;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-
-fn make_deterministic_payload(len: usize, seed: u64) -> Vec<u8> {
-    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
-    (0..len)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (s >> 33) as u8
-        })
-        .collect()
-}
-
-/// Pure FIPS 180-4 SHA-256 digest for exact payload equivalence verification.
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for block in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (st, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *st = st.wrapping_add(add);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
 
 fn snapshot_dir_sha256(root: &Path) -> BTreeMap<String, [u8; 32]> {
     let mut out = BTreeMap::new();
@@ -103,180 +14,15 @@ fn snapshot_dir_sha256(root: &Path) -> BTreeMap<String, [u8; 32]> {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        out.insert(rel, sha256_bytes(&std::fs::read(&p).unwrap()));
+        out.insert(rel, sha256_digest(&std::fs::read(&p).unwrap()));
     }
     out
-}
-
-/// Build multi-segment yEnc articles and an NZB XML document for a list of on-disk files.
-fn build_nzb_and_yenc_articles(
-    tag: &str,
-    files: &[(String, PathBuf)],
-    max_seg_bytes: usize,
-    missing_mids: &HashSet<String>,
-) -> (String, HashMap<String, Vec<u8>>) {
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut nzb = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
-    );
-    for (fidx, (fname, fpath)) in files.iter().enumerate() {
-        let data = std::fs::read(fpath).unwrap();
-        let total_len = data.len().max(1);
-        let seg_size = max_seg_bytes.max(1024);
-        let chunks: Vec<&[u8]> = if data.is_empty() {
-            vec![&[]]
-        } else {
-            data.chunks(seg_size).collect()
-        };
-        let total_parts = chunks.len() as u32;
-        nzb.push_str(&format!(
-            "  <file poster=\"test@nzbrush\" date=\"1700000000\" subject=\"{tag} - &quot;{fname}&quot; yEnc (1/{total_parts})\">\n    <groups><group>alt.binaries.test</group></groups>\n    <segments>\n"
-        ));
-        let mut offset = 0usize;
-        for (pidx, chunk) in chunks.iter().enumerate() {
-            let part_no = (pidx + 1) as u32;
-            let mid = format!("{tag}-f{fidx}-p{part_no}@multiset.test");
-            let bracket_mid = format!("<{mid}>");
-            let begin_1 = (offset + 1) as u64;
-            let end_1 = (offset + chunk.len()) as u64;
-            let encoded = encode_yenc(
-                chunk,
-                fname,
-                128,
-                Some((
-                    part_no,
-                    total_parts,
-                    begin_1,
-                    end_1,
-                    total_len as u64,
-                    Some(crc32fast::hash(chunk)),
-                )),
-            );
-            if !missing_mids.contains(&bracket_mid) && !missing_mids.contains(&mid) {
-                bodies.insert(bracket_mid, encoded);
-            }
-            nzb.push_str(&format!(
-                "      <segment bytes=\"{}\" number=\"{part_no}\">{mid}</segment>\n",
-                chunk.len().max(1)
-            ));
-            offset += chunk.len();
-        }
-        nzb.push_str("    </segments>\n  </file>\n");
-    }
-    nzb.push_str("</nzb>\n");
-    (nzb, bodies)
-}
-
-async fn spawn_mock_nntp_server(
-    bodies: Arc<HashMap<String, Vec<u8>>>,
-    gated_mid: Option<(String, Arc<AtomicBool>)>,
-) -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
-            let bmap = Arc::clone(&bodies);
-            let gate_cfg = gated_mid.clone();
-            tokio::spawn(async move {
-                let (r, mut w) = sock.into_split();
-                let mut reader = BufReader::new(r);
-                let _ = w.write_all(b"200 mock nntp ready\r\n").await;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = reader.read_line(&mut line).await else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    let cmd = line.trim();
-                    if cmd.eq_ignore_ascii_case("QUIT") {
-                        let _ = w.write_all(b"205 bye\r\n").await;
-                        break;
-                    }
-                    if cmd.eq_ignore_ascii_case("CAPABILITIES") {
-                        let _ = w
-                            .write_all(b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n")
-                            .await;
-                        let _ = w.flush().await;
-                        continue;
-                    }
-                    if let Some(rest) = cmd
-                        .strip_prefix("GROUP ")
-                        .or_else(|| cmd.strip_prefix("group "))
-                    {
-                        let grp = rest.trim();
-                        let _ = w.write_all(format!("211 1 1 1 {grp}\r\n").as_bytes()).await;
-                        let _ = w.flush().await;
-                        continue;
-                    }
-                    if let Some(mid_raw) = cmd
-                        .strip_prefix("BODY ")
-                        .or_else(|| cmd.strip_prefix("body "))
-                        .or_else(|| cmd.strip_prefix("ARTICLE "))
-                        .or_else(|| cmd.strip_prefix("article "))
-                    {
-                        let mid = mid_raw.trim();
-                        if let Some((ref target_mid, ref gate)) = gate_cfg {
-                            if mid == target_mid {
-                                while !gate.load(Ordering::Acquire) {
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
-                                }
-                            }
-                        }
-                        if let Some(raw) = bmap.get(mid) {
-                            let code = if cmd.len() >= 7
-                                && cmd.as_bytes()[..7].eq_ignore_ascii_case(b"ARTICLE")
-                            {
-                                "220"
-                            } else {
-                                "222"
-                            };
-                            let mut resp = format!("{code} 0 {mid}\r\n").into_bytes();
-                            if code == "220" {
-                                resp.extend_from_slice(
-                                    format!("Message-ID: {mid}\r\n\r\n").as_bytes(),
-                                );
-                            }
-                            resp.extend_from_slice(&dot_stuff_body(raw));
-                            let _ = w.write_all(&resp).await;
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"430 No such article\r\n").await;
-                            let _ = w.flush().await;
-                        }
-                    } else {
-                        let _ = w.write_all(b"500 Unknown command\r\n").await;
-                        let _ = w.flush().await;
-                    }
-                }
-            });
-        }
-    });
-    (port, handle)
-}
-
-async fn await_job_history(eng: &NzbEngine, nzo_id: &str, timeout_secs: u64) -> HistoryRecord {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
-        let hist = eng.list_history(false, false, None, None).unwrap();
-        if let Some(h) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
-            return h;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let job_state = eng.get_job(nzo_id).ok().flatten();
-    panic!("timed out waiting for job {nzo_id} in history; active state: {job_state:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_multi_set_season_pack_full_reuse_e2e() {
     assert_eq!(
-        sha256_bytes(b"abc"),
+        sha256_digest(b"abc"),
         [
             0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
             0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
@@ -287,9 +33,9 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
     let build_dir = tmp.path().join("build");
     std::fs::create_dir_all(&build_dir).unwrap();
 
-    let ep1 = make_deterministic_payload(96 * 1024, 101);
-    let ep2 = make_deterministic_payload(104 * 1024, 202);
-    let ep3 = make_deterministic_payload(88 * 1024, 303);
+    let ep1 = deterministic_payload(96 * 1024, 101);
+    let ep2 = deterministic_payload(104 * 1024, 202);
+    let ep3 = deterministic_payload(88 * 1024, 303);
 
     let set1 = create_rar5_volumes(
         &[("Show.S01E01.mkv", ep1.as_slice())],
@@ -322,41 +68,21 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
         all_files.push((name, p));
     }
     let (nzb, bodies) =
-        build_nzb_and_yenc_articles("season_full", &all_files, 32 * 1024, &HashSet::new());
-    let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
-
-    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-    cfg.direct_unpack = true;
-    cfg.direct_write = true;
-    cfg.deobfuscate_final_filenames = false;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 4,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-
-    let eng = NzbEngine::new(cfg).unwrap();
-    let loops = eng.spawn_background_loops();
-    let add = eng
-        .add_nzb_bytes(
-            "Show.S01.nzb",
-            nzb.as_bytes(),
-            AddJobOptions {
-                name: Some("Show.S01".into()),
-                password: Some("season-pw-2026".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let nzo_id = add.nzo_ids[0].clone();
-    let hist = await_job_history(&eng, &nzo_id, 20).await;
+        build_e2e_nzb_and_yenc_articles("season_full", &all_files, 32 * 1024, &HashSet::new());
+    let (eng, nzo_id, hist) = run_e2e_direct_unpack_job(
+        tmp.path().join("data"),
+        Arc::new(bodies),
+        4,
+        "Show.S01.nzb",
+        &nzb,
+        AddJobOptions {
+            name: Some("Show.S01".into()),
+            password: Some("season-pw-2026".into()),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
     assert_eq!(
         hist.status, "Completed",
         "fail_message={}",
@@ -409,14 +135,11 @@ async fn clean_multi_set_season_pack_full_reuse_e2e() {
     let final_dir = PathBuf::from(&hist.storage);
     let actual_hashes = snapshot_dir_sha256(&final_dir);
     let expected_hashes = BTreeMap::from([
-        ("Show.S01E01.mkv".to_string(), sha256_bytes(&ep1)),
-        ("Show.S01E02.mkv".to_string(), sha256_bytes(&ep2)),
-        ("Show.S01E03.mkv".to_string(), sha256_bytes(&ep3)),
+        ("Show.S01E01.mkv".to_string(), sha256_digest(&ep1)),
+        ("Show.S01E02.mkv".to_string(), sha256_digest(&ep2)),
+        ("Show.S01E03.mkv".to_string(), sha256_digest(&ep3)),
     ]);
     assert_eq!(actual_hashes, expected_hashes);
-
-    loops.abort_all();
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,8 +154,8 @@ async fn partial_set_failure_plus_par2_repair_partial_reuse_e2e() {
         let build_dir = tmp.path().join(format!("build_{case_tag}"));
         std::fs::create_dir_all(&build_dir).unwrap();
 
-        let ep1 = make_deterministic_payload(80 * 1024, 411);
-        let ep2 = make_deterministic_payload(84 * 1024, 522);
+        let ep1 = deterministic_payload(80 * 1024, 411);
+        let ep2 = deterministic_payload(84 * 1024, 522);
 
         let set1 = create_rar5_volumes(
             &[("Show.S01E01.mkv", ep1.as_slice())],
@@ -467,45 +190,23 @@ async fn partial_set_failure_plus_par2_repair_partial_reuse_e2e() {
             nzb_entries.push((name, p));
         }
         let broken_idx = broken_fidx.expect("broken volume index");
-        let missing_mid = format!("<{case_tag}-f{broken_idx}-p2@multiset.test>");
-        let mut missing_set = HashSet::new();
-        missing_set.insert(missing_mid);
+        let missing_set = HashSet::from([e2e_article_mid(case_tag, broken_idx, 2)]);
 
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles(case_tag, &nzb_entries, 16 * 1024, &missing_set);
-        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
-
-        let mut cfg = Config::with_base_dir(tmp.path().join(format!("data_{case_tag}")));
-        cfg.direct_unpack = true;
-        cfg.direct_write = true;
-        cfg.deobfuscate_final_filenames = false;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
-
-        let eng = NzbEngine::new(cfg).unwrap();
-        let loops = eng.spawn_background_loops();
-        let add = eng
-            .add_nzb_bytes(
-                &format!("{case_tag}.nzb"),
-                nzb.as_bytes(),
-                AddJobOptions {
-                    name: Some(format!("Show.{case_tag}")),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let nzo_id = add.nzo_ids[0].clone();
-        let hist = await_job_history(&eng, &nzo_id, 20).await;
+            build_e2e_nzb_and_yenc_articles(case_tag, &nzb_entries, 16 * 1024, &missing_set);
+        let (_eng, _nzo_id, hist) = run_e2e_direct_unpack_job(
+            tmp.path().join(format!("data_{case_tag}")),
+            Arc::new(bodies),
+            2,
+            &format!("{case_tag}.nzb"),
+            &nzb,
+            AddJobOptions {
+                name: Some(format!("Show.{case_tag}")),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
         assert_eq!(
             hist.status, "Completed",
             "{case_tag} failed: {}",
@@ -555,13 +256,10 @@ async fn partial_set_failure_plus_par2_repair_partial_reuse_e2e() {
         let final_dir = PathBuf::from(&hist.storage);
         let actual_hashes = snapshot_dir_sha256(&final_dir);
         let expected_hashes = BTreeMap::from([
-            ("Show.S01E01.mkv".to_string(), sha256_bytes(&ep1)),
-            ("Show.S01E02.mkv".to_string(), sha256_bytes(&ep2)),
+            ("Show.S01E01.mkv".to_string(), sha256_digest(&ep1)),
+            ("Show.S01E02.mkv".to_string(), sha256_digest(&ep2)),
         ]);
         assert_eq!(actual_hashes, expected_hashes, "{case_tag}");
-
-        loops.abort_all();
-        srv.abort();
     }
 }
 
@@ -576,19 +274,19 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
         "season.par2",
         "season.vol00+04.par2",
     ];
-    let (mut cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         &tmp.path().join("silent_invalidation"),
         "silent_inv",
         &nzb_files,
     );
-    cfg.deobfuscate_final_filenames = false;
+    h.no_deobfuscate();
 
-    let ep1 = make_deterministic_payload(64 * 1024, 701);
-    let ep2 = make_deterministic_payload(72 * 1024, 802);
+    let ep1 = deterministic_payload(64 * 1024, 701);
+    let ep2 = deterministic_payload(72 * 1024, 802);
 
     let set_a = create_rar5_volumes(
         &[("ep1.mkv", ep1.as_slice())],
-        &job.work_dir,
+        h.work_dir(),
         &["S01E01.part1.rar".into(), "S01E01.part2.rar".into()],
         false,
         None,
@@ -596,7 +294,7 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
     .unwrap();
     let set_b = create_rar5_volumes(
         &[("ep2.mkv", ep2.as_slice())],
-        &job.work_dir,
+        h.work_dir(),
         &["S01E02.part1.rar".into(), "S01E02.part2.rar".into()],
         false,
         None,
@@ -606,11 +304,11 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
     let mut all_rar_vols = Vec::new();
     all_rar_vols.extend(set_a.iter().cloned());
     all_rar_vols.extend(set_b.iter().cloned());
-    create_par2_set(&all_rar_vols, &job.work_dir, "season", 4096, &[(0, 4)]).unwrap();
+    create_par2_set(&all_rar_vols, h.work_dir(), "season", 4096, &[(0, 4)]).unwrap();
 
     // Simulate DirectUnpacker having unpacked BOTH Set A (inline slot 0) and Set B (`.du_set_1`)
     // before postproc PAR2 discovers & silently repairs damage on Set A's volume 2!
-    let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+    let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
     let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
     for v in &all_rar_vols {
         assert!(du.feed_volume(v).unwrap());
@@ -639,25 +337,13 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
         *b ^= 0xAA;
     }
     std::fs::write(&set_a[1], &dmg).unwrap();
-    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+    h.mark_all_completed(&nzb_files);
 
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        (ep1.len() + ep2.len()) as u64,
-        None,
-        Some(du_rep),
-        None,
-        &NoopPar2Fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h
+        .bytes_tried((ep1.len() + ep2.len()) as u64)
+        .direct_unpack_report(du_rep)
+        .run_ok()
+        .await;
 
     match res {
         PostProcResult::Completed {
@@ -677,7 +363,8 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
                 vec!["S01E01.part2.rar".to_string()]
             );
 
-            let unpack_stage = job
+            let unpack_stage = h
+                .job
                 .stage_log
                 .iter()
                 .find(|s| s.name == "Unpack")
@@ -702,13 +389,13 @@ async fn par2_silent_repair_of_already_direct_unpacked_set_invalidates_only_repa
             );
 
             assert_eq!(
-                sha256_bytes(&std::fs::read(final_dir.join("ep1.mkv")).unwrap()),
-                sha256_bytes(&ep1),
+                sha256_digest(&std::fs::read(final_dir.join("ep1.mkv")).unwrap()),
+                sha256_digest(&ep1),
                 "repaired Set A must publish freshly extracted bytes, never stale DirectUnpack slot"
             );
             assert_eq!(
-                sha256_bytes(&std::fs::read(final_dir.join("ep2.mkv")).unwrap()),
-                sha256_bytes(&ep2)
+                sha256_digest(&std::fs::read(final_dir.join("ep2.mkv")).unwrap()),
+                sha256_digest(&ep2)
             );
             #[cfg(unix)]
             {
@@ -750,9 +437,9 @@ async fn cross_set_filename_collision_equivalence_direct_unpack_on_vs_off() {
         let nfo_0 = format!("release-notes-from-{}-0", stems[0]).into_bytes();
         let nfo_1 = format!("release-notes-from-{}-1-longer", stems[1]).into_bytes();
         let nfo_2 = format!("release-notes-from-{}-2-longest", stems[2]).into_bytes();
-        let ep_0 = make_deterministic_payload(68 * 1024, 901);
-        let ep_1 = make_deterministic_payload(74 * 1024, 902);
-        let ep_2 = make_deterministic_payload(66 * 1024, 903);
+        let ep_0 = deterministic_payload(68 * 1024, 901);
+        let ep_1 = deterministic_payload(74 * 1024, 902);
+        let ep_2 = deterministic_payload(66 * 1024, 903);
 
         let set0 = create_rar5_volumes(
             &[
@@ -815,50 +502,34 @@ async fn cross_set_filename_collision_equivalence_direct_unpack_on_vs_off() {
         }
         let mut missing_set = HashSet::new();
         if let Some(bidx) = broken_idx {
-            missing_set.insert(format!("<{scenario}-f{bidx}-p2@multiset.test>"));
+            missing_set.insert(e2e_article_mid(scenario, bidx, 2));
         }
 
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles(scenario, &entries, 16 * 1024, &missing_set);
+            build_e2e_nzb_and_yenc_articles(scenario, &entries, 16 * 1024, &missing_set);
         let bodies_arc = Arc::new(bodies);
 
         let mut snapshots = Vec::new();
         for direct_unpack in [false, true] {
-            let (port, srv) = spawn_mock_nntp_server(Arc::clone(&bodies_arc), None).await;
             let run_dir = tmp
                 .path()
                 .join(format!("run_{scenario}_du_{direct_unpack}"));
-            let mut cfg = Config::with_base_dir(&run_dir);
-            cfg.direct_unpack = direct_unpack;
-            cfg.direct_write = true;
-            cfg.flat_unpack = true;
-            cfg.deobfuscate_final_filenames = false;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-
-            let eng = NzbEngine::new(cfg).unwrap();
-            let loops = eng.spawn_background_loops();
-            let add = eng
-                .add_nzb_bytes(
-                    &format!("{scenario}.nzb"),
-                    nzb.as_bytes(),
-                    AddJobOptions {
-                        name: Some(format!("Collision.{scenario}")),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let hist = await_job_history(&eng, &add.nzo_ids[0], 20).await;
+            let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+                run_dir,
+                Arc::clone(&bodies_arc),
+                2,
+                &format!("{scenario}.nzb"),
+                &nzb,
+                AddJobOptions {
+                    name: Some(format!("Collision.{scenario}")),
+                    ..Default::default()
+                },
+                |cfg| {
+                    cfg.direct_unpack = direct_unpack;
+                    cfg.flat_unpack = true;
+                },
+            )
+            .await;
             assert_eq!(
                 hist.status, "Completed",
                 "{scenario} (du={direct_unpack}) failed: {}",
@@ -866,8 +537,6 @@ async fn cross_set_filename_collision_equivalence_direct_unpack_on_vs_off() {
             );
             let final_dir = PathBuf::from(&hist.storage);
             snapshots.push(snapshot_dir_sha256(&final_dir));
-            loops.abort_all();
-            srv.abort();
         }
 
         let off_snap = &snapshots[0];
@@ -889,9 +558,9 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     let build_dir = tmp.path().join("build_pause");
     std::fs::create_dir_all(&build_dir).unwrap();
 
-    let ep1 = make_deterministic_payload(96 * 1024, 1111);
-    let ep2 = make_deterministic_payload(192 * 1024, 2222);
-    let ep3 = make_deterministic_payload(92 * 1024, 3333);
+    let ep1 = deterministic_payload(96 * 1024, 1111);
+    let ep2 = deterministic_payload(192 * 1024, 2222);
+    let ep3 = deterministic_payload(92 * 1024, 3333);
 
     let set_a = create_rar5_volumes(
         &[("Show.S01E01.mkv", ep1.as_slice())],
@@ -932,32 +601,25 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
         entries.push((name, p));
     }
     let gated_fidx = set_b_vol2_idx.expect("S01E02.part2.rar index");
-    let gated_mid = format!("<pause_pack-f{gated_fidx}-p1@multiset.test>");
+    let gated_mid = e2e_article_mid("pause_pack", gated_fidx, 1);
     let gate_open = Arc::new(AtomicBool::new(false));
 
     // 1 segment per volume so gating `S01E02.part2.rar` deterministically pauses right after Set A
     // completed and Set B unpacked volume 1 of 3!
     let (nzb, bodies) =
-        build_nzb_and_yenc_articles("pause_pack", &entries, 512 * 1024, &HashSet::new());
-    let (port, srv) =
-        spawn_mock_nntp_server(Arc::new(bodies), Some((gated_mid, Arc::clone(&gate_open)))).await;
+        build_e2e_nzb_and_yenc_articles("pause_pack", &entries, 512 * 1024, &HashSet::new());
+    let (port, srv) = spawn_mock_e2e_nntp_server(
+        Arc::new(bodies),
+        Some((gated_mid, Arc::clone(&gate_open))),
+    )
+    .await;
 
     let mut cfg = Config::with_base_dir(tmp.path().join("data_pause"));
     cfg.direct_unpack = true;
     cfg.direct_write = true;
     cfg.deobfuscate_final_filenames = false;
     cfg.articles_per_request = 1;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 1,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
+    cfg.servers = vec![e2e_sim_server_cfg(port, 1)];
 
     let eng = NzbEngine::new(cfg).unwrap();
     let add = eng
@@ -1029,7 +691,7 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
 
     // Resume and verify FullReuse + exact SHA-256 across all 3 episodes without re-feeding prior volumes!
     assert!(eng.resume_job(&nzo_id).unwrap());
-    let hist = await_job_history(&eng, &nzo_id, 20).await;
+    let hist = await_e2e_job_history(&eng, &nzo_id, 20).await;
     assert_eq!(
         hist.status, "Completed",
         "fail_message={}",
@@ -1071,9 +733,9 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     let final_dir = PathBuf::from(&hist.storage);
     let actual_hashes = snapshot_dir_sha256(&final_dir);
     let expected_hashes = BTreeMap::from([
-        ("Show.S01E01.mkv".to_string(), sha256_bytes(&ep1)),
-        ("Show.S01E02.mkv".to_string(), sha256_bytes(&ep2)),
-        ("Show.S01E03.mkv".to_string(), sha256_bytes(&ep3)),
+        ("Show.S01E01.mkv".to_string(), sha256_digest(&ep1)),
+        ("Show.S01E02.mkv".to_string(), sha256_digest(&ep2)),
+        ("Show.S01E03.mkv".to_string(), sha256_digest(&ep3)),
     ]);
     assert_eq!(actual_hashes, expected_hashes);
 
@@ -1090,7 +752,7 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
     {
         let build_dir = tmp.path().join("build_mixed_zip");
         std::fs::create_dir_all(&build_dir).unwrap();
-        let ep1 = make_deterministic_payload(72 * 1024, 5151);
+        let ep1 = deterministic_payload(72 * 1024, 5151);
         let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello multi-set Direct Unpack!\n";
 
         let set_a = create_rar5_volumes(
@@ -1104,7 +766,7 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
         let zip_path = build_dir.join("Subs.zip");
         std::fs::write(
             &zip_path,
-            build_stored_zip_bytes(&[("Show.S01E01.srt", srt)]),
+            build_test_stored_zip_archive(&[("Show.S01E01.srt", srt)]),
         )
         .unwrap();
 
@@ -1114,39 +776,20 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
             ("Subs.zip".to_string(), zip_path),
         ];
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles("mixed_zip", &entries, 32 * 1024, &HashSet::new());
-        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
-
-        let mut cfg = Config::with_base_dir(tmp.path().join("data_mixed_zip"));
-        cfg.direct_unpack = true;
-        cfg.direct_write = true;
-        cfg.deobfuscate_final_filenames = false;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
-
-        let eng = NzbEngine::new(cfg).unwrap();
-        let loops = eng.spawn_background_loops();
-        let add = eng
-            .add_nzb_bytes(
-                "MixedZip.nzb",
-                nzb.as_bytes(),
-                AddJobOptions {
-                    name: Some("Show.MixedZip".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let hist = await_job_history(&eng, &add.nzo_ids[0], 20).await;
+            build_e2e_nzb_and_yenc_articles("mixed_zip", &entries, 32 * 1024, &HashSet::new());
+        let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+            tmp.path().join("data_mixed_zip"),
+            Arc::new(bodies),
+            2,
+            "MixedZip.nzb",
+            &nzb,
+            AddJobOptions {
+                name: Some("Show.MixedZip".into()),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
         assert_eq!(
             hist.status, "Completed",
             "fail_message={}",
@@ -1178,13 +821,10 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
         let final_dir = PathBuf::from(&hist.storage);
         let actual_hashes = snapshot_dir_sha256(&final_dir);
         let expected_hashes = BTreeMap::from([
-            ("Show.S01E01.mkv".to_string(), sha256_bytes(&ep1)),
-            ("Show.S01E01.srt".to_string(), sha256_bytes(srt)),
+            ("Show.S01E01.mkv".to_string(), sha256_digest(&ep1)),
+            ("Show.S01E01.srt".to_string(), sha256_digest(srt)),
         ]);
         assert_eq!(actual_hashes, expected_hashes);
-
-        loops.abort_all();
-        srv.abort();
     }
 
     // 2. Intra-set + cross-set collision under `flat_unpack = true` where Set B was downloaded
@@ -1195,9 +835,9 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
     {
         let build_dir = tmp.path().join("build_intra_cross");
         std::fs::create_dir_all(&build_dir).unwrap();
-        let t_z1 = make_deterministic_payload(36 * 1024, 6101);
-        let t_z2 = make_deterministic_payload(38 * 1024, 6102);
-        let t_a0 = make_deterministic_payload(40 * 1024, 6103);
+        let t_z1 = deterministic_payload(36 * 1024, 6101);
+        let t_z2 = deterministic_payload(38 * 1024, 6102);
+        let t_a0 = deterministic_payload(40 * 1024, 6103);
 
         let set_z = create_rar5_volumes(
             &[
@@ -1226,49 +866,30 @@ async fn mixed_rar_and_zip_plus_intra_and_cross_set_collision_equivalence() {
             ("A_Disc.part2.rar".to_string(), set_a[1].clone()),
         ];
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles("intra_cross", &entries, 32 * 1024, &HashSet::new());
+            build_e2e_nzb_and_yenc_articles("intra_cross", &entries, 32 * 1024, &HashSet::new());
         let bodies_arc = Arc::new(bodies);
 
         let mut snaps = Vec::new();
         for direct_unpack in [false, true] {
-            let (port, srv) = spawn_mock_nntp_server(Arc::clone(&bodies_arc), None).await;
-            let mut cfg = Config::with_base_dir(
+            let (_eng, _id, hist) = run_e2e_direct_unpack_job(
                 tmp.path()
                     .join(format!("run_intra_cross_du_{direct_unpack}")),
-            );
-            cfg.direct_unpack = direct_unpack;
-            cfg.direct_write = true;
-            cfg.flat_unpack = true;
-            cfg.deobfuscate_final_filenames = false;
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-            let eng = NzbEngine::new(cfg).unwrap();
-            let loops = eng.spawn_background_loops();
-            let add = eng
-                .add_nzb_bytes(
-                    "IntraCross.nzb",
-                    nzb.as_bytes(),
-                    AddJobOptions {
-                        name: Some("Album.IntraCross".into()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let hist = await_job_history(&eng, &add.nzo_ids[0], 20).await;
+                Arc::clone(&bodies_arc),
+                2,
+                "IntraCross.nzb",
+                &nzb,
+                AddJobOptions {
+                    name: Some("Album.IntraCross".into()),
+                    ..Default::default()
+                },
+                |cfg| {
+                    cfg.direct_unpack = direct_unpack;
+                    cfg.flat_unpack = true;
+                },
+            )
+            .await;
             assert_eq!(hist.status, "Completed");
             snaps.push(snapshot_dir_sha256(&PathBuf::from(&hist.storage)));
-            loops.abort_all();
-            srv.abort();
         }
         assert_eq!(snaps[1], snaps[0]);
         assert!(snaps[0].contains_key("track.bin"));
@@ -1289,9 +910,9 @@ async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and
     let build_dir = tmp.path().join("build");
     std::fs::create_dir_all(&build_dir).unwrap();
 
-    let ep1 = make_deterministic_payload(64 * 1024, 501);
-    let ep2 = make_deterministic_payload(64 * 1024, 502);
-    let ep3 = make_deterministic_payload(64 * 1024, 503);
+    let ep1 = deterministic_payload(64 * 1024, 501);
+    let ep2 = deterministic_payload(64 * 1024, 502);
+    let ep3 = deterministic_payload(64 * 1024, 503);
 
     let set1 = create_rar5_volumes(
         &[("Show.S01E01.mkv", ep1.as_slice())],
@@ -1363,23 +984,13 @@ async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and
     // deleted via `delete_job(..., true)` BEFORE postproc ever runs.
     {
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles("p303_del", &base_files, 32 * 1024, &HashSet::new());
-        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
+            build_e2e_nzb_and_yenc_articles("p303_del", &base_files, 32 * 1024, &HashSet::new());
+        let (port, srv) = spawn_mock_e2e_nntp_server(Arc::new(bodies), None).await;
 
         let mut cfg = Config::with_base_dir(tmp.path().join("data_del"));
         cfg.direct_unpack = true;
         cfg.direct_write = true;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
+        cfg.servers = vec![e2e_sim_server_cfg(port, 2)];
 
         let eng = NzbEngine::new(cfg).unwrap();
         eng.pause_pp();
@@ -1468,24 +1079,14 @@ async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and
         sfv_files.push(("release.sfv".to_string(), bad_sfv_path));
 
         let (nzb, bodies) =
-            build_nzb_and_yenc_articles("p303_sfv", &sfv_files, 32 * 1024, &HashSet::new());
-        let (port, srv) = spawn_mock_nntp_server(Arc::new(bodies), None).await;
+            build_e2e_nzb_and_yenc_articles("p303_sfv", &sfv_files, 32 * 1024, &HashSet::new());
+        let (port, srv) = spawn_mock_e2e_nntp_server(Arc::new(bodies), None).await;
 
         let mut cfg = Config::with_base_dir(tmp.path().join("data_sfv"));
         cfg.direct_unpack = true;
         cfg.direct_write = true;
         cfg.sfv_check = true;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
+        cfg.servers = vec![e2e_sim_server_cfg(port, 2)];
 
         let eng = NzbEngine::new(cfg).unwrap();
         eng.pause_pp();
@@ -1508,7 +1109,7 @@ async fn codex_p3_03_multiset_metadata_bound_to_extract_report_on_delete_job_and
         // Resume postproc: Step 1 SFV check fails before reaching `run_unpack_stage`.
         eng.resume_pp();
         let loops = eng.spawn_background_loops();
-        let hist = await_job_history(&eng, &nzo_id, 20).await;
+        let hist = await_e2e_job_history(&eng, &nzo_id, 20).await;
         loops.abort_all();
         srv.abort();
 

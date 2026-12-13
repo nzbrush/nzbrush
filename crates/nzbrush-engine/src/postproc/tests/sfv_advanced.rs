@@ -3,9 +3,6 @@ use super::*;
 #[tokio::test]
 async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = (0..(64 * 1024))
@@ -47,85 +44,14 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     .into_bytes();
 
     let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let mut cfg = Config::with_base_dir(&base);
-        cfg.deobfuscate_final_filenames = false;
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
+        let mut h = PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
             pp_level,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
-    };
-
-    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
-        store
-            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
-            .unwrap();
+            file_specs,
+        );
+        h.no_deobfuscate();
+        h
     };
 
     // ==================== F1: Duplicate SFV entries ====================
@@ -205,50 +131,32 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
         if two_sfvs {
             specs.push(("x.sfv", &[1]));
         }
-        let (cfg, store, mut job) = make_env(tag, pp_level, &specs);
+        let mut h = make_env(tag, pp_level, &specs);
         let sfv_bytes = format!("x.bin {t1_crc:08x}\r\n").into_bytes();
         // `x.bin` absent on disk; `x.1.bin` intact.
-        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.1.bin", &t1);
+        h.write_work_file("x.sfv", &sfv_bytes);
         if two_sfvs {
-            std::fs::write(job.work_dir.join("x.1.sfv"), &sfv_bytes).unwrap();
+            h.write_work_file("x.1.sfv", &sfv_bytes);
         }
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_segment_missing(0, 1);
+        h.mark_file_completed(1, t1.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
         if two_sfvs {
-            mark_intact_1seg(&store, &job.nzo_id, 3, sfv_bytes.len() as u64);
+            h.mark_file_completed(3, sfv_bytes.len() as u64);
         }
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            t1.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(t1.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), t1);
                 assert!(!final_dir.join("x.1.bin").exists());
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "{tag}: expected SFV verified 1 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
@@ -262,7 +170,7 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
         ("f2_v_miss_unpack", PostProcessLevel::Unpack),
         ("f2_v_miss_delete", PostProcessLevel::Delete),
     ] {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             tag,
             pp_level,
             &[
@@ -274,39 +182,21 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
                 ("nr.sfv", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
         // `nr.part2.rar` intentionally absent
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
-        std::fs::write(job.work_dir.join("nr.sfv"), &nr_sfv_bytes).unwrap();
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
+        h.write_work_file("nr.sfv", &nr_sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 5, nr_sfv_bytes.len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.mark_file_completed(2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
+        h.mark_file_completed(5, nr_sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -345,38 +235,20 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // 2c. `v_case_miss` & `v_sub_miss`: absent `X.BIN` + intact `x.1.bin` + SFV with
     //     `sub\x.bin <crc>` -> Completed, canonical `X.BIN` published, no `x.1.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2_v_sub_case_miss",
             PostProcessLevel::Repair,
             &[("X.BIN", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("sub\\x.bin {t1_crc:08x}\r\n").into_bytes();
         // `X.BIN` absent; deduped second entry is `x.1.bin`.
-        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.write_work_file("x.1.bin", &t1);
+        h.write_work_file("x.sfv", &sfv_bytes);
+        h.mark_segment_missing(0, 1);
+        h.mark_file_completed(1, t1.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            t1.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(t1.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -390,7 +262,7 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // 2d. `d2b@Unpack`: absent `nr.part2.rar` + intact `nr.part2.1.rar` WITHOUT SFV at
     //     `pp=Unpack` -> extracts `payload.bin` AND publishes canonical `nr.part1..4.rar`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2_d2b_unpack_nosfv",
             PostProcessLevel::Unpack,
             &[
@@ -401,36 +273,18 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
                 ("nr.part4.rar", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.mark_file_completed(2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -450,34 +304,16 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // 2e. Negative control `o_dm_miss_nosfv`: absent non-archive `x.bin` + intact `x.1.bin`
     //     WITHOUT SFV -> MUST FAIL!
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2_neg_o_dm_miss_nosfv",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.bin", &[1])],
         );
-        std::fs::write(job.work_dir.join("x.1.bin"), &t1).unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, t1.len() as u64);
+        h.write_work_file("x.1.bin", &t1);
+        h.mark_segment_missing(0, 1);
+        h.mark_file_completed(1, t1.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            t1.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(t1.len() as u64).run_ok().await;
 
         assert!(
             matches!(res, PostProcResult::Failed { .. }),
@@ -491,45 +327,27 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     {
         let all_zero = vec![0u8; 8192];
         let all_zero_crc = crc32fast::hash(&all_zero);
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2b_x_zz0",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("x.bin {all_zero_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &all_zero).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &all_zero).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &all_zero);
+        h.write_work_file("x.1.bin", &all_zero);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 1);
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 0, &[(2, 4096, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(2, 4096, 4096, 0)], 4096)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(1, 8192);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -546,45 +364,27 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     half_zero[4096..].copy_from_slice(&t1[..4096]);
     let half_zero_crc = crc32fast::hash(&half_zero);
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2b_x_zz1",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("x.bin {half_zero_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), vec![0u8; 4096]).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &[0u8; 4096]);
+        h.write_work_file("x.1.bin", &half_zero);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 0, &[(1, 0, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(1, 8192);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -598,42 +398,24 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // 3c. Negative `o_zab0` (NO SFV): all-zero verified seg + missing seg + intact `x.1.bin`
     //     WITHOUT SFV -> MUST FAIL!
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2b_neg_o_zab0",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.bin", &[1])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), vec![0u8; 4096]).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
+        h.write_work_file("x.bin", &[0u8; 4096]);
+        h.write_work_file("x.1.bin", &half_zero);
 
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 0, &[(1, 0, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
+        h.mark_file_completed(1, 8192);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         assert!(
             matches!(res, PostProcResult::Failed { .. }),
@@ -644,7 +426,7 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // 3d. Negative `w_zab` (WITH SFV, mismatching verified byte): even when `x.sfv` confirms
     //     `x.1.bin`, ANY mismatching byte in `x.bin`'s verified segment MUST FAIL!
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2b_neg_w_zab",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.bin", &[1]), ("x.sfv", &[1])],
@@ -652,39 +434,21 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
         let sfv_bytes = format!("x.bin {half_zero_crc:08x}\r\n").into_bytes();
         let mut wrong_seg1 = vec![0u8; 4096];
         wrong_seg1[100] = 0x55;
-        std::fs::write(job.work_dir.join("x.bin"), &wrong_seg1).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &half_zero).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &wrong_seg1);
+        h.write_work_file("x.1.bin", &half_zero);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 4096, 0)], 4096)
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 0, &[(1, 0, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, 8192);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(1, 8192);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         assert!(
             matches!(res, PostProcResult::Failed { .. }),
@@ -698,43 +462,25 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     {
         let all_zero = vec![0u8; 8192];
         let all_zero_crc = crc32fast::hash(&all_zero);
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "f2b_neg_all_zero_no_sibling",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("x.bin {all_zero_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &all_zero).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &all_zero);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(1, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 1);
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 0, &[(2, 4096, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(2, 4096, 4096, 0)], 4096)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, stages, .. } => {
@@ -759,38 +505,25 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
     // ==================== F3: Flattened basename CRC selection (`o_cd`, `o_cdr`) ====================
     // 4a. `o_cd` (normal order) and `o_cdr` (reversed order) both pass SFV and complete.
     for (tag, first_bytes, second_bytes) in [("f3_o_cd", &t1, &t2), ("f3_o_cdr", &t2, &t1)] {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             tag,
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes =
             format!("CD1\\x.bin {t1_crc:08x}\r\nCD2\\x.bin {t2_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), first_bytes).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), second_bytes).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", first_bytes);
+        h.write_work_file("x.1.bin", second_bytes);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, first_bytes.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, second_bytes.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, first_bytes.len() as u64);
+        h.mark_file_completed(1, second_bytes.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (first_bytes.len() + second_bytes.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((first_bytes.len() + second_bytes.len()) as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -803,10 +536,10 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
                     *second_bytes
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
                     "{tag}: expected SFV verified 2 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
@@ -861,10 +594,7 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
 #[tokio::test]
 async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
     use nzbrush_core::rar_recovery::append_rar5_recovery_record;
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     // Helper unit assertions for `sfv_entry_subdir_lower`.
     assert_eq!(fs_ops::sfv_entry_subdir_lower("x.bin"), None);
@@ -889,85 +619,14 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
 
     let tmp = tempfile::tempdir().unwrap();
     let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let mut cfg = Config::with_base_dir(&base);
-        cfg.deobfuscate_final_filenames = false;
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
+        let mut h = PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
             pp_level,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
-    };
-
-    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
-        store
-            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
-            .unwrap();
+            file_specs,
+        );
+        h.no_deobfuscate();
+        h
     };
 
     // ==================== P2-1: RAR5-RR + SFV with missing/omitted zero-padding segment ====================
@@ -1023,23 +682,16 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                 } else {
                     &all_seg_nums
                 };
-                let (cfg, store, mut job) =
-                    make_env(&tag, pp_level, &[("rr.rar", rar_segs), ("rr.sfv", &[1])]);
-                std::fs::write(job.work_dir.join("rr.rar"), &rr_bytes).unwrap();
-                std::fs::write(job.work_dir.join("rr.sfv"), &rr_sfv).unwrap();
+                let mut h = make_env(&tag, pp_level, &[("rr.rar", rar_segs), ("rr.sfv", &[1])]);
+                h.write_work_file("rr.rar", &rr_bytes);
+                h.write_work_file("rr.sfv", &rr_sfv);
 
                 let mut verified_batch = Vec::new();
                 let mut verified_bytes = 0u64;
                 for sidx in 0..num_segs {
                     if sidx == zero_seg_idx {
                         if !omit_mode {
-                            store
-                                .mark_segments_state_batch(
-                                    &job.nzo_id,
-                                    0,
-                                    &[(sidx as u32 + 1, SegmentState::Missing, 1)],
-                                )
-                                .unwrap();
+                            h.mark_segment_missing(0, sidx as u32 + 1);
                         }
                         continue;
                     }
@@ -1049,31 +701,15 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                     verified_batch.push((sidx as u32 + 1, start, len, scrc));
                     verified_bytes += len;
                 }
-                store
-                    .mark_segments_verified_batch(&job.nzo_id, 0, &verified_batch, verified_bytes)
+                h.store
+                    .mark_segments_verified_batch(h.nzo_id(), 0, &verified_batch, verified_bytes)
                     .unwrap();
-                store
-                    .update_job_file_meta(&job.nzo_id, 0, Some(rr_bytes.len() as u64), None, false)
+                h.store
+                    .update_job_file_meta(h.nzo_id(), 0, Some(rr_bytes.len() as u64), None, false)
                     .unwrap();
-                mark_intact_1seg(&store, &job.nzo_id, 1, rr_sfv.len() as u64);
+                h.mark_file_completed(1, rr_sfv.len() as u64);
 
-                let res = run_post_processing(
-                    &cfg,
-                    &store,
-                    &mut job,
-                    "alt.binaries.test",
-                    1,
-                    10,
-                    rr_bytes.len() as u64,
-                    None,
-                    None,
-                    None,
-                    &NoopPar2Fetcher,
-                    &FaultInjector::new(),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await
-                .unwrap();
+                let res = h.bytes_tried(rr_bytes.len() as u64).run_ok().await;
 
                 match res {
                     PostProcResult::Completed { final_dir, .. } => {
@@ -1095,10 +731,10 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                             );
                         }
                         assert!(
-                            job.stage_log.iter().any(|s| s.name == "Verify"
+                            h.job.stage_log.iter().any(|s| s.name == "Verify"
                                 && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                             "{tag}: expected SFV verified 1 file(s), got {:?}",
-                            job.stage_log
+                            h.job.stage_log
                         );
                     }
                     other => panic!("{tag}: expected Completed, got {other:?}"),
@@ -1162,7 +798,7 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
             format!("x.bin {t1_crc:08x}\r\n"),
         ),
     ] {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             tag,
             PostProcessLevel::Repair,
             &[
@@ -1171,30 +807,14 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                 (second_sfv_name, &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &t1).unwrap();
-        std::fs::write(job.work_dir.join(first_sfv_name), &first_sfv_body).unwrap();
-        std::fs::write(job.work_dir.join(second_sfv_name), &second_sfv_body).unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 0, t1.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, first_sfv_body.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, second_sfv_body.len() as u64);
+        h.write_work_file("x.bin", &t1);
+        h.write_work_file(first_sfv_name, first_sfv_body.as_bytes());
+        h.write_work_file(second_sfv_name, second_sfv_body.as_bytes());
+        h.mark_file_completed(0, t1.len() as u64);
+        h.mark_file_completed(1, first_sfv_body.len() as u64);
+        h.mark_file_completed(2, second_sfv_body.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            t1.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(t1.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1281,7 +901,7 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                     _ => unreachable!(),
                 };
                 let tag = format!("p2_2_{order_tag}_{pp_tag}");
-                let (cfg, store, mut job) = make_env(
+                let mut h = make_env(
                     &tag,
                     pp_level,
                     &[
@@ -1294,19 +914,19 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                         (s2_name, &[1]),
                     ],
                 );
-                std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-                std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_v2).unwrap();
-                std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-                std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-                std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
-                std::fs::write(job.work_dir.join(s1_name), s1_bytes).unwrap();
-                std::fs::write(job.work_dir.join(s2_name), s2_bytes).unwrap();
+                h.write_work_file("nr.part1.rar", &v_bytes[0]);
+                h.write_work_file("nr.part2.rar", &damaged_v2);
+                h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+                h.write_work_file("nr.part3.rar", &v_bytes[2]);
+                h.write_work_file("nr.part4.rar", &v_bytes[3]);
+                h.write_work_file(s1_name, s1_bytes);
+                h.write_work_file(s2_name, s2_bytes);
 
-                mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
+                h.mark_file_completed(0, v_bytes[0].len() as u64);
                 let tail_len = (v_bytes[1].len() - hole_end) as u64;
-                store
+                h.store
                     .mark_segments_verified_batch(
-                        &job.nzo_id,
+                        h.nzo_id(),
                         1,
                         &[
                             (1, 0, 4096, crc32fast::hash(&v_bytes[1][..4096])),
@@ -1320,41 +940,23 @@ async fn sfv_round19_p2_1_rar5_rr_zero_hole_and_p2_2_flat_subpath_multi_sfv() {
                         4096 + tail_len,
                     )
                     .unwrap();
-                store
-                    .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
-                    .unwrap();
-                store
+                h.mark_segment_missing(1, 2);
+                h.store
                     .update_job_file_meta(
-                        &job.nzo_id,
+                        h.nzo_id(),
                         1,
                         Some(v_bytes[1].len() as u64),
                         None,
                         false,
                     )
                     .unwrap();
-                mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-                mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-                mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
-                mark_intact_1seg(&store, &job.nzo_id, 5, s1_bytes.len() as u64);
-                mark_intact_1seg(&store, &job.nzo_id, 6, s2_bytes.len() as u64);
+                h.mark_file_completed(2, v_bytes[1].len() as u64);
+                h.mark_file_completed(3, v_bytes[2].len() as u64);
+                h.mark_file_completed(4, v_bytes[3].len() as u64);
+                h.mark_file_completed(5, s1_bytes.len() as u64);
+                h.mark_file_completed(6, s2_bytes.len() as u64);
 
-                let res = run_post_processing(
-                    &cfg,
-                    &store,
-                    &mut job,
-                    "alt.binaries.test",
-                    1,
-                    10,
-                    payload.len() as u64,
-                    None,
-                    None,
-                    None,
-                    &NoopPar2Fetcher,
-                    &FaultInjector::new(),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await
-                .unwrap();
+                let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
                 match res {
                     PostProcResult::Completed { final_dir, .. } => {

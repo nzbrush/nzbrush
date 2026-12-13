@@ -479,66 +479,11 @@ pub(super) async fn unpack_outer_archives_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fault::FaultInjector;
+    use crate::postproc::tests::{build_test_stored_zip_archive, PostProcTestHarness};
     use crate::scripts::PostProcScriptContext;
-    use nzbrush_core::config::{Config, PostProcessLevel, Priority};
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
-    use nzbrush_core::state::{JobRecord, JobSource, StageLogEntry, StateStore};
+    use nzbrush_core::state::StageLogEntry;
     use nzbrush_core::storage::StorageProfileParams;
     use std::collections::HashSet;
-
-    fn make_single_entry_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
-        let name_b = entry_name.as_bytes();
-        let crc = crc32fast::hash(payload);
-        let len = payload.len() as u32;
-        let mut out = Vec::new();
-        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name_b);
-        out.extend_from_slice(payload);
-
-        let cd_offset = out.len() as u32;
-        let mut cd = Vec::new();
-        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&crc.to_le_bytes());
-        cd.extend_from_slice(&len.to_le_bytes());
-        cd.extend_from_slice(&len.to_le_bytes());
-        cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(name_b);
-
-        let cd_len = cd.len() as u32;
-        out.extend_from_slice(&cd);
-        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&cd_len.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
 
     #[test]
     fn parallel_unpack_storage_profile_caps_hdd_to_two_and_ssd_to_four() {
@@ -578,85 +523,24 @@ mod tests {
     async fn parallel_unpack_extracts_multiple_sets_under_hdd_and_ssd_profiles() {
         for profile in [StorageIoProfile::Hdd, StorageIoProfile::Ssd] {
             let tmp = tempfile::tempdir().unwrap();
-            let mut cfg = Config::with_base_dir(tmp.path().join("data"));
-            cfg.storage_io_profile = profile;
-            cfg.ensure_dirs().unwrap();
+            let arch_names = ["set_0.zip", "set_1.zip", "set_2.zip", "set_3.zip"];
+            let mut h = PostProcTestHarness::new(&tmp.path().join("data"), "multi_zip_job", &arch_names);
+            h.cfg.storage_io_profile = profile;
+            h.job.status = JobStatus::Unpacking;
+            h.job.category = "*".into();
 
-            let work_dir = cfg.download_dir.join("multi_zip_job");
-            let unpack_staging = work_dir.join("_UNPACK_");
+            let unpack_staging = h.work_dir().join("_UNPACK_");
             std::fs::create_dir_all(&unpack_staging).unwrap();
 
             let mut first_archives = Vec::new();
-            let mut nzb_files = Vec::new();
-            for idx in 0..4 {
-                let arch_name = format!("set_{idx}.zip");
+            for (idx, arch_name) in arch_names.iter().enumerate() {
                 let member_name = format!("out_{idx}.bin");
                 let payload = format!("payload-{profile:?}-{idx}").into_bytes();
-                let zip_bytes = make_single_entry_zip(&member_name, &payload);
-                let arch_path = work_dir.join(&arch_name);
-                std::fs::write(&arch_path, &zip_bytes).unwrap();
-                first_archives.push(arch_path);
-                nzb_files.push(NzbFile {
-                    poster: "test@example.com".into(),
-                    date: 1_700_000_000,
-                    subject: format!("\"{arch_name}\" yEnc (1/1)"),
-                    filename: arch_name,
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: 512,
-                        message_id: format!("seg_{idx}@test"),
-                    }],
-                });
+                let zip_bytes = build_test_stored_zip_archive(&[(&member_name, &payload)]);
+                first_archives.push(h.write_work_file(arch_name, &zip_bytes));
             }
 
-            let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-            let mut job = JobRecord {
-                nzo_id: format!("nzo_par_{profile:?}"),
-                name: "multi_zip_job".into(),
-                source: JobSource {
-                    kind: "local".into(),
-                    origin: "test".into(),
-                    original_filename: Some("multi.nzb".into()),
-                },
-                category: "*".into(),
-                priority: Priority::Normal,
-                pp_level: PostProcessLevel::Delete,
-                script: "None".into(),
-                password: None,
-                status: JobStatus::Unpacking,
-                paused: false,
-                fail_message: String::new(),
-                recovered_incomplete: false,
-                recovered_files: 0,
-                recovered_segments: 0,
-                warnings: Vec::new(),
-                content_hash: format!("hash_par_{profile:?}"),
-                failure_url: None,
-                work_dir: work_dir.clone(),
-                final_dir: None,
-                queue_order: 0,
-                created_at: 1_700_000_000,
-                completed_at: None,
-                bytes_total: 0,
-                bytes_downloaded: 0,
-                post_date: None,
-                retry_count: 0,
-                pre_check_done: false,
-                duplicate_of: None,
-                published: false,
-                stage_log: Vec::new(),
-            };
-            let nzb = NzbDocument {
-                meta: NzbMeta::default(),
-                files: nzb_files,
-                content_hash: job.content_hash.clone(),
-            };
-            store.insert_job(&job, &nzb).unwrap();
-
             let mut work_files = first_archives.clone();
-            let faults = FaultInjector::default();
-            let cancel = Arc::new(AtomicBool::new(false));
             let mut outer_rar_recovery_attempted = false;
             let mut stages: Vec<StageLogEntry> = Vec::new();
             let mut unpack_actions = Vec::new();
@@ -670,14 +554,14 @@ mod tests {
             let mut archive_source_files = HashSet::new();
 
             let mut fold_ctx = OuterUnpackFoldCtx {
-                cfg: &cfg,
-                store: &store,
-                job: &mut job,
+                cfg: &h.cfg,
+                store: &h.store,
+                job: &mut h.job,
                 primary_group: "alt.binaries.test",
                 passwords: &[],
                 pw_sources: "none",
-                faults: &faults,
-                cancel: &cancel,
+                faults: &h.faults,
+                cancel: &h.cancel,
                 unpack_staging: &unpack_staging,
                 outer_rar_recovery_attempted: &mut outer_rar_recovery_attempted,
                 stages: &mut stages,

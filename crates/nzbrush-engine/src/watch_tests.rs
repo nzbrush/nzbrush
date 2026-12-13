@@ -306,61 +306,79 @@ fn build_watch_test_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn watch_scan_rehydrates_persisted_state_after_unmount_and_dir_switch() {
-    use crate::engine::NzbEngine;
-    use nzbrush_core::config::Config;
-    use nzbrush_core::state::StateStore;
+fn setup_watch_pre_script_engine(
+    tmp: &Path,
+    watch_dir: &Path,
+    script_name: &str,
+    step_name: &str,
+    step_actions_sh: &str,
+) -> (
+    std::sync::Arc<crate::engine::NzbEngine>,
+    nzbrush_core::state::StateStore,
+    PathBuf,
+    RestoreDirModeOnDrop,
+) {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = tempdir().unwrap();
-    let watch_dir_a = tmp.path().join("watch_mount_a");
-    let watch_dir_b = tmp.path().join("watch_mount_b");
-    let unmounted_backup = tmp.path().join("watch_mount_a_unmounted");
-    let script_dir = tmp.path().join("scripts");
-    let data_dir = tmp.path().join("data");
-    std::fs::create_dir_all(&watch_dir_a).unwrap();
-    std::fs::create_dir_all(&watch_dir_b).unwrap();
+    let script_dir = tmp.join("scripts");
+    let data_dir = tmp.join("data");
     std::fs::create_dir_all(&script_dir).unwrap();
 
-    let mut cfg = Config::with_base_dir(&data_dir);
+    let mut cfg = nzbrush_core::config::Config::with_base_dir(&data_dir);
     let download_dir = cfg.download_dir.clone();
     std::fs::create_dir_all(&download_dir).unwrap();
-    let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
-    let _wa_guard = RestoreDirModeOnDrop(watch_dir_a.clone());
-    let _wb_guard = RestoreDirModeOnDrop(unmounted_backup.clone());
+    let dl_guard = RestoreDirModeOnDrop(download_dir.clone());
 
-    let step_file = tmp.path().join("pre_script_step");
-    let script_path = script_dir.join("unmount_test_pre.sh");
-    // Call 1 (done.nzb): chmod watch_dir_a 0555 so claim file cannot be removed after ingest.
-    // Call 2 (batch.zip -> a.nzb): succeed.
-    // Call 3 (batch.zip -> b.nzb): chmod download_dir 0555 to force transient error on entry 1.
-    // Call 4+ (remounted batch.zip -> b.nzb): succeed.
+    let step_file = tmp.join(step_name);
+    let script_path = script_dir.join(script_name);
     let script_body = format!(
         "#!/bin/sh\n\
          n=0\n\
          if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
          n=$((n + 1))\n\
          echo \"$n\" > \"{step}\"\n\
-         if [ \"$n\" -eq 1 ]; then\n\
-           chmod 0555 \"{wa}\"\n\
-         elif [ \"$n\" -eq 3 ]; then\n\
-           chmod 0555 \"{dl}\"\n\
-         fi\n\
+         {actions}\n\
          echo 1\n",
         step = step_file.display(),
-        wa = watch_dir_a.display(),
-        dl = download_dir.display(),
+        actions = step_actions_sh.replace("{DL}", &download_dir.display().to_string()),
     );
     std::fs::write(&script_path, script_body).unwrap();
     std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    cfg.watch_dir = Some(watch_dir_a.clone());
+    cfg.watch_dir = Some(watch_dir.to_path_buf());
     cfg.script_dir = Some(script_dir);
-    cfg.pre_script = Some("unmount_test_pre.sh".into());
+    cfg.pre_script = Some(script_name.into());
 
-    let engine = NzbEngine::new(cfg).unwrap();
-    let store = StateStore::open(engine.state_db_path()).unwrap();
+    let engine = crate::engine::NzbEngine::new(cfg).unwrap();
+    let store = nzbrush_core::state::StateStore::open(engine.state_db_path()).unwrap();
+    (engine, store, download_dir, dl_guard)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_scan_rehydrates_persisted_state_after_unmount_and_dir_switch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let watch_dir_a = tmp.path().join("watch_mount_a");
+    let watch_dir_b = tmp.path().join("watch_mount_b");
+    let unmounted_backup = tmp.path().join("watch_mount_a_unmounted");
+    std::fs::create_dir_all(&watch_dir_a).unwrap();
+    std::fs::create_dir_all(&watch_dir_b).unwrap();
+    let _wa_guard = RestoreDirModeOnDrop(watch_dir_a.clone());
+    let _wb_guard = RestoreDirModeOnDrop(unmounted_backup.clone());
+
+    let actions = format!(
+        "if [ \"$n\" -eq 1 ]; then chmod 0555 \"{wa}\"; elif [ \"$n\" -eq 3 ]; then chmod 0555 \"{{DL}}\"; fi",
+        wa = watch_dir_a.display(),
+    );
+    let (engine, store, download_dir, _dl_guard) = setup_watch_pre_script_engine(
+        tmp.path(),
+        &watch_dir_a,
+        "unmount_test_pre.sh",
+        "pre_script_step",
+        &actions,
+    );
 
     // Phase 1: ingest done.nzb with watch_dir_a turning read-only mid-ingest so a cleanup-only
     // `.nzbrush_claim_*_done.nzb` file and `"ingested"` SQLite row persist.
@@ -495,54 +513,21 @@ async fn watch_scan_rehydrates_persisted_state_after_unmount_and_dir_switch() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_scan_serializes_concurrent_scans_preserving_partial_progress() {
-    use crate::engine::NzbEngine;
-    use nzbrush_core::config::Config;
-    use nzbrush_core::state::StateStore;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
     let tmp = tempdir().unwrap();
     let watch_dir = tmp.path().join("watch_concurrent");
-    let script_dir = tmp.path().join("scripts");
-    let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&watch_dir).unwrap();
-    std::fs::create_dir_all(&script_dir).unwrap();
 
-    let mut cfg = Config::with_base_dir(&data_dir);
-    let download_dir = cfg.download_dir.clone();
-    std::fs::create_dir_all(&download_dir).unwrap();
-    let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
-
-    let step_file = tmp.path().join("conc_step");
-    let script_path = script_dir.join("conc_pre.sh");
-    // Call 1 (a.nzb): succeed.
-    // Call 2 (b.nzb): chmod download_dir 0555 to create partial progress in SQLite.
-    // Call 3 (b.nzb during concurrent scans): brief sleep while holding watch_scan_lock.
-    let script_body = format!(
-        "#!/bin/sh\n\
-         n=0\n\
-         if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
-         n=$((n + 1))\n\
-         echo \"$n\" > \"{step}\"\n\
-         if [ \"$n\" -eq 2 ]; then\n\
-           chmod 0555 \"{dl}\"\n\
-         elif [ \"$n\" -eq 3 ]; then\n\
-           sleep 0.05\n\
-         fi\n\
-         echo 1\n",
-        step = step_file.display(),
-        dl = download_dir.display(),
+    let (engine, store, download_dir, _dl_guard) = setup_watch_pre_script_engine(
+        tmp.path(),
+        &watch_dir,
+        "conc_pre.sh",
+        "conc_step",
+        "if [ \"$n\" -eq 2 ]; then chmod 0555 \"{DL}\"; elif [ \"$n\" -eq 3 ]; then sleep 0.05; fi",
     );
-    std::fs::write(&script_path, script_body).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    cfg.watch_dir = Some(watch_dir.clone());
-    cfg.script_dir = Some(script_dir);
-    cfg.pre_script = Some("conc_pre.sh".into());
-
-    let engine = Arc::new(NzbEngine::new(cfg).unwrap());
-    let store = StateStore::open(engine.state_db_path()).unwrap();
 
     let nzb_a = make_watch_test_nzb("ConcAlpha", "conc-seg-a");
     let nzb_b = make_watch_test_nzb("ConcBeta", "conc-seg-b");
@@ -684,53 +669,26 @@ fn watch_restore_claim_if_unoccupied_and_atomic_noreplace_helper() {
 #[cfg(unix)]
 #[tokio::test]
 async fn watch_scan_preserves_persisted_state_when_mountpoint_dir_becomes_empty_and_remounts() {
-    use crate::engine::NzbEngine;
-    use nzbrush_core::config::Config;
-    use nzbrush_core::state::StateStore;
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().unwrap();
     let watch_dir = tmp.path().join("watch_mountpoint");
     let unmounted_staging = tmp.path().join("unmounted_staging");
-    let script_dir = tmp.path().join("scripts");
-    let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&watch_dir).unwrap();
     std::fs::create_dir_all(&unmounted_staging).unwrap();
-    std::fs::create_dir_all(&script_dir).unwrap();
-
-    let mut cfg = Config::with_base_dir(&data_dir);
-    let download_dir = cfg.download_dir.clone();
-    std::fs::create_dir_all(&download_dir).unwrap();
-    let _dl_guard = RestoreDirModeOnDrop(download_dir.clone());
     let _wd_guard = RestoreDirModeOnDrop(watch_dir.clone());
 
-    let step_file = tmp.path().join("empty_mount_step");
-    let script_path = script_dir.join("empty_mount_pre.sh");
-    let script_body = format!(
-        "#!/bin/sh\n\
-         n=0\n\
-         if [ -f \"{step}\" ]; then n=$(cat \"{step}\"); fi\n\
-         n=$((n + 1))\n\
-         echo \"$n\" > \"{step}\"\n\
-         if [ \"$n\" -eq 1 ]; then\n\
-           chmod 0555 \"{wd}\"\n\
-         elif [ \"$n\" -eq 3 ]; then\n\
-           chmod 0555 \"{dl}\"\n\
-         fi\n\
-         echo 1\n",
-        step = step_file.display(),
+    let actions = format!(
+        "if [ \"$n\" -eq 1 ]; then chmod 0555 \"{wd}\"; elif [ \"$n\" -eq 3 ]; then chmod 0555 \"{{DL}}\"; fi",
         wd = watch_dir.display(),
-        dl = download_dir.display(),
     );
-    std::fs::write(&script_path, script_body).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    cfg.watch_dir = Some(watch_dir.clone());
-    cfg.script_dir = Some(script_dir);
-    cfg.pre_script = Some("empty_mount_pre.sh".into());
-
-    let engine = NzbEngine::new(cfg).unwrap();
-    let store = StateStore::open(engine.state_db_path()).unwrap();
+    let (engine, store, download_dir, _dl_guard) = setup_watch_pre_script_engine(
+        tmp.path(),
+        &watch_dir,
+        "empty_mount_pre.sh",
+        "empty_mount_step",
+        &actions,
+    );
 
     // Phase 1: ingest done.nzb while watch_dir turns 0555 -> cleanup-only claim + "ingested" row.
     let done_nzb = watch_dir.join("done.nzb");

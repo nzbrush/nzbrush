@@ -3,10 +3,7 @@ use super::*;
 #[tokio::test]
 async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_data_checks() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
     use nzbrush_core::rar_recovery::append_rar5_recovery_record;
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let x_bin: Vec<u8> = (0..(12 * 1024))
@@ -17,89 +14,12 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     let x_nfo_crc = crc32fast::hash(&x_nfo_intact);
 
     let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let cfg = Config::with_base_dir(&base);
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
-    };
-
-    let mark_complete_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
-        store
-            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
-            .unwrap();
+        PostProcTestHarness::with_file_segments(&tmp.path().join(tag), tag, pp_level, file_specs)
     };
 
     // 1. s1: intact x.bin + damaged x.nfo + complete x.sfv listing both x.bin and x.nfo at pp=Repair -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_s1_damaged_nfo",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.nfo", &[1, 2]), ("x.sfv", &[1])],
@@ -107,53 +27,35 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\nx.nfo {x_nfo_crc:08x}\r\n").into_bytes();
         let mut damaged_nfo = x_nfo_intact.clone();
         damaged_nfo[0..10].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.nfo"), &damaged_nfo).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.nfo", &damaged_nfo);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(2, 10, (damaged_nfo.len() - 10) as u64, 0)],
                 damaged_nfo.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(damaged_nfo.len() as u64), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(damaged_nfo.len() as u64), None, false)
             .unwrap();
-        mark_complete_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "expected SFV verified 1 file(s) in Verify stage, got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("s1 damaged nfo: expected Completed, got {other:?}"),
@@ -162,38 +64,20 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 
     // 1b. s1 (missing x.nfo): intact x.bin + missing x.nfo + complete x.sfv at pp=Repair -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_s1_missing_nfo",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.nfo", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_complete_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -205,60 +89,42 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 
     // 2. s3a: intact x.bin + incomplete x.sfv (missing seg 1 -> leading NUL hole) at pp=Repair -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_s3a_nul_hole",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.sfv", &[1, 2])],
         );
         let mut sfv_hole = vec![0u8; 64];
         sfv_hole.extend_from_slice(b"corrupt_tail_no_hex_here\n");
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_hole).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_hole);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(2, 64, (sfv_hole.len() - 64) as u64, 0)],
                 sfv_hole.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(sfv_hole.len() as u64), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(sfv_hole.len() as u64), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions
                             .iter()
                             .any(|a| a == "Skipped 1 incomplete SFV file(s)")),
                     "expected Skipped 1 incomplete SFV file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => {
@@ -270,56 +136,40 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     // 3. s6a: intact x.bin + incomplete x.sfv (omitted tail seg -> all listed segs Verified,
     //    `completed == false` / `incomplete_assembly`, truncated CRC line) at pp=Repair -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_s6a_omitted_tail",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_trunc = b"x.bin deadbeef_trunc_badhex".to_vec();
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_trunc).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_trunc);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        store
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, sfv_trunc.len() as u64, 0)],
                 sfv_trunc.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(128), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(128), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions
                             .iter()
                             .any(|a| a == "Skipped 1 incomplete SFV file(s)")),
                     "expected Skipped 1 incomplete SFV file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => {
@@ -331,7 +181,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     // 4. Complete x.sfv with UTF-8 BOM + non-UTF8 CP437/Latin-1 `;` comment line + exempted `.rev`
     //    + valid x.bin entry at pp=Repair -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_cp437_bom",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.sfv", &[1])],
@@ -340,38 +190,22 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         sfv_bytes.extend_from_slice(b"\xEF\xBB\xBF; Scene \xB0\xB1\xB2\xDB caf\xE9\r\n");
         sfv_bytes.extend_from_slice(b"missing.rev BADHEX_EXEMPTED\r\n");
         sfv_bytes.extend_from_slice(format!("x.bin {x_bin_crc:08X}\r\n").as_bytes());
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "expected SFV verified 1 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("CP437/BOM sfv: expected Completed, got {other:?}"),
@@ -384,7 +218,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         let payload: Vec<u8> = (0..(48 * 1024))
             .map(|i| ((i * 61 + 23) & 0xFF) as u8)
             .collect();
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_after_step1b_rar5_rr",
             PostProcessLevel::Repair,
             &[
@@ -395,7 +229,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         );
         let vols = create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["rr.part1.rar".to_string(), "rr.part2.rar".to_string()],
             false,
             None,
@@ -412,41 +246,26 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
             crc32fast::hash(&intact_v2)
         )
         .into_bytes();
-        std::fs::write(job.work_dir.join("rr.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("rr.sfv", &sfv_bytes);
 
         let mut damaged_v2 = intact_v2.clone();
         damaged_v2[4096..8192].fill(0);
         std::fs::write(&vols[1], &damaged_v2).unwrap();
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, intact_v1.len() as u64);
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, 4096, 0)], 4096)
+        h.mark_file_completed(0, intact_v1.len() as u64);
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(intact_v2.len() as u64), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(intact_v2.len() as u64), None, false)
-            .unwrap();
-        mark_complete_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (intact_v1.len() + intact_v2.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((intact_v1.len() + intact_v2.len()) as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -456,10 +275,10 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
                     "Step 1b must repair rr.part2.rar before SFV verification"
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
                     "expected SFV verified 2 file(s) after Step 1b repair, got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("Step 1b before SFV: expected Completed, got {other:?}"),
@@ -468,7 +287,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 
     // 6. Negative control 1: solo damaged only.nfo + complete only.sfv (NO non-aux data file) -> Failed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_neg1_solo_nfo",
             PostProcessLevel::Repair,
             &[("only.nfo", &[1]), ("only.sfv", &[1])],
@@ -476,29 +295,13 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         let sfv_bytes = format!("only.nfo {x_nfo_crc:08x}\n").into_bytes();
         let mut damaged_nfo = x_nfo_intact.clone();
         damaged_nfo[0] ^= 0xFF;
-        std::fs::write(job.work_dir.join("only.nfo"), &damaged_nfo).unwrap();
-        std::fs::write(job.work_dir.join("only.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("only.nfo", &damaged_nfo);
+        h.write_work_file("only.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, damaged_nfo.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, damaged_nfo.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            damaged_nfo.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(damaged_nfo.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -513,7 +316,7 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 
     // 7. Negative control 2: corrupt x.bin + complete x.sfv listing x.bin and x.nfo -> Failed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_neg2_corrupt_bin",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.nfo", &[1]), ("x.sfv", &[1])],
@@ -521,31 +324,15 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
         let mut corrupt_bin = x_bin.clone();
         corrupt_bin[1024] ^= 0xAA;
-        std::fs::write(job.work_dir.join("x.bin"), &corrupt_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.nfo"), &x_nfo_intact).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &corrupt_bin);
+        h.write_work_file("x.nfo", &x_nfo_intact);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, corrupt_bin.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 1, x_nfo_intact.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, corrupt_bin.len() as u64);
+        h.mark_file_completed(1, x_nfo_intact.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            corrupt_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(corrupt_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -560,37 +347,21 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 
     // 8. Negative control 3: path traversal `../escape.bin` in x.sfv -> Failed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_neg3_traversal",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.sfv", &[1])],
         );
-        let escape_path = job.work_dir.parent().unwrap().join("escape.bin");
+        let escape_path = h.work_dir().parent().unwrap().join("escape.bin");
         std::fs::write(&escape_path, &x_bin).unwrap();
         let sfv_bytes = format!("../escape.bin {x_bin_crc:08x}\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_complete_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -664,38 +435,22 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         );
 
         // `only_process_verified = true` must NOT unpack when SFV verified 0 non-ignored files.
-        let (mut cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_zero_verified_only_process_verified",
             PostProcessLevel::Unpack,
             &[("pack.zip", &[1]), ("pack.nfo", &[1]), ("pack.sfv", &[1])],
         );
-        cfg.only_process_verified = true;
+        h.cfg.only_process_verified = true;
         let zip_bytes = build_test_stored_zip_archive(&[("inner.txt", b"secret")]);
         let sfv_only_nfo = format!("pack.nfo {x_nfo_crc:08x}\n").into_bytes();
-        std::fs::write(job.work_dir.join("pack.zip"), &zip_bytes).unwrap();
-        std::fs::write(job.work_dir.join("pack.nfo"), &x_nfo_intact).unwrap();
-        std::fs::write(job.work_dir.join("pack.sfv"), &sfv_only_nfo).unwrap();
-        mark_complete_1seg(&store, &job.nzo_id, 0, zip_bytes.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 1, x_nfo_intact.len() as u64);
-        mark_complete_1seg(&store, &job.nzo_id, 2, sfv_only_nfo.len() as u64);
+        h.write_work_file("pack.zip", &zip_bytes);
+        h.write_work_file("pack.nfo", &x_nfo_intact);
+        h.write_work_file("pack.sfv", &sfv_only_nfo);
+        h.mark_file_completed(0, zip_bytes.len() as u64);
+        h.mark_file_completed(1, x_nfo_intact.len() as u64);
+        h.mark_file_completed(2, sfv_only_nfo.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            zip_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(zip_bytes.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -713,9 +468,6 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
 #[tokio::test]
 async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = (0..(64 * 1024))
@@ -763,116 +515,41 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     .into_bytes();
 
     let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let mut cfg = Config::with_base_dir(&base);
-        cfg.deobfuscate_final_filenames = false;
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
+        let mut h = PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
             pp_level,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
+            file_specs,
+        );
+        h.no_deobfuscate();
+        h
     };
-
-    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
-        store
-            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
-            .unwrap();
-    };
-    let mark_damaged_head = |store: &StateStore, nzo_id: &str, fidx: usize, total_len: u64| {
-        store
-            .mark_segments_state_batch(nzo_id, fidx, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+    let mark_damaged_head = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
+        h.mark_segment_missing(fidx, 1);
+        h.store
             .mark_segments_verified_batch(
-                nzo_id,
+                h.nzo_id(),
                 fidx,
                 &[(2, 4096, total_len - 4096, 0)],
                 total_len - 4096,
             )
             .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(total_len), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
             .unwrap();
     };
-    let mark_damaged_mid = |store: &StateStore, nzo_id: &str, fidx: usize, total_len: u64| {
-        store
+    let mark_damaged_mid = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
+        h.store
             .mark_segments_verified_batch(
-                nzo_id,
+                h.nzo_id(),
                 fidx,
                 &[(1, 0, 4096, 0), (3, 8192, total_len - 8192, 0)],
                 total_len - 4096,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(nzo_id, fidx, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(total_len), None, false)
+        h.mark_segment_missing(fidx, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
             .unwrap();
     };
 
@@ -880,7 +557,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     //    + complete `nr.sfv` (no PAR2) at `pp=Unpack` -> passes SFV, extracts payload, replaces
     //    `nr.part2.rar` cleanly in Completeness Gate.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_d2s",
             PostProcessLevel::Unpack,
             &[
@@ -892,37 +569,21 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 ("nr.sfv", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_v2_head).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
-        std::fs::write(job.work_dir.join("nr.sfv"), &nr_sfv_bytes).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.rar", &damaged_v2_head);
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
+        h.write_work_file("nr.sfv", &nr_sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        mark_damaged_head(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 5, nr_sfv_bytes.len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        mark_damaged_head(&h, 1, v_bytes[1].len() as u64);
+        h.mark_file_completed(2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
+        h.mark_file_completed(5, nr_sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -936,18 +597,18 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 );
                 assert!(!final_dir.join("nr.part2.1.rar").exists());
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 4 file(s)")),
                     "o_d2s expected SFV verified 4 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Repair"
+                    h.job.stage_log.iter().any(|s| s.name == "Repair"
                         && s.actions
                             .iter()
                             .any(|a| a.contains("Replaced damaged 'nr.part2.rar'"))),
                     "o_d2s expected Repair replacement action, got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_d2s: expected Completed, got {other:?}"),
@@ -958,7 +619,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     //     `nr.part2.1.rar` + complete `nr.sfv` -> Pass 2 dedup sibling fallback passes SFV,
     //     unpacks `payload.bin`, Completeness Gate exempts absent multivolume dedup sibling.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_d2s_absent",
             PostProcessLevel::Unpack,
             &[
@@ -970,39 +631,21 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 ("nr.sfv", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
         // `nr.part2.rar` intentionally absent on disk
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
-        std::fs::write(job.work_dir.join("nr.sfv"), &nr_sfv_bytes).unwrap();
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
+        h.write_work_file("nr.sfv", &nr_sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 5, nr_sfv_bytes.len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        h.mark_segment_missing(1, 1);
+        h.mark_file_completed(2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
+        h.mark_file_completed(5, nr_sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1016,10 +659,10 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 );
                 assert!(!final_dir.join("nr.part2.1.rar").exists());
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 4 file(s)")),
                     "o_d2s_absent expected SFV verified 4 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_d2s_absent: expected Completed, got {other:?}"),
@@ -1029,7 +672,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     // 2. P3-1 (`o_dm12s`): non-archive damaged primary `x.bin` + intact `x.1.bin` + complete
     //    `x.sfv` (no PAR2) at `pp=Repair` -> passes SFV and Completeness Gate replaces `x.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_dm12s",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2, 3]), ("x.bin", &[1]), ("x.sfv", &[1])],
@@ -1037,41 +680,25 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         let mut damaged_x = x_bin.clone();
         damaged_x[4096..8192].fill(0);
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &damaged_x).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &damaged_x);
+        h.write_work_file("x.1.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_damaged_mid(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        mark_damaged_mid(&h, 0, x_bin.len() as u64);
+        h.mark_file_completed(1, x_bin.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(!final_dir.join("x.1.bin").exists());
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "o_dm12s expected SFV verified 1 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_dm12s: expected Completed, got {other:?}"),
@@ -1082,7 +709,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     //    intact `nr.part2.2.rar` + complete `nr.sfv` -> skips incomplete `.1`, matches `.2`,
     //    unpacks `payload.bin`, removes `.1`, replaces primary with `.2`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_d2s_3copy",
             PostProcessLevel::Unpack,
             &[
@@ -1095,39 +722,23 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                 ("nr.sfv", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_v2_head).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &damaged_v2_mid).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.2.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
-        std::fs::write(job.work_dir.join("nr.sfv"), &nr_sfv_bytes).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.rar", &damaged_v2_head);
+        h.write_work_file("nr.part2.1.rar", &damaged_v2_mid);
+        h.write_work_file("nr.part2.2.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
+        h.write_work_file("nr.sfv", &nr_sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        mark_damaged_head(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
-        mark_damaged_mid(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 5, v_bytes[3].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 6, nr_sfv_bytes.len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        mark_damaged_head(&h, 1, v_bytes[1].len() as u64);
+        mark_damaged_mid(&h, 2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[1].len() as u64);
+        h.mark_file_completed(4, v_bytes[2].len() as u64);
+        h.mark_file_completed(5, v_bytes[3].len() as u64);
+        h.mark_file_completed(6, nr_sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1149,7 +760,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     // 4. P3-1 Negative control: COMPLETE primary with wrong bytes + intact dedup sibling with
     //    right CRC -> strictly FAILS SFV (`SFV CRC mismatch`).
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_neg_complete_primary_bad_bytes",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.bin", &[1]), ("x.sfv", &[1])],
@@ -1157,32 +768,16 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         let mut corrupt_x = x_bin.clone();
         corrupt_x[128] ^= 0xFF;
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &corrupt_x).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &corrupt_x);
+        h.write_work_file("x.1.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
         // Both primary and sibling are marked COMPLETE in DB.
-        mark_intact_1seg(&store, &job.nzo_id, 0, corrupt_x.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, corrupt_x.len() as u64);
+        h.mark_file_completed(1, x_bin.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1197,7 +792,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
     // 5. P3-1 Negative control: damaged primary + damaged sibling -> FAILS SFV.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_neg_both_damaged",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2]), ("x.bin", &[1, 2, 3]), ("x.sfv", &[1])],
@@ -1207,31 +802,15 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         let mut damaged_2 = x_bin.clone();
         damaged_2[4096..8192].fill(0);
         let sfv_bytes = format!("x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &damaged_1).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &damaged_2).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &damaged_1);
+        h.write_work_file("x.1.bin", &damaged_2);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_damaged_head(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_damaged_mid(&store, &job.nzo_id, 1, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        mark_damaged_head(&h, 0, x_bin.len() as u64);
+        mark_damaged_mid(&h, 1, x_bin.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1247,7 +826,7 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     // 6. P3-2 (`o_lat1`): Latin-1 (`caf\xe9.bin`) and Windows-1252 (`price_\x80.bin`) entries
     //    matching UTF-8 filenames (`café.bin`, `price_€.bin`) on disk -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_lat1",
             PostProcessLevel::Repair,
             &[
@@ -1261,31 +840,18 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
         sfv_bytes.extend_from_slice(format!("{x_bin_crc:08x}\r\n").as_bytes());
         sfv_bytes.extend_from_slice(b"price_\x80.bin ");
         sfv_bytes.extend_from_slice(format!("{y_bin_crc:08x}\r\n").as_bytes());
-        std::fs::write(job.work_dir.join("caf\u{00e9}.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("price_\u{20ac}.bin"), &y_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("caf\u{00e9}.bin", &x_bin);
+        h.write_work_file("price_\u{20ac}.bin", &y_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, y_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, y_bin.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (x_bin.len() + y_bin.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((x_bin.len() + y_bin.len()) as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1298,10 +864,10 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                     y_bin
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
                     "o_lat1 expected SFV verified 2 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_lat1: expected Completed, got {other:?}"),
@@ -1310,44 +876,28 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
     // 7. P3-2 (`o_sub`): SFV lists `sub\x.bin`, flattened `x.bin` lives directly in work_dir -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_sub",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("sub\\x.bin {x_bin_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "o_sub expected SFV verified 1 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_sub: expected Completed, got {other:?}"),
@@ -1356,35 +906,19 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
     // 8. P3-2 (obfuscated filename CRC fallback): obfuscated file on disk matches SFV entry by CRC.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_obfuscated_crc_fallback",
             PostProcessLevel::Repair,
             &[("a8f3c910d4e2", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes = format!("release.part01.bin {x_bin_crc:08x}\r\n").into_bytes();
-        std::fs::write(job.work_dir.join("a8f3c910d4e2"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("a8f3c910d4e2", &x_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            x_bin.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(x_bin.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1393,10 +927,10 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
                     x_bin
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 1 file(s)")),
                     "obfuscated CRC fallback expected SFV verified 1 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("obfuscated CRC fallback: expected Completed, got {other:?}"),
@@ -1405,48 +939,35 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
     // 9. P3-3 (`o_cr`): CR-only (`\r`) line endings in `.sfv` -> Completed.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "sfv_o_cr",
             PostProcessLevel::Repair,
             &[("x.bin", &[1]), ("y.bin", &[1]), ("x.sfv", &[1])],
         );
         let sfv_bytes =
             format!("; CR-only SFV\rx.bin {x_bin_crc:08x}\ry.bin {y_bin_crc:08x}\r").into_bytes();
-        std::fs::write(job.work_dir.join("x.bin"), &x_bin).unwrap();
-        std::fs::write(job.work_dir.join("y.bin"), &y_bin).unwrap();
-        std::fs::write(job.work_dir.join("x.sfv"), &sfv_bytes).unwrap();
+        h.write_work_file("x.bin", &x_bin);
+        h.write_work_file("y.bin", &y_bin);
+        h.write_work_file("x.sfv", &sfv_bytes);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, x_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, y_bin.len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, sfv_bytes.len() as u64);
+        h.mark_file_completed(0, x_bin.len() as u64);
+        h.mark_file_completed(1, y_bin.len() as u64);
+        h.mark_file_completed(2, sfv_bytes.len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (x_bin.len() + y_bin.len()) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((x_bin.len() + y_bin.len()) as u64)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), x_bin);
                 assert_eq!(std::fs::read(final_dir.join("y.bin")).unwrap(), y_bin);
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Verify"
+                    h.job.stage_log.iter().any(|s| s.name == "Verify"
                         && s.actions.iter().any(|a| a == "SFV verified 2 file(s)")),
                     "o_cr expected SFV verified 2 file(s), got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("o_cr: expected Completed, got {other:?}"),

@@ -363,167 +363,54 @@ fn absent_multivolume_archive_dedup_sibling_exempts_only_safe_multivolume_cases(
 
 #[tokio::test]
 async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rules() {
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
 
     // 1. e26z_z1: `same.bin` (PAR2-covered) and distinct `same.1.bin` share an all-zero segment 2,
     //    while `same.1.bin` is missing segment 1 -> must FAIL and preserve `same.1.bin`.
     {
-        let base = tmp.path().join("e26z_z1_e2e");
-        let cfg = Config::with_base_dir(&base);
-        let work_dir = cfg.download_dir.join("e26z_z1");
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let mut job = JobRecord {
-            nzo_id: "nzo_e26z_z1".into(),
-            name: "e26z_z1".into(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some("e26z_z1.nzb".into()),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Delete,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: "hash_e26z_z1".into(),
-            failure_url: None,
-            work_dir: work_dir.clone(),
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files: vec![
-                NzbFile {
-                    poster: "t@e".into(),
-                    date: 1_700_000_000,
-                    subject: "\"same.bin\" yEnc (1/2)".into(),
-                    filename: "same.bin".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![
-                        NzbSegment {
-                            number: 1,
-                            bytes: 4096,
-                            message_id: "z1_f0_s1@test".into(),
-                        },
-                        NzbSegment {
-                            number: 2,
-                            bytes: 4096,
-                            message_id: "z1_f0_s2@test".into(),
-                        },
-                    ],
-                },
-                NzbFile {
-                    poster: "t@e".into(),
-                    date: 1_700_000_000,
-                    subject: "\"same.bin\" yEnc (1/2)".into(),
-                    filename: "same.bin".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![
-                        NzbSegment {
-                            number: 1,
-                            bytes: 4096,
-                            message_id: "z1_f1_s1@test".into(),
-                        },
-                        NzbSegment {
-                            number: 2,
-                            bytes: 4096,
-                            message_id: "z1_f1_s2@test".into(),
-                        },
-                    ],
-                },
-                NzbFile {
-                    poster: "t@e".into(),
-                    date: 1_700_000_000,
-                    subject: "\"same.par2\" yEnc (1/1)".into(),
-                    filename: "same.par2".into(),
-                    groups: vec!["alt.binaries.test".into()],
-                    segments: vec![NzbSegment {
-                        number: 1,
-                        bytes: 1024,
-                        message_id: "z1_par2@test".into(),
-                    }],
-                },
+        let mut h = PostProcTestHarness::with_file_segments(
+            &tmp.path().join("e26z_z1_e2e"),
+            "e26z_z1",
+            PostProcessLevel::Delete,
+            &[
+                ("same.bin", &[1, 2]),
+                ("same.bin", &[1, 2]),
+                ("same.par2", &[1]),
             ],
-            content_hash: "hash_e26z_z1".into(),
-        };
-        store.insert_job(&job, &nzb).unwrap();
+        );
 
         let mut base_bytes = vec![0x42u8; 8192];
         base_bytes[4096..8192].fill(0);
-        let base_path = work_dir.join("same.bin");
-        let dup_path = work_dir.join("same.1.bin");
-        std::fs::write(&base_path, &base_bytes).unwrap();
-        std::fs::write(&dup_path, vec![0u8; 8192]).unwrap();
+        let base_path = h.write_work_file("same.bin", &base_bytes);
+        let dup_path = h.write_work_file("same.1.bin", &[0u8; 8192]);
         create_par2_set(
             std::slice::from_ref(&base_path),
-            &work_dir,
+            h.work_dir(),
             "same",
             2048,
             &[],
         )
         .unwrap();
 
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0)],
                 8192,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(8192), None, true)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 1, &[(2, 4096, 4096, 0)], 8192)
+        h.mark_segment_missing(1, 1);
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 1, &[(2, 4096, 4096, 0)], 8192)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            16_384,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(16_384).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -604,31 +491,22 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
             false,
         ),
     ] {
-        let (cfg, store, mut job) = make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
         let mut source_volumes = Vec::new();
         for name in &extracted_names {
-            let p = job.work_dir.join(name);
-            std::fs::write(&p, b"rar-vol-data").unwrap();
-            source_volumes.push(p);
+            source_volumes.push(h.write_work_file(name, b"rar-vol-data"));
         }
         if let Some(extra) = extra_unextracted {
-            std::fs::write(job.work_dir.join(extra), b"set-b-vol1").unwrap();
+            h.write_work_file(extra, b"set-b-vol1");
         }
         for (idx, _) in nzb_files.iter().enumerate() {
             if idx == absent_idx {
-                store
-                    .mark_segments_state_batch(&job.nzo_id, idx, &[(1, SegmentState::Missing, 1)])
-                    .unwrap();
+                h.mark_segment_missing(idx, 1);
             } else {
-                store
-                    .mark_segments_verified_batch(&job.nzo_id, idx, &[(1, 0, 12, 0)], 12)
-                    .unwrap();
-                store
-                    .update_job_file_meta(&job.nzo_id, idx, Some(12), None, true)
-                    .unwrap();
+                h.mark_file_completed(idx, 12);
             }
         }
-        let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         std::fs::create_dir_all(&unpack_staging).unwrap();
         let extracted_payload = unpack_staging.join("payload.bin");
         std::fs::write(&extracted_payload, payload).unwrap();
@@ -644,23 +522,11 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
             nested_par2_cache: None,
         };
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            4096,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried(4096)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         if expect_ok {
             match res {
@@ -688,90 +554,18 @@ async fn completeness_gate_enforces_zero_only_dup_and_absent_multivolume_rar_rul
 
 #[tokio::test]
 async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm11_dm12() {
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
-    use nzbrush_core::state::{JobSource, SegmentState};
-
     let tmp = tempfile::tempdir().unwrap();
     let content_a: Vec<u8> = (0..16_384).map(|i| ((i * 43 + 7) & 0xFF) as u8).collect();
     let content_b: Vec<u8> = (0..16_384).map(|i| ((i * 97 + 29) & 0xFF) as u8).collect();
 
     let make_env = |tag: &str, pp_level: PostProcessLevel, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let cfg = Config::with_base_dir(&base);
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
+        PostProcTestHarness::with_file_segments(&tmp.path().join(tag), tag, pp_level, file_specs)
     };
 
-    let mark_intact_4seg = |store: &StateStore, nzo_id: &str, file_index: usize| {
-        store
+    let mark_intact_4seg = |h: &PostProcTestHarness, file_index: usize| {
+        h.store
             .mark_segments_verified_batch(
-                nzo_id,
+                h.nzo_id(),
                 file_index,
                 &[
                     (1, 0, 4096, 0),
@@ -782,62 +576,44 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
                 16_384,
             )
             .unwrap();
-        store
-            .update_job_file_meta(nzo_id, file_index, Some(16_384), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), file_index, Some(16_384), None, true)
             .unwrap();
     };
 
     // 1. dm10: `x.bin` intact completed, `x.1.bin` missing seg 3, NO PAR2 -> removes damaged
     //    `x.1.bin` and publishes clean `x.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "dm10_no_par2",
             PostProcessLevel::Delete,
             &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
         );
         let mut damaged = content_a.clone();
         damaged[8192..12_288].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &content_a).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &damaged).unwrap();
-        mark_intact_4seg(&store, &job.nzo_id, 0);
-        store
+        h.write_work_file("x.bin", &content_a);
+        h.write_work_file("x.1.bin", &damaged);
+        mark_intact_4seg(&h, 0);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
                 12_288,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+        h.mark_segment_missing(1, 3);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            32_768,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32_768).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
-                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(
                     slog.contains("Removed damaged duplicate 'x.1.bin'"),
                     "stage log should record dm10 cleanup: {slog}"
@@ -850,54 +626,36 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     // 2. dm11: `x.bin` missing seg 2, `x.1.bin` intact completed, NO PAR2 (at `pp=Repair`) ->
     //    replaces damaged `x.bin` with intact `x.1.bin` and publishes byte-exact `x.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "dm11_no_par2",
             PostProcessLevel::Repair,
             &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
         );
         let mut damaged = content_a.clone();
         damaged[4096..8192].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &damaged).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &content_a).unwrap();
-        store
+        h.write_work_file("x.bin", &damaged);
+        h.write_work_file("x.1.bin", &content_a);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
                 12_288,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
-            .unwrap();
-        mark_intact_4seg(&store, &job.nzo_id, 1);
+        mark_intact_4seg(&h, 1);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            32_768,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32_768).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
-                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(
                     slog.contains(
                         "Replaced damaged 'x.bin' with verified intact duplicate 'x.1.bin'"
@@ -912,51 +670,35 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     // 3. dm12: `x.bin` intact completed, `x.1.bin` incomplete assembly (omitted NZB seg 3, all
     //    listed segs Verified, `completed=false`), NO PAR2 -> removes damaged `x.1.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "dm12_no_par2",
             PostProcessLevel::Delete,
             &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 4])],
         );
         let mut damaged = content_a.clone();
         damaged[8192..12_288].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &content_a).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &damaged).unwrap();
-        mark_intact_4seg(&store, &job.nzo_id, 0);
-        store
+        h.write_work_file("x.bin", &content_a);
+        h.write_work_file("x.1.bin", &damaged);
+        mark_intact_4seg(&h, 0);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
                 12_288,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            32_768,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32_768).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
-                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(
                     slog.contains(
                         "Removed damaged duplicate 'x.1.bin' (incomplete assembly / missing NZB segment; verified base 'x.bin')"
@@ -971,7 +713,7 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     // 4. 3-copy case: `x.bin` damaged, `x.1.bin` damaged, `x.2.bin` intact -> removes `x.1.bin`,
     //    renames `x.2.bin -> x.bin`, and publishes a single clean `x.bin`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "three_copy_no_par2",
             PostProcessLevel::Delete,
             &[
@@ -984,59 +726,39 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
         damaged_primary[4096..8192].fill(0);
         let mut damaged_dup = content_a.clone();
         damaged_dup[8192..12_288].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &damaged_primary).unwrap();
-        std::fs::write(job.work_dir.join("x.1.bin"), &damaged_dup).unwrap();
-        std::fs::write(job.work_dir.join("x.2.bin"), &content_a).unwrap();
+        h.write_work_file("x.bin", &damaged_primary);
+        h.write_work_file("x.1.bin", &damaged_dup);
+        h.write_work_file("x.2.bin", &content_a);
 
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
                 12_288,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
             .unwrap();
 
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
                 12_288,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+        h.mark_segment_missing(1, 3);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
             .unwrap();
 
-        mark_intact_4seg(&store, &job.nzo_id, 2);
+        mark_intact_4seg(&h, 2);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            49_152,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(49_152).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -1048,7 +770,7 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), content_a);
                 assert!(!final_dir.join("x.1.bin").exists());
                 assert!(!final_dir.join("x.2.bin").exists());
-                let slog = serde_json::to_string(&job.stage_log).unwrap();
+                let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(
                     slog.contains("Removed damaged duplicate 'x.1.bin'"),
                     "stage log should record Case A removal of x.1.bin: {slog}"
@@ -1067,72 +789,52 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     // 5a. Negative control (`dm5` without PAR2, Case A & Case B): different content -> MUST FAIL
     //     and preserve BOTH files untouched.
     for (tag, primary_damaged) in [("dm5_no_par2_case_a", false), ("dm5_no_par2_case_b", true)] {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             tag,
             PostProcessLevel::Delete,
             &[("x.bin", &[1, 2, 3, 4]), ("x.bin", &[1, 2, 3, 4])],
         );
-        let base_path = job.work_dir.join("x.bin");
-        let dup_path = job.work_dir.join("x.1.bin");
+        let base_path = h.work_dir().join("x.bin");
+        let dup_path = h.work_dir().join("x.1.bin");
         if primary_damaged {
             let mut damaged_a = content_a.clone();
             damaged_a[4096..8192].fill(0);
-            std::fs::write(&base_path, &damaged_a).unwrap();
-            std::fs::write(&dup_path, &content_b).unwrap();
-            store
+            h.write_work_file("x.bin", &damaged_a);
+            h.write_work_file("x.1.bin", &content_b);
+            h.store
                 .mark_segments_verified_batch(
-                    &job.nzo_id,
+                    h.nzo_id(),
                     0,
                     &[(1, 0, 4096, 0), (3, 8192, 4096, 0), (4, 12_288, 4096, 0)],
                     12_288,
                 )
                 .unwrap();
-            store
-                .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
+            h.mark_segment_missing(0, 2);
+            h.store
+                .update_job_file_meta(h.nzo_id(), 0, Some(16_384), None, false)
                 .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 0, Some(16_384), None, false)
-                .unwrap();
-            mark_intact_4seg(&store, &job.nzo_id, 1);
+            mark_intact_4seg(&h, 1);
         } else {
             let mut damaged_b = content_b.clone();
             damaged_b[8192..12_288].fill(0);
-            std::fs::write(&base_path, &content_a).unwrap();
-            std::fs::write(&dup_path, &damaged_b).unwrap();
-            mark_intact_4seg(&store, &job.nzo_id, 0);
-            store
+            h.write_work_file("x.bin", &content_a);
+            h.write_work_file("x.1.bin", &damaged_b);
+            mark_intact_4seg(&h, 0);
+            h.store
                 .mark_segments_verified_batch(
-                    &job.nzo_id,
+                    h.nzo_id(),
                     1,
                     &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (4, 12_288, 4096, 0)],
                     12_288,
                 )
                 .unwrap();
-            store
-                .mark_segments_state_batch(&job.nzo_id, 1, &[(3, SegmentState::Missing, 1)])
-                .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 1, Some(16_384), None, false)
+            h.mark_segment_missing(1, 3);
+            h.store
+                .update_job_file_meta(h.nzo_id(), 1, Some(16_384), None, false)
                 .unwrap();
         }
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            32_768,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32_768).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1151,57 +853,35 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
     base_with_zero_tail[12_288..16_384].fill(0);
     let all_zero_file = vec![0u8; 16_384];
     for (tag, primary_damaged) in [("z1_no_par2_case_a", false), ("z1_no_par2_case_b", true)] {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             tag,
             PostProcessLevel::Delete,
             &[("same.bin", &[1, 2, 3, 4]), ("same.bin", &[1, 2, 3, 4])],
         );
-        let base_path = job.work_dir.join("same.bin");
-        let dup_path = job.work_dir.join("same.1.bin");
         let (intact_idx, damaged_idx) = if primary_damaged { (1, 0) } else { (0, 1) };
-        if primary_damaged {
-            std::fs::write(&base_path, &all_zero_file).unwrap();
-            std::fs::write(&dup_path, &base_with_zero_tail).unwrap();
-        } else {
-            std::fs::write(&base_path, &base_with_zero_tail).unwrap();
-            std::fs::write(&dup_path, &all_zero_file).unwrap();
-        }
-        mark_intact_4seg(&store, &job.nzo_id, intact_idx);
-        store
-            .mark_segments_state_batch(
-                &job.nzo_id,
-                damaged_idx,
-                &[
-                    (1, SegmentState::Missing, 1),
-                    (2, SegmentState::Missing, 1),
-                    (3, SegmentState::Missing, 1),
-                ],
+        let (base_path, dup_path) = if primary_damaged {
+            (
+                h.write_work_file("same.bin", &all_zero_file),
+                h.write_work_file("same.1.bin", &base_with_zero_tail),
             )
+        } else {
+            (
+                h.write_work_file("same.bin", &base_with_zero_tail),
+                h.write_work_file("same.1.bin", &all_zero_file),
+            )
+        };
+        mark_intact_4seg(&h, intact_idx);
+        for seg_num in 1..=3 {
+            h.mark_segment_missing(damaged_idx, seg_num);
+        }
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), damaged_idx, &[(4, 12_288, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, damaged_idx, &[(4, 12_288, 4096, 0)], 4096)
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, damaged_idx, Some(16_384), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), damaged_idx, Some(16_384), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            32_768,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32_768).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1222,9 +902,6 @@ async fn completeness_gate_recovers_intact_dedup_duplicate_without_par2_dm10_dm1
 #[tokio::test]
 async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() {
     use nzbrush_core::archive::create_rar5_volumes;
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = (0..(64 * 1024))
@@ -1258,100 +935,27 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
     damaged_v2[..4096].fill(0);
 
     let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let mut cfg = Config::with_base_dir(&base);
-        cfg.deobfuscate_final_filenames = false;
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Unpack,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
+        let mut h = PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
+            PostProcessLevel::Unpack,
+            file_specs,
+        );
+        h.no_deobfuscate();
+        h
     };
-
-    let mark_intact_1seg = |store: &StateStore, nzo_id: &str, fidx: usize, len: u64| {
-        store
-            .mark_segments_verified_batch(nzo_id, fidx, &[(1, 0, len, 0)], len)
-            .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(len), None, true)
-            .unwrap();
-    };
-    let mark_damaged_v2 = |store: &StateStore, nzo_id: &str, fidx: usize, total_len: u64| {
-        store
-            .mark_segments_state_batch(nzo_id, fidx, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+    let mark_damaged_v2 = |h: &PostProcTestHarness, fidx: usize, total_len: u64| {
+        h.mark_segment_missing(fidx, 1);
+        h.store
             .mark_segments_verified_batch(
-                nzo_id,
+                h.nzo_id(),
                 fidx,
                 &[(2, 4096, total_len - 4096, 0)],
                 total_len - 4096,
             )
             .unwrap();
-        store
-            .update_job_file_meta(nzo_id, fidx, Some(total_len), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), fidx, Some(total_len), None, false)
             .unwrap();
     };
 
@@ -1360,7 +964,7 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
     //    damaged `nr.part2.rar` with intact `nr.part2.1.rar` so ONLY intact `nr.part1..4.rar` +
     //    `payload.bin` are published.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "d2_unpack_case_b",
             &[
                 ("nr.part1.rar", &[1]),
@@ -1370,35 +974,19 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                 ("nr.part4.rar", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_v2).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.rar", &damaged_v2);
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        mark_damaged_v2(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        mark_damaged_v2(&h, 1, v_bytes[1].len() as u64);
+        h.mark_file_completed(2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1409,7 +997,7 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                 assert!(
                     final_dir.join("payload.bin").is_file(),
                     "d2@Unpack Case B missing payload.bin; final_dir={entries:?}, stage_log={:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
                 assert_eq!(
                     std::fs::read(final_dir.join("payload.bin")).unwrap(),
@@ -1437,12 +1025,12 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                     "d2@Unpack must not leave redundant nr.part2.1.rar behind after replacing nr.part2.rar"
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Repair"
+                    h.job.stage_log.iter().any(|s| s.name == "Repair"
                         && s.actions
                             .iter()
                             .any(|a| a.contains("Replaced damaged 'nr.part2.rar'"))),
                     "d2@Unpack Case B must record replacement in Repair stage, got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("d2@Unpack Case B: expected Completed, got {other:?}"),
@@ -1457,7 +1045,7 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
         let mut damaged_mid_v2 = v_bytes[1].clone();
         damaged_mid_v2[4096..8192].fill(0);
         let total_v2 = v_bytes[1].len() as u64;
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "d2_unpack_case_b_mid_hole",
             &[
                 ("nr.part1.rar", &[1]),
@@ -1467,48 +1055,30 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                 ("nr.part4.rar", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.rar"), &damaged_mid_v2).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.rar", &damaged_mid_v2);
+        h.write_work_file("nr.part2.1.rar", &v_bytes[1]);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        store
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (3, 8192, total_v2 - 8192, 0)],
                 total_v2 - 4096,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(total_v2), None, false)
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(total_v2), None, false)
-            .unwrap();
-        mark_intact_1seg(&store, &job.nzo_id, 2, total_v2);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+        h.mark_file_completed(2, total_v2);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1534,7 +1104,7 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
     //    at `pp=Unpack` -> extracts `payload.bin` AND deletes damaged `nr.part2.1.rar` so ONLY
     //    intact `nr.part1..4.rar` + `payload.bin` are published.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "d2_unpack_case_a",
             &[
                 ("nr.part1.rar", &[1]),
@@ -1544,35 +1114,19 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                 ("nr.part4.rar", &[1]),
             ],
         );
-        std::fs::write(job.work_dir.join("nr.part1.rar"), &v_bytes[0]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.rar"), &v_bytes[1]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part2.1.rar"), &damaged_v2).unwrap();
-        std::fs::write(job.work_dir.join("nr.part3.rar"), &v_bytes[2]).unwrap();
-        std::fs::write(job.work_dir.join("nr.part4.rar"), &v_bytes[3]).unwrap();
+        h.write_work_file("nr.part1.rar", &v_bytes[0]);
+        h.write_work_file("nr.part2.rar", &v_bytes[1]);
+        h.write_work_file("nr.part2.1.rar", &damaged_v2);
+        h.write_work_file("nr.part3.rar", &v_bytes[2]);
+        h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
-        mark_intact_1seg(&store, &job.nzo_id, 0, v_bytes[0].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 1, v_bytes[1].len() as u64);
-        mark_damaged_v2(&store, &job.nzo_id, 2, v_bytes[1].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 3, v_bytes[2].len() as u64);
-        mark_intact_1seg(&store, &job.nzo_id, 4, v_bytes[3].len() as u64);
+        h.mark_file_completed(0, v_bytes[0].len() as u64);
+        h.mark_file_completed(1, v_bytes[1].len() as u64);
+        mark_damaged_v2(&h, 2, v_bytes[1].len() as u64);
+        h.mark_file_completed(3, v_bytes[2].len() as u64);
+        h.mark_file_completed(4, v_bytes[3].len() as u64);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -1601,12 +1155,12 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
                     "d2@Unpack Case A must delete damaged nr.part2.1.rar before publishing"
                 );
                 assert!(
-                    job.stage_log.iter().any(|s| s.name == "Repair"
+                    h.job.stage_log.iter().any(|s| s.name == "Repair"
                         && s.actions
                             .iter()
                             .any(|a| a.contains("Removed damaged duplicate 'nr.part2.1.rar'"))),
                     "d2@Unpack Case A must record removal in Repair stage, got {:?}",
-                    job.stage_log
+                    h.job.stage_log
                 );
             }
             other => panic!("d2@Unpack Case A: expected Completed, got {other:?}"),

@@ -18,54 +18,39 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
     {
         let tag = "opt4_pos1_normal_subdir";
         let nzb_files = ["movie.part1.rar", "movie.part2.rar", "release.nfo"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
 
         let vol_names = ["movie.part1.rar".to_string(), "movie.part2.rar".to_string()];
         create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &vol_names,
             false,
             None,
         )
         .unwrap();
-        std::fs::write(job.work_dir.join("release.nfo"), nfo_bytes).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.write_work_file("release.nfo", nfo_bytes);
+        h.mark_all_completed(&nzb_files);
 
         // Pre-seed stale target-FS staging dirs to prove Opt 4 target-FS staging actually executes
         // and wipes prior crashed leftovers.
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let stale_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        let stale_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let stale_publish = h
+            .cfg
+            .complete_dir
+            .join(format!(".nzbrush_publish_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
         std::fs::create_dir_all(&stale_publish).unwrap();
         std::fs::write(stale_unpack.join("stale_unpack.txt"), b"stale-u").unwrap();
         std::fs::write(stale_publish.join("stale_publish.txt"), b"stale-p").unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -74,7 +59,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
                 ..
             } => {
                 assert!(!used_direct_unpack);
-                assert_eq!(final_dir, cfg.complete_dir.join(tag));
+                assert_eq!(final_dir, h.cfg.complete_dir.join(tag));
                 assert_eq!(
                     std::fs::read(final_dir.join("payload.bin")).unwrap(),
                     payload
@@ -88,10 +73,10 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
                 assert!(!final_dir.join("movie.part1.rar").exists());
                 assert!(!final_dir.join("movie.part2.rar").exists());
                 assert!(
-                    !job.work_dir.exists(),
+                    !h.work_dir().exists(),
                     "work_dir must be removed after commit"
                 );
-                assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
@@ -101,31 +86,30 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
     {
         let tag = "opt4_pos2_omit_subdir";
         let nzb_files = ["ep.part1.rar", "ep.part2.rar", "ep.nfo"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.categories.push(CategoryConfig {
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.categories.push(CategoryConfig {
             name: "tv_flat".into(),
             dir: "tv_flat*".into(),
             ..Default::default()
         });
-        job.category = "tv_flat".into();
-        let target_base = cfg.complete_dir.join("tv_flat");
+        h.job.category = "tv_flat".into();
+        let target_base = h.cfg.complete_dir.join("tv_flat");
         std::fs::create_dir_all(&target_base).unwrap();
 
         let vol_names = ["ep.part1.rar".to_string(), "ep.part2.rar".to_string()];
         create_rar5_volumes(
             &[("episode.mkv", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &vol_names,
             false,
             None,
         )
         .unwrap();
-        std::fs::write(job.work_dir.join("ep.nfo"), nfo_bytes).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.write_work_file("ep.nfo", nfo_bytes);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
         let stale_unpack = target_base.join(format!(".nzbrush_unpack_{safe_id}"));
         let stale_publish = target_base.join(format!(".nzbrush_publish_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
@@ -133,28 +117,11 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
         std::fs::write(stale_unpack.join("stale.txt"), b"old").unwrap();
         std::fs::write(stale_publish.join("stale_pub.txt"), b"old").unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -174,7 +141,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
                 );
                 assert!(!target_base.join("stale.txt").exists());
                 assert!(!target_base.join("stale_pub.txt").exists());
-                assert!(!job.work_dir.exists());
+                assert!(!h.work_dir().exists());
                 assert_no_hidden_nzbrush_staging_dirs(&target_base);
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
@@ -185,10 +152,9 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
     {
         let tag = "opt4_pos3_nested_rar";
         let nzb_files = ["outer.part1.rar", "outer.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.recursive_unpack = true;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.recursive_unpack = true;
 
         let inner_dir = tmp.path().join("opt4_pos3_inner_build");
         let inner_vols = create_rar5_volumes(
@@ -207,41 +173,24 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
                 ("inner.part1.rar", inner_v1.as_slice()),
                 ("inner.part2.rar", inner_v2.as_slice()),
             ],
-            &job.work_dir,
+            h.work_dir(),
             &["outer.part1.rar".to_string(), "outer.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let stale_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
         std::fs::write(stale_unpack.join("stale.bin"), b"stale").unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -256,8 +205,8 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
                 );
                 assert!(!final_dir.join("inner.part1.rar").exists());
                 assert!(!final_dir.join("stale.bin").exists());
-                assert!(!job.work_dir.exists());
-                assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+                assert!(!h.work_dir().exists());
+                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
@@ -281,53 +230,38 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         (UnwantedExtAction::Fail, "opt4_neg1_unwanted_fail"),
     ] {
         let nzb_files = ["pack.part1.rar", "pack.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(label), label, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.unwanted_extensions = vec!["exe".into()];
-        cfg.unwanted_extensions_mode = mode;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(label), label, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.unwanted_extensions = vec!["exe".into()];
+        h.cfg.unwanted_extensions_mode = mode;
 
         create_rar5_volumes(
             &[
                 ("payload.bin", payload.as_slice()),
                 ("malware.exe", b"MZ-fake-exe"),
             ],
-            &job.work_dir,
+            h.work_dir(),
             &["pack.part1.rar".to_string(), "pack.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let stale_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        let stale_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let stale_publish = h
+            .cfg
+            .complete_dir
+            .join(format!(".nzbrush_publish_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
         std::fs::create_dir_all(&stale_publish).unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         match mode {
             UnwantedExtAction::Pause => assert!(
@@ -340,14 +274,14 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
             ),
             UnwantedExtAction::Off => unreachable!(),
         }
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
         assert!(
-            !cfg.complete_dir.join(label).exists(),
+            !h.cfg.complete_dir.join(label).exists(),
             "{label}: must not publish unwanted output"
         );
         assert!(
-            job.work_dir.join("pack.part1.rar").is_file()
-                && job.work_dir.join("pack.part2.rar").is_file(),
+            h.work_dir().join("pack.part1.rar").is_file()
+                && h.work_dir().join("pack.part2.rar").is_file(),
             "{label}: work_dir archives must stay intact"
         );
     }
@@ -357,14 +291,13 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
     {
         let tag = "opt4_neg2_wrong_password";
         let nzb_files = ["secret.part1.rar", "secret.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
-        job.password = Some("definitely-wrong-password".into());
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.cfg.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+        h.job.password = Some("definitely-wrong-password".into());
 
         create_rar5_volumes(
             &[("secret.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &[
                 "secret.part1.rar".to_string(),
                 "secret.part2.rar".to_string(),
@@ -373,42 +306,25 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
             Some("actual-secret-password"),
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let stale_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(payload.len() as u64).run_ok().await;
 
         assert!(
             matches!(res, PostProcResult::Paused { .. }),
             "{tag}: expected Paused on wrong password, got {res:?}"
         );
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
-        assert!(job.work_dir.join("secret.part1.rar").is_file());
-        assert!(job.work_dir.join("secret.part2.rar").is_file());
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
+        assert!(h.work_dir().join("secret.part1.rar").is_file());
+        assert!(h.work_dir().join("secret.part2.rar").is_file());
     }
 
     // Negative E2E 3a & 3b: `disk_full_complete` and `fail_at_publish_start` faults ->
@@ -419,79 +335,70 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         ("fail_after_publish", "opt4_neg3_fail_after_publish"),
     ] {
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
 
         create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        std::fs::create_dir_all(cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}")))
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        std::fs::create_dir_all(h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}")))
             .unwrap();
-        std::fs::create_dir_all(cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}")))
-            .unwrap();
+        std::fs::create_dir_all(
+            h.cfg
+                .complete_dir
+                .join(format!(".nzbrush_publish_{safe_id}")),
+        )
+        .unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
         match fault_kind {
-            "disk_full" => faults.disk_full_complete.store(true, Ordering::SeqCst),
-            "fail_at_publish" => faults.fail_at_publish_start.store(true, Ordering::SeqCst),
-            "fail_after_publish" => faults
+            "disk_full" => h.faults.disk_full_complete.store(true, Ordering::SeqCst),
+            "fail_at_publish" => h.faults.fail_at_publish_start.store(true, Ordering::SeqCst),
+            "fail_after_publish" => h
+                .faults
                 .fail_after_publish_before_commit
                 .store(true, Ordering::SeqCst),
             _ => unreachable!(),
         }
 
-        let err = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap_err();
+        let err = h
+            .bytes_tried(payload.len() as u64)
+            .run()
+            .await
+            .unwrap_err();
 
         match fault_kind {
             "disk_full" => {
                 assert!(matches!(err, NzbError::DiskFull(_)), "{tag}: got {err:?}");
-                assert!(!cfg.complete_dir.join(tag).exists());
+                assert!(!h.cfg.complete_dir.join(tag).exists());
             }
             "fail_at_publish" => {
                 assert!(matches!(err, NzbError::Storage(_)), "{tag}: got {err:?}");
-                assert!(!cfg.complete_dir.join(tag).exists());
+                assert!(!h.cfg.complete_dir.join(tag).exists());
             }
             "fail_after_publish" => {
                 assert!(matches!(err, NzbError::Storage(_)), "{tag}: got {err:?}");
                 assert_eq!(
-                    std::fs::read(cfg.complete_dir.join(tag).join("payload.bin")).unwrap(),
+                    std::fs::read(h.cfg.complete_dir.join(tag).join("payload.bin")).unwrap(),
                     payload
                 );
             }
             _ => unreachable!(),
         }
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
         assert!(
-            job.work_dir.join("rel.part1.rar").is_file()
-                && job.work_dir.join("rel.part2.rar").is_file(),
+            h.work_dir().join("rel.part1.rar").is_file()
+                && h.work_dir().join("rel.part2.rar").is_file(),
             "{tag}: work_dir archives must stay intact on fault"
         );
     }
@@ -522,56 +429,41 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
 
         let tag = "opt4_neg3_cancel_unpack";
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
 
         create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let stale_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let stale_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
         std::fs::create_dir_all(&stale_unpack).unwrap();
         std::fs::write(stale_unpack.join("stale.txt"), b"must-be-cleaned").unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
-        let cancel = Arc::new(AtomicBool::new(false));
         let fetcher = CancelAfterBootstrapFetcher {
-            cancel: Arc::clone(&cancel),
+            cancel: Arc::clone(&h.cancel),
         };
 
-        let err = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap_err();
+        let err = h
+            .bytes_tried(payload.len() as u64)
+            .run_with_fetcher(&fetcher)
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, NzbError::Cancelled), "{tag}: got {err:?}");
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
-        assert!(job.work_dir.join("rel.part1.rar").is_file());
-        assert!(job.work_dir.join("rel.part2.rar").is_file());
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
+        assert!(h.work_dir().join("rel.part1.rar").is_file());
+        assert!(h.work_dir().join("rel.part2.rar").is_file());
     }
 
     // Negative E2E 4a: `target_base` outside `allowed_root_dirs` -> falls back cleanly to local
@@ -580,56 +472,43 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
         let tag = "opt4_neg4_outside_allowed_roots";
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
         let base = tmp.path().join(tag);
-        let (mut cfg, store, mut job) = make_postproc_test_env(&base, tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.categories.push(CategoryConfig {
+        let mut h = PostProcTestHarness::new(&base, tag, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.categories.push(CategoryConfig {
             name: "escape".into(),
             dir: "../../escaped_target_opt4".into(),
             ..Default::default()
         });
-        job.category = "escape".into();
+        h.job.category = "escape".into();
         let escaped_dir = base.parent().unwrap().join("escaped_target_opt4");
         assert!(!escaped_dir.exists());
 
         create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let err = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap_err();
+        let err = h
+            .bytes_tried(payload.len() as u64)
+            .run()
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(err, NzbError::SecurityBoundary(_)),
             "{tag}: expected SecurityBoundary at Step 5, got {err:?}"
         );
         assert_eq!(
-            job.status,
+            h.job.status,
             JobStatus::Moving,
             "{tag}: unpack must have completed locally and reached Step 5 before boundary check"
         );
@@ -647,59 +526,46 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
 
         let tag = "opt4_neg4_readonly_target_base";
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.unwanted_extensions = vec!["exe".into()];
-        cfg.unwanted_extensions_mode = UnwantedExtAction::Pause;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.unwanted_extensions = vec!["exe".into()];
+        h.cfg.unwanted_extensions_mode = UnwantedExtAction::Pause;
 
         create_rar5_volumes(
             &[
                 ("payload.bin", payload.as_slice()),
                 ("trigger_pause.exe", b"exe"),
             ],
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        std::fs::set_permissions(&cfg.complete_dir, std::fs::Permissions::from_mode(0o555))
+        std::fs::set_permissions(&h.cfg.complete_dir, std::fs::Permissions::from_mode(0o555))
             .unwrap();
-        let probe_is_blocked = std::fs::create_dir(cfg.complete_dir.join(".root_probe")).is_err();
+        let probe_is_blocked = std::fs::create_dir(h.cfg.complete_dir.join(".root_probe")).is_err();
         if !probe_is_blocked {
             // Running as root (can bypass 0o555); clean up probe and restore mode.
-            let _ = std::fs::remove_dir(cfg.complete_dir.join(".root_probe"));
-            let _ =
-                std::fs::set_permissions(&cfg.complete_dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir(h.cfg.complete_dir.join(".root_probe"));
+            let _ = std::fs::set_permissions(
+                &h.cfg.complete_dir,
+                std::fs::Permissions::from_mode(0o755),
+            );
         } else {
-            let faults = FaultInjector::new();
-            faults
+            h.faults
                 .simulate_different_target_fs
                 .store(true, Ordering::SeqCst);
 
-            let res = run_post_processing(
-                &cfg,
-                &store,
-                &mut job,
-                "alt.binaries.test",
-                1,
-                10,
-                payload.len() as u64,
-                None,
-                None,
-                None,
-                &NoopPar2Fetcher,
-                &faults,
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await;
+            let res = h.bytes_tried(payload.len() as u64).run().await;
 
             // Restore writable permissions before assertions/tempdir drop.
-            let _ =
-                std::fs::set_permissions(&cfg.complete_dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(
+                &h.cfg.complete_dir,
+                std::fs::Permissions::from_mode(0o755),
+            );
 
             match res.unwrap() {
                 PostProcResult::Paused { stages, .. } => {
@@ -712,7 +578,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
                     panic!("{tag}: expected Paused after local unpack fallback, got {other:?}")
                 }
             }
-            assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+            assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
         }
     }
 
@@ -721,49 +587,35 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
     {
         let tag = "opt4_neg5_direct_unpack_reused";
         let nzb_files = ["movie.part1.rar", "movie.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
 
         let vols = create_rar5_volumes(
             &[("payload.bin", payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["movie.part1.rar".to_string(), "movie.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let local_unpack = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         let mut du = DirectUnpacker::new(local_unpack.clone(), false);
         assert!(du.feed_volume(&vols[0]).unwrap());
         assert!(du.feed_volume(&vols[1]).unwrap());
         let du_rep = du.finish().expect("DirectUnpacker must finish cleanly");
         std::fs::write(local_unpack.join("du_sentinel.txt"), b"local-du-reused").unwrap();
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload.len() as u64,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried(payload.len() as u64)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed {
@@ -783,8 +635,8 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
                     std::fs::read(final_dir.join("payload.bin")).unwrap(),
                     payload
                 );
-                assert!(!job.work_dir.exists());
-                assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+                assert!(!h.work_dir().exists());
+                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
             }
             other => panic!("{tag}: expected Completed, got {other:?}"),
         }
@@ -965,11 +817,8 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
     {
         let tag = "vanished_mid_unpack_no_silent_loss";
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        job.pp_level = PostProcessLevel::Delete;
-        store.update_job(&job).unwrap();
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
 
         let entries_data: Vec<(String, Vec<u8>)> = (0..160)
             .map(|idx| {
@@ -987,18 +836,21 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             .collect();
         create_rar5_volumes(
             &entry_refs,
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let target_unpack = cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
-        let target_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
-        let final_dest = cfg.complete_dir.join(tag);
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let target_unpack = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let target_publish = h
+            .cfg
+            .complete_dir
+            .join(format!(".nzbrush_publish_{safe_id}"));
+        let final_dest = h.cfg.complete_dir.join(tag);
         let stop_watcher = Arc::new(AtomicBool::new(false));
         let deleted_mid_unpack = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_watcher);
@@ -1027,27 +879,14 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             }
         });
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (payload_a.len() * 160) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
+        let res = h
+            .bytes_tried((payload_a.len() * 160) as u64)
+            .run()
+            .await;
 
         stop_watcher.store(true, Ordering::Relaxed);
         let _ = watcher.join();
@@ -1061,11 +900,11 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             "deleting an extracted file mid-unpack must abort with Storage error, got {res:?}"
         );
         assert!(
-            job.work_dir.join("rel.part1.rar").is_file()
-                && job.work_dir.join("rel.part2.rar").is_file(),
+            h.work_dir().join("rel.part1.rar").is_file()
+                && h.work_dir().join("rel.part2.rar").is_file(),
             "RAR sources must remain intact in work_dir when extracted file vanishes"
         );
-        assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+        assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
     }
 
     // Case 2: Deleting a staged file inside `.nzbrush_publish_*` before Step 5 publish finishes
@@ -1073,11 +912,8 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
     {
         let tag = "vanished_mid_publish_no_silent_loss";
         let nzb_files = ["rel.part1.rar", "rel.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        job.pp_level = PostProcessLevel::Delete;
-        store.update_job(&job).unwrap();
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate().set_pp(PostProcessLevel::Delete);
 
         let entries_data: Vec<(String, Vec<u8>)> = (0..160)
             .map(|idx| {
@@ -1095,16 +931,19 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             .collect();
         create_rar5_volumes(
             &entry_refs,
-            &job.work_dir,
+            h.work_dir(),
             &["rel.part1.rar".to_string(), "rel.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        let target_publish = cfg.complete_dir.join(format!(".nzbrush_publish_{safe_id}"));
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        let target_publish = h
+            .cfg
+            .complete_dir
+            .join(format!(".nzbrush_publish_{safe_id}"));
         let stop_watcher = Arc::new(AtomicBool::new(false));
         let deleted_in_publish = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop_watcher);
@@ -1122,27 +961,14 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
             }
         });
 
-        let faults = FaultInjector::new();
-        faults
+        h.faults
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (payload_a.len() * 160) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
+        let res = h
+            .bytes_tried((payload_a.len() * 160) as u64)
+            .run()
+            .await;
 
         stop_watcher.store(true, Ordering::Relaxed);
         let _ = watcher.join();
@@ -1153,11 +979,11 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
                 "deleting a file inside publish staging must abort with Storage error, got {res:?}"
             );
             assert!(
-                job.work_dir.join("rel.part1.rar").is_file()
-                    && job.work_dir.join("rel.part2.rar").is_file(),
+                h.work_dir().join("rel.part1.rar").is_file()
+                    && h.work_dir().join("rel.part2.rar").is_file(),
                 "RAR sources must stay intact when publish staging loses a file"
             );
-            assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+            assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
         } else {
             match res.unwrap() {
                 PostProcResult::Completed { final_files, .. } => {

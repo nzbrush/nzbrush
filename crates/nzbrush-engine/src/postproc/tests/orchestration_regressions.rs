@@ -1,25 +1,5 @@
 use super::*;
 
-fn strip_ifsc_packets_from_par2_bytes(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut off = 0usize;
-    while off + 64 <= raw.len() {
-        if &raw[off..off + 8] != b"PAR2\0PKT" {
-            break;
-        }
-        let pkt_len = u64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap()) as usize;
-        if pkt_len < 64 || off + pkt_len > raw.len() {
-            break;
-        }
-        let pkt_type = &raw[off + 48..off + 64];
-        if pkt_type != b"PAR 2.0\0IFSC\0\0\0\0" {
-            out.extend_from_slice(&raw[off..off + pkt_len]);
-        }
-        off += pkt_len;
-    }
-    out
-}
-
 #[tokio::test]
 async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     use nzbrush_core::archive::create_rar5_volumes;
@@ -68,12 +48,11 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
 
     let tmp = tempfile::tempdir().unwrap();
     let nzb_files = ["enc.part1.rar", "enc.part2.rar", "enc.par2"];
-    let (mut cfg, store, mut job) =
-        make_postproc_test_env(&tmp.path().join("live_edits"), "old_obf_job", &nzb_files);
+    let mut h = PostProcTestHarness::new(&tmp.path().join("live_edits"), "old_obf_job", &nzb_files);
 
     let movies_dir = tmp.path().join("live_edits/movies_complete");
     std::fs::create_dir_all(&movies_dir).unwrap();
-    cfg.categories.push(CategoryConfig {
+    h.cfg.categories.push(CategoryConfig {
         name: "movies".into(),
         dir: movies_dir.to_string_lossy().into_owned(),
         pp: None,
@@ -84,7 +63,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     });
     let script_dir = tmp.path().join("live_edits/scripts");
     std::fs::create_dir_all(&script_dir).unwrap();
-    cfg.script_dir = Some(script_dir.clone());
+    h.cfg.script_dir = Some(script_dir.clone());
     let marker_file = tmp.path().join("live_edits/script_ran.txt");
     let script_path = script_dir.join("on_done.sh");
     std::fs::write(
@@ -102,18 +81,18 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     }
 
     // Initial stale job state in worker memory: no password, `pp=Unpack`, `Default` category, `None` script.
-    job.pp_level = PostProcessLevel::Unpack;
-    job.password = None;
-    job.category = "Default".into();
-    job.script = "None".into();
-    job.priority = Priority::Normal;
-    job.queue_order = 1;
-    store.update_job(&job).unwrap();
+    h.job.pp_level = PostProcessLevel::Unpack;
+    h.job.password = None;
+    h.job.category = "Default".into();
+    h.job.script = "None".into();
+    h.job.priority = Priority::Normal;
+    h.job.queue_order = 1;
+    h.sync_job();
 
     let payload = vec![0x6Bu8; 24 * 1024];
     let vols = create_rar5_volumes(
         &[("feature.bin", payload.as_slice())],
-        &job.work_dir,
+        h.work_dir(),
         &["enc.part1.rar".into(), "enc.part2.rar".into()],
         false,
         Some("s3cr3t-live-pw"),
@@ -131,11 +110,11 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
         .iter()
         .find(|p| p.file_name().unwrap().to_string_lossy().contains(".vol"))
         .unwrap();
-    std::fs::copy(idx_path, job.work_dir.join("enc.par2")).unwrap();
+    std::fs::copy(idx_path, h.work_dir().join("enc.par2")).unwrap();
     let vol_name = vol_path.file_name().unwrap().to_string_lossy().into_owned();
     let vol_bytes = std::fs::read(vol_path).unwrap();
 
-    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+    h.mark_all_completed(&nzb_files);
 
     // Corrupt 1 slice of `enc.part1.rar` so PAR2 must fetch `vol_path` and run `Repairing`.
     let mut damaged_v1 = std::fs::read(&vols[0]).unwrap();
@@ -144,29 +123,13 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
     std::fs::write(&vols[0], &damaged_v1).unwrap();
 
     let fetcher = LiveEditDuringPar2Fetcher {
-        store: Arc::clone(&store),
-        nzo_id: job.nzo_id.clone(),
-        work_dir: job.work_dir.clone(),
+        store: Arc::clone(&h.store),
+        nzo_id: h.nzo_id().to_string(),
+        work_dir: h.work_dir().to_path_buf(),
         held_vol_bytes: Mutex::new(Some((vol_name, vol_bytes))),
     };
 
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        32_768,
-        None,
-        None,
-        None,
-        &fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h.bytes_tried(32_768).run_with_fetcher_ok(&fetcher).await;
 
     match res {
         PostProcResult::Completed {
@@ -193,7 +156,7 @@ async fn live_user_job_edits_preserved_and_reloaded_across_postproc_stages() {
         }
     }
 
-    let persisted = store.get_job(&job.nzo_id).unwrap().unwrap();
+    let persisted = h.store.get_job(h.nzo_id()).unwrap().unwrap();
     assert_eq!(persisted.name, "Live.Renamed.Release.2025");
     assert_eq!(persisted.category, "movies");
     assert_eq!(persisted.priority, Priority::Force);
@@ -232,18 +195,17 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             "tar" => nzb_files.push("subs.tar"),
             _ => unreachable!(),
         }
-        let (cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(&tag), &tag, &nzb_files);
+        let mut h = PostProcTestHarness::new(&tmp.path().join(&tag), &tag, &nzb_files);
 
         let main_vols = create_rar5_volumes(
             &[("main.bin", main_payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["main.part1.rar".into(), "main.part2.rar".into()],
             false,
             None,
         )
         .unwrap();
-        let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
         for v in &main_vols {
             assert!(du.feed_volume(v).unwrap());
@@ -252,14 +214,14 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
 
         match kind {
             "zip" => {
-                let z = build_stored_zip_bytes(&[("extra.txt", extra_payload)]);
-                std::fs::write(job.work_dir.join("extras.zip"), z).unwrap();
+                let z = build_test_stored_zip_archive(&[("extra.txt", extra_payload)]);
+                h.write_work_file("extras.zip", &z);
             }
             "split_zip" => {
-                let z = build_stored_zip_bytes(&[("extra.txt", extra_payload)]);
+                let z = build_test_stored_zip_archive(&[("extra.txt", extra_payload)]);
                 let split = z.len() / 2;
-                std::fs::write(job.work_dir.join("extras.zip.001"), &z[..split]).unwrap();
-                std::fs::write(job.work_dir.join("extras.zip.002"), &z[split..]).unwrap();
+                h.write_work_file("extras.zip.001", &z[..split]);
+                h.write_work_file("extras.zip.002", &z[split..]);
             }
             "sevenz" => {
                 let sz_stage = tmp.path().join(format!("{tag}_7z"));
@@ -273,18 +235,18 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
                     false,
                 )
                 .unwrap();
-                std::fs::copy(&vols[0], job.work_dir.join("bonus.7z")).unwrap();
+                std::fs::copy(&vols[0], h.work_dir().join("bonus.7z")).unwrap();
             }
             "tar" => {
                 let t = build_test_tar_archive(&[("extra.txt", extra_payload)], true);
-                std::fs::write(job.work_dir.join("subs.tar"), t).unwrap();
+                h.write_work_file("subs.tar", &t);
             }
             _ => unreachable!(),
         }
 
         assert_eq!(
             evaluate_direct_unpack_reuse(
-                &job.work_dir,
+                h.work_dir(),
                 &unpack_staging,
                 &du_rep,
                 &[],
@@ -299,24 +261,12 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             "{kind} must force DirectUnpack fallback even when par2_repair_reports is empty"
         );
 
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            16_384,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        h.mark_all_completed(&nzb_files);
+        let res = h
+            .bytes_tried(16_384)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed {
@@ -353,16 +303,16 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             "bonus.part2.rar",
             "bonus.part1.rev",
         ];
-        let (cfg, store, mut job) = make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
         let main_vols = create_rar5_volumes(
             &[("main.bin", main_payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["main.part1.rar".into(), "main.part2.rar".into()],
             false,
             None,
         )
         .unwrap();
-        let unpack_staging = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let unpack_staging = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
         for v in &main_vols {
             assert!(du.feed_volume(v).unwrap());
@@ -371,7 +321,7 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
 
         let bonus_vols = create_rar5_volumes(
             &[("bonus.txt", extra_payload.as_slice())],
-            &job.work_dir,
+            h.work_dir(),
             &["bonus.part1.rar".into(), "bonus.part2.rar".into()],
             false,
             None,
@@ -382,7 +332,7 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
 
         assert_eq!(
             evaluate_direct_unpack_reuse(
-                &job.work_dir,
+                h.work_dir(),
                 &unpack_staging,
                 &du_rep,
                 &[],
@@ -427,24 +377,12 @@ async fn direct_unpack_reuse_falls_back_for_sibling_archives_and_rev_when_par2_r
             }
         );
 
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            16_384,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        h.mark_all_completed(&nzb_files);
+        let res = h
+            .bytes_tried(16_384)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed {
@@ -510,7 +448,7 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
         .unwrap();
         all_pkgs.push(cbt_path);
 
-        let zip_sample = build_stored_zip_bytes(&[("inner.xml", b"<pkg/>")]);
+        let zip_sample = build_test_stored_zip_archive(&[("inner.xml", b"<pkg/>")]);
         for ext in [
             "cbz", "epub", "jar", "war", "ear", "apk", "ipa", "aab", "whl", "egg", "xpi", "crx",
             "vsix", "nupkg", "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm",
@@ -530,39 +468,18 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
     // 2. Extensionless EPUB/ODF (`mimetype`) & single obfuscated `.bin` package named via `job.name`
     //    survive unpack and deobfuscate cleanly to intact `.epub` / `.odt` / `.docx`!
     {
-        let epub_bytes = build_stored_zip_bytes(&[
+        let epub_bytes = build_test_stored_zip_archive(&[
             ("mimetype", b"application/epub+zip"),
             ("META-INF/container.xml", b"<container/>"),
         ]);
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("obf_epub_mime"),
             "Great.Novel.2025",
             &["a1b2c3d4e5f60718293a"],
         );
-        std::fs::write(job.work_dir.join("a1b2c3d4e5f60718293a"), &epub_bytes).unwrap();
-        mark_all_nzb_files_completed(
-            &store,
-            &job.nzo_id,
-            &job.work_dir,
-            &["a1b2c3d4e5f60718293a"],
-        );
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            epub_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        h.write_work_file("a1b2c3d4e5f60718293a", &epub_bytes);
+        h.mark_all_completed(&["a1b2c3d4e5f60718293a"]);
+        let res = h.bytes_tried(epub_bytes.len() as u64).run_ok().await;
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(
@@ -573,36 +490,15 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
             other => panic!("expected intact Great.Novel.2025.epub, got {other:?}"),
         }
 
-        let docx_bytes = build_stored_zip_bytes(&[("[Content_Types].xml", b"<Types/>")]);
-        let (cfg2, store2, mut job2) = make_postproc_test_env(
+        let docx_bytes = build_test_stored_zip_archive(&[("[Content_Types].xml", b"<Types/>")]);
+        let mut h2 = PostProcTestHarness::new(
             &tmp.path().join("obf_docx_title"),
             "Quarterly.Report.2025.docx",
             &["f1e2d3c4b5a697887766.bin"],
         );
-        std::fs::write(job2.work_dir.join("f1e2d3c4b5a697887766.bin"), &docx_bytes).unwrap();
-        mark_all_nzb_files_completed(
-            &store2,
-            &job2.nzo_id,
-            &job2.work_dir,
-            &["f1e2d3c4b5a697887766.bin"],
-        );
-        let res2 = run_post_processing(
-            &cfg2,
-            &store2,
-            &mut job2,
-            "alt.binaries.test",
-            1,
-            10,
-            docx_bytes.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        h2.write_work_file("f1e2d3c4b5a697887766.bin", &docx_bytes);
+        h2.mark_all_completed(&["f1e2d3c4b5a697887766.bin"]);
+        let res2 = h2.bytes_tried(docx_bytes.len() as u64).run_ok().await;
         match res2 {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(
@@ -620,15 +516,8 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
     {
         let split_dir = tmp.path().join("split_dedup_eps");
         std::fs::create_dir_all(&split_dir).unwrap();
-        let payload: Vec<u8> = (0..16_384u32)
-            .map(|i| {
-                let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
-                x ^= x >> 16;
-                x = x.wrapping_mul(0x85EB_CA6B);
-                (x ^ (x >> 13)) as u8
-            })
-            .collect();
-        let zbytes = build_stored_zip_bytes(&[("joined.bin", &payload)]);
+        let payload = deterministic_payload(16_384, 0xA5A5_5A5A);
+        let zbytes = build_test_stored_zip_archive(&[("joined.bin", &payload)]);
         let third = zbytes.len() / 3;
         let z1 = split_dir.join("archive.zip.001");
         let z1_dup = split_dir.join("archive.zip.1.001");
@@ -682,7 +571,7 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
             staging.join("sub/good.bin")
         );
 
-        let finder_zip = build_stored_zip_bytes(&[
+        let finder_zip = build_test_stored_zip_archive(&[
             ("Release.Folder/movie.bin", b"real-video-payload"),
             (
                 "Release.Folder/._movie.bin",
@@ -698,32 +587,16 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
                 b"\x00\x05\x16\x07\x00\x02\x00\x00",
             ),
         ]);
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("finder_zip"),
             "Finder.Release",
             &["finder.zip"],
         );
-        cfg.deobfuscate_final_filenames = false;
-        std::fs::write(job.work_dir.join("finder.zip"), &finder_zip).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &["finder.zip"]);
+        h.no_deobfuscate();
+        h.write_work_file("finder.zip", &finder_zip);
+        h.mark_all_completed(&["finder.zip"]);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            finder_zip.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(finder_zip.len() as u64).run_ok().await;
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 // Single wrapper `Release.Folder/` unwrapped cleanly because `__MACOSX` was filtered first!
@@ -787,14 +660,13 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
             }
         }
 
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("ifsc_bootstrap"),
             "ifsc_bootstrap",
             &["data.bin", "data.par2"],
         );
         let orig = vec![0x91u8; 8192];
-        let data_path = job.work_dir.join("data.bin");
-        std::fs::write(&data_path, &orig).unwrap();
+        let data_path = h.write_work_file("data.bin", &orig);
 
         let par2_stage = tmp.path().join("ifsc_stage");
         std::fs::create_dir_all(&par2_stage).unwrap();
@@ -820,8 +692,7 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
         ));
 
         let stripped_idx = strip_ifsc_packets_from_par2_bytes(&std::fs::read(idx_src).unwrap());
-        let dst_idx = job.work_dir.join("data.par2");
-        std::fs::write(&dst_idx, &stripped_idx).unwrap();
+        let dst_idx = h.write_work_file("data.par2", &stripped_idx);
         let stripped_sets = load_par2_files(std::slice::from_ref(&dst_idx)).unwrap();
         assert!(
             !par2_set_has_complete_index(stripped_sets.values().next().unwrap()),
@@ -831,37 +702,16 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
         let mut damaged = orig.clone();
         damaged[128] ^= 0xAA;
         std::fs::write(&data_path, &damaged).unwrap();
-        mark_all_nzb_files_completed(
-            &store,
-            &job.nzo_id,
-            &job.work_dir,
-            &["data.bin", "data.par2"],
-        );
+        h.mark_all_completed(&["data.bin", "data.par2"]);
 
         let fetcher = IfscBootstrapFetcher {
-            work_dir: job.work_dir.clone(),
+            work_dir: h.work_dir().to_path_buf(),
             vol_file: Mutex::new(Some((
                 vol_src.file_name().unwrap().to_string_lossy().into_owned(),
                 std::fs::read(vol_src).unwrap(),
             ))),
         };
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_with_fetcher_ok(&fetcher).await;
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("data.bin")).unwrap(), orig);
@@ -898,14 +748,13 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
             }
         }
 
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("iter_vol_fetch"),
             "iter_vol_fetch",
             &["payload.bin", "payload.par2"],
         );
         let orig: Vec<u8> = (0..16_384).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
-        let data_path = job.work_dir.join("payload.bin");
-        std::fs::write(&data_path, &orig).unwrap();
+        let data_path = h.write_work_file("payload.bin", &orig);
 
         let par2_stage = tmp.path().join("iter_stage");
         std::fs::create_dir_all(&par2_stage).unwrap();
@@ -930,7 +779,7 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
         // Strip IFSC from initial `.par2` AND disable `fetch_missing_index_volumes` so the
         // `while !vrep.repairable` loop exercises BOTH IFSC metadata reload + multi-round `.vol` fetch!
         let stripped_idx = strip_ifsc_packets_from_par2_bytes(&std::fs::read(idx_src).unwrap());
-        std::fs::write(job.work_dir.join("payload.par2"), stripped_idx).unwrap();
+        h.write_work_file("payload.par2", &stripped_idx);
 
         // Corrupt 3 distinct 2048-byte slices so 1 recovery block from Round 1 is NOT enough!
         let mut damaged = orig.clone();
@@ -938,15 +787,10 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
         damaged[2048 + 100] ^= 0xFF;
         damaged[4096 + 100] ^= 0xFF;
         std::fs::write(&data_path, &damaged).unwrap();
-        mark_all_nzb_files_completed(
-            &store,
-            &job.nzo_id,
-            &job.work_dir,
-            &["payload.bin", "payload.par2"],
-        );
+        h.mark_all_completed(&["payload.bin", "payload.par2"]);
 
         let fetcher = MultiRoundFetcher {
-            work_dir: job.work_dir.clone(),
+            work_dir: h.work_dir().to_path_buf(),
             queue: Mutex::new(vec![
                 (
                     vols[0].file_name().unwrap().to_string_lossy().into_owned(),
@@ -961,23 +805,7 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
             ]),
         };
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            16_384,
-            None,
-            None,
-            None,
-            &fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(16_384).run_with_fetcher_ok(&fetcher).await;
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), orig);
@@ -1033,41 +861,23 @@ async fn par2_ifsc_completeness_iterative_vol_fetch_and_intra_set_case_collision
 #[tokio::test]
 async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip_and_obf_par2() {
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::SegmentState;
 
     let tmp = tempfile::tempdir().unwrap();
 
     // 1. Vanished `completed` data file (`work_dir` wiped before postproc) MUST fail instead of
     //    publishing 0 files as `Completed`.
     {
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("vanished_work_dir"),
             "vanished_work_dir",
             &["vanished.bin"],
         );
-        let fpath = job.work_dir.join("vanished.bin");
-        std::fs::write(&fpath, vec![0x77u8; 4096]).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &["vanished.bin"]);
+        let fpath = h.write_work_file("vanished.bin", &[0x77u8; 4096]);
+        h.mark_all_completed(&["vanished.bin"]);
         // Wipe the file from `work_dir` before postproc runs!
         std::fs::remove_file(&fpath).unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            4096,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(4096).run_ok().await;
         match res {
             PostProcResult::Failed { reason, .. } => {
                 assert!(
@@ -1109,12 +919,12 @@ async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip
     // 3. `quick_check_ext_ignore` obfuscated companion tracking: missing obfuscated `.nfo`
     //    (`e5f60718.bin` in NZB, `"Movie.nfo"` in PAR2) skipped by PAR2 does NOT fail completeness gate!
     {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("obf_ignored_nfo"),
             "Movie.2025",
             &["a1b2c3d4e5f60718.bin", "e5f60718293a4b5c.bin", "movie.par2"],
         );
-        cfg.deobfuscate_final_filenames = false;
+        h.no_deobfuscate();
         let main_bytes = vec![0x44u8; 8192];
         let nfo_bytes = vec![b'N'; 1024];
 
@@ -1126,46 +936,18 @@ async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip
         std::fs::write(&stage_nfo, &nfo_bytes).unwrap();
         let created =
             create_par2_set(&[stage_main, stage_nfo], &par2_stage, "movie", 2048, &[]).unwrap();
-        std::fs::copy(&created[0], job.work_dir.join("movie.par2")).unwrap();
-        std::fs::write(job.work_dir.join("a1b2c3d4e5f60718.bin"), &main_bytes).unwrap();
+        std::fs::copy(&created[0], h.work_dir().join("movie.par2")).unwrap();
+        h.write_work_file("a1b2c3d4e5f60718.bin", &main_bytes);
 
         // File 0 (`a1b2c3d4e5f60718.bin`) and File 2 (`movie.par2`) completed; File 1 (`e5f60718293a4b5c.bin` -> `Movie.nfo`) missing!
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
-            .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        let par2_len = std::fs::metadata(job.work_dir.join("movie.par2"))
+        let par2_len = std::fs::metadata(h.work_dir().join("movie.par2"))
             .unwrap()
             .len();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 2, &[(1, 0, par2_len, 0)], par2_len)
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 2, Some(par2_len), None, true)
-            .unwrap();
+        h.mark_file_completed(0, 8192);
+        h.mark_segment_missing(1, 1);
+        h.mark_file_completed(2, par2_len);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192 + par2_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192 + par2_len).run_ok().await;
         match res {
             PostProcResult::Completed { final_dir, .. } => {
                 assert_eq!(
@@ -1250,6 +1032,7 @@ async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip
             .find(|p| p.file_name().unwrap().to_string_lossy().contains(".vol"))
             .unwrap();
         let vol_bytes = std::fs::read(vol_src).unwrap();
+        let vlen = vol_bytes.len() as u64;
 
         // Positive: intact `data.bin` + on-disk obfuscated recovery vol `1122334455667788.bin` +
         // absent obfuscated index `idx_missing.bin` + unneeded absent obfuscated recovery vol
@@ -1261,51 +1044,20 @@ async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip
                 "idx_missing.bin",
                 "99aabbccddeeff00.bin",
             ];
-            let (mut cfg, store, mut job) = make_postproc_test_env(
+            let mut h = PostProcTestHarness::new(
                 &tmp.path().join("obf_par2_pos"),
                 "obf_par2_pos",
                 &nzb_files,
             );
-            cfg.deobfuscate_final_filenames = false;
-            std::fs::write(job.work_dir.join("data.bin"), &data_bytes).unwrap();
-            std::fs::write(job.work_dir.join("1122334455667788.bin"), &vol_bytes).unwrap();
-            store
-                .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
-                .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
-                .unwrap();
-            let vlen = vol_bytes.len() as u64;
-            store
-                .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, vlen, 0)], vlen)
-                .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 1, Some(vlen), None, true)
-                .unwrap();
-            store
-                .mark_segments_state_batch(&job.nzo_id, 2, &[(1, SegmentState::Missing, 1)])
-                .unwrap();
-            store
-                .mark_segments_state_batch(&job.nzo_id, 3, &[(1, SegmentState::Missing, 1)])
-                .unwrap();
+            h.no_deobfuscate();
+            h.write_work_file("data.bin", &data_bytes);
+            h.write_work_file("1122334455667788.bin", &vol_bytes);
+            h.mark_file_completed(0, 8192);
+            h.mark_file_completed(1, vlen);
+            h.mark_segment_missing(2, 1);
+            h.mark_segment_missing(3, 1);
 
-            let res = run_post_processing(
-                &cfg,
-                &store,
-                &mut job,
-                "alt.binaries.test",
-                1,
-                10,
-                8192 + vlen,
-                None,
-                None,
-                None,
-                &NoopPar2Fetcher,
-                &FaultInjector::new(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap();
+            let res = h.bytes_tried(8192 + vlen).run_ok().await;
             match res {
                 PostProcResult::Completed { final_dir, .. } => {
                     assert_eq!(
@@ -1323,47 +1075,18 @@ async fn completeness_gate_vanished_completed_obf_specs_ignored_nfo_split_7z_zip
         // `uncovered_bonus.mkv` -> MUST FAIL!
         {
             let nzb_files = ["data.bin", "1122334455667788.bin", "uncovered_bonus.mkv"];
-            let (cfg, store, mut job) = make_postproc_test_env(
+            let mut h = PostProcTestHarness::new(
                 &tmp.path().join("obf_par2_neg"),
                 "obf_par2_neg",
                 &nzb_files,
             );
-            std::fs::write(job.work_dir.join("data.bin"), &data_bytes).unwrap();
-            std::fs::write(job.work_dir.join("1122334455667788.bin"), &vol_bytes).unwrap();
-            store
-                .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
-                .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
-                .unwrap();
-            let vlen = vol_bytes.len() as u64;
-            store
-                .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, vlen, 0)], vlen)
-                .unwrap();
-            store
-                .update_job_file_meta(&job.nzo_id, 1, Some(vlen), None, true)
-                .unwrap();
-            store
-                .mark_segments_state_batch(&job.nzo_id, 2, &[(1, SegmentState::Missing, 1)])
-                .unwrap();
+            h.write_work_file("data.bin", &data_bytes);
+            h.write_work_file("1122334455667788.bin", &vol_bytes);
+            h.mark_file_completed(0, 8192);
+            h.mark_file_completed(1, vlen);
+            h.mark_segment_missing(2, 1);
 
-            let res = run_post_processing(
-                &cfg,
-                &store,
-                &mut job,
-                "alt.binaries.test",
-                1,
-                10,
-                8192 + vlen,
-                None,
-                None,
-                None,
-                &NoopPar2Fetcher,
-                &FaultInjector::new(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap();
+            let res = h.bytes_tried(8192 + vlen).run_ok().await;
             match res {
                 PostProcResult::Failed { reason, .. } => {
                     assert!(

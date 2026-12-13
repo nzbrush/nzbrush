@@ -590,18 +590,19 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
     all_nzb_names.push("Sample/album-sample.mkv".into());
     let nzb_refs: Vec<&str> = all_nzb_names.iter().map(String::as_str).collect();
 
-    let (mut cfg, store, mut job) = make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_refs);
-    cfg.deobfuscate_final_filenames = false;
-    cfg.cleanup_list = vec![".nfo".into()];
-    cfg.ignore_samples = 1;
+    let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_refs);
+    h.no_deobfuscate();
+    h.cfg.cleanup_list = vec![".nfo".into()];
+    h.cfg.ignore_samples = 1;
+    h.primary_group = "alt.binaries.lossless".into();
 
-    std::fs::create_dir_all(job.work_dir.join("Artwork")).unwrap();
-    std::fs::create_dir_all(job.work_dir.join("Sample")).unwrap();
+    std::fs::create_dir_all(h.work_dir().join("Artwork")).unwrap();
+    std::fs::create_dir_all(h.work_dir().join("Sample")).unwrap();
 
     #[cfg(unix)]
     let orig_work_dir_ino = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&job.work_dir).unwrap().ino()
+        std::fs::metadata(h.work_dir()).unwrap().ino()
     };
     #[cfg(unix)]
     let mut orig_file_inos: std::collections::HashMap<String, (u64, u64)> =
@@ -609,12 +610,11 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
 
     let mut total_bytes = 0u64;
     for name in &rel_names {
-        let p = job.work_dir.join(name);
         let bytes: Vec<u8> = (0..4096)
             .map(|b| ((b * 31 + name.len()) & 0xff) as u8)
             .collect();
         total_bytes += bytes.len() as u64;
-        std::fs::write(&p, &bytes).unwrap();
+        let p = h.write_work_file(name, &bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -623,46 +623,25 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
         }
     }
     for (built, pname) in built_par2.iter().zip(par2_names.iter()) {
-        std::fs::copy(built, job.work_dir.join(pname)).unwrap();
+        std::fs::copy(built, h.work_dir().join(pname)).unwrap();
     }
-    std::fs::write(job.work_dir.join("release.nfo"), b"cleanup-me-nfo").unwrap();
-    std::fs::write(
-        job.work_dir.join("Sample").join("album-sample.mkv"),
-        b"sample-clip-to-prune",
-    )
-    .unwrap();
+    h.write_work_file("release.nfo", b"cleanup-me-nfo");
+    h.write_work_file("Sample/album-sample.mkv", b"sample-clip-to-prune");
     // Internal metadata files inside `work_dir` that must be stashed & cleaned, never published.
-    std::fs::write(job.work_dir.join("__nzbrush_job.nzb"), b"<nzb/>").unwrap();
-    std::fs::write(job.work_dir.join("._nzbrush_meta"), b"internal-meta").unwrap();
+    h.write_work_file("__nzbrush_job.nzb", b"<nzb/>");
+    h.write_work_file("._nzbrush_meta", b"internal-meta");
 
     // Also pre-seed a stale `.nzbrush_pubstash_<id>` to prove prior crash leftovers are wiped.
-    let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-    let stash_dir = cfg
+    let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+    let stash_dir = h
+        .cfg
         .download_dir
         .join(format!(".nzbrush_pubstash_{safe_id}"));
     std::fs::create_dir_all(&stash_dir).unwrap();
     std::fs::write(stash_dir.join("stale_s0"), b"stale").unwrap();
 
-    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_refs);
-
-    let faults = FaultInjector::new();
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.lossless",
-        1,
-        10,
-        total_bytes,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &faults,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    h.mark_all_completed(&nzb_refs);
+    let res = h.bytes_tried(total_bytes).run_ok().await;
 
     match res {
         PostProcResult::Completed {
@@ -670,7 +649,7 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
             final_files,
             ..
         } => {
-            assert_eq!(final_dir, cfg.complete_dir.join(tag));
+            assert_eq!(final_dir, h.cfg.complete_dir.join(tag));
             assert_eq!(final_files.len(), 64);
 
             let mut expected_paths: Vec<PathBuf> =
@@ -711,17 +690,20 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
             assert!(!final_dir.join("Sample").exists());
             assert!(!final_dir.join("__nzbrush_job.nzb").exists());
             assert!(!final_dir.join("._nzbrush_meta").exists());
-            assert!(!job.work_dir.exists(), "work_dir must be gone after rename");
+            assert!(
+                !h.work_dir().exists(),
+                "work_dir must be gone after rename"
+            );
             assert!(
                 !stash_dir.exists(),
                 "pubstash dir must be removed after commit"
             );
             assert!(
-                job.stage_log.iter().any(|s| s.name == "Cleanup"),
+                h.job.stage_log.iter().any(|s| s.name == "Cleanup"),
                 "job.stage_log must record Cleanup stage for removed .nfo and sample"
             );
             assert!(
-                job.stage_log.iter().any(|s| s.name == "Move"),
+                h.job.stage_log.iter().any(|s| s.name == "Move"),
                 "job.stage_log must record Move stage"
             );
         }
@@ -766,71 +748,52 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
         all_nzb.extend(par2_names.iter().cloned());
         let nzb_refs: Vec<&str> = all_nzb.iter().map(String::as_str).collect();
 
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_refs);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.cleanup_list = vec![".nfo".into()];
-        cfg.unwanted_extensions = vec!["exe".into()];
-        cfg.unwanted_extensions_mode = mode;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_refs);
+        h.no_deobfuscate();
+        h.cfg.cleanup_list = vec![".nfo".into()];
+        h.cfg.unwanted_extensions = vec!["exe".into()];
+        h.cfg.unwanted_extensions_mode = mode;
+        h.primary_group = "alt.binaries.comics".into();
 
         for idx in 0..16 {
-            std::fs::write(
-                job.work_dir.join(format!("page_{idx:02}.cbz")),
-                vec![0x33u8; 2048],
-            )
-            .unwrap();
+            h.write_work_file(&format!("page_{idx:02}.cbz"), &[0x33u8; 2048]);
         }
-        std::fs::write(job.work_dir.join("payload_dropper.exe"), b"MZ-unwanted").unwrap();
-        std::fs::write(job.work_dir.join("info.nfo"), b"keep-in-workdir-on-pause").unwrap();
-        std::fs::write(job.work_dir.join("__nzbrush_job.nzb"), b"<nzb/>").unwrap();
+        h.write_work_file("payload_dropper.exe", b"MZ-unwanted");
+        h.write_work_file("info.nfo", b"keep-in-workdir-on-pause");
+        h.write_work_file("__nzbrush_job.nzb", b"<nzb/>");
         for (built, pname) in par2s.iter().zip(par2_names.iter()) {
-            std::fs::copy(built, job.work_dir.join(pname)).unwrap();
+            std::fs::copy(built, h.work_dir().join(pname)).unwrap();
         }
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_refs);
+        h.mark_all_completed(&nzb_refs);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.comics",
-            1,
-            10,
-            32 * 1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(32 * 1024).run_ok().await;
 
         match mode {
             UnwantedExtAction::Pause => assert!(matches!(res, PostProcResult::Paused { .. })),
             UnwantedExtAction::Fail => assert!(matches!(res, PostProcResult::Failed { .. })),
             UnwantedExtAction::Off => unreachable!(),
         }
-        assert!(!cfg.complete_dir.join(tag).exists());
+        assert!(!h.cfg.complete_dir.join(tag).exists());
         assert!(
-            job.work_dir.join("info.nfo").is_file(),
+            h.work_dir().join("info.nfo").is_file(),
             "{tag}: non-mutating cleanup must keep info.nfo untouched in work_dir on Pause/Fail"
         );
-        assert!(job.work_dir.join("__nzbrush_job.nzb").is_file());
+        assert!(h.work_dir().join("__nzbrush_job.nzb").is_file());
         for pname in &par2_names {
-            assert!(job.work_dir.join(pname).is_file());
+            assert!(h.work_dir().join(pname).is_file());
         }
         for idx in 0..16 {
-            assert!(job.work_dir.join(format!("page_{idx:02}.cbz")).is_file());
+            assert!(h.work_dir().join(format!("page_{idx:02}.cbz")).is_file());
         }
-        let safe_id = nzbrush_core::nzb::sanitize_filename(&job.nzo_id);
-        assert!(!cfg
+        let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
+        assert!(!h
+            .cfg
             .download_dir
             .join(format!(".nzbrush_pubstash_{safe_id}"))
             .exists());
-        assert!(!job
-            .work_dir
-            .join(format!("_PUBLISH_{}", job.nzo_id))
+        assert!(!h
+            .work_dir()
+            .join(format!("_PUBLISH_{}", h.nzo_id()))
             .exists());
     }
 
@@ -841,46 +804,27 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
         let mut names: Vec<String> = (0..24).map(|i| format!("img_{i:02}.png")).collect();
         names.push("readme.nfo".into());
         let nzb_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_refs);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.cleanup_list = vec![".nfo".into()];
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_refs);
+        h.no_deobfuscate();
+        h.cfg.cleanup_list = vec![".nfo".into()];
+        h.primary_group = "alt.binaries.pictures".into();
 
         #[cfg(unix)]
         let mut src_inos = Vec::new();
         for i in 0..24 {
-            let p = job.work_dir.join(format!("img_{i:02}.png"));
-            std::fs::write(&p, format!("png-payload-{i}").as_bytes()).unwrap();
+            let p = h.write_work_file(&format!("img_{i:02}.png"), format!("png-payload-{i}").as_bytes());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 src_inos.push(std::fs::metadata(&p).unwrap().ino());
             }
         }
-        std::fs::write(job.work_dir.join("readme.nfo"), b"nfo").unwrap();
-        std::fs::write(job.work_dir.join("__nzbrush_job.nzb"), b"<nzb/>").unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_refs);
+        h.write_work_file("readme.nfo", b"nfo");
+        h.write_work_file("__nzbrush_job.nzb", b"<nzb/>");
+        h.mark_all_completed(&nzb_refs);
+        h.faults.force_cross_device_copy.store(true, Ordering::SeqCst);
 
-        let faults = FaultInjector::new();
-        faults.force_cross_device_copy.store(true, Ordering::SeqCst);
-
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.pictures",
-            1,
-            10,
-            24 * 1024,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(24 * 1024).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -890,7 +834,7 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
             } => {
                 assert_eq!(final_files.len(), 24);
                 assert!(!final_dir.join("readme.nfo").exists());
-                assert!(!job.work_dir.exists());
+                assert!(!h.work_dir().exists());
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -968,9 +912,9 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
     {
         let tag = "opt1_unpack_direct_root";
         let nzb_files = ["pack.part1.rar", "pack.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
+        h.primary_group = "alt.binaries.tv".into();
 
         let entry_names: Vec<String> = (0..32).map(|i| format!("ep_{i:02}.mkv")).collect();
         let entry_refs: Vec<(&str, &[u8])> = entry_names
@@ -979,15 +923,15 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
             .collect();
         let vols = create_rar5_volumes(
             &entry_refs,
-            &job.work_dir,
+            h.work_dir(),
             &["pack.part1.rar".to_string(), "pack.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let local_unpack = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         let mut du = DirectUnpacker::new(local_unpack.clone(), false);
         assert!(du.feed_volume(&vols[0]).unwrap());
         assert!(du.feed_volume(&vols[1]).unwrap());
@@ -1014,23 +958,11 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
             (dir_ino, inos)
         };
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.tv",
-            1,
-            10,
-            (payload.len() * 32) as u64,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((payload.len() * 32) as u64)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed {
@@ -1043,8 +975,8 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
                 assert_eq!(final_files.len(), 32);
                 assert!(!final_dir.join("__MACOSX").exists());
                 assert!(!final_dir.join("pack.part1.rev").exists());
-                assert!(!job.work_dir.exists());
-                assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+                assert!(!h.work_dir().exists());
+                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
 
                 #[cfg(unix)]
                 {
@@ -1069,10 +1001,10 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
     {
         let tag = "opt1_unpack_unwrapped_wrapper";
         let nzb_files = ["box.part1.rar", "box.part2.rar"];
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(&tmp.path().join(tag), tag, &nzb_files);
-        cfg.deobfuscate_final_filenames = false;
-        cfg.flat_unpack = false;
+        let mut h = PostProcTestHarness::new(&tmp.path().join(tag), tag, &nzb_files);
+        h.no_deobfuscate();
+        h.cfg.flat_unpack = false;
+        h.primary_group = "alt.binaries.tv".into();
 
         let archive_names: Vec<String> = (0..24)
             .map(|i| format!("Release.Boxset.2026/Season 1/ep_{i:02}.mkv"))
@@ -1083,15 +1015,15 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
             .collect();
         let vols = create_rar5_volumes(
             &entry_refs,
-            &job.work_dir,
+            h.work_dir(),
             &["box.part1.rar".to_string(), "box.part2.rar".to_string()],
             false,
             None,
         )
         .unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &nzb_files);
+        h.mark_all_completed(&nzb_files);
 
-        let local_unpack = job.work_dir.join(format!("_UNPACK_{}", job.nzo_id));
+        let local_unpack = h.work_dir().join(format!("_UNPACK_{}", h.nzo_id()));
         let mut du = DirectUnpacker::new(local_unpack.clone(), false);
         assert!(du.feed_volume(&vols[0]).unwrap());
         assert!(du.feed_volume(&vols[1]).unwrap());
@@ -1123,23 +1055,11 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
             (dir_ino, inos)
         };
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.tv",
-            1,
-            10,
-            (payload.len() * 24) as u64,
-            None,
-            Some(du_rep),
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h
+            .bytes_tried((payload.len() * 24) as u64)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await;
 
         match res {
             PostProcResult::Completed {
@@ -1151,8 +1071,8 @@ async fn multi_file_unpack_staging_fast_publish_root_and_unwrapped_wrapper_prese
                 assert!(!final_dir.join("Release.Boxset.2026").exists());
                 assert!(!final_dir.join("__MACOSX").exists());
                 assert!(!final_dir.join("._Season 1").exists());
-                assert!(!job.work_dir.exists());
-                assert_no_hidden_nzbrush_staging_dirs(&cfg.complete_dir);
+                assert!(!h.work_dir().exists());
+                assert_no_hidden_nzbrush_staging_dirs(&h.cfg.complete_dir);
 
                 #[cfg(unix)]
                 {

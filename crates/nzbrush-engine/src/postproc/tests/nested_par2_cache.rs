@@ -11,97 +11,6 @@ use nzbrush_core::par2::{
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
-/// Standard FIPS 180-4 SHA-256 digest for exact payload integrity verification in tests.
-fn sha256_digest(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-fn generate_deterministic_payload(seed: u64, len: usize) -> Vec<u8> {
-    let mut s = seed;
-    let mut out = vec![0u8; len];
-    for chunk in out.chunks_mut(8) {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bytes = s.to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    out
-}
-
 #[test]
 fn sha256_self_test_nist_abc() {
     let digest = sha256_digest(b"abc");
@@ -118,7 +27,7 @@ async fn nested_par2_stream_verifies_multi_mib_payload_in_both_member_orders_wit
     // 2.35 MiB payload across 10 PAR2 slices (9 full 256 KiB slices + 1 partial tail slice).
     let payload_len = 2 * 1024 * 1024 + 360 * 1024 + 123;
     let slice_size = 256 * 1024u64;
-    let payload = generate_deterministic_payload(0x000A_11CE_5EED_0001, payload_len);
+    let payload = deterministic_payload(payload_len, 0x000A_11CE_5EED_0001);
     let expected_sha = sha256_digest(&payload);
 
     let par2_build_tmp = tempfile::tempdir().unwrap();
@@ -158,33 +67,23 @@ async fn nested_par2_stream_verifies_multi_mib_payload_in_both_member_orders_wit
         };
 
         let arch_filename = format!("outer.{fmt_kind}");
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(tmp.path(), &job_name, &[arch_filename.as_str()]);
-        cfg.par2_full_md5_verify = full_md5_mode;
+        let mut h = PostProcTestHarness::new(tmp.path(), &job_name, &[arch_filename.as_str()]);
+        h.cfg.par2_full_md5_verify = full_md5_mode;
 
         match fmt_kind {
             "zip" => {
-                let bytes = build_test_stored_zip_archive(&entries);
-                std::fs::write(job.work_dir.join(&arch_filename), bytes).unwrap();
+                h.write_work_file(&arch_filename, &build_test_stored_zip_archive(&entries));
             }
             "tar" => {
-                let bytes = build_test_tar_archive(&entries, true);
-                std::fs::write(job.work_dir.join(&arch_filename), bytes).unwrap();
+                h.write_work_file(&arch_filename, &build_test_tar_archive(&entries, true));
             }
             "7z" => {
-                create_7z_volumes(&entries, &job.work_dir, "outer", 0, None, false).unwrap();
+                create_7z_volumes(&entries, h.work_dir(), "outer", 0, None, false).unwrap();
             }
             _ => unreachable!(),
         }
-        mark_all_nzb_files_completed(
-            &store,
-            &job.nzo_id,
-            &job.work_dir,
-            &[arch_filename.as_str()],
-        );
+        h.mark_all_completed(&[arch_filename.as_str()]);
 
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
         let mut outer_rar_recovery_attempted = false;
         let mut par2_verify_reports = Vec::new();
         let mut par2_repair_reports = Vec::new();
@@ -196,15 +95,15 @@ async fn nested_par2_stream_verifies_multi_mib_payload_in_both_member_orders_wit
         let mut script_ctx = PostProcScriptContext::default();
 
         let outcome = run_unpack_stage(
-            &cfg,
-            &store,
-            &mut job,
+            &h.cfg,
+            &h.store,
+            &mut h.job,
             None,
             "alt.binaries.test",
             None,
             None,
-            &faults,
-            &cancel,
+            &h.faults,
+            &h.cancel,
             true,
             false,
             &mut outer_rar_recovery_attempted,
@@ -263,7 +162,7 @@ async fn nested_par2_stream_verifies_multi_mib_payload_in_both_member_orders_wit
 async fn nested_par2_obfuscated_inner_file_stream_verifies_and_renames_without_full_reread() {
     let payload_len = 2 * 1024 * 1024 + 180 * 1024 + 77;
     let slice_size = 256 * 1024u64;
-    let payload = generate_deterministic_payload(0x0BF0_5CA7_ED99, payload_len);
+    let payload = deterministic_payload(payload_len, 0x0BF0_5CA7_ED99);
     let expected_sha = sha256_digest(&payload);
 
     let par2_build_tmp = tempfile::tempdir().unwrap();
@@ -295,30 +194,10 @@ async fn nested_par2_obfuscated_inner_file_stream_verifies_and_renames_without_f
             ]
         };
 
-        let (cfg, store, mut job) = make_postproc_test_env(tmp.path(), &job_name, &["outer.zip"]);
-        let zip_bytes = build_test_stored_zip_archive(&entries);
-        std::fs::write(job.work_dir.join("outer.zip"), zip_bytes).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &["outer.zip"]);
-
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload_len as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        let mut h = PostProcTestHarness::new(tmp.path(), &job_name, &["outer.zip"]);
+        h.write_work_file("outer.zip", &build_test_stored_zip_archive(&entries));
+        h.mark_all_completed(&["outer.zip"]);
+        let res = h.bytes_tried(payload_len as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -359,7 +238,7 @@ async fn nested_par2_obfuscated_inner_file_stream_verifies_and_renames_without_f
 async fn nested_par2_detects_and_repairs_corrupted_inner_payload_slices() {
     let slice_size = 128 * 1024u64;
     let payload_len = (slice_size as usize) * 8 + 19_456; // 9 slices
-    let clean_payload = generate_deterministic_payload(0xC0FF_EE7E_CAFE, payload_len);
+    let clean_payload = deterministic_payload(payload_len, 0xC0FF_EE7E_CAFE);
     let expected_sha = sha256_digest(&clean_payload);
 
     let par2_build_tmp = tempfile::tempdir().unwrap();
@@ -403,36 +282,16 @@ async fn nested_par2_detects_and_repairs_corrupted_inner_payload_slices() {
         };
 
         let tmp = tempfile::tempdir().unwrap();
-        let (mut cfg, store, mut job) =
-            make_postproc_test_env(tmp.path(), "nested_corrupt_repair", &["outer.zip"]);
-        cfg.deobfuscate_final_filenames = false;
+        let mut h = PostProcTestHarness::new(tmp.path(), "nested_corrupt_repair", &["outer.zip"]);
+        h.no_deobfuscate();
         let zip_bytes = build_test_stored_zip_archive(&[
             ("payload.bin", damaged_payload.as_slice()),
             ("payload.par2", idx_bytes.as_slice()),
             (vol_name.as_str(), vol_bytes.as_slice()),
         ]);
-        std::fs::write(job.work_dir.join("outer.zip"), zip_bytes).unwrap();
-        mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &["outer.zip"]);
-
-        let faults = FaultInjector::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            payload_len as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &faults,
-            cancel,
-        )
-        .await
-        .unwrap();
+        h.write_work_file("outer.zip", &zip_bytes);
+        h.mark_all_completed(&["outer.zip"]);
+        let res = h.bytes_tried(payload_len as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed {
@@ -481,7 +340,7 @@ async fn nested_par2_detects_and_repairs_corrupted_inner_payload_slices() {
 fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and_replacement() {
     let slice_size = 128 * 1024u64;
     let payload_len = (slice_size as usize) * 6; // 768 KiB across 6 slices
-    let payload = generate_deterministic_payload(0xD15C_60A4_D7E5, payload_len);
+    let payload = deterministic_payload(payload_len, 0xD15C_60A4_D7E5);
 
     let par2_build_tmp = tempfile::tempdir().unwrap();
     let src_payload = par2_build_tmp.path().join("payload.bin");
@@ -655,7 +514,7 @@ async fn nested_par2_parallel_multi_archive_slot_relocation_preserves_stream_cac
     // `archive_a.zip` holds multi-MiB `payload.bin`, while `archive_b.zip` holds `payload.par2`.
     let payload_len = 2 * 1024 * 1024 + 64 * 1024;
     let slice_size = 256 * 1024u64;
-    let payload = generate_deterministic_payload(0x9A4A_11E1_5107, payload_len);
+    let payload = deterministic_payload(payload_len, 0x9A4A_11E1_5107);
     let expected_sha = sha256_digest(&payload);
 
     let par2_build_tmp = tempfile::tempdir().unwrap();
@@ -672,48 +531,22 @@ async fn nested_par2_parallel_multi_archive_slot_relocation_preserves_stream_cac
     let par2_bytes = std::fs::read(&par2_paths[0]).unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
-    let (mut cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         tmp.path(),
         "parallel_multi_set_nested_par2",
         &["archive_a.zip", "archive_b.zip"],
     );
-    cfg.deobfuscate_final_filenames = false;
-    std::fs::write(
-        job.work_dir.join("archive_a.zip"),
-        build_test_stored_zip_archive(&[("payload.bin", payload.as_slice())]),
-    )
-    .unwrap();
-    std::fs::write(
-        job.work_dir.join("archive_b.zip"),
-        build_test_stored_zip_archive(&[("payload.par2", par2_bytes.as_slice())]),
-    )
-    .unwrap();
-    mark_all_nzb_files_completed(
-        &store,
-        &job.nzo_id,
-        &job.work_dir,
-        &["archive_a.zip", "archive_b.zip"],
+    h.no_deobfuscate();
+    h.write_work_file(
+        "archive_a.zip",
+        &build_test_stored_zip_archive(&[("payload.bin", payload.as_slice())]),
     );
-
-    let faults = FaultInjector::new();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        payload_len as u64,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &faults,
-        cancel,
-    )
-    .await
-    .unwrap();
+    h.write_work_file(
+        "archive_b.zip",
+        &build_test_stored_zip_archive(&[("payload.par2", par2_bytes.as_slice())]),
+    );
+    h.mark_all_completed(&["archive_a.zip", "archive_b.zip"]);
+    let res = h.bytes_tried(payload_len as u64).run_ok().await;
 
     match res {
         PostProcResult::Completed {
@@ -742,7 +575,7 @@ fn nested_par2_prescans_trailing_rar5_par2_and_reuses_disk_verified_files_across
     use nzbrush_core::archive::create_rar5_volumes;
 
     let slice_size = 128 * 1024u64;
-    let payload = generate_deterministic_payload(0x51B1_1265_E755, (slice_size as usize) * 5);
+    let payload = deterministic_payload((slice_size as usize) * 5, 0x51B1_1265_E755);
 
     let tmp = tempfile::tempdir().unwrap();
     let build_dir = tmp.path().join("build");
@@ -829,8 +662,8 @@ async fn nested_par2_recursive_two_level_obfuscated_unpack_avoids_reread_across_
     let slice_size = 128 * 1024u64;
     let movie_len = (slice_size as usize) * 8 + 4096; // > 1 MiB
     let companion_len = (slice_size as usize) * 4; // 512 KiB
-    let movie_bytes = generate_deterministic_payload(0x2EC0_2517_E002, movie_len);
-    let companion_bytes = generate_deterministic_payload(0xC099_A210_2001, companion_len);
+    let movie_bytes = deterministic_payload(movie_len, 0x2EC0_2517_E002);
+    let companion_bytes = deterministic_payload(companion_len, 0xC099_A210_2001);
     let expected_movie_sha = sha256_digest(&movie_bytes);
     let expected_comp_sha = sha256_digest(&companion_bytes);
 
@@ -879,35 +712,18 @@ async fn nested_par2_recursive_two_level_obfuscated_unpack_avoids_reread_across_
     ]);
 
     let tmp = tempfile::tempdir().unwrap();
-    let (mut cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         tmp.path(),
         "recursive_two_level_nested_par2",
         &["outer.zip"],
     );
-    cfg.deobfuscate_final_filenames = false;
-    cfg.recursive_unpack = true;
-    std::fs::write(job.work_dir.join("outer.zip"), outer_zip_bytes).unwrap();
-    mark_all_nzb_files_completed(&store, &job.nzo_id, &job.work_dir, &["outer.zip"]);
-
-    let faults = FaultInjector::new();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        (movie_len + companion_len) as u64,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &faults,
-        cancel,
-    )
-    .await
-    .unwrap();
+    h.no_deobfuscate();
+    h.write_work_file("outer.zip", &outer_zip_bytes);
+    h.mark_all_completed(&["outer.zip"]);
+    let res = h
+        .bytes_tried((movie_len + companion_len) as u64)
+        .run_ok()
+        .await;
 
     match res {
         PostProcResult::Completed {
@@ -939,172 +755,6 @@ async fn nested_par2_recursive_two_level_obfuscated_unpack_avoids_reread_across_
     }
 }
 
-fn build_e2e_nzb_and_articles(
-    tag: &str,
-    files: &[(String, PathBuf)],
-    max_seg_bytes: usize,
-) -> (String, HashMap<String, Vec<u8>>) {
-    use nzbrush_core::yenc::encode_yenc;
-
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut nzb = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
-    );
-    for (fidx, (fname, fpath)) in files.iter().enumerate() {
-        let data = std::fs::read(fpath).unwrap();
-        let total_len = data.len().max(1);
-        let seg_size = max_seg_bytes.max(1024);
-        let chunks: Vec<&[u8]> = if data.is_empty() {
-            vec![&[]]
-        } else {
-            data.chunks(seg_size).collect()
-        };
-        let total_parts = chunks.len() as u32;
-        nzb.push_str(&format!(
-            "  <file poster=\"test@nzbrush\" date=\"1700000000\" subject=\"{tag} - &quot;{fname}&quot; yEnc (1/{total_parts})\">\n    <groups><group>alt.binaries.test</group></groups>\n    <segments>\n"
-        ));
-        let mut offset = 0usize;
-        for (pidx, chunk) in chunks.iter().enumerate() {
-            let part_no = (pidx + 1) as u32;
-            let mid = format!("{tag}-f{fidx}-p{part_no}@nestedpar2.test");
-            let bracket_mid = format!("<{mid}>");
-            let begin_1 = (offset + 1) as u64;
-            let end_1 = (offset + chunk.len()) as u64;
-            let encoded = encode_yenc(
-                chunk,
-                fname,
-                128,
-                Some((
-                    part_no,
-                    total_parts,
-                    begin_1,
-                    end_1,
-                    total_len as u64,
-                    Some(crc32fast::hash(chunk)),
-                )),
-            );
-            bodies.insert(bracket_mid, encoded);
-            nzb.push_str(&format!(
-                "      <segment bytes=\"{}\" number=\"{part_no}\">{mid}</segment>\n",
-                chunk.len().max(1)
-            ));
-            offset += chunk.len();
-        }
-        nzb.push_str("    </segments>\n  </file>\n");
-    }
-    nzb.push_str("</nzb>\n");
-    (nzb, bodies)
-}
-
-async fn spawn_e2e_nntp_server(
-    bodies: Arc<HashMap<String, Vec<u8>>>,
-) -> (u16, tokio::task::JoinHandle<()>) {
-    use nzbrush_nntp::protocol::dot_stuff_body;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
-            let bmap = Arc::clone(&bodies);
-            tokio::spawn(async move {
-                let (r, mut w) = sock.into_split();
-                let mut reader = BufReader::new(r);
-                let _ = w.write_all(b"200 mock nntp ready\r\n").await;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = reader.read_line(&mut line).await else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    let cmd = line.trim();
-                    if cmd.eq_ignore_ascii_case("QUIT") {
-                        let _ = w.write_all(b"205 bye\r\n").await;
-                        break;
-                    }
-                    if cmd.eq_ignore_ascii_case("CAPABILITIES") {
-                        let _ = w
-                            .write_all(b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n")
-                            .await;
-                        let _ = w.flush().await;
-                        continue;
-                    }
-                    if let Some(rest) = cmd
-                        .strip_prefix("GROUP ")
-                        .or_else(|| cmd.strip_prefix("group "))
-                    {
-                        let grp = rest.trim();
-                        let _ = w.write_all(format!("211 1 1 1 {grp}\r\n").as_bytes()).await;
-                        let _ = w.flush().await;
-                        continue;
-                    }
-                    if let Some(mid_raw) = cmd
-                        .strip_prefix("BODY ")
-                        .or_else(|| cmd.strip_prefix("body "))
-                        .or_else(|| {
-                            cmd.strip_prefix("ARTICLE ")
-                                .or_else(|| cmd.strip_prefix("article "))
-                        })
-                    {
-                        let mid = mid_raw.trim();
-                        if let Some(raw) = bmap.get(mid) {
-                            let code = if cmd.len() >= 7
-                                && cmd.as_bytes()[..7].eq_ignore_ascii_case(b"ARTICLE")
-                            {
-                                "220"
-                            } else {
-                                "222"
-                            };
-                            let mut resp = format!("{code} 0 {mid}\r\n").into_bytes();
-                            if code == "220" {
-                                resp.extend_from_slice(
-                                    format!("Message-ID: {mid}\r\n\r\n").as_bytes(),
-                                );
-                            }
-                            resp.extend_from_slice(&dot_stuff_body(raw));
-                            let _ = w.write_all(&resp).await;
-                            let _ = w.flush().await;
-                        } else {
-                            let _ = w.write_all(b"430 No such article\r\n").await;
-                            let _ = w.flush().await;
-                        }
-                    } else {
-                        let _ = w.write_all(b"500 Unknown command\r\n").await;
-                        let _ = w.flush().await;
-                    }
-                }
-            });
-        }
-    });
-    (port, handle)
-}
-
-async fn await_e2e_history(
-    eng: &crate::engine::NzbEngine,
-    nzo_id: &str,
-    timeout_secs: u64,
-) -> nzbrush_core::state::HistoryRecord {
-    use std::time::{Duration, Instant};
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while Instant::now() < deadline {
-        let hist = eng.list_history(false, false, None, None).unwrap();
-        if let Some(h) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
-            return h;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let job_state = eng.get_job(nzo_id).ok().flatten();
-    panic!("timed out waiting for job {nzo_id} in history; active state: {job_state:?}");
-}
-
 fn read_published_single_file(storage: &str, expected_filename: &str) -> Vec<u8> {
     let storage_path = PathBuf::from(storage);
     if storage_path.is_file() {
@@ -1124,15 +774,14 @@ fn read_published_single_file(storage: &str, expected_filename: &str) -> Vec<u8>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_reread() {
-    use crate::engine::{AddJobOptions, NzbEngine};
+    use crate::engine::AddJobOptions;
     use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
-    use nzbrush_core::config::ServerConfig;
 
     // Exact Codex P2-02 reproducer: 512 KiB `movie.mkv` + 8-slice `movie.par2` across
     // {ZIP, RAR4 compressed, RAR5 compressed} × {DirectUnpack OFF, ON} × {PAR2 before, after}.
     let movie_len = 512 * 1024usize;
     let slice_size = 64 * 1024u64;
-    let movie_bytes = generate_deterministic_payload(0x5032_0002_C0DE_CAFE, movie_len);
+    let movie_bytes = deterministic_payload(movie_len, 0x5032_0002_C0DE_CAFE);
     let expected_sha = sha256_digest(&movie_bytes);
 
     let par2_tmp = tempfile::tempdir().unwrap();
@@ -1195,47 +844,27 @@ async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_r
             };
 
             let tag = format!("p202_{fmt}_pbefore_{par2_before}");
-            let (nzb, bodies) = build_e2e_nzb_and_articles(&tag, &archive_files, 32 * 1024);
+            let (nzb, bodies) =
+                build_e2e_nzb_and_yenc_articles(&tag, &archive_files, 32 * 1024, &HashSet::new());
             let bodies_arc = Arc::new(bodies);
 
             for direct_unpack in [false, true] {
                 let case_label =
                     format!("fmt={fmt}, direct_unpack={direct_unpack}, par2_before={par2_before}");
                 let run_tmp = tempfile::tempdir().unwrap();
-                let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
-
-                let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
-                cfg.direct_unpack = direct_unpack;
-                cfg.direct_write = true;
-                cfg.deobfuscate_final_filenames = false;
-                cfg.servers = vec![ServerConfig {
-                    name: "sim".into(),
-                    display_name: "sim".into(),
-                    host: "127.0.0.1".into(),
-                    port,
-                    connections: 2,
-                    priority: 0,
-                    enabled: true,
-                    timeout_secs: 10,
-                    ..Default::default()
-                }];
-
-                let eng = NzbEngine::new(cfg).unwrap();
-                let loops = eng.spawn_background_loops();
-                let add = eng
-                    .add_nzb_bytes(
-                        "Movie.nzb",
-                        nzb.as_bytes(),
-                        AddJobOptions {
-                            name: Some(format!("Movie_{tag}_du_{direct_unpack}")),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
-                loops.abort_all();
-                srv.abort();
+                let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+                    run_tmp.path().join("data"),
+                    Arc::clone(&bodies_arc),
+                    2,
+                    "Movie.nzb",
+                    &nzb,
+                    AddJobOptions {
+                        name: Some(format!("Movie_{tag}_du_{direct_unpack}")),
+                        ..Default::default()
+                    },
+                    |cfg| cfg.direct_unpack = direct_unpack,
+                )
+                .await;
 
                 assert_eq!(
                     hist.status, "Completed",
@@ -1292,13 +921,12 @@ async fn codex_p2_02_e2e_12_combo_zip_rar4_rar5_direct_unpack_nested_par2_zero_r
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poison_nested_par2_cache(
 ) {
-    use crate::engine::{AddJobOptions, NzbEngine};
+    use crate::engine::AddJobOptions;
     use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
-    use nzbrush_core::config::ServerConfig;
 
     let movie_len = 512 * 1024usize;
     let slice_size = 64 * 1024u64;
-    let clean_movie = generate_deterministic_payload(0x77AA_BBCC_DDEE_0011, movie_len);
+    let clean_movie = deterministic_payload(movie_len, 0x77AA_BBCC_DDEE_0011);
     let expected_sha = sha256_digest(&clean_movie);
 
     let par2_tmp = tempfile::tempdir().unwrap();
@@ -1352,8 +980,12 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
             .into_iter()
             .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
             .collect();
-        let (nzb, bodies) =
-            build_e2e_nzb_and_articles(&format!("pw_retry_{fmt}"), &archive_files, 32 * 1024);
+        let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
+            &format!("pw_retry_{fmt}"),
+            &archive_files,
+            32 * 1024,
+            &HashSet::new(),
+        );
         let bodies_arc = Arc::new(bodies);
 
         for direct_unpack in [false, true] {
@@ -1365,34 +997,19 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
                 "wrong-candidate-1\nwrong-candidate-2\nreal-nested-pw-99\n",
             )
             .unwrap();
-            let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
-
-            let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
-            cfg.direct_unpack = direct_unpack;
-            cfg.direct_write = true;
-            cfg.deobfuscate_final_filenames = false;
-            cfg.password_file = Some(pw_file);
-            cfg.servers = vec![ServerConfig {
-                name: "sim".into(),
-                display_name: "sim".into(),
-                host: "127.0.0.1".into(),
-                port,
-                connections: 2,
-                priority: 0,
-                enabled: true,
-                timeout_secs: 10,
-                ..Default::default()
-            }];
-
-            let eng = NzbEngine::new(cfg).unwrap();
-            let loops = eng.spawn_background_loops();
-            let add = eng
-                .add_nzb_bytes("EncMovie.nzb", nzb.as_bytes(), AddJobOptions::default())
-                .await
-                .unwrap();
-            let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
-            loops.abort_all();
-            srv.abort();
+            let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+                run_tmp.path().join("data"),
+                Arc::clone(&bodies_arc),
+                2,
+                "EncMovie.nzb",
+                &nzb,
+                AddJobOptions::default(),
+                |cfg| {
+                    cfg.direct_unpack = direct_unpack;
+                    cfg.password_file = Some(pw_file);
+                },
+            )
+            .await;
 
             assert_eq!(
                 hist.status, "Completed",
@@ -1462,10 +1079,11 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
                 .into_iter()
                 .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
                 .collect();
-            let (nzb, bodies) = build_e2e_nzb_and_articles(
+            let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
                 &format!("dmg_{fmt}_{par2_before}"),
                 &archive_files,
                 32 * 1024,
+                &HashSet::new(),
             );
             let bodies_arc = Arc::new(bodies);
 
@@ -1473,33 +1091,16 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
                 let label =
                     format!("inner_repair fmt={fmt} du={direct_unpack} par2_before={par2_before}");
                 let run_tmp = tempfile::tempdir().unwrap();
-                let (port, srv) = spawn_e2e_nntp_server(Arc::clone(&bodies_arc)).await;
-
-                let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
-                cfg.direct_unpack = direct_unpack;
-                cfg.direct_write = true;
-                cfg.deobfuscate_final_filenames = false;
-                cfg.servers = vec![ServerConfig {
-                    name: "sim".into(),
-                    display_name: "sim".into(),
-                    host: "127.0.0.1".into(),
-                    port,
-                    connections: 2,
-                    priority: 0,
-                    enabled: true,
-                    timeout_secs: 10,
-                    ..Default::default()
-                }];
-
-                let eng = NzbEngine::new(cfg).unwrap();
-                let loops = eng.spawn_background_loops();
-                let add = eng
-                    .add_nzb_bytes("DamagedInner.nzb", nzb.as_bytes(), AddJobOptions::default())
-                    .await
-                    .unwrap();
-                let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
-                loops.abort_all();
-                srv.abort();
+                let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+                    run_tmp.path().join("data"),
+                    Arc::clone(&bodies_arc),
+                    2,
+                    "DamagedInner.nzb",
+                    &nzb,
+                    AddJobOptions::default(),
+                    |cfg| cfg.direct_unpack = direct_unpack,
+                )
+                .await;
 
                 assert_eq!(
                     hist.status, "Completed",
@@ -1539,16 +1140,15 @@ async fn rar4_rar5_wrong_password_retry_and_corrupt_inner_slice_repair_never_poi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_multiset_slot_parking(
 ) {
-    use crate::engine::{AddJobOptions, NzbEngine};
+    use crate::engine::AddJobOptions;
     use nzbrush_core::archive::{create_rar4_volumes_real, create_rar5_volumes};
-    use nzbrush_core::config::ServerConfig;
 
     // 1. 9 MiB payload (> 8 MiB late-PAR2 retention cap!) with `movie.par2` BEFORE `movie.mkv`
     //    on both compressed RAR4 and compressed RAR5 with `DirectUnpack ON` -> pure O(1)-RAM
     //    streaming verification (`par2_reread_bytes == 0`).
     let large_len = 9 * 1024 * 1024usize;
     let large_slice = 512 * 1024u64;
-    let large_movie = generate_deterministic_payload(0x9988_7766_5544_3322, large_len);
+    let large_movie = deterministic_payload(large_len, 0x9988_7766_5544_3322);
     let large_sha = sha256_digest(&large_movie);
 
     let par2_tmp = tempfile::tempdir().unwrap();
@@ -1594,36 +1194,23 @@ async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_m
             .into_iter()
             .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
             .collect();
-        let (nzb, bodies) =
-            build_e2e_nzb_and_articles(&format!("large9m_{fmt}"), &archive_files, 256 * 1024);
-        let (port, srv) = spawn_e2e_nntp_server(Arc::new(bodies)).await;
-
+        let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
+            &format!("large9m_{fmt}"),
+            &archive_files,
+            256 * 1024,
+            &HashSet::new(),
+        );
         let run_tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::with_base_dir(run_tmp.path().join("data"));
-        cfg.direct_unpack = true;
-        cfg.direct_write = true;
-        cfg.deobfuscate_final_filenames = false;
-        cfg.servers = vec![ServerConfig {
-            name: "sim".into(),
-            display_name: "sim".into(),
-            host: "127.0.0.1".into(),
-            port,
-            connections: 2,
-            priority: 0,
-            enabled: true,
-            timeout_secs: 10,
-            ..Default::default()
-        }];
-
-        let eng = NzbEngine::new(cfg).unwrap();
-        let loops = eng.spawn_background_loops();
-        let add = eng
-            .add_nzb_bytes("Large9M.nzb", nzb.as_bytes(), AddJobOptions::default())
-            .await
-            .unwrap();
-        let hist = await_e2e_history(&eng, &add.nzo_ids[0], 25).await;
-        loops.abort_all();
-        srv.abort();
+        let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+            run_tmp.path().join("data"),
+            Arc::new(bodies),
+            2,
+            "Large9M.nzb",
+            &nzb,
+            AddJobOptions::default(),
+            |_| {},
+        )
+        .await;
 
         assert_eq!(hist.status, "Completed");
         let actual = read_published_single_file(&hist.storage, "movie.mkv");
@@ -1639,8 +1226,8 @@ async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_m
     //    (`A_Set.rar`, `.du_set_1`), forcing `du_reuse.rs` to park inline root Set 0 into
     //    `.du_set_0` and relocate Set 1 -> root then Set 0 -> root, while Set 0 holds `ep2.mkv`
     //    and Set 1 holds `ep1.mkv` + `season.par2` (`DU ON + cross-set PAR2 after`!).
-    let ep1 = generate_deterministic_payload(0x1111_2222_3333_4444, 256 * 1024);
-    let ep2 = generate_deterministic_payload(0x5555_6666_7777_8888, 256 * 1024);
+    let ep1 = deterministic_payload(256 * 1024, 0x1111_2222_3333_4444);
+    let ep2 = deterministic_payload(256 * 1024, 0x5555_6666_7777_8888);
     let ms_tmp = tempfile::tempdir().unwrap();
     let ep1_src = ms_tmp.path().join("ep1.mkv");
     let ep2_src = ms_tmp.path().join("ep2.mkv");
@@ -1674,35 +1261,23 @@ async fn direct_unpack_streams_over_8mib_par2_first_and_preserves_cache_across_m
         ("Z_Set.rar".to_string(), z_vols[0].clone()),
         ("A_Set.rar".to_string(), a_vols[0].clone()),
     ];
-    let (nzb, bodies) = build_e2e_nzb_and_articles("multiset_park_par2", &ms_files, 32 * 1024);
-    let (port, srv) = spawn_e2e_nntp_server(Arc::new(bodies)).await;
-
+    let (nzb, bodies) = build_e2e_nzb_and_yenc_articles(
+        "multiset_park_par2",
+        &ms_files,
+        32 * 1024,
+        &HashSet::new(),
+    );
     let run_ms = tempfile::tempdir().unwrap();
-    let mut cfg = Config::with_base_dir(run_ms.path().join("data"));
-    cfg.direct_unpack = true;
-    cfg.direct_write = true;
-    cfg.deobfuscate_final_filenames = false;
-    cfg.servers = vec![ServerConfig {
-        name: "sim".into(),
-        display_name: "sim".into(),
-        host: "127.0.0.1".into(),
-        port,
-        connections: 1,
-        priority: 0,
-        enabled: true,
-        timeout_secs: 10,
-        ..Default::default()
-    }];
-
-    let eng = NzbEngine::new(cfg).unwrap();
-    let loops = eng.spawn_background_loops();
-    let add = eng
-        .add_nzb_bytes("SeasonNested.nzb", nzb.as_bytes(), AddJobOptions::default())
-        .await
-        .unwrap();
-    let hist = await_e2e_history(&eng, &add.nzo_ids[0], 20).await;
-    loops.abort_all();
-    srv.abort();
+    let (_eng, _id, hist) = run_e2e_direct_unpack_job(
+        run_ms.path().join("data"),
+        Arc::new(bodies),
+        1,
+        "SeasonNested.nzb",
+        &nzb,
+        AddJobOptions::default(),
+        |_| {},
+    )
+    .await;
 
     assert_eq!(hist.status, "Completed");
     let final_dir = PathBuf::from(&hist.storage);

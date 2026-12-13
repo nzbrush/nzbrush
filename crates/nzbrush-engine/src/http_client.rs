@@ -964,28 +964,138 @@ fn derive_url_filename(initial_url: &str, final_url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const PROXY_ENV_KEYS: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    struct EnvRestoreGuard(Vec<(&'static str, Option<String>)>);
+
+    impl EnvRestoreGuard {
+        fn clear_proxy_env() -> Self {
+            let saved = PROXY_ENV_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect();
+            for &k in &PROXY_ENV_KEYS {
+                std::env::remove_var(k);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestoreGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    struct TestResponder {
+        port: u16,
+        hits: Arc<AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestResponder {
+        fn hit_count(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn reset_hits(&self) {
+            self.hits.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for TestResponder {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_socket_responder<F, Fut>(handler: F) -> TestResponder
+    where
+        F: Fn(TcpStream, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spawn_socket_responder_on(listener, handler)
+    }
+
+    fn spawn_socket_responder_on<F, Fut>(listener: TcpListener, handler: F) -> TestResponder
+    where
+        F: Fn(TcpStream, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let hit_idx = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    h(sock, hit_idx).await;
+                });
+            }
+        });
+        TestResponder { port, hits, handle }
+    }
+
+    async fn spawn_responder(
+        handler: impl Fn(&str, usize) -> Vec<u8> + Send + Sync + 'static,
+    ) -> TestResponder {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        spawn_responder_on(listener, handler)
+    }
+
+    fn spawn_responder_on(
+        listener: TcpListener,
+        handler: impl Fn(&str, usize) -> Vec<u8> + Send + Sync + 'static,
+    ) -> TestResponder {
+        let handler = Arc::new(handler);
+        spawn_socket_responder_on(listener, move |mut sock, hit_idx| {
+            let h = Arc::clone(&handler);
+            async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let resp = h(&String::from_utf8_lossy(&buf[..n]), hit_idx);
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.flush().await;
+            }
+        })
+    }
+
+    fn localhost_no_proxy() -> ProxyConfig {
+        ProxyConfig {
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn env_proxy_resolution_and_no_proxy_matching() {
         let _g = ENV_LOCK.lock().unwrap();
-        let keys = [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ];
-        let saved: Vec<(&str, Option<String>)> =
-            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
-        for &k in &keys {
-            std::env::remove_var(k);
-        }
+        let _restore = EnvRestoreGuard::clear_proxy_env();
 
         std::env::set_var("HTTP_PROXY", "http://127.0.0.1:8888");
         std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9999");
@@ -1010,14 +1120,6 @@ mod tests {
         // Client builds cleanly with ambient env proxy when ProxyConfig is empty
         let empty_cfg = ProxyConfig::default();
         assert!(build_http_client(&empty_cfg, "http://example.com/test.nzb", 5).is_ok());
-
-        for (k, v) in saved {
-            if let Some(val) = v {
-                std::env::set_var(k, val);
-            } else {
-                std::env::remove_var(k);
-            }
-        }
     }
 
     #[tokio::test]
@@ -1066,75 +1168,47 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_nzb_url_retries_truncated_body_from_scratch() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/release.nzb", listener.local_addr().unwrap());
-        let srv = tokio::spawn(async move {
-            for body in ["<nz", "<nzb/>"] {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0; 2048];
-                sock.read_exact(&mut buf[..4]).await.unwrap();
-                assert_eq!(&buf[..4], b"GET ");
-                let _ = sock.read(&mut buf).await.unwrap();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n{body}"
-                );
-                sock.write_all(response.as_bytes()).await.unwrap();
-                sock.shutdown().await.unwrap();
-            }
-        });
-        let proxy = ProxyConfig {
-            no_proxy: vec!["127.0.0.1".into()],
-            ..Default::default()
-        };
-        let fetched = fetch_nzb_url(&url, &proxy, 2, 1).await.unwrap();
+        let srv = spawn_responder(|req, hit| {
+            assert!(req.starts_with("GET "), "expected GET request, got: {req}");
+            let body = if hit == 0 { "<nz" } else { "<nzb/>" };
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n{body}")
+                .into_bytes()
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{}/release.nzb", srv.port);
+        let fetched = fetch_nzb_url(&url, &localhost_no_proxy(), 2, 1)
+            .await
+            .unwrap();
         assert_eq!(fetched.attempts, 2);
         assert_eq!(fetched.bytes, b"<nzb/>");
-        srv.await.unwrap();
+        assert_eq!(srv.hit_count(), 2);
     }
 
     #[tokio::test]
     async fn fetch_nzb_url_rejects_oversized_content_length_without_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        let srv = spawn_socket_responder(|mut sock, _| async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let declared = (MAX_FETCH_NZB_BYTES as u64) + 1024;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nContent-Type: application/x-nzb\r\n\r\n"
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Hold open briefly without sending a giant body; client must reject on headers alone.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut req_buf = [0u8; 1024];
-                    let _ = sock.read(&mut req_buf).await;
-                    let declared = (MAX_FETCH_NZB_BYTES as u64) + 1024;
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nContent-Type: application/x-nzb\r\n\r\n"
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.flush().await;
-                    // Hold open briefly without sending a giant body; client must reject on headers alone.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                });
-            }
-        });
-
-        let proxy = ProxyConfig {
-            no_proxy: vec!["127.0.0.1".into()],
-            ..Default::default()
-        };
-        let url = format!("http://127.0.0.1:{port}/huge.nzb?apikey=OversizeSecret1");
+        let url = format!(
+            "http://127.0.0.1:{}/huge.nzb?apikey=OversizeSecret1",
+            srv.port
+        );
         let t0 = std::time::Instant::now();
-        let err = fetch_nzb_url(&url, &proxy, 3, 200).await.unwrap_err();
+        let err = fetch_nzb_url(&url, &localhost_no_proxy(), 3, 200)
+            .await
+            .unwrap_err();
         let elapsed = t0.elapsed();
-        srv.abort();
 
         assert!(
             matches!(err, NzbError::Parse(_)),
@@ -1154,7 +1228,7 @@ mod tests {
             "secret should be redacted: {msg}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hit_count(),
             1,
             "oversized response must not be retried"
         );
@@ -1166,57 +1240,39 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_nzb_url_aborts_streaming_body_exceeding_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = Arc::clone(&hits);
         let chunks_sent = Arc::new(AtomicUsize::new(0));
         let chunks_srv = Arc::clone(&chunks_sent);
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let chunks_srv = Arc::clone(&chunks_srv);
-                tokio::spawn(async move {
-                    let mut req_buf = [0u8; 1024];
-                    let _ = sock.read(&mut req_buf).await;
-                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-                    if sock.write_all(hdr.as_bytes()).await.is_err() {
-                        return;
+        let srv = spawn_socket_responder(move |mut sock, _| {
+            let chunks_srv = Arc::clone(&chunks_srv);
+            async move {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                let payload = vec![b'A'; 512];
+                let mut frame = format!("{:x}\r\n", payload.len()).into_bytes();
+                frame.extend_from_slice(&payload);
+                frame.extend_from_slice(b"\r\n");
+                for _ in 0..10_000 {
+                    if sock.write_all(&frame).await.is_err() {
+                        break;
                     }
-                    // Stream 512-byte chunks indefinitely until client aborts.
-                    let payload = vec![b'A'; 512];
-                    let mut frame = format!("{:x}\r\n", payload.len()).into_bytes();
-                    frame.extend_from_slice(&payload);
-                    frame.extend_from_slice(b"\r\n");
-                    for _ in 0..10_000 {
-                        if sock.write_all(&frame).await.is_err() {
-                            break;
-                        }
-                        chunks_srv.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                });
+                    chunks_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
             }
-        });
+        })
+        .await;
 
-        let proxy = ProxyConfig {
-            no_proxy: vec!["127.0.0.1".into()],
-            ..Default::default()
-        };
-        let url = format!("http://127.0.0.1:{port}/stream.nzb?apikey=StreamSecret99");
-        let err = fetch_nzb_url_with_limit(&url, &proxy, 3, 50, 1024)
+        let url = format!(
+            "http://127.0.0.1:{}/stream.nzb?apikey=StreamSecret99",
+            srv.port
+        );
+        let err = fetch_nzb_url_with_limit(&url, &localhost_no_proxy(), 3, 50, 1024)
             .await
             .unwrap_err();
-        srv.abort();
 
         assert!(
             matches!(err, NzbError::Parse(_)),
@@ -1236,7 +1292,7 @@ mod tests {
             "secret should be redacted: {msg}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            srv.hit_count(),
             1,
             "oversized streamed response must not be retried"
         );
@@ -1381,9 +1437,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_nzb_url_content_encoding_gzip_with_nzb_gz_filename_succeeds() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
         let nzb_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
   <file poster="poster@example.test" date="1700000000" subject='"release.bin" yEnc (1/1)'>
@@ -1394,70 +1447,47 @@ mod tests {
         let single_gz = gzip_stored_frame(nzb_xml);
         let double_gz = gzip_stored_frame(&single_gz);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let single_body = single_gz.clone();
-        let double_body = double_gz.clone();
-        let raw_gz_body = single_gz.clone();
-
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let single_body = single_body.clone();
-                let double_body = double_body.clone();
-                let raw_gz_body = raw_gz_body.clone();
-                tokio::spawn(async move {
-                    let mut req_buf = [0u8; 2048];
-                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&req_buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
-
-                    let (headers, body) = match path {
-                        "/single" => (
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/x-nzb\r\nContent-Disposition: attachment; filename=\"release.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                single_body.len()
-                            ),
-                            single_body,
-                        ),
-                        "/double" => (
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"double.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                double_body.len()
-                            ),
-                            double_body,
-                        ),
-                        "/raw-gz" => (
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"archive.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                raw_gz_body.len()
-                            ),
-                            raw_gz_body,
-                        ),
-                        _ => (
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .to_string(),
-                            Vec::new(),
-                        ),
-                    };
-
-                    let _ = sock.write_all(headers.as_bytes()).await;
-                    let _ = sock.write_all(&body).await;
-                    let _ = sock.flush().await;
-                });
-            }
-        });
-
-        let proxy = ProxyConfig {
-            no_proxy: vec!["127.0.0.1".into()],
-            ..Default::default()
-        };
+        let srv = spawn_responder(move |req, _| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (headers, body): (String, &[u8]) = match path {
+                "/single" => (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/x-nzb\r\nContent-Disposition: attachment; filename=\"release.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        single_gz.len()
+                    ),
+                    &single_gz,
+                ),
+                "/double" => (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"double.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        double_gz.len()
+                    ),
+                    &double_gz,
+                ),
+                "/raw-gz" => (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"archive.nzb.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        single_gz.len()
+                    ),
+                    &single_gz,
+                ),
+                _ => (
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                    b"",
+                ),
+            };
+            let mut out = headers.into_bytes();
+            out.extend_from_slice(body);
+            out
+        })
+        .await;
+        let port = srv.port;
+        let proxy = localhost_no_proxy();
 
         // 1. Single-compressed HTTP response (`Content-Encoding: gzip`) with `.nzb.gz` filename:
         //    reqwest transparently decodes to plain XML and container extraction avoids double-gunzip.
@@ -1509,8 +1539,6 @@ mod tests {
         assert_eq!(raw_gz_entries[0].name, "archive.nzb");
         let parsed_raw_gz = nzbrush_core::nzb::parse_nzb(&raw_gz_entries[0].bytes, false).unwrap();
         assert_eq!(parsed_raw_gz.document.files[0].filename, "release.bin");
-
-        srv.abort();
     }
 
     #[test]
@@ -1556,130 +1584,46 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_nzb_url_local_no_proxy_302_redirect_uses_proxy_and_redirect_filename() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let direct_hits = Arc::new(AtomicUsize::new(0));
-        let proxy_hits = Arc::new(AtomicUsize::new(0));
-
         // 1. Simulated HTTP forward proxy serving `http://external-indexer.invalid/...`
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = proxy_listener.local_addr().unwrap().port();
-        let proxy_hits_srv = Arc::clone(&proxy_hits);
-        let proxy_srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = proxy_listener.accept().await else {
-                    break;
-                };
-                let proxy_hits_srv = Arc::clone(&proxy_hits_srv);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    assert!(
-                        req.starts_with("GET http://external-indexer.invalid/"),
-                        "expected forward-proxy request for external host, got: {req}"
-                    );
-                    proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
-                    let body = b"<nzb/>";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(body).await;
-                });
-            }
-        });
+        let proxy_srv = spawn_responder(|req, _| {
+            assert!(
+                req.starts_with("GET http://external-indexer.invalid/"),
+                "expected forward-proxy request for external host, got: {req}"
+            );
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
+        })
+        .await;
 
         // 2. Local Prowlarr-like redirector on `127.0.0.1` (bypassed via `no_proxy`)
-        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_port = local_listener.local_addr().unwrap().port();
-        let direct_hits_srv = Arc::clone(&direct_hits);
-        let local_srv = tokio::spawn(async move {
-            let Ok((mut sock, _)) = local_listener.accept().await else {
-                return;
-            };
-            direct_hits_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+        let local_srv = spawn_responder(|req, _| {
             assert!(
                 req.starts_with("GET /1/dl?"),
                 "local 127.0.0.1 target must bypass proxy and send origin-form GET, got: {req}"
             );
-            let resp = "HTTP/1.1 302 Found\r\nLocation: http://external-indexer.invalid/files/Redirected.Movie%7B%7BPw77%7D%7D.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
+            b"HTTP/1.1 302 Found\r\nLocation: http://external-indexer.invalid/files/Redirected.Movie%7B%7BPw77%7D%7D.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
 
         let proxy = ProxyConfig {
-            http_proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+            http_proxy: Some(format!("http://127.0.0.1:{}", proxy_srv.port)),
             no_proxy: vec!["127.0.0.1".into()],
             ..Default::default()
         };
-        let url = format!("  HTTP://127.0.0.1:{local_port}/1/dl?apikey=LocalKey  ");
+        let url = format!("  HTTP://127.0.0.1:{}/1/dl?apikey=LocalKey  ", local_srv.port);
         let fetched = fetch_nzb_url(&url, &proxy, 1, 10).await.unwrap();
-        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_srv.hit_count(), 1);
+        assert_eq!(proxy_srv.hit_count(), 1);
         assert_eq!(
             fetched.filename.as_deref(),
             Some("Redirected.Movie{{Pw77}}.nzb")
         );
         assert_eq!(fetched.bytes, b"<nzb/>");
-
-        local_srv.abort();
-        proxy_srv.abort();
     }
 
     #[test]
     fn no_proxy_host_port_ipv6_wildcard_and_redirect_end_to_end() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        struct EnvRestoreGuard(Vec<(&'static str, Option<String>)>);
-        impl Drop for EnvRestoreGuard {
-            fn drop(&mut self) {
-                for (k, v) in self.0.drain(..) {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-
-        fn spawn_responder(
-            listener: TcpListener,
-            hits: Arc<AtomicUsize>,
-            handler: fn(&str) -> String,
-        ) -> tokio::task::JoinHandle<()> {
-            tokio::spawn(async move {
-                while let Ok((mut sock, _)) = listener.accept().await {
-                    let hits = Arc::clone(&hits);
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 2048];
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let resp = handler(&String::from_utf8_lossy(&buf[..n]));
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    });
-                }
-            })
-        }
-
         let _g = ENV_LOCK.lock().unwrap();
-        let keys = [
-            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
-        ];
-        let _restore = EnvRestoreGuard(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
-        for &k in &keys {
-            std::env::remove_var(k);
-        }
+        let _restore = EnvRestoreGuard::clear_proxy_env();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1687,36 +1631,32 @@ mod tests {
             .unwrap();
 
         rt.block_on(async {
-            let proxy_hits = Arc::new(AtomicUsize::new(0));
-            let direct_v4_hits = Arc::new(AtomicUsize::new(0));
-            let direct_v6_hits = Arc::new(AtomicUsize::new(0));
-
-            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy_port = proxy_listener.local_addr().unwrap().port();
-            let proxy_srv = spawn_responder(proxy_listener, Arc::clone(&proxy_hits), |req| {
+            let proxy_srv = spawn_responder(|req, _| {
                 assert!(req.starts_with("GET http://external.example/"), "got: {req}");
-                "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>via-proxy</nzb>".into()
-            });
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>via-proxy</nzb>".to_vec()
+            })
+            .await;
+            let proxy_port = proxy_srv.port;
 
-            let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let v4_port = v4_listener.local_addr().unwrap().port();
-            let v4_srv = spawn_responder(v4_listener, Arc::clone(&direct_v4_hits), |req| {
+            let v4_srv = spawn_responder(|req, _| {
                 if req.starts_with("GET /redirect ") {
-                    "HTTP/1.1 302 Found\r\nLocation: http://external.example/redirected.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    b"HTTP/1.1 302 Found\r\nLocation: http://external.example/redirected.nzb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
                 } else {
                     assert!(req.starts_with("GET /direct.nzb "), "expected origin GET, got: {req}");
-                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v4</nzb>".into()
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v4</nzb>".to_vec()
                 }
-            });
+            })
+            .await;
+            let v4_port = v4_srv.port;
 
             let v6_listener = TcpListener::bind("[::1]:0").await.ok();
-            let v6_port = v6_listener.as_ref().map(|l| l.local_addr().unwrap().port()).unwrap_or(9696);
             let v6_srv = v6_listener.map(|l| {
-                spawn_responder(l, Arc::clone(&direct_v6_hits), |req| {
+                spawn_responder_on(l, |req, _| {
                     assert!(req.starts_with("GET /direct6.nzb "), "expected origin IPv6 GET, got: {req}");
-                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v6</nzb>".into()
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<nzb>direct-v6</nzb>".to_vec()
                 })
             });
+            let v6_port = v6_srv.as_ref().map_or(9696, |s| s.port);
 
             let other_port = (19000..=60000)
                 .find(|&p| p != v4_port && p != v6_port && p != proxy_port)
@@ -1755,27 +1695,29 @@ mod tests {
             let v4_url = format!("http://127.0.0.1:{v4_port}/direct.nzb");
             let res_v4 = fetch_nzb_url(&v4_url, &empty_cfg, 1, 5).await.unwrap();
             assert_eq!(res_v4.bytes, b"<nzb>direct-v4</nzb>");
-            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+            assert_eq!((v4_srv.hit_count(), proxy_srv.hit_count()), (1, 0));
 
-            if v6_srv.is_some() {
+            if let Some(ref v6) = v6_srv {
                 let v6_url = format!("http://[::1]:{v6_port}/direct6.nzb");
                 let res_v6 = fetch_nzb_url(&v6_url, &empty_cfg, 1, 5).await.unwrap();
                 assert_eq!(res_v6.bytes, b"<nzb>direct-v6</nzb>");
-                assert_eq!((direct_v6_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+                assert_eq!((v6.hit_count(), proxy_srv.hit_count()), (1, 0));
             }
 
             // 302 redirect from NO_PROXY host:port -> external URL routes second hop via HTTP_PROXY
             let redir_url = format!("http://127.0.0.1:{v4_port}/redirect");
             let res_redir = fetch_nzb_url(&redir_url, &empty_cfg, 1, 5).await.unwrap();
             assert_eq!(res_redir.bytes, b"<nzb>via-proxy</nzb>");
-            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (2, 1));
+            assert_eq!((v4_srv.hit_count(), proxy_srv.hit_count()), (2, 1));
 
             // Explicit ProxyConfig.no_proxy parity (host:port, [::1], [::1]:port, *.lan)
             std::env::remove_var("HTTP_PROXY");
             std::env::remove_var("NO_PROXY");
-            direct_v4_hits.store(0, Ordering::SeqCst);
-            direct_v6_hits.store(0, Ordering::SeqCst);
-            proxy_hits.store(0, Ordering::SeqCst);
+            v4_srv.reset_hits();
+            if let Some(ref v6) = v6_srv {
+                v6.reset_hits();
+            }
+            proxy_srv.reset_hits();
 
             let explicit_cfg = ProxyConfig {
                 http_proxy: Some(proxy_addr),
@@ -1793,13 +1735,13 @@ mod tests {
 
             let res_cfg_v4 = fetch_nzb_url(&v4_url, &explicit_cfg, 1, 5).await.unwrap();
             assert_eq!(res_cfg_v4.bytes, b"<nzb>direct-v4</nzb>");
-            assert_eq!((direct_v4_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+            assert_eq!((v4_srv.hit_count(), proxy_srv.hit_count()), (1, 0));
 
-            if v6_srv.is_some() {
+            if let Some(ref v6) = v6_srv {
                 let v6_url = format!("http://[::1]:{v6_port}/direct6.nzb");
                 let res_cfg_v6 = fetch_nzb_url(&v6_url, &explicit_cfg, 1, 5).await.unwrap();
                 assert_eq!(res_cfg_v6.bytes, b"<nzb>direct-v6</nzb>");
-                assert_eq!((direct_v6_hits.load(Ordering::SeqCst), proxy_hits.load(Ordering::SeqCst)), (1, 0));
+                assert_eq!((v6.hit_count(), proxy_srv.hit_count()), (1, 0));
             }
 
             let bare_v6_cfg = ProxyConfig {
@@ -1808,12 +1750,6 @@ mod tests {
                 ..Default::default()
             };
             assert!(explain_http_proxy_route(&bare_v6_cfg, "http://[::1]:8080/a.nzb").bypassed);
-
-            v4_srv.abort();
-            if let Some(h) = v6_srv {
-                h.abort();
-            }
-            proxy_srv.abort();
         });
     }
 }

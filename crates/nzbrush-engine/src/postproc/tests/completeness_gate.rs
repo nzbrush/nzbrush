@@ -3,7 +3,6 @@ use super::*;
 #[tokio::test]
 async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_check_ext_ignore() {
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::SegmentState;
 
     let tmp = tempfile::tempdir().unwrap();
     let x_bytes = vec![0x5Au8; 8192];
@@ -11,44 +10,19 @@ async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_ch
 
     // (a) Uncovered `y.bin` with a missing segment fails post-processing even when `x.par2` passes.
     {
-        let (cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join("uncovered_bin"),
             "uncovered_bin",
             &["x.bin", "y.bin", "x.par2"],
         );
-        let x_path = job.work_dir.join("x.bin");
-        let y_path = job.work_dir.join("y.bin");
-        std::fs::write(&x_path, &x_bytes).unwrap();
-        std::fs::write(&y_path, &y_bytes).unwrap();
-        create_par2_set(std::slice::from_ref(&x_path), &job.work_dir, "x", 2048, &[]).unwrap();
+        let x_path = h.write_work_file("x.bin", &x_bytes);
+        h.write_work_file("y.bin", &y_bytes);
+        create_par2_set(std::slice::from_ref(&x_path), h.work_dir(), "x", 2048, &[]).unwrap();
         // Mark `x.bin` verified and `y.bin` missing its segment.
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
-            .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
+        h.mark_file_completed(0, 8192);
+        h.mark_segment_missing(1, 1);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            16_384,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(16_384).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -67,44 +41,20 @@ async fn completeness_gate_fails_uncovered_incomplete_file_and_respects_quick_ch
         ("nfo_ignored", false, true),
         ("nfo_not_ignored", true, false),
     ] {
-        let (mut cfg, store, mut job) = make_postproc_test_env(
+        let mut h = PostProcTestHarness::new(
             &tmp.path().join(tag),
             tag,
             &["x.bin", "notes.nfo", "x.par2"],
         );
         if clear_ignore {
-            cfg.quick_check_ext_ignore.clear();
+            h.cfg.quick_check_ext_ignore.clear();
         }
-        let x_path = job.work_dir.join("x.bin");
-        std::fs::write(&x_path, &x_bytes).unwrap();
-        create_par2_set(std::slice::from_ref(&x_path), &job.work_dir, "x", 2048, &[]).unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, 8192, 0)], 8192)
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(8192), None, true)
-            .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
+        let x_path = h.write_work_file("x.bin", &x_bytes);
+        create_par2_set(std::slice::from_ref(&x_path), h.work_dir(), "x", 2048, &[]).unwrap();
+        h.mark_file_completed(0, 8192);
+        h.mark_segment_missing(1, 1);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            8192,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(8192).run_ok().await;
 
         if expect_completed {
             match res {
@@ -196,17 +146,16 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
     let payload: Vec<u8> = (0..(48 * 1024))
         .map(|i| ((i * 67 + 13) & 0xFF) as u8)
         .collect();
-    let (cfg, store, mut job) = make_postproc_test_env(
+    let mut h = PostProcTestHarness::new(
         &tmp.path().join("rr5_step1b"),
         "rr5_step1b",
         &["rr.part1.rar", "rr.part2.rar"],
     );
-    job.pp_level = PostProcessLevel::Repair;
-    store.update_job(&job).unwrap();
+    h.set_pp(PostProcessLevel::Repair);
 
     let vols = create_rar5_volumes(
         &[("payload.bin", payload.as_slice())],
-        &job.work_dir,
+        h.work_dir(),
         &["rr.part1.rar".to_string(), "rr.part2.rar".to_string()],
         false,
         None,
@@ -222,37 +171,16 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
 
     let v1_len = std::fs::metadata(&vols[0]).unwrap().len();
     let v2_len = intact_v2.len() as u64;
-    store
-        .mark_segments_verified_batch(&job.nzo_id, 0, &[(1, 0, v1_len, 0)], v1_len)
-        .unwrap();
-    store
-        .update_job_file_meta(&job.nzo_id, 0, Some(v1_len), None, true)
-        .unwrap();
+    h.mark_file_completed(0, v1_len);
     // `rr.part2.rar` has all listed segments Verified, but `completed == false` (omitted NZB seg).
-    store
-        .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, 4096, 0)], 4096)
+    h.store
+        .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
         .unwrap();
-    store
-        .update_job_file_meta(&job.nzo_id, 1, Some(v2_len), None, false)
+    h.store
+        .update_job_file_meta(h.nzo_id(), 1, Some(v2_len), None, false)
         .unwrap();
 
-    let res = run_post_processing(
-        &cfg,
-        &store,
-        &mut job,
-        "alt.binaries.test",
-        1,
-        10,
-        v1_len + v2_len,
-        None,
-        None,
-        None,
-        &NoopPar2Fetcher,
-        &FaultInjector::new(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await
-    .unwrap();
+    let res = h.bytes_tried(v1_len + v2_len).run_ok().await;
 
     match res {
         PostProcResult::Completed { final_dir, .. } => {
@@ -268,90 +196,24 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
 
 #[tokio::test]
 async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let orig: Vec<u8> = (0..12_288).map(|i| ((i * 59 + 19) & 0xFF) as u8).collect();
 
     let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let cfg = Config::with_base_dir(&base);
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Download,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
+        PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
+            PostProcessLevel::Download,
+            file_specs,
+        )
     };
 
     // 1. Missing NNTP segment at `pp=Download` MUST fail even when PAR2 index + recovery exist,
     //    and MUST NOT repair, delete, or mutate files in `work_dir`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_missing_seg",
             &[
                 ("x.bin", &[1, 2, 3]),
@@ -359,11 +221,10 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
                 ("x.vol0+4.par2", &[1]),
             ],
         );
-        let x_path = job.work_dir.join("x.bin");
-        std::fs::write(&x_path, &orig).unwrap();
+        let x_path = h.write_work_file("x.bin", &orig);
         create_par2_set(
             std::slice::from_ref(&x_path),
-            &job.work_dir,
+            h.work_dir(),
             "x",
             2048,
             &[(0, 4)],
@@ -372,38 +233,20 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
         let mut damaged = orig.clone();
         damaged[4096..8192].fill(0);
         std::fs::write(&x_path, &damaged).unwrap();
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
                 8192,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 0, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, false)
+        h.mark_segment_missing(0, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -416,7 +259,7 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
                     damaged,
                     "pp=Download must not mutate or repair x.bin"
                 );
-                assert!(job.work_dir.join("x.par2").is_file());
+                assert!(h.work_dir().join("x.par2").is_file());
             }
             other => panic!("expected Failed at pp=Download for missing segment, got {other:?}"),
         }
@@ -425,7 +268,7 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
     // 2. Incomplete assembly (`!completed && all_listed_segs_verified`) at `pp=Download` MUST fail
     //    even when PAR2 files exist in `work_dir`, and preserve files untouched.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_incomplete_asm",
             &[
                 ("x.bin", &[1, 3]),
@@ -433,11 +276,10 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
                 ("x.vol0+4.par2", &[1]),
             ],
         );
-        let x_path = job.work_dir.join("x.bin");
-        std::fs::write(&x_path, &orig).unwrap();
+        let x_path = h.write_work_file("x.bin", &orig);
         create_par2_set(
             std::slice::from_ref(&x_path),
-            &job.work_dir,
+            h.work_dir(),
             "x",
             2048,
             &[(0, 4)],
@@ -446,35 +288,19 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
         let mut damaged = orig.clone();
         damaged[4096..8192].fill(0);
         std::fs::write(&x_path, &damaged).unwrap();
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
                 8192,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -497,60 +323,40 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
     // 3. At `pp=Download`, damaged duplicate `x.1.bin` alongside intact `x.bin` MUST FAIL without
     //    deleting or renaming either file (no repair/dup-cleanup mutations at `pp=Download`).
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_no_dup_mutation",
             &[("x.bin", &[1, 2, 3]), ("x.bin", &[1, 2, 3])],
         );
-        let base_path = job.work_dir.join("x.bin");
-        let dup_path = job.work_dir.join("x.1.bin");
         let mut damaged = orig.clone();
         damaged[4096..8192].fill(0);
-        std::fs::write(&base_path, &orig).unwrap();
-        std::fs::write(&dup_path, &damaged).unwrap();
+        let base_path = h.write_work_file("x.bin", &orig);
+        let dup_path = h.write_work_file("x.1.bin", &damaged);
 
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
                 orig.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, true)
             .unwrap();
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (3, 8192, 4096, 0)],
                 8192,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(orig.len() as u64), None, false)
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(orig.len() as u64), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            (orig.len() * 2) as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried((orig.len() * 2) as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -569,46 +375,26 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
     // 4. Intact completed data file alongside missing ignored `.nfo` and missing `.par2`
     //    succeeds cleanly at `pp=Download`.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_intact_ok",
             &[("x.bin", &[1, 2, 3]), ("notes.nfo", &[1]), ("x.par2", &[1])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        store
+        h.write_work_file("x.bin", &orig);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, 4096, 0)],
                 orig.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(orig.len() as u64), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(orig.len() as u64), None, true)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 2, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
+        h.mark_segment_missing(1, 1);
+        h.mark_segment_missing(2, 1);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -621,10 +407,7 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
 
 #[tokio::test]
 async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
-    use nzbrush_core::config::Priority;
-    use nzbrush_core::nzb::{NzbDocument, NzbFile, NzbMeta, NzbSegment};
     use nzbrush_core::par2::create_par2_set;
-    use nzbrush_core::state::{JobSource, SegmentState};
 
     let tmp = tempfile::tempdir().unwrap();
     let orig: Vec<u8> = (0..(24 * 1024))
@@ -660,133 +443,52 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     rec_zero_prefix[..4096].fill(0);
 
     let make_env = |tag: &str, file_specs: &[(&str, &[u32])]| {
-        let base = tmp.path().join(tag);
-        let cfg = Config::with_base_dir(&base);
-        let work_dir = cfg.download_dir.join(tag);
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&cfg.complete_dir).unwrap();
-        std::fs::create_dir_all(&cfg.admin_dir).unwrap();
-        let store = Arc::new(StateStore::open(cfg.admin_dir.join("state.sqlite")).unwrap());
-        let job = JobRecord {
-            nzo_id: format!("nzo_{tag}"),
-            name: tag.to_string(),
-            source: JobSource {
-                kind: "local".into(),
-                origin: "test".into(),
-                original_filename: Some(format!("{tag}.nzb")),
-            },
-            category: "Default".into(),
-            priority: Priority::Normal,
-            pp_level: PostProcessLevel::Download,
-            script: "None".into(),
-            password: None,
-            status: JobStatus::Verifying,
-            paused: false,
-            fail_message: String::new(),
-            recovered_incomplete: false,
-            recovered_files: 0,
-            recovered_segments: 0,
-            warnings: Vec::new(),
-            content_hash: format!("hash_{tag}"),
-            failure_url: None,
-            work_dir,
-            final_dir: None,
-            queue_order: 0,
-            created_at: 1_700_000_000,
-            completed_at: None,
-            bytes_total: 0,
-            bytes_downloaded: 0,
-            post_date: None,
-            retry_count: 0,
-            pre_check_done: false,
-            duplicate_of: None,
-            published: false,
-            stage_log: Vec::new(),
-        };
-        let files: Vec<NzbFile> = file_specs
-            .iter()
-            .enumerate()
-            .map(|(fidx, (fname, seg_nums))| NzbFile {
-                poster: "t@e".into(),
-                date: 1_700_000_000,
-                subject: format!("\"{fname}\" yEnc (1/{})", seg_nums.len()),
-                filename: (*fname).to_string(),
-                groups: vec!["alt.binaries.test".into()],
-                segments: seg_nums
-                    .iter()
-                    .map(|&snum| NzbSegment {
-                        number: snum,
-                        bytes: 4096,
-                        message_id: format!("{tag}_f{fidx}_s{snum}@test"),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let nzb = NzbDocument {
-            meta: NzbMeta::default(),
-            files,
-            content_hash: format!("hash_{tag}"),
-        };
-        store.insert_job(&job, &nzb).unwrap();
-        (cfg, store, job)
+        PostProcTestHarness::with_file_segments(
+            &tmp.path().join(tag),
+            tag,
+            PostProcessLevel::Download,
+            file_specs,
+        )
     };
 
-    let mark_intact_x_bin = |store: &StateStore, nzo_id: &str, file_index: usize| {
-        store
+    let mark_intact_x_bin = |h: &PostProcTestHarness, file_index: usize| {
+        h.store
             .mark_segments_verified_batch(
-                nzo_id,
+                h.nzo_id(),
                 file_index,
                 &[(1, 0, 8192, 0), (2, 8192, 8192, 0), (3, 16_384, 8192, 0)],
                 orig.len() as u64,
             )
             .unwrap();
-        store
-            .update_job_file_meta(nzo_id, file_index, Some(orig.len() as u64), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), file_index, Some(orig.len() as u64), None, true)
             .unwrap();
     };
 
     // 1a. p6/p8/p13 (missing middle segment): intact `x.bin` + obfuscated extensionless PAR2
     //     `rec_blob` starting with `PAR2\0PKT` missing segment 2 -> Completed, `x.bin` intact.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_obf_par2_mid_seg_missing",
             &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        std::fs::write(job.work_dir.join("rec_blob"), &rec_mid_hole).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
+        h.write_work_file("x.bin", &orig);
+        h.write_work_file("rec_blob", &rec_mid_hole);
+        mark_intact_x_bin(&h, 0);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
                 4096 + rec_tail_len,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + rec_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -802,42 +504,26 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     //     extensionless PAR2 `rec_blob` starting with `PAR2\0PKT` whose NZB omits segment 2
     //     (all listed segs Verified, `completed=false`) -> Completed, `x.bin` intact.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_obf_par2_mid_seg_omitted",
             &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 3])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        std::fs::write(job.work_dir.join("rec_blob"), &rec_mid_hole).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
+        h.write_work_file("x.bin", &orig);
+        h.write_work_file("rec_blob", &rec_mid_hole);
+        mark_intact_x_bin(&h, 0);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
                 4096 + rec_tail_len,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + rec_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -853,45 +539,27 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     //     PAR2 `rec_blob` missing seg 1 (zero-prefixed on disk with genuine PAR2 packets after
     //     the zero hole, no verified seg at offset 0) -> Completed, `x.bin` intact.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_obf_par2_p7_zero_prefix",
             &[("x.bin", &[1, 2, 3]), ("rec_blob", &[1, 2, 3])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        std::fs::write(job.work_dir.join("rec_blob"), &rec_zero_prefix).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+        h.write_work_file("x.bin", &orig);
+        h.write_work_file("rec_blob", &rec_zero_prefix);
+        mark_intact_x_bin(&h, 0);
+        h.mark_segment_missing(1, 1);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
                 4096 + rec_tail_len,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + rec_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -907,42 +575,26 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     //     obfuscated extensionless PAR2 `rec_blob` whose NZB omits seg 1 (segs 2 & 3 Verified,
     //     zero-prefixed on disk) -> Completed, `x.bin` intact.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_obf_par2_p7o_zero_prefix_omitted",
             &[("x.bin", &[1, 2, 3]), ("rec_blob", &[2, 3])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        std::fs::write(job.work_dir.join("rec_blob"), &rec_zero_prefix).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
+        h.write_work_file("x.bin", &orig);
+        h.write_work_file("rec_blob", &rec_zero_prefix);
+        mark_intact_x_bin(&h, 0);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
                 4096 + rec_tail_len,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + rec_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
 
         match res {
             PostProcResult::Completed { final_dir, .. } => {
@@ -957,34 +609,15 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     // 3. Negative control (p9): intact `x.bin` + absent obfuscated 1-seg file (`!fpath.is_file()`)
     //    at `pp=Download` -> MUST FAIL.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_p9_absent_obf",
             &[("x.bin", &[1, 2, 3]), ("c6f3e5b0a1d2", &[1])],
         );
-        let x_path = job.work_dir.join("x.bin");
-        std::fs::write(&x_path, &orig).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
+        let x_path = h.write_work_file("x.bin", &orig);
+        mark_intact_x_bin(&h, 0);
+        h.mark_segment_missing(1, 1);
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1003,48 +636,29 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     // 4a. Negative control (k5obf): damaged obfuscated non-PAR2 data file (zero-prefixed on disk
     //     because seg 1 is missing, non-PAR2 bytes afterward) at `pp=Download` -> MUST FAIL.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_k5obf_non_par2_data",
             &[("x.bin", &[1, 2, 3]), ("k5obf_blob", &[1, 2, 3])],
         );
         let mut damaged_non_par2 = orig[..12_288].to_vec();
         damaged_non_par2[..4096].fill(0);
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        let blob_path = job.work_dir.join("k5obf_blob");
-        std::fs::write(&blob_path, &damaged_non_par2).unwrap();
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(1, SegmentState::Missing, 1)])
-            .unwrap();
-        store
+        h.write_work_file("x.bin", &orig);
+        let blob_path = h.write_work_file("k5obf_blob", &damaged_non_par2);
+        mark_intact_x_bin(&h, 0);
+        h.mark_segment_missing(1, 1);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(2, 4096, 4096, 0), (3, 8192, 4096, 0)],
                 8192,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(12_288), None, false)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(12_288), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + 12_288,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + 12_288).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1064,51 +678,32 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     //     at offset 0 IS Verified (authentic leading zeros) and embeds genuine PAR2 packets later
     //     -> intact-prefix guard restricts detection to `is_primary_par2_file_path` so it MUST FAIL.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_intact_prefix_zero_trap",
             &[("x.bin", &[1, 2, 3]), ("zero_trap", &[1, 2, 3])],
         );
-        std::fs::write(job.work_dir.join("x.bin"), &orig).unwrap();
-        let trap_path = job.work_dir.join("zero_trap");
-        std::fs::write(&trap_path, &rec_zero_prefix).unwrap();
+        h.write_work_file("x.bin", &orig);
+        let trap_path = h.write_work_file("zero_trap", &rec_zero_prefix);
         assert!(
             is_par2_file_path(&trap_path) && !is_primary_par2_file_path(&trap_path),
             "test fixture must trigger zero-prefix heuristic unless intact-prefix guard applies"
         );
-        mark_intact_x_bin(&store, &job.nzo_id, 0);
+        mark_intact_x_bin(&h, 0);
         // Seg 1 at offset 0 is Verified (authentic zero prefix), seg 2 is Missing!
-        store
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 1,
                 &[(1, 0, 4096, 0), (3, 8192, rec_tail_len, 0)],
                 4096 + rec_tail_len,
             )
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(rec_len), None, false)
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(rec_len), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            orig.len() as u64 + rec_len,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(orig.len() as u64 + rec_len).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
@@ -1129,20 +724,19 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
     // 5. Negative control: job containing ONLY intact obfuscated PAR2 (`rec_blob`) + damaged
     //    `only.nfo` (no real data files) at `pp=Download` -> `non_par2_data_count == 0`, MUST FAIL.
     {
-        let (cfg, store, mut job) = make_env(
+        let mut h = make_env(
             "pp_dl_only_obf_par2_and_damaged_nfo",
             &[("rec_blob", &[1, 2, 3]), ("only.nfo", &[1, 2])],
         );
         assert!(
-            is_quick_check_ignored_file("only.nfo", &cfg.quick_check_ext_ignore),
+            is_quick_check_ignored_file("only.nfo", &h.cfg.quick_check_ext_ignore),
             "only.nfo must be in quick_check_ext_ignore so test exercises non_par2_data_count == 0"
         );
-        std::fs::write(job.work_dir.join("rec_blob"), &rec_bytes).unwrap();
-        let nfo_path = job.work_dir.join("only.nfo");
-        std::fs::write(&nfo_path, vec![b'A'; 4096]).unwrap();
-        store
+        h.write_work_file("rec_blob", &rec_bytes);
+        let nfo_path = h.write_work_file("only.nfo", &[b'A'; 4096]);
+        h.store
             .mark_segments_verified_batch(
-                &job.nzo_id,
+                h.nzo_id(),
                 0,
                 &[
                     (1, 0, 4096, 0),
@@ -1152,36 +746,18 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
                 rec_len,
             )
             .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 0, Some(rec_len), None, true)
+        h.store
+            .update_job_file_meta(h.nzo_id(), 0, Some(rec_len), None, true)
             .unwrap();
-        store
-            .mark_segments_verified_batch(&job.nzo_id, 1, &[(1, 0, 4096, 0)], 4096)
+        h.store
+            .mark_segments_verified_batch(h.nzo_id(), 1, &[(1, 0, 4096, 0)], 4096)
             .unwrap();
-        store
-            .mark_segments_state_batch(&job.nzo_id, 1, &[(2, SegmentState::Missing, 1)])
-            .unwrap();
-        store
-            .update_job_file_meta(&job.nzo_id, 1, Some(8192), None, false)
+        h.mark_segment_missing(1, 2);
+        h.store
+            .update_job_file_meta(h.nzo_id(), 1, Some(8192), None, false)
             .unwrap();
 
-        let res = run_post_processing(
-            &cfg,
-            &store,
-            &mut job,
-            "alt.binaries.test",
-            1,
-            10,
-            rec_len + 4096,
-            None,
-            None,
-            None,
-            &NoopPar2Fetcher,
-            &FaultInjector::new(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
+        let res = h.bytes_tried(rec_len + 4096).run_ok().await;
 
         match res {
             PostProcResult::Failed { reason, .. } => {
