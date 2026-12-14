@@ -395,6 +395,8 @@ impl NzbEngine {
         let mut last_progress_at = Instant::now();
         let mut last_stall_warn_at: Option<Instant> = None;
         let mut corrupt_warns = CorruptWarnTracker::new(job.nzo_id.clone());
+        let pause_drain_grace = self.pause_drain_grace();
+        let mut pause_drain_started_at: Option<Instant> = None;
         let mut poll_tick = tokio::time::interval(Duration::from_millis(250));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -474,6 +476,18 @@ impl NzbEngine {
                 work_tx.take();
                 for (work, _) in ready_to_send.drain(..) {
                     dispatch_meta.remove(work.item.id);
+                }
+                if !self.is_shutdown_requested() && !control.is_abort_reads() {
+                    let started = *pause_drain_started_at.get_or_insert_with(Instant::now);
+                    if !rx_closed && started.elapsed() >= pause_drain_grace {
+                        tracing::info!(
+                            component = "download",
+                            nzo_id = %job.nzo_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "Pause drain grace elapsed; aborting slow in-flight NNTP reads"
+                        );
+                        control.request_abort();
+                    }
                 }
             } else {
                 // 2. Admit next files lazily while keeping `active_files` bounded by adaptive
@@ -665,6 +679,19 @@ impl NzbEngine {
                 }
                 _ = self.shutdown_notify.notified(), if !control.is_stop_sending() => {
                     control.request_stop_sending();
+                    StepEvent::Tick
+                }
+                _ = self.drain_interrupt_notify.notified(), if !control.is_abort_reads() && pause_drain_started_at.is_none() => {
+                    StepEvent::Tick
+                }
+                _ = async {
+                    if let Some(started) = pause_drain_started_at {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(
+                            started + pause_drain_grace,
+                        ))
+                        .await;
+                    }
+                }, if pause_drain_started_at.is_some() && !control.is_abort_reads() && !rx_closed => {
                     StepEvent::Tick
                 }
                 _ = poll_tick.tick() => StepEvent::Tick,

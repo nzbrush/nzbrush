@@ -1151,3 +1151,99 @@ async fn direct_unpack_offloads_encrypted_compressed_rar_and_records_stage_summa
 
     loops.abort_all();
 }
+
+#[tokio::test]
+async fn pause_global_aborts_slow_inflight_reads_after_grace_and_resumes_cleanly() {
+    let full_data = deterministic_payload(0x5041_5554, 4 * 2048);
+    let (nzb_xml, bodies, file_mids) =
+        build_yenc_nzb("slowpause", &[("slow.bin", &full_data, 2048)]);
+    let seg1_mid = file_mids[0][0].clone();
+    let seg2_mid = file_mids[0][1].clone();
+
+    // Hold segment 2 indefinitely to simulate a throttled proxy dripping a BODY reply for minutes.
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid_once(seg2_mid.clone())
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .configure(|cfg| {
+            cfg.articles_per_request = 1;
+            let mut sc = srv.sim_server("s_slow_pause", 0, 1);
+            sc.articles_per_request = Some(1);
+            sc.adaptive_pipeline = false;
+            cfg.servers = vec![sc];
+        })
+        .build();
+    engine.set_pause_drain_grace(Some(Duration::from_millis(120)));
+
+    let nzo_id = engine
+        .add_nzb_simple(
+            "slowpause.nzb",
+            nzb_xml.as_bytes(),
+            "SlowPauseJob",
+            PostProcessLevel::Download,
+        )
+        .await;
+
+    let eng_dl = Arc::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+
+    tokio::time::timeout(Duration::from_secs(2), srv.wait_for_hit(&seg2_mid))
+        .await
+        .expect("second BODY command must arrive after first completes");
+
+    // Pause while segment 2 is stalled mid-read; do NOT release segment 2's gate!
+    engine.pause_global(Some("slow link pause".into())).await;
+
+    let pause_started = Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), dl_task)
+            .await
+            .expect("pause must abort stalled in-flight read after grace period")
+            .unwrap()
+            .unwrap(),
+        "download_next_job must return Ok(true) after pause"
+    );
+    assert!(
+        pause_started.elapsed() >= Duration::from_millis(100),
+        "must honor grace period before aborting stalled read"
+    );
+
+    let diag = engine.diagnostics();
+    assert_eq!(
+        diag.active_connections, 0,
+        "all NNTP connections must be closed after pause completes"
+    );
+    assert_eq!(
+        diag.current_bytes_per_sec, 0.0,
+        "speed meter must reset to 0 after global pause completes with no active transfers"
+    );
+    let paused_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(paused_job.status, JobStatus::Queued);
+
+    // Release the held gate and resume; segment 1 must be preserved without re-download while
+    // the aborted segment 2 is cleanly re-fetched to completion.
+    srv.release_all();
+    engine.resume_global().await;
+    engine.run_until_idle().await.unwrap();
+
+    assert_eq!(
+        srv.request_count_for(&seg1_mid),
+        1,
+        "already-verified segment 1 must not be re-requested after pause abort"
+    );
+    assert_eq!(
+        srv.request_count_for(&seg2_mid),
+        2,
+        "aborted in-flight segment 2 must be cleanly re-fetched on resume"
+    );
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_path = PathBuf::from(&hist.storage);
+    let delivered = if out_path.is_file() {
+        out_path
+    } else {
+        out_path.join("slow.bin")
+    };
+    assert_eq!(std::fs::read(delivered).unwrap(), full_data);
+}

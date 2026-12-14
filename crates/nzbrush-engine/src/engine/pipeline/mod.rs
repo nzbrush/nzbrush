@@ -880,6 +880,16 @@ impl NzbEngine {
                     elapsed_secs = download_time,
                     "Download paused"
                 );
+                if !is_shutdown
+                    && self.should_pause_download(&job)
+                    && self.active_streams.lock().is_empty()
+                    && self.par2_fetch_progress().is_empty()
+                    && (self.global_paused.load(Ordering::SeqCst)
+                        || self.select_next_downloadable_job().ok().flatten().is_none())
+                {
+                    self.pool.disconnect_idle().await;
+                    self.pool.clear_speed_meter();
+                }
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {

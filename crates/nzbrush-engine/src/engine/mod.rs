@@ -456,12 +456,30 @@ pub struct NzbEngine {
     pub(super) direct_unpack_after_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,
     #[cfg(test)]
     pub(super) direct_unpack_fed_log: Arc<Mutex<Vec<(String, usize)>>>,
+    #[cfg(test)]
+    pause_drain_grace: Mutex<Option<Duration>>,
 }
 
 impl NzbEngine {
     /// Return the bound configuration file path if explicitly set.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.clone()
+    }
+
+    /// Grace period allowed for already-sent NNTP `BODY` commands to drain cleanly on user/queue
+    /// pause before escalating to `request_abort()` so slow or throttled links still stop promptly.
+    pub(super) fn pause_drain_grace(&self) -> Duration {
+        const DEFAULT_PAUSE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+        #[cfg(test)]
+        if let Some(d) = *self.pause_drain_grace.lock() {
+            return d;
+        }
+        DEFAULT_PAUSE_DRAIN_GRACE
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_pause_drain_grace(&self, grace: Option<Duration>) {
+        *self.pause_drain_grace.lock() = grace;
     }
 
     /// Persist the current in-memory configuration to `config_path` if configured.
