@@ -990,15 +990,12 @@ pub enum QuotaPeriod {
 /// when no SOCKS5 proxy is configured.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum NntpHttpConnectMode {
-    /// Automatically route NNTP over an eligible `http://` forward proxy (`https_proxy` or
-    /// `http_proxy`) when configured; if only an unsupported proxy scheme (e.g. `https://`)
-    /// is configured, leave NNTP direct so HTTP-only HTTPS proxies keep working.
+    /// Route NNTP over an eligible `http://` proxy; keep NNTP direct if only valid `https://` is set.
     #[default]
     Auto,
-    /// Explicitly require NNTP HTTP CONNECT whenever an HTTP/HTTPS proxy URL is configured
-    /// (unsupported schemes such as `https://` fail loudly with an error).
+    /// Require NNTP HTTP CONNECT whenever an HTTP/HTTPS proxy URL is configured.
     Enabled,
-    /// Explicitly disable NNTP over HTTP CONNECT (NNTP connects direct unless SOCKS5 is set).
+    /// Disable NNTP over HTTP CONNECT (NNTP connects direct unless SOCKS5 is set).
     Disabled,
 }
 
@@ -1022,23 +1019,16 @@ impl NntpHttpConnectMode {
 }
 
 impl Serialize for NntpHttpConnectMode {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
     }
 }
 
 /// Result of resolving HTTP CONNECT routing for NNTP (when SOCKS5 and `no_proxy` do not apply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NntpHttpConnectResolution<'a> {
-    /// Route NNTP over HTTP CONNECT via this proxy URL.
     UseProxy(&'a str),
-    /// Connect direct because HTTP CONNECT is disabled or no HTTP(S) proxy URL is configured.
     Direct,
-    /// `Auto` mode saw only an unsupported proxy scheme (e.g. `https://`) and stays direct
-    /// so HTTP-only HTTPS proxy configs remain functional while surfacing the reason in diagnostics.
     UnsupportedAutoDirect(&'a str),
 }
 
@@ -1069,63 +1059,79 @@ pub struct ProxyConfig {
     pub https_proxy: Option<String>,
     /// Comma-separated host patterns bypassing proxy.
     pub no_proxy: Vec<String>,
-    /// Controls whether NNTP connections use HTTP CONNECT when an HTTP/HTTPS proxy is configured
-    /// (`Auto` by default; `socks5_url` still takes precedence when both are set).
+    /// Controls NNTP over HTTP CONNECT when an HTTP/HTTPS proxy is configured (`Auto` by default).
     pub nntp_over_http_connect: NntpHttpConnectMode,
 }
 
 impl<'de> Deserialize<'de> for ProxyConfig {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let raw = ProxyConfigWire::deserialize(deserializer)?;
-        let normalize_opt = |opt: Option<String>| -> Option<String> {
-            opt.and_then(|s| {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            })
-        };
-        let socks5_url = normalize_opt(raw.socks5_url);
-        let http_proxy = normalize_opt(raw.http_proxy);
-        let https_proxy = normalize_opt(raw.https_proxy);
-        let has_http_or_https = http_proxy.is_some() || https_proxy.is_some();
+        let norm = |opt: Option<String>| opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+        let (socks5_url, http_proxy, https_proxy) = (norm(raw.socks5_url), norm(raw.http_proxy), norm(raw.https_proxy));
+        let has_http = http_proxy.is_some() || https_proxy.is_some();
         let mode = match raw.nntp_over_http_connect {
             None => NntpHttpConnectMode::Auto,
-            Some(RawNntpHttpConnectValue::Str(s)) => {
-                NntpHttpConnectMode::parse_str(&s).ok_or_else(|| {
-                    serde::de::Error::custom(format!(
-                        "invalid nntp_over_http_connect value '{s}'; expected auto, enabled, or disabled"
-                    ))
-                })?
-            }
-            // Legacy boolean configs written before tri-state mode:
-            // - `true` -> `Enabled`
-            // - `false` with an existing HTTP/HTTPS proxy -> `Disabled` (preserve prior behavior)
-            // - `false` with no HTTP/HTTPS proxy (legacy `nzbrush init` boilerplate) -> `Auto`
+            Some(RawNntpHttpConnectValue::Str(s)) => NntpHttpConnectMode::parse_str(&s).ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid nntp_over_http_connect value '{s}'; expected auto, enabled, or disabled"))
+            })?,
+            // Legacy boolean: `true` -> Enabled; `false` with HTTP(S) proxy -> Disabled; `false` without -> Auto.
             Some(RawNntpHttpConnectValue::Bool(true)) => NntpHttpConnectMode::Enabled,
             Some(RawNntpHttpConnectValue::Bool(false)) => {
-                if has_http_or_https {
-                    NntpHttpConnectMode::Disabled
-                } else {
-                    NntpHttpConnectMode::Auto
-                }
+                if has_http { NntpHttpConnectMode::Disabled } else { NntpHttpConnectMode::Auto }
             }
         };
-        Ok(Self {
-            socks5_url,
-            http_proxy,
-            https_proxy,
-            no_proxy: raw.no_proxy,
-            nntp_over_http_connect: mode,
-        })
+        Ok(Self { socks5_url, http_proxy, https_proxy, no_proxy: raw.no_proxy, nntp_over_http_connect: mode })
     }
 }
 
+/// Returns `true` if `proxy_url` begins with an `http://` or `https://` scheme prefix (case-insensitive).
+pub fn has_http_scheme_prefix(proxy_url: &str) -> bool {
+    let b = proxy_url.trim().as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+/// Validate a configured `socks5_url` using `url::Url` across Web API, NNTP dialer, and diagnostics.
+pub fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
+    let trimmed = raw.trim();
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err("Invalid SOCKS5 proxy URL: missing scheme".into());
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "socks5" | "socks5h") {
+        return Err(format!("Unsupported SOCKS proxy scheme '{scheme}' for NNTP (expected socks5:// or socks5h://)"));
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    if authority.bytes().filter(|&b| b == b'@').count() > 1 {
+        return Err("Invalid SOCKS5 proxy URL: unencoded '@' in credentials (percent-encode as %40)".into());
+    }
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    if host_port.ends_with(':') {
+        return Err("Invalid SOCKS5 proxy URL: invalid port".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid SOCKS5 proxy URL".to_string())?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("Invalid SOCKS5 proxy URL: missing host".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("Invalid SOCKS5 proxy URL: invalid port".into());
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err("Invalid SOCKS5 proxy URL: unexpected path component".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Invalid SOCKS5 proxy URL: unexpected query or fragment".into());
+    }
+    Ok(parsed)
+}
+
 /// Validate a configured `http_proxy` or `https_proxy` URL using `url::Url`.
-///
-/// Requires an explicit `http://` or `https://` scheme, a non-empty valid host
-/// (including strict IPv4/IPv6 syntax), and a non-zero port when specified.
 pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
     let trimmed = raw.trim();
     if !trimmed.contains("://") {
@@ -1133,10 +1139,7 @@ pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, Strin
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| e.to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "Unsupported proxy scheme '{}' (expected http:// or https://)",
-            parsed.scheme()
-        ));
+        return Err(format!("Unsupported proxy scheme '{}' (expected http:// or https://)", parsed.scheme()));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err("missing host".into());
@@ -1147,13 +1150,8 @@ pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, Strin
     Ok(parsed)
 }
 
-/// Validate an NNTP HTTP CONNECT proxy URL and resolve its `(Url, host, port)`.
-///
-/// Built directly on [`validate_http_proxy_url`] and additionally enforces plaintext `http://`
-/// (never silently downgrading an `https://` proxy endpoint onto a raw TCP CONNECT handshake).
-pub fn validate_nntp_http_connect_proxy_url(
-    raw: &str,
-) -> std::result::Result<(url::Url, String, u16), String> {
+/// Validate an NNTP HTTP CONNECT proxy URL (must be plaintext `http://`) and resolve `(Url, host, port)`.
+pub fn validate_nntp_http_connect_proxy_url(raw: &str) -> std::result::Result<(url::Url, String, u16), String> {
     let parsed = validate_http_proxy_url(raw)?;
     if parsed.scheme() != "http" {
         return Err(format!(
@@ -1161,11 +1159,7 @@ pub fn validate_nntp_http_connect_proxy_url(
             parsed.scheme()
         ));
     }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "missing host".to_string())?
-        .to_string();
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| "missing host".to_string())?.to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     if port == 0 {
         return Err("port cannot be 0".into());
@@ -1175,42 +1169,28 @@ pub fn validate_nntp_http_connect_proxy_url(
 
 impl ProxyConfig {
     /// Resolve NNTP HTTP CONNECT routing when no SOCKS5 proxy or `no_proxy` bypass applies.
-    ///
-    /// Validates every configured `https_proxy` / `http_proxy` entry via
-    /// [`validate_http_proxy_url`] before ever allowing an `Auto` direct fallback. Any
-    /// malformed or typo URL (such as `htp://...`, invalid IPv4 `https://192.168.1.256:8080`,
-    /// hostless `https://`, or port `0`) returns `UseProxy` so API validation, diagnostics,
-    /// and connection paths all fail loudly instead of silently bypassing to direct TCP.
+    /// Validates every configured `https_proxy`/`http_proxy` before allowing `Auto` direct fallback.
     pub fn resolve_nntp_http_connect(&self) -> NntpHttpConnectResolution<'_> {
         if self.nntp_over_http_connect == NntpHttpConnectMode::Disabled {
             return NntpHttpConnectResolution::Direct;
         }
-        let https = self
-            .https_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let http = self
-            .http_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let parsed_https = match https {
+        fn non_empty(opt: &Option<String>) -> Option<&str> {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
+        let parsed_https = match non_empty(&self.https_proxy) {
             Some(u) => match validate_http_proxy_url(u) {
-                Ok(parsed) => Some((u, parsed)),
+                Ok(p) => Some((u, p)),
                 Err(_) => return NntpHttpConnectResolution::UseProxy(u),
             },
             None => None,
         };
-        let parsed_http = match http {
+        let parsed_http = match non_empty(&self.http_proxy) {
             Some(u) => match validate_http_proxy_url(u) {
-                Ok(parsed) => Some((u, parsed)),
+                Ok(p) => Some((u, p)),
                 Err(_) => return NntpHttpConnectResolution::UseProxy(u),
             },
             None => None,
         };
-
         if let Some((u, _)) = parsed_https
             .as_ref()
             .filter(|(_, p)| p.scheme() == "http")
@@ -1218,7 +1198,6 @@ impl ProxyConfig {
         {
             return NntpHttpConnectResolution::UseProxy(u);
         }
-
         match parsed_https.or(parsed_http) {
             Some((u, _)) if self.nntp_over_http_connect == NntpHttpConnectMode::Enabled => {
                 NntpHttpConnectResolution::UseProxy(u)
@@ -1232,8 +1211,7 @@ impl ProxyConfig {
     pub fn nntp_http_connect_proxy(&self) -> Option<&str> {
         match self.resolve_nntp_http_connect() {
             NntpHttpConnectResolution::UseProxy(u) => Some(u),
-            NntpHttpConnectResolution::Direct
-            | NntpHttpConnectResolution::UnsupportedAutoDirect(_) => None,
+            NntpHttpConnectResolution::Direct | NntpHttpConnectResolution::UnsupportedAutoDirect(_) => None,
         }
     }
 }

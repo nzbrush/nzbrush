@@ -1514,4 +1514,36 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
             explained["proxy"]["routes"]["nntp"]["reason"]
         );
     }
+
+    // 9. Handwritten TOML `socks5_url` edge cases stay consistent between `proxy_explain` and dialer:
+    //    - `socks5://127.0.0.1:0` reports `error` with invalid port
+    //    - `http://...` placed in `socks5_url` is skipped for SOCKS5 (matching `connect_tcp_with_proxy`)
+    api.engine.update_config(|c| {
+        c.proxy.socks5_url = Some("socks5://127.0.0.1:0".into());
+        c.proxy.http_proxy = None;
+        c.proxy.https_proxy = None;
+    });
+    let explained_socks_p0 = api
+        .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
+        .await;
+    assert_eq!(explained_socks_p0["proxy"]["routes"]["nntp"]["mode"], "error");
+    assert!(
+        explained_socks_p0["proxy"]["routes"]["nntp"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid port")
+    );
+
+    api.engine.update_config(|c| {
+        c.proxy.socks5_url = Some("http://127.0.0.1:8080".into());
+        c.proxy.http_proxy = None;
+        c.proxy.https_proxy = None;
+    });
+    let explained_http_in_socks = api
+        .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
+        .await;
+    assert_eq!(
+        explained_http_in_socks["proxy"]["routes"]["nntp"]["mode"],
+        "direct"
+    );
 }

@@ -31,9 +31,7 @@ pub fn is_no_proxy(host: &str, no_proxy: &[String]) -> bool {
 
 /// Returns `true` if `proxy_url` begins with an `http://` or `https://` scheme prefix (case-insensitive).
 pub(crate) fn has_http_scheme_prefix(proxy_url: &str) -> bool {
-    let bytes = proxy_url.trim().as_bytes();
-    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
-        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+    nzbrush_core::config::has_http_scheme_prefix(proxy_url)
 }
 
 /// Returns `true` if `proxy_url` uses a recognized SOCKS scheme (`socks4`, `socks4a`, `socks5`, `socks5h`).
@@ -49,62 +47,7 @@ pub fn is_socks_proxy_url(proxy_url: &str) -> bool {
 }
 
 fn parse_and_validate_socks5_url(proxy_url: &str) -> NntpResult<Url> {
-    let trimmed = proxy_url.trim();
-    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
-        return Err(NntpError::Proxy("Invalid SOCKS5 URL: missing scheme".into()));
-    };
-    let scheme_lower = raw_scheme.to_ascii_lowercase();
-    if !matches!(scheme_lower.as_str(), "socks5" | "socks5h") {
-        return Err(NntpError::Proxy(format!(
-            "Unsupported SOCKS proxy scheme '{scheme_lower}' for NNTP"
-        )));
-    }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
-    }
-    if authority.bytes().filter(|&b| b == b'@').count() > 1 {
-        return Err(NntpError::Proxy(
-            "Invalid SOCKS5 URL: unencoded '@' in credentials".into(),
-        ));
-    }
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port.is_empty() || host_port.starts_with(':') {
-        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
-    }
-    let after_host = if let Some(rest) = host_port.strip_prefix('[') {
-        let Some((_, after_bracket)) = rest.split_once(']') else {
-            return Err(NntpError::Proxy(
-                "Invalid SOCKS5 URL: malformed IPv6 host".into(),
-            ));
-        };
-        after_bracket
-    } else {
-        host_port.find(':').map(|idx| &host_port[idx..]).unwrap_or("")
-    };
-    if let Some(port_str) = after_host.strip_prefix(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(NntpError::Proxy("Invalid SOCKS5 URL: invalid port".into()));
-        }
-        match port_str.parse::<u16>() {
-            Ok(p) if p > 0 => {}
-            _ => return Err(NntpError::Proxy("Invalid SOCKS5 URL: invalid port".into())),
-        }
-    } else if !after_host.is_empty() {
-        return Err(NntpError::Proxy(
-            "Invalid SOCKS5 URL: malformed host or port".into(),
-        ));
-    }
-
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| NntpError::Proxy("Invalid SOCKS5 URL".into()))?;
-    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
-        return Err(NntpError::Proxy("SOCKS5 URL missing host".into()));
-    }
-    Ok(parsed)
+    nzbrush_core::config::validate_socks5_proxy_url(proxy_url).map_err(NntpError::Proxy)
 }
 
 /// Establish a TCP connection to `target_host:target_port`, routing strictly through

@@ -611,15 +611,25 @@ impl NzbEngine {
             .proxy
             .socks5_url
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !nzbrush_core::config::has_http_scheme_prefix(s))
         {
-            serde_json::json!({
-                "target": format!("{nntp_host}:{nntp_port}"),
-                "mode": "socks5",
-                "proxy_url": redact_url_secrets(socks),
-                "bypassed": false,
-                "reason": "Explicit SOCKS5 proxy (remote DNS)"
-            })
+            match nzbrush_core::config::validate_socks5_proxy_url(socks) {
+                Ok(_) => serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "socks5",
+                    "proxy_url": redact_url_secrets(socks),
+                    "bypassed": false,
+                    "reason": "Explicit SOCKS5 proxy (remote DNS)"
+                }),
+                Err(err) => serde_json::json!({
+                    "target": format!("{nntp_host}:{nntp_port}"),
+                    "mode": "error",
+                    "proxy_url": redact_url_secrets(socks),
+                    "bypassed": false,
+                    "reason": err
+                }),
+            }
         } else {
             use nzbrush_core::config::{
                 validate_nntp_http_connect_proxy_url, NntpHttpConnectMode,

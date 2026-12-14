@@ -479,71 +479,7 @@ fn handle_reset_server_stats(
 }
 
 pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), String> {
-    let trimmed = raw.trim();
-    let Some((_, after_scheme)) = trimmed.split_once("://") else {
-        return Err("Invalid SOCKS5 proxy URL: missing scheme".into());
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("Invalid SOCKS5 proxy URL: missing host".into());
-    }
-    if authority.bytes().filter(|&b| b == b'@').count() > 1 {
-        return Err(
-            "Invalid SOCKS5 proxy URL: unencoded '@' in credentials (percent-encode as %40)".into(),
-        );
-    }
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port.is_empty() || host_port.starts_with(':') {
-        return Err("Invalid SOCKS5 proxy URL: missing host".into());
-    }
-    let after_host = if let Some(rest) = host_port.strip_prefix('[') {
-        let Some((_, after_bracket)) = rest.split_once(']') else {
-            return Err("Invalid SOCKS5 proxy URL: malformed IPv6 host".into());
-        };
-        after_bracket
-    } else {
-        host_port
-            .find(':')
-            .map(|idx| &host_port[idx..])
-            .unwrap_or("")
-    };
-    if let Some(port_str) = after_host.strip_prefix(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Invalid SOCKS5 proxy URL: invalid port".into());
-        }
-        match port_str.parse::<u16>() {
-            Ok(p) if p > 0 => {}
-            _ => return Err("Invalid SOCKS5 proxy URL: invalid port".into()),
-        }
-    } else if !after_host.is_empty() {
-        return Err("Invalid SOCKS5 proxy URL: malformed host or port".into());
-    }
-
-    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid SOCKS5 proxy URL".to_string())?;
-    match parsed.scheme().to_ascii_lowercase().as_str() {
-        "socks5" | "socks5h" => {}
-        "socks4" | "socks4a" => {
-            return Err("NNTP requires SOCKS5 or SOCKS5h, SOCKS4 is unsupported".into());
-        }
-        other => {
-            return Err(format!(
-                "Invalid SOCKS5 proxy URL: unsupported scheme '{other}' (expected socks5:// or socks5h://)"
-            ));
-        }
-    }
-    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
-        return Err("Invalid SOCKS5 proxy URL: missing host".into());
-    }
-    if !parsed.path().is_empty() && parsed.path() != "/" {
-        return Err("Invalid SOCKS5 proxy URL: unexpected path component".into());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("Invalid SOCKS5 proxy URL: unexpected query or fragment".into());
-    }
-    Ok(())
+    nzbrush_core::config::validate_socks5_proxy_url(raw).map(|_| ())
 }
 
 fn validate_http_proxy_url(key: &str, raw: &str) -> std::result::Result<(), String> {
