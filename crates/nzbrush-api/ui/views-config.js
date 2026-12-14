@@ -1408,7 +1408,7 @@
             selected: nntpConnectMode,
             options: [
               ["auto", "Auto (default: use configured http:// proxy)"],
-              ["enabled", "Enabled (require http:// proxy for NNTP)"],
+              ["enabled", "Enabled (require HTTP CONNECT when an HTTP/HTTPS proxy is configured)"],
               ["disabled", "Disabled (direct NNTP unless SOCKS5 is set)"],
             ],
           })}
@@ -1470,7 +1470,16 @@
 
     APP.bindActionButtons(host, [
       { selector: "#btn-px-clear-socks", mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: "SOCKS5 proxy cleared." },
-      { selector: "#btn-px-clear-http", mode: "set_proxy", params: { clear_http_proxy: "1", clear_https_proxy: "1" }, refreshOnError: false, okMsg: "HTTP/HTTPS proxies cleared." },
+      {
+        selector: "#btn-px-clear-http",
+        mode: "set_proxy",
+        params: { clear_http_proxy: "1", clear_https_proxy: "1" },
+        refreshOnError: false,
+        okMsg: (r) =>
+          r.data && r.data.proxy && r.data.proxy.socks5_url
+            ? "HTTP/HTTPS proxies cleared (NNTP continues using SOCKS5)."
+            : "HTTP/HTTPS proxies cleared (NNTP now connects direct).",
+      },
       {
         selector: "#btn-px-live-probe",
         onClick: async () => {

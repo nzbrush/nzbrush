@@ -546,8 +546,41 @@ pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), St
     Ok(())
 }
 
+fn validate_http_proxy_url(key: &str, raw: &str) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if !trimmed.contains("://") {
+        return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid proxy URL for '{key}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Invalid proxy URL for '{key}': unsupported scheme '{}' (expected http:// or https://)",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("Invalid proxy URL for '{key}': missing host"));
+    }
+    if parsed.port() == Some(0) {
+        return Err(format!("Invalid proxy URL for '{key}': port cannot be 0"));
+    }
+    Ok(())
+}
+
 fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
     let mut next_proxy = engine.config_snapshot().proxy;
+    let normalize_empty = |slot: &mut Option<String>| {
+        if slot.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            *slot = None;
+        }
+    };
+    normalize_empty(&mut next_proxy.socks5_url);
+    normalize_empty(&mut next_proxy.http_proxy);
+    normalize_empty(&mut next_proxy.https_proxy);
     let update_url_field = |slot: &mut Option<String>,
                             key: &str,
                             clear_key: &str|
@@ -621,8 +654,8 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         }
     }
 
-    // Match NNTP routing precedence. HTTPS proxies are still valid for HTTP
-    // downloads when NNTP uses SOCKS5, Auto (which skips unsupported schemes), or Disabled.
+    // Validate every configured proxy URL independently so typos (e.g. `htp://`) or hostless
+    // URLs never save cleanly or trigger unintended Auto direct fallback.
     if let Some(ref raw_socks) = next_proxy.socks5_url {
         if let Err(err) = validate_socks5_proxy_url(raw_socks) {
             return (
@@ -630,14 +663,30 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
                 json!({ "status": false, "error": err }),
             );
         }
-    } else if let Some(selected) = next_proxy.nntp_http_connect_proxy() {
-        if !url::Url::parse(selected)
-            .is_ok_and(|u| u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some())
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
-            );
+    }
+    for (key, slot) in [
+        ("http_proxy", next_proxy.http_proxy.as_deref()),
+        ("https_proxy", next_proxy.https_proxy.as_deref()),
+    ] {
+        if let Some(raw_url) = slot {
+            if let Err(err) = validate_http_proxy_url(key, raw_url) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": err }),
+                );
+            }
+        }
+    }
+    if next_proxy.socks5_url.is_none() {
+        if let Some(selected) = next_proxy.nntp_http_connect_proxy() {
+            if !url::Url::parse(selected).is_ok_and(|u| {
+                u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
+            }) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
+                );
+            }
         }
     }
 

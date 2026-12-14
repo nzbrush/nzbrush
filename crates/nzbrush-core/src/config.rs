@@ -1080,14 +1080,16 @@ impl<'de> Deserialize<'de> for ProxyConfig {
         D: serde::Deserializer<'de>,
     {
         let raw = ProxyConfigWire::deserialize(deserializer)?;
-        let has_http_or_https = raw
-            .http_proxy
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || raw
-                .https_proxy
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+        let normalize_opt = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+        };
+        let socks5_url = normalize_opt(raw.socks5_url);
+        let http_proxy = normalize_opt(raw.http_proxy);
+        let https_proxy = normalize_opt(raw.https_proxy);
+        let has_http_or_https = http_proxy.is_some() || https_proxy.is_some();
         let mode = match raw.nntp_over_http_connect {
             None => NntpHttpConnectMode::Auto,
             Some(RawNntpHttpConnectValue::Str(s)) => {
@@ -1111,17 +1113,72 @@ impl<'de> Deserialize<'de> for ProxyConfig {
             }
         };
         Ok(Self {
-            socks5_url: raw.socks5_url,
-            http_proxy: raw.http_proxy,
-            https_proxy: raw.https_proxy,
+            socks5_url,
+            http_proxy,
+            https_proxy,
             no_proxy: raw.no_proxy,
             nntp_over_http_connect: mode,
         })
     }
 }
 
+fn is_valid_https_proxy_url(raw: &str) -> bool {
+    if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return false;
+    }
+    let Some(after_scheme) = raw
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &raw[8..])
+    else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return false;
+    }
+    let port_part = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ip_str, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        after_bracket
+    } else if let Some((host, _)) = host_port.split_once(':') {
+        if host.is_empty() || host.bytes().any(|b| matches!(b, b'[' | b']' | b'\\')) {
+            return false;
+        }
+        &host_port[host.len()..]
+    } else {
+        if host_port.bytes().any(|b| matches!(b, b'[' | b']' | b'\\')) {
+            return false;
+        }
+        ""
+    };
+    if let Some(port_str) = port_part.strip_prefix(':') {
+        !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        port_part.is_empty()
+    }
+}
+
 impl ProxyConfig {
     /// Resolve NNTP HTTP CONNECT routing when no SOCKS5 proxy or `no_proxy` bypass applies.
+    ///
+    /// In `Auto` mode, only a structurally valid `https://` forward proxy (host present, port != 0)
+    /// falls back to `UnsupportedAutoDirect`; typos or malformed proxy URLs (such as `htp://...`
+    /// or hostless `https://`) still return `UseProxy` so validation and connection paths fail
+    /// loudly instead of silently bypassing to direct TCP.
     pub fn resolve_nntp_http_connect(&self) -> NntpHttpConnectResolution<'_> {
         if self.nntp_over_http_connect == NntpHttpConnectMode::Disabled {
             return NntpHttpConnectResolution::Direct;
@@ -1140,14 +1197,20 @@ impl ProxyConfig {
             u.get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         };
-        if let Some(u) = https.filter(|u| is_http(u)).or_else(|| http.filter(|u| is_http(u))) {
+        if let Some(u) = https
+            .filter(|u| is_http(u))
+            .or_else(|| http.filter(|u| is_http(u)))
+        {
             return NntpHttpConnectResolution::UseProxy(u);
         }
         match https.or(http) {
             Some(u) if self.nntp_over_http_connect == NntpHttpConnectMode::Enabled => {
                 NntpHttpConnectResolution::UseProxy(u)
             }
-            Some(u) => NntpHttpConnectResolution::UnsupportedAutoDirect(u),
+            Some(u) if is_valid_https_proxy_url(u) => {
+                NntpHttpConnectResolution::UnsupportedAutoDirect(u)
+            }
+            Some(u) => NntpHttpConnectResolution::UseProxy(u),
             None => NntpHttpConnectResolution::Direct,
         }
     }
@@ -1814,5 +1877,35 @@ mod tests {
             forced_https.nntp_http_connect_proxy(),
             Some("https://127.0.0.1:8443")
         );
+
+        // 8. Typos and hostless URLs in Auto mode MUST NOT fall back to direct (`UseProxy` fails loudly).
+        for bad in ["htp://127.0.0.1:8080", "https://", "http://"] {
+            let typo = ProxyConfig {
+                http_proxy: Some(bad.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                typo.resolve_nntp_http_connect(),
+                NntpHttpConnectResolution::UseProxy(bad),
+                "malformed/typo URL {bad:?} must not fall back to UnsupportedAutoDirect"
+            );
+        }
+
+        // 9. Blank/whitespace proxy strings in handwritten TOML normalize to `None`.
+        let blank_socks: Config = toml::from_str(
+            r#"
+            [proxy]
+            socks5_url = "   "
+            http_proxy = "http://127.0.0.1:2081"
+            https_proxy = ""
+            "#,
+        )
+        .unwrap();
+        assert_eq!(blank_socks.proxy.socks5_url, None);
+        assert_eq!(
+            blank_socks.proxy.http_proxy.as_deref(),
+            Some("http://127.0.0.1:2081")
+        );
+        assert_eq!(blank_socks.proxy.https_proxy, None);
     }
 }

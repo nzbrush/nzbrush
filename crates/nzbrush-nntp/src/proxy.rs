@@ -207,6 +207,33 @@ async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpRes
     )))
 }
 
+async fn connect_proxy_endpoint(
+    parsed: &Url,
+    proxy_port: u16,
+    kind: &str,
+) -> NntpResult<TcpStream> {
+    let display_host = parsed.host_str().unwrap_or("");
+    let stream = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), proxy_port)).await
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            TcpStream::connect(SocketAddr::new(IpAddr::V6(ip), proxy_port)).await
+        }
+        Some(url::Host::Domain(domain)) => TcpStream::connect((domain, proxy_port)).await,
+        None => {
+            return Err(NntpError::Proxy(format!("{kind} URL missing host")));
+        }
+    }
+    .map_err(|e| {
+        NntpError::ConnectFailed(format!(
+            "Cannot connect to {kind} proxy {display_host}:{proxy_port}: {e}"
+        ))
+    })?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// RFC 1928 + RFC 1929 SOCKS5 client with remote DNS resolution (ATYP=0x03 for hostnames).
 async fn connect_via_socks5(
     proxy_url: &str,
@@ -214,20 +241,9 @@ async fn connect_via_socks5(
     target_port: u16,
 ) -> NntpResult<TcpStream> {
     let parsed = parse_and_validate_socks5_url(proxy_url)?;
-    let proxy_host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| NntpError::Proxy("SOCKS5 URL missing host".into()))?;
     let proxy_port = parsed.port().unwrap_or(1080);
 
-    let mut stream = TcpStream::connect((proxy_host, proxy_port))
-        .await
-        .map_err(|e| {
-            NntpError::ConnectFailed(format!(
-                "Cannot connect to SOCKS5 proxy {proxy_host}:{proxy_port}: {e}"
-            ))
-        })?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "SOCKS5").await?;
 
     let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
     if has_auth {
@@ -386,7 +402,7 @@ async fn connect_via_socks5(
 }
 
 fn parse_http_connect_proxy_endpoint(proxy_url: &str) -> NntpResult<(Url, String, u16)> {
-    let parsed = Url::parse(proxy_url)
+    let parsed = Url::parse(proxy_url.trim())
         .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL: {e}")))?;
     // This tunnel writes CONNECT and possibly proxy credentials directly to a
     // TCP socket. Never downgrade an HTTPS proxy URL to a plaintext handshake.
@@ -402,6 +418,9 @@ fn parse_http_connect_proxy_endpoint(proxy_url: &str) -> NntpResult<(Url, String
         .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?
         .to_string();
     let proxy_port = parsed.port_or_known_default().unwrap_or(80);
+    if proxy_port == 0 {
+        return Err(NntpError::Proxy("Invalid HTTP proxy URL: port 0".into()));
+    }
     Ok((parsed, proxy_host, proxy_port))
 }
 
@@ -411,18 +430,14 @@ async fn connect_via_http_connect(
     target_host: &str,
     target_port: u16,
 ) -> NntpResult<TcpStream> {
-    let (parsed, proxy_host, proxy_port) = parse_http_connect_proxy_endpoint(proxy_url)?;
+    let (parsed, _proxy_host, proxy_port) = parse_http_connect_proxy_endpoint(proxy_url)?;
+    let mut stream = connect_proxy_endpoint(&parsed, proxy_port, "HTTP").await?;
 
-    let mut stream = TcpStream::connect((proxy_host.as_str(), proxy_port))
-        .await
-        .map_err(|e| {
-            NntpError::ConnectFailed(format!(
-                "Cannot connect to HTTP proxy {proxy_host}:{proxy_port}: {e}"
-            ))
-        })?;
-    let _ = stream.set_nodelay(true);
-
-    let authority = format!("{target_host}:{target_port}");
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if !parsed.username().is_empty() || parsed.password().is_some() {
         let user = percent_decode(parsed.username());
@@ -847,5 +862,81 @@ mod tests {
         .expect("Auto mode must keep NNTP direct when only an https:// proxy is configured");
         drop(stream);
         assert!(accept_task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_http_connect_and_socks5_proxies_connect_without_bracket_lookup_error() {
+        let Ok(http_listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_task = tokio::spawn(async move {
+            let (mut sock, _) = http_listener.accept().await.unwrap();
+            let mut req = vec![0u8; 512];
+            let n = sock.read(&mut req).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            req_str
+        });
+
+        let http_cfg = ProxyConfig {
+            http_proxy: Some(format!("http://[::1]:{http_port}")),
+            ..Default::default()
+        };
+        let http_stream = connect_tcp_with_proxy(
+            "news.example.com",
+            563,
+            IpVersion::Auto,
+            &http_cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("IPv6 literal HTTP CONNECT proxy must connect directly via SocketAddr");
+        drop(http_stream);
+        let connect_req = http_task.await.unwrap();
+        assert!(connect_req.starts_with("CONNECT news.example.com:563 HTTP/1.1\r\n"));
+
+        let Ok(socks_listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks_task = tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0..4], [0x05, 0x01, 0x00, 0x03]);
+            let domain_len = hdr[4] as usize;
+            let mut rest = vec![0u8; domain_len + 2];
+            sock.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest[..domain_len], b"news.example.com");
+            assert_eq!(u16::from_be_bytes([rest[domain_len], rest[domain_len + 1]]), 563);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+        });
+
+        let socks_cfg = ProxyConfig {
+            socks5_url: Some(format!("socks5://[::1]:{socks_port}")),
+            ..Default::default()
+        };
+        let socks_stream = connect_tcp_with_proxy(
+            "news.example.com",
+            563,
+            IpVersion::Auto,
+            &socks_cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("IPv6 literal SOCKS5 proxy must connect directly via SocketAddr");
+        drop(socks_stream);
+        socks_task.await.unwrap();
     }
 }

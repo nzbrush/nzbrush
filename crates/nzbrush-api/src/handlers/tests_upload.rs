@@ -1438,4 +1438,46 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
         api.engine.config_snapshot().proxy.socks5_url.as_deref(),
         Some("socks5://127.0.0.1:7777")
     );
+
+    // 6. Typos (e.g. `htp://`) and hostless URLs (`https://`) are rejected with 400 in Auto,
+    //    Disabled, and SOCKS5-priority configs without clobbering existing valid proxy URLs.
+    api.post_form_json(
+        "mode=set_proxy",
+        &[
+            ("clear_socks5", "1"),
+            ("clear_https_proxy", "1"),
+            ("http_proxy", "http://127.0.0.1:8080"),
+            ("nntp_over_http_connect", "auto"),
+        ],
+    )
+    .await;
+    for (field, bad_val) in [
+        ("http_proxy", "htp://127.0.0.1:8080"),
+        ("https_proxy", "https://"),
+        ("http_proxy", "http://127.0.0.1:0"),
+        ("http_proxy", "socks4://127.0.0.1:1080"),
+    ] {
+        let res = api.post_form_resp("mode=set_proxy", &[(field, bad_val)]).await;
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "set_proxy must reject malformed {field}={bad_val:?}"
+        );
+        assert_eq!(
+            api.engine.config_snapshot().proxy.http_proxy.as_deref(),
+            Some("http://127.0.0.1:8080"),
+            "rejected proxy edit must preserve previous valid http_proxy"
+        );
+    }
+
+    // 7. Blank `socks5_url` already in memory does not block clearing HTTP/HTTPS proxies.
+    api.engine.update_config(|c| {
+        c.proxy.socks5_url = Some("   ".into());
+    });
+    let cleared = api
+        .post_form_json("mode=set_proxy", &[("clear_http_proxy", "1")])
+        .await;
+    assert_eq!(cleared["status"], true);
+    assert!(api.engine.config_snapshot().proxy.socks5_url.is_none());
+    assert!(api.engine.config_snapshot().proxy.http_proxy.is_none());
 }
