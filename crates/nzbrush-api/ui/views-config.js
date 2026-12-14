@@ -1477,8 +1477,8 @@
         refreshOnError: false,
         okMsg: (r) =>
           r.data && r.data.proxy && r.data.proxy.socks5_url
-            ? "HTTP/HTTPS proxies cleared (NNTP continues using SOCKS5)."
-            : "HTTP/HTTPS proxies cleared (NNTP now connects direct).",
+            ? "HTTP/HTTPS proxies cleared. NNTP uses SOCKS5 unless bypassed by no_proxy."
+            : "HTTP/HTTPS proxies cleared. NNTP now connects direct.",
       },
       {
         selector: "#btn-px-live-probe",

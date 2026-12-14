@@ -621,37 +621,38 @@ impl NzbEngine {
                 "reason": "Explicit SOCKS5 proxy (remote DNS)"
             })
         } else {
-            use nzbrush_core::config::{NntpHttpConnectMode, NntpHttpConnectResolution};
+            use nzbrush_core::config::{
+                validate_nntp_http_connect_proxy_url, NntpHttpConnectMode,
+                NntpHttpConnectResolution,
+            };
             match cfg.proxy.resolve_nntp_http_connect() {
                 NntpHttpConnectResolution::UseProxy(pu) => {
-                    let valid_http = url::Url::parse(pu).is_ok_and(|u| {
-                        u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
-                    });
-                    if valid_http {
-                        let reason = match cfg.proxy.nntp_over_http_connect {
-                            NntpHttpConnectMode::Auto => {
-                                "Auto mode: routing NNTP over configured http:// proxy via HTTP CONNECT"
-                            }
-                            NntpHttpConnectMode::Enabled => {
-                                "nntp_over_http_connect enabled via http:// proxy"
-                            }
-                            NntpHttpConnectMode::Disabled => unreachable!(),
-                        };
-                        serde_json::json!({
-                            "target": format!("{nntp_host}:{nntp_port}"),
-                            "mode": "http_connect",
-                            "proxy_url": redact_url_secrets(pu),
-                            "bypassed": false,
-                            "reason": reason
-                        })
-                    } else {
-                        serde_json::json!({
+                    match validate_nntp_http_connect_proxy_url(pu) {
+                        Ok(_) => {
+                            let reason = match cfg.proxy.nntp_over_http_connect {
+                                NntpHttpConnectMode::Auto => {
+                                    "Auto mode: routing NNTP over configured http:// proxy via HTTP CONNECT"
+                                }
+                                NntpHttpConnectMode::Enabled => {
+                                    "nntp_over_http_connect enabled via http:// proxy"
+                                }
+                                NntpHttpConnectMode::Disabled => unreachable!(),
+                            };
+                            serde_json::json!({
+                                "target": format!("{nntp_host}:{nntp_port}"),
+                                "mode": "http_connect",
+                                "proxy_url": redact_url_secrets(pu),
+                                "bypassed": false,
+                                "reason": reason
+                            })
+                        }
+                        Err(err) => serde_json::json!({
                             "target": format!("{nntp_host}:{nntp_port}"),
                             "mode": "error",
                             "proxy_url": redact_url_secrets(pu),
                             "bypassed": false,
-                            "reason": "NNTP HTTP CONNECT requires an http:// proxy URL (configured scheme or host is unsupported)"
-                        })
+                            "reason": format!("Invalid NNTP HTTP CONNECT proxy URL: {err}")
+                        }),
                     }
                 }
                 NntpHttpConnectResolution::UnsupportedAutoDirect(pu) => serde_json::json!({

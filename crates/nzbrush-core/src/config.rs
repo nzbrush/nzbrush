@@ -1122,63 +1122,65 @@ impl<'de> Deserialize<'de> for ProxyConfig {
     }
 }
 
-fn is_valid_https_proxy_url(raw: &str) -> bool {
-    if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
-        return false;
+/// Validate a configured `http_proxy` or `https_proxy` URL using `url::Url`.
+///
+/// Requires an explicit `http://` or `https://` scheme, a non-empty valid host
+/// (including strict IPv4/IPv6 syntax), and a non-zero port when specified.
+pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("://") {
+        return Err("missing scheme".into());
     }
-    let Some(after_scheme) = raw
-        .get(..8)
-        .filter(|p| p.eq_ignore_ascii_case("https://"))
-        .map(|_| &raw[8..])
-    else {
-        return false;
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return false;
+    let parsed = url::Url::parse(trimmed).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported proxy scheme '{}' (expected http:// or https://)",
+            parsed.scheme()
+        ));
     }
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port.is_empty() || host_port.starts_with(':') {
-        return false;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("missing host".into());
     }
-    let port_part = if let Some(rest) = host_port.strip_prefix('[') {
-        let Some((ip_str, after_bracket)) = rest.split_once(']') else {
-            return false;
-        };
-        if ip_str.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        after_bracket
-    } else if let Some((host, _)) = host_port.split_once(':') {
-        if host.is_empty() || host.bytes().any(|b| matches!(b, b'[' | b']' | b'\\')) {
-            return false;
-        }
-        &host_port[host.len()..]
-    } else {
-        if host_port.bytes().any(|b| matches!(b, b'[' | b']' | b'\\')) {
-            return false;
-        }
-        ""
-    };
-    if let Some(port_str) = port_part.strip_prefix(':') {
-        !port_str.is_empty()
-            && port_str.bytes().all(|b| b.is_ascii_digit())
-            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
-    } else {
-        port_part.is_empty()
+    if parsed.port() == Some(0) {
+        return Err("port cannot be 0".into());
     }
+    Ok(parsed)
+}
+
+/// Validate an NNTP HTTP CONNECT proxy URL and resolve its `(Url, host, port)`.
+///
+/// Built directly on [`validate_http_proxy_url`] and additionally enforces plaintext `http://`
+/// (never silently downgrading an `https://` proxy endpoint onto a raw TCP CONNECT handshake).
+pub fn validate_nntp_http_connect_proxy_url(
+    raw: &str,
+) -> std::result::Result<(url::Url, String, u16), String> {
+    let parsed = validate_http_proxy_url(raw)?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "Unsupported proxy scheme '{}' for NNTP HTTP CONNECT (only http:// proxy endpoints are supported)",
+            parsed.scheme()
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "missing host".to_string())?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if port == 0 {
+        return Err("port cannot be 0".into());
+    }
+    Ok((parsed, host, port))
 }
 
 impl ProxyConfig {
     /// Resolve NNTP HTTP CONNECT routing when no SOCKS5 proxy or `no_proxy` bypass applies.
     ///
-    /// In `Auto` mode, only a structurally valid `https://` forward proxy (host present, port != 0)
-    /// falls back to `UnsupportedAutoDirect`; typos or malformed proxy URLs (such as `htp://...`
-    /// or hostless `https://`) still return `UseProxy` so validation and connection paths fail
-    /// loudly instead of silently bypassing to direct TCP.
+    /// Validates every configured `https_proxy` / `http_proxy` entry via
+    /// [`validate_http_proxy_url`] before ever allowing an `Auto` direct fallback. Any
+    /// malformed or typo URL (such as `htp://...`, invalid IPv4 `https://192.168.1.256:8080`,
+    /// hostless `https://`, or port `0`) returns `UseProxy` so API validation, diagnostics,
+    /// and connection paths all fail loudly instead of silently bypassing to direct TCP.
     pub fn resolve_nntp_http_connect(&self) -> NntpHttpConnectResolution<'_> {
         if self.nntp_over_http_connect == NntpHttpConnectMode::Disabled {
             return NntpHttpConnectResolution::Direct;
@@ -1193,24 +1195,35 @@ impl ProxyConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let is_http = |u: &str| {
-            u.get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+
+        let parsed_https = match https {
+            Some(u) => match validate_http_proxy_url(u) {
+                Ok(parsed) => Some((u, parsed)),
+                Err(_) => return NntpHttpConnectResolution::UseProxy(u),
+            },
+            None => None,
         };
-        if let Some(u) = https
-            .filter(|u| is_http(u))
-            .or_else(|| http.filter(|u| is_http(u)))
+        let parsed_http = match http {
+            Some(u) => match validate_http_proxy_url(u) {
+                Ok(parsed) => Some((u, parsed)),
+                Err(_) => return NntpHttpConnectResolution::UseProxy(u),
+            },
+            None => None,
+        };
+
+        if let Some((u, _)) = parsed_https
+            .as_ref()
+            .filter(|(_, p)| p.scheme() == "http")
+            .or_else(|| parsed_http.as_ref().filter(|(_, p)| p.scheme() == "http"))
         {
             return NntpHttpConnectResolution::UseProxy(u);
         }
-        match https.or(http) {
-            Some(u) if self.nntp_over_http_connect == NntpHttpConnectMode::Enabled => {
+
+        match parsed_https.or(parsed_http) {
+            Some((u, _)) if self.nntp_over_http_connect == NntpHttpConnectMode::Enabled => {
                 NntpHttpConnectResolution::UseProxy(u)
             }
-            Some(u) if is_valid_https_proxy_url(u) => {
-                NntpHttpConnectResolution::UnsupportedAutoDirect(u)
-            }
-            Some(u) => NntpHttpConnectResolution::UseProxy(u),
+            Some((u, _)) => NntpHttpConnectResolution::UnsupportedAutoDirect(u),
             None => NntpHttpConnectResolution::Direct,
         }
     }
@@ -1878,8 +1891,15 @@ mod tests {
             Some("https://127.0.0.1:8443")
         );
 
-        // 8. Typos and hostless URLs in Auto mode MUST NOT fall back to direct (`UseProxy` fails loudly).
-        for bad in ["htp://127.0.0.1:8080", "https://", "http://"] {
+        // 8. Typos, invalid IPv4, port 0, hostless URLs, and mixed valid+malformed configs in
+        //    Auto mode MUST NOT fall back to direct (`UseProxy` fails loudly everywhere).
+        for bad in [
+            "htp://127.0.0.1:8080",
+            "https://",
+            "http://",
+            "https://192.168.1.256:8080",
+            "http://127.0.0.1:0",
+        ] {
             let typo = ProxyConfig {
                 http_proxy: Some(bad.into()),
                 ..Default::default()
@@ -1889,7 +1909,25 @@ mod tests {
                 NntpHttpConnectResolution::UseProxy(bad),
                 "malformed/typo URL {bad:?} must not fall back to UnsupportedAutoDirect"
             );
+            assert!(validate_nntp_http_connect_proxy_url(bad).is_err());
         }
+        let mixed_legacy_typo = ProxyConfig {
+            http_proxy: Some("htp://127.0.0.1:8080".into()),
+            https_proxy: Some("https://127.0.0.1:8443".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            mixed_legacy_typo.resolve_nntp_http_connect(),
+            NntpHttpConnectResolution::UseProxy("htp://127.0.0.1:8080")
+        );
+        let invalid_ipv4_https = ProxyConfig {
+            https_proxy: Some("https://192.168.1.256:8080".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            invalid_ipv4_https.resolve_nntp_http_connect(),
+            NntpHttpConnectResolution::UseProxy("https://192.168.1.256:8080")
+        );
 
         // 9. Blank/whitespace proxy strings in handwritten TOML normalize to `None`.
         let blank_socks: Config = toml::from_str(

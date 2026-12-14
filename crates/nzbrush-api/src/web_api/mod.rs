@@ -547,28 +547,12 @@ pub(crate) fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<(), St
 }
 
 fn validate_http_proxy_url(key: &str, raw: &str) -> std::result::Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(());
     }
-    if !trimmed.contains("://") {
-        return Err(format!("Invalid proxy URL for '{key}': missing scheme"));
-    }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid proxy URL for '{key}': {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "Invalid proxy URL for '{key}': unsupported scheme '{}' (expected http:// or https://)",
-            parsed.scheme()
-        ));
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("Invalid proxy URL for '{key}': missing host"));
-    }
-    if parsed.port() == Some(0) {
-        return Err(format!("Invalid proxy URL for '{key}': port cannot be 0"));
-    }
-    Ok(())
+    nzbrush_core::config::validate_http_proxy_url(raw)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid proxy URL for '{key}': {e}"))
 }
 
 fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (StatusCode, Value) {
@@ -679,12 +663,13 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
     }
     if next_proxy.socks5_url.is_none() {
         if let Some(selected) = next_proxy.nntp_http_connect_proxy() {
-            if !url::Url::parse(selected).is_ok_and(|u| {
-                u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
-            }) {
+            if let Err(err) = nzbrush_core::config::validate_nntp_http_connect_proxy_url(selected) {
                 return (
                     StatusCode::BAD_REQUEST,
-                    json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
+                    json!({
+                        "status": false,
+                        "error": format!("NNTP HTTP CONNECT requires a valid http:// proxy URL: {err}")
+                    }),
                 );
             }
         }

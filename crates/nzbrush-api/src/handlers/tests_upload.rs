@@ -1480,4 +1480,38 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
     assert_eq!(cleared["status"], true);
     assert!(api.engine.config_snapshot().proxy.socks5_url.is_none());
     assert!(api.engine.config_snapshot().proxy.http_proxy.is_none());
+
+    // 8. Legacy/upgraded malformed configs (port 0, mixed typo + valid https, invalid IPv4)
+    //    surface `mode == "error"` in `proxy_explain` matching actual connection validation.
+    for (http_p, https_p, expected_substr) in [
+        (Some("http://127.0.0.1:0"), None, "port cannot be 0"),
+        (
+            Some("htp://127.0.0.1:8080"),
+            Some("https://127.0.0.1:8443"),
+            "Unsupported proxy scheme",
+        ),
+        (None, Some("https://192.168.1.256:8080"), "invalid IPv4"),
+    ] {
+        api.engine.update_config(|c| {
+            c.proxy.socks5_url = None;
+            c.proxy.http_proxy = http_p.map(String::from);
+            c.proxy.https_proxy = https_p.map(String::from);
+            c.proxy.nntp_over_http_connect = nzbrush_core::config::NntpHttpConnectMode::Auto;
+        });
+        let explained = api
+            .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
+            .await;
+        assert_eq!(
+            explained["proxy"]["routes"]["nntp"]["mode"], "error",
+            "legacy malformed config ({http_p:?}, {https_p:?}) must report error, not direct/http_connect"
+        );
+        assert!(
+            explained["proxy"]["routes"]["nntp"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains(expected_substr),
+            "expected reason containing {expected_substr:?}, got {:?}",
+            explained["proxy"]["routes"]["nntp"]["reason"]
+        );
+    }
 }

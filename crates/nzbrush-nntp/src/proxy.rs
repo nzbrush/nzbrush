@@ -402,26 +402,8 @@ async fn connect_via_socks5(
 }
 
 fn parse_http_connect_proxy_endpoint(proxy_url: &str) -> NntpResult<(Url, String, u16)> {
-    let parsed = Url::parse(proxy_url.trim())
-        .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL: {e}")))?;
-    // This tunnel writes CONNECT and possibly proxy credentials directly to a
-    // TCP socket. Never downgrade an HTTPS proxy URL to a plaintext handshake.
-    if parsed.scheme() != "http" {
-        return Err(NntpError::Proxy(format!(
-            "Unsupported proxy scheme '{}' for NNTP HTTP CONNECT",
-            parsed.scheme()
-        )));
-    }
-    let proxy_host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?
-        .to_string();
-    let proxy_port = parsed.port_or_known_default().unwrap_or(80);
-    if proxy_port == 0 {
-        return Err(NntpError::Proxy("Invalid HTTP proxy URL: port 0".into()));
-    }
-    Ok((parsed, proxy_host, proxy_port))
+    nzbrush_core::config::validate_nntp_http_connect_proxy_url(proxy_url)
+        .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL: {e}")))
 }
 
 /// HTTP CONNECT forward proxy tunnel.
