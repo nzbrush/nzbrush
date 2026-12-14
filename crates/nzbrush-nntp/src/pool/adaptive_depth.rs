@@ -10,6 +10,12 @@ pub const HARD_MAX_PIPELINE_DEPTH: usize = 64;
 const NON_TRIVIAL_RTT_US: u64 = 5_000;
 /// High-RTT threshold (20 ms) allowing `+2` ramp steps per evaluation window.
 const HIGH_RTT_FAST_STEP_US: u64 = 20_000;
+/// Turnaround cap (2 s) above which each socket already holds >= 2 s of pipelined work on the
+/// wire; scaling deeper on a slow or throttled link only adds bufferbloat and pause drain lag.
+const MAX_RAMP_TURNAROUND_US: u64 = 2_000_000;
+/// Congested turnaround threshold (4 s): if per-article command turnaround stays this high while
+/// scaled above `base_depth`, gently shed excess pipeline depth back toward `base_depth`.
+const CONGESTED_TURNAROUND_US: u64 = 4_000_000;
 /// Default wall-clock cooldown after a transient error or timeout before probing upward again.
 const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
 /// Number of consecutive healthy articles that also clears post-error cooldown on ultra-fast links.
@@ -259,6 +265,10 @@ impl AdaptivePipelineController {
         }
 
         let rtt_ewma = self.rtt_ewma_us();
+        let base = self.base_depth();
+        let sojourn_high =
+            rtt_ewma >= MAX_RAMP_TURNAROUND_US || window_avg_rtt_us >= MAX_RAMP_TURNAROUND_US;
+        let congested = window_avg_rtt_us >= CONGESTED_TURNAROUND_US;
         let rtt_non_trivial =
             rtt_ewma >= NON_TRIVIAL_RTT_US || window_avg_rtt_us >= NON_TRIVIAL_RTT_US;
         let sub_ms_fast = per_article_wall_us < 1_000;
@@ -269,7 +279,11 @@ impl AdaptivePipelineController {
             || per_article_wall_us.saturating_mul(100)
                 <= win.prev_per_article_wall_us.saturating_mul(150);
 
-        if cur < max
+        if congested && cur > base {
+            let next = (cur / 2).max(base);
+            self.current_depth.store(next, Ordering::Relaxed);
+        } else if !sojourn_high
+            && cur < max
             && (rtt_non_trivial || sub_ms_fast || (throughput_sustained && service_time_bounded))
         {
             let step = if rtt_ewma >= HIGH_RTT_FAST_STEP_US

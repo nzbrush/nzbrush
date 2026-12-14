@@ -1097,6 +1097,12 @@ impl ProviderPool {
         self.speed_meter.lock().bytes_per_sec()
     }
 
+    /// Clear recent rolling speed samples (e.g., once a paused download has finished draining
+    /// and no active transfers remain).
+    pub fn clear_speed_meter(&self) {
+        self.speed_meter.lock().clear();
+    }
+
     /// Record bytes for a named server at an explicit timestamp (evaluated in local time).
     pub fn record_server_bytes_at(&self, name: &str, bytes: u64, ts: Timestamp) {
         for p in self.providers.lock().iter() {

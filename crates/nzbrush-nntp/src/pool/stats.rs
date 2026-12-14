@@ -249,6 +249,10 @@ impl SpeedMeter {
         self.prune(now);
     }
 
+    pub(super) fn clear(&mut self) {
+        self.samples.clear();
+    }
+
     fn prune(&mut self, now: Instant) {
         let cutoff = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
         while let Some(&(ts, _)) = self.samples.front() {

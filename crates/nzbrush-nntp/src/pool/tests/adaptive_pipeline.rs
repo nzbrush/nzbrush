@@ -642,3 +642,41 @@ async fn explicit_max_pipeline_depth_below_base_caps_wire_burst_and_live_update_
         );
     }
 }
+
+#[test]
+fn adaptive_pipeline_caps_ramp_on_slow_turnaround_and_sheds_depth_under_congestion() {
+    // Slow/throttled link (>= 2 s turnaround per article) must stay at base depth instead of
+    // mistaking long transfer times for high RTT and piling up 12 in-flight articles per socket.
+    let slow = AdaptivePipelineController::new(2, true, 0);
+    for _ in 0..40 {
+        slow.record_batch_success(1, 750 * 1024, Duration::from_secs(3), true);
+    }
+    assert_eq!(
+        slow.target_depth(),
+        2,
+        "slow 3 s/article turnaround must not ramp pipeline depth above base=2"
+    );
+
+    // A fast link that previously scaled to depth 12 must shed excess depth back down to base
+    // when congestion/throttling pushes per-article turnaround to >= 4 s.
+    let degraded = AdaptivePipelineController::new(2, true, 0);
+    for _ in 0..120 {
+        degraded.record_batch_success(1, 512 * 1024, Duration::from_millis(10), true);
+    }
+    assert_eq!(degraded.target_depth(), 12);
+
+    let mut steps = vec![degraded.target_depth()];
+    for _ in 0..64 {
+        degraded.record_batch_success(1, 750 * 1024, Duration::from_secs(5), true);
+        let d = degraded.target_depth();
+        if *steps.last().unwrap() != d {
+            steps.push(d);
+        }
+    }
+    assert_eq!(
+        degraded.target_depth(),
+        2,
+        "congested 5 s/article turnaround must shed depth back down to base=2, steps={steps:?}"
+    );
+    assert_eq!(steps, vec![12, 6, 3, 2]);
+}
