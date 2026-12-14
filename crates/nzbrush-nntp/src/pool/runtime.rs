@@ -473,6 +473,10 @@ impl ProviderRuntime {
         self.health.reset_quota();
     }
 
+    pub(super) fn clear_speed_window(&self) {
+        self.stats.clear_speed_window();
+    }
+
     pub(super) fn on_connect_success(&self) {
         self.slots.record_conn_opened();
     }

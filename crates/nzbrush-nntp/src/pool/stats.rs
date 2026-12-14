@@ -199,6 +199,10 @@ impl ProviderStats {
         sum / 5
     }
 
+    pub(super) fn clear_speed_window(&self) {
+        self.speed_window.lock().clear();
+    }
+
     /// Reset statistics according to `scope`. Returns `true` on full (`"all"`) reset.
     pub(super) fn reset(&self, scope: &str) -> bool {
         let now = Timestamp::now();

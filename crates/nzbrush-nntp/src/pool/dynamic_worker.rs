@@ -365,17 +365,30 @@ impl ProviderPool {
                 if send_group && local_in_flight.is_empty() {
                     if let Some(target_g) = to_send[0].group.clone() {
                         if active_group.as_deref() != Some(target_g.as_str()) {
-                            let group_err = if let Some(ref mut c) = conn {
-                                match c.ensure_group(&target_g).await {
-                                    Ok(()) => {
-                                        active_group = Some(target_g);
-                                        None
-                                    }
-                                    Err(e) if e.is_no_such_group() => None,
-                                    Err(e) => Some(e),
+                            let group_res = if let Some(ref mut c) = conn {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                                    res = c.ensure_group(&target_g) => Some(res),
                                 }
                             } else {
-                                None
+                                Some(Ok(()))
+                            };
+                            let group_err = match group_res {
+                                None => {
+                                    conn = None;
+                                    sent_times.clear();
+                                    provider.record_conn_closed();
+                                    break;
+                                }
+                                Some(Ok(())) => {
+                                    if conn.is_some() {
+                                        active_group = Some(target_g);
+                                    }
+                                    None
+                                }
+                                Some(Err(e)) if e.is_no_such_group() => None,
+                                Some(Err(e)) => Some(e),
                             };
                             if let Some(e) = group_err {
                                 conn = None;
