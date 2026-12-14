@@ -1385,11 +1385,15 @@
   /* ==================== 12. PROXY (NZBrush Extension) ==================== */
   function renderProxy(host, cfg, lockBanner) {
     const px = cfg.proxy || {};
+    const nntpConnectMode =
+      px.nntp_over_http_connect === true ? "enabled"
+      : px.nntp_over_http_connect === false ? "disabled"
+      : (px.nntp_over_http_connect || "auto");
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
         <h2>HTTP(S) &amp; SOCKS5 Proxy Configuration</h2>
-        <p class="muted">When both SOCKS5 and HTTP(S) proxies are explicitly configured, <strong>SOCKS5 takes precedence</strong>. Targets matching <code>no_proxy</code> bypass proxies and connect directly. Credentials are masked on read and preserved unless replaced or explicitly cleared.</p>
+        <p class="muted">When both SOCKS5 and HTTP(S) proxies are explicitly configured, <strong>SOCKS5 takes precedence</strong>. NNTP HTTP CONNECT supports <code>http://</code> proxy endpoints (<code>Auto</code> routes NNTP over an <code>http://</code> proxy by default and leaves <code>https://</code>-only proxies for HTTP traffic). Targets matching <code>no_proxy</code> bypass proxies and connect directly. Credentials are masked on read and preserved unless replaced or explicitly cleared.</p>
         <form id="cfg-proxy-form" class="stack">
           <div class="grid-2">
             ${uiField({ id: "px-socks5", param: "socks5_url", trim: true, labelHtml: "SOCKS5 Proxy URL (<code>socks5://</code> or <code>socks5h://</code>)", value: px.socks5_url || "", placeholder: "socks5://user:pass@127.0.0.1:1080" })}
@@ -1397,7 +1401,17 @@
             ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: "HTTPS Proxy URL", value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
             ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, labelHtml: "Bypass Rules (<code>no_proxy</code> CSV)", value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
           </div>
-          ${uiCheck({ id: "px-nntp-connect", param: "nntp_over_http_connect", checked: px.nntp_over_http_connect !== false, label: "Route NNTP over HTTP CONNECT when HTTP/HTTPS proxy is configured (default: on)" })}
+          ${uiSelect({
+            id: "px-nntp-connect",
+            param: "nntp_over_http_connect",
+            label: "NNTP over HTTP CONNECT",
+            selected: nntpConnectMode,
+            options: [
+              ["auto", "Auto (default: use configured http:// proxy)"],
+              ["enabled", "Enabled (require http:// proxy for NNTP)"],
+              ["disabled", "Disabled (direct NNTP unless SOCKS5 is set)"],
+            ],
+          })}
           <div class="row">
             <button type="submit">Save Proxy Settings</button>
             <button type="button" class="secondary" id="btn-px-clear-socks">Clear SOCKS5</button>
@@ -1455,8 +1469,8 @@
     });
 
     APP.bindActionButtons(host, [
-      { selector: "#btn-px-clear-socks", onClick: async () => { await APP.apiRequest("set_proxy", { clear_socks5: "1" }, { method: "POST" }); await APP.refreshActiveView(true); } },
-      { selector: "#btn-px-clear-http", onClick: async () => { await APP.apiRequest("set_proxy", { clear_http_proxy: "1", clear_https_proxy: "1" }, { method: "POST" }); await APP.refreshActiveView(true); } },
+      { selector: "#btn-px-clear-socks", mode: "set_proxy", params: { clear_socks5: "1" }, refreshOnError: false, okMsg: "SOCKS5 proxy cleared." },
+      { selector: "#btn-px-clear-http", mode: "set_proxy", params: { clear_http_proxy: "1", clear_https_proxy: "1" }, refreshOnError: false, okMsg: "HTTP/HTTPS proxies cleared." },
       {
         selector: "#btn-px-live-probe",
         onClick: async () => {

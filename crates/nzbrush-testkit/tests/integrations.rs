@@ -173,7 +173,7 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
             .configure(move |cfg| {
                 cfg.proxy = ProxyConfig {
                     http_proxy: Some(hp_url),
-                    nntp_over_http_connect: true,
+                    nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Enabled,
                     ..Default::default()
                 };
             })

@@ -986,9 +986,81 @@ pub enum QuotaPeriod {
     Month,
 }
 
-/// Proxy settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Controls how NNTP connections use configured HTTP/HTTPS forward proxies via HTTP CONNECT
+/// when no SOCKS5 proxy is configured.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NntpHttpConnectMode {
+    /// Automatically route NNTP over an eligible `http://` forward proxy (`https_proxy` or
+    /// `http_proxy`) when configured; if only an unsupported proxy scheme (e.g. `https://`)
+    /// is configured, leave NNTP direct so HTTP-only HTTPS proxies keep working.
+    #[default]
+    Auto,
+    /// Explicitly require NNTP HTTP CONNECT whenever an HTTP/HTTPS proxy URL is configured
+    /// (unsupported schemes such as `https://` fail loudly with an error).
+    Enabled,
+    /// Explicitly disable NNTP over HTTP CONNECT (NNTP connects direct unless SOCKS5 is set).
+    Disabled,
+}
+
+impl NntpHttpConnectMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "enabled" | "1" | "true" | "yes" | "on" => Some(Self::Enabled),
+            "disabled" | "0" | "false" | "no" | "off" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for NntpHttpConnectMode {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Result of resolving HTTP CONNECT routing for NNTP (when SOCKS5 and `no_proxy` do not apply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NntpHttpConnectResolution<'a> {
+    /// Route NNTP over HTTP CONNECT via this proxy URL.
+    UseProxy(&'a str),
+    /// Connect direct because HTTP CONNECT is disabled or no HTTP(S) proxy URL is configured.
+    Direct,
+    /// `Auto` mode saw only an unsupported proxy scheme (e.g. `https://`) and stays direct
+    /// so HTTP-only HTTPS proxy configs remain functional while surfacing the reason in diagnostics.
+    UnsupportedAutoDirect(&'a str),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawNntpHttpConnectValue {
+    Bool(bool),
+    Str(String),
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
+struct ProxyConfigWire {
+    socks5_url: Option<String>,
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    no_proxy: Vec<String>,
+    nntp_over_http_connect: Option<RawNntpHttpConnectValue>,
+}
+
+/// Proxy settings.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxyConfig {
     /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
     pub socks5_url: Option<String>,
@@ -997,35 +1069,62 @@ pub struct ProxyConfig {
     pub https_proxy: Option<String>,
     /// Comma-separated host patterns bypassing proxy.
     pub no_proxy: Vec<String>,
-    /// Whether NNTP connections use HTTP CONNECT when an HTTP/HTTPS proxy is configured
-    /// (`true` by default; `socks5_url` still takes precedence when both are set).
-    #[serde(default = "default_true")]
-    pub nntp_over_http_connect: bool,
+    /// Controls whether NNTP connections use HTTP CONNECT when an HTTP/HTTPS proxy is configured
+    /// (`Auto` by default; `socks5_url` still takes precedence when both are set).
+    pub nntp_over_http_connect: NntpHttpConnectMode,
 }
 
-impl Default for ProxyConfig {
-    fn default() -> Self {
-        Self {
-            socks5_url: None,
-            http_proxy: None,
-            https_proxy: None,
-            no_proxy: Vec::new(),
-            nntp_over_http_connect: true,
-        }
+impl<'de> Deserialize<'de> for ProxyConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = ProxyConfigWire::deserialize(deserializer)?;
+        let has_http_or_https = raw
+            .http_proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || raw
+                .https_proxy
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let mode = match raw.nntp_over_http_connect {
+            None => NntpHttpConnectMode::Auto,
+            Some(RawNntpHttpConnectValue::Str(s)) => {
+                NntpHttpConnectMode::parse_str(&s).ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "invalid nntp_over_http_connect value '{s}'; expected auto, enabled, or disabled"
+                    ))
+                })?
+            }
+            // Legacy boolean configs written before tri-state mode:
+            // - `true` -> `Enabled`
+            // - `false` with an existing HTTP/HTTPS proxy -> `Disabled` (preserve prior behavior)
+            // - `false` with no HTTP/HTTPS proxy (legacy `nzbrush init` boilerplate) -> `Auto`
+            Some(RawNntpHttpConnectValue::Bool(true)) => NntpHttpConnectMode::Enabled,
+            Some(RawNntpHttpConnectValue::Bool(false)) => {
+                if has_http_or_https {
+                    NntpHttpConnectMode::Disabled
+                } else {
+                    NntpHttpConnectMode::Auto
+                }
+            }
+        };
+        Ok(Self {
+            socks5_url: raw.socks5_url,
+            http_proxy: raw.http_proxy,
+            https_proxy: raw.https_proxy,
+            no_proxy: raw.no_proxy,
+            nntp_over_http_connect: mode,
+        })
     }
 }
 
 impl ProxyConfig {
-    /// Select the effective HTTP CONNECT proxy URL for NNTP when `nntp_over_http_connect` is
-    /// enabled and no SOCKS5 proxy takes precedence.
-    ///
-    /// Prefers an `http://` proxy URL (`https_proxy` then `http_proxy`) so specifying
-    /// `http_proxy = "http://..."` alongside an `https://` `https_proxy` still tunnels NNTP over
-    /// `http_proxy`. Falls back to any remaining non-empty `https_proxy`/`http_proxy` so
-    /// unsupported schemes fail loudly rather than bypassing the proxy to direct TCP.
-    pub fn nntp_http_connect_proxy(&self) -> Option<&str> {
-        if !self.nntp_over_http_connect {
-            return None;
+    /// Resolve NNTP HTTP CONNECT routing when no SOCKS5 proxy or `no_proxy` bypass applies.
+    pub fn resolve_nntp_http_connect(&self) -> NntpHttpConnectResolution<'_> {
+        if self.nntp_over_http_connect == NntpHttpConnectMode::Disabled {
+            return NntpHttpConnectResolution::Direct;
         }
         let https = self
             .https_proxy
@@ -1041,11 +1140,25 @@ impl ProxyConfig {
             u.get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         };
-        https
-            .filter(|u| is_http(u))
-            .or_else(|| http.filter(|u| is_http(u)))
-            .or(https)
-            .or(http)
+        if let Some(u) = https.filter(|u| is_http(u)).or_else(|| http.filter(|u| is_http(u))) {
+            return NntpHttpConnectResolution::UseProxy(u);
+        }
+        match https.or(http) {
+            Some(u) if self.nntp_over_http_connect == NntpHttpConnectMode::Enabled => {
+                NntpHttpConnectResolution::UseProxy(u)
+            }
+            Some(u) => NntpHttpConnectResolution::UnsupportedAutoDirect(u),
+            None => NntpHttpConnectResolution::Direct,
+        }
+    }
+
+    /// Return the effective HTTP CONNECT proxy URL for NNTP, if one should be dialed.
+    pub fn nntp_http_connect_proxy(&self) -> Option<&str> {
+        match self.resolve_nntp_http_connect() {
+            NntpHttpConnectResolution::UseProxy(u) => Some(u),
+            NntpHttpConnectResolution::Direct
+            | NntpHttpConnectResolution::UnsupportedAutoDirect(_) => None,
+        }
     }
 }
 
@@ -1594,9 +1707,13 @@ mod tests {
     }
 
     #[test]
-    fn proxy_config_defaults_nntp_over_http_connect_to_true_and_selects_http_proxy() {
-        assert!(ProxyConfig::default().nntp_over_http_connect);
+    fn proxy_config_tri_state_defaults_legacy_migration_and_resolution() {
+        assert_eq!(
+            ProxyConfig::default().nntp_over_http_connect,
+            NntpHttpConnectMode::Auto
+        );
 
+        // 1. Minimal TOML omitting `nntp_over_http_connect` defaults to Auto and uses http_proxy.
         let parsed: Config = toml::from_str(
             r#"
             [proxy]
@@ -1604,13 +1721,50 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(parsed.proxy.nntp_over_http_connect);
+        assert_eq!(
+            parsed.proxy.nntp_over_http_connect,
+            NntpHttpConnectMode::Auto
+        );
         assert_eq!(
             parsed.proxy.nntp_http_connect_proxy(),
             Some("http://127.0.0.1:8080")
         );
 
-        let disabled: Config = toml::from_str(
+        // 2. Minimal TOML with only an `https://` proxy stays direct in Auto mode (no breakage).
+        let https_only: Config = toml::from_str(
+            r#"
+            [proxy]
+            https_proxy = "https://proxy.example.com:8443"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            https_only.proxy.nntp_over_http_connect,
+            NntpHttpConnectMode::Auto
+        );
+        assert_eq!(
+            https_only.proxy.resolve_nntp_http_connect(),
+            NntpHttpConnectResolution::UnsupportedAutoDirect("https://proxy.example.com:8443")
+        );
+        assert_eq!(https_only.proxy.nntp_http_connect_proxy(), None);
+
+        // 3. Legacy `nzbrush init` boilerplate (`nntp_over_http_connect = false`, no HTTP proxy)
+        //    migrates cleanly to Auto so WebUI/API first-time HTTP proxy setup uses CONNECT.
+        let legacy_init: Config = toml::from_str(
+            r#"
+            [proxy]
+            no_proxy = []
+            nntp_over_http_connect = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_init.proxy.nntp_over_http_connect,
+            NntpHttpConnectMode::Auto
+        );
+
+        // 4. Legacy config with an active HTTP proxy + `false` stays Disabled.
+        let legacy_disabled: Config = toml::from_str(
             r#"
             [proxy]
             http_proxy = "http://127.0.0.1:8080"
@@ -1618,9 +1772,28 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(!disabled.proxy.nntp_over_http_connect);
-        assert_eq!(disabled.proxy.nntp_http_connect_proxy(), None);
+        assert_eq!(
+            legacy_disabled.proxy.nntp_over_http_connect,
+            NntpHttpConnectMode::Disabled
+        );
+        assert_eq!(legacy_disabled.proxy.nntp_http_connect_proxy(), None);
 
+        // 5. Explicit new string `"disabled"` with no HTTP proxy stays Disabled across restarts.
+        let explicit_disabled: Config = toml::from_str(
+            r#"
+            [proxy]
+            nntp_over_http_connect = "disabled"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_disabled.proxy.nntp_over_http_connect,
+            NntpHttpConnectMode::Disabled
+        );
+        let serialized = toml::to_string(&explicit_disabled).unwrap();
+        assert!(serialized.contains(r#"nntp_over_http_connect = "disabled""#));
+
+        // 6. Mixed http_proxy (`http://`) + https_proxy (`https://`) picks the `http://` endpoint.
         let mixed = ProxyConfig {
             http_proxy: Some("http://127.0.0.1:8080".into()),
             https_proxy: Some("https://127.0.0.1:8443".into()),
@@ -1629,6 +1802,17 @@ mod tests {
         assert_eq!(
             mixed.nntp_http_connect_proxy(),
             Some("http://127.0.0.1:8080")
+        );
+
+        // 7. Explicit `Enabled` with only `https://` still surfaces UseProxy so callers fail loudly.
+        let forced_https = ProxyConfig {
+            https_proxy: Some("https://127.0.0.1:8443".into()),
+            nntp_over_http_connect: NntpHttpConnectMode::Enabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            forced_https.nntp_http_connect_proxy(),
+            Some("https://127.0.0.1:8443")
         );
     }
 }

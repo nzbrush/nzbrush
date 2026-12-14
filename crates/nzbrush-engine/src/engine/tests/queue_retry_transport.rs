@@ -103,7 +103,8 @@ async fn live_increase_max_open_file_handles_does_not_deadlock() {
 async fn terminal_transport_error_on_par2_multifile_job_fails_without_fake_pool_retries() {
     let eng = TestEngine::builder()
         .configure(|cfg| {
-            cfg.proxy.nntp_over_http_connect = true;
+            cfg.proxy.nntp_over_http_connect =
+                nzbrush_core::config::NntpHttpConnectMode::Enabled;
             cfg.proxy.https_proxy = Some("https://127.0.0.1:12345".into());
             cfg.proxy.no_proxy.clear();
             cfg.servers = vec![make_sim_server("local", 119, 0, 1)];

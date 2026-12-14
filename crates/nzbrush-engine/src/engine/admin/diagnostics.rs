@@ -620,32 +620,71 @@ impl NzbEngine {
                 "bypassed": false,
                 "reason": "Explicit SOCKS5 proxy (remote DNS)"
             })
-        } else if cfg.proxy.nntp_over_http_connect {
-            if let Some(pu) = cfg.proxy.nntp_http_connect_proxy() {
-                serde_json::json!({
-                    "target": format!("{nntp_host}:{nntp_port}"),
-                    "mode": "http_connect",
-                    "proxy_url": redact_url_secrets(pu),
-                    "bypassed": false,
-                    "reason": "nntp_over_http_connect enabled via HTTP/HTTPS proxy"
-                })
-            } else {
-                serde_json::json!({
+        } else {
+            use nzbrush_core::config::{NntpHttpConnectMode, NntpHttpConnectResolution};
+            match cfg.proxy.resolve_nntp_http_connect() {
+                NntpHttpConnectResolution::UseProxy(pu) => {
+                    let valid_http = url::Url::parse(pu).is_ok_and(|u| {
+                        u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
+                    });
+                    if valid_http {
+                        let reason = match cfg.proxy.nntp_over_http_connect {
+                            NntpHttpConnectMode::Auto => {
+                                "Auto mode: routing NNTP over configured http:// proxy via HTTP CONNECT"
+                            }
+                            NntpHttpConnectMode::Enabled => {
+                                "nntp_over_http_connect enabled via http:// proxy"
+                            }
+                            NntpHttpConnectMode::Disabled => unreachable!(),
+                        };
+                        serde_json::json!({
+                            "target": format!("{nntp_host}:{nntp_port}"),
+                            "mode": "http_connect",
+                            "proxy_url": redact_url_secrets(pu),
+                            "bypassed": false,
+                            "reason": reason
+                        })
+                    } else {
+                        serde_json::json!({
+                            "target": format!("{nntp_host}:{nntp_port}"),
+                            "mode": "error",
+                            "proxy_url": redact_url_secrets(pu),
+                            "bypassed": false,
+                            "reason": "NNTP HTTP CONNECT requires an http:// proxy URL (configured scheme or host is unsupported)"
+                        })
+                    }
+                }
+                NntpHttpConnectResolution::UnsupportedAutoDirect(pu) => serde_json::json!({
                     "target": format!("{nntp_host}:{nntp_port}"),
                     "mode": "direct",
                     "proxy_url": serde_json::Value::Null,
                     "bypassed": false,
-                    "reason": "nntp_over_http_connect enabled but no HTTP/HTTPS proxy URL configured"
-                })
+                    "reason": format!(
+                        "Auto mode: proxy '{}' uses an unsupported scheme for NNTP HTTP CONNECT (only http:// proxy endpoints are supported); using direct NNTP",
+                        redact_url_secrets(pu)
+                    )
+                }),
+                NntpHttpConnectResolution::Direct => {
+                    let reason = match cfg.proxy.nntp_over_http_connect {
+                        NntpHttpConnectMode::Disabled => {
+                            "Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)"
+                        }
+                        NntpHttpConnectMode::Auto => {
+                            "Direct NNTP TCP/TLS (no SOCKS5 or HTTP/HTTPS proxy configured)"
+                        }
+                        NntpHttpConnectMode::Enabled => {
+                            "nntp_over_http_connect enabled but no HTTP/HTTPS proxy URL configured"
+                        }
+                    };
+                    serde_json::json!({
+                        "target": format!("{nntp_host}:{nntp_port}"),
+                        "mode": "direct",
+                        "proxy_url": serde_json::Value::Null,
+                        "bypassed": false,
+                        "reason": reason
+                    })
+                }
             }
-        } else {
-            serde_json::json!({
-                "target": format!("{nntp_host}:{nntp_port}"),
-                "mode": "direct",
-                "proxy_url": serde_json::Value::Null,
-                "bypassed": false,
-                "reason": "Direct NNTP TCP/TLS (SOCKS5 unset and nntp_over_http_connect disabled)"
-            })
         };
 
         serde_json::json!({
@@ -654,7 +693,7 @@ impl NzbEngine {
                 "http_proxy": cfg.proxy.http_proxy.as_deref().map(redact_url_secrets),
                 "https_proxy": cfg.proxy.https_proxy.as_deref().map(redact_url_secrets),
                 "no_proxy": cfg.proxy.no_proxy,
-                "nntp_over_http_connect": cfg.proxy.nntp_over_http_connect,
+                "nntp_over_http_connect": cfg.proxy.nntp_over_http_connect.as_str(),
             },
             "routes": {
                 "nntp": nntp_route,

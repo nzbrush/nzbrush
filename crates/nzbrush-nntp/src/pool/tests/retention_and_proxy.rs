@@ -427,7 +427,7 @@ async fn test_apply_network_config_and_upsert_server_drain_idle_reset_auth_and_r
     pool.apply_network_config(
         ProxyConfig {
             http_proxy: Some(format!("http://{proxy_addr}")),
-            nntp_over_http_connect: true,
+            nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Enabled,
             ..Default::default()
         },
         0,

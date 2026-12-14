@@ -385,12 +385,7 @@ async fn connect_via_socks5(
     Ok(stream)
 }
 
-/// HTTP CONNECT forward proxy tunnel.
-async fn connect_via_http_connect(
-    proxy_url: &str,
-    target_host: &str,
-    target_port: u16,
-) -> NntpResult<TcpStream> {
+fn parse_http_connect_proxy_endpoint(proxy_url: &str) -> NntpResult<(Url, String, u16)> {
     let parsed = Url::parse(proxy_url)
         .map_err(|e| NntpError::Proxy(format!("Invalid HTTP proxy URL: {e}")))?;
     // This tunnel writes CONNECT and possibly proxy credentials directly to a
@@ -403,10 +398,22 @@ async fn connect_via_http_connect(
     }
     let proxy_host = parsed
         .host_str()
-        .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?;
-    let proxy_port = parsed.port().unwrap_or(8080);
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| NntpError::Proxy("HTTP proxy URL missing host".into()))?
+        .to_string();
+    let proxy_port = parsed.port_or_known_default().unwrap_or(80);
+    Ok((parsed, proxy_host, proxy_port))
+}
 
-    let mut stream = TcpStream::connect((proxy_host, proxy_port))
+/// HTTP CONNECT forward proxy tunnel.
+async fn connect_via_http_connect(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> NntpResult<TcpStream> {
+    let (parsed, proxy_host, proxy_port) = parse_http_connect_proxy_endpoint(proxy_url)?;
+
+    let mut stream = TcpStream::connect((proxy_host.as_str(), proxy_port))
         .await
         .map_err(|e| {
             NntpError::ConnectFailed(format!(
@@ -528,7 +535,7 @@ mod tests {
             let mut config = ProxyConfig::default();
             if scheme == "https" {
                 config.https_proxy = Some(url);
-                config.nntp_over_http_connect = true;
+                config.nntp_over_http_connect = nzbrush_core::config::NntpHttpConnectMode::Enabled;
             } else {
                 config.socks5_url = Some(url);
             }
@@ -563,7 +570,7 @@ mod tests {
             http_proxy: Some("http://127.0.0.1:1".into()),
             https_proxy: Some("https://127.0.0.1:1".into()),
             no_proxy: Vec::new(),
-            nntp_over_http_connect: false,
+            nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Disabled,
         };
 
         let stream = connect_tcp_with_proxy(
@@ -715,7 +722,7 @@ mod tests {
             .await;
             let cfg = ProxyConfig {
                 http_proxy: Some(format!("http://{proxy_addr}")),
-                nntp_over_http_connect: true,
+                nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Enabled,
                 ..Default::default()
             };
             let mut stream = connect_tcp_with_proxy(
@@ -745,7 +752,7 @@ mod tests {
             .await;
             let cfg = ProxyConfig {
                 http_proxy: Some(format!("http://{proxy_addr}")),
-                nntp_over_http_connect: true,
+                nntp_over_http_connect: nzbrush_core::config::NntpHttpConnectMode::Enabled,
                 ..Default::default()
             };
             let err = connect_tcp_with_proxy(
@@ -785,7 +792,10 @@ mod tests {
             http_proxy: Some(format!("http://{proxy_addr}")),
             ..Default::default()
         };
-        assert!(cfg.nntp_over_http_connect);
+        assert_eq!(
+            cfg.nntp_over_http_connect,
+            nzbrush_core::config::NntpHttpConnectMode::Auto
+        );
         assert_eq!(
             crate::client::proxy_mode_for("news.example.invalid", &cfg),
             "http_connect"
@@ -803,5 +813,39 @@ mod tests {
         stream.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner, b"200 Ready\r\n");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_mode_stays_direct_for_https_only_proxy_and_resolves_explicit_port_80() {
+        let (_, host_80, port_80) =
+            parse_http_connect_proxy_endpoint("http://127.0.0.1:80").unwrap();
+        assert_eq!((host_80.as_str(), port_80), ("127.0.0.1", 80));
+        let (_, host_default, port_default) =
+            parse_http_connect_proxy_endpoint("http://127.0.0.1").unwrap();
+        assert_eq!((host_default.as_str(), port_default), ("127.0.0.1", 80));
+        let (_, host_8080, port_8080) =
+            parse_http_connect_proxy_endpoint("http://127.0.0.1:8080").unwrap();
+        assert_eq!((host_8080.as_str(), port_8080), ("127.0.0.1", 8080));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        let cfg = ProxyConfig {
+            https_proxy: Some("https://127.0.0.1:8443".into()),
+            ..Default::default()
+        };
+        assert_eq!(crate::client::proxy_mode_for("127.0.0.1", &cfg), "direct");
+        let stream = connect_tcp_with_proxy(
+            "127.0.0.1",
+            target_port,
+            IpVersion::V4Only,
+            &cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("Auto mode must keep NNTP direct when only an https:// proxy is configured");
+        drop(stream);
+        assert!(accept_task.await.unwrap());
     }
 }

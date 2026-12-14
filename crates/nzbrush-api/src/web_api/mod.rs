@@ -20,8 +20,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use jiff::Timestamp;
 use nzbrush_core::config::{
-    redact_url_secrets, redact_urls_in_text, Config, ProxyConfig, ServerConfig, TlsVerifyLevel,
-    SECRET_MASK,
+    redact_url_secrets, redact_urls_in_text, Config, NntpHttpConnectMode, ProxyConfig,
+    ServerConfig, TlsVerifyLevel, SECRET_MASK,
 };
 use nzbrush_engine::engine::NzbEngine;
 use nzbrush_engine::http_client::build_http_client;
@@ -576,15 +576,6 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         Ok(())
     };
 
-    let had_http_proxy = next_proxy
-        .http_proxy
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || next_proxy
-            .https_proxy
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-
     if let Err(e) = update_url_field(&mut next_proxy.socks5_url, "socks5_url", "clear_socks5") {
         return (
             StatusCode::BAD_REQUEST,
@@ -614,30 +605,24 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
             .filter(|s| !s.is_empty())
             .collect();
     }
-    if let Some(nntp_conn) = parse_bool_opt(params.get("nntp_over_http_connect")) {
-        next_proxy.nntp_over_http_connect = nntp_conn;
-    } else if !had_http_proxy {
-        // When an upgraded config previously had no HTTP(S) proxy configured and persisted the
-        // legacy `nntp_over_http_connect = false`, configuring an `http://` proxy without an
-        // explicit override enables HTTP CONNECT for NNTP by default.
-        let has_new_http_connect_candidate = [
-            next_proxy.http_proxy.as_deref(),
-            next_proxy.https_proxy.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .any(|s| {
-            s.get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        });
-        if has_new_http_connect_candidate {
-            next_proxy.nntp_over_http_connect = true;
+    if let Some(raw_mode) = params.get("nntp_over_http_connect") {
+        let trimmed = raw_mode.trim();
+        if !trimmed.is_empty() {
+            let Some(mode) = NntpHttpConnectMode::parse_str(trimmed) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": "Invalid nntp_over_http_connect value; expected auto, enabled, or disabled"
+                    }),
+                );
+            };
+            next_proxy.nntp_over_http_connect = mode;
         }
     }
 
     // Match NNTP routing precedence. HTTPS proxies are still valid for HTTP
-    // downloads when NNTP uses SOCKS5 or CONNECT is disabled.
+    // downloads when NNTP uses SOCKS5, Auto (which skips unsupported schemes), or Disabled.
     if let Some(ref raw_socks) = next_proxy.socks5_url {
         if let Err(err) = validate_socks5_proxy_url(raw_socks) {
             return (
@@ -676,7 +661,7 @@ pub(crate) fn proxy_to_safe_json(proxy: &ProxyConfig) -> Value {
         "http_proxy": proxy.http_proxy.as_deref().map(redact_url_secrets),
         "https_proxy": proxy.https_proxy.as_deref().map(redact_url_secrets),
         "no_proxy": proxy.no_proxy,
-        "nntp_over_http_connect": proxy.nntp_over_http_connect,
+        "nntp_over_http_connect": proxy.nntp_over_http_connect.as_str(),
     })
 }
 
