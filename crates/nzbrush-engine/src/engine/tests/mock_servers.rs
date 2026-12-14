@@ -15,6 +15,10 @@ pub(in crate::engine) enum MockStatMode {
 pub(in crate::engine) enum MockNntpHookOutcome {
     Continue,
     ReplyAndClose(Vec<u8>),
+    Hold {
+        arrived: Arc<Notify>,
+        release: Arc<Notify>,
+    },
 }
 
 pub(in crate::engine) struct MockNntpHookCtx<'a> {
@@ -218,6 +222,10 @@ async fn handle_mock_nntp_conn(
                     let _ = w.write_all(&bytes).await;
                     let _ = w.flush().await;
                     break;
+                }
+                MockNntpHookOutcome::Hold { arrived, release } => {
+                    arrived.notify_waiters();
+                    release.notified().await;
                 }
             }
         }

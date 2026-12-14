@@ -477,7 +477,9 @@ impl NzbEngine {
                 for (work, _) in ready_to_send.drain(..) {
                     dispatch_meta.remove(work.item.id);
                 }
-                if !self.is_shutdown_requested() && !control.is_abort_reads() {
+                if self.is_shutdown_requested() {
+                    pause_drain_started_at = None;
+                } else if !control.is_abort_reads() {
                     let started = *pause_drain_started_at.get_or_insert_with(Instant::now);
                     if !rx_closed && started.elapsed() >= pause_drain_grace {
                         tracing::info!(
@@ -677,8 +679,9 @@ impl NzbEngine {
                     }
                     StepEvent::CanFeed
                 }
-                _ = self.shutdown_notify.notified(), if !control.is_stop_sending() => {
+                _ = self.shutdown_notify.notified(), if !control.is_stop_sending() || pause_drain_started_at.is_some() => {
                     control.request_stop_sending();
+                    pause_drain_started_at = None;
                     StepEvent::Tick
                 }
                 _ = self.drain_interrupt_notify.notified(), if !control.is_abort_reads() && pause_drain_started_at.is_none() => {
@@ -691,7 +694,11 @@ impl NzbEngine {
                         ))
                         .await;
                     }
-                }, if pause_drain_started_at.is_some() && !control.is_abort_reads() && !rx_closed => {
+                }, if pause_drain_started_at.is_some()
+                    && !self.is_shutdown_requested()
+                    && !control.is_abort_reads()
+                    && !rx_closed =>
+                {
                     StepEvent::Tick
                 }
                 _ = poll_tick.tick() => StepEvent::Tick,

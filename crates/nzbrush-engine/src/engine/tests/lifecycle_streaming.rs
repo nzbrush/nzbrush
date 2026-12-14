@@ -1219,6 +1219,20 @@ async fn pause_global_aborts_slow_inflight_reads_after_grace_and_resumes_cleanly
         diag.current_bytes_per_sec, 0.0,
         "speed meter must reset to 0 after global pause completes with no active transfers"
     );
+    let srv_metrics = engine.server_runtime_metrics();
+    assert_eq!(
+        srv_metrics.get("s_slow_pause").map(|m| m.2).unwrap_or(0),
+        0,
+        "per-provider live speed window must also reset to 0 after pause completes"
+    );
+    let srv_stats = engine.server_stats();
+    assert!(
+        srv_stats
+            .iter()
+            .find(|s| s.server_name == "s_slow_pause")
+            .is_some_and(|s| s.bytes_total > 0),
+        "clearing live speed windows must preserve cumulative server traffic stats"
+    );
     let paused_job = engine.store.get_job(&nzo_id).unwrap().unwrap();
     assert_eq!(paused_job.status, JobStatus::Queued);
 
@@ -1246,4 +1260,155 @@ async fn pause_global_aborts_slow_inflight_reads_after_grace_and_resumes_cleanly
         out_path.join("slow.bin")
     };
     assert_eq!(std::fs::read(delivered).unwrap(), full_data);
+}
+
+#[tokio::test]
+async fn pause_global_aborts_slow_group_command_after_grace_and_resumes_cleanly() {
+    let full_data = deterministic_payload(0x4752_5031, 2 * 2048);
+    let (nzb_xml, bodies, _file_mids) =
+        build_yenc_nzb("slowgroup", &[("grouped.bin", &full_data, 2048)]);
+
+    let group_arrived = Arc::new(tokio::sync::Notify::new());
+    let group_release = Arc::new(tokio::sync::Notify::new());
+    let group_held = Arc::new(AtomicBool::new(true));
+    let srv = MockNntpTestServer::builder(bodies)
+        .on_command({
+            let group_arrived = Arc::clone(&group_arrived);
+            let group_release = Arc::clone(&group_release);
+            let group_held = Arc::clone(&group_held);
+            move |ctx| {
+                if ctx.cmd_upper().starts_with("GROUP ")
+                    && group_held.swap(false, Ordering::SeqCst)
+                {
+                    return MockNntpHookOutcome::Hold {
+                        arrived: Arc::clone(&group_arrived),
+                        release: Arc::clone(&group_release),
+                    };
+                }
+                MockNntpHookOutcome::Continue
+            }
+        })
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .configure(|cfg| {
+            cfg.articles_per_request = 1;
+            let mut sc = srv.sim_server("s_slow_group", 0, 1);
+            sc.articles_per_request = Some(1);
+            sc.adaptive_pipeline = false;
+            sc.send_group = true;
+            cfg.servers = vec![sc];
+        })
+        .build();
+    engine.set_pause_drain_grace(Some(Duration::from_millis(120)));
+
+    let nzo_id = engine
+        .add_nzb_simple(
+            "slowgroup.nzb",
+            nzb_xml.as_bytes(),
+            "SlowGroupJob",
+            PostProcessLevel::Download,
+        )
+        .await;
+
+    let eng_dl = Arc::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+
+    tokio::time::timeout(Duration::from_secs(2), group_arrived.notified())
+        .await
+        .expect("GROUP command must arrive");
+
+    engine.pause_global(Some("slow group pause".into())).await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), dl_task)
+            .await
+            .expect("pause must abort stalled GROUP command after grace period")
+            .unwrap()
+            .unwrap(),
+        "download_next_job must return Ok(true) after aborting stalled GROUP"
+    );
+    assert_eq!(engine.diagnostics().active_connections, 0);
+    assert_eq!(engine.diagnostics().current_bytes_per_sec, 0.0);
+
+    group_release.notify_waiters();
+    engine.resume_global().await;
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_path = PathBuf::from(&hist.storage);
+    let delivered = if out_path.is_file() {
+        out_path
+    } else {
+        out_path.join("grouped.bin")
+    };
+    assert_eq!(std::fs::read(delivered).unwrap(), full_data);
+}
+
+#[tokio::test]
+async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdown_flush() {
+    let full_data = deterministic_payload(0x5053_4855, 4 * 2048);
+    let (nzb_xml, bodies, file_mids) =
+        build_yenc_nzb("pauseshut", &[("pauseshut.bin", &full_data, 2048)]);
+    let seg2_mid = file_mids[0][1].clone();
+
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid_once(seg2_mid.clone())
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .configure(|cfg| {
+            cfg.articles_per_request = 1;
+            let mut sc = srv.sim_server("s_pause_shut", 0, 1);
+            sc.articles_per_request = Some(1);
+            sc.adaptive_pipeline = false;
+            cfg.servers = vec![sc];
+        })
+        .build();
+    engine.set_pause_drain_grace(Some(Duration::from_millis(60)));
+
+    let nzo_id = engine
+        .add_nzb_simple(
+            "pauseshut.nzb",
+            nzb_xml.as_bytes(),
+            "PauseShutdownJob",
+            PostProcessLevel::Download,
+        )
+        .await;
+
+    let eng_dl = Arc::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+
+    tokio::time::timeout(Duration::from_secs(2), srv.wait_for_hit(&seg2_mid))
+        .await
+        .expect("second BODY command must arrive");
+
+    engine.pause_global(Some("pause before shutdown".into())).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    engine.request_shutdown();
+
+    // Wait past the 60ms pause grace: shutdown owns drain escalation now, so the pause timer
+    // must be disarmed (neither aborting prematurely nor busy-spinning on an expired deadline).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !dl_task.is_finished(),
+        "shutdown must own drain deadline once requested during pause grace"
+    );
+
+    engine
+        .wait_for_active_flush(Duration::from_millis(600))
+        .await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), dl_task)
+        .await
+        .expect("shutdown flush must abort and exit cleanly")
+        .unwrap()
+        .unwrap());
+    srv.release_all();
+    assert_eq!(engine.diagnostics().active_connections, 0);
+    assert_eq!(
+        engine.store.get_job(&nzo_id).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
 }
