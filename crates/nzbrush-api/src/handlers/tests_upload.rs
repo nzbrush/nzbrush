@@ -1348,3 +1348,47 @@ async fn set_proxy_validates_only_the_active_nntp_tunnel_before_saving() {
         assert!(cfg.proxy.socks5_url.is_none());
     }
 }
+
+#[tokio::test]
+async fn set_proxy_routes_nntp_over_http_connect_by_default_and_handles_legacy_upgrade() {
+    let api = TestApiHarness::new(false).await;
+    let proxy_url = "http://127.0.0.1:8080";
+
+    // 1. Fresh config: setting http_proxy without nntp_over_http_connect routes NNTP over HTTP CONNECT.
+    let saved = api
+        .post_form_json("mode=set_proxy", &[("http_proxy", proxy_url)])
+        .await;
+    assert_eq!(saved["proxy"]["nntp_over_http_connect"], true);
+    let explained = api
+        .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
+        .await;
+    assert_eq!(explained["proxy"]["routes"]["nntp"]["mode"], "http_connect");
+    assert_eq!(explained["proxy"]["routes"]["nntp"]["proxy_url"], proxy_url);
+
+    // 2. Explicit opt-out persists across unrelated proxy edits.
+    api.post_form_json("mode=set_proxy", &[("nntp_over_http_connect", "0")])
+        .await;
+    api.post_form_json("mode=set_proxy", &[("no_proxy", "localhost")])
+        .await;
+    assert!(!api.engine.config_snapshot().proxy.nntp_over_http_connect);
+    let explained_direct = api
+        .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
+        .await;
+    assert_eq!(
+        explained_direct["proxy"]["routes"]["nntp"]["mode"],
+        "direct"
+    );
+
+    // 3. Legacy upgraded config (no HTTP proxy yet, legacy nntp_over_http_connect = false):
+    //    adding an http:// proxy without explicitly passing nntp_over_http_connect enables it.
+    api.engine.update_config(|c| {
+        c.proxy.http_proxy = None;
+        c.proxy.https_proxy = None;
+        c.proxy.nntp_over_http_connect = false;
+    });
+    let upgraded = api
+        .post_form_json("mode=set_proxy", &[("http_proxy", "http://127.0.0.1:8081")])
+        .await;
+    assert_eq!(upgraded["proxy"]["nntp_over_http_connect"], true);
+    assert!(api.engine.config_snapshot().proxy.nntp_over_http_connect);
+}

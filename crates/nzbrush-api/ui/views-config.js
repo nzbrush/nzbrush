@@ -1397,7 +1397,7 @@
             ${uiField({ id: "px-https", param: "https_proxy", trim: true, label: "HTTPS Proxy URL", value: px.https_proxy || "", placeholder: "http://127.0.0.1:8888" })}
             ${uiField({ id: "px-noproxy", param: "no_proxy", trim: true, labelHtml: "Bypass Rules (<code>no_proxy</code> CSV)", value: (px.no_proxy || []).join(", "), placeholder: "localhost, 127.0.0.1, .internal" })}
           </div>
-          ${uiCheck({ id: "px-nntp-connect", param: "nntp_over_http_connect", checked: !!px.nntp_over_http_connect, label: "Route NNTP over HTTP CONNECT when HTTP/HTTPS proxy is configured" })}
+          ${uiCheck({ id: "px-nntp-connect", param: "nntp_over_http_connect", checked: px.nntp_over_http_connect !== false, label: "Route NNTP over HTTP CONNECT when HTTP/HTTPS proxy is configured (default: on)" })}
           <div class="row">
             <button type="submit">Save Proxy Settings</button>
             <button type="button" class="secondary" id="btn-px-clear-socks">Clear SOCKS5</button>

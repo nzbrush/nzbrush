@@ -987,7 +987,7 @@ pub enum QuotaPeriod {
 }
 
 /// Proxy settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyConfig {
     /// SOCKS5 URL e.g. `socks5://user:pass@127.0.0.1:1080` or `socks5h://...`.
@@ -997,8 +997,56 @@ pub struct ProxyConfig {
     pub https_proxy: Option<String>,
     /// Comma-separated host patterns bypassing proxy.
     pub no_proxy: Vec<String>,
-    /// Whether NNTP connections use HTTP CONNECT when http_proxy is configured.
+    /// Whether NNTP connections use HTTP CONNECT when an HTTP/HTTPS proxy is configured
+    /// (`true` by default; `socks5_url` still takes precedence when both are set).
+    #[serde(default = "default_true")]
     pub nntp_over_http_connect: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            socks5_url: None,
+            http_proxy: None,
+            https_proxy: None,
+            no_proxy: Vec::new(),
+            nntp_over_http_connect: true,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// Select the effective HTTP CONNECT proxy URL for NNTP when `nntp_over_http_connect` is
+    /// enabled and no SOCKS5 proxy takes precedence.
+    ///
+    /// Prefers an `http://` proxy URL (`https_proxy` then `http_proxy`) so specifying
+    /// `http_proxy = "http://..."` alongside an `https://` `https_proxy` still tunnels NNTP over
+    /// `http_proxy`. Falls back to any remaining non-empty `https_proxy`/`http_proxy` so
+    /// unsupported schemes fail loudly rather than bypassing the proxy to direct TCP.
+    pub fn nntp_http_connect_proxy(&self) -> Option<&str> {
+        if !self.nntp_over_http_connect {
+            return None;
+        }
+        let https = self
+            .https_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let http = self
+            .http_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_http = |u: &str| {
+            u.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        };
+        https
+            .filter(|u| is_http(u))
+            .or_else(|| http.filter(|u| is_http(u)))
+            .or(https)
+            .or(http)
+    }
 }
 
 /// Output format for runtime logs written to stderr and rotating log files.
@@ -1543,5 +1591,44 @@ mod tests {
             )
         );
         assert_eq!(crate::logging::redact_log_message(err), scrubbed);
+    }
+
+    #[test]
+    fn proxy_config_defaults_nntp_over_http_connect_to_true_and_selects_http_proxy() {
+        assert!(ProxyConfig::default().nntp_over_http_connect);
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [proxy]
+            http_proxy = "http://127.0.0.1:8080"
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.proxy.nntp_over_http_connect);
+        assert_eq!(
+            parsed.proxy.nntp_http_connect_proxy(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        let disabled: Config = toml::from_str(
+            r#"
+            [proxy]
+            http_proxy = "http://127.0.0.1:8080"
+            nntp_over_http_connect = false
+            "#,
+        )
+        .unwrap();
+        assert!(!disabled.proxy.nntp_over_http_connect);
+        assert_eq!(disabled.proxy.nntp_http_connect_proxy(), None);
+
+        let mixed = ProxyConfig {
+            http_proxy: Some("http://127.0.0.1:8080".into()),
+            https_proxy: Some("https://127.0.0.1:8443".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            mixed.nntp_http_connect_proxy(),
+            Some("http://127.0.0.1:8080")
+        );
     }
 }

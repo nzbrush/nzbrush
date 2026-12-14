@@ -112,8 +112,9 @@ fn parse_and_validate_socks5_url(proxy_url: &str) -> NntpResult<Url> {
 /// connection if a configured proxy fails.
 ///
 /// `socks5_url` routes NNTP over SOCKS5. Reject SOCKS4/4a before opening a socket
-/// instead of falling back to a direct connection. `http_proxy`/`https_proxy` only route NNTP when
-/// `proxy.nntp_over_http_connect` is explicitly enabled (`false` by default).
+/// instead of falling back to a direct connection. When `socks5_url` is unset, `http_proxy` /
+/// `https_proxy` route NNTP over HTTP CONNECT by default (`proxy.nntp_over_http_connect = true`)
+/// unless explicitly disabled (`false`).
 pub async fn connect_tcp_with_proxy(
     target_host: &str,
     target_port: u16,
@@ -136,20 +137,13 @@ pub async fn connect_tcp_with_proxy(
             }
         }
 
-        if proxy.nntp_over_http_connect {
-            let http_proxy = proxy
-                .https_proxy
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| proxy.http_proxy.as_deref().filter(|s| !s.trim().is_empty()));
-            if let Some(proxy_url) = http_proxy {
-                return tokio::time::timeout(
-                    timeout,
-                    connect_via_http_connect(proxy_url, target_host, target_port),
-                )
-                .await
-                .map_err(|_| NntpError::Timeout)?;
-            }
+        if let Some(proxy_url) = proxy.nntp_http_connect_proxy() {
+            return tokio::time::timeout(
+                timeout,
+                connect_via_http_connect(proxy_url, target_host, target_port),
+            )
+            .await
+            .map_err(|_| NntpError::Timeout)?;
         }
     }
 
@@ -559,7 +553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nntp_ignores_http_scheme_in_socks5_url_and_http_proxy_by_default() {
+    async fn nntp_skips_http_proxy_when_http_connect_explicitly_disabled() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = listener.local_addr().unwrap().port();
         let accept_task = tokio::spawn(async move { listener.accept().await.is_ok() });
@@ -769,5 +763,45 @@ mod tests {
             );
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn nntp_routes_through_http_proxy_by_default_without_explicit_flag() {
+        let (proxy_addr, srv) = spawn_one_shot_proxy(|mut sock| async move {
+            let mut req = [0u8; 256];
+            let n = sock.read(&mut req).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req[..n]);
+            assert!(
+                req_str.starts_with("CONNECT news.example.invalid:563 HTTP/1.1\r\n"),
+                "unexpected CONNECT request: {req_str:?}"
+            );
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n200 Ready\r\n")
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let cfg = ProxyConfig {
+            http_proxy: Some(format!("http://{proxy_addr}")),
+            ..Default::default()
+        };
+        assert!(cfg.nntp_over_http_connect);
+        assert_eq!(
+            crate::client::proxy_mode_for("news.example.invalid", &cfg),
+            "http_connect"
+        );
+        let mut stream = connect_tcp_with_proxy(
+            "news.example.invalid",
+            563,
+            IpVersion::Auto,
+            &cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("NNTP must default to routing over configured http_proxy");
+        let mut banner = [0u8; 11];
+        stream.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"200 Ready\r\n");
+        srv.await.unwrap();
     }
 }

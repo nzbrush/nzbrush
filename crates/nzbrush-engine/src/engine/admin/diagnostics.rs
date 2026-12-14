@@ -621,18 +621,7 @@ impl NzbEngine {
                 "reason": "Explicit SOCKS5 proxy (remote DNS)"
             })
         } else if cfg.proxy.nntp_over_http_connect {
-            let hp = cfg
-                .proxy
-                .https_proxy
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    cfg.proxy
-                        .http_proxy
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            if let Some(pu) = hp {
+            if let Some(pu) = cfg.proxy.nntp_http_connect_proxy() {
                 serde_json::json!({
                     "target": format!("{nntp_host}:{nntp_port}"),
                     "mode": "http_connect",

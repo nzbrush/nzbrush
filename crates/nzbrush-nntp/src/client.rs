@@ -483,18 +483,8 @@ pub(crate) fn proxy_mode_for(target_host: &str, proxy: &ProxyConfig) -> &'static
                 return "socks5";
             }
         }
-        if proxy.nntp_over_http_connect {
-            let has_http = proxy
-                .https_proxy
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || proxy
-                    .http_proxy
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-            if has_http {
-                return "http_connect";
-            }
+        if proxy.nntp_http_connect_proxy().is_some() {
+            return "http_connect";
         }
     }
     "direct"

@@ -576,6 +576,15 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
         Ok(())
     };
 
+    let had_http_proxy = next_proxy
+        .http_proxy
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || next_proxy
+            .https_proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
     if let Err(e) = update_url_field(&mut next_proxy.socks5_url, "socks5_url", "clear_socks5") {
         return (
             StatusCode::BAD_REQUEST,
@@ -607,6 +616,24 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
     }
     if let Some(nntp_conn) = parse_bool_opt(params.get("nntp_over_http_connect")) {
         next_proxy.nntp_over_http_connect = nntp_conn;
+    } else if !had_http_proxy {
+        // When an upgraded config previously had no HTTP(S) proxy configured and persisted the
+        // legacy `nntp_over_http_connect = false`, configuring an `http://` proxy without an
+        // explicit override enables HTTP CONNECT for NNTP by default.
+        let has_new_http_connect_candidate = [
+            next_proxy.http_proxy.as_deref(),
+            next_proxy.https_proxy.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .any(|s| {
+            s.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        });
+        if has_new_http_connect_candidate {
+            next_proxy.nntp_over_http_connect = true;
+        }
     }
 
     // Match NNTP routing precedence. HTTPS proxies are still valid for HTTP
@@ -618,19 +645,10 @@ fn handle_set_proxy(engine: &NzbEngine, params: &HashMap<String, String>) -> (St
                 json!({ "status": false, "error": err }),
             );
         }
-    } else if next_proxy.nntp_over_http_connect {
-        let selected = [
-            next_proxy.https_proxy.as_deref(),
-            next_proxy.http_proxy.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|s| !s.trim().is_empty());
-        if selected.is_some_and(|s| {
-            !url::Url::parse(s.trim()).is_ok_and(|u| {
-                u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some()
-            })
-        }) {
+    } else if let Some(selected) = next_proxy.nntp_http_connect_proxy() {
+        if !url::Url::parse(selected)
+            .is_ok_and(|u| u.scheme() == "http" && u.host_str().filter(|h| !h.is_empty()).is_some())
+        {
             return (
                 StatusCode::BAD_REQUEST,
                 json!({"status":false, "error":"NNTP HTTP CONNECT requires an http:// proxy URL"}),
