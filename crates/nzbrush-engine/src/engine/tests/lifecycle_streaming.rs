@@ -1378,8 +1378,27 @@ async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdow
         )
         .await;
 
+    struct PollCounterFuture<F> {
+        inner: std::pin::Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+    impl<F: std::future::Future> std::future::Future for PollCounterFuture<F> {
+        type Output = F::Output;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    let poll_count = Arc::new(AtomicUsize::new(0));
     let eng_dl = Arc::clone(&engine);
-    let dl_task = tokio::spawn(async move { eng_dl.download_next_job().await });
+    let dl_task = tokio::spawn(PollCounterFuture {
+        inner: Box::pin(async move { eng_dl.download_next_job().await }),
+        polls: Arc::clone(&poll_count),
+    });
 
     tokio::time::timeout(Duration::from_secs(2), srv.wait_for_hit(&seg2_mid))
         .await
@@ -1391,10 +1410,18 @@ async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdow
 
     // Wait past the 60ms pause grace: shutdown owns drain escalation now, so the pause timer
     // must be disarmed (neither aborting prematurely nor busy-spinning on an expired deadline).
+    let polls_at_shutdown = poll_count.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(120)).await;
+    let polls_during_wait = poll_count
+        .load(Ordering::Relaxed)
+        .saturating_sub(polls_at_shutdown);
     assert!(
         !dl_task.is_finished(),
         "shutdown must own drain deadline once requested during pause grace"
+    );
+    assert!(
+        polls_during_wait <= 5,
+        "disarmed pause timer must not busy-spin after shutdown (observed {polls_during_wait} polls in 120ms)"
     );
 
     engine
