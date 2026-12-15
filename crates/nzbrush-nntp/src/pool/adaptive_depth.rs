@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Automatic upper ceiling when `ServerConfig::max_pipeline_depth == 0`.
@@ -42,11 +42,139 @@ pub struct CommandMetricsSample {
     pub queue_has_backlog: bool,
 }
 
+/// Scheduler phase used to attribute NNTP worker starvation wait time cleanly between
+/// avoidable runnable starvation, budget-throttled starvation, and unavoidable tail drain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StarvationPhase {
+    /// Pending/ready work exists and budget permits dispatch.
+    #[default]
+    Runnable = 0,
+    /// Pending/ready work exists, but dispatch is throttled by an in-flight/memory/disk budget.
+    BudgetBlocked = 1,
+    /// No more pending files or ready segments remain; workers are naturally draining the tail.
+    TailDrain = 2,
+}
+
+impl StarvationPhase {
+    #[inline]
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::BudgetBlocked,
+            2 => Self::TailDrain,
+            _ => Self::Runnable,
+        }
+    }
+}
+
+struct StarvationWaitState {
+    active_waiters: usize,
+    phase: StarvationPhase,
+    last_updated: Instant,
+    runnable_us: u64,
+    budget_us: u64,
+    tail_us: u64,
+}
+
+/// Time-weighted per-stream NNTP worker starvation accumulator that splits exact microseconds
+/// across [`StarvationPhase`] transitions even while workers sleep continuously across boundaries.
+#[derive(Debug)]
+pub(super) struct StarvationWaitTracker {
+    current_phase: AtomicU8,
+    state: Mutex<StarvationWaitState>,
+}
+
+impl std::fmt::Debug for StarvationWaitState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StarvationWaitState")
+            .field("active_waiters", &self.active_waiters)
+            .field("phase", &self.phase)
+            .field("runnable_us", &self.runnable_us)
+            .field("budget_us", &self.budget_us)
+            .field("tail_us", &self.tail_us)
+            .finish()
+    }
+}
+
+impl Default for StarvationWaitTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StarvationWaitTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            current_phase: AtomicU8::new(StarvationPhase::Runnable as u8),
+            state: Mutex::new(StarvationWaitState {
+                active_waiters: 0,
+                phase: StarvationPhase::Runnable,
+                last_updated: Instant::now(),
+                runnable_us: 0,
+                budget_us: 0,
+                tail_us: 0,
+            }),
+        }
+    }
+
+    #[inline]
+    fn advance(st: &mut StarvationWaitState, now: Instant) {
+        let dt_us = now
+            .saturating_duration_since(st.last_updated)
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        if st.active_waiters > 0 && dt_us > 0 {
+            let delta = (st.active_waiters as u64).saturating_mul(dt_us);
+            match st.phase {
+                StarvationPhase::Runnable => st.runnable_us = st.runnable_us.saturating_add(delta),
+                StarvationPhase::BudgetBlocked => {
+                    st.budget_us = st.budget_us.saturating_add(delta);
+                }
+                StarvationPhase::TailDrain => st.tail_us = st.tail_us.saturating_add(delta),
+            }
+        }
+        st.last_updated = now;
+    }
+
+    #[inline]
+    pub(super) fn set_phase(&self, phase: StarvationPhase) {
+        let raw = phase as u8;
+        if self.current_phase.load(Ordering::Acquire) == raw {
+            return;
+        }
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.phase = StarvationPhase::from_u8(raw);
+        self.current_phase.store(raw, Ordering::Release);
+    }
+
+    pub(super) fn on_enter(&self) {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.active_waiters = st.active_waiters.saturating_add(1);
+    }
+
+    pub(super) fn on_leave(&self) {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.active_waiters = st.active_waiters.saturating_sub(1);
+    }
+
+    pub(super) fn snapshot_us(&self) -> (u64, u64, u64) {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        (st.runnable_us, st.budget_us, st.tail_us)
+    }
+}
+
 /// Lock-free aggregate NNTP pipeline and contention telemetry snapshot across [`super::ProviderPool`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolPipelineTelemetry {
     pub max_observed_effective_depth: usize,
     pub worker_starved_wait_us: u64,
+    pub runnable_starved_wait_us: u64,
+    pub budget_starved_wait_us: u64,
+    pub tail_starved_wait_us: u64,
     pub worker_active_conn_us: u64,
     pub effective_depth_sum: u64,
     pub effective_depth_samples: u64,
@@ -297,10 +425,27 @@ impl StreamPipelineTelemetry {
         }
     }
 
-    pub(super) fn snapshot(&self, current_backpressure_us: u64) -> PoolPipelineTelemetry {
+    pub(super) fn snapshot_with_phases(
+        &self,
+        current_backpressure_us: u64,
+        starvation_phases: (u64, u64, u64),
+    ) -> PoolPipelineTelemetry {
+        let (runnable_starved_wait_us, budget_starved_wait_us, tail_starved_wait_us) =
+            starvation_phases;
+        let phase_total_us = runnable_starved_wait_us
+            .saturating_add(budget_starved_wait_us)
+            .saturating_add(tail_starved_wait_us);
+        let worker_starved_wait_us = if phase_total_us > 0 {
+            phase_total_us
+        } else {
+            self.worker_starved_wait_us.load(Ordering::Relaxed)
+        };
         PoolPipelineTelemetry {
             max_observed_effective_depth: self.max_observed_effective_depth.load(Ordering::Relaxed),
-            worker_starved_wait_us: self.worker_starved_wait_us.load(Ordering::Relaxed),
+            worker_starved_wait_us,
+            runnable_starved_wait_us,
+            budget_starved_wait_us,
+            tail_starved_wait_us,
             worker_active_conn_us: self.active_worker_conns.active_us(),
             effective_depth_sum: self.effective_depth_sum.load(Ordering::Relaxed),
             effective_depth_samples: self.effective_depth_samples.load(Ordering::Relaxed),
@@ -309,6 +454,11 @@ impl StreamPipelineTelemetry {
             max_first_byte_rtt_ewma_us: self.max_first_byte_rtt_ewma_us.load(Ordering::Relaxed),
             max_sojourn_ewma_us: self.max_sojourn_ewma_us.load(Ordering::Relaxed),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self, current_backpressure_us: u64) -> PoolPipelineTelemetry {
+        self.snapshot_with_phases(current_backpressure_us, (0, 0, 0))
     }
 }
 

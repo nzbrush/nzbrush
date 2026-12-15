@@ -163,3 +163,37 @@ async fn dynamic_shrink_2_to_1_with_hp_preemption_open_input() {
 async fn dynamic_shrink_8_to_2_with_hp_preemption_open_input() {
     run_open_input_shrink_probe(8, 2, true).await;
 }
+
+#[tokio::test]
+async fn starvation_phase_tracker_splits_continuous_wait_across_runnable_budget_and_tail() {
+    use crate::pool::StarvationPhase;
+
+    let control = StreamControl::new();
+    control.set_starvation_phase(StarvationPhase::Runnable);
+    control.on_starved_enter();
+    control.on_starved_enter();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    control.set_starvation_phase(StarvationPhase::BudgetBlocked);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    control.set_starvation_phase(StarvationPhase::TailDrain);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    control.on_starved_leave();
+    control.on_starved_leave();
+
+    let (runnable_us, budget_us, tail_us) = control.starvation_snapshot_us();
+    assert!(
+        runnable_us >= 30_000,
+        "2 waiters * ~25ms should accumulate >= 30ms runnable, got {runnable_us}"
+    );
+    assert!(
+        budget_us >= 30_000,
+        "2 waiters * ~25ms should accumulate >= 30ms budget, got {budget_us}"
+    );
+    assert!(
+        tail_us >= 30_000,
+        "2 waiters * ~25ms should accumulate >= 30ms tail, got {tail_us}"
+    );
+}

@@ -10,13 +10,15 @@ mod stats;
 #[cfg(test)]
 mod tests;
 
-pub use adaptive_depth::{AdaptivePipelineController, CommandMetricsSample, PoolPipelineTelemetry};
+pub use adaptive_depth::{
+    AdaptivePipelineController, CommandMetricsSample, PoolPipelineTelemetry, StarvationPhase,
+};
 pub use runtime::ProviderRuntime;
 
 use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
-use adaptive_depth::BackpressureTelemetry;
+use adaptive_depth::{BackpressureTelemetry, StarvationWaitTracker};
 use jiff::civil::Date;
 use jiff::Timestamp;
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig};
@@ -84,6 +86,7 @@ pub struct StreamControl {
     pub stop_sending: Arc<AtomicBool>,
     pub abort_reads: Arc<AtomicBool>,
     pub notify: Arc<Notify>,
+    starvation_tracker: Arc<StarvationWaitTracker>,
 }
 
 impl Default for StreamControl {
@@ -98,7 +101,28 @@ impl StreamControl {
             stop_sending: Arc::new(AtomicBool::new(false)),
             abort_reads: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            starvation_tracker: Arc::new(StarvationWaitTracker::new()),
         }
+    }
+
+    #[inline]
+    pub fn set_starvation_phase(&self, phase: StarvationPhase) {
+        self.starvation_tracker.set_phase(phase);
+    }
+
+    #[inline]
+    pub(super) fn on_starved_enter(&self) {
+        self.starvation_tracker.on_enter();
+    }
+
+    #[inline]
+    pub(super) fn on_starved_leave(&self) {
+        self.starvation_tracker.on_leave();
+    }
+
+    #[inline]
+    pub(super) fn starvation_snapshot_us(&self) -> (u64, u64, u64) {
+        self.starvation_tracker.snapshot_us()
     }
 
     /// Immediately stop issuing new `BODY` commands while letting already-sent commands drain.

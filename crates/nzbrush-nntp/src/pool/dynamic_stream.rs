@@ -1156,8 +1156,10 @@ impl ProviderPool {
                 .extend(st.queue.drain(..).map(|q| q.item));
         }
 
-        summary.pipeline_telemetry =
-            stream_telemetry.snapshot(self.backpressure_monotonic_active_us());
+        summary.pipeline_telemetry = stream_telemetry.snapshot_with_phases(
+            self.backpressure_monotonic_active_us(),
+            control.starvation_snapshot_us(),
+        );
         summary
     }
 }
@@ -1740,10 +1742,27 @@ pub(super) async fn pop_or_wait_dynamic_work(
     struct StarvedWaitGuard<'a> {
         provider: &'a ProviderRuntime,
         stream_telemetry: Option<&'a StreamPipelineTelemetry>,
+        control: &'a StreamControl,
         started: Instant,
+    }
+    impl<'a> StarvedWaitGuard<'a> {
+        fn enter(
+            provider: &'a ProviderRuntime,
+            stream_telemetry: Option<&'a StreamPipelineTelemetry>,
+            control: &'a StreamControl,
+        ) -> Self {
+            control.on_starved_enter();
+            Self {
+                provider,
+                stream_telemetry,
+                control,
+                started: Instant::now(),
+            }
+        }
     }
     impl Drop for StarvedWaitGuard<'_> {
         fn drop(&mut self) {
+            self.control.on_starved_leave();
             let waited_us = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.provider.add_worker_starved_wait_us(waited_us);
             if let Some(tel) = self.stream_telemetry {
@@ -1785,11 +1804,8 @@ pub(super) async fn pop_or_wait_dynamic_work(
             p_idx,
             holds_permit,
         };
-        let _starved_guard = track_starved.then(|| StarvedWaitGuard {
-            provider,
-            stream_telemetry,
-            started: Instant::now(),
-        });
+        let _starved_guard =
+            track_starved.then(|| StarvedWaitGuard::enter(provider, stream_telemetry, control));
 
         let stopped = tokio::select! {
             biased;

@@ -42,6 +42,7 @@ pub struct StorageProfileParams {
     pub direct_write_flush_bytes: usize,
     pub direct_write_spill_bytes: usize,
     pub max_active_files: usize,
+    pub max_draining_files: usize,
     pub parallel_unpack_limit: usize,
 }
 
@@ -52,6 +53,7 @@ impl StorageProfileParams {
             direct_write_flush_bytes: 4 * MIB,
             direct_write_spill_bytes: 24 * MIB,
             max_active_files: 32,
+            max_draining_files: 0,
             parallel_unpack_limit: 4,
         }
     }
@@ -62,6 +64,7 @@ impl StorageProfileParams {
             direct_write_flush_bytes: 12 * MIB,
             direct_write_spill_bytes: 48 * MIB,
             max_active_files: 6,
+            max_draining_files: 10,
             parallel_unpack_limit: 2,
         }
     }
