@@ -70,6 +70,57 @@ struct DownloadPipelineLimits {
     ready_queue_cap: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BudgetBlockReasons(u8);
+
+impl BudgetBlockReasons {
+    const NONE: Self = Self(0);
+    const INFLIGHT_LIMIT: Self = Self(1 << 0);
+    const WIRE_BYTES: Self = Self(1 << 1);
+    const DECODE_MEMORY: Self = Self(1 << 2);
+    const DISK_QUEUE: Self = Self(1 << 3);
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn from_conditions(
+        disk_budget_ok: bool,
+        in_flight_segments: usize,
+        wire_max_inflight: usize,
+        in_flight_budget_bytes: usize,
+        next_budget: usize,
+        wire_byte_ceiling: usize,
+        resident_payload_bytes: usize,
+        inflight_byte_budget: usize,
+    ) -> Self {
+        let mut bits = 0u8;
+        if !disk_budget_ok {
+            bits |= Self::DISK_QUEUE.0;
+        }
+        if in_flight_segments > 0 {
+            if in_flight_segments >= wire_max_inflight {
+                bits |= Self::INFLIGHT_LIMIT.0;
+            }
+            if in_flight_budget_bytes.saturating_add(next_budget) > wire_byte_ceiling {
+                bits |= Self::WIRE_BYTES.0;
+            }
+            if resident_payload_bytes >= inflight_byte_budget {
+                bits |= Self::DECODE_MEMORY.0;
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn has(self, flag: Self) -> bool {
+        (self.0 & flag.0) != 0
+    }
+}
+
 enum TelemetryEvent {
     Inflight(usize, usize),
     PrimaryArticleReceived(Instant),
@@ -80,7 +131,7 @@ enum TelemetryEvent {
     DbFlush(Duration),
     FileFinalize(Duration),
     BudgetThrottleHit,
-    BudgetBlocked(Duration),
+    BudgetBlocked(Duration, BudgetBlockReasons),
     WorkChanFullHit,
     DecodedInline,
     DecodedBlocking,
@@ -170,11 +221,17 @@ impl DiskWriteHistogram {
 struct DownloadPipelineTelemetry {
     effective_max_conns: usize,
     effective_depth: usize,
+    wire_max_inflight: usize,
     work_cap: usize,
     result_cap: usize,
     inflight_byte_budget: usize,
     peak_inflight_segs: usize,
     peak_inflight_bytes: usize,
+    current_inflight_segs: usize,
+    inflight_last_changed_at: Option<Instant>,
+    inflight_seg_us_sum: u128,
+    inflight_saturated_us: u64,
+    inflight_tracked_us: u64,
     last_primary_article_at: Option<Instant>,
     last_primary_request_at: Option<Instant>,
     select_wait_us: u64,
@@ -184,6 +241,10 @@ struct DownloadPipelineTelemetry {
     disk_write_hist: DiskWriteHistogram,
     budget_throttle_hits: u64,
     budget_blocked_us: u64,
+    inflight_limit_blocked_us: u64,
+    wire_bytes_blocked_us: u64,
+    decode_memory_blocked_us: u64,
+    disk_queue_blocked_us: u64,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
     decoded_blocking_segs: u64,
@@ -195,15 +256,18 @@ impl DownloadPipelineTelemetry {
     fn new(
         effective_max_conns: usize,
         effective_depth: usize,
+        wire_max_inflight: usize,
         limits: DownloadPipelineLimits,
     ) -> Self {
         let buf_stats = nzbrush_core::storage::article_buf_pool_stats();
         Self {
             effective_max_conns,
             effective_depth,
+            wire_max_inflight,
             work_cap: limits.work_cap,
             result_cap: limits.result_cap,
             inflight_byte_budget: limits.inflight_byte_budget,
+            inflight_last_changed_at: Some(Instant::now()),
             buf_pool_hits_at_start: buf_stats.hits,
             buf_pool_misses_at_start: buf_stats.misses,
             ..Self::default()
@@ -217,9 +281,53 @@ impl DownloadPipelineTelemetry {
     }
 
     #[inline]
+    fn integrate_inflight_until(&mut self, now: Instant) {
+        if let Some(prev) = self.inflight_last_changed_at {
+            let dt_us = now
+                .saturating_duration_since(prev)
+                .as_micros()
+                .min(u64::MAX as u128) as u64;
+            if dt_us > 0 {
+                self.inflight_seg_us_sum = self
+                    .inflight_seg_us_sum
+                    .saturating_add((self.current_inflight_segs as u128) * (dt_us as u128));
+                if self.wire_max_inflight > 0 && self.current_inflight_segs >= self.wire_max_inflight
+                {
+                    self.inflight_saturated_us = self.inflight_saturated_us.saturating_add(dt_us);
+                }
+                self.inflight_tracked_us = self.inflight_tracked_us.saturating_add(dt_us);
+            }
+        }
+        self.inflight_last_changed_at = Some(now);
+    }
+
+    fn flush_inflight(&mut self, now: Instant) {
+        self.integrate_inflight_until(now);
+        self.inflight_last_changed_at = None;
+    }
+
+    fn avg_inflight_segs(&self) -> f64 {
+        if self.inflight_tracked_us > 0 {
+            (self.inflight_seg_us_sum as f64) / (self.inflight_tracked_us as f64)
+        } else {
+            0.0
+        }
+    }
+
+    fn inflight_saturation_ratio(&self) -> f64 {
+        if self.inflight_tracked_us > 0 {
+            (self.inflight_saturated_us as f64 / self.inflight_tracked_us as f64).min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
     fn record(&mut self, event: TelemetryEvent) {
         match event {
             TelemetryEvent::Inflight(segs, bytes) => {
+                self.integrate_inflight_until(Instant::now());
+                self.current_inflight_segs = segs;
                 if segs > self.peak_inflight_segs {
                     self.peak_inflight_segs = segs;
                 }
@@ -245,7 +353,21 @@ impl DownloadPipelineTelemetry {
             TelemetryEvent::BudgetThrottleHit => {
                 self.budget_throttle_hits = self.budget_throttle_hits.saturating_add(1);
             }
-            TelemetryEvent::BudgetBlocked(d) => Self::record_us(&mut self.budget_blocked_us, d),
+            TelemetryEvent::BudgetBlocked(d, reasons) => {
+                Self::record_us(&mut self.budget_blocked_us, d);
+                if reasons.has(BudgetBlockReasons::INFLIGHT_LIMIT) {
+                    Self::record_us(&mut self.inflight_limit_blocked_us, d);
+                }
+                if reasons.has(BudgetBlockReasons::WIRE_BYTES) {
+                    Self::record_us(&mut self.wire_bytes_blocked_us, d);
+                }
+                if reasons.has(BudgetBlockReasons::DECODE_MEMORY) {
+                    Self::record_us(&mut self.decode_memory_blocked_us, d);
+                }
+                if reasons.has(BudgetBlockReasons::DISK_QUEUE) {
+                    Self::record_us(&mut self.disk_queue_blocked_us, d);
+                }
+            }
             TelemetryEvent::WorkChanFullHit => {
                 self.work_chan_full_hits = self.work_chan_full_hits.saturating_add(1);
             }
@@ -609,6 +731,12 @@ impl NzbEngine {
         let buf_pool_misses = buf_stats
             .misses
             .saturating_sub(telemetry.buf_pool_misses_at_start);
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let avg_inflight_segs = telemetry.avg_inflight_segs();
+        let inflight_saturation_ratio = telemetry.inflight_saturation_ratio();
+        let avg_active_connections = nntp_tel.avg_active_connections(elapsed_us);
+        let avg_effective_pipeline_depth = nntp_tel.avg_effective_pipeline_depth();
+        let worker_starved_ratio = nntp_tel.worker_starved_ratio();
 
         tracing::info!(
             component = "download",
@@ -631,6 +759,8 @@ impl NzbEngine {
             result_cap = telemetry.result_cap,
             inflight_byte_budget = telemetry.inflight_byte_budget,
             peak_inflight_segs = telemetry.peak_inflight_segs,
+            avg_inflight_segs,
+            inflight_saturation_ratio = %format_args!("{inflight_saturation_ratio:.3}"),
             peak_inflight_bytes = telemetry.peak_inflight_bytes,
             select_wait_ms = telemetry.select_wait_us / 1000,
             write_seg_ms = telemetry.write_seg_us / 1000,
@@ -638,11 +768,18 @@ impl NzbEngine {
             file_finalize_ms = telemetry.file_finalize_us / 1000,
             budget_throttle_hits = telemetry.budget_throttle_hits,
             budget_blocked_ms = telemetry.budget_blocked_us / 1000,
+            inflight_limit_blocked_ms = telemetry.inflight_limit_blocked_us / 1000,
+            wire_bytes_blocked_ms = telemetry.wire_bytes_blocked_us / 1000,
+            decode_memory_blocked_ms = telemetry.decode_memory_blocked_us / 1000,
+            disk_queue_blocked_ms = telemetry.disk_queue_blocked_us / 1000,
             work_chan_full_hits = telemetry.work_chan_full_hits,
             decoded_inline_segs = telemetry.decoded_inline_segs,
             decoded_blocking_segs = telemetry.decoded_blocking_segs,
             nntp_max_depth = nntp_tel.max_observed_effective_depth,
+            avg_effective_pipeline_depth,
+            avg_active_connections,
             nntp_starved_ms = nntp_tel.worker_starved_wait_us / 1000,
+            worker_starved_ratio = %format_args!("{worker_starved_ratio:.3}"),
             nntp_bp_ms = nntp_tel.backpressure_active_us / 1000,
             nntp_first_byte_rtt_us = nntp_tel.max_first_byte_rtt_ewma_us,
             buf_pool_hits,
@@ -1231,5 +1368,84 @@ mod tests {
         let id = slab.insert(make_test_dispatch_meta(0, 1, None));
         let _ = slab.remove(id);
         let _ = slab.remove(id);
+    }
+
+    #[test]
+    fn budget_block_reasons_split_and_combine() {
+        // When in_flight_segments == 0, only disk_queue can block dispatch.
+        assert!(BudgetBlockReasons::from_conditions(true, 0, 1, 1000, 1000, 100, 1000, 100).is_empty());
+        let disk_only =
+            BudgetBlockReasons::from_conditions(false, 0, 1, 1000, 1000, 100, 1000, 100);
+        assert!(disk_only.has(BudgetBlockReasons::DISK_QUEUE));
+        assert!(!disk_only.has(BudgetBlockReasons::INFLIGHT_LIMIT));
+        assert!(!disk_only.has(BudgetBlockReasons::WIRE_BYTES));
+        assert!(!disk_only.has(BudgetBlockReasons::DECODE_MEMORY));
+
+        // Individual limits with in_flight_segments > 0.
+        let r_inflight =
+            BudgetBlockReasons::from_conditions(true, 256, 256, 100, 10, 1000, 100, 1000);
+        assert_eq!(r_inflight, BudgetBlockReasons::INFLIGHT_LIMIT);
+
+        let r_wire =
+            BudgetBlockReasons::from_conditions(true, 10, 256, 950, 100, 1000, 100, 1000);
+        assert_eq!(r_wire, BudgetBlockReasons::WIRE_BYTES);
+
+        let r_mem =
+            BudgetBlockReasons::from_conditions(true, 10, 256, 100, 10, 1000, 1000, 1000);
+        assert_eq!(r_mem, BudgetBlockReasons::DECODE_MEMORY);
+
+        // Combined simultaneous limits.
+        let combined =
+            BudgetBlockReasons::from_conditions(false, 256, 256, 950, 100, 1000, 1000, 1000);
+        assert!(combined.has(BudgetBlockReasons::DISK_QUEUE));
+        assert!(combined.has(BudgetBlockReasons::INFLIGHT_LIMIT));
+        assert!(combined.has(BudgetBlockReasons::WIRE_BYTES));
+        assert!(combined.has(BudgetBlockReasons::DECODE_MEMORY));
+    }
+
+    #[test]
+    fn download_pipeline_telemetry_tracks_split_blocks_and_inflight_saturation() {
+        let limits = DownloadPipelineLimits {
+            work_cap: 256,
+            result_cap: 208,
+            inflight_byte_budget: 64 * 1024 * 1024,
+            ready_queue_cap: 128,
+        };
+        let mut tel = DownloadPipelineTelemetry::new(16, 4, 256, limits);
+        let t0 = Instant::now();
+        tel.inflight_last_changed_at = Some(t0);
+
+        // 100 ms at 0 segs -> 200 ms at 128 segs -> 100 ms at 256 segs (saturated).
+        tel.integrate_inflight_until(t0 + Duration::from_millis(100));
+        tel.current_inflight_segs = 128;
+        tel.integrate_inflight_until(t0 + Duration::from_millis(300));
+        tel.current_inflight_segs = 256;
+        tel.flush_inflight(t0 + Duration::from_millis(400));
+
+        // Expected weighted avg = (0*100 + 128*200 + 256*100) / 400 = 128.0
+        assert!((tel.avg_inflight_segs() - 128.0).abs() < 0.01);
+        // Expected saturation = 100 / 400 = 0.25
+        assert!((tel.inflight_saturation_ratio() - 0.25).abs() < 0.001);
+
+        tel.record(TelemetryEvent::BudgetBlocked(
+            Duration::from_millis(50),
+            BudgetBlockReasons::INFLIGHT_LIMIT,
+        ));
+        tel.record(TelemetryEvent::BudgetBlocked(
+            Duration::from_millis(20),
+            BudgetBlockReasons(
+                BudgetBlockReasons::DECODE_MEMORY.0 | BudgetBlockReasons::DISK_QUEUE.0,
+            ),
+        ));
+        tel.record(TelemetryEvent::BudgetBlocked(
+            Duration::from_millis(15),
+            BudgetBlockReasons::WIRE_BYTES,
+        ));
+
+        assert_eq!(tel.budget_blocked_us, 85_000);
+        assert_eq!(tel.inflight_limit_blocked_us, 50_000);
+        assert_eq!(tel.wire_bytes_blocked_us, 15_000);
+        assert_eq!(tel.decode_memory_blocked_us, 20_000);
+        assert_eq!(tel.disk_queue_blocked_us, 20_000);
     }
 }

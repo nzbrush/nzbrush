@@ -13,10 +13,56 @@ use crate::protocol::NntpError;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
+
+/// RAII wrapper keeping `ProviderRuntime`'s time-weighted active worker connection gauge exact
+/// across normal checkins, reconnect drops, high-priority yields, and task cancellations.
+struct TrackedWorkerConn<'a> {
+    conn: Option<NntpConnection>,
+    provider: &'a ProviderRuntime,
+}
+
+impl<'a> TrackedWorkerConn<'a> {
+    fn new(conn: NntpConnection, provider: &'a ProviderRuntime) -> Self {
+        provider.on_worker_conn_active();
+        Self {
+            conn: Some(conn),
+            provider,
+        }
+    }
+
+    fn into_inner(mut self) -> NntpConnection {
+        self.conn.take().expect("tracked worker conn already taken")
+    }
+}
+
+impl Deref for TrackedWorkerConn<'_> {
+    type Target = NntpConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+            .as_ref()
+            .expect("tracked worker conn already taken")
+    }
+}
+
+impl DerefMut for TrackedWorkerConn<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn
+            .as_mut()
+            .expect("tracked worker conn already taken")
+    }
+}
+
+impl Drop for TrackedWorkerConn<'_> {
+    fn drop(&mut self) {
+        self.provider.on_worker_conn_inactive();
+    }
+}
 
 impl ProviderPool {
     #[cfg(test)]
@@ -121,7 +167,7 @@ impl ProviderPool {
         let initial_depth = self.pipeline_depth_for(&provider).max(1);
 
         let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
-        let mut conn: Option<NntpConnection> = None;
+        let mut conn: Option<TrackedWorkerConn<'_>> = None;
         let mut active_group: Option<String> = None;
         let mut prev_reply_done_at: Option<Instant> = None;
         let mut local_in_flight: VecDeque<DynamicQueuedItem> =
@@ -162,7 +208,7 @@ impl ProviderPool {
                 && to_send.is_empty()
             {
                 if let Some(c) = conn.take() {
-                    self.checkin_conn(&provider, c);
+                    self.checkin_conn(&provider, c.into_inner());
                     active_group = None;
                     prev_reply_done_at = None;
                 }
@@ -356,7 +402,7 @@ impl ProviderPool {
                             }
                             active_group = c.current_group().map(str::to_owned);
                             prev_reply_done_at = None;
-                            conn = Some(c);
+                            conn = Some(TrackedWorkerConn::new(c, &provider));
                         }
                         Some(Err(e)) => {
                             prev_reply_done_at = None;
@@ -1004,7 +1050,7 @@ impl ProviderPool {
         }
 
         if let Some(c) = conn {
-            self.checkin_conn(&provider, c);
+            self.checkin_conn(&provider, c.into_inner());
         }
         drop(permit);
     }

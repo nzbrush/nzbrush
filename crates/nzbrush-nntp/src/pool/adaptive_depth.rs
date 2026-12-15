@@ -47,9 +47,41 @@ pub struct CommandMetricsSample {
 pub struct PoolPipelineTelemetry {
     pub max_observed_effective_depth: usize,
     pub worker_starved_wait_us: u64,
+    pub worker_active_conn_us: u64,
+    pub effective_depth_sum: u64,
+    pub effective_depth_samples: u64,
     pub backpressure_active_us: u64,
     pub max_first_byte_rtt_ewma_us: u64,
     pub max_sojourn_ewma_us: u64,
+}
+
+impl PoolPipelineTelemetry {
+    #[inline]
+    pub fn avg_effective_pipeline_depth(&self) -> f64 {
+        if self.effective_depth_samples > 0 {
+            self.effective_depth_sum as f64 / self.effective_depth_samples as f64
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn avg_active_connections(&self, elapsed_us: u64) -> f64 {
+        if elapsed_us > 0 {
+            self.worker_active_conn_us as f64 / elapsed_us as f64
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn worker_starved_ratio(&self) -> f64 {
+        if self.worker_active_conn_us > 0 {
+            (self.worker_starved_wait_us as f64 / self.worker_active_conn_us as f64).min(1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Lock-free monotonic wall-time accumulator tracking active downstream backpressure intervals.
@@ -119,6 +151,72 @@ impl BackpressureTelemetry {
         } else {
             self.active_since_tick.store(0, Ordering::Release);
         }
+    }
+}
+
+struct ActiveWorkerConnState {
+    active_count: usize,
+    last_updated: Instant,
+    accumulated_us: u64,
+}
+
+/// Time-weighted active worker connection accumulator (`sum(active_conns * dt_us)`).
+pub(super) struct ActiveWorkerConnTelemetry {
+    state: Mutex<ActiveWorkerConnState>,
+}
+
+impl Default for ActiveWorkerConnTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActiveWorkerConnTelemetry {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(ActiveWorkerConnState {
+                active_count: 0,
+                last_updated: Instant::now(),
+                accumulated_us: 0,
+            }),
+        }
+    }
+
+    #[inline]
+    fn advance(st: &mut ActiveWorkerConnState, now: Instant) {
+        let dt_us = now
+            .saturating_duration_since(st.last_updated)
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        if st.active_count > 0 && dt_us > 0 {
+            let delta = (st.active_count as u64).saturating_mul(dt_us);
+            st.accumulated_us = st.accumulated_us.saturating_add(delta);
+        }
+        st.last_updated = now;
+    }
+
+    pub(super) fn on_active(&self) {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.active_count = st.active_count.saturating_add(1);
+    }
+
+    pub(super) fn on_inactive(&self) {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.active_count = st.active_count.saturating_sub(1);
+    }
+
+    pub(super) fn active_us(&self) -> u64 {
+        let mut st = self.state.lock();
+        Self::advance(&mut st, Instant::now());
+        st.accumulated_us
+    }
+
+    pub(super) fn reset(&self) {
+        let mut st = self.state.lock();
+        st.last_updated = Instant::now();
+        st.accumulated_us = 0;
     }
 }
 
@@ -202,6 +300,8 @@ pub struct AdaptivePipelineController {
     per_conn_bps_ewma: AtomicU64,
     bytes_per_sec_ewma: AtomicU64,
     max_observed_effective_depth: AtomicUsize,
+    effective_depth_sum: AtomicU64,
+    effective_depth_samples: AtomicU64,
     max_first_byte_rtt_ewma_us: AtomicU64,
     max_sojourn_ewma_us: AtomicU64,
     consecutive_healthy_batches: AtomicU64,
@@ -226,6 +326,8 @@ impl AdaptivePipelineController {
             per_conn_bps_ewma: AtomicU64::new(0),
             bytes_per_sec_ewma: AtomicU64::new(0),
             max_observed_effective_depth: AtomicUsize::new(0),
+            effective_depth_sum: AtomicU64::new(0),
+            effective_depth_samples: AtomicU64::new(0),
             max_first_byte_rtt_ewma_us: AtomicU64::new(0),
             max_sojourn_ewma_us: AtomicU64::new(0),
             consecutive_healthy_batches: AtomicU64::new(0),
@@ -318,6 +420,9 @@ impl AdaptivePipelineController {
             }
         };
         record_max_usize(&self.max_observed_effective_depth, eff);
+        self.effective_depth_sum
+            .fetch_add(eff as u64, Ordering::Relaxed);
+        self.effective_depth_samples.fetch_add(1, Ordering::Relaxed);
         eff
     }
 
@@ -359,6 +464,14 @@ impl AdaptivePipelineController {
     }
 
     #[inline]
+    pub fn effective_depth_sum_and_samples(&self) -> (u64, u64) {
+        (
+            self.effective_depth_sum.load(Ordering::Relaxed),
+            self.effective_depth_samples.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
     pub fn max_first_byte_rtt_ewma_us(&self) -> u64 {
         self.max_first_byte_rtt_ewma_us.load(Ordering::Relaxed)
     }
@@ -371,6 +484,8 @@ impl AdaptivePipelineController {
     pub fn reset_telemetry(&self) {
         self.max_observed_effective_depth
             .store(0, Ordering::Relaxed);
+        self.effective_depth_sum.store(0, Ordering::Relaxed);
+        self.effective_depth_samples.store(0, Ordering::Relaxed);
         self.max_first_byte_rtt_ewma_us.store(0, Ordering::Relaxed);
         self.max_sojourn_ewma_us.store(0, Ordering::Relaxed);
     }

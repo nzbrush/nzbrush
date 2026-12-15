@@ -1,4 +1,6 @@
-use super::adaptive_depth::{AdaptivePipelineController, PoolPipelineTelemetry};
+use super::adaptive_depth::{
+    ActiveWorkerConnTelemetry, AdaptivePipelineController, PoolPipelineTelemetry,
+};
 use super::health::{ActiveLimitBackoff, ProviderHealth};
 use super::slots::{ConnSlots, ConnectInFlightGuard, HighPriorityGuard};
 use super::stats::ProviderStats;
@@ -79,6 +81,7 @@ pub struct ProviderRuntime {
     required_flag: AtomicBool,
     has_local_quota_flag: AtomicBool,
     worker_starved_wait_us: AtomicU64,
+    active_worker_conns: ActiveWorkerConnTelemetry,
     tls_config_cache: Mutex<Option<(u64, Arc<rustls::ClientConfig>)>>,
     adaptive_pipeline: AdaptivePipelineController,
     health: ProviderHealth,
@@ -121,6 +124,7 @@ impl ProviderRuntime {
             required_flag: AtomicBool::new(required),
             has_local_quota_flag: AtomicBool::new(quota_bytes > 0),
             worker_starved_wait_us: AtomicU64::new(0),
+            active_worker_conns: ActiveWorkerConnTelemetry::new(),
             tls_config_cache: Mutex::new(None),
             adaptive_pipeline,
             health,
@@ -323,6 +327,16 @@ impl ProviderRuntime {
         self.worker_starved_wait_us.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(super) fn on_worker_conn_active(&self) {
+        self.active_worker_conns.on_active();
+    }
+
+    #[inline]
+    pub(super) fn on_worker_conn_inactive(&self) {
+        self.active_worker_conns.on_inactive();
+    }
+
     pub(super) fn fold_pipeline_telemetry(&self, snap: &mut PoolPipelineTelemetry) {
         snap.max_observed_effective_depth = snap
             .max_observed_effective_depth
@@ -330,6 +344,12 @@ impl ProviderRuntime {
         snap.worker_starved_wait_us = snap
             .worker_starved_wait_us
             .saturating_add(self.worker_starved_wait_us());
+        snap.worker_active_conn_us = snap
+            .worker_active_conn_us
+            .saturating_add(self.active_worker_conns.active_us());
+        let (depth_sum, depth_samples) = self.adaptive_pipeline.effective_depth_sum_and_samples();
+        snap.effective_depth_sum = snap.effective_depth_sum.saturating_add(depth_sum);
+        snap.effective_depth_samples = snap.effective_depth_samples.saturating_add(depth_samples);
         snap.max_first_byte_rtt_ewma_us = snap
             .max_first_byte_rtt_ewma_us
             .max(self.adaptive_pipeline.max_first_byte_rtt_ewma_us());
@@ -340,6 +360,7 @@ impl ProviderRuntime {
 
     pub(super) fn reset_pipeline_telemetry(&self) {
         self.worker_starved_wait_us.store(0, Ordering::Relaxed);
+        self.active_worker_conns.reset();
         self.adaptive_pipeline.reset_telemetry();
     }
 

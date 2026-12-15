@@ -931,6 +931,28 @@ async fn pool_pipeline_telemetry_tracks_depth_rtt_sojourn_starved_wait_and_backp
         snap.worker_starved_wait_us
     );
     assert!(
+        snap.worker_active_conn_us >= snap.worker_starved_wait_us,
+        "worker_active_conn_us ({}) must cover worker_starved_wait_us ({})",
+        snap.worker_active_conn_us,
+        snap.worker_starved_wait_us
+    );
+    assert!(
+        snap.worker_starved_ratio() > 0.0 && snap.worker_starved_ratio() <= 1.0,
+        "worker_starved_ratio must be in (0, 1], got {}",
+        snap.worker_starved_ratio()
+    );
+    assert!(
+        snap.avg_active_connections(100_000) > 0.0,
+        "avg_active_connections must be > 0, got {}",
+        snap.avg_active_connections(100_000)
+    );
+    assert!(
+        snap.effective_depth_samples > 0 && snap.avg_effective_pipeline_depth() >= 1.0,
+        "expected positive effective_depth_samples ({}) and avg >= 1.0 ({})",
+        snap.effective_depth_samples,
+        snap.avg_effective_pipeline_depth()
+    );
+    assert!(
         snap.backpressure_active_us >= 20_000,
         "expected backpressure_active_us >= 20_000 us, got {}",
         snap.backpressure_active_us

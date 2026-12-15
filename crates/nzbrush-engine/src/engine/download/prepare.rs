@@ -792,8 +792,12 @@ impl NzbEngine {
                 .max(wire_max_inflight.saturating_mul(768 * 1024))
                 .clamp(nzbrush_nntp::protocol::MAX_BODY_BYTES, 512 * 1024 * 1024)
         };
-        let mut telemetry =
-            DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);
+        let mut telemetry = DownloadPipelineTelemetry::new(
+            effective_max_conns,
+            effective_depth,
+            wire_max_inflight,
+            pipeline_limits,
+        );
         if !meta_db_elapsed.is_zero() {
             telemetry.record(TelemetryEvent::DbFlush(meta_db_elapsed));
         }

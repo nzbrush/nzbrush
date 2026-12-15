@@ -5,9 +5,9 @@ use super::super::checkpoint::{
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
-    DiskEventStep, DiskPollStep, DiskQueueBudget, DiskWriteCoordinator, DownloadDbWriter,
-    DownloadPrepOutcome, DownloadTeardownState, PendingFinalizingFile, PreparedDownload,
-    SegmentDispatchSlab, StreamingPar2Work, TelemetryEvent,
+    BudgetBlockReasons, DiskEventStep, DiskPollStep, DiskQueueBudget, DiskWriteCoordinator,
+    DownloadDbWriter, DownloadPrepOutcome, DownloadTeardownState, PendingFinalizingFile,
+    PreparedDownload, SegmentDispatchSlab, StreamingPar2Work, TelemetryEvent,
 };
 
 struct DownstreamBackpressureGuard<'a> {
@@ -390,7 +390,7 @@ impl NzbEngine {
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
-        let mut budget_blocked_since: Option<Instant> = None;
+        let mut budget_blocked_since: Option<(Instant, BudgetBlockReasons)> = None;
 
         type DecodeTaskOutput = (
             usize,
@@ -538,8 +538,8 @@ impl NzbEngine {
                 control.request_stop_sending();
             }
             if control.is_stop_sending() {
-                if let Some(stalled_at) = budget_blocked_since.take() {
-                    telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed()));
+                if let Some((stalled_at, reasons)) = budget_blocked_since.take() {
+                    telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed(), reasons));
                 }
                 work_tx.take();
                 for (work, _) in ready_to_send.drain(..) {
@@ -673,17 +673,21 @@ impl NzbEngine {
                     .can_dispatch_work;
                 if let Some(ref tx) = work_tx {
                     let mut dispatched_this_step = 0usize;
-                    let mut stopped_on_budget = false;
+                    let mut stopped_reasons = BudgetBlockReasons::NONE;
                     while let Some(&(_, next_budget)) = ready_to_send.front() {
                         let resident_payload_bytes = decode_budget.used_bytes();
-                        let within_budget = disk_budget_ok
-                            && (in_flight_segments == 0
-                                || (resident_payload_bytes < pipeline_limits.inflight_byte_budget
-                                    && in_flight_budget_bytes.saturating_add(next_budget)
-                                        <= wire_byte_ceiling
-                                    && in_flight_segments < wire_max_inflight));
-                        if !within_budget {
-                            stopped_on_budget = true;
+                        let reasons = BudgetBlockReasons::from_conditions(
+                            disk_budget_ok,
+                            in_flight_segments,
+                            wire_max_inflight,
+                            in_flight_budget_bytes,
+                            next_budget,
+                            wire_byte_ceiling,
+                            resident_payload_bytes,
+                            pipeline_limits.inflight_byte_budget,
+                        );
+                        if !reasons.is_empty() {
+                            stopped_reasons = reasons;
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
@@ -691,9 +695,12 @@ impl NzbEngine {
                         match tx.try_send((work, date)) {
                             Ok(()) => {
                                 dispatched_this_step += 1;
-                                if let Some(stalled_at) = budget_blocked_since.take() {
+                                if let Some((stalled_at, prev_reasons)) =
+                                    budget_blocked_since.take()
+                                {
                                     telemetry.record(TelemetryEvent::BudgetBlocked(
                                         stalled_at.elapsed(),
+                                        prev_reasons,
                                     ));
                                 }
                                 in_flight_budget_bytes =
@@ -716,15 +723,28 @@ impl NzbEngine {
                             }
                         }
                     }
-                    if dispatched_this_step == 0 && stopped_on_budget {
-                        telemetry.record(TelemetryEvent::BudgetThrottleHit);
-                        if budget_blocked_since.is_none() {
-                            budget_blocked_since = Some(Instant::now());
+                    if !stopped_reasons.is_empty() {
+                        if dispatched_this_step == 0 {
+                            telemetry.record(TelemetryEvent::BudgetThrottleHit);
                         }
-                    } else if !stopped_on_budget {
-                        if let Some(stalled_at) = budget_blocked_since.take() {
-                            telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed()));
+                        match budget_blocked_since {
+                            None => {
+                                budget_blocked_since = Some((Instant::now(), stopped_reasons));
+                            }
+                            Some((stalled_at, prev_reasons)) if prev_reasons != stopped_reasons => {
+                                telemetry.record(TelemetryEvent::BudgetBlocked(
+                                    stalled_at.elapsed(),
+                                    prev_reasons,
+                                ));
+                                budget_blocked_since = Some((Instant::now(), stopped_reasons));
+                            }
+                            Some(_) => {}
                         }
+                    } else if let Some((stalled_at, prev_reasons)) = budget_blocked_since.take() {
+                        telemetry.record(TelemetryEvent::BudgetBlocked(
+                            stalled_at.elapsed(),
+                            prev_reasons,
+                        ));
                     }
                 }
 
@@ -1104,6 +1124,10 @@ impl NzbEngine {
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
+                            telemetry.record(TelemetryEvent::Inflight(
+                                in_flight_segments,
+                                in_flight_budget_bytes,
+                            ));
 
                             if matches!(err, NntpError::ArticleNotFound) {
                                 if !(work_res.provider_id.is_empty()
@@ -1384,6 +1408,10 @@ impl NzbEngine {
                 };
                 in_flight_budget_bytes = in_flight_budget_bytes.saturating_sub(budget_bytes);
                 in_flight_segments = in_flight_segments.saturating_sub(1);
+                telemetry.record(TelemetryEvent::Inflight(
+                    in_flight_segments,
+                    in_flight_budget_bytes,
+                ));
 
                 let current_spec = active_files
                     .get(&file_index)
@@ -1832,9 +1860,10 @@ impl NzbEngine {
             }
         }
 
-        if let Some(stalled_at) = budget_blocked_since.take() {
-            telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed()));
+        if let Some((stalled_at, reasons)) = budget_blocked_since.take() {
+            telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed(), reasons));
         }
+        telemetry.flush_inflight(Instant::now());
 
         // Clean shutdown of stream & decode tasks
         work_tx.take();
