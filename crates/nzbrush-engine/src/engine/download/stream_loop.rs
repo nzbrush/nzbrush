@@ -553,10 +553,12 @@ impl NzbEngine {
                 }
             } else {
                 // 2. Admit next files lazily while keeping `active_files` bounded by adaptive
-                //    `max_active_files` (6 on HDD, up to 32 on SSD) and never blocking on a permit
-                //    while `active_files` already has in-flight work.
+                //    `max_active_files` (6 on HDD, up to 32 on SSD) and never blocking on a handle
+                //    permit while `active_files`, `pending_finalizations`, or in-flight pipeline
+                //    stages still hold work that requires `stream_loop` polling to complete.
                 while active_files.len() < max_active_files
-                    && (active_files.is_empty() || self.open_handles_sem.available_permits() > 0)
+                    && ((active_files.is_empty() && pending_finalizations.is_empty())
+                        || self.open_handles_sem.available_permits() > 0)
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
@@ -568,6 +570,41 @@ impl NzbEngine {
                     {
                         break;
                     }
+                    let must_not_block_for_permit = !active_files.is_empty()
+                        || !pending_finalizations.is_empty()
+                        || in_flight_segments > 0
+                        || !decode_tasks.is_empty();
+                    let handle_permit = match self.open_handles_sem.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(tokio::sync::TryAcquireError::Closed) => {
+                            return Err(NzbError::Storage(
+                                "Open file handle limiter closed".into(),
+                            ));
+                        }
+                        Err(tokio::sync::TryAcquireError::NoPermits)
+                            if must_not_block_for_permit =>
+                        {
+                            break;
+                        }
+                        Err(tokio::sync::TryAcquireError::NoPermits) => {
+                            match self.acquire_handle_permit_interruptible(job).await? {
+                                Ok(permit) => permit,
+                                Err(stop_out) => {
+                                    if matches!(stop_out, DownloadPhaseOutcome::Cancelled) {
+                                        control.request_abort();
+                                    } else {
+                                        control.request_stop_sending();
+                                    }
+                                    work_tx.take();
+                                    for (work, _) in ready_to_send.drain(..) {
+                                        dispatch_meta.remove(work.item.id);
+                                    }
+                                    early_outcome = Some(stop_out);
+                                    break;
+                                }
+                            }
+                        }
+                    };
                     let (order_idx, file) = pending_files.pop_front().unwrap();
                     if let Some(fail_out) = self
                         .admit_next_pending_file(
@@ -575,6 +612,7 @@ impl NzbEngine {
                             &cfg,
                             order_idx,
                             file,
+                            handle_permit,
                             DB_BATCH_SIZE,
                             pending_files.is_empty(),
                             &mut par2_pending_files,

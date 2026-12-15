@@ -629,3 +629,314 @@ async fn non_blocking_finalize_preserves_obfuscated_par2_detection_direct_unpack
         );
     }
 }
+
+#[tokio::test]
+async fn handle_permit_exhaustion_with_async_finalization_and_fallback_crc_never_deadlocks() {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..8)
+        .map(|idx| {
+            (
+                format!("hperm_{idx:02}.bin"),
+                deterministic_payload((2100 + idx) as u64, 2 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+
+    // Scenario 1: 3 iterations of `max_open_file_handles = 4`, 8 files (2 x 64 KiB segments),
+    // 4 NNTP connections, `direct_write = true`, and 25 ms per-batch write delay on `work_dir`.
+    for iter in 0..3 {
+        let (xml, bodies, _) = build_yenc_nzb(&format!("hperm_std_{iter}"), &refs);
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .configure(|cfg| {
+                cfg.max_open_file_handles = 4;
+            })
+            .build();
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+
+        let nzo_id = engine
+            .add_nzb(
+                &format!("hperm_std_{iter}.nzb"),
+                &xml,
+                AddJobOptions::default(),
+            )
+            .await;
+        let work_dir = engine.job(&nzo_id).work_dir;
+        let _delay_guard = register_path_write_delay(work_dir, Duration::from_millis(25));
+
+        tokio::time::timeout(Duration::from_secs(5), engine.run_until_idle())
+            .await
+            .unwrap_or_else(|_| panic!("iteration {iter} deadlocked on open_handles_sem"))
+            .unwrap();
+
+        assert_eq!(
+            srv.body_calls(),
+            16,
+            "iteration {iter} must serve all 16 BODY calls"
+        );
+        assert_eq!(
+            engine.open_handles_sem.available_permits(),
+            4,
+            "iteration {iter} leaked open_handles_sem permits"
+        );
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, expected) in &specs {
+            assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+        }
+    }
+
+    // Scenario 2: `max_open_file_handles = 4` + 8 files with fallback whole-file disk CRC32
+    // (`need_disk_crc32 = true` via stripped `pcrc32=`) + 25 ms write delay on `work_dir`.
+    {
+        let (xml, mut bodies, mids) = build_yenc_nzb("hperm_disk_crc", &refs);
+        for file_mids in &mids {
+            let first_raw = bodies.remove(&file_mids[0]).unwrap();
+            bodies.insert(file_mids[0].clone(), strip_part_crc_from_yenc(&first_raw));
+        }
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .configure(|cfg| {
+                cfg.max_open_file_handles = 4;
+            })
+            .build();
+
+        let nzo_id = engine
+            .add_nzb("hperm_disk_crc.nzb", &xml, AddJobOptions::default())
+            .await;
+        let work_dir = engine.job(&nzo_id).work_dir;
+        let _delay_guard = register_path_write_delay(work_dir, Duration::from_millis(25));
+
+        tokio::time::timeout(Duration::from_secs(5), engine.run_until_idle())
+            .await
+            .expect("fallback disk CRC32 with 4 handles deadlocked")
+            .unwrap();
+
+        assert_eq!(srv.body_calls(), 16);
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+        let crc_flags = engine.store.get_job_file_crc_flags(&nzo_id).unwrap();
+        for fidx in 0..8 {
+            assert_eq!(crc_flags.get(&fidx).copied(), Some((true, false)));
+        }
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, expected) in &specs {
+            assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+        }
+    }
+
+    // Scenario 5: Two concurrent download jobs sharing a 4-permit `open_handles_sem` under slow
+    // disk writes must never hit a TOCTOU permit-acquisition deadlock.
+    {
+        let (xml_a, mut bodies, _) = build_yenc_nzb("hperm_multi_a", &refs[..6]);
+        let (xml_b, bodies_b, _) = build_yenc_nzb("hperm_multi_b", &refs[..6]);
+        bodies.extend(bodies_b);
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let builder = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 8)
+            .configure(|cfg| {
+                cfg.max_open_file_handles = 4;
+            });
+        let _delay_guard = register_path_write_delay(
+            builder.config_ref().download_dir.clone(),
+            Duration::from_millis(15),
+        );
+        let engine = builder.build();
+
+        let nzo_a = engine
+            .add_nzb("multi_a.nzb", &xml_a, AddJobOptions::default())
+            .await;
+        let nzo_b = engine
+            .add_nzb("multi_b.nzb", &xml_b, AddJobOptions::default())
+            .await;
+        let mut job_a = engine.job(&nzo_a);
+        let mut job_b = engine.job(&nzo_b);
+
+        let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                engine.download_job_files(&mut job_a),
+                engine.download_job_files(&mut job_b),
+            )
+        })
+        .await
+        .expect("concurrent multi-job permit contention deadlocked");
+        assert!(matches!(
+            res_a.unwrap(),
+            crate::engine::checkpoint::DownloadPhaseOutcome::ReadyForPostProc { .. }
+        ));
+        assert!(matches!(
+            res_b.unwrap(),
+            crate::engine::checkpoint::DownloadPhaseOutcome::ReadyForPostProc { .. }
+        ));
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+    }
+}
+
+#[tokio::test]
+async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_during_finalization() {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..8)
+        .map(|idx| {
+            (
+                format!("pc_perm_{idx:02}.bin"),
+                deterministic_payload((2200 + idx) as u64, 2 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+
+    // Scenario 3: Pause while all 4 `max_open_file_handles` permits are occupied across slow disk
+    // writes + `pending_finalizations` (with `need_disk_crc32 = true`).
+    {
+        let (xml, mut bodies, mids) = build_yenc_nzb("hperm_pause", &refs);
+        for file_mids in &mids {
+            let first_raw = bodies.remove(&file_mids[0]).unwrap();
+            bodies.insert(file_mids[0].clone(), strip_part_crc_from_yenc(&first_raw));
+        }
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .configure(|cfg| {
+                cfg.max_open_file_handles = 4;
+            })
+            .build();
+
+        let nzo_id = engine
+            .add_nzb("hperm_pause.nzb", &xml, AddJobOptions::default())
+            .await;
+        let work_dir = engine.job(&nzo_id).work_dir;
+        let delay_guard = register_path_write_delay(work_dir, Duration::from_millis(60));
+
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(3), srv.wait_for_body_calls_at_least(8))
+            .await
+            .expect("first 4 files did not dispatch");
+        tokio::time::sleep(Duration::from_millis(75)).await;
+
+        assert!(engine.pause_job(&nzo_id).unwrap());
+        tokio::time::timeout(Duration::from_secs(3), dl_task)
+            .await
+            .expect("pause deadlocked while handle permits were exhausted")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(engine.job(&nzo_id).status, JobStatus::Paused);
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+
+        drop(delay_guard);
+        engine.resume_job_async(&nzo_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.run_until_idle())
+            .await
+            .expect("resume after pause deadlocked")
+            .unwrap();
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, expected) in &specs {
+            assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+        }
+    }
+
+    // Scenario 4: Cancel while all 4 `max_open_file_handles` permits are occupied under slow disk
+    // finalization, plus interruptible pause/cancel when 0 permits are available externally.
+    {
+        let (xml, mut bodies, mids) = build_yenc_nzb("hperm_cancel", &refs);
+        for file_mids in &mids {
+            let first_raw = bodies.remove(&file_mids[0]).unwrap();
+            bodies.insert(file_mids[0].clone(), strip_part_crc_from_yenc(&first_raw));
+        }
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .configure(|cfg| {
+                cfg.max_open_file_handles = 4;
+            })
+            .build();
+
+        let nzo_id = engine
+            .add_nzb("hperm_cancel.nzb", &xml, AddJobOptions::default())
+            .await;
+        let work_dir = engine.job(&nzo_id).work_dir;
+        let _delay_guard = register_path_write_delay(work_dir, Duration::from_millis(120));
+
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(3), srv.wait_for_body_calls_at_least(8))
+            .await
+            .expect("first 4 files did not dispatch");
+        tokio::time::sleep(Duration::from_millis(130)).await;
+
+        assert!(engine.delete_job(&nzo_id, true).unwrap());
+        tokio::time::timeout(Duration::from_secs(3), dl_task)
+            .await
+            .expect("cancel deadlocked while handle permits were exhausted")
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+
+        // Also verify instant pause & cancel wakeup when all 4 permits are held externally
+        // (`active_files.is_empty() && pending_finalizations.is_empty()`).
+        let held = engine
+            .open_handles_sem
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let nzo_wait = engine
+            .add_nzb("hperm_wait.nzb", &xml, AddJobOptions::default())
+            .await;
+        let eng_bg2 = Arc::<NzbEngine>::clone(&engine);
+        let wait_task = tokio::spawn(async move { eng_bg2.download_next_job().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(engine.pause_job(&nzo_wait).unwrap());
+        tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .expect("pause during zero-permit wait must wake promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.job(&nzo_wait).status, JobStatus::Paused);
+
+        engine.resume_job_async(&nzo_wait).await.unwrap();
+        let eng_bg3 = Arc::<NzbEngine>::clone(&engine);
+        let wait_task2 = tokio::spawn(async move { eng_bg3.download_next_job().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(engine.delete_job(&nzo_wait, true).unwrap());
+        tokio::time::timeout(Duration::from_secs(1), wait_task2)
+            .await
+            .expect("cancel during zero-permit wait must wake promptly")
+            .unwrap()
+            .unwrap();
+
+        drop(held);
+        assert_eq!(engine.open_handles_sem.available_permits(), 4);
+    }
+}

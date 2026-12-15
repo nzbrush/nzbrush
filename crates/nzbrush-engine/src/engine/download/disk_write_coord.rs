@@ -213,7 +213,9 @@ impl DiskWriteCoordinator {
 
     #[inline]
     pub(super) fn has_queued_completions(&self) -> bool {
-        !self.ready_finalize_files.is_empty() || !self.completed_finalize_files.is_empty()
+        !self.ready_finalize_files.is_empty()
+            || !self.completed_finalize_files.is_empty()
+            || self.latched_error.is_some()
     }
 
     pub(super) fn take_completed_finalizations(&mut self) -> CompletedFinalizeList {

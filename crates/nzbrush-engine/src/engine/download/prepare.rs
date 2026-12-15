@@ -953,6 +953,47 @@ impl NzbEngine {
         Ok(rep)
     }
 
+    pub(super) async fn acquire_handle_permit_interruptible(
+        &self,
+        job: &JobRecord,
+    ) -> Result<std::result::Result<tokio::sync::OwnedSemaphorePermit, DownloadPhaseOutcome>> {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let acquire_fut = self.open_handles_sem.clone().acquire_owned();
+        tokio::pin!(acquire_fut);
+        loop {
+            let interrupt_fut = self.drain_interrupt_notify.notified();
+            tokio::pin!(interrupt_fut);
+            interrupt_fut.as_mut().enable();
+            let shutdown_fut = self.shutdown_notify.notified();
+            tokio::pin!(shutdown_fut);
+            shutdown_fut.as_mut().enable();
+
+            if self.is_job_cancelled(&job.nzo_id) {
+                return Ok(Err(DownloadPhaseOutcome::Cancelled));
+            }
+            if self.is_shutdown_requested() {
+                return Ok(Err(DownloadPhaseOutcome::PausedByShutdown));
+            }
+            if self.should_pause_download(job) {
+                return Ok(Err(DownloadPhaseOutcome::PausedByUser));
+            }
+
+            tokio::select! {
+                biased;
+                res = &mut acquire_fut => {
+                    return match res {
+                        Ok(permit) => Ok(Ok(permit)),
+                        Err(_) => Err(NzbError::Storage("Open file handle limiter closed".into())),
+                    };
+                }
+                _ = shutdown_fut => {}
+                _ = interrupt_fut => {}
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit_next_pending_file(
         &self,
@@ -960,6 +1001,7 @@ impl NzbEngine {
         cfg: &Config,
         order_idx: usize,
         mut file: JobFileRecord,
+        handle_permit: tokio::sync::OwnedSemaphorePermit,
         db_batch_size: usize,
         pending_files_empty: bool,
         par2_pending_files: &mut usize,
@@ -986,36 +1028,6 @@ impl NzbEngine {
         dispatch_meta: &mut super::SegmentDispatchSlab,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
-        let handle_permit = match self.open_handles_sem.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(NzbError::Storage("Open file handle limiter closed".into()));
-            }
-            Err(tokio::sync::TryAcquireError::NoPermits) => loop {
-                if self.is_job_cancelled(&job.nzo_id) {
-                    return Ok(Some(DownloadPhaseOutcome::Cancelled));
-                }
-                if self.is_shutdown_requested() {
-                    return Ok(Some(DownloadPhaseOutcome::PausedByShutdown));
-                }
-                if self.should_pause_download(job) {
-                    return Ok(Some(DownloadPhaseOutcome::PausedByUser));
-                }
-                match tokio::time::timeout(
-                    Duration::from_millis(100),
-                    self.open_handles_sem.clone().acquire_owned(),
-                )
-                .await
-                {
-                    Ok(Ok(permit)) => break permit,
-                    Ok(Err(_)) => {
-                        return Err(NzbError::Storage("Open file handle limiter closed".into()));
-                    }
-                    Err(_) => continue,
-                }
-            },
-        };
-
         let fpath = job.work_dir.join(&file.filename);
         let make_assembler = || {
             FileAssembler::new(
