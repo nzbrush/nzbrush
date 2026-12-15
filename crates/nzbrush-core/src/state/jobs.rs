@@ -12,7 +12,7 @@ use super::sql::{
     persist_job_file_order, query_file_crc_flags, query_rows, refresh_file_metadata_in_tx,
     replace_fetching_job_row, row_to_fetching_job, row_to_job, row_to_job_file, row_to_segment,
     select_non_redundant_nzb_file_indices, update_job_progress_row, update_job_row,
-    upsert_file_segments, EncodedJob, EncodedJobProgress, ExistingSegmentInfo,
+    upsert_file_segments, upsert_job_payload, EncodedJob, EncodedJobProgress, ExistingSegmentInfo,
     JOB_FILE_SELECT_COLS, JOB_SELECT_COLS,
 };
 use super::*;
@@ -21,10 +21,11 @@ use std::collections::HashSet;
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
         let nzb_xml = nzb.to_xml();
-        let enc = EncodedJob::with_xml(job, &nzb_xml);
+        let enc = EncodedJob::new(job);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
+        upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
         let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
         if stats.dropped_duplicate_files > 0 {
             tx.execute(
@@ -39,7 +40,7 @@ impl StateStore {
 
     /// Insert a lightweight `Fetching` placeholder job row with empty `nzb_xml` and 0 files/segments.
     pub fn insert_placeholder_job(&self, job: &JobRecord) -> Result<()> {
-        let enc = EncodedJob::with_xml(job, "");
+        let enc = EncodedJob::new(job);
         let conn = self.conn.lock();
         insert_job_row(&conn, &enc)
     }
@@ -52,7 +53,7 @@ impl StateStore {
         raw_url: &str,
         opts_json: &str,
     ) -> Result<()> {
-        let enc = EncodedJob::with_xml(job, "");
+        let enc = EncodedJob::new(job);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
@@ -67,7 +68,7 @@ impl StateStore {
 
     /// List all `Fetching` placeholder jobs along with their persisted [`PendingFetch`], if any.
     pub fn list_fetching_jobs_with_urls(&self) -> Result<Vec<(JobRecord, Option<PendingFetch>)>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT j.*, pf.raw_url, pf.opts_json
              FROM (SELECT {JOB_SELECT_COLS} FROM jobs WHERE status = 'Fetching') j
@@ -85,7 +86,7 @@ impl StateStore {
         nzb: &NzbDocument,
     ) -> Result<bool> {
         let nzb_xml = nzb.to_xml();
-        let enc = EncodedJob::with_xml(job, &nzb_xml);
+        let enc = EncodedJob::new(job);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
@@ -103,6 +104,7 @@ impl StateStore {
         }
 
         replace_fetching_job_row(&tx, &enc)?;
+        upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
 
         tx.execute(
             "DELETE FROM pending_fetches WHERE nzo_id = ?1",
@@ -145,6 +147,11 @@ impl StateStore {
 
         if existing.is_some() {
             tx.execute(
+                "DELETE FROM job_payloads WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
                 "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
                 params![nzo_id],
             )
@@ -175,6 +182,11 @@ impl StateStore {
             )
             .map_err(db_err)?;
             tx.execute(
+                "DELETE FROM job_payloads WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
                 "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
                 params![nzo_id],
             )
@@ -186,7 +198,7 @@ impl StateStore {
 
     /// The replayable request saved for a failed URL attempt, if any.
     pub fn retry_source(&self, nzo_id: &str) -> Result<Option<PendingFetch>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT raw_url, opts_json FROM retry_sources WHERE nzo_id = ?1",
             params![nzo_id],
@@ -206,7 +218,7 @@ impl StateStore {
     /// request. Publishing moves the output away and removes the working directory, so a
     /// published attempt has nothing left to continue from.
     pub fn history_retry_available(&self, nzo_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM jobs
                             WHERE nzo_id = ?1 AND status = 'Failed' AND published = 0)
@@ -249,6 +261,7 @@ impl StateStore {
             .map_err(db_err)?;
         for table in [
             "jobs",
+            "job_payloads",
             "job_files",
             "job_segments",
             "clean_restart_files",
@@ -271,7 +284,7 @@ impl StateStore {
     }
 
     pub fn next_queue_order(&self) -> Result<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let max: Option<i64> = conn
             .query_row("SELECT MAX(queue_order) FROM jobs", [], |r| r.get(0))
             .map_err(db_err)?;
@@ -279,7 +292,7 @@ impl StateStore {
     }
 
     pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1");
         conn.query_row(&sql, params![nzo_id], row_to_job)
             .optional()
@@ -287,7 +300,7 @@ impl StateStore {
     }
 
     pub fn list_active_jobs(&self) -> Result<Vec<JobRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {JOB_SELECT_COLS} FROM jobs
              WHERE status NOT IN ('Completed', 'Failed', 'Deleted')
@@ -299,7 +312,7 @@ impl StateStore {
     /// List all jobs that still own their working directory (all active queue jobs plus
     /// retryable `Failed` jobs). Excludes `Completed` and `Deleted` records.
     pub fn list_work_dir_owner_jobs(&self) -> Result<Vec<JobRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {JOB_SELECT_COLS} FROM jobs
              WHERE status NOT IN ('Completed', 'Deleted')
@@ -438,9 +451,16 @@ impl StateStore {
 
     pub fn delete_job(&self, nzo_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let changed = conn
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM job_payloads WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(db_err)?;
+        let changed = tx
             .execute("DELETE FROM jobs WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(changed > 0)
     }
 
@@ -458,7 +478,7 @@ impl StateStore {
 
     /// Retrieve the persisted indexer HTTP header password for a job, if any.
     pub fn get_job_indexer_password(&self, nzo_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let val: Option<Option<String>> = conn
             .query_row(
                 "SELECT indexer_password FROM jobs WHERE nzo_id = ?1",
@@ -472,10 +492,13 @@ impl StateStore {
 
     /// Retrieve the persisted NZB XML for a job, if stored and non-empty.
     pub fn get_job_nzb_xml(&self, nzo_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let val: Option<Option<String>> = conn
             .query_row(
-                "SELECT nzb_xml FROM jobs WHERE nzo_id = ?1",
+                "SELECT COALESCE(jp.nzb_xml, j.nzb_xml)
+                 FROM jobs j
+                 LEFT JOIN job_payloads jp ON jp.nzo_id = j.nzo_id
+                 WHERE j.nzo_id = ?1",
                 params![nzo_id],
                 |r| r.get(0),
             )
@@ -485,7 +508,7 @@ impl StateStore {
     }
 
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
              WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC"
@@ -522,7 +545,7 @@ impl StateStore {
     /// Load persisted `(has_unverified_part_crc, declared_file_crc_conflicted)` flags
     /// for all files of `nzo_id` where either flag is set.
     pub fn get_job_file_crc_flags(&self, nzo_id: &str) -> Result<HashMap<usize, (bool, bool)>> {
-        query_file_crc_flags(&self.conn.lock(), "job_files", nzo_id)
+        query_file_crc_flags(&self.read_conn(), "job_files", nzo_id)
     }
 
     /// Monotonically set `has_unverified_part_crc` / `declared_file_crc_conflicted` on `job_files`.
@@ -762,7 +785,7 @@ impl StateStore {
         nzo_id: &str,
         file_index: usize,
     ) -> Result<Vec<JobSegmentRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT nzo_id, file_index, seg_number, message_id, declared_bytes, state,
@@ -779,7 +802,7 @@ impl StateStore {
     /// The download pipeline reconciles these records with the actual files on disk.
     pub fn has_resume_progress(&self, nzo_id: &str) -> Result<bool> {
         let work_dir_str: Option<String> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let has_db_progress: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM postproc_checkpoints WHERE nzo_id = ?1)
@@ -971,7 +994,7 @@ impl StateStore {
 
     fn load_retry_disk_context(&self, nzo_id: &str) -> Result<DiskRetryContext> {
         let inputs = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             load_retry_disk_inputs(&conn, nzo_id)?
         };
         Ok(match inputs {

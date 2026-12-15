@@ -35,7 +35,7 @@ impl StateStore {
         &self,
         nzo_id: &str,
     ) -> Result<HashMap<usize, FileSegmentSummary>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT

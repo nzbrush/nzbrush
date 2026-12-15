@@ -386,11 +386,14 @@ impl<'a> EncodedJobProgress<'a> {
             stage_log_json: serde_json::to_string(&job.stage_log).unwrap_or_else(|_| "[]".into()),
         }
     }
+
+    pub(super) fn nzo_id(&self) -> &'a str {
+        &self.job.nzo_id
+    }
 }
 
 pub(super) struct EncodedJob<'a> {
     progress: EncodedJobProgress<'a>,
-    nzb_xml: &'a str,
     source_json: String,
     priority: i32,
     pp_level: i32,
@@ -402,10 +405,9 @@ pub(super) struct EncodedJob<'a> {
 }
 
 impl<'a> EncodedJob<'a> {
-    pub(super) fn with_xml(job: &'a JobRecord, nzb_xml: &'a str) -> Self {
+    pub(super) fn new(job: &'a JobRecord) -> Self {
         Self {
             progress: EncodedJobProgress::new(job),
-            nzb_xml,
             source_json: serde_json::to_string(&job.source).unwrap_or_default(),
             priority: job.priority.as_i32(),
             pp_level: job.pp_level.as_i32(),
@@ -417,7 +419,7 @@ impl<'a> EncodedJob<'a> {
         }
     }
 
-    fn full_params(&self) -> [&dyn rusqlite::ToSql; 31] {
+    fn full_params(&self) -> [&dyn rusqlite::ToSql; 30] {
         let p = &self.progress;
         [
             &p.job.nzo_id,
@@ -450,7 +452,6 @@ impl<'a> EncodedJob<'a> {
             &p.job.duplicate_of,
             &p.published,
             &p.stage_log_json,
-            &self.nzb_xml,
         ]
     }
 }
@@ -459,7 +460,7 @@ pub(super) fn insert_job_row(conn: &Connection, enc: &EncodedJob<'_>) -> Result<
     let sql = format!(
         "INSERT INTO jobs ({JOB_SELECT_COLS}, nzb_xml) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
+            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, NULL
         )"
     );
     conn.execute(&sql, enc.full_params()).map_err(db_err)?;
@@ -476,13 +477,38 @@ pub(super) fn replace_fetching_job_row(conn: &Connection, enc: &EncodedJob<'_>) 
             final_dir = ?19, queue_order = ?20, created_at = ?21, completed_at = ?22,
             bytes_total = ?23, bytes_downloaded = ?24, post_date = ?25, retry_count = ?26,
             pre_check_done = ?27, duplicate_of = ?28, published = ?29, stage_log_json = ?30,
-            nzb_xml = ?31
+            nzb_xml = NULL
          WHERE nzo_id = ?1 AND status = 'Fetching'",
         enc.full_params(),
     )
     .map_err(db_err)?;
     Ok(())
 }
+
+pub(super) fn upsert_job_payload(conn: &Connection, nzo_id: &str, nzb_xml: &str) -> Result<()> {
+    if nzb_xml.is_empty() {
+        conn.execute(
+            "DELETE FROM job_payloads WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(db_err)?;
+    } else {
+        conn.execute(
+            "INSERT OR REPLACE INTO job_payloads (nzo_id, nzb_xml) VALUES (?1, ?2)",
+            params![nzo_id, nzb_xml],
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+pub(super) const UPSERT_SERVER_STATS_SQL: &str = r#"
+    INSERT OR REPLACE INTO server_stats (
+        server_name, bytes_total, bytes_day, bytes_week, bytes_month,
+        articles_tried, articles_success, articles_failed, last_error,
+        quota_baseline_bytes
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+"#;
 
 pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) -> Result<()> {
     conn.execute(

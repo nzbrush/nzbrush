@@ -1,3 +1,4 @@
+mod batch;
 mod jobs;
 mod perf;
 mod records;
@@ -5,6 +6,7 @@ mod retry_merge;
 mod segments;
 mod sql;
 
+pub use batch::{DownloadDbFlushBatch, FileDbFlushUpdate};
 pub use perf::JobPerfTelemetry;
 pub use segments::FileSegmentSummary;
 
@@ -383,18 +385,31 @@ pub struct WatchFileStateRecord {
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    read_pool: Option<batch::ReadConnPool>,
 }
 
 impl StateStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let in_memory = batch::is_in_memory_db_path(&db_path);
+        if !in_memory {
+            if let Some(parent) = db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
         }
-        let conn = Connection::open(&db_path).map_err(|e| NzbError::Database(e.to_string()))?;
+        let conn = if db_path.as_os_str().is_empty() {
+            Connection::open_in_memory()
+        } else {
+            Connection::open(&db_path)
+        }
+        .map_err(|e| NzbError::Database(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 4000;
+             PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -16000;
              PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;
@@ -402,13 +417,19 @@ impl StateStore {
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
-        let store = Self {
+        Self::init_schema_on_conn(&conn)?;
+        Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
+        let read_pool = if in_memory {
+            None
+        } else {
+            Some(batch::ReadConnPool::open(&db_path)?)
+        };
+
+        Ok(Self {
             db_path,
             conn: Mutex::new(conn),
-        };
-        store.init_schema()?;
-        store.reconcile_par2_recovery_flags(None)?;
-        Ok(store)
+            read_pool,
+        })
     }
 
     /// Re-evaluate persisted `job_files.is_par2` and `job_files.is_par2_recovery` flags using the
@@ -445,8 +466,7 @@ impl StateStore {
         &self.db_path
     }
 
-    fn init_schema(&self) -> Result<()> {
-        let conn = self.conn.lock();
+    pub(super) fn init_schema_on_conn(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS jobs (
@@ -482,6 +502,12 @@ impl StateStore {
                 stage_log_json TEXT NOT NULL DEFAULT '[]',
                 nzb_xml TEXT,
                 indexer_password TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS job_payloads (
+                nzo_id TEXT PRIMARY KEY,
+                nzb_xml TEXT NOT NULL,
+                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS job_files (
@@ -702,7 +728,7 @@ impl StateStore {
 
         // Idempotent schema upgrades for pre-existing databases.
         ensure_columns(
-            &conn,
+            conn,
             "clean_restart_files",
             &[
                 ("ctime_sec", "INTEGER"),
@@ -712,24 +738,50 @@ impl StateStore {
             ],
         )?;
         ensure_columns(
-            &conn,
+            conn,
             "job_files",
             &[
                 ("has_unverified_part_crc", "INTEGER NOT NULL DEFAULT 0"),
                 ("declared_file_crc_conflicted", "INTEGER NOT NULL DEFAULT 0"),
             ],
         )?;
-        ensure_columns(&conn, "jobs", &[("indexer_password", "TEXT")])?;
+        ensure_columns(conn, "jobs", &[("indexer_password", "TEXT")])?;
         ensure_columns(
-            &conn,
+            conn,
             "server_stats",
             &[("quota_baseline_bytes", "INTEGER NOT NULL DEFAULT 0")],
         )?;
         ensure_columns(
-            &conn,
+            conn,
             "history",
             &[("perf_json", "TEXT NOT NULL DEFAULT ''")],
         )?;
+
+        // Migrate any legacy inline `jobs.nzb_xml` payloads out of hot `jobs` rows into
+        // cold `job_payloads` and clear `jobs.nzb_xml` so hot updates shed overflow pages.
+        let has_inline_xml: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE nzb_xml IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if has_inline_xml {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml)
+                 SELECT nzo_id, nzb_xml FROM jobs
+                 WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE jobs SET nzb_xml = NULL WHERE nzb_xml IS NOT NULL",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
         Ok(())
     }
 }
@@ -762,6 +814,8 @@ pub struct QueueRepairReport {
 mod test_helpers;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_batch;
 #[cfg(test)]
 mod tests_dedup;
 #[cfg(test)]

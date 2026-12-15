@@ -2,14 +2,14 @@ use super::sql::{
     build_orphan_job_record, db_err, delete_clean_restart_rows, query_file_crc_flags, query_rows,
     resolve_safe_backup_dest, row_to_clean_restart_file, row_to_history, row_to_rss_item,
     row_to_script_log, row_to_server_stats, row_to_warning, row_to_watch_file_state,
-    run_sqlite_backup, HISTORY_SELECT_COLS,
+    run_sqlite_backup, HISTORY_SELECT_COLS, UPSERT_SERVER_STATS_SQL,
 };
 use super::*;
 
 impl StateStore {
     /// Current `last_history_update` value (see the `state_meta` triggers).
     pub fn history_update_seq(&self) -> Result<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT value FROM state_meta WHERE key = 'history_update'",
             [],
@@ -90,7 +90,7 @@ impl StateStore {
         limit: usize,
         now: i64,
     ) -> Result<(Vec<HistoryRecord>, HistoryTotals)> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let filter = if include_archived {
             ""
@@ -120,7 +120,7 @@ impl StateStore {
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
         let sql =
             format!("SELECT {HISTORY_SELECT_COLS} FROM history ORDER BY completed DESC, nzo_id");
-        query_rows(&self.conn.lock(), &sql, [], row_to_history)
+        query_rows(&self.read_conn(), &sql, [], row_to_history)
     }
 
     pub fn list_history(
@@ -130,7 +130,7 @@ impl StateStore {
         category: Option<&str>,
         search: Option<&str>,
     ) -> Result<Vec<HistoryRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {HISTORY_SELECT_COLS} FROM history WHERE archived = ?1 ORDER BY completed DESC, nzo_id"
         );
@@ -159,7 +159,7 @@ impl StateStore {
     }
 
     pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!("SELECT {HISTORY_SELECT_COLS} FROM history WHERE nzo_id = ?1");
         conn.query_row(&sql, params![nzo_id], row_to_history)
             .optional()
@@ -179,17 +179,49 @@ impl StateStore {
 
     pub fn delete_history_item(&self, nzo_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let n = conn
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let n = tx
             .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
+        if n > 0 {
+            tx.execute(
+                "DELETE FROM job_payloads
+                 WHERE nzo_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs
+                       WHERE jobs.nzo_id = ?1
+                         AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                   )",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
         Ok(n > 0)
     }
 
     pub fn purge_history(&self) -> Result<usize> {
         let conn = self.conn.lock();
-        let n = conn
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM job_payloads
+             WHERE (
+                 nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM jobs
+                     WHERE jobs.nzo_id = job_payloads.nzo_id
+                       AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                 )
+             ) OR NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
+             )",
+            [],
+        )
+        .map_err(db_err)?;
+        let n = tx
             .execute("DELETE FROM history WHERE archived = 0", [])
             .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(n)
     }
 
@@ -213,7 +245,7 @@ impl StateStore {
     }
 
     pub fn get_script_logs(&self, nzo_id: &str) -> Result<Vec<ScriptLogRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT id, nzo_id, script_name, stage, exit_code, output, started_at, finished_at
@@ -256,7 +288,7 @@ impl StateStore {
     }
 
     pub fn list_warnings(&self) -> Result<Vec<WarningEntry>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT kind, text, created_at FROM app_warnings ORDER BY id DESC LIMIT 200",
@@ -275,13 +307,7 @@ impl StateStore {
     pub fn upsert_server_stats(&self, stats: &ServerStatsRecord) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            r#"
-            INSERT OR REPLACE INTO server_stats (
-                server_name, bytes_total, bytes_day, bytes_week, bytes_month,
-                articles_tried, articles_success, articles_failed, last_error,
-                quota_baseline_bytes
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            "#,
+            UPSERT_SERVER_STATS_SQL,
             params![
                 stats.server_name,
                 stats.bytes_total as i64,
@@ -300,7 +326,7 @@ impl StateStore {
     }
 
     pub fn list_server_stats(&self) -> Result<Vec<ServerStatsRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT server_name, bytes_total, bytes_day, bytes_week, bytes_month,
@@ -337,7 +363,7 @@ impl StateStore {
     }
 
     pub fn list_rss_items(&self, feed_name: &str) -> Result<Vec<RssItemRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id
@@ -363,7 +389,7 @@ impl StateStore {
     }
 
     pub fn is_rss_feed_initialized(&self, feed_name: &str) -> Result<bool> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let found: Option<i64> = conn
             .query_row(
                 "SELECT initialized_at FROM rss_feed_state WHERE feed_name = ?1",
@@ -475,7 +501,7 @@ impl StateStore {
                     continue;
                 }
                 let verified_segs: i64 = {
-                    let conn = self.conn.lock();
+                    let conn = self.read_conn();
                     conn.query_row(
                         "SELECT COUNT(*) FROM job_segments WHERE nzo_id = ?1 AND state = 'verified'",
                         params![dup.nzo_id],
@@ -806,8 +832,18 @@ impl StateStore {
             )));
         }
         let mut conn = self.conn.lock();
+        let read_guards = self.read_pool.as_ref().map(|p| p.lock_all());
         let src = Connection::open(backup_path).map_err(db_err)?;
-        run_sqlite_backup(&src, &mut conn)
+        run_sqlite_backup(&src, &mut conn)?;
+        conn.flush_prepared_statement_cache();
+        if let Some(ref guards) = read_guards {
+            for g in guards {
+                g.flush_prepared_statement_cache();
+            }
+        }
+        Self::init_schema_on_conn(&conn)?;
+        Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
+        Ok(())
     }
 
     /// Persist clean-shutdown file checkpoints and streaming PAR2 snapshot for a job atomically.
@@ -897,7 +933,7 @@ impl StateStore {
         &self,
         nzo_id: &str,
     ) -> Result<HashMap<usize, (bool, bool)>> {
-        query_file_crc_flags(&self.conn.lock(), "clean_restart_files", nzo_id)
+        query_file_crc_flags(&self.read_conn(), "clean_restart_files", nzo_id)
     }
 
     /// Atomically load and consume (delete) any persisted clean-shutdown state for `nzo_id`.
@@ -1009,7 +1045,7 @@ impl StateStore {
 
     /// Load a persisted post-processing resume checkpoint for `nzo_id`, if any.
     pub fn get_postproc_checkpoint(&self, nzo_id: &str) -> Result<Option<PostProcCheckpoint>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT checkpoint_json FROM postproc_checkpoints WHERE nzo_id = ?1",
@@ -1040,7 +1076,7 @@ impl StateStore {
 
     /// Load all persisted watch-folder file states (`ingested`, `rejected`, `partial`).
     pub fn list_watch_file_states(&self) -> Result<Vec<WatchFileStateRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         query_rows(
             &conn,
             "SELECT path, file_len, mtime_sec, mtime_nsec, status, completed_indices_json, had_enqueued
@@ -1096,7 +1132,7 @@ impl StateStore {
         title: &str,
         content_hash: &str,
     ) -> Result<Option<String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         if let Some(id) = conn
             .query_row(
                 "SELECT nzo_id FROM jobs WHERE status != 'Fetching' AND (LOWER(name) = LOWER(?1) OR (content_hash != '' AND content_hash = ?2)) LIMIT 1",

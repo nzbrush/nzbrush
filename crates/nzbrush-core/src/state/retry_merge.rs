@@ -1,6 +1,7 @@
 use super::sql::{
     db_err, leaf_has_ext_in, normalize_message_id, normalized_filename_key, query_rows,
-    row_to_job_file, trimmed_filename_leaf, ExistingSegmentInfo, JOB_FILE_SELECT_COLS,
+    row_to_job_file, trimmed_filename_leaf, upsert_job_payload, ExistingSegmentInfo,
+    JOB_FILE_SELECT_COLS,
 };
 use super::{JobFileRecord, JobSource, SegmentState};
 use crate::error::Result;
@@ -952,8 +953,10 @@ pub(super) fn load_pre_retry_job_meta(
 ) -> Result<PreRetryJobMeta> {
     let row = tx
         .query_row(
-            "SELECT password, nzb_xml, source_json, indexer_password
-             FROM jobs WHERE nzo_id = ?1",
+            "SELECT j.password, COALESCE(jp.nzb_xml, j.nzb_xml), j.source_json, j.indexer_password
+             FROM jobs j
+             LEFT JOIN job_payloads jp ON jp.nzo_id = j.nzo_id
+             WHERE j.nzo_id = ?1",
             params![nzo_id],
             |r| {
                 Ok((
@@ -1282,9 +1285,10 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
 
     if plan.all_active_existing_replaced {
         let xml = new_nzb.to_xml();
+        upsert_job_payload(tx, nzo_id, &xml)?;
         tx.execute(
-            "UPDATE jobs SET nzb_xml = ?2 WHERE nzo_id = ?1",
-            params![nzo_id, xml],
+            "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",
+            params![nzo_id],
         )
         .map_err(db_err)?;
     } else if !plan.evicted_fidxs.is_empty() || any_replaced_or_evicted || has_new_distinct_password
@@ -1297,9 +1301,10 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             new_auto_pw.as_deref(),
             plan.all_archive_groups_replaced,
         )?;
+        upsert_job_payload(tx, nzo_id, &rebuilt_xml)?;
         tx.execute(
-            "UPDATE jobs SET nzb_xml = ?2 WHERE nzo_id = ?1",
-            params![nzo_id, rebuilt_xml],
+            "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",
+            params![nzo_id],
         )
         .map_err(db_err)?;
     }
