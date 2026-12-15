@@ -63,9 +63,13 @@ fn compute_download_pipeline_limits_inner(
         };
     }
     let max_depth = adaptive_max_depth.max(effective_depth).max(1);
-    let work_cap = effective_max_conns.saturating_mul(max_depth).clamp(4, 1024);
+    let work_cap = effective_max_conns
+        .saturating_mul(max_depth)
+        .min(max_inflight)
+        .clamp(4, 1024);
     let result_cap = effective_max_conns
         .saturating_mul(effective_depth.max(4))
+        .min(max_inflight)
         .clamp(4, 256);
     let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 2048);
     let inflight_byte_budget =
@@ -776,13 +780,7 @@ impl NzbEngine {
             max_inflight,
             cfg.article_cache_limit_bytes,
         );
-        let wire_max_inflight = if max_inflight <= 1 {
-            1
-        } else {
-            max_inflight
-                .max(effective_max_conns.saturating_mul(adaptive_max_depth))
-                .min(2048)
-        };
+        let wire_max_inflight = max_inflight;
         let wire_byte_ceiling = if max_inflight <= 1 {
             pipeline_limits.inflight_byte_budget
         } else {
@@ -790,7 +788,7 @@ impl NzbEngine {
                 .inflight_byte_budget
                 .saturating_mul(2)
                 .max(wire_max_inflight.saturating_mul(768 * 1024))
-                .min(768 * 1024 * 1024)
+                .min(512 * 1024 * 1024)
         };
         let mut telemetry =
             DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);

@@ -108,9 +108,14 @@ fn compute_download_pipeline_limits_scales_and_clamps_safely() {
     check_adaptive(1, 2, 12, 1, 64 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
     // High-connection production pool with fixed depth (60 conns, depth 2, 256 max inflight, 64 MiB cache).
     check(60, 2, 256, 64 * MIB, 120, 240, 64 * MIB, 240);
-    // Adaptive production pools (50-60 conns, base depth 2, auto max depth 12).
-    check_adaptive(50, 2, 12, 256, 128 * MIB, 600, 200, 128 * MIB, 1200);
-    check_adaptive(60, 2, 12, 256, 256 * MIB, 720, 240, 256 * MIB, 1440);
+    // Adaptive production pools respect configured `max_inflight` while scaling up when raised.
+    check_adaptive(50, 2, 12, 256, 128 * MIB, 256, 200, 128 * MIB, 512);
+    check_adaptive(60, 2, 12, 256, 256 * MIB, 256, 240, 256 * MIB, 512);
+    check_adaptive(50, 2, 12, 1024, 128 * MIB, 600, 200, 128 * MIB, 1200);
+    check_adaptive(60, 2, 12, 1024, 256 * MIB, 720, 240, 256 * MIB, 1440);
+    // Low configured `max_inflight` bounds channel capacities cleanly.
+    check_adaptive(8, 2, 12, 6, 64 * MIB, 6, 6, 64 * MIB, 12);
+    check(2, 4, 2, 64 * MIB, 4, 4, 64 * MIB, 8);
     // Extreme config clamps safely so channel depth and in-flight RAM stay bounded at 384 MiB.
     check(200, 8, 2048, GIB, 1024, 256, MAX_INFLIGHT_BYTE_BUDGET, 2048);
     // Tiny article cache retains backward-compatible 32 MiB minimum byte budget.

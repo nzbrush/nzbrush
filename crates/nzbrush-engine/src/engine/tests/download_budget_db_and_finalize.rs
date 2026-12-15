@@ -89,94 +89,140 @@ async fn adaptive_50_conn_wire_window_exceeds_old_190_cap_and_records_zero_false
          <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
     );
 
-    // Gate all 300 segments initially so all wire commands sit concurrently in-flight on the sockets.
-    let srv = MockNntpTestServer::builder(bodies)
-        .gate_mids(all_mids.iter().cloned())
-        .spawn()
-        .await;
+    let run_wide_case = |max_inflight: usize, min_wire_target: usize| {
+        let bodies = bodies.clone();
+        let all_mids = all_mids.clone();
+        let nzb_xml = nzb_xml.clone();
+        let expected_files = expected_files.clone();
+        async move {
+            // Gate all 300 segments initially so wire commands sit concurrently in-flight on sockets.
+            let srv = MockNntpTestServer::builder(bodies)
+                .gate_mids(all_mids.into_iter())
+                .spawn()
+                .await;
 
-    let engine = TestEngine::builder()
-        .direct_write(true)
-        .direct_unpack(false)
-        .default_pp(PostProcessLevel::Download)
-        .server(&srv, 54)
-        .configure(|cfg| {
-            cfg.storage_io_profile = StorageIoProfile::Ssd;
-            cfg.articles_per_request = 6;
-            cfg.max_inflight_articles = 256;
-            cfg.article_cache_limit_bytes = 64 * 1024 * 1024; // 64 MiB resident memory cap
-            cfg.servers[0].articles_per_request = Some(6);
-            cfg.servers[0].adaptive_pipeline = true;
-            cfg.servers[0].max_pipeline_depth = 0; // auto -> 12 (`work_cap = 54 * 12 = 648`)
-        })
-        .build();
+            let engine = TestEngine::builder()
+                .direct_write(true)
+                .direct_unpack(false)
+                .default_pp(PostProcessLevel::Download)
+                .server(&srv, 54)
+                .configure(|cfg| {
+                    cfg.storage_io_profile = StorageIoProfile::Ssd;
+                    cfg.articles_per_request = 6;
+                    cfg.max_inflight_articles = max_inflight;
+                    cfg.article_cache_limit_bytes = 64 * 1024 * 1024; // 64 MiB resident memory cap
+                    cfg.servers[0].articles_per_request = Some(6);
+                    cfg.servers[0].adaptive_pipeline = true;
+                    cfg.servers[0].max_pipeline_depth = 0; // auto -> 12
+                })
+                .build();
 
-    let nzo_id = engine
-        .add_nzb("wide50.nzb", &nzb_xml, AddJobOptions::default())
-        .await;
+            let nzo_id = engine
+                .add_nzb(
+                    &format!("wide50_{max_inflight}.nzb"),
+                    &nzb_xml,
+                    AddJobOptions::default(),
+                )
+                .await;
 
-    let sub = CapturingTracingSubscriber::new();
-    let sub_bg = sub.clone();
-    let eng_bg = Arc::<NzbEngine>::clone(&engine);
-    let run_task = tokio::spawn(async move {
-        use tracing::instrument::WithSubscriber;
-        eng_bg.run_until_idle().with_subscriber(sub_bg).await
-    });
+            let sub = CapturingTracingSubscriber::new();
+            let sub_bg = sub.clone();
+            let eng_bg = Arc::<NzbEngine>::clone(&engine);
+            let run_task = tokio::spawn(async move {
+                use tracing::instrument::WithSubscriber;
+                eng_bg.run_until_idle().with_subscriber(sub_bg).await
+            });
 
-    // Wait until all 50+ connections have received their first pipelined BODY command (note:
-    // `MockNntpTestServer` holds each TCP socket's reader loop at its first gated `BODY` while
-    // `stream_loop` pumps all 300 wire items into `work_tx` / `shared.queue` / pipelined sockets),
-    // then settle briefly so `stream_loop` finishes dispatching the full 300-segment wire window.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while srv.body_calls() < 50 {
-        assert!(
-            Instant::now() < deadline,
-            "expected >= 50 active connections receiving BODY commands, got {}",
-            srv.body_calls()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while srv.in_flight_bodies() < min_wire_target {
+                assert!(
+                    Instant::now() < deadline,
+                    "max_inflight={max_inflight}: expected >= {min_wire_target} concurrent wire BODY requests, got {}",
+                    srv.in_flight_bodies()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
 
-    srv.release_all();
-    {
-        let _sub_guard = sub.set_default();
-        tracing::callsite::rebuild_interest_cache();
-        run_task.await.unwrap().unwrap();
-    }
+            srv.release_all();
+            {
+                let _sub_guard = sub.set_default();
+                tracing::callsite::rebuild_interest_cache();
+                run_task.await.unwrap().unwrap();
+            }
 
-    let hist = engine.assert_history_completed(&nzo_id);
-    let out_dir = Path::new(&hist.storage);
-    for (fname, expected) in &expected_files {
-        assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
-    }
+            let hist = engine.assert_history_completed(&nzo_id);
+            let out_dir = Path::new(&hist.storage);
+            for (fname, expected) in &expected_files {
+                assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+            }
 
-    let completed = sub
-        .events_matching("Download phase completed")
-        .into_iter()
-        .find(|e| e.get("nzo_id").map(String::as_str) == Some(nzo_id.as_str()))
-        .expect("missing Download phase completed telemetry event");
-    assert_eq!(completed.get("work_cap").map(String::as_str), Some("648"));
-    assert_eq!(completed.get("result_cap").map(String::as_str), Some("256"));
-    let peak_segs: usize = completed["peak_inflight_segs"].parse().unwrap();
-    assert!(
-        peak_segs >= 240,
-        "expected peak_inflight_segs >= 240 (well past old 190 ceiling), got {peak_segs}"
+            let completed = sub
+                .events_matching("Download phase completed")
+                .into_iter()
+                .find(|e| e.get("nzo_id").map(String::as_str) == Some(nzo_id.as_str()))
+                .expect("missing Download phase completed telemetry event");
+            (srv.peak_concurrent_bodies(), completed)
+        }
+    };
+
+    // Case 1: Explicit `max_inflight_articles = 512` across 54 adaptive connections with 64 MiB
+    // resident budget dispatches all 300 segments (> 240 and <= 512) with zero false throttles.
+    let (peak_bodies_512, completed_512) = run_wide_case(512, 250).await;
+    assert_eq!(
+        completed_512.get("work_cap").map(String::as_str),
+        Some("512")
     );
-    let peak_bytes: usize = completed["peak_inflight_bytes"].parse().unwrap();
+    assert_eq!(
+        completed_512.get("result_cap").map(String::as_str),
+        Some("256")
+    );
+    let peak_segs_512: usize = completed_512["peak_inflight_segs"].parse().unwrap();
     assert!(
-        peak_bytes >= 240 * declared_wire_bytes,
-        "expected peak_inflight_bytes >= {}, got {peak_bytes}",
+        peak_segs_512 > 240 && peak_segs_512 <= 512,
+        "expected 240 < peak_inflight_segs <= 512, got {peak_segs_512}"
+    );
+    assert!(
+        peak_bodies_512 > 240 && peak_bodies_512 <= 512,
+        "expected 240 < peak_concurrent_bodies <= 512, got {peak_bodies_512}"
+    );
+    let peak_bytes_512: usize = completed_512["peak_inflight_bytes"].parse().unwrap();
+    assert!(
+        peak_bytes_512 >= 240 * declared_wire_bytes,
+        "expected peak_inflight_bytes >= {}, got {peak_bytes_512}",
         240 * declared_wire_bytes
     );
     assert_eq!(
-        completed.get("budget_throttle_hits").map(String::as_str),
+        completed_512
+            .get("budget_throttle_hits")
+            .map(String::as_str),
         Some("0"),
-        "healthy fast-disk stream must not record false budget_throttle_hits: {completed:?}"
+        "healthy fast-disk stream must not record false budget_throttle_hits: {completed_512:?}"
     );
     assert_eq!(
-        completed.get("budget_blocked_ms").map(String::as_str),
+        completed_512.get("budget_blocked_ms").map(String::as_str),
         Some("0")
+    );
+
+    // Case 2: Default `max_inflight_articles = 256` with 64 MiB resident budget still exceeds the
+    // old 190 ceiling (> 190) while strictly honoring the 256 global ceiling (<= 256).
+    let (peak_bodies_256, completed_256) = run_wide_case(256, 200).await;
+    assert_eq!(
+        completed_256.get("work_cap").map(String::as_str),
+        Some("256")
+    );
+    assert_eq!(
+        completed_256.get("result_cap").map(String::as_str),
+        Some("256")
+    );
+    let peak_segs_256: usize = completed_256["peak_inflight_segs"].parse().unwrap();
+    assert!(
+        peak_segs_256 > 190 && peak_segs_256 <= 256,
+        "expected 190 < peak_inflight_segs <= 256 for default max_inflight_articles=256, got {peak_segs_256}"
+    );
+    assert!(
+        peak_bodies_256 > 190 && peak_bodies_256 <= 256,
+        "expected 190 < peak_concurrent_bodies <= 256 for default max_inflight_articles=256, got {peak_bodies_256}"
     );
 }
 
@@ -939,4 +985,73 @@ async fn pause_and_cancel_stay_responsive_when_all_handle_permits_are_held_durin
         drop(held);
         assert_eq!(engine.open_handles_sem.available_permits(), 4);
     }
+}
+
+#[tokio::test]
+async fn configured_max_inflight_articles_strictly_caps_concurrent_nntp_requests() {
+    let run_capped_case = |tag: &'static str,
+                           max_inflight: usize,
+                           connections: usize,
+                           articles_per_req: usize,
+                           adaptive: bool,
+                           total_segs: usize| async move {
+        let seg_size = 16 * 1024;
+        let segs_per_file = 4usize;
+        let num_files = total_segs / segs_per_file;
+        let specs: Vec<(String, Vec<u8>)> = (0..num_files)
+            .map(|idx| {
+                (
+                    format!("{tag}_{idx:02}.bin"),
+                    deterministic_payload((3100 + idx) as u64, segs_per_file * seg_size),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8], usize)> = specs
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+            .collect();
+        let (xml, bodies, _) = build_yenc_nzb(tag, &refs);
+
+        let srv = MockNntpTestServer::builder(bodies)
+            .delay(Duration::from_millis(15))
+            .spawn()
+            .await;
+
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, connections)
+            .configure(|cfg| {
+                cfg.max_inflight_articles = max_inflight;
+                cfg.articles_per_request = articles_per_req;
+                cfg.servers[0].articles_per_request = Some(articles_per_req);
+                cfg.servers[0].adaptive_pipeline = adaptive;
+            })
+            .build();
+
+        let nzo_id = engine
+            .add_and_run_idle(&format!("{tag}.nzb"), &xml, AddJobOptions::default())
+            .await;
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, expected) in &specs {
+            assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+        }
+
+        assert_eq!(srv.body_calls(), total_segs);
+        let peak = srv.peak_concurrent_bodies();
+        assert!(
+            peak >= 1 && peak <= max_inflight,
+            "{tag}: expected peak_concurrent_bodies in 1..={max_inflight}, got {peak}"
+        );
+    };
+
+    // Case 1: `max_inflight_articles = 2`, 2 connections, `articles_per_request = 4`,
+    // `adaptive_pipeline = false`, 16 segments -> strictly `<= 2` concurrent BODY requests!
+    run_capped_case("cap2_fixed4", 2, 2, 4, false, 16).await;
+
+    // Case 2: `max_inflight_articles = 6`, 8 connections, `adaptive_pipeline = true`,
+    // 32 segments -> strictly `<= 6` concurrent BODY requests!
+    run_capped_case("cap6_adapt8", 6, 8, 4, true, 32).await;
 }

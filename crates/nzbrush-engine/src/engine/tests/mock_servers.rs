@@ -2,7 +2,7 @@ use super::*;
 use nzbrush_nntp::protocol::dot_stuff_body;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 #[derive(Clone, Copy)]
 pub(in crate::engine) enum MockStatMode {
@@ -66,6 +66,8 @@ struct MockNntpState {
     connections_accepted: AtomicUsize,
     stat_calls: AtomicUsize,
     body_calls: AtomicUsize,
+    in_flight_bodies: AtomicUsize,
+    peak_concurrent_bodies: AtomicUsize,
     req_counts: Mutex<HashMap<String, usize>>,
     served_counts: Mutex<HashMap<String, usize>>,
     requested_mids: Mutex<Vec<String>>,
@@ -148,6 +150,8 @@ impl MockNntpBuilder {
             connections_accepted: AtomicUsize::new(0),
             stat_calls: AtomicUsize::new(0),
             body_calls: AtomicUsize::new(0),
+            in_flight_bodies: AtomicUsize::new(0),
+            peak_concurrent_bodies: AtomicUsize::new(0),
             req_counts: Mutex::new(HashMap::new()),
             served_counts: Mutex::new(HashMap::new()),
             requested_mids: Mutex::new(Vec::new()),
@@ -184,6 +188,36 @@ impl MockNntpBuilder {
     }
 }
 
+struct InFlightBodyGuard {
+    state: Arc<MockNntpState>,
+}
+
+impl InFlightBodyGuard {
+    fn acquire(state: &Arc<MockNntpState>) -> Self {
+        let cur = state.in_flight_bodies.fetch_add(1, Ordering::SeqCst) + 1;
+        state
+            .peak_concurrent_bodies
+            .fetch_max(cur, Ordering::SeqCst);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for InFlightBodyGuard {
+    fn drop(&mut self) {
+        self.state.in_flight_bodies.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn handle_mock_nntp_conn(
     socket: tokio::net::TcpStream,
     conn_idx: usize,
@@ -194,21 +228,40 @@ async fn handle_mock_nntp_conn(
         return;
     }
     let _ = w.flush().await;
-    let mut br = BufReader::new(r);
-    let mut line = String::new();
 
-    loop {
-        line.clear();
-        let Ok(n) = br.read_line(&mut line).await else {
-            break;
-        };
-        if n == 0 {
-            break;
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(String, Option<InFlightBodyGuard>)>();
+    let reader_state = Arc::clone(&state);
+    let reader_task = tokio::spawn(async move {
+        let mut br = BufReader::new(r);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = br.read_line(&mut line).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            let is_quit = upper.starts_with("QUIT");
+            let body_guard = (upper.starts_with("BODY ") || upper.starts_with("ARTICLE "))
+                .then(|| InFlightBodyGuard::acquire(&reader_state));
+            if cmd_tx.send((trimmed.to_string(), body_guard)).is_err() {
+                break;
+            }
+            if is_quit {
+                break;
+            }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    });
+    let reader_abort = AbortOnDrop(reader_task.abort_handle());
+
+    while let Some((trimmed_owned, _body_guard)) = cmd_rx.recv().await {
+        let trimmed = trimmed_owned.as_str();
         let upper = trimmed.to_ascii_uppercase();
 
         if let Some(ref hook) = state.hook {
@@ -393,6 +446,10 @@ async fn handle_mock_nntp_conn(
             let _ = w.flush().await;
         }
     }
+    reader_abort.0.abort();
+    cmd_rx.close();
+    while cmd_rx.try_recv().is_ok() {}
+    drop(w);
 }
 
 pub(in crate::engine) struct MockNntpTestServer {
@@ -437,6 +494,14 @@ impl MockNntpTestServer {
 
     pub(in crate::engine) fn body_calls(&self) -> usize {
         self.state.body_calls.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::engine) fn in_flight_bodies(&self) -> usize {
+        self.state.in_flight_bodies.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::engine) fn peak_concurrent_bodies(&self) -> usize {
+        self.state.peak_concurrent_bodies.load(Ordering::SeqCst)
     }
 
     pub(in crate::engine) fn request_count_for(&self, mid: &str) -> usize {
