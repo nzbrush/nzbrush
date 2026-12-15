@@ -927,6 +927,24 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
     let api = TestApiHarness::with_url_base("/nzb", false).await;
     let addr = api.addr;
 
+    api.engine.update_config(|c| c.language = "zh-Hant".into());
+    let js = api
+        .client
+        .get(format!("http://{addr}/nzb/ui/locales.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), reqwest::StatusCode::OK);
+    assert!(js.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/javascript"));
+    assert!(js.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("immutable"));
+    assert!(js.text().await.unwrap().contains("window.NZB_LOCALES="));
+
     for path in [
         "/nzb",
         "/nzb/",
@@ -968,6 +986,10 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
             r.headers().get("access-control-allow-origin").is_none(),
             "HTML UI must not emit ACAO:*"
         );
+        let html = r.text().await.unwrap();
+        assert!(html.contains(r#"lang="zh-TW""#));
+        assert!(html.contains(r#"src="/nzb/ui/locales.js?v="#));
+        assert!(!html.contains("__LOCALES_VERSION__"));
     }
 }
 

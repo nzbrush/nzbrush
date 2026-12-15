@@ -1,23 +1,23 @@
 <!DOCTYPE html>
-<html lang="en" data-ui="__UI_THEME__" data-theme="__UI_MODE__" data-density="default">
+<html lang="__UI_LANGUAGE__" data-ui="__UI_THEME__" data-theme="__UI_MODE__" data-density="default">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>NZBrush — Usenet NZB Downloader</title>
+  <title data-i18n="NZBrush — Usenet NZB Downloader">NZBrush — Usenet NZB Downloader</title>
   <script nonce="__CSP_NONCE__">
     /* Design-theme registry + pre-paint resolution (runs before first paint to avoid a theme flash). */
     window.NZB_UI_THEMES = [
       { id: "rush", layout: "sidebar", name: "Rush", lineage: "Rust · NZBrush",
-        desc: { en: "A graphite sidebar, copper progress bars and monospaced readings on warm paper or charcoal.", zh: "石墨灰侧栏、铜橙色进度条和等宽数字，搭配暖白或炭黑底色。" } },
+        desc: "A graphite sidebar, copper progress bars and monospaced readings on warm paper or charcoal." },
       { id: "phosphor", layout: "topnav", name: "Phosphor", lineage: "btop · htop · TUI",
-        desc: { en: "Terminal UI rendered in HTML: monospace everything, box-drawn panels, block meters.", zh: "用 HTML 渲染的终端界面：全等宽字体、框线面板、方块进度条。" } },
+        desc: "Terminal UI rendered in HTML: monospace everything, box-drawn panels, block meters." },
       { id: "brutal", layout: "topnav", name: "Brutal", lineage: "Neo-brutalism · Gumroad",
-        desc: { en: "Thick outlines, hard offset shadows, loud flat colours and press-into-shadow buttons.", zh: "粗描边、硬投影、高饱和平涂色，按钮按下陷入阴影。" } },
+        desc: "Thick outlines, hard offset shadows, loud flat colours and press-into-shadow buttons." },
       { id: "aurora", layout: "sidebar", name: "Aurora", lineage: "Linear · Vercel Geist · Radix",
-        desc: { en: "Quiet, precise productivity UI: neutral surfaces, one indigo accent, hairline borders.", zh: "安静、精确的生产力风格：中性表面、单一靛蓝强调色、发丝级边框。" } },
+        desc: "Quiet, precise productivity UI: neutral surfaces, one indigo accent, hairline borders." },
       { id: "tonal", layout: "rail", name: "Tonal", lineage: "Material 3 Expressive",
-        desc: { en: "Tonal surfaces, pill buttons, generous shapes and a navigation rail with active indicator.", zh: "色调分层表面、胶囊按钮、大圆角形状，配导航栏与激活指示器。" } },
+        desc: "Tonal surfaces, pill buttons, generous shapes and a navigation rail with active indicator." },
     ];
     (function () {
       var root = document.documentElement;
@@ -82,7 +82,7 @@
         <svg class="brand-mark" aria-hidden="true"><use href="#i-logo"/></svg>
         <h1 class="brand-name">NZBrush</h1>
       </div>
-      <nav class="primary-nav" aria-label="Primary navigation">
+      <nav class="primary-nav" aria-label="Primary navigation" data-i18n-aria-label="Primary navigation">
         <a class="nav-tab" href="__BASE__/queue" data-tab="queue" data-nav-tab="queue" data-key="1"><span class="nav-ico" aria-hidden="true"><svg class="icon"><use href="#i-queue"/></svg></span><span class="nav-label" data-i18n="navQueue">Queue</span><span id="nav-queue-count" class="badge">—</span></a>
         <a class="nav-tab" href="__BASE__/add" data-tab="add" data-nav-tab="add" data-key="2"><span class="nav-ico" aria-hidden="true"><svg class="icon"><use href="#i-add"/></svg></span><span class="nav-label" data-i18n="navAdd">Add NZB</span></a>
         <a class="nav-tab" href="__BASE__/history" data-tab="history" data-nav-tab="history" data-key="3"><span class="nav-ico" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span><span class="nav-label" data-i18n="navHistory">History</span></a>
@@ -106,7 +106,7 @@
         </div>
 
         <div class="topbar-main">
-          <div class="telemetry-strip" aria-label="Live daemon telemetry">
+          <div class="telemetry-strip" aria-label="Live daemon telemetry" data-i18n-aria-label="Live daemon telemetry">
             <div class="metric metric-state"><span class="metric-label" data-i18n="metricStatus">Status</span><span class="metric-val" id="stat-state">Loading...</span></div>
             <div class="metric metric-speed" hidden><span class="metric-label" data-i18n="networkSpeed">Speed</span><span class="metric-val" id="stat-speed">—</span></div>
             <div class="metric metric-eta" hidden><span class="metric-label" data-i18n="downloadEta">ETA</span><span class="metric-val" id="stat-eta">—</span></div>
@@ -129,8 +129,8 @@
           <button type="button" class="ghost sm" id="btn-more-actions" aria-haspopup="menu" aria-expanded="false"><span data-i18n="more">More</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
           <span class="control-spacer" aria-hidden="true"></span>
           <span class="speedlimit-group">
-            <label class="sr-only" for="speedlimit-val">Speed limit</label>
-            <input id="speedlimit-val" type="text" placeholder="Speed limit (5M, 50%)" enterkeyhint="done" />
+            <label class="sr-only" for="speedlimit-val" data-i18n="Speed limit">Speed limit</label>
+            <input id="speedlimit-val" type="text" placeholder="Speed limit (5M, 50%)" data-i18n-placeholder="Speed limit (5M, 50%)" enterkeyhint="done" />
             <button type="button" class="secondary sm" id="btn-set-speedlimit" hidden data-i18n="setLimit">Set</button>
           </span>
         </div>
@@ -139,7 +139,7 @@
       <div id="global-error-banner" class="banner danger" role="alert" hidden></div>
 
       <div id="scoped-banner" class="banner warn" role="status" hidden>
-        <span><strong>Limited Scope (HTTP 403):</strong> Signed in with an Add-Only NZB key. You can submit NZBs below, while Queue, History, Search, Status, and Config require an Admin API key.</span>
+        <span><strong data-i18n="Limited Scope (HTTP 403):">Limited Scope (HTTP 403):</strong> <span data-i18n="Signed in with an Add-Only NZB key. You can submit NZBs below, while Queue, History, Search, Status, and Config require an Admin API key.">Signed in with an Add-Only NZB key. You can submit NZBs below, while Queue, History, Search, Status, and Config require an Admin API key.</span></span>
       </div>
 
 
@@ -147,23 +147,23 @@
         <section id="auth-gate" hidden></section>
 
         <div id="main-panels" hidden>
-          <section id="panel-forbidden-403" class="card" hidden aria-label="Permission Restricted">
-            <h2>Access Restricted (HTTP 403)</h2>
-            <p>Your current credential is an <strong>Add-Only NZB key</strong>. It cannot view or modify Queue, History, Search, Status, or Configuration.</p>
+          <section id="panel-forbidden-403" class="card" hidden aria-label="Permission Restricted" data-i18n-aria-label="Permission Restricted">
+            <h2 data-i18n="Access Restricted (HTTP 403)">Access Restricted (HTTP 403)</h2>
+            <p data-i18n="An add-only key cannot access the queue, history, search, status or settings.">An add-only key cannot access the queue, history, search, status or settings.</p>
             <div class="row">
-              <button type="button" class="ok" id="btn-403-go-add">Go to Add NZB</button>
-              <button type="button" class="secondary" id="btn-403-switch">Switch to Admin Key</button>
+              <button type="button" class="ok" id="btn-403-go-add" data-i18n="Go to Add NZB">Go to Add NZB</button>
+              <button type="button" class="secondary" id="btn-403-switch" data-i18n="Switch to Admin Key">Switch to Admin Key</button>
             </div>
           </section>
 
           <!-- QUEUE -->
-          <section id="panel-queue" class="panel" hidden aria-label="Active Queue">
+          <section id="panel-queue" class="panel" hidden aria-label="Active Queue" data-i18n-aria-label="Active Queue">
             <div class="card stack">
               <div class="row-between filter-bar">
-                <h2>Active Queue</h2>
+                <h2 data-i18n="Active Queue">Active Queue</h2>
                 <div class="muted filter-summary" id="queue-summary">Loading...</div>
-                <label class="sr-only" for="queue-search-input">Search queue</label>
-                <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="queue-search-input" type="search" data-role="search" placeholder="Search queue (try cat:tv status:paused)" /></span>
+                <label class="sr-only" for="queue-search-input" data-i18n="Search queue">Search queue</label>
+                <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="queue-search-input" type="search" data-role="search" placeholder="Search queue (try cat:tv status:paused)" data-i18n-placeholder="Search queue (try cat:tv status:paused)" /></span>
                 <button type="button" class="ghost icon-btn sm filter-cat" id="queue-cat-filter" aria-haspopup="listbox" aria-expanded="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span class="filter-cat-label"></span></button>
                 <button type="button" class="ghost icon-btn sm" id="btn-sort-queue" aria-haspopup="menu" aria-expanded="false" aria-label="Reorder queue" data-i18n-label="reorderQueue"><svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg></button>
               </div>
@@ -171,10 +171,10 @@
               <div id="queue-selection-bar" class="banner info" hidden>
                 <strong id="queue-sel-count">0 selected</strong>
                 <div class="row">
-                  <button type="button" class="secondary sm" id="btn-q-batch-pause">Pause Selected</button>
-                  <button type="button" class="ok sm" id="btn-q-batch-resume">Resume Selected</button>
-                  <button type="button" class="secondary danger sm" id="btn-q-batch-delete">Delete Selected</button>
-                  <button type="button" class="secondary sm" id="btn-q-clear-sel">Clear</button>
+                  <button type="button" class="secondary sm" id="btn-q-batch-pause" data-i18n="Pause Selected">Pause Selected</button>
+                  <button type="button" class="ok sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
+                  <button type="button" class="secondary danger sm" id="btn-q-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
+                  <button type="button" class="secondary sm" id="btn-q-clear-sel" data-i18n="Clear">Clear</button>
                 </div>
               </div>
 
@@ -182,14 +182,14 @@
                 <table class="responsive-cards queue-table">
                   <thead>
                     <tr>
-                      <th><input type="checkbox" id="queue-select-all-page" aria-label="Select all jobs on this page" /></th>
-                      <th>Job</th>
-                      <th class="col-stage">Stage</th>
-                      <th class="col-cat">Category</th>
-                      <th class="col-progress">Progress</th>
-                      <th class="col-eta">ETA</th>
-                      <th class="q-extra-col col-hide-sm">Age / Script</th>
-                      <th class="col-actions"><span class="sr-only">Actions</span></th>
+                      <th><input type="checkbox" id="queue-select-all-page" aria-label="Select all jobs on this page" data-i18n-aria-label="Select all jobs on this page" /></th>
+                      <th data-i18n="Job">Job</th>
+                      <th class="col-stage" data-i18n="Stage">Stage</th>
+                      <th class="col-cat" data-i18n="Category">Category</th>
+                      <th class="col-progress" data-i18n="Progress">Progress</th>
+                      <th class="col-eta" data-i18n="downloadEta">ETA</th>
+                      <th class="q-extra-col col-hide-sm" data-i18n="Age / Script">Age / Script</th>
+                      <th class="col-actions"><span class="sr-only" data-i18n="Actions">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody id="queue-body"></tbody>
@@ -201,16 +201,16 @@
 
             <div id="files-drawer" class="card stack" hidden>
               <div class="row-between">
-                <h3>Job Files (<span id="files-job-id" class="mono"></span>)</h3>
+                <h3><span data-i18n="Job Files">Job Files</span> (<span id="files-job-id" class="mono"></span>)</h3>
                 <div class="row">
-                  <button type="button" class="secondary sm" id="btn-files-move-top">Move Selected to Top</button>
+                  <button type="button" class="secondary sm" id="btn-files-move-top" data-i18n="Move Selected to Top">Move Selected to Top</button>
                   <button type="button" class="secondary danger sm" id="btn-files-delete-sel" data-i18n="fileSkipSelected">Skip selected</button>
-                  <button type="button" class="secondary sm" id="btn-close-files">Close Files</button>
+                  <button type="button" class="secondary sm" id="btn-close-files" data-i18n="Close Files">Close Files</button>
                 </div>
               </div>
               <div class="table-wrap">
                 <table class="responsive-cards">
-                  <thead><tr><th>Sel</th><th>Filename</th><th>Size</th><th>Remaining</th><th>Status</th><th>Actions</th></tr></thead>
+                  <thead><tr><th data-i18n="Sel">Sel</th><th data-i18n="Filename">Filename</th><th data-i18n="Size">Size</th><th data-i18n="transferRemaining">Remaining</th><th data-i18n="metricStatus">Status</th><th data-i18n="Actions">Actions</th></tr></thead>
                   <tbody id="files-body"></tbody>
                 </table>
               </div>
@@ -218,27 +218,27 @@
           </section>
 
           <!-- ADD NZB -->
-          <section id="panel-add" class="panel" hidden aria-label="Add NZB"></section>
+          <section id="panel-add" class="panel" hidden aria-label="Add NZB" data-i18n-aria-label="navAdd"></section>
 
           <!-- HISTORY -->
-          <section id="panel-history" class="panel" hidden aria-label="Download History">
+          <section id="panel-history" class="panel" hidden aria-label="Download History" data-i18n-aria-label="Download History">
             <div class="card stack">
               <div class="row-between filter-bar">
-                <h2>Download History</h2>
+                <h2 data-i18n="Download History">Download History</h2>
                 <div class="muted filter-summary" id="history-summary">Loading...</div>
-                <label class="sr-only" for="history-search-input">Search history</label>
-                <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="history-search-input" type="search" data-role="search" placeholder="Search history (try cat:tv status:failed)" /></span>
+                <label class="sr-only" for="history-search-input" data-i18n="Search history">Search history</label>
+                <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="history-search-input" type="search" data-role="search" placeholder="Search history (try cat:tv status:failed)" data-i18n-placeholder="Search history (try cat:tv status:failed)" /></span>
                 <button type="button" class="ghost icon-btn sm filter-cat" id="history-cat-filter" aria-haspopup="listbox" aria-expanded="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span class="filter-cat-label"></span></button>
               </div>
               <div class="row-between">
-                <div class="segmented" role="group" aria-label="History view filter">
-                  <button type="button" class="plain seg-btn" data-h-view="all" aria-pressed="true">All</button>
-                  <button type="button" class="plain seg-btn" data-h-view="completed" aria-pressed="false">Completed</button>
-                  <button type="button" class="plain seg-btn" data-h-view="failed" aria-pressed="false">Failed</button>
-                  <button type="button" class="plain seg-btn" data-h-view="archived" aria-pressed="false">Archived</button>
+                <div class="segmented" role="group" aria-label="History view filter" data-i18n-aria-label="History view filter">
+                  <button type="button" class="plain seg-btn" data-h-view="all" aria-pressed="true" data-i18n="All">All</button>
+                  <button type="button" class="plain seg-btn" data-h-view="completed" aria-pressed="false" data-i18n="Completed">Completed</button>
+                  <button type="button" class="plain seg-btn" data-h-view="failed" aria-pressed="false" data-i18n="Failed">Failed</button>
+                  <button type="button" class="plain seg-btn" data-h-view="archived" aria-pressed="false" data-i18n="Archived">Archived</button>
                 </div>
                 <div class="row">
-                  <button type="button" class="secondary sm" id="btn-h-retry-all" hidden>Retry all failed</button>
+                  <button type="button" class="secondary sm" id="btn-h-retry-all" hidden data-i18n="retryAllFailed">Retry all failed</button>
                   <button type="button" class="ghost sm" id="btn-h-bulk" aria-haspopup="menu" aria-expanded="false"><span data-i18n="cleanUp">Clean up</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
                 </div>
               </div>
@@ -246,9 +246,9 @@
               <div id="history-selection-bar" class="banner info" hidden>
                 <strong id="history-sel-count">0 selected</strong>
                 <div class="row">
-                  <button type="button" class="secondary sm" id="btn-h-batch-archive">Archive Selected</button>
-                  <button type="button" class="secondary danger sm" id="btn-h-batch-delete">Delete Selected</button>
-                  <button type="button" class="secondary sm" id="btn-h-clear-sel">Clear</button>
+                  <button type="button" class="secondary sm" id="btn-h-batch-archive" data-i18n="Archive Selected">Archive Selected</button>
+                  <button type="button" class="secondary danger sm" id="btn-h-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
+                  <button type="button" class="secondary sm" id="btn-h-clear-sel" data-i18n="Clear">Clear</button>
                 </div>
               </div>
 
@@ -256,13 +256,13 @@
                 <table class="responsive-cards">
                   <thead>
                     <tr>
-                      <th><input type="checkbox" id="history-select-all-page" aria-label="Select all history entries on this page" /></th>
-                      <th>Job</th>
-                      <th>Status</th>
-                      <th>Category</th>
-                      <th>Size</th>
-                      <th class="col-hide-sm">Completed</th>
-                      <th class="col-actions"><span class="sr-only">Actions</span></th>
+                      <th><input type="checkbox" id="history-select-all-page" aria-label="Select all history entries on this page" data-i18n-aria-label="Select all history entries on this page" /></th>
+                      <th data-i18n="Job">Job</th>
+                      <th data-i18n="metricStatus">Status</th>
+                      <th data-i18n="Category">Category</th>
+                      <th data-i18n="Size">Size</th>
+                      <th class="col-hide-sm" data-i18n="Completed">Completed</th>
+                      <th class="col-actions"><span class="sr-only" data-i18n="Actions">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody id="history-body"></tbody>
@@ -274,9 +274,9 @@
           </section>
 
           <!-- INDEXER SEARCH -->
-          <section id="panel-search" class="panel" hidden aria-label="Indexer Search">
+          <section id="panel-search" class="panel" hidden aria-label="Indexer Search" data-i18n-aria-label="Indexer Search">
             <div class="card stack">
-              <h2>Indexer Search</h2>
+              <h2 data-i18n="Indexer Search">Indexer Search</h2>
               <div id="search-empty" class="empty-state" hidden>
                 <svg class="icon empty-icon" aria-hidden="true"><use href="#i-search"/></svg>
                 <strong data-i18n="searchNoIndexerTitle">No indexer yet</strong>
@@ -285,16 +285,16 @@
               </div>
               <div id="search-main" class="stack">
               <form id="search-form" class="row">
-                <label class="sr-only" for="search-q">Search query</label>
-                <input id="search-q" type="search" data-role="search" placeholder="Search query across enabled indexers..." style="flex:1;min-width:220px;" required />
-                <label class="sr-only" for="search-cat">Category</label>
-                <input id="search-cat" type="text" placeholder="Category (optional)" style="width:150px;" />
-                <button type="submit">Search Indexers</button>
+                <label class="sr-only" for="search-q" data-i18n="Search query">Search query</label>
+                <input id="search-q" type="search" data-role="search" placeholder="Search query across enabled indexers..." data-i18n-placeholder="Search query across enabled indexers..." style="flex:1;min-width:220px;" required />
+                <label class="sr-only" for="search-cat" data-i18n="Category">Category</label>
+                <input id="search-cat" type="text" placeholder="Category (optional)" data-i18n-placeholder="Category (optional)" style="width:150px;" />
+                <button type="submit" data-i18n="Search Indexers">Search Indexers</button>
               </form>
               <div id="search-status-box" aria-live="polite"></div>
               <div class="table-wrap">
                 <table class="responsive-cards">
-                  <thead><tr><th>Title</th><th>Indexer</th><th>Size</th><th>Category</th><th class="col-hide-sm">Published</th><th>Action</th></tr></thead>
+                  <thead><tr><th data-i18n="Title">Title</th><th data-i18n="Indexer">Indexer</th><th data-i18n="Size">Size</th><th data-i18n="Category">Category</th><th class="col-hide-sm" data-i18n="Published">Published</th><th data-i18n="Action">Action</th></tr></thead>
                   <tbody id="search-body"></tbody>
                 </table>
               </div>
@@ -304,9 +304,9 @@
           </section>
 
           <!-- CONFIG (11 entries + Proxy) -->
-          <section id="panel-config" class="panel" hidden aria-label="Configuration">
+          <section id="panel-config" class="panel" hidden aria-label="Configuration" data-i18n-aria-label="Configuration">
             <div class="config-layout">
-              <nav class="config-nav" aria-label="Configuration sections">
+              <nav class="config-nav" aria-label="Configuration sections" data-i18n-aria-label="Configuration sections">
                 <a class="config-link" href="__BASE__/config/general" data-section="general" data-nav-tab="config" data-nav-section="general">General</a>
                 <a class="config-link" href="__BASE__/config/folders" data-section="folders" data-nav-tab="config" data-nav-section="folders">Folders</a>
                 <a class="config-link" href="__BASE__/config/server" data-section="server" data-nav-tab="config" data-nav-section="server">Servers</a>
@@ -325,12 +325,12 @@
           </section>
 
           <!-- STATUS & PREFERENCES -->
-          <section id="panel-status" class="panel" hidden aria-label="Status and Diagnostics">
+          <section id="panel-status" class="panel" hidden aria-label="Status and Diagnostics" data-i18n-aria-label="Status and Diagnostics">
             <div id="status-content" class="stack"></div>
           </section>
 
           <!-- WIZARD -->
-          <section id="panel-wizard" class="panel" hidden aria-label="Setup Wizard"></section>
+          <section id="panel-wizard" class="panel" hidden aria-label="Setup Wizard" data-i18n-aria-label="navWizard"></section>
         </div>
       </main>
     </div>
@@ -339,6 +339,7 @@
   <div id="toast-container" aria-live="polite"></div>
 
   <script nonce="__CSP_NONCE__">window.NZB_BASE = __BASE_JSON__; window.NZB_API = "__BASE__/api";</script>
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/locales.js?v=__LOCALES_VERSION__"></script>
   <script nonce="__CSP_NONCE__">/*__I18N_JS__*/</script>
   <script nonce="__CSP_NONCE__">/*__CORE_JS__*/</script>
   <script nonce="__CSP_NONCE__">/*__MAIN_JS__*/</script>

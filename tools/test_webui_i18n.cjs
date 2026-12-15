@@ -1,0 +1,53 @@
+// Run with node --test tools/test_webui_i18n.cjs. No browser or npm packages required.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+
+const ui = join(__dirname, "../crates/nzbrush-api/ui");
+const read = (path) => readFileSync(join(ui, path), "utf8");
+const html = read("index.html");
+const catalogs = {};
+const window = { NZB_LOCALES: catalogs };
+const document = { documentElement: { lang: "en" } };
+vm.runInNewContext(read("i18n.js"), { window, document, Intl });
+const i18n = window.NZB_I18N;
+for (const [lang] of i18n.languages) {
+  if (lang !== "en") catalogs[lang] = JSON.parse(read(`locales/${lang}.json`));
+}
+
+test("every static UI label has a translation in each selectable language", () => {
+  const labels = new Set();
+  for (const [, key] of html.matchAll(/data-i18n(?:-[a-z-]+)?="([^"]+)"/g)) {
+    labels.add(i18n.t(key.replaceAll("&amp;", "&").replaceAll("&quot;", '"')));
+  }
+  for (const [, desc] of html.matchAll(/desc: "([^"]+)"/g)) labels.add(desc);
+  for (const file of ["core.js", "views-config.js", "views-main.js", "views-status.js", "i18n.js"]) {
+    for (const [, key] of read(file).matchAll(/(?:\btr|I18N\.t|this\.t)\(("(?:\\.|[^"\\])*")/g)) {
+      labels.add(i18n.t(JSON.parse(key)));
+    }
+  }
+  for (const [lang, catalog] of Object.entries(catalogs)) {
+    const missing = [...labels].filter((key) => !Object.hasOwn(catalog, key));
+    assert.deepEqual(missing, [], lang);
+  }
+});
+
+test("locale aliases, interpolation and user data", () => {
+  assert.equal(i18n.normalize("zh_CN"), "zh");
+  assert.equal(i18n.normalize("zh-Hant-HK"), "zh-TW");
+  assert.equal(i18n.normalize("es-MX"), "es");
+  assert.equal(i18n.normalize("unsupported"), "en");
+  for (const [lang] of i18n.languages) {
+    window.NZB_PREFS = { get: () => ({ lang }) };
+    assert.equal(i18n.getLang(), lang);
+    assert.ok(i18n.t("identitySession", { user: "Queue {user}" }).includes("Queue {user}"));
+    assert.ok(i18n.stageLabel("MyStage").includes("MyStage"));
+    assert.equal(i18n.message("unrecognized diagnostic"), "unrecognized diagnostic");
+    if (lang !== "en") {
+      assert.notEqual(i18n.stageLabel("Verifying"), "Verifying");
+      assert.notEqual(i18n.t("navQueue"), "Queue");
+    }
+  }
+});

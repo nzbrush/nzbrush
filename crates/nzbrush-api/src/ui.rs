@@ -70,17 +70,71 @@ fn ui_stylesheet() -> &'static UiStylesheet {
             body.push_str(" ---- */\n");
             body.push_str(css);
         }
-        // FNV-1a 64: stable across builds and processes, unlike `DefaultHasher`.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in body.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
         UiStylesheet {
+            version: asset_version(&body),
             body,
-            version: format!("{hash:016x}"),
         }
     })
+}
+
+fn asset_version(body: &str) -> String {
+    // FNV-1a 64: stable across builds and processes, unlike `DefaultHasher`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+// One cacheable script keeps language changes synchronous, including offline switches.
+const LOCALES: &str = concat!(
+    "window.NZB_LOCALES={zh:",
+    include_str!("../ui/locales/zh.json"),
+    ",'zh-TW':",
+    include_str!("../ui/locales/zh-TW.json"),
+    ",ja:",
+    include_str!("../ui/locales/ja.json"),
+    ",ko:",
+    include_str!("../ui/locales/ko.json"),
+    ",ru:",
+    include_str!("../ui/locales/ru.json"),
+    ",es:",
+    include_str!("../ui/locales/es.json"),
+    "};"
+);
+
+fn locale_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| asset_version(LOCALES))
+}
+
+pub async fn ui_locales_handler() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        LOCALES,
+    )
+        .into_response()
+}
+
+fn html_language(value: &str) -> &'static str {
+    let tag = value.trim().replace('_', "-").to_ascii_lowercase();
+    let mut parts = tag.split('-');
+    match parts.next() {
+        Some("zh") => match parts.next() {
+            Some("hant" | "tw" | "mo" | "hk") => "zh-TW",
+            _ => "zh-CN",
+        },
+        Some("ja") => "ja",
+        Some("ko") => "ko",
+        Some("ru") => "ru",
+        Some("es") => "es",
+        _ => "en",
+    }
 }
 
 /// Serves the combined Web UI stylesheet. Requests carry `?v=<hash>` from the index page, so
@@ -123,6 +177,8 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
         .replace("__CSP_NONCE__", &nonce)
         .replace("__CSS_VERSION__", &ui_stylesheet().version)
         .replace("__UI_THEME__", ui_theme)
+        .replace("__UI_LANGUAGE__", html_language(&cfg.language))
+        .replace("__LOCALES_VERSION__", locale_version())
         .replace("__UI_MODE__", ui_mode)
         .replace("__BASE_JSON__", &base_json)
         .replace("__BASE__", &base)
@@ -172,6 +228,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ui_language_is_normalized_before_html_insertion() {
+        for (input, expected) in [
+            ("zh", "zh-CN"),
+            ("zh_Hans", "zh-CN"),
+            ("zh-Hant-HK", "zh-TW"),
+            ("zh_TW", "zh-TW"),
+            ("ja-JP", "ja"),
+            ("ko", "ko"),
+            ("ru", "ru"),
+            ("es-MX", "es"),
+            (r#"x" onclick="x"#, "en"),
+        ] {
+            assert_eq!(html_language(input), expected);
+        }
+    }
+
+    #[test]
+    fn locale_catalogs_have_matching_keys_and_interpolation_fields() {
+        use std::collections::BTreeMap;
+        type Catalog = BTreeMap<String, String>;
+        fn fields(s: &str) -> Vec<&str> {
+            let mut result: Vec<_> = s
+                .split('{')
+                .skip(1)
+                .filter_map(|part| part.split_once('}').map(|(key, _)| key))
+                .collect();
+            result.sort_unstable();
+            result
+        }
+        let reference: Catalog =
+            serde_json::from_str(include_str!("../ui/locales/zh.json")).unwrap();
+        for (lang, json) in [
+            ("zh", include_str!("../ui/locales/zh.json")),
+            ("zh-TW", include_str!("../ui/locales/zh-TW.json")),
+            ("ja", include_str!("../ui/locales/ja.json")),
+            ("ko", include_str!("../ui/locales/ko.json")),
+            ("ru", include_str!("../ui/locales/ru.json")),
+            ("es", include_str!("../ui/locales/es.json")),
+        ] {
+            let catalog: Catalog = serde_json::from_str(json).unwrap();
+            assert!(LOCALES.contains(json), "missing bundle for {lang}");
+            assert!(reference.keys().eq(catalog.keys()), "key mismatch: {lang}");
+            for (key, value) in &catalog {
+                assert!(!value.trim().is_empty(), "{lang}: {key}");
+                assert_eq!(fields(key), fields(value), "{lang}: {key}");
+                assert!(!value.contains(['<', '>']), "markup in {lang}: {key}");
+            }
+            for key in [
+                "Active Queue",
+                "Download History",
+                "Job",
+                "Stage",
+                "Progress",
+                "Language",
+            ] {
+                assert_ne!(catalog[key], key, "{lang}: {key}");
+            }
+        }
+    }
+
+    #[test]
     fn every_theme_id_has_css_and_registry_entry() {
         assert_eq!(UI_THEME_IDS.len(), THEME_CSS.len());
         let gallery: Vec<_> = INDEX_HTML
@@ -217,11 +334,11 @@ mod tests {
     #[test]
     fn add_category_dropdown_separates_auto_and_explicit_default_star() {
         assert!(
-            MAIN_JS.contains(r#"<option value="">Auto (detect)</option>"#),
+            MAIN_JS.contains(r#"<option value="">${esc(I18N.t("Auto (detect)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Auto option that omits cat"
         );
         assert!(
-            MAIN_JS.contains(r#"<option value="*">Default (*)</option>"#),
+            MAIN_JS.contains(r#"<option value="*">${esc(I18N.t("Default (*)"))}</option>"#),
             "Web UI add dropdown must provide an explicit Default (*) option"
         );
         assert!(

@@ -18,7 +18,7 @@
     theme: "auto",
     // Design theme for this browser only; "" follows the server default (config `ui_theme`).
     skin: "",
-    lang: "en",
+    lang: window.NZB_I18N.normalize(document.documentElement.lang),
     useGlobalPrefs: false,
   };
 
@@ -26,7 +26,7 @@
   const UI_THEMES =
     Array.isArray(window.NZB_UI_THEMES) && window.NZB_UI_THEMES.length
       ? window.NZB_UI_THEMES
-      : [{ id: "rush", layout: "sidebar", name: "Rush", lineage: "", desc: { en: "", zh: "" } }];
+      : [{ id: "rush", layout: "sidebar", name: "Rush", lineage: "", desc: "" }];
   const UI_SERVER = window.NZB_UI_SERVER || (window.NZB_UI_SERVER = { theme: UI_THEMES[0].id, mode: "auto" });
   const COLOR_MODES = ["auto", "light", "dark"];
   const darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -71,6 +71,7 @@
   }
 
   let currentPrefs = loadPrefs();
+  currentPrefs.lang = window.NZB_I18N.normalize(currentPrefs.lang);
 
   function syncModeToggle(mode) {
     const next = mode === "dark" ? "light" : "dark";
@@ -93,7 +94,7 @@
     root.dataset.theme = pref;
     root.dataset.mode = mode;
     root.dataset.density = currentPrefs.density || "default";
-    root.lang = currentPrefs.lang === "zh" ? "zh-CN" : "en";
+    root.lang = window.NZB_I18N.locale(currentPrefs.lang);
     syncModeToggle(mode);
   }
 
@@ -104,6 +105,7 @@
     },
     set(patch) {
       currentPrefs = Object.assign({}, currentPrefs, patch);
+      currentPrefs.lang = window.NZB_I18N.normalize(currentPrefs.lang);
       try {
         localStorage.setItem(PREFS_KEY, JSON.stringify(currentPrefs));
       } catch (_) {}
@@ -163,7 +165,6 @@
    * opts.onFollowServer()                  (browser scope only)
    */
   function buildAppearancePanel(opts) {
-    const lang = window.NZB_I18N ? window.NZB_I18N.getLang() : "en";
     const wrap = document.createElement("div");
     wrap.className = "stack appearance-panel";
 
@@ -220,7 +221,7 @@
       tile.type = "button";
       tile.className = "theme-tile plain";
       tile.dataset.themeId = theme.id;
-      const desc = (theme.desc && (theme.desc[lang] || theme.desc.en)) || "";
+      const desc = tr(theme.desc?.en || theme.desc || "");
       tile.setAttribute("aria-label", `${theme.name} — ${theme.lineage || ""}`);
       tile.title = desc;
 
@@ -432,7 +433,7 @@
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "secondary sm";
-    closeBtn.setAttribute("aria-label", "Dismiss notification");
+    closeBtn.setAttribute("aria-label", tr("Dismiss notification"));
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", () => div.remove());
     div.appendChild(txt);
@@ -461,7 +462,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "secondary sm";
-    btn.textContent = "Dismiss";
+    btn.textContent = tr("Dismiss");
     btn.addEventListener("click", () => setGlobalError(""));
     el.appendChild(span);
     el.appendChild(btn);
@@ -538,19 +539,19 @@
       });
     } catch (err) {
       if (err && err.name === "AbortError") {
-        return { aborted: true, stale: true, ok: false, httpStatus: 0, error: "Aborted" };
+        return { aborted: true, stale: true, ok: false, httpStatus: 0, error: tr("Aborted") };
       }
       return {
         ok: false,
         networkError: true,
         httpStatus: 0,
         stale: idSeq !== state.identitySeq,
-        error: `Network error: ${err && err.message ? err.message : String(err)}`,
+        error: tr("Network error: {error}", { error: err?.message || String(err) }),
       };
     }
 
     if (idSeq !== state.identitySeq || isTokenStale(tok)) {
-      return { stale: true, ok: false, httpStatus: resp.status, error: "Stale response ignored" };
+      return { stale: true, ok: false, httpStatus: resp.status, error: tr("Stale response ignored") };
     }
 
     let data = null;
@@ -565,7 +566,7 @@
     const ok = resp.ok && !businessFailed;
 
     if (resp.status === 401 && mode !== "auth" && mode !== "login" && !allowErrorStatus) {
-      handleUnauthorized(data && data.error ? data.error : "Authentication required (HTTP 401)");
+      handleUnauthorized(data && data.error ? data.error : tr("Authentication required (HTTP 401)"));
     }
 
     return {
@@ -576,7 +577,7 @@
       error: ok
         ? ""
         : (data && data.error) ||
-          (businessFailed ? "Operation failed (server returned status=false)" : `HTTP ${resp.status}`),
+          (businessFailed ? tr("Operation failed (server returned status=false)") : `HTTP ${resp.status}`),
     };
   }
 
@@ -633,7 +634,7 @@
   function handleUnauthorized(reason) {
     clearAllSensitiveState();
     state.authStatus = state.apiKey ? "invalid_key" : "unauthenticated";
-    state.authError = reason || "HTTP 401 Unauthorized";
+    state.authError = reason || tr("HTTP 401 Unauthorized");
     stopPolling();
     renderAll();
   }
@@ -752,10 +753,7 @@
     ["dark", "Dark"],
     ["light", "Light"],
   ];
-  const LANG_OPTIONS = [
-    ["en", "English"],
-    ["zh", "中文 (Chinese)"],
-  ];
+  const LANG_OPTIONS = window.NZB_I18N.languages;
 
   function uiOptions(items, selectedVal) {
     const hasSel = selectedVal !== undefined && selectedVal !== null;
@@ -777,7 +775,8 @@
     const list = [];
     if (prefix) list.push(prefix);
     for (const [v, name] of PRIORITY_LEVELS) {
-      list.push([v, withCode ? `${name} (${v})` : name, name]);
+      const label = window.NZB_I18N.priority(name);
+      list.push([v, withCode ? `${label} (${v})` : label, name]);
     }
     const hasSel = selected !== undefined && selected !== null;
     const selStr = hasSel ? String(selected) : "";
@@ -790,23 +789,24 @@
   }
 
   function ppOptions({ selected, prefix = null } = {}) {
-    const list = prefix ? [prefix, ...PP_LEVELS] : PP_LEVELS;
+    const list = PP_LEVELS.map(([value, label]) => [value, tr(label)]);
+    if (prefix) list.unshift(prefix);
     return uiOptions(list, selected);
   }
 
   function tlsVerifyOptions(selected = 2, wizardStyle = false) {
     const opts = wizardStyle
       ? [
-          [2, "Medium (Chain + Hostname)"],
-          [3, "Strict"],
-          [1, "Minimal"],
-          [0, "Disabled"],
+          [2, tr("Medium (Chain + Hostname)")],
+          [3, tr("Strict")],
+          [1, tr("Minimal")],
+          [0, tr("Disabled")],
         ]
       : [
-          [3, "Strict (3)"],
-          [2, "Medium (2)"],
-          [1, "Minimal (1)"],
-          [0, "Disabled (0)"],
+          [3, tr("Strict (3)")],
+          [2, tr("Medium (2)")],
+          [1, tr("Minimal (1)")],
+          [0, tr("Disabled (0)")],
         ];
     return uiOptions(opts, selected);
   }
@@ -957,9 +957,9 @@
   function renderPager(el, { prevId, nextId, label, hasPrev, hasNext, onPrev, onNext }) {
     if (!el) return;
     el.innerHTML = `
-      <button type="button" class="secondary sm" id="${esc(prevId)}" ${hasPrev ? "" : "disabled"}>Prev</button>
+      <button type="button" class="secondary sm" id="${esc(prevId)}" ${hasPrev ? "" : "disabled"}>${esc(tr("Prev"))}</button>
       <span class="muted">${esc(label)}</span>
-      <button type="button" class="secondary sm" id="${esc(nextId)}" ${hasNext ? "" : "disabled"}>Next</button>
+      <button type="button" class="secondary sm" id="${esc(nextId)}" ${hasNext ? "" : "disabled"}>${esc(tr("Next"))}</button>
     `;
     document.getElementById(prevId)?.addEventListener("click", onPrev);
     document.getElementById(nextId)?.addEventListener("click", onNext);
@@ -969,7 +969,7 @@
     renderPager(el, {
       prevId: `${prefix}-prev-page`,
       nextId: `${prefix}-next-page`,
-      label: `Page ${state[pageKey] + 1} / ${totalPages}`,
+      label: tr("Page {page} / {total}", { page: state[pageKey] + 1, total: totalPages }),
       hasPrev: state[pageKey] > 0,
       hasNext: state[pageKey] + 1 < totalPages,
       onPrev: () => {
@@ -1104,7 +1104,7 @@
       bodyEl: wrap,
       triggerEl,
       actions: [
-        { label: "Cancel", className: "secondary", id: cancelId },
+        { label: tr("cancel"), className: "secondary", id: cancelId },
         {
           label: confirmLabel,
           className: "secondary danger",
@@ -1481,7 +1481,7 @@
     const xBtn = document.createElement("button");
     xBtn.type = "button";
     xBtn.className = "secondary sm";
-    xBtn.setAttribute("aria-label", "Close dialog");
+    xBtn.setAttribute("aria-label", tr("Close dialog"));
     xBtn.textContent = "×";
     xBtn.addEventListener("click", () => closeModal(true));
     header.appendChild(h2);
@@ -1605,7 +1605,7 @@
 
     if (info.scope === "invalid") {
       state.authStatus = "invalid_key";
-      state.authError = "API key rejected by server (HTTP 401). Please check your key and try again.";
+      state.authError = tr("API key rejected by server (HTTP 401). Please check your key and try again.");
       stopPolling();
       renderAll();
       return;
@@ -1613,7 +1613,7 @@
 
     if (info.scope === "none" && info.auth_enabled) {
       state.authStatus = "unauthenticated";
-      state.authError = "Sign in with an API key or web session to view this NZBrush instance.";
+      state.authError = tr("Sign in with an API key or web session to view this NZBrush instance.");
       stopPolling();
       renderAll();
       return;
@@ -1730,7 +1730,7 @@
             state.lastSyncError = "";
           } else if (!r.aborted) {
             if (state.queue) state.queue.sampledAtMs = null;
-            state.lastSyncError = r.error || "Failed to fetch queue";
+            state.lastSyncError = r.error || tr("Failed to fetch queue");
           }
         })
       );
@@ -1772,7 +1772,7 @@
               state.lastSyncAt = Math.floor(Date.now() / 1000);
               state.lastSyncError = "";
             } else if (!r.aborted) {
-              state.lastSyncError = r.error || "Failed to fetch history";
+              state.lastSyncError = r.error || tr("Failed to fetch history");
             }
           })
         );
@@ -1949,7 +1949,7 @@
     CONFIG_SECTIONS,
     PRIORITY_LEVELS,
     PP_LEVELS,
-    THEME_OPTIONS,
+    get THEME_OPTIONS() { return THEME_OPTIONS.map(([value, label]) => [value, tr(label)]); },
     LANG_OPTIONS,
     esc,
     uiOptions,

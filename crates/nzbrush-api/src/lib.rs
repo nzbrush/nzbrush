@@ -10,7 +10,7 @@ use crate::handlers::{
     MAX_CONCURRENT_UPLOAD_STREAMS, UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_MIN_RATE_BYTES,
     UPLOAD_MIN_RATE_WINDOW, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
 };
-use crate::ui::{normalize_url_base, ui_index_handler, ui_stylesheet_handler};
+use crate::ui::{normalize_url_base, ui_index_handler, ui_locales_handler, ui_stylesheet_handler};
 use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::routing::get;
 use axum::Router;
@@ -138,7 +138,9 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         ui_routes = ui_routes.route(&p(sub), get(ui_index_handler));
     }
 
-    ui_routes = ui_routes.route(&p("/ui/app.css"), get(ui_stylesheet_handler));
+    ui_routes = ui_routes
+        .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
+        .route(&p("/ui/locales.js"), get(ui_locales_handler));
 
     let api_routes_at = |path: &str, state: ApiState| {
         let handler = get(api_get_handler).post(api_post_handler);

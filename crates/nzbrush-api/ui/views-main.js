@@ -37,7 +37,7 @@
     const low = Number.isFinite(freeGb) && (freeGb < 5 || (totalGb > 0 && freeGb / totalGb < 0.05));
     return {
       text: sameDisk ? tempNorm : lowSide === "complete" ? doneNorm : tempNorm,
-      title: `Temp: ${tempNorm} free${q.download_dir ? ` (${q.download_dir})` : ""}\nComplete: ${doneNorm} free${q.complete_dir ? ` (${q.complete_dir})` : ""}`,
+      title: `${I18N.t("Temporary folder")}: ${tempNorm}${q.download_dir ? ` (${q.download_dir})` : ""}\n${I18N.t("Completed folder")}: ${doneNorm}${q.complete_dir ? ` (${q.complete_dir})` : ""}`,
       low,
     };
   }
@@ -54,7 +54,12 @@
     const info = st.authInfo || {};
     const authed = st.authStatus === "authenticated";
 
-    // Update nav labels & badges
+    // Update static labels, including the accessible names of icon-only controls.
+    for (const attr of ["aria-label", "placeholder", "title"]) {
+      document.querySelectorAll(`[data-i18n-${attr}]`).forEach((el) => {
+        el.setAttribute(attr, I18N.t(el.getAttribute("data-i18n-" + attr)));
+      });
+    }
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = I18N.t(el.dataset.i18n);
     });
@@ -87,13 +92,13 @@
     if (idBadge) {
       const problem =
         st.authStatus === "scoped_nzb_only"
-          ? ["warn", "Add-only NZB key"]
+          ? ["warn", I18N.t("identityNzbKey")]
           : st.authStatus === "invalid_key"
-          ? ["danger", "401 Invalid key"]
+          ? ["danger", I18N.t("401 Invalid key")]
           : st.authStatus === "unauthenticated"
-          ? ["warn", "Sign-in required"]
+          ? ["warn", I18N.t("Sign-in required")]
           : st.authStatus === "network_error"
-          ? ["danger", "Offline"]
+          ? ["danger", I18N.t("Offline")]
           : null;
       idBadge.hidden = !problem;
       if (problem) {
@@ -119,13 +124,13 @@
       if (stateEl) {
         stateEl.textContent =
           st.authStatus === "unauthenticated"
-            ? "Auth Required"
+            ? I18N.t("Auth Required")
             : st.authStatus === "invalid_key"
-            ? "Auth Error (401)"
+            ? I18N.t("Auth Error (401)")
             : st.authStatus === "scoped_nzb_only"
-            ? "Add-Only Scope"
+            ? I18N.t("Add-Only Scope")
             : st.authStatus === "network_error"
-            ? "Disconnected"
+            ? I18N.t("Disconnected")
             : "Loading...";
       }
       for (const el of [speedEl, etaEl, remEl, diskEl, quotaEl, ppEl]) setMetric(el, "—", false);
@@ -181,7 +186,7 @@
         ppEl.closest(".metric").classList.toggle("metric-alert", !!q.pp_paused);
       }
       if (pauseReasonEl) {
-        const reasonText = q.paused ? notableReason(q.pause_reason || (q.quota_paused ? "Quota reached" : "")) : "";
+        const reasonText = q.paused ? notableReason(q.pause_reason || (q.quota_paused ? I18N.t("Quota reached") : "")) : "";
         pauseReasonEl.hidden = !reasonText;
         pauseReasonEl.textContent = reasonText ? I18N.t("pausedBecause", { reason: reasonText }) : "";
       }
@@ -207,16 +212,16 @@
       const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
       let tone = "idle";
       let text = "";
-      let title = "Not synced yet";
+      let title = I18N.t("Not synced yet");
       if (st.lastSyncError) {
         tone = "danger";
         text = I18N.t("syncFailed");
-        title = `Sync failed (${st.lastSyncAt ? "last OK " + I18N.formatTimestamp(st.lastSyncAt) : "never synced"}): ${st.lastSyncError}`;
+        title = `${I18N.t("syncFailed")} (${st.lastSyncAt ? I18N.t("lastUpdated") + " " + I18N.formatTimestamp(st.lastSyncAt) : I18N.t("never synced")}): ${st.lastSyncError}`;
       } else if (st.lastSyncAt) {
         tone = secs > 0 ? "live" : "idle";
         // With auto-refresh on, a running clock is noise: the dot says "live".
         text = secs > 0 ? "" : `${I18N.t("lastUpdated")} ${I18N.formatTimestamp(st.lastSyncAt)}`;
-        title = `${I18N.t("lastUpdated")}: ${I18N.formatTimestamp(st.lastSyncAt)} (${secs > 0 ? `auto every ${secs}s` : "manual refresh"})`;
+        title = `${I18N.t("lastUpdated")}: ${I18N.formatTimestamp(st.lastSyncAt)} (${secs > 0 ? I18N.t("Refresh every {n} seconds", { n: secs }) : I18N.t("manual refresh")})`;
       }
       syncEl.className = `sync-state ${tone}`;
       syncEl.title = title;
@@ -257,14 +262,14 @@
       { label: `${I18N.t("pauseFor")}…`, onSelect: (t) => openTimedPauseModal(t) },
       timed && {
         label: I18N.t("cancelTimer"),
-        onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, "Timed pause timer cancelled (queue remains paused until resumed)."),
+        onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, I18N.t("Timed pause timer cancelled (queue remains paused until resumed).")),
       },
       q.pp_paused
         ? { label: I18N.t("resumePp"), onSelect: () => postAndRefresh("resume_pp") }
         : { label: I18N.t("pausePp"), onSelect: () => postAndRefresh("pause_pp") },
       { sep: true },
-      { label: I18N.t("scanWatch"), onSelect: () => postAndRefresh("watched_now", {}, "Watch folder scan completed.") },
-      { label: I18N.t("pollRss"), onSelect: () => postAndRefresh("rss_now", {}, "RSS poll completed.") },
+      { label: I18N.t("scanWatch"), onSelect: () => postAndRefresh("watched_now", {}, I18N.t("Watch folder scan completed.")) },
+      { label: I18N.t("pollRss"), onSelect: () => postAndRefresh("rss_now", {}, I18N.t("RSS poll completed.")) },
     ], { align: "start" });
   }
 
@@ -278,9 +283,9 @@
     const isNetErr = st.authStatus === "network_error";
     const title = I18N.t(isInvalid ? "authInvalidTitle" : isNetErr ? "authNetworkTitle" : "authRequiredTitle");
     const badgeClass = isInvalid || isNetErr ? "danger" : "warn";
-    const statusDetail = st.authError || "HTTP 401 — credentials required before loading queue, history, or providers.";
+    const statusDetail = st.authError || I18N.t("HTTP 401 — credentials required before loading queue, history, or providers.");
 
-    const sig = `${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}`;
+    const sig = `${I18N.getLang()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}`;
     if (gate.dataset.sig === sig) return;
     gate.dataset.sig = sig;
 
@@ -288,36 +293,36 @@
       <div class="card" style="max-width:620px;margin:1.5rem auto;">
         <div class="row-between" style="margin-bottom:0.75rem;">
           <h2 style="margin:0;">${esc(title)}</h2>
-          <span class="pill ${badgeClass}">${esc(isNetErr ? "Offline" : "HTTP 401")}</span>
+          <span class="pill ${badgeClass}">${esc(isNetErr ? I18N.t("Offline") : I18N.t("HTTP 401"))}</span>
         </div>
         <div class="banner ${badgeClass}" role="alert">
           <span>${esc(statusDetail)}</span>
-          ${isNetErr ? `<button type="button" id="auth-retry-net">Retry Connection</button>` : ""}
+          ${isNetErr ? `<button type="button" id="auth-retry-net">${esc(I18N.t("Retry Connection"))}</button>` : ""}
         </div>
         <p class="muted">${esc(I18N.t("authHint"))}</p>
         <ul class="muted" style="margin:0.4rem 0 1rem;padding-inline-start:1.25rem;">
-          <li><strong>Admin API Key</strong>: Full access to Queue, History, Search, Status, and Configuration (respecting Config Lock &amp; exposure rules).</li>
-          <li><strong>Add-Only NZB Key</strong>: Can submit NZB files/URLs only; Queue, History, and Config return HTTP 403.</li>
-          <li><strong>Web Login Session</strong>: ${info.has_web_login ? "Enabled on this instance (HttpOnly session cookie)." : "Not enabled on this instance (can be configured under Config → General)."}</li>
+          <li><strong>${esc(I18N.t("Admin API Key"))}</strong>${esc(I18N.t(": Full access to Queue, History, Search, Status, and Configuration (respecting Config Lock & exposure rules)."))}</li>
+          <li><strong>${esc(I18N.t("Add-Only NZB Key"))}</strong>${esc(I18N.t(": Can submit NZB files/URLs only; Queue, History, and Config return HTTP 403."))}</li>
+          <li><strong>${esc(I18N.t("Web Login Session"))}</strong>: ${info.has_web_login ? I18N.t("Enabled on this instance (HttpOnly session cookie).") : I18N.t("Not enabled on this instance (can be configured under Config → General).")}</li>
         </ul>
         <form id="auth-key-form" class="stack">
-          ${uiField({ id: "auth-key-input", type: "password", autocomplete: "current-password", label: "API Key or NZB Key", value: st.apiKey, placeholder: "Enter API key or NZB-only key" })}
+          ${uiField({ id: "auth-key-input", type: "password", autocomplete: "current-password", label: I18N.t("API Key or NZB Key"), value: st.apiKey, placeholder: I18N.t("Enter API key or NZB-only key") })}
           <div class="row">
             <button type="submit" id="auth-key-submit">${esc(I18N.t("authSaveKey"))}</button>
-            <button type="button" class="secondary" id="auth-key-clear">Clear Key</button>
+            <button type="button" class="secondary" id="auth-key-clear">${esc(I18N.t("Clear Key"))}</button>
           </div>
         </form>
         ${
           info.has_web_login
             ? `<hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;" />
                <form id="auth-login-form" class="stack">
-                 <h3 style="margin:0;">Web Account Sign-In</h3>
+                 <h3 style="margin:0;">${esc(I18N.t("Web Account Sign-In"))}</h3>
                  <div class="grid-2">
-                   ${uiField({ id: "login-user", autocomplete: "username", label: "Username", required: true })}
-                   ${uiField({ id: "login-pass", type: "password", autocomplete: "current-password", label: "Password", required: true })}
+                   ${uiField({ id: "login-user", autocomplete: "username", label: I18N.t("Username"), required: true })}
+                   ${uiField({ id: "login-pass", type: "password", autocomplete: "current-password", label: I18N.t("Password"), required: true })}
                  </div>
                  <div id="login-err" class="field-error" role="alert"></div>
-                 <div class="row"><button type="submit" id="login-submit">Sign In with Web Session</button></div>
+                 <div class="row"><button type="submit" id="login-submit">${esc(I18N.t("Sign In with Web Session"))}</button></div>
                </form>`
             : ""
         }
@@ -343,7 +348,7 @@
       );
       if (!res.ok) {
         const errEl = document.getElementById("login-err");
-        if (errEl) errEl.textContent = res.error || "Sign-in failed";
+        if (errEl) errEl.textContent = res.error || I18N.t("Sign-in failed");
         return;
       }
       APP.clearAllSensitiveState();
@@ -358,16 +363,16 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p class="muted">Switching identity immediately clears all loaded queue, history, provider, and form data before authenticating with the new key.</p>
-      ${uiField({ id: "switch-key-val", type: "password", label: "New API Key or NZB Key", placeholder: "Enter new API key" })}
+      <p class="muted">${esc(I18N.t("Switching identity immediately clears all loaded queue, history, provider, and form data before authenticating with the new key."))}</p>
+      ${uiField({ id: "switch-key-val", type: "password", label: I18N.t("New API Key or NZB Key"), placeholder: I18N.t("Enter new API key") })}
     `;
     APP.openModal({
-      title: "Switch Identity",
+      title: I18N.t("authSwitchId"),
       bodyEl: wrap,
       triggerEl,
       actions: [
-        { label: "Cancel", className: "secondary" },
-        { label: "Apply Key", className: "ok", id: "modal-apply-key", onClick: async () => { await APP.setApiKey(document.getElementById("switch-key-val").value); } },
+        { label: I18N.t("cancel"), className: "secondary" },
+        { label: I18N.t("Apply Key"), className: "ok", id: "modal-apply-key", onClick: async () => { await APP.setApiKey(document.getElementById("switch-key-val").value); } },
       ],
     });
   }
@@ -376,29 +381,29 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p class="muted">Pause global downloads for a preset or custom duration. Downloads resume automatically when the timer expires. Post-processing remains independent.</p>
-      <div class="row">${[5, 15, 30, 60].map((m) => `<button type="button" class="secondary" data-pause-mins="${m}">${m} min</button>`).join("")}</div>
-      ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: "Custom Duration (minutes)", value: 10 })}
+      <p class="muted">${esc(I18N.t("Pause global downloads for a preset or custom duration. Downloads resume automatically when the timer expires. Post-processing remains independent."))}</p>
+      <div class="row">${[5, 15, 30, 60].map((m) => `<button type="button" class="secondary" data-pause-mins="${m}">${esc(I18N.t("{n} min", { n: m }))}</button>`).join("")}</div>
+      ${uiField({ id: "custom-pause-mins", type: "number", min: 1, max: 10080, label: I18N.t("Custom Duration (minutes)"), value: 10 })}
     `;
     const dlg = APP.openModal({
-      title: "Timed Global Download Pause",
+      title: I18N.t("Timed Global Download Pause"),
       bodyEl: wrap,
       triggerEl,
       actions: [
-        { label: "Cancel", className: "secondary" },
-        { label: "Pause Indefinitely", className: "warn", onClick: () => APP.postAction("pause", {}, { okMsg: "Global downloads paused" }) },
+        { label: I18N.t("cancel"), className: "secondary" },
+        { label: I18N.t("Pause Indefinitely"), className: "warn", onClick: () => APP.postAction("pause", {}, { okMsg: I18N.t("Global downloads paused") }) },
         {
-          label: "Start Timed Pause",
+          label: I18N.t("Start Timed Pause"),
           className: "ok",
           id: "modal-confirm-timed-pause",
           onClick: async () => {
             const mins = Number(document.getElementById("custom-pause-mins").value || 0);
             if (!Number.isFinite(mins) || mins < 1) {
-              APP.showToast("Enter a valid positive number of minutes", "danger", true);
+              APP.showToast(I18N.t("Enter a valid positive number of minutes"), "danger", true);
               return true;
             }
             const m = Math.floor(mins);
-            await APP.postAction("pause", { value: String(m) }, { okMsg: `Downloads paused for ${m} minute(s)` });
+            await APP.postAction("pause", { value: String(m) }, { okMsg: I18N.t("Downloads paused for {n} minutes", { n: m }) });
           },
         },
       ],
@@ -406,7 +411,7 @@
     dlg.querySelectorAll("[data-pause-mins]").forEach((btn) => {
       btn.addEventListener("click", () =>
         APP.postAction("pause", { value: btn.dataset.pauseMins }, {
-          okMsg: `Downloads paused for ${btn.dataset.pauseMins} minute(s)`,
+          okMsg: I18N.t("Downloads paused for {n} minutes", { n: btn.dataset.pauseMins }),
           onSuccess: () => APP.closeModal(false),
         })
       );
@@ -472,7 +477,7 @@
     });
 
     if (!q) {
-      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">Loading queue...</td></tr>`;
+      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(I18N.t("Loading queue..."))}</td></tr>`;
       return;
     }
 
@@ -498,7 +503,7 @@
       const n = st.selectedQueueIds.size;
       selBar.hidden = n === 0;
       const cnt = document.getElementById("queue-sel-count");
-      if (cnt) cnt.textContent = `${n} job(s) selected across pages`;
+      if (cnt) cnt.textContent = I18N.t("{n} jobs selected", { n });
     }
 
     // Update table header extra columns
@@ -511,10 +516,10 @@
         const ppJobs = Number(q.pp_waiting || 0) + Number(q.pp_running || 0);
         const msg =
           totalCount > 0
-            ? "No queue jobs match the current search/category filter."
+            ? I18N.t("No queue jobs match the current search/category filter.")
             : ppJobs > 0
-            ? `Queue is empty; ${ppJobs} job(s) moved on to post-processing (see History).`
-            : "Queue is empty (confirmed by server).";
+            ? I18N.t("Queue empty. Post-processing {n} jobs (see History).", { n: ppJobs })
+            : I18N.t("Queue is empty (confirmed by server).");
         tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
       } else {
         tbody.innerHTML = slots
@@ -551,7 +556,7 @@
               else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
             }
             const prio = String(s.priority || "Normal");
-            const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(prio)}</span>` : "";
+            const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(I18N.priority(prio))}</span>` : "";
             const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
             const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
             const isPaused = s.status === "Paused";
@@ -560,37 +565,37 @@
             const isFetching = s.status === "Fetching";
             const name = esc(s.filename);
             const menuKey = `q:${s.nzo_id}`;
-            const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="More actions for ${name}" title="More actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
+            const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
             const actionsHtml = isFetching
               ? menuBtn
               : `${
                   isPaused
-                    ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="Resume ${name}" title="Resume"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
-                    : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="Pause ${name}" title="Pause"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
+                    ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("resumeDownloads"))} ${name}" title="${esc(I18N.t("resumeDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
+                    : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("pauseDownloads"))} ${name}" title="${esc(I18N.t("pauseDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
                 }${menuBtn}`;
             const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
             const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
             const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
             return `
               <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
-                <td data-label="Select">
-                  <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="Select ${name}" ${checked ? "checked" : ""} />
+                <td data-label="${esc(I18N.t("Select"))}">
+                  <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
                 </td>
-                <td data-label="Job">
+                <td data-label="${esc(I18N.t("Job"))}">
                   <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
                   ${meta ? `<div class="job-meta">${meta}</div>` : ""}
                   ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
                 </td>
-                <td data-label="Stage"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
-                <td data-label="Category"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
-                <td data-label="Progress">
+                <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
+                <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
+                <td data-label="${esc(I18N.t("Progress"))}">
                   <div>${esc(progressText)}</div>
                   ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
                   ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                   ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                 </td>
-                <td data-label="ETA"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
-                <td data-label="Age / Script" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
+                <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
+                <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
                   <div>${esc(s.avg_age || "—")}</div>
                   ${script ? `<div class="muted">${esc(script)}</div>` : ""}
                 </td>
@@ -632,7 +637,7 @@
     const files = st.openFilesData || [];
     if (!tbody) return;
     if (!files.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="muted">No active files for this job.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(I18N.t("No active files for this job."))}</td></tr>`;
       return;
     }
     tbody.innerHTML = files
@@ -640,14 +645,14 @@
         const checked = st.selectedFileIds.has(f.nzf_id);
         return `
           <tr>
-            <td data-label="Select"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="Select ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
-            <td data-label="Filename" class="mono">${esc(f.filename)}</td>
-            <td data-label="Size">${esc(I18N.formatBytes(f.bytes))}</td>
-            <td data-label="Remaining">${esc(I18N.formatBytes(f.bytes_left))}</td>
-            <td data-label="Status"><span class="pill">${esc(f.status)}</span></td>
-            <td data-label="Actions">
+            <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
+            <td data-label="${esc(I18N.t("Filename"))}" class="mono">${esc(f.filename)}</td>
+            <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.bytes))}</td>
+            <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(I18N.formatBytes(f.bytes_left))}</td>
+            <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill">${esc(f.status)}</span></td>
+            <td data-label="${esc(I18N.t("Actions"))}">
               <div class="action-group">
-                <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">Top</button>
+                <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">${esc(I18N.t("Top"))}</button>
                 <button type="button" class="secondary sm" data-f-act="up" data-nzf="${esc(f.nzf_id)}" data-pos="${Math.max(0, idx - 1)}">↑</button>
                 <button type="button" class="secondary sm" data-f-act="down" data-nzf="${esc(f.nzf_id)}" data-pos="${idx + 1}">↓</button>
                 <button type="button" class="secondary danger sm" data-f-act="del" data-nzf="${esc(f.nzf_id)}" title="${esc(I18N.t("fileSkipHint"))}">${esc(I18N.t("fileSkip"))}</button>
@@ -664,24 +669,24 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <div class="muted mono">Job ID: ${esc(slot.nzo_id)}</div>
-      ${uiField({ id: "edit-job-name", label: "Job Name", value: slot.filename })}
-      ${uiField({ id: "edit-job-pw", label: "Archive Password", value: slot.password || "", placeholder: "Leave empty for none" })}
+      <div class="muted mono">${esc(I18N.t("Job ID"))}: ${esc(slot.nzo_id)}</div>
+      ${uiField({ id: "edit-job-name", label: I18N.t("Job Name"), value: slot.filename })}
+      ${uiField({ id: "edit-job-pw", label: I18N.t("Archive Password"), value: slot.password || "", placeholder: I18N.t("Leave empty for none") })}
       <div class="grid-2">
-        ${uiSelect({ id: "edit-job-cat", label: "Category", options: st.cats, selected: slot.cat })}
-        ${uiSelect({ id: "edit-job-prio", label: "Priority", optionsHtml: APP.priorityOptions({ selected: slot.priority, withCode: false, matchLabel: true }) })}
-        ${uiSelect({ id: "edit-job-pp", label: "Post-Processing", optionsHtml: APP.ppOptions({ selected: Number(slot.pp) }) })}
-        ${uiSelect({ id: "edit-job-script", label: "Script", options: st.scripts, selected: slot.script || "None" })}
+        ${uiSelect({ id: "edit-job-cat", label: I18N.t("Category"), options: st.cats, selected: slot.cat })}
+        ${uiSelect({ id: "edit-job-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: slot.priority, withCode: false, matchLabel: true }) })}
+        ${uiSelect({ id: "edit-job-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: Number(slot.pp) }) })}
+        ${uiSelect({ id: "edit-job-script", label: I18N.t("Script"), options: st.scripts, selected: slot.script || "None" })}
       </div>
     `;
     APP.openModal({
-      title: `Edit Job: ${slot.filename}`,
+      title: I18N.t("Edit job: {name}", { name: slot.filename }),
       bodyEl: wrap,
       triggerEl,
       actions: [
-        { label: "Cancel", className: "secondary" },
+        { label: I18N.t("cancel"), className: "secondary" },
         {
-          label: "Save Changes",
+          label: I18N.t("Save Changes"),
           className: "ok",
           id: "modal-save-job",
           onClick: async () => {
@@ -704,10 +709,10 @@
               if (!r.ok) errs.push(r.error);
             }
             if (errs.length) {
-              APP.showToast(`Job update failed: ${errs.join("; ")}`, "danger", true);
+              APP.showToast(I18N.t("Job update failed: {error}", { error: errs.join("; ") }), "danger", true);
               return true;
             }
-            APP.showToast(`Updated "${newName || slot.filename}"`, "ok");
+            APP.showToast(I18N.t("Updated {name}", { name: newName || slot.filename }), "ok");
             await APP.refreshActiveView(true);
           },
         },
@@ -720,23 +725,23 @@
     const idList = Array.from(ids);
     if (!idList.length) return;
     openDeleteConfirmModal({
-      title: `Confirm Queue Delete (${idList.length})`,
-      headerHtml: `<p>You are about to remove <strong>${idList.length}</strong> job(s) from the active queue:</p>`,
+      title: I18N.t("Confirm deletion ({n})", { n: idList.length }),
+      headerHtml: `<p>${esc(I18N.t("Remove {n} jobs from the active queue?", { n: idList.length }))}</p>`,
       names,
       paths,
-      pathHeadingHtml: "Working directory path(s) deleted if <code>del_files=1</code>",
+      pathHeadingHtml: `${esc(I18N.t("Working folders deleted if selected"))} (<code>del_files=1</code>)`,
       optionsHtml:
-        uiCheck({ type: "radio", name: "q-del-mode", value: "0", checked: true, labelHtml: "<strong>Remove from queue only</strong> — keep downloaded working files on disk (<code>del_files=0</code>)" }) +
-        uiCheck({ type: "radio", name: "q-del-mode", value: "1", labelHtml: "<strong>Remove from queue AND delete working files on disk</strong> (<code>del_files=1</code>)" }),
+        uiCheck({ type: "radio", name: "q-del-mode", value: "0", checked: true, labelHtml: `<strong>${esc(I18N.t("Remove from queue only"))}</strong> ${esc(I18N.t("— keep downloaded working files on disk ("))}<code>del_files=0</code>)` }) +
+        uiCheck({ type: "radio", name: "q-del-mode", value: "1", labelHtml: `<strong>${esc(I18N.t("Remove from queue AND delete working files on disk"))}</strong> (<code>del_files=1</code>)` }),
       feedbackId: "q-del-feedback",
       cancelId: "modal-cancel-delete",
       confirmId: "modal-confirm-delete",
-      confirmLabel: "Confirm Delete",
+      confirmLabel: I18N.t("Confirm Delete"),
       triggerEl,
       mode: "queue",
       buildParams: (wrap) => ({ name: "delete", value: idList.join(","), del_files: wrap.querySelector('input[name="q-del-mode"]:checked').value }),
-      partialRecordLabel: "queue record removed, but disk files NOT deleted",
-      defaultErrMsg: "Delete failed",
+      partialRecordLabel: I18N.t("queue record removed, but disk files NOT deleted"),
+      defaultErrMsg: I18N.t("Delete failed"),
       onError: (res) => {
         const failedSet = new Set((res.data && res.data.failed_ids) || idList);
         for (const id of idList) if (!failedSet.has(id)) APP.state.selectedQueueIds.delete(id);
@@ -750,68 +755,74 @@
       },
       okMsg: (delFiles) =>
         delFiles === "1"
-          ? `Deleted ${idList.length} job(s) and their working files on disk.`
-          : `Removed ${idList.length} job(s) from queue (working files kept on disk).`,
+          ? I18N.t("Deleted {n} jobs and their working files.", { n: idList.length })
+          : I18N.t("Removed {n} jobs. Working files kept.", { n: idList.length }),
     });
   }
 
   /* ==================== ADD NZB ==================== */
+  const pickedFiles = new WeakMap();
+
   function renderAdd() {
     const st = APP.state;
     const panel = document.getElementById("panel-add");
     if (!panel || panel.hidden) return;
-    if (panel.dataset.init === "1") {
+    if (panel.dataset.init === I18N.getLang()) {
       // Refresh dynamic category & script dropdowns without clobbering user input!
       syncAddDropdowns();
       return;
     }
-    panel.dataset.init = "1";
+    // A language change rebuilds the labels. Preserve the pending draft, including dropped files.
+    const draft = Array.from(panel.querySelectorAll("input:not([type=file]), select"), (el) => [el.id, el.value]);
+    const files = pickedFiles.get(panel.querySelector("#add-files-input"));
+    const expanded = Array.from(panel.querySelectorAll("details"), (el) => el.open);
+    panel.dataset.init = I18N.getLang();
     // One card, ordered by how often each path is used: drop/pick files, paste a URL,
     // then the rarely-touched job options and server-path import folded away.
     panel.innerHTML = `
       <div class="card add-card stack">
-        <h2>Add NZB</h2>
+        <h2>${esc(I18N.t("navAdd"))}</h2>
         <form id="add-file-form" class="stack">
           <input id="add-files-input" class="sr-only" type="file" multiple accept=".nzb,.gz,.bz2,.zip,.rar" tabindex="-1" aria-hidden="true" />
           <div id="add-dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-summary">
-            <div><strong>Drop NZB files here</strong> or click to choose</div>
-            <div class="muted" id="dropzone-summary">.nzb, .nzb.gz, .nzb.bz2, .zip or .rar</div>
+            <div><strong>${esc(I18N.t("Drop NZB files here"))}</strong> ${esc(I18N.t("or click to choose"))}</div>
+            <div class="muted" id="dropzone-summary">${esc(I18N.t(".nzb, .nzb.gz, .nzb.bz2, .zip or .rar"))}</div>
           </div>
           <div class="row" id="add-file-actions" hidden>
-            <button type="submit" id="btn-upload-submit">Add files</button>
-            <button type="button" class="ghost" id="btn-upload-clear">Clear</button>
+            <button type="submit" id="btn-upload-submit">${esc(I18N.t("Add files"))}</button>
+            <button type="button" class="ghost" id="btn-upload-clear">${esc(I18N.t("Clear"))}</button>
           </div>
         </form>
         <div id="add-file-results" class="stack" aria-live="polite"></div>
 
         <form id="add-url-form" class="add-url-row" autocomplete="off">
-          <label class="sr-only" for="add-url-input">NZB URL</label>
-          <input id="add-url-input" type="url" placeholder="…or paste an NZB URL" required />
-          <button type="submit" id="btn-url-submit" class="secondary">Add URL</button>
+          <label class="sr-only" for="add-url-input">${esc(I18N.t("NZB URL"))}</label>
+          <input id="add-url-input" type="url" placeholder="${esc(I18N.t("…or paste an NZB URL"))}" required />
+          <button type="submit" id="btn-url-submit" class="secondary">${esc(I18N.t("Add URL"))}</button>
         </form>
         <div id="add-url-result" aria-live="polite"></div>
 
         <details class="disclosure" id="add-options">
-          <summary><span>Job options</span> <span class="muted" id="add-options-summary"></span></summary>
+          <summary><span>${esc(I18N.t("Job options"))}</span> <span class="muted" id="add-options-summary"></span></summary>
           <div class="grid-3">
-            <label class="field"><span>Job name</span><input id="add-name" type="text" placeholder="From the file name" /></label>
-            <label class="field"><span>Archive password</span><input id="add-pw" type="text" placeholder="None" autocomplete="off" /></label>
-            <label class="field"><span>Category</span><select id="add-cat"></select></label>
-            ${uiSelect({ id: "add-prio", label: "Priority", optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, "Default"] }) })}
-            ${uiSelect({ id: "add-pp", label: "Post-Processing", optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, "Default (inherit)"] }) })}
-            <label class="field"><span>Script</span><select id="add-script"></select></label>
+            <label class="field"><span>${esc(I18N.t("Job name"))}</span><input id="add-name" type="text" placeholder="${esc(I18N.t("From the file name"))}" /></label>
+            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="text" placeholder="None" autocomplete="off" /></label>
+            <label class="field"><span>${esc(I18N.t("Category"))}</span><select id="add-cat"></select></label>
+            ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
+            ${uiSelect({ id: "add-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
+            <label class="field"><span>${esc(I18N.t("Script"))}</span><select id="add-script"></select></label>
           </div>
         </details>
 
         <details class="disclosure">
-          <summary><span>Add a file already on the server</span></summary>
+          <summary><span>${esc(I18N.t("Add a file already on the server"))}</span></summary>
           <form id="add-local-form" class="stack">
             <label class="field">
-              <span>Path on the NZBrush host</span>
+              <span>${esc(I18N.t("Path on the NZBrush host"))}</span>
               <input id="add-local-input" type="text" placeholder="/path/on/server/release.nzb" required />
             </label>
             <div class="row">
-              <button type="submit" id="btn-local-submit" class="secondary">Add server file</button>
+              <button type="submit" id="btn-local-submit" class="secondary">${esc(I18N.t("Add server file"))}</button>
             </div>
           </form>
           <div id="add-local-result" aria-live="polite"></div>
@@ -820,6 +831,11 @@
     `;
     syncAddDropdowns();
 
+    for (const [id, value] of draft) {
+      const el = document.getElementById(id);
+      if (el) el.value = value;
+    }
+    panel.querySelectorAll("details").forEach((el, i) => { el.open = !!expanded[i]; });
     let queuedLocalFiles = [];
     const fileInput = document.getElementById("add-files-input");
     const dropzone = document.getElementById("add-dropzone");
@@ -829,27 +845,30 @@
 
     function updatePickedFiles(list) {
       queuedLocalFiles = Array.from(list || []);
+      pickedFiles.set(fileInput, queuedLocalFiles);
       const n = queuedLocalFiles.length;
       dzSummary.textContent = n
         ? queuedLocalFiles.map((f) => f.name).join(", ")
         : ".nzb, .nzb.gz, .nzb.bz2, .zip or .rar";
       dropzone.classList.toggle("has-files", n > 0);
       fileActions.hidden = n === 0;
-      uploadBtn.textContent = n === 1 ? "Add 1 file" : `Add ${n} files`;
+      uploadBtn.textContent = n === 1 ? I18N.t("Add 1 file") : I18N.t("Add {n} files", { n });
     }
+
+    if (files?.length) updatePickedFiles(files);
 
     const optionsSummary = document.getElementById("add-options-summary");
     function updateOptionsSummary() {
       const pick = (id) => document.getElementById(id);
       const selText = (el) => el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent : "";
       const parts = [];
-      if (pick("add-name").value.trim()) parts.push("custom name");
-      if (pick("add-pw").value) parts.push("password");
+      if (pick("add-name").value.trim()) parts.push(I18N.t("Job name"));
+      if (pick("add-pw").value) parts.push(I18N.t("Password"));
       if (pick("add-cat").value) parts.push(selText(pick("add-cat")));
-      if (pick("add-prio").value !== "0") parts.push(`${selText(pick("add-prio"))} priority`);
+      if (pick("add-prio").value !== "0") parts.push(`${I18N.t("Priority")}: ${selText(pick("add-prio"))}`);
       if (pick("add-pp").value !== "-1") parts.push(selText(pick("add-pp")));
       if (pick("add-script").value && pick("add-script").value !== "Default") parts.push(selText(pick("add-script")));
-      optionsSummary.textContent = parts.length ? `· ${parts.join(", ")}` : "· defaults";
+      optionsSummary.textContent = parts.length ? `· ${parts.join(", ")}` : `· ${I18N.t("Default")}`;
     }
     panel.querySelector("#add-options").addEventListener("input", updateOptionsSummary);
     panel.querySelector("#add-options").addEventListener("change", updateOptionsSummary);
@@ -906,12 +925,12 @@
       if (btn.disabled) return;
       const files = queuedLocalFiles.length ? queuedLocalFiles : Array.from(fileInput.files || []);
       if (!files.length) {
-        APP.showToast("Please select at least one NZB or archive file.", "warn");
+        APP.showToast(I18N.t("Please select at least one NZB or archive file."), "warn");
         return;
       }
       btn.disabled = true;
       const resultsHost = document.getElementById("add-file-results");
-      resultsHost.innerHTML = `<div class="muted">Uploading ${files.length} file(s)...</div>`;
+      resultsHost.innerHTML = `<div class="muted">${esc(I18N.t("Uploading {n} files…", { n: files.length }))}</div>`;
       const shared = collectSharedAddParams();
       const cards = [];
       const failedFiles = [];
@@ -926,10 +945,10 @@
         const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });
         const ids = (res.data && res.data.nzo_ids) || [];
         if (res.ok && ids.length) {
-          cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: Enqueued (${esc(ids.join(", "))})</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue="${esc(ids[0])}">View in Queue</button>` : ""}</div>`);
+          cards.push(`<div class="banner ok"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.stageLabel("Queued"))} (${esc(ids.join(", "))})</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" data-jump-queue="${esc(ids[0])}">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`);
         } else {
           failedFiles.push(f);
-          cards.push(`<div class="banner danger" role="alert"><span><strong>${esc(f.name)}</strong>: Rejected — ${esc(res.error || "Invalid NZB")}</span></div>`);
+          cards.push(`<div class="banner danger" role="alert"><span><strong>${esc(f.name)}</strong>: ${esc(I18N.t("Rejected"))} — ${esc(res.error || I18N.t("Invalid NZB"))}</span></div>`);
         }
       }
       resultsHost.innerHTML = cards.join("");
@@ -951,17 +970,17 @@
       if (!rawUrl) return;
       btn.disabled = true;
       const out = document.getElementById("add-url-result");
-      out.innerHTML = `<div class="banner info"><span>Submitting URL to daemon...</span></div>`;
+      out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Submitting URL to daemon..."))}</span></div>`;
       const params = Object.assign({ name: rawUrl }, collectSharedAddParams());
       const res = await APP.apiRequest("addurl", params, { method: "POST" });
       if (!res.ok) {
-        out.innerHTML = `<div class="banner danger" role="alert"><span>URL rejected: ${esc(res.error)}</span></div>`;
+        out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(I18N.t("URL rejected"))}: ${esc(res.error)}</span></div>`;
         btn.disabled = false;
         return;
       }
       const ids = (res.data && res.data.nzo_ids) || [];
       const firstId = ids[0] || "";
-      out.innerHTML = `<div class="banner info"><span>URL accepted by daemon (<code>${esc(firstId)}</code>) — Fetching NZB...</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" id="url-jump-q">View in Queue</button>` : ""}</div>`;
+      out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("URL accepted by daemon ("))}<code>${esc(firstId)}</code>${esc(I18N.t(") — Fetching NZB..."))}</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" id="url-jump-q">${esc(I18N.t("View in Queue"))}</button>` : ""}</div>`;
       const jmp = document.getElementById("url-jump-q");
       if (jmp) jmp.addEventListener("click", () => APP.navigate("queue"));
 
@@ -973,7 +992,7 @@
           if (qCheck.ok && qCheck.data && qCheck.data.queue && qCheck.data.queue.slots.length) {
             const slot = qCheck.data.queue.slots[0];
             if (slot.status !== "Grabbing") {
-              out.innerHTML = `<div class="banner ok"><span>Enqueued as <strong>${esc(slot.filename)}</strong> (${esc(I18N.stageLabel(slot.status))}, ID <code>${esc(firstId)}</code>)</span><button type="button" class="sm secondary" id="url-jump-q2">View in Queue</button></div>`;
+              out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Enqueued as"))} <strong>${esc(slot.filename)}</strong> (${esc(I18N.stageLabel(slot.status))}, ID <code>${esc(firstId)}</code>)</span><button type="button" class="sm secondary" id="url-jump-q2">${esc(I18N.t("View in Queue"))}</button></div>`;
               document.getElementById("url-jump-q2").addEventListener("click", () => APP.navigate("queue"));
               urlInput.value = "";
               break;
@@ -985,7 +1004,7 @@
               (hCheck.data.history.slots || []).find((h) => h.nzo_id === firstId);
             if (histMatch) {
               const cls = histMatch.status === "Failed" ? "danger" : "ok";
-              out.innerHTML = `<div class="banner ${cls}" role="${cls === "danger" ? "alert" : "status"}"><span>URL fetch ${esc(histMatch.status)}: ${esc(histMatch.fail_message || histMatch.name)}</span></div>`;
+              out.innerHTML = `<div class="banner ${cls}" role="${cls === "danger" ? "alert" : "status"}"><span>${esc(I18N.t("URL fetch"))} ${esc(I18N.stageLabel(histMatch.status))}: ${esc(histMatch.fail_message || histMatch.name)}</span></div>`;
               break;
             }
           }
@@ -1007,10 +1026,10 @@
       const params = Object.assign({ name: p }, collectSharedAddParams());
       const res = await APP.apiRequest("addlocalfile", params, { method: "POST" });
       if (!res.ok) {
-        out.innerHTML = `<div class="banner danger" role="alert"><span>Failed: ${esc(res.error)}</span></div>`;
+        out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(I18N.t("Failed"))}: ${esc(res.error)}</span></div>`;
       } else {
         const ids = (res.data && res.data.nzo_ids) || [];
-        out.innerHTML = `<div class="banner ok"><span>Daemon file enqueued (${esc(ids.join(", "))})</span></div>`;
+        out.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Daemon file enqueued"))} (${esc(ids.join(", "))})</span></div>`;
         input.value = "";
         if (APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
       }
@@ -1025,15 +1044,15 @@
       const prev = catSel.value;
       const namedCats = st.cats.filter((c) => c !== "*");
       catSel.innerHTML =
-        `<option value="">Auto (detect)</option>` +
-        `<option value="*">Default (*)</option>` +
+        `<option value="">${esc(I18N.t("Auto (detect)"))}</option>` +
+        `<option value="*">${esc(I18N.t("Default (*)"))}</option>` +
         namedCats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
       if (prev === "" || prev === "*" || namedCats.includes(prev)) catSel.value = prev;
     }
     const scSel = document.getElementById("add-script");
     if (scSel) {
       const prev = scSel.value;
-      scSel.innerHTML = `<option value="Default">Default (inherit)</option>` + uiOptions(st.scripts);
+      scSel.innerHTML = `<option value="Default">${esc(I18N.t("Default (inherit)"))}</option>` + uiOptions(st.scripts);
       if (prev) scSel.value = prev;
     }
   }
@@ -1064,7 +1083,7 @@
     });
 
     if (!h) {
-      if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="muted">Loading history...</td></tr>`;
+      if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("Loading history..."))}</td></tr>`;
       return;
     }
 
@@ -1082,7 +1101,7 @@
         ? I18N.t("historyPageCount", { shown: slots.length, total: filteredCount })
         : I18N.t("historyCount", { n: totalCount });
       summaryEl.textContent = totalCount > 0 ? count : "";
-      summaryEl.title = `Downloaded today ${h.day_size || "0 B"} · this week ${h.week_size || "0 B"} · all time ${h.total_size || "0 B"}`;
+      summaryEl.title = I18N.t("Downloaded today: {day} · This week: {week} · Total: {total}", { day: h.day_size || "0 B", week: h.week_size || "0 B", total: h.total_size || "0 B" });
     }
     const retryAll = document.getElementById("btn-h-retry-all");
     if (retryAll) retryAll.hidden = !(st.historyView === "failed" && totalCount > 0);
@@ -1091,12 +1110,12 @@
       const n = st.selectedHistoryIds.size;
       selBar.hidden = n === 0;
       const cnt = document.getElementById("history-sel-count");
-      if (cnt) cnt.textContent = `${n} history entry(ies) selected`;
+      if (cnt) cnt.textContent = I18N.t("{n} entries selected", { n });
     }
 
     if (tbody) {
       if (!slots.length) {
-        const msg = totalCount > 0 ? "No history entries match your filter." : "No history entries in this view.";
+        const msg = totalCount > 0 ? I18N.t("No history entries match your filter.") : I18N.t("No history entries in this view.");
         tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(msg)}</td></tr>`;
       } else {
         tbody.innerHTML = slots
@@ -1117,20 +1136,20 @@
                 .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
                 .join("");
               const slCache = st.scriptLogCache.get(item.nzo_id);
-              let scriptHtml = `<div class="muted">Loading script log...</div>`;
+              let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
               if (slCache) {
                 if (slCache.error) {
-                  scriptHtml = `<div class="banner danger"><span>Script log unavailable: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">Retry</button></div>`;
+                  scriptHtml = `<div class="banner danger"><span>${esc(I18N.t("Script log unavailable"))}: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button></div>`;
                 } else if (!slCache.entries || !slCache.entries.length) {
-                  scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? "Script produced no output (empty log)." : "No post-processing script ran for this job."}</div>`;
+                  scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? I18N.t("Script produced no output (empty log).") : I18N.t("No post-processing script ran for this job.")}</div>`;
                 } else {
                   const entriesText = slCache.entries
                     .map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`)
                     .join("\n---\n");
                   scriptHtml = `
                     <div class="row-between">
-                      <strong>Script Output (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
-                      <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">Copy Log</button>
+                      <strong>${esc(I18N.t("Script Output"))} (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
+                      <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
                     </div>
                     <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
                   `;
@@ -1140,14 +1159,14 @@
                 <tr class="detail-row">
                   <td colspan="7">
                     <div class="detail-box stack">
-                      ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>Failure Reason:</strong> Unknown failure</span></div>` : ""}
+                      ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>${esc(I18N.t("Failure Reason:"))}</strong> ${esc(I18N.t("Unknown failure"))}</span></div>` : ""}
                       <div class="grid-3">
-                        <div><strong>Completed:</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
-                        <div><strong>Download / PP Time:</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
-                        <div><strong>Added (estimated):</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
+                        <div><strong>${esc(I18N.t("Completed:"))}</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
+                        <div><strong>${esc(I18N.t("Download / PP Time:"))}</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
+                        <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
                       </div>
-                      <div><strong>Output Storage:</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
-                      <div><strong>Stage Log:</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">None recorded</span>`}</div>
+                      <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
+                      <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
                       <div>${scriptHtml}</div>
                     </div>
                   </td>
@@ -1162,21 +1181,21 @@
               : "";
             return `
               <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
-                <td data-label="Select"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="Select ${name}" ${checked ? "checked" : ""} /></td>
-                <td data-label="Job">
+                <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} /></td>
+                <td data-label="${esc(I18N.t("Job"))}">
                   <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
                     <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                   </button>
                   ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
                 </td>
-                <td data-label="Status"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
-                <td data-label="Category"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
-                <td data-label="Size">${esc(I18N.formatBytes(item.bytes))}</td>
-                <td data-label="Completed" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
+                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
+                <td data-label="${esc(I18N.t("Category"))}"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
+                <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.bytes))}</td>
+                <td data-label="${esc(I18N.t("Completed"))}" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
                 <td data-label="" class="col-actions">
                   <div class="row-actions">
                     ${retryBtn}
-                    <button type="button" class="ghost icon-btn sm" data-h-act="menu" data-id="${esc(item.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="More actions for ${name}" title="More actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+                    <button type="button" class="ghost icon-btn sm" data-h-act="menu" data-id="${esc(item.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
                   </div>
                 </td>
               </tr>
@@ -1198,7 +1217,7 @@
     const res = await APP.apiRequest("scriptlog", { name: nzoId });
     APP.state.scriptLogCache.set(
       nzoId,
-      res.ok ? { entries: res.data.entries || [], text: res.data.scriptlog || "" } : { error: res.error || "Failed to load script log" }
+      res.ok ? { entries: res.data.entries || [], text: res.data.scriptlog || "" } : { error: res.error || I18N.t("Failed to load script log") }
     );
     renderHistory();
   }
@@ -1207,19 +1226,19 @@
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
-      <p>Retry failed job <strong>${esc(item.name)}</strong> with an archive password and/or replacement NZB file.</p>
-      ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: "Archive Password (optional — leave blank to keep existing)", placeholder: item.password ? "Existing password set (leave blank to keep)" : "Enter decryption password" })}
-      ${uiField({ id: "retry-nzb-file", type: "file", accept: ".nzb,.gz,.bz2,.zip,.rar", label: "Replacement NZB File (optional)" })}
+      <p>${esc(I18N.t("Retry failed job"))} <strong>${esc(item.name)}</strong> ${esc(I18N.t("with an archive password and/or replacement NZB file."))}</p>
+      ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password (optional — leave blank to keep existing)"), placeholder: item.password ? I18N.t("Existing password set (leave blank to keep)") : I18N.t("Enter decryption password") })}
+      ${uiField({ id: "retry-nzb-file", type: "file", accept: ".nzb,.gz,.bz2,.zip,.rar", label: I18N.t("Replacement NZB File (optional)") })}
       <div id="retry-err" class="field-error" role="alert"></div>
     `;
     APP.openModal({
-      title: "Retry Job with Password / NZB",
+      title: I18N.t("Retry Job with Password / NZB"),
       bodyEl: wrap,
       triggerEl,
       actions: [
-        { label: "Cancel", className: "secondary" },
+        { label: I18N.t("cancel"), className: "secondary" },
         {
-          label: "Retry Now",
+          label: I18N.t("Retry Now"),
           className: "ok",
           id: "modal-confirm-retry",
           onClick: async () => {
@@ -1238,7 +1257,7 @@
               res = await APP.apiRequest("retry", p, { method: "POST" });
             }
             if (!res.ok) {
-              document.getElementById("retry-err").textContent = res.error || "Retry failed";
+              document.getElementById("retry-err").textContent = res.error || I18N.t("Retry failed");
               return true;
             }
             APP.showToast(`Retrying "${item.name}" as ${(res.data && res.data.nzo_id) || item.nzo_id}.`, "ok");
@@ -1252,21 +1271,21 @@
   /* History Delete / Purge Confirmation Modal */
   function confirmHistoryDelete({ scopeLabel, valueParam, targetNames = [], targetPaths = [], showArchiveOption = false, triggerEl = null }) {
     openDeleteConfirmModal({
-      title: "Confirm History Cleanup",
-      headerHtml: `<p><strong>Scope:</strong> ${esc(scopeLabel)}</p>`,
+      title: I18N.t("Confirm History Cleanup"),
+      headerHtml: `<p><strong>${esc(I18N.t("Scope:"))}</strong> ${esc(scopeLabel)}</p>`,
       names: targetNames,
       listMaxHeight: 120,
       paths: targetPaths,
-      pathHeadingHtml: "Affected storage path(s) if deleting files",
+      pathHeadingHtml: I18N.t("Affected storage path(s) if deleting files"),
       optionsHtml:
-        uiCheck({ id: "h-del-files-chk", labelHtml: "<strong>Also permanently delete output files on disk</strong> (<code>del_files=1</code>). Unchecked keeps completed files readable on disk." }) +
+        uiCheck({ id: "h-del-files-chk", labelHtml: `<strong>${esc(I18N.t("Also permanently delete output files on disk"))}</strong> (<code>del_files=1</code>). ${esc(I18N.t("Leave unchecked to keep completed files."))}` }) +
         (showArchiveOption
-          ? uiCheck({ id: "h-del-archive-chk", labelHtml: "<strong>Include archived entries</strong> (unchecked skips archived history items)" })
-          : `<div class="muted">Archived entries are not affected unless explicitly targeted.</div>`),
+          ? uiCheck({ id: "h-del-archive-chk", labelHtml: `<strong>${esc(I18N.t("Include archived entries"))}</strong> (${esc(I18N.t("Leave unchecked to skip archived entries."))})` })
+          : `<div class="muted">${esc(I18N.t("Archived entries are not affected unless explicitly targeted."))}</div>`),
       feedbackId: "h-del-feedback",
       cancelId: "modal-cancel-hdel",
       confirmId: "modal-confirm-hdel",
-      confirmLabel: "Confirm Cleanup",
+      confirmLabel: I18N.t("Confirm Cleanup"),
       triggerEl,
       mode: "history",
       buildParams: () => ({
@@ -1275,8 +1294,8 @@
         del_files: document.getElementById("h-del-files-chk").checked ? "1" : "0",
         archive: document.getElementById("h-del-archive-chk")?.checked ? "1" : "0",
       }),
-      partialRecordLabel: "history record removed, but files NOT deleted",
-      defaultErrMsg: "History delete failed",
+      partialRecordLabel: I18N.t("history record removed, but files NOT deleted"),
+      defaultErrMsg: I18N.t("History delete failed"),
       onSuccess: () => {
         if (valueParam !== "all" && valueParam !== "failed" && valueParam !== "completed") {
           for (const id of valueParam.split(",")) APP.state.selectedHistoryIds.delete(id);
@@ -1286,8 +1305,8 @@
       },
       okMsg: (delFiles) =>
         delFiles === "1"
-          ? `History cleaned and target files deleted (${scopeLabel}).`
-          : `History records removed; output files preserved on disk (${scopeLabel}).`,
+          ? I18N.t("History and files deleted ({scope}).", { scope: scopeLabel })
+          : I18N.t("History removed. Output files kept ({scope}).", { scope: scopeLabel }),
     });
   }
 
@@ -1312,7 +1331,7 @@
     if (noIndexer) return;
 
     if (st.searchLoading) {
-      statusBox.innerHTML = `<div class="banner info"><span>Querying enabled indexers in parallel...</span></div>`;
+      statusBox.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
       return;
     }
     if (st.searchError) {
@@ -1320,8 +1339,8 @@
       return;
     }
     if (!st.searchData) {
-      statusBox.innerHTML = `<div class="muted">Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser.</div>`;
-      tbody.innerHTML = `<tr><td colspan="6" class="muted">No search executed yet.</td></tr>`;
+      statusBox.innerHTML = `<div class="muted">${esc(I18N.t("Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser."))}</div>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
       return;
     }
 
@@ -1331,37 +1350,37 @@
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
     statusBox.innerHTML =
       d.enabled === false
-        ? `<div class="banner warn"><span>Global indexer search is disabled (enable under Config → Indexers).</span></div>`
+        ? `<div class="banner warn"><span>${esc(I18N.t("Global indexer search is disabled (enable under Config → Indexers)."))}</span></div>`
         : d.enabled_indexers === 0
-        ? `<div class="banner warn"><span>No enabled indexers configured. Add and enable an indexer under Config → Indexers.</span></div>`
+        ? `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
         : errors.length && !items.length
-        ? `<div class="banner danger" role="alert"><span>All queried indexers failed: ${errText}</span></div>`
+        ? `<div class="banner danger" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span></div>`
         : errors.length
-        ? `<div class="banner warn"><span>Partial failure — some indexers failed while others succeeded: ${errText}</span></div>`
+        ? `<div class="banner warn"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span></div>`
         : !items.length
-        ? `<div class="banner info"><span>Search completed across ${esc(d.enabled_indexers)} enabled indexer(s) with 0 matching items.</span></div>`
-        : `<div class="banner ok"><span>Found ${items.length} result(s) across ${esc(d.enabled_indexers)} enabled indexer(s).</span></div>`;
+        ? `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: d.enabled_indexers }))}</span></div>`
+        : `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: d.enabled_indexers }))}</span></div>`;
 
     tbody.innerHTML = items.length
       ? items
           .map(
             (it) => `
           <tr>
-            <td data-label="Title" class="job-title">${esc(it.title)}</td>
-            <td data-label="Indexer"><span class="pill">${esc(it.indexer)}</span></td>
-            <td data-label="Size">${esc(I18N.formatBytes(it.size_bytes))}</td>
-            <td data-label="Category">${esc(it.category || "—")}</td>
-            <td data-label="Published" class="col-hide-sm">${esc(I18N.formatTimestamp(it.pub_date))}</td>
-            <td data-label="Action"><button type="button" class="sm ok" data-search-add="${esc(it.download_token)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}">Add to Queue</button></td>
+            <td data-label="${esc(I18N.t("Title"))}" class="job-title">${esc(it.title)}</td>
+            <td data-label="${esc(I18N.t("Indexer"))}"><span class="pill">${esc(it.indexer)}</span></td>
+            <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td>
+            <td data-label="${esc(I18N.t("Category"))}">${esc(it.category || "—")}</td>
+            <td data-label="${esc(I18N.t("Published"))}" class="col-hide-sm">${esc(I18N.formatTimestamp(it.pub_date))}</td>
+            <td data-label="${esc(I18N.t("Action"))}"><button type="button" class="sm ok" data-search-add="${esc(it.download_token)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}">${esc(I18N.t("Add to Queue"))}</button></td>
           </tr>`
           )
           .join("")
-      : `<tr><td colspan="6" class="muted">No items to display.</td></tr>`;
+      : `<tr><td colspan="6" class="muted">${esc(I18N.t("No items to display."))}</td></tr>`;
 
     APP.renderPager(pager, {
       prevId: "s-prev",
       nextId: "s-next",
-      label: `Offset ${st.searchOffset} (limit ${st.searchLimit})`,
+      label: I18N.t("Offset {start} (limit {limit})", { start: st.searchOffset, limit: st.searchLimit }),
       hasPrev: st.searchOffset > 0,
       hasNext: items.length >= st.searchLimit,
       onPrev: () => { st.searchOffset = Math.max(0, st.searchOffset - st.searchLimit); executeIndexerSearch(); },
@@ -1383,7 +1402,7 @@
     );
     if (res.stale) return;
     st.searchLoading = false;
-    st.searchError = res.ok ? "" : res.error || "Search failed";
+    st.searchError = res.ok ? "" : res.error || I18N.t("Search failed");
     st.searchData = res.ok ? (res.data && res.data.search) || { items: [], errors: [] } : null;
     renderSearch();
   }
@@ -1399,17 +1418,16 @@
     panel.innerHTML = `
       <div class="card" style="max-width:680px;margin:0 auto;">
         <div class="row-between">
-          <h2>First-Run Setup Wizard (Step ${wizardStep} of 3)</h2>
-          <button type="button" class="secondary sm" id="wiz-skip">Skip to Queue</button>
+          <h2>${esc(I18N.t("Setup wizard (step {step} of 3)", { step: wizardStep }))}</h2>
+          <button type="button" class="secondary sm" id="wiz-skip">${esc(I18N.t("Skip to Queue"))}</button>
         </div>
         ${
           wizardStep === 1
             ? `<div class="stack">
-                 <p>Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.</p>
-                 <label class="field"><span>Language</span>
+                 <p>${esc(I18N.t("Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences."))}</p>
+                 <label class="field"><span>${esc(I18N.t("Language"))}</span>
                    <select id="wiz-lang">
-                     <option value="en" ${prefs.lang === "en" ? "selected" : ""}>English</option>
-                     <option value="zh" ${prefs.lang === "zh" ? "selected" : ""}>中文 (Chinese)</option>
+                     ${uiOptions(APP.LANG_OPTIONS, I18N.getLang())}
                    </select>
                  </label>
                  <label class="field"><span>${esc(I18N.t("designTheme"))}</span>
@@ -1421,38 +1439,38 @@
                  </label>
                  <label class="field"><span>${esc(I18N.t("colorMode"))}</span>
                    <select id="wiz-theme">
-                     <option value="auto" ${prefs.theme === "auto" ? "selected" : ""}>System Auto</option>
-                     <option value="dark" ${prefs.theme === "dark" ? "selected" : ""}>Dark</option>
-                     <option value="light" ${prefs.theme === "light" ? "selected" : ""}>Light</option>
+                     <option value="auto" ${prefs.theme === "auto" ? "selected" : ""}>${esc(I18N.t("System Auto"))}</option>
+                     <option value="dark" ${prefs.theme === "dark" ? "selected" : ""}>${esc(I18N.t("modeDark"))}</option>
+                     <option value="light" ${prefs.theme === "light" ? "selected" : ""}>${esc(I18N.t("modeLight"))}</option>
                    </select>
                  </label>
-                 <div class="row"><button type="button" id="wiz-next-1">Next: Configure News Server</button></div>
+                 <div class="row"><button type="button" id="wiz-next-1">${esc(I18N.t("Next: Configure News Server"))}</button></div>
                </div>`
             : wizardStep === 2
             ? `<form id="wiz-srv-form" class="stack">
-                 <p>Enter your first Usenet NNTP provider. Use <strong>Test Connection</strong> to verify credentials before saving.</p>
+                 <p>${esc(I18N.t("Enter your Usenet provider details and test the connection before saving."))}</p>
                  <div class="grid-2">
-                   <label class="field"><span>Name</span><input id="wiz-name" type="text" value="primary" required /></label>
-                   <label class="field"><span>Host</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
-                   <label class="field"><span>Port</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
-                   <label class="field"><span>Connections</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
-                   <label class="field"><span>Username</span><input id="wiz-user" type="text" /></label>
-                   <label class="field"><span>Password</span><input id="wiz-pass" type="password" /></label>
-                   <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">Enabled (TLS)</option><option value="0">Plain</option></select></label>
-                   <label class="field"><span>Cert Verification</span><select id="wiz-verify"><option value="2">Medium (Chain + Hostname)</option><option value="3">Strict</option><option value="1">Minimal</option><option value="0">Disabled</option></select></label>
+                   <label class="field"><span>${esc(I18N.t("Name"))}</span><input id="wiz-name" type="text" value="primary" required /></label>
+                   <label class="field"><span>${esc(I18N.t("Host"))}</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
+                   <label class="field"><span>${esc(I18N.t("Port"))}</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
+                   <label class="field"><span>${esc(I18N.t("Connections"))}</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
+                   <label class="field"><span>${esc(I18N.t("Username"))}</span><input id="wiz-user" type="text" /></label>
+                   <label class="field"><span>${esc(I18N.t("Password"))}</span><input id="wiz-pass" type="password" /></label>
+                   <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">${esc(I18N.t("Enabled (TLS)"))}</option><option value="0">${esc(I18N.t("Plain"))}</option></select></label>
+                   <label class="field"><span>${esc(I18N.t("Cert Verification"))}</span><select id="wiz-verify"><option value="2">${esc(I18N.t("Medium (Chain + Hostname)"))}</option><option value="3">${esc(I18N.t("Strict"))}</option><option value="1">${esc(I18N.t("Minimal"))}</option><option value="0">${esc(I18N.t("Disabled"))}</option></select></label>
                  </div>
                  <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
                  <div class="row">
-                   <button type="button" class="secondary" id="wiz-back-2">Back</button>
-                   <button type="button" class="secondary" id="wiz-test-btn">Test Connection</button>
-                   <button type="submit" class="ok" id="wiz-save-btn">Save Provider &amp; Finish</button>
+                   <button type="button" class="secondary" id="wiz-back-2">${esc(I18N.t("Back"))}</button>
+                   <button type="button" class="secondary" id="wiz-test-btn">${esc(I18N.t("Test Connection"))}</button>
+                   <button type="submit" class="ok" id="wiz-save-btn">${esc(I18N.t("Save Provider & Finish"))}</button>
                  </div>
                </form>`
             : `<div class="stack">
-                 <div class="banner ok"><span>Setup complete! Your provider has been saved and verified.</span></div>
+                 <div class="banner ok"><span>${esc(I18N.t("Setup complete! Your provider has been saved and verified."))}</span></div>
                  <div class="row">
-                   <button type="button" class="ok" id="wiz-go-queue">Open Queue</button>
-                   <button type="button" class="secondary" id="wiz-go-servers">Manage Providers</button>
+                   <button type="button" class="ok" id="wiz-go-queue">${esc(I18N.t("Open Queue"))}</button>
+                   <button type="button" class="secondary" id="wiz-go-servers">${esc(I18N.t("Manage Providers"))}</button>
                  </div>
                </div>`
         }
@@ -1506,7 +1524,7 @@
         ev.preventDefault();
         const res = await APP.apiRequest("set_server", readWizParams(), { method: "POST" });
         if (!res.ok) {
-          APP.showToast(res.error || "Failed to save provider", "danger", true);
+          APP.showToast(res.error || I18N.t("Failed to save provider"), "danger", true);
           return;
         }
         await APP.loadSharedMetadata();
@@ -1591,7 +1609,7 @@
   async function retryAllFailed() {
     const r = await APP.apiRequest("retry_all", {}, { method: "POST" });
     if (!r.ok) APP.showToast(r.error, "danger", true);
-    else APP.showToast(`Re-queued ${(Array.isArray(r.data.status) ? r.data.status : []).length} failed job(s).`, "ok");
+    else APP.showToast(I18N.t("Requeued {n} failed jobs.", { n: Array.isArray(r.data.status) ? r.data.status.length : 0 }), "ok");
     await APP.refreshActiveView(true);
   }
 
@@ -1628,7 +1646,7 @@
       await postAndRefresh("history", { name: act, value: id });
     } else if (act === "delete") {
       confirmHistoryDelete({
-        scopeLabel: `Single history entry`,
+        scopeLabel: I18N.t("Single history entry"),
         valueParam: id,
         targetNames: [item ? item.name : id],
         targetPaths: [item ? item.storage || item.path : ""],
@@ -1683,7 +1701,7 @@
       if (!r.ok) {
         APP.showToast(r.error, "danger", true);
       } else {
-        APP.showToast(v === "0" ? "Speed limit removed" : `Speed limit set to ${v}`, "ok");
+        APP.showToast(v === "0" ? I18N.t("Speed limit removed") : I18N.t("Speed limit set to {limit}", { limit: v }), "ok");
         limitInput.value = "";
         limitBtn.hidden = true;
       }
@@ -1891,7 +1909,7 @@
             // Freeze exact visible filtered page IDs at confirmation time!
             const ids = slots.map((x) => x.nzo_id);
             confirmHistoryDelete({
-              scopeLabel: `Current filtered page (${ids.length} frozen entry/ies)`,
+              scopeLabel: I18N.t("Current page ({n} entries)", { n: ids.length }),
               valueParam: ids.join(","),
               targetNames: slots.map((x) => x.name),
               targetPaths: slots.map((x) => x.storage || x.path),
@@ -1903,12 +1921,12 @@
         {
           label: `${I18N.t("deleteAllFailed")}…`,
           tone: "danger",
-          onSelect: (t) => confirmHistoryDelete({ scopeLabel: "All failed history entries", valueParam: "failed", showArchiveOption: true, triggerEl: t }),
+          onSelect: (t) => confirmHistoryDelete({ scopeLabel: I18N.t("All failed history entries"), valueParam: "failed", showArchiveOption: true, triggerEl: t }),
         },
         {
           label: `${I18N.t("deleteAllCompleted")}…`,
           tone: "danger",
-          onSelect: (t) => confirmHistoryDelete({ scopeLabel: "All completed history entries", valueParam: "completed", showArchiveOption: true, triggerEl: t }),
+          onSelect: (t) => confirmHistoryDelete({ scopeLabel: I18N.t("All completed history entries"), valueParam: "completed", showArchiveOption: true, triggerEl: t }),
         },
       ]);
     });
@@ -1917,7 +1935,7 @@
       if (!ids.length) return;
       const slots = (APP.state.history && APP.state.history.slots) || [];
       confirmHistoryDelete({
-        scopeLabel: `${ids.length} selected history entry(ies)`,
+        scopeLabel: I18N.t("{n} entries selected", { n: ids.length }),
         valueParam: ids.join(","),
         targetNames: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.name : id; }),
         targetPaths: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.storage || s.path : ""; }),
@@ -1940,7 +1958,7 @@
         const pre = document.querySelector(`pre[data-scriptlog-pre="${CSS.escape(copyBtn.dataset.copyScriptlog)}"]`);
         if (pre && navigator.clipboard) {
           await navigator.clipboard.writeText(pre.textContent || "");
-          APP.showToast("Script log copied to clipboard.", "ok");
+          APP.showToast(I18N.t("Script log copied to clipboard."), "ok");
         }
         return;
       }
@@ -1984,11 +2002,11 @@
         { method: "POST" }
       );
       if (!res.ok) {
-        APP.showToast(`Failed to enqueue "${title}": ${res.error}`, "danger", true);
+        APP.showToast(I18N.t("Could not add “{title}”: {error}", { title, error: res.error }), "danger", true);
         btn.disabled = false;
       } else {
         const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
-        btn.textContent = `Queued (${id.slice(-6)})`;
+        btn.textContent = `${I18N.stageLabel("Queued")} (${id.slice(-6)})`;
         APP.showToast(`Enqueued "${title}" as ${id}`, "ok");
       }
     });
@@ -2068,7 +2086,7 @@
       fd.append("nzbfile", f, f.name);
       const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });
       if (res.ok && ((res.data && res.data.nzo_ids) || []).length) ok += 1;
-      else lastError = `${f.name}: ${res.error || "Invalid NZB"}`;
+      else lastError = `${f.name}: ${res.error || I18N.t("Invalid NZB")}`;
     }
     const n = files.length;
     if (ok === n) APP.showToast(I18N.t("dropAdded", { n }), "ok");
