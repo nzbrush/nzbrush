@@ -680,3 +680,277 @@ fn adaptive_pipeline_caps_ramp_on_slow_turnaround_and_sheds_depth_under_congesti
     );
     assert_eq!(steps, vec![12, 6, 3, 2]);
 }
+
+#[test]
+fn adaptive_pipeline_separates_first_byte_rtt_sojourn_cap_and_per_conn_vs_aggregate_bps() {
+    // 1. Sub-millisecond first-byte RTT (400 us) vs 400 ms body transfer sojourn:
+    //    `first_byte_rtt_ewma_us` stays < 1 ms while `sojourn_ewma_us` tracks 400 ms.
+    let separated = AdaptivePipelineController::new(2, true, 12);
+    for _ in 0..8 {
+        separated.record_command_metrics(
+            1,
+            768 * 1024,
+            Duration::from_millis(400),
+            Some(Duration::from_micros(400)),
+            1,
+            false,
+        );
+    }
+    assert!(
+        separated.first_byte_rtt_ewma_us() < 1_000,
+        "first_byte_rtt_ewma_us must not include body transfer sojourn, got {}",
+        separated.first_byte_rtt_ewma_us()
+    );
+    assert!(
+        separated.sojourn_ewma_us() >= 350_000,
+        "sojourn_ewma_us must track full command sojourn, got {}",
+        separated.sojourn_ewma_us()
+    );
+    assert_eq!(separated.rtt_ewma_us(), separated.sojourn_ewma_us());
+
+    // 2. Even when first-byte RTT is high (35 ms >= HIGH_RTT_FAST_STEP_US), slow-link sojourn
+    //    (>= 2 s pause-drain cap) prevents ramping above base_depth=2.
+    let slow_high_rtt = AdaptivePipelineController::new(2, true, 12);
+    for _ in 0..48 {
+        slow_high_rtt.record_command_metrics(
+            1,
+            768 * 1024,
+            Duration::from_millis(2_500),
+            Some(Duration::from_millis(35)),
+            1,
+            true,
+        );
+    }
+    assert_eq!(
+        slow_high_rtt.target_depth(),
+        2,
+        "2 s sojourn pause-drain cap must hold depth at base=2 despite 35 ms first-byte RTT"
+    );
+
+    // 3. Separate `per_conn_bps_ewma` vs aggregate `bytes_per_sec_ewma` (no 50x oscillation)
+    //    and `active_workers` aggregate window threshold `(cur * active_workers.clamp(1, 16)).clamp(4, 128)`.
+    let multi = AdaptivePipelineController::new(2, true, 12);
+    multi.set_cooldown_policy(Duration::from_secs(5), 200);
+    // With base=2 and active_workers=16, eval_threshold == 32: 20 completions must not ramp yet
+    // or seed aggregate window throughput prematurely.
+    for _ in 0..20 {
+        multi.record_command_metrics(
+            1,
+            768 * 1024,
+            Duration::from_millis(960), // ~800 KiB/s per connection
+            Some(Duration::from_millis(25)),
+            16,
+            true,
+        );
+    }
+    assert_eq!(
+        multi.target_depth(),
+        2,
+        "20 completions across 16 workers (< eval_threshold 32) must not ramp prematurely"
+    );
+    assert_eq!(multi.bytes_per_sec_ewma(), 0);
+
+    std::thread::sleep(Duration::from_millis(10));
+    for _ in 0..12 {
+        multi.record_command_metrics(
+            1,
+            768 * 1024,
+            Duration::from_millis(960),
+            Some(Duration::from_millis(25)),
+            16,
+            true,
+        );
+    }
+    assert_eq!(
+        multi.target_depth(),
+        4,
+        "first 32-article aggregate window with 25 ms first-byte RTT must step +2 (2 -> 4)"
+    );
+    let per_conn_bps = multi.per_conn_bps_ewma();
+    let agg_bps_after_win1 = multi.bytes_per_sec_ewma();
+    assert!(
+        (750_000..=900_000).contains(&per_conn_bps),
+        "per_conn_bps_ewma must reflect single-socket ~819 KB/s, got {per_conn_bps}"
+    );
+    assert!(
+        agg_bps_after_win1 > per_conn_bps * 20,
+        "aggregate bytes_per_sec_ewma ({agg_bps_after_win1}) must reflect multi-worker throughput, not single-socket ({per_conn_bps})"
+    );
+
+    // Mid-window single-article completions must NEVER overwrite or drag down `bytes_per_sec_ewma`!
+    for _ in 0..15 {
+        multi.record_command_metrics(
+            1,
+            768 * 1024,
+            Duration::from_millis(960),
+            Some(Duration::from_millis(25)),
+            16,
+            true,
+        );
+    }
+    assert_eq!(
+        multi.bytes_per_sec_ewma(),
+        agg_bps_after_win1,
+        "single-command completions must never pollute aggregate bytes_per_sec_ewma"
+    );
+
+    // 4. Multi-worker isolated transient error steps down by 1, while 2nd error in cooldown
+    //    (or single-worker / <=2-worker error) halves immediately.
+    let err_ctrl = AdaptivePipelineController::new(2, true, 12);
+    err_ctrl.set_cooldown_policy(Duration::from_secs(10), 500);
+    for _ in 0..120 {
+        err_ctrl.record_command_metrics(
+            1,
+            512 * 1024,
+            Duration::from_millis(40),
+            Some(Duration::from_millis(25)),
+            1,
+            true,
+        );
+    }
+    assert_eq!(err_ctrl.target_depth(), 12);
+
+    // Single isolated error across 16 active workers: step down by 1 (12 -> 11).
+    err_ctrl.record_error_with_workers(16);
+    assert_eq!(
+        err_ctrl.target_depth(),
+        11,
+        "isolated transient error across >=4 workers must step down by 1 instead of halving"
+    );
+    // Even if sibling workers record a couple healthy articles during cooldown, a 2nd error
+    // within the cooldown window must halve immediately (11 -> 5).
+    err_ctrl.record_command_metrics(
+        1,
+        512 * 1024,
+        Duration::from_millis(40),
+        Some(Duration::from_millis(12)),
+        16,
+        true,
+    );
+    err_ctrl.record_error_with_workers(16);
+    assert_eq!(
+        err_ctrl.target_depth(),
+        5,
+        "second error within active cooldown window must halve depth (11 -> 5)"
+    );
+
+    // Single/dual worker (`active_workers <= 2`) halves immediately on the very first error.
+    let small_pool_ctrl = AdaptivePipelineController::new(8, true, 12);
+    small_pool_ctrl.record_command_metrics(
+        1,
+        512 * 1024,
+        Duration::from_millis(40),
+        Some(Duration::from_millis(12)),
+        2,
+        true,
+    );
+    small_pool_ctrl.record_error_with_workers(2);
+    assert_eq!(
+        small_pool_ctrl.target_depth(),
+        4,
+        "active_workers <= 2 must halve immediately on first error (8 -> 4)"
+    );
+}
+
+#[tokio::test]
+async fn pool_pipeline_telemetry_tracks_depth_rtt_sojourn_starved_wait_and_backpressure() {
+    let count = 48usize;
+    let (ids, bodies) = make_numbered_bodies(
+        count,
+        |i| format!("<telem_{i}@test>"),
+        |i| format!("telemetry-payload-{i:04}\r\n"),
+    );
+
+    let st = MockServerState::raw(bodies)
+        .with_delay(Duration::from_millis(6))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut srv_cfg = make_server_cfg("telem_srv", port, 0, 1, 2);
+    srv_cfg.adaptive_pipeline = true;
+    srv_cfg.max_pipeline_depth = 10;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![srv_cfg],
+        ProxyConfig::default(),
+        2,
+        3,
+        0,
+        &[],
+    ));
+    assert_eq!(
+        pool.pipeline_telemetry_snapshot(),
+        crate::PoolPipelineTelemetry::default()
+    );
+
+    let mut harness = DynamicStreamHarness::spawn(&pool, FetchStreamOptions::default(), count + 8);
+    let items = make_dyn_items(&ids, 64);
+    let mut iter = items.into_iter();
+    for item in iter.by_ref().take(40) {
+        harness.send(item).await;
+    }
+    let first_wave = harness
+        .recv_exact(40, Duration::from_secs(5), "telemetry wave 1")
+        .await;
+    assert_eq!(first_wave.len(), 40);
+
+    // Keep `work_tx` open with an empty queue so the connected worker accumulates starved wait time,
+    // while exercising live downstream backpressure wall-time accounting.
+    pool.set_downstream_backpressure(true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mid_snap = pool.pipeline_telemetry_snapshot();
+    assert!(
+        mid_snap.backpressure_active_us >= 20_000,
+        "live active backpressure must be reflected before set_downstream_backpressure(false), got {}",
+        mid_snap.backpressure_active_us
+    );
+    pool.set_downstream_backpressure(false);
+
+    for item in iter {
+        harness.send(item).await;
+    }
+    let second_wave = harness
+        .recv_exact(8, Duration::from_secs(5), "telemetry wave 2")
+        .await;
+    assert_eq!(second_wave.len(), 8);
+
+    let summary = harness
+        .close_and_finish(Duration::from_secs(5), "telemetry close")
+        .await;
+    assert!(summary.cancelled_items.is_empty());
+
+    let snap = pool.pipeline_telemetry_snapshot();
+    assert!(
+        snap.max_observed_effective_depth >= 5,
+        "expected max_observed_effective_depth >= 5, got {}",
+        snap.max_observed_effective_depth
+    );
+    assert!(
+        snap.worker_starved_wait_us >= 20_000,
+        "expected worker_starved_wait_us >= 20_000 us while open feeder paused, got {}",
+        snap.worker_starved_wait_us
+    );
+    assert!(
+        snap.backpressure_active_us >= 20_000,
+        "expected backpressure_active_us >= 20_000 us, got {}",
+        snap.backpressure_active_us
+    );
+    assert!(
+        snap.max_first_byte_rtt_ewma_us >= 4_000,
+        "expected max_first_byte_rtt_ewma_us >= 4_000 us under 6 ms mock server delay, got {}",
+        snap.max_first_byte_rtt_ewma_us
+    );
+    assert!(
+        snap.max_sojourn_ewma_us >= snap.max_first_byte_rtt_ewma_us,
+        "max_sojourn_ewma_us ({}) must be >= max_first_byte_rtt_ewma_us ({})",
+        snap.max_sojourn_ewma_us,
+        snap.max_first_byte_rtt_ewma_us
+    );
+
+    pool.reset_pipeline_telemetry();
+    assert_eq!(
+        pool.pipeline_telemetry_snapshot(),
+        crate::PoolPipelineTelemetry::default(),
+        "reset_pipeline_telemetry must zero all peak and accumulated telemetry counters"
+    );
+}

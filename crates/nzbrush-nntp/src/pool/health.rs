@@ -3,6 +3,7 @@ use super::{
     MAX_PROVIDER_LIMIT_PAUSE_SECS,
 };
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Atomic snapshot of an active connection-limit backoff window for a provider.
@@ -22,7 +23,6 @@ struct HealthInner {
     limit_pause_rounds: usize,
     limit_wave_id: u64,
     limit_wave_escalated: bool,
-    success_epoch: u64,
     auth_failed: bool,
     auth_backoff_until: Option<Instant>,
     auth_fail_rounds: usize,
@@ -47,6 +47,20 @@ impl HealthInner {
         }
     }
 
+    fn is_clean_for_fast_success(&self) -> bool {
+        self.consecutive_failures == 0
+            && self.backoff_until.is_none()
+            && !self.in_limit_backoff
+            && self.limit_pause_rounds == 0
+            && !self.limit_wave_escalated
+            && !self.auth_failed
+            && self.auth_backoff_until.is_none()
+            && self.auth_fail_rounds == 0
+            && !self.remote_quota_exhausted
+            && self.remote_quota_reason.is_none()
+            && self.last_error.is_none()
+    }
+
     fn reset_failure_fields(&mut self) {
         self.backoff_until = None;
         self.in_limit_backoff = false;
@@ -62,18 +76,20 @@ impl HealthInner {
     }
 }
 
-/// Single-lock health, backoff, authentication, and quota state machine for one NNTP provider.
-///
-/// Consolidating all failure/backoff/epoch fields under one lock guarantees that state transitions
-/// and multi-field reads (such as wave alignment and recovery-epoch snapshots) are always atomic
-/// and never observe half-updated state.
+/// Health, backoff, authentication, and quota state machine for one NNTP provider, with an
+/// atomic fast path on [`Self::record_success`] when no failure/cooldown/degraded flags are set.
 pub(super) struct ProviderHealth {
+    clean_healthy: AtomicBool,
+    success_epoch: AtomicU64,
     inner: Mutex<HealthInner>,
 }
 
 impl ProviderHealth {
     pub(super) fn new(initial_last_error: Option<String>) -> Self {
+        let is_clean = initial_last_error.is_none();
         Self {
+            clean_healthy: AtomicBool::new(is_clean),
+            success_epoch: AtomicU64::new(0),
             inner: Mutex::new(HealthInner {
                 consecutive_failures: 0,
                 backoff_until: None,
@@ -81,7 +97,6 @@ impl ProviderHealth {
                 limit_pause_rounds: 0,
                 limit_wave_id: 0,
                 limit_wave_escalated: false,
-                success_epoch: 0,
                 auth_failed: false,
                 auth_backoff_until: None,
                 auth_fail_rounds: 0,
@@ -91,6 +106,11 @@ impl ProviderHealth {
                 last_error: initial_last_error,
             }),
         }
+    }
+
+    #[inline]
+    pub(super) fn is_clean_healthy(&self) -> bool {
+        self.clean_healthy.load(Ordering::Acquire)
     }
 
     pub(super) fn remaining_backoff(&self) -> Option<Duration> {
@@ -105,8 +125,9 @@ impl ProviderHealth {
         self.inner.lock().backoff_until.filter(|&until| until > now)
     }
 
+    #[inline]
     pub(super) fn success_epoch(&self) -> u64 {
-        self.inner.lock().success_epoch
+        self.success_epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn auth_fail_rounds(&self) -> usize {
@@ -256,7 +277,7 @@ impl ProviderHealth {
             remaining: until.saturating_duration_since(now),
             round: inner.limit_pause_rounds,
             wave_id: inner.limit_wave_id,
-            success_epoch: inner.success_epoch,
+            success_epoch: self.success_epoch.load(Ordering::Acquire),
             reason: inner
                 .last_error
                 .clone()
@@ -273,6 +294,8 @@ impl ProviderHealth {
             if now >= until || inner.auth_fail_rounds <= 1 {
                 inner.auth_backoff_until = None;
                 inner.auth_failed = false;
+                self.clean_healthy
+                    .store(inner.is_clean_for_fast_success(), Ordering::Release);
             }
         }
     }
@@ -287,6 +310,8 @@ impl ProviderHealth {
             inner.auth_backoff_until = None;
             inner.auth_failed = false;
         }
+        self.clean_healthy
+            .store(inner.is_clean_for_fast_success(), Ordering::Release);
     }
 
     pub(super) fn clear_backoff_for_auto_retry(&self) {
@@ -295,10 +320,15 @@ impl ProviderHealth {
         inner.in_limit_backoff = false;
         inner.limit_wave_escalated = false;
         inner.consecutive_failures = 0;
+        self.clean_healthy
+            .store(inner.is_clean_for_fast_success(), Ordering::Release);
     }
 
     pub(super) fn reset_all_failures(&self) {
-        self.inner.lock().reset_failure_fields();
+        let mut inner = self.inner.lock();
+        inner.reset_failure_fields();
+        self.clean_healthy
+            .store(inner.is_clean_for_fast_success(), Ordering::Release);
     }
 
     pub(super) fn reset_quota(&self) {
@@ -308,6 +338,8 @@ impl ProviderHealth {
         inner.remote_quota_reason = None;
         inner.backoff_until = None;
         inner.limit_wave_escalated = false;
+        self.clean_healthy
+            .store(inner.is_clean_for_fast_success(), Ordering::Release);
     }
 
     pub(super) fn clear_on_stats_reset(&self) {
@@ -316,23 +348,40 @@ impl ProviderHealth {
         inner.remote_quota_exhausted = false;
         inner.remote_quota_reason = None;
         inner.last_error = None;
+        self.clean_healthy
+            .store(inner.is_clean_for_fast_success(), Ordering::Release);
+    }
+
+    /// Lock-free fast path when `clean_healthy` is already set; otherwise resets failure/backoff/auth
+    /// counters under `inner`, sets `clean_healthy = true`, and bumps `success_epoch`.
+    #[inline]
+    pub(super) fn record_success(&self) {
+        if self.clean_healthy.load(Ordering::Acquire) {
+            self.success_epoch.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.reset_failure_fields();
+        inner.last_error = None;
+        self.clean_healthy.store(true, Ordering::Release);
+        self.success_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Reset failure/backoff/auth counters and bump `success_epoch` only once an actual NNTP
     /// article/stat command response (`222`/`430`/`223`) succeeds on the connection.
+    #[inline]
     pub(super) fn on_command_success(&self) {
-        let mut inner = self.inner.lock();
-        inner.reset_failure_fields();
-        inner.last_error = None;
-        inner.success_epoch += 1;
+        self.record_success();
     }
 
+    #[inline]
     pub(super) fn on_article_success(&self) {
-        self.on_command_success();
+        self.record_success();
     }
 
+    #[inline]
     pub(super) fn on_article_not_found(&self) {
-        self.on_command_success();
+        self.record_success();
     }
 
     pub(super) fn on_connection_limit(
@@ -342,6 +391,7 @@ impl ProviderHealth {
     ) -> Duration {
         let now = Instant::now();
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         inner.last_error = Some(err_msg);
         inner.in_limit_backoff = true;
         if let Some(until) = inner.backoff_until {
@@ -407,6 +457,7 @@ impl ProviderHealth {
         pause_secs_for_cooldown: impl FnOnce(Duration) -> u64,
     ) -> (u64, bool, u64) {
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         Self::escalate_inner(
             &mut inner,
             Instant::now(),
@@ -428,6 +479,7 @@ impl ProviderHealth {
     ) -> (u64, bool, u64) {
         let now = Instant::now();
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         if inner.limit_wave_escalated {
             if let Some(until) = inner.backoff_until {
                 if now < until {
@@ -457,6 +509,7 @@ impl ProviderHealth {
     ) {
         let now = Instant::now();
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         inner.last_error = Some(err_msg);
         inner.in_limit_backoff = false;
         inner.backoff_until = None;
@@ -481,6 +534,7 @@ impl ProviderHealth {
 
     pub(super) fn on_quota_exceeded(&self, err_msg: String) {
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         inner.remote_quota_exhausted = true;
         inner.remote_quota_reason = Some(err_msg.clone());
         inner.last_error = Some(err_msg);
@@ -489,6 +543,7 @@ impl ProviderHealth {
 
     pub(super) fn on_general_error(&self, err_msg: String, is_optional: bool) {
         let mut inner = self.inner.lock();
+        self.clean_healthy.store(false, Ordering::Release);
         inner.last_error = Some(err_msg);
         inner.consecutive_failures += 1;
         if is_optional && inner.consecutive_failures >= 2 {

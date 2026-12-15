@@ -5,8 +5,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Maximum single NNTP article body size (64 MiB) to bound memory.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// Default socket read buffer size per NNTP connection (512 KiB) to minimize read syscalls.
+/// Default socket read buffer size per plain-TCP NNTP connection (512 KiB) to minimize read syscalls.
 pub const DEFAULT_READ_BUF_CAPACITY: usize = 512 * 1024;
+/// Read buffer size per TLS NNTP connection (64 KiB), which already sits over a 256 KiB
+/// `BufReader<TcpStream>` and decrypts 16 KiB TLS records.
+pub const TLS_READ_BUF_CAPACITY: usize = 64 * 1024;
+/// Minimum consumed offset and remaining-space watermark (64 KiB) before `fill_more` memmoves unread bytes.
+const READ_BUF_COMPACT_THRESHOLD: usize = 64 * 1024;
 /// Default pre-allocated capacity for multiline article bodies (~780 KiB covers typical binary segments).
 pub const DEFAULT_BODY_CAPACITY: usize = 780 * 1024;
 
@@ -307,12 +312,17 @@ fn has_auth_keyword(lower: &str) -> bool {
 }
 
 impl StatusLine {
-    pub fn parse(line: &[u8]) -> NntpResult<Self> {
+    #[inline]
+    pub(crate) fn trim_crlf(line: &[u8]) -> &[u8] {
         let mut end = line.len();
         while end > 0 && matches!(line[end - 1], b'\r' | b'\n') {
             end -= 1;
         }
-        let trimmed = &line[..end];
+        &line[..end]
+    }
+
+    #[inline]
+    pub(crate) fn parse_code(trimmed: &[u8]) -> NntpResult<u16> {
         if trimmed.len() < 3 {
             return Err(NntpError::Protocol(format!(
                 "Status line too short: '{}'",
@@ -327,9 +337,14 @@ impl StatusLine {
                 String::from_utf8_lossy(trimmed)
             )));
         }
-        let code = u16::from(trimmed[0] - b'0') * 100
+        Ok(u16::from(trimmed[0] - b'0') * 100
             + u16::from(trimmed[1] - b'0') * 10
-            + u16::from(trimmed[2] - b'0');
+            + u16::from(trimmed[2] - b'0'))
+    }
+
+    pub fn parse(line: &[u8]) -> NntpResult<Self> {
+        let trimmed = Self::trim_crlf(line);
+        let code = Self::parse_code(trimmed)?;
         let message = String::from_utf8_lossy(&trimmed[3..]).trim().to_string();
         Ok(Self { code, message })
     }
@@ -446,6 +461,16 @@ impl NntpStreamReader {
         self.bytes_consumed
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_pos(&self) -> usize {
+        self.pos
+    }
+
     #[inline]
     fn consume(&mut self, amt: usize) {
         debug_assert!(self.pos + amt <= self.filled);
@@ -461,23 +486,23 @@ impl NntpStreamReader {
         if self.pos == self.filled {
             self.pos = 0;
             self.filled = 0;
-        } else if self.filled == self.buf.len()
-            || (self.pos > 0 && self.buf.len().saturating_sub(self.filled) < 64 * 1024)
+        } else if self.pos > 0
+            && (self.filled == self.buf.len()
+                || (self.pos >= READ_BUF_COMPACT_THRESHOLD
+                    && self.buf.len() - self.filled < READ_BUF_COMPACT_THRESHOLD))
         {
-            if self.pos > 0 {
-                self.buf.copy_within(self.pos..self.filled, 0);
-                self.filled -= self.pos;
-                self.pos = 0;
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled -= self.pos;
+            self.pos = 0;
+        } else if self.pos == 0 && self.filled == self.buf.len() {
+            let max_grow = MAX_LINE_BYTES + 2;
+            if self.buf.len() < max_grow {
+                let new_len = (self.buf.len() * 2).min(max_grow);
+                self.buf.resize(new_len, 0);
             } else {
-                let max_grow = MAX_LINE_BYTES + 2;
-                if self.buf.len() < max_grow {
-                    let new_len = (self.buf.len() * 2).min(max_grow);
-                    self.buf.resize(new_len, 0);
-                } else {
-                    return Err(NntpError::Protocol(format!(
-                        "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
-                    )));
-                }
+                return Err(NntpError::Protocol(format!(
+                    "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
+                )));
             }
         }
 
@@ -523,11 +548,15 @@ impl NntpStreamReader {
         }
     }
 
-    /// Read a single NNTP status line (`NNN message\r\n`) without intermediate byte-vec allocation.
-    pub async fn read_status<R: AsyncRead + Unpin>(
+    async fn with_next_status_line<R, T, F>(
         &mut self,
         reader: &mut R,
-    ) -> NntpResult<StatusLine> {
+        map_status: F,
+    ) -> NntpResult<T>
+    where
+        R: AsyncRead + Unpin,
+        F: FnOnce(u16, &[u8]) -> T,
+    {
         let mut searched = 0usize;
         loop {
             let avail = &self.buf[self.pos..self.filled];
@@ -543,9 +572,11 @@ impl NntpStreamReader {
                         "NNTP line exceeded {MAX_LINE_BYTES} bytes without CRLF"
                     )));
                 }
-                let status = StatusLine::parse(&avail[..line_end]);
+                let trimmed = StatusLine::trim_crlf(&avail[..line_end]);
+                let code = StatusLine::parse_code(trimmed)?;
+                let out = map_status(code, &trimmed[3..]);
                 self.consume(lf_pos + 1);
-                return status;
+                return Ok(out);
             }
             searched = avail.len();
             if searched > MAX_LINE_BYTES {
@@ -555,6 +586,48 @@ impl NntpStreamReader {
             }
             self.fill_more(reader).await?;
         }
+    }
+
+    /// Read a single NNTP status line (`NNN message\r\n`) without intermediate byte-vec allocation.
+    pub async fn read_status<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> NntpResult<StatusLine> {
+        self.with_next_status_line(reader, |code, rest| StatusLine {
+            code,
+            message: String::from_utf8_lossy(rest).trim().to_string(),
+        })
+        .await
+    }
+
+    /// Read a single NNTP status line and return only its 3-digit status code with zero heap
+    /// allocation on valid status lines.
+    pub async fn read_status_code<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> NntpResult<u16> {
+        self.with_next_status_line(reader, |code, _rest| code).await
+    }
+
+    /// Zero-allocation fast path for expected status codes (e.g. `222`/`430`), allocating
+    /// [`StatusLine::message`] only when the server returns an unexpected status code so error
+    /// keyword classification remains intact.
+    pub(crate) async fn read_fast_status<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fast_codes: &[u16],
+    ) -> NntpResult<Result<u16, StatusLine>> {
+        self.with_next_status_line(reader, |code, rest| {
+            if fast_codes.contains(&code) {
+                Ok(code)
+            } else {
+                Err(StatusLine {
+                    code,
+                    message: String::from_utf8_lossy(rest).trim().to_string(),
+                })
+            }
+        })
+        .await
     }
 
     /// Read an RFC 3977 dot-stuffed multiline response body until the terminating `.\r\n` (or `.\n` fallback).
@@ -1356,5 +1429,168 @@ mod tests {
         assert_eq!(non_utf8_msg.code, 200);
         assert!(non_utf8_msg.message.starts_with("Welcome "));
         assert!(non_utf8_msg.message.ends_with(" server"));
+    }
+
+    #[tokio::test]
+    async fn test_read_status_code_zero_alloc_fast_path_and_fast_status_fallback() {
+        let wire = concat!(
+            "200 Ready\r\n",
+            "222 0 <seg1@example.test>\r\n",
+            "430 No such article\n",
+            "223\t0 <stat@example.test>\r\n",
+            "201\r\n",
+            "502 Too many connections from your IP\r\n",
+        )
+        .as_bytes();
+
+        for chunk_sz in [1, 2, 5, 64] {
+            let mut r = ChunkedReader {
+                data: wire,
+                pos: 0,
+                chunk_size: chunk_sz,
+            };
+            let mut sr = NntpStreamReader::with_capacity(64);
+            assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 200);
+            assert_eq!(
+                sr.read_fast_status(&mut r, &[222, 430])
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                222
+            );
+            assert_eq!(
+                sr.read_fast_status(&mut r, &[222, 430])
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                430
+            );
+            assert_eq!(
+                sr.read_fast_status(&mut r, &[223, 430])
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                223
+            );
+            assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 201);
+
+            let unexpected = sr
+                .read_fast_status(&mut r, &[222, 430])
+                .await
+                .unwrap()
+                .expect_err("502 must fall back to full StatusLine");
+            assert_eq!(unexpected.code, 502);
+            assert!(matches!(
+                unexpected.classify_error(),
+                NntpError::ConnectionLimit(_)
+            ));
+            assert_eq!(sr.bytes_consumed() as usize, wire.len());
+        }
+
+        for bad in [
+            b"20x Bad\r\n".as_slice(),
+            b"22\r\n".as_slice(),
+            b"222-cont\r\n".as_slice(),
+        ] {
+            let mut r = ChunkedReader {
+                data: bad,
+                pos: 0,
+                chunk_size: 2,
+            };
+            let mut sr = NntpStreamReader::with_capacity(64);
+            assert!(matches!(
+                sr.read_status_code(&mut r).await,
+                Err(NntpError::Protocol(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fill_more_compaction_threshold_skips_small_prefix_memmove() {
+        // Build a stream where the first read fills 480 KiB (`buf.len() - filled = 32 KiB < 64 KiB`):
+        // - Reading a 40-byte `222` status line advances `pos = 40 < 64 KiB`.
+        // - Triggering `fill_more` to complete a trailing line MUST NOT memmove 480 KiB when `pos < 64 KiB`!
+        let status = b"222 0 <compact-check-0001@example>\r\n"; // 36 bytes
+        let first_chunk_pad = 480 * 1024 - status.len();
+        let mut first_chunk = status.to_vec();
+        // Fill with body lines + terminator + partial next status line (without `\n`) so `read_status_code`
+        // calls `fill_more` with `pos` small or `pos >= 64 KiB`.
+        let small_body = b"short-body-line\r\n.\r\n"; // 20 bytes -> pos becomes 56 (< 64 KiB)
+        first_chunk.extend_from_slice(small_body);
+        let pad_after_small = first_chunk_pad - small_body.len();
+        // No `\n` in `pad_after_small`: simulates a long status message split across two reads.
+        first_chunk.extend_from_slice(b"222 ");
+        first_chunk.resize(status.len() + small_body.len() + 4 + (32 * 1024), b'X');
+        // Make total `first_chunk` 480 KiB? Wait: MAX_LINE_BYTES is 64 KiB, so keep the split line <= 40 KiB
+        // while pre-positioning `filled = 480 KiB` via a large body first, OR test both cases cleanly!
+        drop(first_chunk);
+        let _ = pad_after_small;
+
+        struct ScriptedReads(Vec<Vec<u8>>);
+        impl AsyncRead for ScriptedReads {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.0.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let next = &mut self.0[0];
+                let take = next.len().min(buf.remaining());
+                buf.put_slice(&next[..take]);
+                next.drain(..take);
+                if next.is_empty() {
+                    self.0.remove(0);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Case A: `pos = 36` (< 64 KiB) while `filled = 480 KiB` (`free = 32 KiB < 64 KiB`) ->
+        // Actually in a 512 KiB reader, if read #1 yields 36-byte status + 480 KiB - 36 bytes?
+        // Wait: MAX_LINE_BYTES is 64 KiB, so to have `filled = 480 KiB` and `pos = 36` when `fill_more`
+        // runs, use a 96 KiB reader (`buf.len() = 96 KiB`, `free = 32 KiB < 64 KiB`):
+        // Read #1 yields `36` bytes (`222 ...\r\n`) + `64 KiB - 36` bytes (`65,500` bytes < MAX_LINE_BYTES, no `\n` yet) = `64 KiB` total (`filled = 64 KiB`, `buf.len() - filled = 32 KiB < 64 KiB`).
+        // 1) `read_status_code` consumes the 36-byte status -> `pos = 36` (< 64 KiB).
+        // 2) Next `read_line` sees `65,500` bytes without `\n`, calls `fill_more`:
+        //    Since `pos = 36 < 64 KiB` and `filled (64 KiB) < buf.len() (96 KiB)`, `fill_more` MUST NOT
+        //    memmove-compact (`pos` remains 36 during fill, then advances to `36 + 65,502` or resets to 0 on exact drain)!
+        let mut chunk1 = status.to_vec();
+        chunk1.extend(std::iter::repeat_n(b'A', 64 * 1024 - status.len())); // total 64 KiB
+        let chunk2 = b"\r\ntrailing\r\n".to_vec(); // leaves "trailing\r\n" unread so `pos != filled`!
+        let mut reader_a = ScriptedReads(vec![chunk1, chunk2]);
+        let mut sr_a = NntpStreamReader::with_capacity(96 * 1024);
+        assert_eq!(sr_a.buffer_capacity(), 96 * 1024);
+        assert_eq!(sr_a.read_status_code(&mut reader_a).await.unwrap(), 222);
+        assert_eq!(sr_a.buffer_pos(), status.len());
+        let line_a = sr_a.read_line(&mut reader_a).await.unwrap();
+        assert_eq!(line_a.len(), 64 * 1024 - status.len());
+        // If `fill_more` had compacted before reading `chunk2`, `pos` before consuming `line_a`
+        // would have been reset to 0 and after consuming `line_a` (`65500 + 2` bytes) `pos` would be `65502`;
+        // WITHOUT compaction, `pos` advanced to `36 + 65502 = 65538`!
+        assert_eq!(
+            sr_a.buffer_pos(),
+            64 * 1024 + 2,
+            "fill_more must NOT memmove-compact when pos (36) < 64 KiB and free tail space exists"
+        );
+        assert_eq!(sr_a.read_line(&mut reader_a).await.unwrap(), b"trailing");
+
+        // Case B: Once `pos >= 64 KiB` AND `buf.len() - filled < 64 KiB`, `fill_more` MUST compact to `pos = 0`.
+        let mut big_chunk1 = vec![b'B'; 64 * 1024];
+        big_chunk1.extend_from_slice(b"\r\n222 partial"); // total 64 KiB + 13 bytes -> free < 64 KiB
+        let big_chunk2 = b" ok\r\nrest".to_vec();
+        let mut reader_b = ScriptedReads(vec![big_chunk1, big_chunk2]);
+        let mut sr_b = NntpStreamReader::with_capacity(96 * 1024);
+        let first_big = sr_b.read_line(&mut reader_b).await.unwrap();
+        assert_eq!(first_big.len(), 64 * 1024);
+        assert_eq!(sr_b.buffer_pos(), 64 * 1024 + 2);
+        assert_eq!(sr_b.read_status_code(&mut reader_b).await.unwrap(), 222);
+        // `fill_more` compacted the 11-byte `"222 partial"` prefix to index 0, then consumed `"222 partial ok\r\n"` (16 bytes), leaving `"rest"` at `pos == 16`!
+        assert_eq!(
+            sr_b.buffer_pos(),
+            16,
+            "fill_more MUST compact to index 0 when pos >= 64 KiB and free space < 64 KiB"
+        );
     }
 }

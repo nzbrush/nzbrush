@@ -118,6 +118,7 @@ async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpRes
         )));
     }
 
+    #[cfg(not(target_os = "linux"))]
     const SOCKET_RECV_BUF_BYTES: u32 = 1024 * 1024;
     let mut last_err = None;
     for addr in addrs {
@@ -128,7 +129,13 @@ async fn connect_direct(host: &str, port: u16, ip_version: IpVersion) -> NntpRes
         };
         let connect_res = match sock_res {
             Ok(sock) => {
-                let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUF_BYTES);
+                // On Linux, `SO_RCVBUF` sets `SOCK_RCVBUF_LOCK`, disabling kernel TCP receive
+                // window auto-tuning (`tcp_moderate_rcvbuf`) and clamping the window to
+                // `net.core.rmem_max`. Leave Linux sockets unlocked for auto-tuning.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUF_BYTES);
+                }
                 let _ = sock.set_nodelay(true);
                 sock.connect(addr).await
             }
@@ -841,7 +848,10 @@ mod tests {
             let mut rest = vec![0u8; domain_len + 2];
             sock.read_exact(&mut rest).await.unwrap();
             assert_eq!(&rest[..domain_len], b"news.example.com");
-            assert_eq!(u16::from_be_bytes([rest[domain_len], rest[domain_len + 1]]), 563);
+            assert_eq!(
+                u16::from_be_bytes([rest[domain_len], rest[domain_len + 1]]),
+                563
+            );
 
             sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
                 .await

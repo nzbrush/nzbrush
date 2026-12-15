@@ -1,4 +1,7 @@
-use crate::protocol::{map_io_error, NntpError, NntpResult, NntpStreamReader, StatusLine};
+use crate::protocol::{
+    map_io_error, NntpError, NntpResult, NntpStreamReader, StatusLine, DEFAULT_READ_BUF_CAPACITY,
+    TLS_READ_BUF_CAPACITY,
+};
 use crate::proxy::{connect_tcp_with_proxy, has_http_scheme_prefix, is_no_proxy};
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig, TlsVerifyLevel};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -72,6 +75,7 @@ pub struct NntpConnection {
     current_group: Option<String>,
     server_name: String,
     pool_generation: u64,
+    last_status_received_at: Option<Instant>,
 }
 
 /// Install `aws-lc-rs` as the process-wide default [`rustls::crypto::CryptoProvider`] once.
@@ -115,15 +119,10 @@ impl NntpConnection {
             );
         };
 
-        let tcp = connect_tcp_with_proxy(
-            &server.host,
-            server.port,
-            server.ip_version,
-            proxy,
-            timeout,
-        )
-        .await
-        .inspect_err(|e| warn_fail(e, "NNTP TCP/proxy connect failed"))?;
+        let tcp =
+            connect_tcp_with_proxy(&server.host, server.port, server.ip_version, proxy, timeout)
+                .await
+                .inspect_err(|e| warn_fail(e, "NNTP TCP/proxy connect failed"))?;
         let _ = tcp.set_nodelay(true);
 
         let transport = if server.ssl {
@@ -157,14 +156,19 @@ impl NntpConnection {
             NntpTransport::Plain(tcp)
         };
 
+        let reader_cap = match &transport {
+            NntpTransport::Plain(_) => DEFAULT_READ_BUF_CAPACITY,
+            NntpTransport::Tls(_) => TLS_READ_BUF_CAPACITY,
+        };
         let mut conn = Self {
             transport,
-            reader: NntpStreamReader::new(),
+            reader: NntpStreamReader::with_capacity(reader_cap),
             write_buf: Vec::with_capacity(16 * 1024),
             timeout,
             current_group: None,
             server_name: server.name.clone(),
             pool_generation: 0,
+            last_status_received_at: None,
         };
 
         // Read NNTP greeting (200 or 201)
@@ -224,6 +228,18 @@ impl NntpConnection {
 
     pub(crate) fn set_pool_generation(&mut self, generation: u64) {
         self.pool_generation = generation;
+    }
+
+    /// Timestamp captured immediately after the most recent `BODY` status line (`222`/`430`)
+    /// arrived on this connection, prior to reading the multiline body payload.
+    #[inline]
+    pub(crate) fn last_status_received_at(&self) -> Option<Instant> {
+        self.last_status_received_at
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_buffer_capacity(&self) -> usize {
+        self.reader.buffer_capacity()
     }
 
     #[cfg(test)]
@@ -317,11 +333,11 @@ impl NntpConnection {
     pub async fn stat_article(&mut self, bracketed_id: &str) -> NntpResult<bool> {
         let cmd = format!("STAT {bracketed_id}\r\n");
         self.write_all_timeout(cmd.as_bytes()).await?;
-        let st = self.read_status_timeout().await?;
-        match st.code {
-            223 => Ok(true),
-            430 => Ok(false),
-            _ => Err(st.classify_error()),
+        match self.read_fast_status_timeout(&[223, 430]).await? {
+            Ok(223) => Ok(true),
+            Ok(430) => Ok(false),
+            Ok(_) => unreachable!(),
+            Err(st) => Err(st.classify_error()),
         }
     }
 
@@ -354,16 +370,22 @@ impl NntpConnection {
     }
 
     async fn read_body_status(&mut self) -> Result<(), (NntpError, bool)> {
-        match self.read_status_timeout().await {
-            Ok(st) => match st.code {
-                222 => Ok(()),
-                430 => Err((NntpError::ArticleNotFound, true)),
-                _ => {
-                    let err = st.classify_error();
-                    let healthy = !err.breaks_connection();
-                    Err((err, healthy))
-                }
-            },
+        self.last_status_received_at = None;
+        match self.read_fast_status_timeout(&[222, 430]).await {
+            Ok(Ok(222)) => {
+                self.last_status_received_at = Some(Instant::now());
+                Ok(())
+            }
+            Ok(Ok(430)) => {
+                self.last_status_received_at = Some(Instant::now());
+                Err((NntpError::ArticleNotFound, true))
+            }
+            Ok(Ok(_)) => unreachable!(),
+            Ok(Err(st)) => {
+                let err = st.classify_error();
+                let healthy = !err.breaks_connection();
+                Err((err, healthy))
+            }
             Err(e) => Err((e, false)),
         }
     }
@@ -446,6 +468,19 @@ impl NntpConnection {
         tokio::time::timeout(self.timeout, self.reader.read_status(&mut self.transport))
             .await
             .map_err(|_| NntpError::Timeout)?
+    }
+
+    async fn read_fast_status_timeout(
+        &mut self,
+        fast_codes: &[u16],
+    ) -> NntpResult<Result<u16, StatusLine>> {
+        tokio::time::timeout(
+            self.timeout,
+            self.reader
+                .read_fast_status(&mut self.transport, fast_codes),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)?
     }
 
     async fn read_body_timeout_with_hint(&mut self, expected_bytes: usize) -> NntpResult<Vec<u8>> {

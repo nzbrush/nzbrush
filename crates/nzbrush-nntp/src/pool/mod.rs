@@ -10,12 +10,13 @@ mod stats;
 #[cfg(test)]
 mod tests;
 
-pub use adaptive_depth::AdaptivePipelineController;
+pub use adaptive_depth::{AdaptivePipelineController, PoolPipelineTelemetry};
 pub use runtime::ProviderRuntime;
 
 use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
+use adaptive_depth::BackpressureTelemetry;
 use jiff::civil::Date;
 use jiff::Timestamp;
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig};
@@ -298,11 +299,12 @@ pub struct ProviderPool {
     proxy: Arc<Mutex<ProxyConfig>>,
     default_pipeline_depth: AtomicUsize,
     downstream_backpressure: Arc<AtomicBool>,
+    backpressure_telemetry: Arc<BackpressureTelemetry>,
     max_art_tries: AtomicUsize,
     limiter: Arc<BandwidthLimiter>,
     pub total_bytes_downloaded: AtomicU64,
     pub total_retries: AtomicU64,
-    speed_meter: Arc<Mutex<SpeedMeter>>,
+    speed_meter: Arc<SpeedMeter>,
     connection_limit_backoff_base: Arc<Mutex<Duration>>,
     auth_retry_backoff_base: Arc<Mutex<Duration>>,
     last_expiry_warn_day: Mutex<HashMap<String, String>>,
@@ -339,11 +341,12 @@ impl ProviderPool {
             proxy: Arc::new(Mutex::new(proxy)),
             default_pipeline_depth: AtomicUsize::new(normalized_default_depth),
             downstream_backpressure: Arc::new(AtomicBool::new(false)),
+            backpressure_telemetry: Arc::new(BackpressureTelemetry::new()),
             max_art_tries: AtomicUsize::new(max_art_tries.max(1) as usize),
             limiter: Arc::new(BandwidthLimiter::new(bandwidth_limit_bps)),
             total_bytes_downloaded: AtomicU64::new(0),
             total_retries: AtomicU64::new(0),
-            speed_meter: Arc::new(Mutex::new(SpeedMeter::default())),
+            speed_meter: Arc::new(SpeedMeter::default()),
             connection_limit_backoff_base: Arc::new(Mutex::new(
                 DEFAULT_CONNECTION_LIMIT_BACKOFF_BASE,
             )),
@@ -360,6 +363,7 @@ impl ProviderPool {
                 self.default_pipeline_depth.load(Ordering::Relaxed),
             ),
             downstream_backpressure: Arc::clone(&self.downstream_backpressure),
+            backpressure_telemetry: Arc::clone(&self.backpressure_telemetry),
             max_art_tries: AtomicUsize::new(self.max_art_tries.load(Ordering::Relaxed)),
             limiter: Arc::clone(&self.limiter),
             total_bytes_downloaded: AtomicU64::new(0),
@@ -1005,8 +1009,17 @@ impl ProviderPool {
         excluded_servers: &HashSet<String>,
     ) -> Option<RequiredServerFailure> {
         let guard = self.providers.lock();
+        if guard
+            .iter()
+            .all(|p| !p.is_enabled_required() || p.is_fast_clean_healthy())
+        {
+            return None;
+        }
         let mut best: Option<(u8, String, String)> = None;
         for p in guard.iter() {
+            if !p.is_enabled_required() {
+                continue;
+            }
             if let Some((prio, name, reason)) =
                 p.required_unavailable_info(post_date, excluded_servers)
             {
@@ -1030,10 +1043,19 @@ impl ProviderPool {
         post_date: Option<i64>,
         excluded_servers: &HashSet<String>,
     ) -> Option<TemporaryProviderUnavailable> {
-        let now = Instant::now();
         let guard = self.providers.lock();
+        if guard
+            .iter()
+            .all(|p| !p.is_enabled_required() || p.is_fast_clean_healthy())
+        {
+            return None;
+        }
+        let now = Instant::now();
         let mut best: Option<(u8, String, health::ActiveLimitBackoff)> = None;
         for p in guard.iter() {
+            if !p.is_enabled_required() {
+                continue;
+            }
             if let Some((prio, name, snap)) =
                 p.required_backoff_info(post_date, excluded_servers, now)
             {
@@ -1094,13 +1116,13 @@ impl ProviderPool {
     }
 
     pub fn current_bytes_per_sec(&self) -> f64 {
-        self.speed_meter.lock().bytes_per_sec()
+        self.speed_meter.bytes_per_sec()
     }
 
     /// Clear recent rolling speed samples (global and per-provider) without affecting cumulative
     /// traffic, period totals, or quota counters.
     pub fn clear_speed_meter(&self) {
-        self.speed_meter.lock().clear();
+        self.speed_meter.clear();
         for p in self.providers.lock().iter() {
             p.clear_speed_window();
         }
@@ -1315,12 +1337,35 @@ impl ProviderPool {
     pub fn set_downstream_backpressure(&self, pressured: bool) {
         self.downstream_backpressure
             .store(pressured, Ordering::Relaxed);
+        self.backpressure_telemetry.on_set(pressured);
     }
 
     /// Return `true` when downstream storage/cache backpressure is active.
     #[inline]
     pub fn is_downstream_backpressured(&self) -> bool {
         self.downstream_backpressure.load(Ordering::Relaxed)
+    }
+
+    /// Return a lock-free aggregate snapshot of NNTP pipeline depth, first-byte response RTT,
+    /// sojourn turnaround, worker queue-starvation wait time, and downstream backpressure duration.
+    pub fn pipeline_telemetry_snapshot(&self) -> PoolPipelineTelemetry {
+        let mut snap = PoolPipelineTelemetry {
+            backpressure_active_us: self.backpressure_telemetry.active_us(),
+            ..Default::default()
+        };
+        for p in self.providers.lock().iter() {
+            p.fold_pipeline_telemetry(&mut snap);
+        }
+        snap
+    }
+
+    /// Reset per-job pipeline telemetry peaks and accumulated wait/backpressure timers.
+    pub fn reset_pipeline_telemetry(&self) {
+        self.backpressure_telemetry
+            .reset(self.is_downstream_backpressured());
+        for p in self.providers.lock().iter() {
+            p.reset_pipeline_telemetry();
+        }
     }
 
     pub fn pipeline_depth_for(&self, provider: &ProviderRuntime) -> usize {

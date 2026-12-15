@@ -334,9 +334,10 @@ pub(super) async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, MockNn
                         let _ = write_half.write_all(b"381 Password required\r\n").await;
                         let _ = write_half.flush().await;
                     } else if cmd.starts_with("AUTHINFO PASS ") {
-                        let custom_err = st.auth_502_custom.as_ref().and_then(|(msg, rem)| {
-                            decrement_counter(rem).then(|| msg.clone())
-                        });
+                        let custom_err = st
+                            .auth_502_custom
+                            .as_ref()
+                            .and_then(|(msg, rem)| decrement_counter(rem).then(|| msg.clone()));
                         if let Some(msg) = custom_err {
                             let resp = format!("502 {msg}\r\n");
                             let _ = write_half.write_all(resp.as_bytes()).await;
@@ -894,6 +895,8 @@ pub(super) fn make_test_group_state(
     DynamicGroupState {
         queue: VecDeque::new(),
         in_flight_total: 0,
+        idle_waiters: 0,
+        tier_activated: true,
         input_closed: false,
         provider_names: names.iter().map(|s| (*s).to_string()).collect(),
         alive_providers: alive.to_vec(),

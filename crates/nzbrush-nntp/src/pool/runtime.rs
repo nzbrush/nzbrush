@@ -1,4 +1,4 @@
-use super::adaptive_depth::AdaptivePipelineController;
+use super::adaptive_depth::{AdaptivePipelineController, PoolPipelineTelemetry};
 use super::health::{ActiveLimitBackoff, ProviderHealth};
 use super::slots::{ConnSlots, ConnectInFlightGuard, HighPriorityGuard};
 use super::stats::ProviderStats;
@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use nzbrush_core::config::ServerConfig;
 use nzbrush_core::state::ServerStatsRecord;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -74,6 +75,10 @@ impl HpPreemptTestHook {
 /// health/backoff state machine, traffic statistics, and connection slots.
 pub struct ProviderRuntime {
     config: Mutex<ServerConfig>,
+    enabled_flag: AtomicBool,
+    required_flag: AtomicBool,
+    has_local_quota_flag: AtomicBool,
+    worker_starved_wait_us: AtomicU64,
     tls_config_cache: Mutex<Option<(u64, Arc<rustls::ClientConfig>)>>,
     adaptive_pipeline: AdaptivePipelineController,
     health: ProviderHealth,
@@ -108,8 +113,14 @@ impl ProviderRuntime {
         let stats = ProviderStats::new(initial_stats);
         let health = ProviderHealth::new(initial_stats.and_then(|s| s.last_error.clone()));
         health.refresh_local_quota(quota_bytes, stats.quota_bytes_used());
+        let enabled = cfg.enabled;
+        let required = cfg.required;
         Self {
             config: Mutex::new(cfg),
+            enabled_flag: AtomicBool::new(enabled),
+            required_flag: AtomicBool::new(required),
+            has_local_quota_flag: AtomicBool::new(quota_bytes > 0),
+            worker_starved_wait_us: AtomicU64::new(0),
             tls_config_cache: Mutex::new(None),
             adaptive_pipeline,
             health,
@@ -196,6 +207,10 @@ impl ProviderRuntime {
         self.update_config(&cfg, default_pipeline_depth);
         {
             let mut cfg_guard = self.config.lock();
+            self.enabled_flag.store(cfg.enabled, Ordering::Release);
+            self.required_flag.store(cfg.required, Ordering::Release);
+            self.has_local_quota_flag
+                .store(new_quota_bytes > 0, Ordering::Release);
             *cfg_guard = cfg;
             *self.tls_config_cache.lock() = None;
             self.slots.bump_generation();
@@ -226,6 +241,7 @@ impl ProviderRuntime {
             return false;
         }
         cfg.enabled = enabled;
+        self.enabled_flag.store(enabled, Ordering::Release);
         if !enabled {
             let mut tls_cache = self.tls_config_cache.lock();
             let new_gen = self.slots.bump_generation();
@@ -255,23 +271,73 @@ impl ProviderRuntime {
             .effective_depth(downstream_backpressured)
     }
 
-    pub(super) fn record_pipeline_batch_success(
+    pub(super) fn record_pipeline_command_metrics(
         &self,
         batch_len: usize,
         wire_bytes: u64,
-        elapsed: Duration,
+        sojourn: Duration,
+        first_byte_rtt: Option<Duration>,
         queue_has_backlog: bool,
     ) {
-        self.adaptive_pipeline.record_batch_success(
+        let active_workers = self.slots.active_count().max(1);
+        self.adaptive_pipeline.record_command_metrics(
             batch_len,
             wire_bytes,
-            elapsed,
+            sojourn,
+            first_byte_rtt,
+            active_workers,
             queue_has_backlog,
         );
     }
 
     pub(super) fn record_pipeline_backoff(&self) {
-        self.adaptive_pipeline.record_error_or_timeout();
+        let active_workers = self.slots.active_count().max(1);
+        self.adaptive_pipeline
+            .record_error_with_workers(active_workers);
+    }
+
+    #[inline]
+    pub(super) fn is_enabled_required(&self) -> bool {
+        self.enabled_flag.load(Ordering::Acquire) && self.required_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn is_fast_clean_healthy(&self) -> bool {
+        self.enabled_flag.load(Ordering::Acquire)
+            && !self.has_local_quota_flag.load(Ordering::Acquire)
+            && self.health.is_clean_healthy()
+    }
+
+    #[inline]
+    pub(super) fn add_worker_starved_wait_us(&self, us: u64) {
+        if us > 0 {
+            self.worker_starved_wait_us.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn worker_starved_wait_us(&self) -> u64 {
+        self.worker_starved_wait_us.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn fold_pipeline_telemetry(&self, snap: &mut PoolPipelineTelemetry) {
+        snap.max_observed_effective_depth = snap
+            .max_observed_effective_depth
+            .max(self.adaptive_pipeline.max_observed_effective_depth());
+        snap.worker_starved_wait_us = snap
+            .worker_starved_wait_us
+            .saturating_add(self.worker_starved_wait_us());
+        snap.max_first_byte_rtt_ewma_us = snap
+            .max_first_byte_rtt_ewma_us
+            .max(self.adaptive_pipeline.max_first_byte_rtt_ewma_us());
+        snap.max_sojourn_ewma_us = snap
+            .max_sojourn_ewma_us
+            .max(self.adaptive_pipeline.max_sojourn_ewma_us());
+    }
+
+    pub(super) fn reset_pipeline_telemetry(&self) {
+        self.worker_starved_wait_us.store(0, Ordering::Relaxed);
+        self.adaptive_pipeline.reset_telemetry();
     }
 
     pub(super) fn retention_matches(retention_days: u32, post_date: Option<i64>) -> bool {
@@ -978,6 +1044,11 @@ mod tests {
             "client TlsStream must report HandshakeKind::Resumed on reconnect"
         );
         assert_eq!(
+            conn2.reader_buffer_capacity(),
+            crate::protocol::TLS_READ_BUF_CAPACITY,
+            "TLS connections must size NntpStreamReader at 64 KiB above 256 KiB BufReader<TcpStream>"
+        );
+        assert_eq!(
             server_handshakes.lock().as_slice(),
             &[
                 Some(rustls::HandshakeKind::Full),
@@ -1065,5 +1136,63 @@ mod tests {
         assert!(!Arc::ptr_eq(&cached_cfg_1, &cached_after_upsert));
 
         pool.disconnect_idle().await;
+    }
+
+    #[tokio::test]
+    async fn plain_connection_keeps_512kib_reader_and_health_record_success_uses_atomic_fast_path()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"200 Plain Ready\r\n").await.unwrap();
+            let mut br = BufReader::new(sock);
+            let mut line = String::new();
+            let _ = br.read_line(&mut line).await;
+        });
+
+        let plain_cfg = ServerConfig {
+            name: "plain-srv".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            ssl: false,
+            enabled: true,
+            connections: 2,
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let pool = ProviderPool::new(vec![plain_cfg], ProxyConfig::default(), 2, 2, 0, &[]);
+        let rt = Arc::clone(&pool.providers.lock()[0]);
+        assert!(rt.is_fast_clean_healthy());
+
+        let conn = pool
+            .checkout_conn(&rt, &ArticleProviderContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.reader_buffer_capacity(),
+            crate::protocol::DEFAULT_READ_BUF_CAPACITY,
+            "Plain TCP connections must keep 512 KiB NntpStreamReader buffer"
+        );
+        pool.checkin_conn(&rt, conn);
+
+        // Verify `clean_healthy` atomic fast-path transitions on error -> recovery.
+        assert_eq!(rt.success_epoch(), 0);
+        rt.on_command_success();
+        assert_eq!(rt.success_epoch(), 1);
+        assert!(rt.is_fast_clean_healthy());
+
+        rt.on_general_error("transient socket reset".into(), false);
+        assert!(!rt.is_fast_clean_healthy());
+
+        rt.on_command_success();
+        assert!(
+            rt.is_fast_clean_healthy(),
+            "first command success after error must clear degraded state and restore clean_healthy"
+        );
+        assert_eq!(rt.success_epoch(), 2);
+
+        pool.disconnect_idle().await;
+        let _ = srv.await;
     }
 }

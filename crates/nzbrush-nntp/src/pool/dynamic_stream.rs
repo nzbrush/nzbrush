@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 impl ProviderPool {
@@ -313,10 +313,13 @@ impl ProviderPool {
         let group_states: Vec<Arc<Mutex<DynamicGroupState>>> = group_sizes
             .iter()
             .zip(group_provider_names)
-            .map(|(&n_prov, provider_names)| {
+            .enumerate()
+            .map(|(g_idx, (&n_prov, provider_names))| {
                 Arc::new(Mutex::new(DynamicGroupState {
                     queue: VecDeque::new(),
                     in_flight_total: 0,
+                    idle_waiters: 0,
+                    tier_activated: g_idx == 0,
                     input_closed: false,
                     provider_names,
                     alive_providers: vec![true; n_prov],
@@ -366,104 +369,242 @@ impl ProviderPool {
             let init_limit_hit = skipped_limit_tu;
             let init_auth_hit = skipped_primary_auth;
             async move {
-                loop {
-                    let next_item = tokio::select! {
-                        biased;
-                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
-                        w = work_rx.recv() => w,
-                    };
-                    let Some(w) = next_item else {
-                        break;
-                    };
-                    let (w, date) = split(w);
-                    if is_dynamic_stop_sending(&control, &internal_stop) {
-                        all_states[0].lock().cancelled_out.push(w.item);
-                        break;
-                    }
-                    let is_corrupt_failover = !w.excluded_servers.is_empty();
-                    let mut corrupt_excluded: HashSet<String> = stream_excluded.as_ref().clone();
-                    corrupt_excluded.extend(w.excluded_servers.iter().cloned());
+                const FEEDER_BATCH_CAP: usize = 32;
 
-                    // Keep corrupt-payload exclusions separate from per-file retention exclusions,
-                    // and fall back if a bogus old `<file date="...">` (e.g. 946684800) would
-                    // otherwise exclude every enabled configured server.
-                    let (effective_date, retention_excluded) = if date != stream_post_date {
-                        if feeder_pool.is_bogus_unmatched_post_date(
-                            date,
-                            &stream_excluded,
-                            &corrupt_excluded,
-                        ) {
-                            (stream_post_date, Vec::new())
+                #[derive(Clone, Copy, Default)]
+                struct GroupBatchWake {
+                    pushed: usize,
+                    force_broadcast: bool,
+                    idle_waiters: usize,
+                }
+
+                let flush_batch_wakes = |wakes: &mut [GroupBatchWake]| {
+                    for (g, wake) in wakes.iter_mut().enumerate() {
+                        if wake.pushed == 0 {
+                            continue;
+                        }
+                        if wake.force_broadcast {
+                            all_notifies[g].notify_waiters();
                         } else {
-                            let mut ret_ex = Vec::new();
-                            for (name, days) in &retention {
-                                if !ProviderRuntime::retention_matches(*days, date) {
-                                    ret_ex.push(name.clone());
-                                }
+                            let count = wake.pushed.min(wake.idle_waiters);
+                            for _ in 0..count {
+                                all_notifies[g].notify_one();
                             }
-                            (date, ret_ex)
                         }
+                        *wake = GroupBatchWake::default();
+                    }
+                };
+
+                let mut recv_buf: Vec<W> = Vec::with_capacity(FEEDER_BATCH_CAP);
+                let mut pending_intake: VecDeque<(DynamicWorkItem, Option<i64>)> =
+                    VecDeque::with_capacity(FEEDER_BATCH_CAP);
+                let mut batch_wakes = vec![GroupBatchWake::default(); all_states.len()];
+
+                'feeder: loop {
+                    recv_buf.clear();
+                    let got = tokio::select! {
+                        biased;
+                        _ = wait_dynamic_stop_sending(&control, &internal_stop) => 0,
+                        n = work_rx.recv_many(&mut recv_buf, FEEDER_BATCH_CAP) => n,
+                    };
+                    if got == 0 {
+                        break;
+                    }
+                    for raw in recv_buf.drain(..) {
+                        pending_intake.push_back(split(raw));
+                    }
+                    if is_dynamic_stop_sending(&control, &internal_stop) {
+                        break;
+                    }
+
+                    let has_clean_items = pending_intake
+                        .iter()
+                        .any(|(w, d)| *d == stream_post_date && w.excluded_servers.is_empty());
+                    let (common_rf, common_tu) = if has_clean_items {
+                        let rf = feeder_pool
+                            .required_provider_unavailable(stream_post_date, &stream_excluded);
+                        let tu = if rf.is_none() {
+                            feeder_pool
+                                .required_provider_in_backoff(stream_post_date, &stream_excluded)
+                        } else {
+                            None
+                        };
+                        (rf, tu)
                     } else {
-                        (stream_post_date, Vec::new())
+                        (None, None)
                     };
 
-                    if let Some(rf) = feeder_pool
-                        .required_provider_unavailable(effective_date, &corrupt_excluded)
+                    // Fast-path bulk push for leading clean items (`date == stream_post_date` and
+                    // `excluded_servers.is_empty()`) under a single group mutex hold.
+                    if common_rf.is_none()
+                        && common_tu.is_none()
+                        && pending_intake.front().is_some_and(|(w, d)| {
+                            *d == stream_post_date && w.excluded_servers.is_empty()
+                        })
                     {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %rf.server_name,
-                            reason = %rf.reason,
-                            "Dynamic stream stopped: required server unavailable for item"
-                        );
-                        let mut st = all_states[0].lock();
-                        if st.required_failure.is_none() {
-                            st.required_failure = Some(rf);
+                        let mut carried_limit = init_limit_hit.clone();
+                        let mut carried_auth = init_auth_hit.clone();
+                        for g in 0..all_states.len() {
+                            let mut st = all_states[g].lock();
+                            if st.alive_providers.iter().any(|&alive| alive) {
+                                let alive_count = st.alive_providers.iter().filter(|&&a| a).count();
+                                let any_parked =
+                                    st.excess_parked_by_provider.iter().any(|&p| p > 0);
+                                if !(st.tier_activated && alive_count == 1 && !any_parked) {
+                                    batch_wakes[g].force_broadcast = true;
+                                }
+                                let g_size = all_sizes[g];
+                                while !is_dynamic_stop_sending(&control, &internal_stop) {
+                                    let is_clean = pending_intake.front().is_some_and(|(w, d)| {
+                                        *d == stream_post_date && w.excluded_servers.is_empty()
+                                    });
+                                    if !is_clean {
+                                        break;
+                                    }
+                                    let (w, _) = pending_intake.pop_front().unwrap();
+                                    st.queue.push_back(DynamicQueuedItem {
+                                        item: w.item,
+                                        group: w.group.or_else(|| default_group.clone()),
+                                        post_date: stream_post_date,
+                                        retention_excluded: Vec::new(),
+                                        attempts_by_provider: vec![0; g_size],
+                                        done_providers: vec![false; g_size],
+                                        tried_providers: Vec::new(),
+                                        last_error: None,
+                                        corrupt_payload_err: None,
+                                        connection_limit_hit: carried_limit.clone(),
+                                        primary_auth_hit: carried_auth.clone(),
+                                        saw_healthy_430: false,
+                                        from_corrupt_failover: false,
+                                    });
+                                    batch_wakes[g].pushed += 1;
+                                }
+                                batch_wakes[g].idle_waiters = st.idle_waiters;
+                                break;
+                            }
+                            if carried_limit.is_none() {
+                                carried_limit = st
+                                    .group_limit_hit
+                                    .as_ref()
+                                    .or(st.temporary_unavailable.as_ref())
+                                    .cloned();
+                            }
+                            if carried_auth.is_none() {
+                                carried_auth = st
+                                    .group_auth_hit
+                                    .as_ref()
+                                    .or(st.auth_failure.as_ref())
+                                    .cloned();
+                            }
                         }
-                        st.cancelled_out.push(w.item);
-                        internal_stop.store(true, Ordering::SeqCst);
-                        control.notify.notify_waiters();
-                        break;
                     }
 
-                    if let Some(tu) = feeder_pool
-                        .required_provider_in_backoff(effective_date, &corrupt_excluded)
-                    {
-                        tracing::warn!(
-                            component = "nntp",
-                            server = %tu.server_name,
-                            backoff_secs = tu.retry_after_secs,
-                            scope = ?tu.scope,
-                            manual_resume_required = tu.manual_resume_required,
-                            reason = %tu.reason,
-                            "Dynamic stream deferred: required server in active backoff for item"
-                        );
-                        let mut st = all_states[0].lock();
-                        if st.temporary_unavailable.is_none() {
-                            st.temporary_unavailable = Some(tu);
+                    while let Some((w, date)) = pending_intake.pop_front() {
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            flush_batch_wakes(&mut batch_wakes);
+                            all_states[0].lock().cancelled_out.push(w.item);
+                            break 'feeder;
                         }
-                        st.cancelled_out.push(w.item);
-                        internal_stop.store(true, Ordering::SeqCst);
-                        control.notify.notify_waiters();
-                        break;
-                    }
+                        let is_corrupt_failover = !w.excluded_servers.is_empty();
+                        let mut custom_excluded: Option<HashSet<String>> = None;
+                        if is_corrupt_failover {
+                            let mut set = stream_excluded.as_ref().clone();
+                            set.extend(w.excluded_servers.iter().cloned());
+                            custom_excluded = Some(set);
+                        }
+                        let corrupt_excluded: &HashSet<String> =
+                            custom_excluded.as_ref().unwrap_or(&stream_excluded);
 
-                    let (mut carried_limit, mut carried_auth) =
-                        if effective_date == stream_post_date && !is_corrupt_failover {
+                        // Keep corrupt-payload exclusions separate from per-file retention exclusions,
+                        // and fall back if a bogus old `<file date="...">` (e.g. 946684800) would
+                        // otherwise exclude every enabled configured server.
+                        let (effective_date, retention_excluded) = if date != stream_post_date {
+                            if feeder_pool.is_bogus_unmatched_post_date(
+                                date,
+                                &stream_excluded,
+                                corrupt_excluded,
+                            ) {
+                                (stream_post_date, Vec::new())
+                            } else {
+                                let mut ret_ex = Vec::new();
+                                for (name, days) in &retention {
+                                    if !ProviderRuntime::retention_matches(*days, date) {
+                                        ret_ex.push(name.clone());
+                                    }
+                                }
+                                (date, ret_ex)
+                            }
+                        } else {
+                            (stream_post_date, Vec::new())
+                        };
+
+                        let is_common_case =
+                            effective_date == stream_post_date && !is_corrupt_failover;
+                        let rf_hit = if is_common_case {
+                            common_rf.clone()
+                        } else {
+                            feeder_pool
+                                .required_provider_unavailable(effective_date, corrupt_excluded)
+                        };
+                        if let Some(rf) = rf_hit {
+                            flush_batch_wakes(&mut batch_wakes);
+                            tracing::warn!(
+                                component = "nntp",
+                                server = %rf.server_name,
+                                reason = %rf.reason,
+                                "Dynamic stream stopped: required server unavailable for item"
+                            );
+                            let mut st = all_states[0].lock();
+                            if st.required_failure.is_none() {
+                                st.required_failure = Some(rf);
+                            }
+                            st.cancelled_out.push(w.item);
+                            internal_stop.store(true, Ordering::SeqCst);
+                            control.notify.notify_waiters();
+                            break 'feeder;
+                        }
+
+                        let tu_hit = if is_common_case {
+                            common_tu.clone()
+                        } else {
+                            feeder_pool
+                                .required_provider_in_backoff(effective_date, corrupt_excluded)
+                        };
+                        if let Some(tu) = tu_hit {
+                            flush_batch_wakes(&mut batch_wakes);
+                            tracing::warn!(
+                                component = "nntp",
+                                server = %tu.server_name,
+                                backoff_secs = tu.retry_after_secs,
+                                scope = ?tu.scope,
+                                manual_resume_required = tu.manual_resume_required,
+                                reason = %tu.reason,
+                                "Dynamic stream deferred: required server in active backoff for item"
+                            );
+                            let mut st = all_states[0].lock();
+                            if st.temporary_unavailable.is_none() {
+                                st.temporary_unavailable = Some(tu);
+                            }
+                            st.cancelled_out.push(w.item);
+                            internal_stop.store(true, Ordering::SeqCst);
+                            control.notify.notify_waiters();
+                            break 'feeder;
+                        }
+
+                        let (mut carried_limit, mut carried_auth) = if is_common_case {
                             (init_limit_hit.clone(), init_auth_hit.clone())
                         } else {
                             let mut first_eligible_live_prio = None;
                             for (g, st_arc) in all_states.iter().enumerate() {
                                 let st = st_arc.lock();
-                                let has_live_eligible = st
-                                    .provider_names
-                                    .iter()
-                                    .zip(st.alive_providers.iter())
-                                    .any(|(name, &alive)| {
-                                        alive
-                                            && !w.excluded_servers.iter().any(|ex| ex == name)
-                                            && !retention_excluded.iter().any(|r| r == name)
-                                    });
+                                let has_live_eligible =
+                                    st.provider_names.iter().zip(st.alive_providers.iter()).any(
+                                        |(name, &alive)| {
+                                            alive
+                                                && !w.excluded_servers.iter().any(|ex| ex == name)
+                                                && !retention_excluded.iter().any(|r| r == name)
+                                        },
+                                    );
                                 if has_live_eligible {
                                     first_eligible_live_prio = Some(all_priorities[g]);
                                     break;
@@ -471,11 +612,11 @@ impl ProviderPool {
                             }
                             let include_optional = !feeder_pool.has_non_optional_enabled_for_date(
                                 effective_date,
-                                &corrupt_excluded,
+                                corrupt_excluded,
                             );
                             let limit = feeder_pool.temporary_unavailable_from_backoff(
                                 effective_date,
-                                &corrupt_excluded,
+                                corrupt_excluded,
                                 None,
                                 include_optional,
                             );
@@ -484,98 +625,169 @@ impl ProviderPool {
                             } else {
                                 feeder_pool.auth_failure_from_disabled_providers(
                                     effective_date,
-                                    &corrupt_excluded,
+                                    corrupt_excluded,
                                     first_eligible_live_prio,
                                 )
                             };
                             (limit, auth)
                         };
 
-                    let mut pending = Some(w);
-                    for g in 0..all_states.len() {
-                        let mut st = all_states[g].lock();
-                        let corrupt_ex = &pending.as_ref().unwrap().excluded_servers;
-                        let done_providers: Vec<bool> = st
-                            .provider_names
-                            .iter()
-                            .map(|name| {
-                                corrupt_ex.iter().any(|ex| ex == name)
-                                    || retention_excluded.iter().any(|r| r == name)
-                            })
-                            .collect();
-                        if st
-                            .alive_providers
-                            .iter()
-                            .zip(done_providers.iter())
-                            .any(|(&alive, &done)| alive && !done)
-                        {
-                            let w = pending.take().unwrap();
-                            let q = DynamicQueuedItem {
-                                item: w.item,
-                                group: w.group.or_else(|| default_group.clone()),
-                                post_date: effective_date,
-                                retention_excluded: retention_excluded.clone(),
-                                attempts_by_provider: vec![0; all_sizes[g]],
-                                done_providers,
-                                tried_providers: w.excluded_servers,
-                                last_error: None,
-                                corrupt_payload_err: None,
-                                connection_limit_hit: carried_limit.take(),
-                                primary_auth_hit: carried_auth.take(),
-                                saw_healthy_430: false,
-                                from_corrupt_failover: is_corrupt_failover,
-                            };
-                            st.queue.push_back(q);
-                            drop(st);
-                            all_notifies[g].notify_waiters();
-                            break;
-                        }
-                        if done_providers.iter().any(|&done| !done) {
-                            if carried_limit.is_none() {
-                                carried_limit = st
-                                    .group_limit_hit
-                                    .as_ref()
-                                    .or(st.temporary_unavailable.as_ref())
-                                    .filter(|tu| {
-                                        !corrupt_ex.iter().any(|ex| ex == &tu.server_name)
-                                            && !retention_excluded
-                                                .iter()
-                                                .any(|r| r == &tu.server_name)
-                                    })
-                                    .cloned();
-                            }
-                            if !is_corrupt_failover && carried_auth.is_none() {
-                                carried_auth = st
-                                    .group_auth_hit
-                                    .as_ref()
-                                    .or(st.auth_failure.as_ref())
-                                    .filter(|af| {
-                                        !corrupt_ex.iter().any(|ex| ex == &af.server_name)
-                                            && !retention_excluded
-                                                .iter()
-                                                .any(|r| r == &af.server_name)
-                                    })
-                                    .cloned();
-                            }
-                        }
-                    }
-                    if let Some(w) = pending {
                         let has_per_item_exclusion =
                             is_corrupt_failover || !retention_excluded.is_empty();
-                        if let Some(tu) = carried_limit {
-                            let tu = feeder_pool.escalate_carried_limit_unavailable(tu);
-                            if tu.scope == ProviderWaitScope::JobOnly && has_per_item_exclusion {
-                                {
-                                    let mut st = all_states[0].lock();
-                                    if st.temporary_unavailable.is_none() {
-                                        st.temporary_unavailable = Some(tu.clone());
-                                    }
+                        let mut pending = Some(w);
+                        for g in 0..all_states.len() {
+                            let mut st = all_states[g].lock();
+                            let corrupt_ex = &pending.as_ref().unwrap().excluded_servers;
+                            let done_providers: Vec<bool> = st
+                                .provider_names
+                                .iter()
+                                .map(|name| {
+                                    corrupt_ex.iter().any(|ex| ex == name)
+                                        || retention_excluded.iter().any(|r| r == name)
+                                })
+                                .collect();
+                            if st
+                                .alive_providers
+                                .iter()
+                                .zip(done_providers.iter())
+                                .any(|(&alive, &done)| alive && !done)
+                            {
+                                let alive_count = st.alive_providers.iter().filter(|&&a| a).count();
+                                let any_parked =
+                                    st.excess_parked_by_provider.iter().any(|&p| p > 0);
+                                let single_clean = st.tier_activated
+                                    && alive_count == 1
+                                    && !any_parked
+                                    && !has_per_item_exclusion;
+                                if !single_clean {
+                                    batch_wakes[g].force_broadcast = true;
                                 }
+                                let w = pending.take().unwrap();
+                                let q = DynamicQueuedItem {
+                                    item: w.item,
+                                    group: w.group.or_else(|| default_group.clone()),
+                                    post_date: effective_date,
+                                    retention_excluded: retention_excluded.clone(),
+                                    attempts_by_provider: vec![0; all_sizes[g]],
+                                    done_providers,
+                                    tried_providers: w.excluded_servers,
+                                    last_error: None,
+                                    corrupt_payload_err: None,
+                                    connection_limit_hit: carried_limit.take(),
+                                    primary_auth_hit: carried_auth.take(),
+                                    saw_healthy_430: false,
+                                    from_corrupt_failover: is_corrupt_failover,
+                                };
+                                st.queue.push_back(q);
+                                batch_wakes[g].pushed += 1;
+                                batch_wakes[g].idle_waiters = st.idle_waiters;
+                                break;
+                            }
+                            if done_providers.iter().any(|&done| !done) {
+                                if carried_limit.is_none() {
+                                    carried_limit = st
+                                        .group_limit_hit
+                                        .as_ref()
+                                        .or(st.temporary_unavailable.as_ref())
+                                        .filter(|tu| {
+                                            !corrupt_ex.iter().any(|ex| ex == &tu.server_name)
+                                                && !retention_excluded
+                                                    .iter()
+                                                    .any(|r| r == &tu.server_name)
+                                        })
+                                        .cloned();
+                                }
+                                if !is_corrupt_failover && carried_auth.is_none() {
+                                    carried_auth = st
+                                        .group_auth_hit
+                                        .as_ref()
+                                        .or(st.auth_failure.as_ref())
+                                        .filter(|af| {
+                                            !corrupt_ex.iter().any(|ex| ex == &af.server_name)
+                                                && !retention_excluded
+                                                    .iter()
+                                                    .any(|r| r == &af.server_name)
+                                        })
+                                        .cloned();
+                                }
+                            }
+                        }
+                        if let Some(w) = pending {
+                            flush_batch_wakes(&mut batch_wakes);
+                            if let Some(tu) = carried_limit {
+                                let tu = feeder_pool.escalate_carried_limit_unavailable(tu);
+                                if tu.scope == ProviderWaitScope::JobOnly && has_per_item_exclusion
+                                {
+                                    {
+                                        let mut st = all_states[0].lock();
+                                        if st.temporary_unavailable.is_none() {
+                                            st.temporary_unavailable = Some(tu.clone());
+                                        }
+                                    }
+                                    let work_res = FetchWorkResult {
+                                        id: w.item.id,
+                                        message_id: w.item.message_id,
+                                        provider_id: tu.server_name,
+                                        outcome: Err(NntpError::ProviderDeferred(tu.reason)),
+                                        decoded: None,
+                                        wire_bytes: 0,
+                                        tried_providers: w.excluded_servers,
+                                    };
+                                    let sent = tokio::select! {
+                                        biased;
+                                        _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                                        r = feeder_result_tx.send(work_res) => r.is_ok(),
+                                    };
+                                    if !sent {
+                                        internal_stop.store(true, Ordering::SeqCst);
+                                        control.notify.notify_waiters();
+                                        break 'feeder;
+                                    }
+                                    continue;
+                                }
+                                tracing::warn!(
+                                    component = "nntp",
+                                    server = %tu.server_name,
+                                    backoff_secs = tu.retry_after_secs,
+                                    scope = ?tu.scope,
+                                    manual_resume_required = tu.manual_resume_required,
+                                    reason = %tu.reason,
+                                    "Dynamic stream stopped: eligible providers exhausted with active limit backoff"
+                                );
+                                let mut st = all_states[0].lock();
+                                if st.temporary_unavailable.is_none() {
+                                    st.temporary_unavailable = Some(tu);
+                                }
+                                st.cancelled_out.push(w.item);
+                                internal_stop.store(true, Ordering::SeqCst);
+                                control.notify.notify_waiters();
+                                break 'feeder;
+                            }
+                            if let Some(af) = carried_auth {
+                                tracing::warn!(
+                                    component = "nntp",
+                                    server = %af.server_name,
+                                    reason = %af.reason,
+                                    "Dynamic stream stopped: eligible providers exhausted with auth failure"
+                                );
+                                let mut st = all_states[0].lock();
+                                if st.auth_failure.is_none() {
+                                    st.auth_failure = Some(af);
+                                }
+                                st.cancelled_out.push(w.item);
+                                internal_stop.store(true, Ordering::SeqCst);
+                                control.notify.notify_waiters();
+                                break 'feeder;
+                            }
+                            if has_per_item_exclusion {
+                                // A file outside every retention window (with no auth/limit block)
+                                // or exhausting corrupt-failover alternatives must not stop unrelated
+                                // files in the same stream.
                                 let work_res = FetchWorkResult {
                                     id: w.item.id,
                                     message_id: w.item.message_id,
-                                    provider_id: tu.server_name,
-                                    outcome: Err(NntpError::ProviderDeferred(tu.reason)),
+                                    provider_id: String::new(),
+                                    outcome: Err(NntpError::ArticleNotFound),
                                     decoded: None,
                                     wire_bytes: 0,
                                     tried_providers: w.excluded_servers,
@@ -588,82 +800,30 @@ impl ProviderPool {
                                 if !sent {
                                     internal_stop.store(true, Ordering::SeqCst);
                                     control.notify.notify_waiters();
-                                    break;
+                                    break 'feeder;
                                 }
                                 continue;
                             }
-                            tracing::warn!(
+                            tracing::debug!(
                                 component = "nntp",
-                                server = %tu.server_name,
-                                backoff_secs = tu.retry_after_secs,
-                                scope = ?tu.scope,
-                                manual_resume_required = tu.manual_resume_required,
-                                reason = %tu.reason,
-                                "Dynamic stream stopped: eligible providers exhausted with active limit backoff"
+                                "Dynamic stream exhausted all alive providers across priority tiers"
                             );
                             let mut st = all_states[0].lock();
-                            if st.temporary_unavailable.is_none() {
-                                st.temporary_unavailable = Some(tu);
-                            }
                             st.cancelled_out.push(w.item);
                             internal_stop.store(true, Ordering::SeqCst);
                             control.notify.notify_waiters();
-                            break;
+                            break 'feeder;
                         }
-                        if let Some(af) = carried_auth {
-                            tracing::warn!(
-                                component = "nntp",
-                                server = %af.server_name,
-                                reason = %af.reason,
-                                "Dynamic stream stopped: eligible providers exhausted with auth failure"
-                            );
-                            let mut st = all_states[0].lock();
-                            if st.auth_failure.is_none() {
-                                st.auth_failure = Some(af);
-                            }
-                            st.cancelled_out.push(w.item);
-                            internal_stop.store(true, Ordering::SeqCst);
-                            control.notify.notify_waiters();
-                            break;
-                        }
-                        if has_per_item_exclusion {
-                            // A file outside every retention window (with no auth/limit block)
-                            // or exhausting corrupt-failover alternatives must not stop unrelated
-                            // files in the same stream.
-                            let work_res = FetchWorkResult {
-                                id: w.item.id,
-                                message_id: w.item.message_id,
-                                provider_id: String::new(),
-                                outcome: Err(NntpError::ArticleNotFound),
-                                decoded: None,
-                                wire_bytes: 0,
-                                tried_providers: w.excluded_servers,
-                            };
-                            let sent = tokio::select! {
-                                biased;
-                                _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
-                                r = feeder_result_tx.send(work_res) => r.is_ok(),
-                            };
-                            if !sent {
-                                internal_stop.store(true, Ordering::SeqCst);
-                                control.notify.notify_waiters();
-                                break;
-                            }
-                            continue;
-                        }
-                        tracing::debug!(
-                            component = "nntp",
-                            "Dynamic stream exhausted all alive providers across priority tiers"
-                        );
-                        let mut st = all_states[0].lock();
-                        st.cancelled_out.push(w.item);
-                        internal_stop.store(true, Ordering::SeqCst);
-                        control.notify.notify_waiters();
-                        break;
                     }
+
+                    flush_batch_wakes(&mut batch_wakes);
                 }
+                flush_batch_wakes(&mut batch_wakes);
                 {
                     let mut st = all_states[0].lock();
+                    while let Some((w, _)) = pending_intake.pop_front() {
+                        st.cancelled_out.push(w.item);
+                    }
                     while let Ok(w) = work_rx.try_recv() {
                         let (w, _) = split(w);
                         st.cancelled_out.push(w.item);
@@ -734,8 +894,9 @@ impl ProviderPool {
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         {
-                            let st = shared.lock();
+                            let mut st = shared.lock();
                             if !st.queue.is_empty() {
+                                st.tier_activated = true;
                                 tracing::debug!(
                                     component = "nntp",
                                     tier = g_idx,
@@ -1049,6 +1210,8 @@ impl DynamicQueuedItem {
 pub(super) struct DynamicGroupState {
     pub(super) queue: VecDeque<DynamicQueuedItem>,
     pub(super) in_flight_total: usize,
+    pub(super) idle_waiters: usize,
+    pub(super) tier_activated: bool,
     pub(super) input_closed: bool,
     pub(super) provider_names: Vec<String>,
     pub(super) alive_providers: Vec<bool>,
@@ -1289,7 +1452,10 @@ pub(super) async fn flush_group_stragglers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn pop_or_wait_dynamic_work(
+    provider: &ProviderRuntime,
+    has_open_conn: bool,
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     work_notify: &Notify,
@@ -1297,12 +1463,20 @@ pub(super) async fn pop_or_wait_dynamic_work(
     internal_stop: &AtomicBool,
     feeder_done: &AtomicBool,
 ) -> Option<DynamicQueuedItem> {
+    struct IdleWaiterGuard<'a>(&'a Mutex<DynamicGroupState>);
+    impl Drop for IdleWaiterGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.lock();
+            st.idle_waiters = st.idle_waiters.saturating_sub(1);
+        }
+    }
+
     loop {
         let notified = work_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        {
+        let track_starved = {
             let mut st = shared.lock();
             if is_dynamic_stop_sending(control, internal_stop)
                 || st.required_failure.is_some()
@@ -1318,12 +1492,23 @@ pub(super) async fn pop_or_wait_dynamic_work(
             if st.input_closed && feeder_done.load(Ordering::Acquire) && st.in_flight_total == 0 {
                 return None;
             }
-        }
+            st.idle_waiters += 1;
+            has_open_conn && !st.input_closed && !feeder_done.load(Ordering::Acquire)
+        };
+        let _waiter_guard = IdleWaiterGuard(shared);
+        let wait_started = track_starved.then(Instant::now);
 
-        tokio::select! {
+        let stopped = tokio::select! {
             biased;
-            _ = wait_dynamic_stop_sending(control, internal_stop) => return None,
-            _ = notified => {}
+            _ = wait_dynamic_stop_sending(control, internal_stop) => true,
+            _ = notified => false,
+        };
+        if let Some(started) = wait_started {
+            let waited_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            provider.add_worker_starved_wait_us(waited_us);
+        }
+        if stopped {
+            return None;
         }
     }
 }

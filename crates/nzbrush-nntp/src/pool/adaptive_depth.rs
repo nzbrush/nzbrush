@@ -21,15 +21,101 @@ const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
 /// Number of consecutive healthy articles that also clears post-error cooldown on ultra-fast links.
 const DEFAULT_COOLDOWN_HEALTHY_ARTICLES: usize = 32;
 
+/// Lock-free aggregate NNTP pipeline and contention telemetry snapshot across [`super::ProviderPool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolPipelineTelemetry {
+    pub max_observed_effective_depth: usize,
+    pub worker_starved_wait_us: u64,
+    pub backpressure_active_us: u64,
+    pub max_first_byte_rtt_ewma_us: u64,
+    pub max_sojourn_ewma_us: u64,
+}
+
+/// Lock-free monotonic wall-time accumulator tracking active downstream backpressure intervals.
+pub(super) struct BackpressureTelemetry {
+    epoch: Instant,
+    accumulated_us: AtomicU64,
+    /// `0` when inactive; `> 0` stores `(now - epoch).as_micros() + 1`.
+    active_since_tick: AtomicU64,
+}
+
+impl Default for BackpressureTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackpressureTelemetry {
+    pub(super) fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            accumulated_us: AtomicU64::new(0),
+            active_since_tick: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn now_tick(&self) -> u64 {
+        (self.epoch.elapsed().as_micros().min((u64::MAX - 1) as u128) as u64) + 1
+    }
+
+    pub(super) fn on_set(&self, pressured: bool) {
+        if pressured {
+            if self.active_since_tick.load(Ordering::Acquire) == 0 {
+                let tick = self.now_tick();
+                let _ = self.active_since_tick.compare_exchange(
+                    0,
+                    tick,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        } else if self.active_since_tick.load(Ordering::Acquire) != 0 {
+            let end_tick = self.now_tick();
+            let start_tick = self.active_since_tick.swap(0, Ordering::AcqRel);
+            if start_tick > 0 {
+                self.accumulated_us
+                    .fetch_add(end_tick.saturating_sub(start_tick), Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn active_us(&self) -> u64 {
+        let acc = self.accumulated_us.load(Ordering::Relaxed);
+        let start_tick = self.active_since_tick.load(Ordering::Acquire);
+        if start_tick > 0 {
+            acc.saturating_add(self.now_tick().saturating_sub(start_tick))
+        } else {
+            acc
+        }
+    }
+
+    pub(super) fn reset(&self, currently_pressured: bool) {
+        self.accumulated_us.store(0, Ordering::Relaxed);
+        if currently_pressured {
+            self.active_since_tick
+                .store(self.now_tick(), Ordering::Release);
+        } else {
+            self.active_since_tick.store(0, Ordering::Release);
+        }
+    }
+}
+
 struct RollingWindow {
     window_started_at: Instant,
     window_articles: usize,
     window_wire_bytes: u64,
-    window_turnaround_us: u64,
+    window_sojourn_us: u64,
+    window_first_byte_rtt_us: u64,
+    window_first_byte_samples: usize,
+    bps_window_started_at: Instant,
+    bps_window_articles: usize,
+    bps_window_wire_bytes: u64,
     prev_window_bps: u64,
     prev_per_article_wall_us: u64,
     cooldown_until: Option<Instant>,
     cooldown_healthy_articles: usize,
+    cooldown_errors: usize,
     cooldown_duration: Duration,
     cooldown_article_threshold: usize,
 }
@@ -40,35 +126,55 @@ impl RollingWindow {
             window_started_at: now,
             window_articles: 0,
             window_wire_bytes: 0,
-            window_turnaround_us: 0,
+            window_sojourn_us: 0,
+            window_first_byte_rtt_us: 0,
+            window_first_byte_samples: 0,
+            bps_window_started_at: now,
+            bps_window_articles: 0,
+            bps_window_wire_bytes: 0,
             prev_window_bps: 0,
             prev_per_article_wall_us: 0,
             cooldown_until: None,
             cooldown_healthy_articles: 0,
+            cooldown_errors: 0,
             cooldown_duration: DEFAULT_ERROR_COOLDOWN,
             cooldown_article_threshold: DEFAULT_COOLDOWN_HEALTHY_ARTICLES,
         }
     }
 
-    fn reset_window(&mut self, now: Instant) {
+    fn reset_scaling_window(&mut self, now: Instant) {
         self.window_started_at = now;
         self.window_articles = 0;
         self.window_wire_bytes = 0;
-        self.window_turnaround_us = 0;
+        self.window_sojourn_us = 0;
+        self.window_first_byte_rtt_us = 0;
+        self.window_first_byte_samples = 0;
+    }
+
+    fn reset_bps_window(&mut self, now: Instant) {
+        self.bps_window_started_at = now;
+        self.bps_window_articles = 0;
+        self.bps_window_wire_bytes = 0;
     }
 }
 
 /// Per-provider adaptive NNTP command pipeline depth controller.
 ///
-/// Hot-path reads ([`Self::target_depth`], [`Self::effective_depth`], [`Self::rtt_ewma_us`],
-/// [`Self::bytes_per_sec_ewma`]) are 100% lock-free atomic loads.
+/// Hot-path reads ([`Self::target_depth`], [`Self::effective_depth`], [`Self::first_byte_rtt_ewma_us`],
+/// [`Self::sojourn_ewma_us`], [`Self::per_conn_bps_ewma`], [`Self::bytes_per_sec_ewma`]) are 100%
+/// lock-free atomic loads.
 pub struct AdaptivePipelineController {
     base_depth: AtomicUsize,
     adaptive_enabled: AtomicBool,
     max_depth: AtomicUsize,
     current_depth: AtomicUsize,
-    rtt_ewma_us: AtomicU64,
+    first_byte_rtt_ewma_us: AtomicU64,
+    sojourn_ewma_us: AtomicU64,
+    per_conn_bps_ewma: AtomicU64,
     bytes_per_sec_ewma: AtomicU64,
+    max_observed_effective_depth: AtomicUsize,
+    max_first_byte_rtt_ewma_us: AtomicU64,
+    max_sojourn_ewma_us: AtomicU64,
     consecutive_healthy_batches: AtomicU64,
     error_events: AtomicU64,
     window: Mutex<RollingWindow>,
@@ -86,8 +192,13 @@ impl AdaptivePipelineController {
             adaptive_enabled: AtomicBool::new(adaptive_pipeline),
             max_depth: AtomicUsize::new(max),
             current_depth: AtomicUsize::new(base),
-            rtt_ewma_us: AtomicU64::new(0),
+            first_byte_rtt_ewma_us: AtomicU64::new(0),
+            sojourn_ewma_us: AtomicU64::new(0),
+            per_conn_bps_ewma: AtomicU64::new(0),
             bytes_per_sec_ewma: AtomicU64::new(0),
+            max_observed_effective_depth: AtomicUsize::new(0),
+            max_first_byte_rtt_ewma_us: AtomicU64::new(0),
+            max_sojourn_ewma_us: AtomicU64::new(0),
             consecutive_healthy_batches: AtomicU64::new(0),
             error_events: AtomicU64::new(0),
             window: Mutex::new(RollingWindow::new(Instant::now())),
@@ -115,11 +226,14 @@ impl AdaptivePipelineController {
             self.current_depth
                 .store(cur.clamp(1, new_max), Ordering::Relaxed);
         }
+        let now = Instant::now();
         win.cooldown_until = None;
         win.cooldown_healthy_articles = 0;
+        win.cooldown_errors = 0;
         win.prev_window_bps = 0;
         win.prev_per_article_wall_us = 0;
-        win.reset_window(Instant::now());
+        win.reset_scaling_window(now);
+        win.reset_bps_window(now);
     }
 
     /// Override post-error cooldown parameters (primarily for fast deterministic tests).
@@ -164,25 +278,72 @@ impl AdaptivePipelineController {
     #[inline]
     pub fn effective_depth(&self, downstream_backpressured: bool) -> usize {
         let base = self.base_depth();
-        if !self.is_adaptive() {
-            return base;
-        }
-        let target = self.target_depth();
-        if downstream_backpressured {
-            target.min(base.clamp(1, 2))
+        let eff = if !self.is_adaptive() {
+            base
         } else {
-            target
-        }
+            let target = self.target_depth();
+            if downstream_backpressured {
+                target.min(base.clamp(1, 2))
+            } else {
+                target
+            }
+        };
+        record_max_usize(&self.max_observed_effective_depth, eff);
+        eff
     }
 
+    /// EWMA of first-byte status response latency in microseconds (excluding preceding pipelined
+    /// body transfers and excluding the current article's body transfer).
+    #[inline]
+    pub fn first_byte_rtt_ewma_us(&self) -> u64 {
+        self.first_byte_rtt_ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// EWMA of full command sojourn/turnaround time in microseconds (used for 2s/4s pause-drain
+    /// safety bounds on slow or throttled links).
+    #[inline]
+    pub fn sojourn_ewma_us(&self) -> u64 {
+        self.sojourn_ewma_us.load(Ordering::Relaxed)
+    }
+
+    /// Backwards-compatible alias for [`Self::sojourn_ewma_us`].
     #[inline]
     pub fn rtt_ewma_us(&self) -> u64 {
-        self.rtt_ewma_us.load(Ordering::Relaxed)
+        self.sojourn_ewma_us()
     }
 
+    /// EWMA of single-connection command throughput in bytes/sec.
+    #[inline]
+    pub fn per_conn_bps_ewma(&self) -> u64 {
+        self.per_conn_bps_ewma.load(Ordering::Relaxed)
+    }
+
+    /// EWMA of provider-wide aggregate window throughput in bytes/sec.
     #[inline]
     pub fn bytes_per_sec_ewma(&self) -> u64 {
         self.bytes_per_sec_ewma.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn max_observed_effective_depth(&self) -> usize {
+        self.max_observed_effective_depth.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn max_first_byte_rtt_ewma_us(&self) -> u64 {
+        self.max_first_byte_rtt_ewma_us.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn max_sojourn_ewma_us(&self) -> u64 {
+        self.max_sojourn_ewma_us.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_telemetry(&self) {
+        self.max_observed_effective_depth
+            .store(0, Ordering::Relaxed);
+        self.max_first_byte_rtt_ewma_us.store(0, Ordering::Relaxed);
+        self.max_sojourn_ewma_us.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -195,8 +356,7 @@ impl AdaptivePipelineController {
         self.error_events.load(Ordering::Relaxed)
     }
 
-    /// Record a completed command/batch turnaround and evaluate upward scaling when healthy
-    /// and backed by queued work.
+    /// Record a completed command/batch turnaround with default single-worker parameters.
     pub fn record_batch_success(
         &self,
         batch_len: usize,
@@ -204,14 +364,33 @@ impl AdaptivePipelineController {
         elapsed: Duration,
         queue_has_backlog: bool,
     ) {
-        let articles = batch_len.max(1);
-        let elapsed_us = (elapsed.as_micros().min(u64::MAX as u128) as u64).max(1);
-        let sample_rtt_us = elapsed_us;
-        let sample_bps = wire_bytes.saturating_mul(1_000_000) / elapsed_us;
+        self.record_command_metrics(batch_len, wire_bytes, elapsed, None, 1, queue_has_backlog);
+    }
 
-        update_ewma(&self.rtt_ewma_us, sample_rtt_us);
+    /// Record separated first-byte response latency, full command sojourn time, per-connection
+    /// throughput, and multi-worker aggregate window scaling signals.
+    pub fn record_command_metrics(
+        &self,
+        batch_len: usize,
+        wire_bytes: u64,
+        sojourn: Duration,
+        first_byte_rtt: Option<Duration>,
+        active_workers: usize,
+        queue_has_backlog: bool,
+    ) {
+        let articles = batch_len.max(1);
+        let sojourn_us = (sojourn.as_micros().min(u64::MAX as u128) as u64).max(1);
+        let fb_rtt_us = first_byte_rtt.map(|d| (d.as_micros().min(u64::MAX as u128) as u64).max(1));
+        let sample_bps = wire_bytes.saturating_mul(1_000_000) / sojourn_us;
+
+        let new_sojourn = update_ewma(&self.sojourn_ewma_us, sojourn_us);
+        record_max_u64(&self.max_sojourn_ewma_us, new_sojourn);
+        if let Some(fb_us) = fb_rtt_us {
+            let new_fb = update_ewma(&self.first_byte_rtt_ewma_us, fb_us);
+            record_max_u64(&self.max_first_byte_rtt_ewma_us, new_fb);
+        }
         if wire_bytes > 0 {
-            update_ewma(&self.bytes_per_sec_ewma, sample_bps);
+            update_ewma(&self.per_conn_bps_ewma, sample_bps);
         }
         self.consecutive_healthy_batches
             .fetch_add(1, Ordering::Relaxed);
@@ -221,7 +400,28 @@ impl AdaptivePipelineController {
         }
 
         let now = Instant::now();
+        let max = self.max_depth();
+        let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
+        let eval_threshold = (cur * active_workers.clamp(1, 16)).clamp(4, 128);
         let mut win = self.window.lock();
+
+        if win.bps_window_articles == 0 {
+            win.bps_window_started_at = now;
+        }
+        win.bps_window_articles = win.bps_window_articles.saturating_add(articles);
+        win.bps_window_wire_bytes = win.bps_window_wire_bytes.saturating_add(wire_bytes);
+        if win.bps_window_articles >= eval_threshold {
+            if win.bps_window_wire_bytes > 0 {
+                let bps_wall_us = (now
+                    .saturating_duration_since(win.bps_window_started_at)
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64)
+                    .max(1);
+                let agg_bps = win.bps_window_wire_bytes.saturating_mul(1_000_000) / bps_wall_us;
+                update_ewma(&self.bytes_per_sec_ewma, agg_bps);
+            }
+            win.reset_bps_window(now);
+        }
 
         if let Some(until) = win.cooldown_until {
             win.cooldown_healthy_articles = win.cooldown_healthy_articles.saturating_add(articles);
@@ -230,7 +430,8 @@ impl AdaptivePipelineController {
             }
             win.cooldown_until = None;
             win.cooldown_healthy_articles = 0;
-            win.reset_window(now);
+            win.cooldown_errors = 0;
+            win.reset_scaling_window(now);
         }
 
         if !queue_has_backlog {
@@ -242,17 +443,18 @@ impl AdaptivePipelineController {
         }
         win.window_articles = win.window_articles.saturating_add(articles);
         win.window_wire_bytes = win.window_wire_bytes.saturating_add(wire_bytes);
-        win.window_turnaround_us = win.window_turnaround_us.saturating_add(elapsed_us);
+        win.window_sojourn_us = win.window_sojourn_us.saturating_add(sojourn_us);
+        if let Some(fb_us) = fb_rtt_us {
+            win.window_first_byte_rtt_us = win.window_first_byte_rtt_us.saturating_add(fb_us);
+            win.window_first_byte_samples = win.window_first_byte_samples.saturating_add(articles);
+        }
 
-        let max = self.max_depth();
-        let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
-        let eval_threshold = cur.max(4);
         if win.window_articles < eval_threshold {
             return;
         }
 
         let window_articles_u64 = win.window_articles as u64;
-        let window_avg_rtt_us = win.window_turnaround_us / window_articles_u64.max(1);
+        let window_avg_sojourn_us = win.window_sojourn_us / window_articles_u64.max(1);
         let wall_us = (now
             .saturating_duration_since(win.window_started_at)
             .as_micros()
@@ -260,17 +462,23 @@ impl AdaptivePipelineController {
             .max(1);
         let window_bps = win.window_wire_bytes.saturating_mul(1_000_000) / wall_us;
         let per_article_wall_us = wall_us / window_articles_u64.max(1);
-        if win.window_wire_bytes > 0 {
-            update_ewma(&self.bytes_per_sec_ewma, window_bps);
-        }
 
-        let rtt_ewma = self.rtt_ewma_us();
+        let sojourn_ewma = self.sojourn_ewma_us();
+        let (eff_rtt_ewma, window_avg_rtt_us) = if win.window_first_byte_samples > 0 {
+            (
+                self.first_byte_rtt_ewma_us(),
+                win.window_first_byte_rtt_us / (win.window_first_byte_samples as u64).max(1),
+            )
+        } else {
+            (sojourn_ewma, window_avg_sojourn_us)
+        };
+
         let base = self.base_depth();
-        let sojourn_high =
-            rtt_ewma >= MAX_RAMP_TURNAROUND_US || window_avg_rtt_us >= MAX_RAMP_TURNAROUND_US;
-        let congested = window_avg_rtt_us >= CONGESTED_TURNAROUND_US;
+        let sojourn_high = sojourn_ewma >= MAX_RAMP_TURNAROUND_US
+            || window_avg_sojourn_us >= MAX_RAMP_TURNAROUND_US;
+        let congested = window_avg_sojourn_us >= CONGESTED_TURNAROUND_US;
         let rtt_non_trivial =
-            rtt_ewma >= NON_TRIVIAL_RTT_US || window_avg_rtt_us >= NON_TRIVIAL_RTT_US;
+            eff_rtt_ewma >= NON_TRIVIAL_RTT_US || window_avg_rtt_us >= NON_TRIVIAL_RTT_US;
         let sub_ms_fast = per_article_wall_us < 1_000;
         let throughput_sustained = win.prev_window_bps == 0
             || window_bps.saturating_mul(100) >= win.prev_window_bps.saturating_mul(90);
@@ -286,7 +494,7 @@ impl AdaptivePipelineController {
             && cur < max
             && (rtt_non_trivial || sub_ms_fast || (throughput_sustained && service_time_bounded))
         {
-            let step = if rtt_ewma >= HIGH_RTT_FAST_STEP_US
+            let step = if eff_rtt_ewma >= HIGH_RTT_FAST_STEP_US
                 || window_avg_rtt_us >= HIGH_RTT_FAST_STEP_US
             {
                 2
@@ -299,28 +507,47 @@ impl AdaptivePipelineController {
 
         win.prev_window_bps = window_bps;
         win.prev_per_article_wall_us = per_article_wall_us;
-        win.reset_window(now);
+        win.reset_scaling_window(now);
     }
 
-    /// Immediately halve `current_depth` (floor `1`) and enter cooldown on socket timeout,
-    /// unexpected EOF, or transient/protocol server error.
+    /// Back off `current_depth` (floor `1`) and enter cooldown on socket timeout,
+    /// unexpected EOF, or transient/protocol server error (single-worker default).
     pub fn record_error_or_timeout(&self) {
+        self.record_error_with_workers(1);
+    }
+
+    /// Back off `current_depth` accounting for active connection concurrency:
+    /// when `active_workers >= 4`, a single isolated transient error steps down by `1` rather
+    /// than halving depth across the entire pool, while `active_workers <= 2` or consecutive /
+    /// within-cooldown errors halve immediately.
+    pub fn record_error_with_workers(&self, active_workers: usize) {
         self.error_events.fetch_add(1, Ordering::Relaxed);
-        self.consecutive_healthy_batches.store(0, Ordering::Relaxed);
+        let prior_healthy = self.consecutive_healthy_batches.swap(0, Ordering::Relaxed);
         if !self.is_adaptive() {
             return;
         }
         let now = Instant::now();
         let mut win = self.window.lock();
+        let in_active_cooldown = win.cooldown_until.is_some_and(|until| now < until);
+        if in_active_cooldown {
+            win.cooldown_errors = win.cooldown_errors.saturating_add(1);
+        } else {
+            win.cooldown_errors = 1;
+        }
+        let repeated_error = prior_healthy == 0 || win.cooldown_errors >= 2;
         let max = self.max_depth();
         let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
-        let backed_off = (cur / 2).max(1);
+        let backed_off = if active_workers >= 4 && !repeated_error {
+            cur.saturating_sub(1).max(1)
+        } else {
+            (cur / 2).max(1)
+        };
         self.current_depth.store(backed_off, Ordering::Relaxed);
         win.cooldown_until = Some(now + win.cooldown_duration);
         win.cooldown_healthy_articles = 0;
         win.prev_window_bps = 0;
         win.prev_per_article_wall_us = 0;
-        win.reset_window(now);
+        win.reset_scaling_window(now);
     }
 }
 
@@ -339,13 +566,30 @@ fn resolve_bounds(raw_base: usize, configured_max: usize) -> (usize, usize) {
 }
 
 #[inline]
-fn update_ewma(slot: &AtomicU64, sample: u64) {
+fn update_ewma(slot: &AtomicU64, sample: u64) -> u64 {
+    let mut computed = sample;
     let _ = slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
         let next = if old == 0 {
             sample
         } else {
             (old.saturating_mul(3).saturating_add(sample)) / 4
         };
+        computed = next;
         Some(next)
     });
+    computed
+}
+
+#[inline]
+fn record_max_usize(slot: &AtomicUsize, val: usize) {
+    if val > slot.load(Ordering::Relaxed) {
+        slot.fetch_max(val, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_max_u64(slot: &AtomicU64, val: u64) {
+    if val > slot.load(Ordering::Relaxed) {
+        slot.fetch_max(val, Ordering::Relaxed);
+    }
 }

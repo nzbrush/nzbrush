@@ -83,6 +83,7 @@ impl ProviderPool {
         let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         let mut conn: Option<NntpConnection> = None;
         let mut active_group: Option<String> = None;
+        let mut prev_reply_done_at: Option<Instant> = None;
         let mut local_in_flight: VecDeque<DynamicQueuedItem> =
             VecDeque::with_capacity(initial_depth);
         let mut sent_times: VecDeque<Instant> = VecDeque::with_capacity(initial_depth);
@@ -123,6 +124,7 @@ impl ProviderPool {
                 if let Some(c) = conn.take() {
                     self.checkin_conn(&provider, c);
                     active_group = None;
+                    prev_reply_done_at = None;
                 }
                 permit = None;
                 if !shared.lock().alive_providers[p_idx] {
@@ -148,6 +150,7 @@ impl ProviderPool {
                         break;
                     }
                     let popped = if local_in_flight.is_empty() && to_send.is_empty() {
+                        let has_open_conn = conn.is_some();
                         if !high_priority && permit.is_some() {
                             tokio::select! {
                                 biased;
@@ -158,6 +161,8 @@ impl ProviderPool {
                                     None
                                 }
                                 res = pop_or_wait_dynamic_work(
+                                    &provider,
+                                    has_open_conn,
                                     &shared,
                                     p_idx,
                                     &work_notify,
@@ -168,6 +173,8 @@ impl ProviderPool {
                             }
                         } else {
                             pop_or_wait_dynamic_work(
+                                &provider,
+                                has_open_conn,
                                 &shared,
                                 p_idx,
                                 &work_notify,
@@ -308,9 +315,11 @@ impl ProviderPool {
                                 was_ramp_probe = false;
                             }
                             active_group = c.current_group().map(str::to_owned);
+                            prev_reply_done_at = None;
                             conn = Some(c);
                         }
                         Some(Err(e)) => {
+                            prev_reply_done_at = None;
                             sent_times.clear();
                             if !e.is_no_such_group() {
                                 provider.record_pipeline_backoff();
@@ -393,9 +402,10 @@ impl ProviderPool {
                             if let Some(e) = group_err {
                                 conn = None;
                                 active_group = None;
+                                prev_reply_done_at = None;
                                 sent_times.clear();
-                                provider.record_conn_closed();
                                 provider.record_pipeline_backoff();
+                                provider.record_conn_closed();
                                 if is_dynamic_stop_sending(&control, &internal_stop) {
                                     break;
                                 }
@@ -435,7 +445,12 @@ impl ProviderPool {
                     && provider.has_high_priority_waiters()
                 {
                     if !self
-                        .requeue_unsent_and_emit(&env, &mut to_send, &mut terminal_errors, &result_tx)
+                        .requeue_unsent_and_emit(
+                            &env,
+                            &mut to_send,
+                            &mut terminal_errors,
+                            &result_tx,
+                        )
                         .await
                     {
                         break;
@@ -462,6 +477,9 @@ impl ProviderPool {
                         }
                         Some(Ok(())) => {
                             let flushed_at = Instant::now();
+                            if local_in_flight.is_empty() {
+                                prev_reply_done_at = None;
+                            }
                             for _ in 0..to_send.len() {
                                 sent_times.push_back(flushed_at);
                             }
@@ -470,9 +488,10 @@ impl ProviderPool {
                         Some(Err(e)) => {
                             conn = None;
                             active_group = None;
+                            prev_reply_done_at = None;
                             sent_times.clear();
-                            provider.record_conn_closed();
                             provider.record_pipeline_backoff();
+                            provider.record_conn_closed();
                             if is_dynamic_stop_sending(&control, &internal_stop) {
                                 break;
                             }
@@ -536,11 +555,28 @@ impl ProviderPool {
                 break;
             };
 
+            let status_received_at = conn.as_ref().and_then(|c| c.last_status_received_at());
+            let reply_done_at = Instant::now();
             let mut current = local_in_flight.pop_front().unwrap();
-            let cmd_elapsed = sent_times
-                .pop_front()
-                .map(|t| t.elapsed())
+            let sent_at = sent_times.pop_front();
+            let cmd_elapsed = sent_at
+                .map(|t| reply_done_at.saturating_duration_since(t))
                 .unwrap_or_default();
+            let first_byte_rtt = match (sent_at, status_received_at) {
+                (Some(sent), Some(status_at)) => {
+                    let baseline = match prev_reply_done_at {
+                        Some(prev_done) if prev_done > sent => prev_done,
+                        _ => sent,
+                    };
+                    Some(status_at.saturating_duration_since(baseline))
+                }
+                _ => None,
+            };
+            if healthy {
+                prev_reply_done_at = Some(reply_done_at);
+            } else {
+                prev_reply_done_at = None;
+            }
             provider.on_article_tried();
 
             match outcome {
@@ -587,7 +623,7 @@ impl ProviderPool {
                     self.record_downloaded_bytes(blen, &control, &internal_stop)
                         .await;
 
-                    let queue_has_backlog = {
+                    {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
                         if st.excess_parked_by_provider[p_idx] > 0
@@ -601,78 +637,82 @@ impl ProviderPool {
                                 work_notify.notify_waiters();
                             }
                         }
+                        let queue_has_backlog = !self.is_downstream_backpressured()
+                            && st.queue.iter().any(|q| !q.done_providers[p_idx]);
+                        provider.record_pipeline_command_metrics(
+                            1,
+                            wire_bytes.max(blen),
+                            cmd_elapsed,
+                            first_byte_rtt,
+                            queue_has_backlog,
+                        );
+                        let post_target_depth = self.pipeline_depth_for(&provider).max(1);
+                        let can_topup = healthy
+                            && conn.is_some()
+                            && !is_dynamic_stop_sending(&control, &internal_stop)
+                            && (high_priority || !provider.has_high_priority_waiters())
+                            && (!send_group || active_group.is_some());
+                        if can_topup {
+                            let req_group = if send_group {
+                                active_group.as_deref()
+                            } else {
+                                None
+                            };
+                            while local_in_flight.len() + to_send.len() < post_target_depth {
+                                let Some(next_q) = st.pop_for_provider(p_idx, req_group) else {
+                                    break;
+                                };
+                                to_send.push(record_pop(
+                                    next_q,
+                                    "Retrying article in dynamic stream pipeline top-up",
+                                ));
+                            }
+                        }
                         if st.input_closed && st.in_flight_total == 0 {
                             work_notify.notify_waiters();
                         }
-                        !self.is_downstream_backpressured()
-                            && st.queue.iter().any(|q| !q.done_providers[p_idx])
-                    };
-
-                    provider.record_pipeline_batch_success(
-                        1,
-                        wire_bytes.max(blen),
-                        cmd_elapsed,
-                        queue_has_backlog,
-                    );
-                    let post_target_depth = self.pipeline_depth_for(&provider).max(1);
+                    }
 
                     let mut topup_conn_err: Option<NntpError> = None;
-                    if decode_yenc_inline
-                        && healthy
-                        && !is_dynamic_stop_sending(&control, &internal_stop)
-                        && (high_priority || !provider.has_high_priority_waiters())
-                        && local_in_flight.len() < post_target_depth
-                    {
-                        let req_group = if send_group {
-                            active_group.as_deref()
-                        } else {
-                            None
-                        };
-                        if !send_group || req_group.is_some() {
-                            if let Some(next_q) = try_pop_dynamic_work(&shared, p_idx, req_group) {
-                                if is_dynamic_stop_sending(&control, &internal_stop) {
-                                    let mut st = shared.lock();
-                                    st.in_flight_total = st.in_flight_total.saturating_sub(1);
-                                    st.cancelled_out.push(next_q.item);
-                                    work_notify.notify_waiters();
-                                } else {
-                                    let next_q = record_pop(
-                                        next_q,
-                                        "Retrying article in dynamic stream pipeline top-up",
-                                    );
-                                    if let Some(ref mut c) = conn {
-                                        c.clear_queued_commands();
-                                        c.queue_body_command(&next_q.item.message_id);
-                                        let flush_res = tokio::select! {
-                                            biased;
-                                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                                            res = c.flush_commands() => Some(res),
-                                        };
-                                        match flush_res {
-                                            Some(Ok(())) => {
-                                                sent_times.push_back(Instant::now());
-                                                local_in_flight.push_back(next_q);
-                                            }
-                                            None => {
-                                                to_send.push(next_q);
-                                                conn = None;
-                                                active_group = None;
-                                                sent_times.clear();
-                                                provider.record_conn_closed();
-                                            }
-                                            Some(Err(e)) => {
-                                                to_send.push(next_q);
-                                                conn = None;
-                                                active_group = None;
-                                                sent_times.clear();
-                                                provider.record_conn_closed();
-                                                provider.record_pipeline_backoff();
-                                                topup_conn_err = Some(e);
-                                            }
-                                        }
-                                    } else {
-                                        to_send.push(next_q);
+                    if !to_send.is_empty() {
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            env.cancel_unsent(&mut to_send);
+                        } else if let Some(ref mut c) = conn {
+                            c.clear_queued_commands();
+                            for q in &to_send {
+                                c.queue_body_command(&q.item.message_id);
+                            }
+                            let flush_res = tokio::select! {
+                                biased;
+                                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                                res = c.flush_commands() => Some(res),
+                            };
+                            match flush_res {
+                                Some(Ok(())) => {
+                                    let flushed_at = Instant::now();
+                                    if local_in_flight.is_empty() {
+                                        prev_reply_done_at = None;
                                     }
+                                    for _ in 0..to_send.len() {
+                                        sent_times.push_back(flushed_at);
+                                    }
+                                    local_in_flight.extend(to_send.drain(..));
+                                }
+                                None => {
+                                    conn = None;
+                                    active_group = None;
+                                    prev_reply_done_at = None;
+                                    sent_times.clear();
+                                    provider.record_conn_closed();
+                                }
+                                Some(Err(e)) => {
+                                    conn = None;
+                                    active_group = None;
+                                    prev_reply_done_at = None;
+                                    sent_times.clear();
+                                    provider.record_pipeline_backoff();
+                                    provider.record_conn_closed();
+                                    topup_conn_err = Some(e);
                                 }
                             }
                         }
@@ -786,9 +826,10 @@ impl ProviderPool {
                 Err(e) => {
                     conn = None;
                     active_group = None;
+                    prev_reply_done_at = None;
                     sent_times.clear();
-                    provider.record_conn_closed();
                     provider.record_pipeline_backoff();
+                    provider.record_conn_closed();
                     if !e.is_temporary_provider_backoff() {
                         provider.on_article_failed();
                     }
@@ -845,7 +886,10 @@ impl ProviderPool {
     ) {
         self.total_bytes_downloaded
             .fetch_add(blen, Ordering::Relaxed);
-        self.speed_meter.lock().record(blen);
+        self.speed_meter.record(blen);
+        if self.limiter.limit_bps() == 0 {
+            return;
+        }
         if !is_dynamic_stop_sending(control, internal_stop) {
             tokio::select! {
                 biased;
