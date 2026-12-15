@@ -1641,6 +1641,19 @@ details.disclosure > summary .muted {
 
 /* ----------------------------------------------------- details & logs -- */
 
+/* Opening history details can introduce a vertical scrollbar. */
+html:has(#panel-history:not([hidden])) {
+  scrollbar-gutter: stable;
+}
+
+/* Let the job rows size the columns. The spanning detail cell uses their
+   combined width, even when a file path or a script log is very long. */
+#history-body .detail-box {
+  contain: inline-size;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .detail-box {
   margin-top: 0.35rem;
   padding: 0.85rem;
