@@ -2,7 +2,7 @@ use super::dynamic_error::{ConnRecovery, DynamicWorkerCtx};
 use super::dynamic_stream::{
     is_dynamic_abort_reads, is_dynamic_stop_sending, pop_or_wait_dynamic_work,
     try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending, DynamicGroupState,
-    DynamicPermitAcquire, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
+    DynamicPermitAcquire, DynamicQueuedItem, FairShareWake, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
     safe_nntp_err, ArticleProviderContext, AsyncDecodeBudget, FetchWorkResult, ProviderPool,
@@ -100,6 +100,7 @@ impl ProviderPool {
             decode_yenc_inline,
             high_priority,
             None,
+            None,
         )
         .await;
     }
@@ -122,6 +123,7 @@ impl ProviderPool {
         decode_yenc_inline: bool,
         high_priority: bool,
         decode_budget: Option<AsyncDecodeBudget>,
+        max_inflight_hint: Option<usize>,
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
@@ -164,7 +166,7 @@ impl ProviderPool {
             (&control, &internal_stop),
         );
         let send_group = env.send_group();
-        let initial_depth = self.pipeline_depth_for(&provider).max(1);
+        let initial_depth = provider.target_pipeline_depth().max(1);
 
         let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         let mut conn: Option<TrackedWorkerConn<'_>> = None;
@@ -197,7 +199,6 @@ impl ProviderPool {
             if is_dynamic_abort_reads(&control, &internal_stop) {
                 break;
             }
-            let target_depth = self.pipeline_depth_for(&provider).max(1);
 
             // If a high-priority stream needs permits on this provider and we have no commands
             // in flight, immediately return our warm connection + permit and wait until
@@ -227,17 +228,12 @@ impl ProviderPool {
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
             let mut hp_preempted = false;
             if !is_dynamic_stop_sending(&control, &internal_stop) {
-                while local_in_flight.len() + to_send.len() < target_depth {
-                    if is_dynamic_stop_sending(&control, &internal_stop) {
-                        break;
-                    }
+                if local_in_flight.is_empty() && to_send.is_empty() {
                     if !high_priority && provider.has_high_priority_waiters() {
                         hp_preempted = true;
-                        break;
-                    }
-                    let popped = if local_in_flight.is_empty() && to_send.is_empty() {
+                    } else {
                         let has_open_conn = conn.is_some();
-                        if !high_priority && permit.is_some() {
+                        let first_popped = if !high_priority && permit.is_some() {
                             tokio::select! {
                                 biased;
                                 _ = provider.wait_high_priority_start() => {
@@ -269,8 +265,30 @@ impl ProviderPool {
                                 &feeder_done,
                             )
                             .await
+                        };
+                        if let Some(q) = first_popped {
+                            to_send.push(record_pop(q, "Retrying article in dynamic stream"));
                         }
-                    } else {
+                    }
+                }
+
+                if (!local_in_flight.is_empty() || !to_send.is_empty())
+                    && !hp_preempted
+                    && !is_dynamic_stop_sending(&control, &internal_stop)
+                {
+                    let fair_cap = max_inflight_hint.filter(|&h| h > 0).map(|h| {
+                        let live = shared.lock().live_workers_by_provider[p_idx];
+                        h.div_ceil(live.max(1)).max(1)
+                    });
+                    let target_depth = self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+                    while local_in_flight.len() + to_send.len() < target_depth {
+                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                            break;
+                        }
+                        if !high_priority && provider.has_high_priority_waiters() {
+                            hp_preempted = true;
+                            break;
+                        }
                         let req_group = if send_group {
                             active_group
                                 .as_deref()
@@ -278,13 +296,12 @@ impl ProviderPool {
                         } else {
                             None
                         };
-                        try_pop_dynamic_work(&shared, p_idx, req_group)
-                    };
-                    match popped {
-                        Some(q) => {
-                            to_send.push(record_pop(q, "Retrying article in dynamic stream"));
+                        match try_pop_dynamic_work(&shared, p_idx, req_group, &work_notify) {
+                            Some(q) => {
+                                to_send.push(record_pop(q, "Retrying article in dynamic stream"));
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
                 }
             }
@@ -794,6 +811,7 @@ impl ProviderPool {
                     self.record_downloaded_bytes(blen, &control, &internal_stop)
                         .await;
 
+                    let mut post_wake = FairShareWake::None;
                     {
                         let mut st = shared.lock();
                         st.in_flight_total = st.in_flight_total.saturating_sub(1);
@@ -805,7 +823,7 @@ impl ProviderPool {
                             if st.ramp_success_counter[p_idx] >= st.ramp_success_threshold[p_idx] {
                                 st.ramp_success_counter[p_idx] = 0;
                                 st.ramp_permit_tokens[p_idx] = 1;
-                                work_notify.notify_waiters();
+                                post_wake = FairShareWake::All;
                             }
                         }
                         let queue_has_backlog = !self.is_downstream_backpressured()
@@ -819,20 +837,34 @@ impl ProviderPool {
                             first_byte_rtt,
                             queue_has_backlog,
                         );
-                        let post_target_depth = self.pipeline_depth_for(&provider).max(1);
                         let can_topup = healthy
                             && conn.is_some()
                             && !is_dynamic_stop_sending(&control, &internal_stop)
                             && (high_priority || !provider.has_high_priority_waiters())
                             && (!send_group || active_group.is_some());
-                        if can_topup {
+                        if can_topup
+                            && !(st.input_closed && st.in_flight_total == 0 && st.queue.is_empty())
+                        {
+                            let fair_cap = fair_share_depth_cap(
+                                max_inflight_hint,
+                                st.live_workers_by_provider[p_idx],
+                            );
+                            let post_target_depth =
+                                self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
                             let req_group = if send_group {
                                 active_group.as_deref()
                             } else {
                                 None
                             };
                             while local_in_flight.len() + to_send.len() < post_target_depth {
-                                let Some(next_q) = st.pop_for_provider(p_idx, req_group) else {
+                                let already_busy =
+                                    !local_in_flight.is_empty() || !to_send.is_empty();
+                                let (next_q, wake) =
+                                    st.pop_for_provider_fair(p_idx, req_group, already_busy);
+                                if wake != FairShareWake::None && post_wake != FairShareWake::All {
+                                    post_wake = wake;
+                                }
+                                let Some(next_q) = next_q else {
                                     break;
                                 };
                                 to_send.push(record_pop(
@@ -842,9 +874,10 @@ impl ProviderPool {
                             }
                         }
                         if st.input_closed && st.in_flight_total == 0 {
-                            work_notify.notify_waiters();
+                            post_wake = FairShareWake::All;
                         }
                     }
+                    post_wake.notify(&work_notify);
 
                     let mut topup_conn_err: Option<NntpError> = None;
                     if !to_send.is_empty() {
@@ -1075,6 +1108,12 @@ impl ProviderPool {
             }
         }
     }
+}
+
+#[inline]
+fn fair_share_depth_cap(max_inflight_hint: Option<usize>, live_workers: usize) -> Option<usize> {
+    let hint = max_inflight_hint.filter(|&h| h > 0)?;
+    Some(hint.div_ceil(live_workers.max(1)).max(1))
 }
 
 #[inline]

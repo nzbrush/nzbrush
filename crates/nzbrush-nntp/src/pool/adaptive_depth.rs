@@ -408,8 +408,20 @@ impl AdaptivePipelineController {
     /// Effective pipeline depth accounting for downstream storage/cache backpressure.
     #[inline]
     pub fn effective_depth(&self, downstream_backpressured: bool) -> usize {
+        self.effective_depth_capped(downstream_backpressured, None)
+    }
+
+    /// Effective pipeline depth accounting for downstream storage/cache backpressure and an
+    /// optional fair-share per-worker depth cap, recording the actual applied depth into
+    /// telemetry.
+    #[inline]
+    pub fn effective_depth_capped(
+        &self,
+        downstream_backpressured: bool,
+        fair_share_cap: Option<usize>,
+    ) -> usize {
         let base = self.base_depth();
-        let eff = if !self.is_adaptive() {
+        let uncapped = if !self.is_adaptive() {
             base
         } else {
             let target = self.target_depth();
@@ -418,6 +430,10 @@ impl AdaptivePipelineController {
             } else {
                 target
             }
+        };
+        let eff = match fair_share_cap {
+            Some(cap) => uncapped.min(cap.max(1)),
+            None => uncapped,
         };
         record_max_usize(&self.max_observed_effective_depth, eff);
         self.effective_depth_sum

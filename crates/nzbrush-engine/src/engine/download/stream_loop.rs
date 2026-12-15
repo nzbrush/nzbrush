@@ -374,6 +374,7 @@ impl NzbEngine {
             decode_yenc: effective_depth >= 2,
             high_priority: false,
             decode_budget: Some(decode_budget.clone()),
+            max_inflight_hint: Some(wire_max_inflight),
         };
         let pool_clone = self.pool.clone();
         let control_for_stream = control.clone();

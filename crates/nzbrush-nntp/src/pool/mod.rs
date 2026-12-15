@@ -304,6 +304,12 @@ pub struct FetchStreamOptions {
     /// Optional end-to-end byte budget gating response body allocation/decoding when downstream
     /// result channels, decode workers, assemblers, or disk queues hold full resident RAM.
     pub decode_budget: Option<AsyncDecodeBudget>,
+    /// Optional caller in-flight article window hint (e.g. `max_inflight_articles`).
+    ///
+    /// When `Some(hint)` with `hint > 0`, dynamic workers cap their effective per-connection
+    /// pipeline depth to `hint.div_ceil(live_workers_for_provider).max(1)` so waking workers
+    /// cannot hoard the global in-flight window and starve sibling connections.
+    pub max_inflight_hint: Option<usize>,
 }
 
 /// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.
@@ -1510,9 +1516,18 @@ impl ProviderPool {
     }
 
     pub fn pipeline_depth_for(&self, provider: &ProviderRuntime) -> usize {
-        provider.pipeline_depth(
+        self.pipeline_depth_for_capped(provider, None)
+    }
+
+    pub(super) fn pipeline_depth_for_capped(
+        &self,
+        provider: &ProviderRuntime,
+        fair_share_cap: Option<usize>,
+    ) -> usize {
+        provider.pipeline_depth_capped(
             self.default_pipeline_depth.load(Ordering::Relaxed),
             self.is_downstream_backpressured(),
+            fair_share_cap,
         )
     }
 

@@ -266,13 +266,18 @@ impl ProviderRuntime {
         &self.adaptive_pipeline
     }
 
-    pub(super) fn pipeline_depth(
+    pub(super) fn target_pipeline_depth(&self) -> usize {
+        self.adaptive_pipeline.target_depth()
+    }
+
+    pub(super) fn pipeline_depth_capped(
         &self,
         _default_depth: usize,
         downstream_backpressured: bool,
+        fair_share_cap: Option<usize>,
     ) -> usize {
         self.adaptive_pipeline
-            .effective_depth(downstream_backpressured)
+            .effective_depth_capped(downstream_backpressured, fair_share_cap)
     }
 
     pub(super) fn record_pipeline_command_metrics(

@@ -1127,3 +1127,349 @@ async fn throughput_metrics_stay_invariant_across_pipeline_depth_without_fencepo
         "post-idle-gap window must reflect ~3.2 MB/s active burst rather than 560 ms idle dilution, got {post_gap_bps}"
     );
 }
+
+#[tokio::test]
+async fn fair_share_dispatch_prevents_hoarding_and_starvation_across_workers() {
+    // Unit-check `effective_depth_capped` telemetry accuracy before exercising live workers.
+    let ctrl = AdaptivePipelineController::new(12, true, 12);
+    assert_eq!(ctrl.effective_depth_capped(false, Some(8)), 8);
+    assert_eq!(ctrl.max_observed_effective_depth(), 8);
+    assert_eq!(ctrl.effective_depth_sum_and_samples(), (8, 1));
+    assert_eq!(ctrl.effective_depth_capped(false, Some(16)), 12);
+    assert_eq!(ctrl.max_observed_effective_depth(), 12);
+    assert_eq!(ctrl.effective_depth_capped(true, Some(8)), 2);
+
+    // 8 workers × target_depth=8 = 64 > global inflight window of 16:
+    // without fair-share yield + depth capping, 2 waking workers hoard all 16 slots and starve 6.
+    let workers = 8usize;
+    let window = 16usize;
+    let total = 96usize;
+    let (ids, bodies) = make_numbered_bodies(
+        total,
+        |i| format!("<fair_{i}@test>"),
+        |i| format!("fair-share-payload-{i:04}\r\n"),
+    );
+
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(12))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut srv_cfg = make_server_cfg("fair_srv", port, 0, workers, 8);
+    srv_cfg.adaptive_pipeline = true;
+    srv_cfg.max_pipeline_depth = 8;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![srv_cfg],
+        ProxyConfig::default(),
+        8,
+        3,
+        0,
+        &[],
+    ));
+
+    let mut harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            max_inflight_hint: Some(window),
+            ..Default::default()
+        },
+        window + 8,
+    );
+
+    let mut pending = make_dyn_items(&ids, 64).into_iter();
+    let mut in_flight = 0usize;
+    let mut got: HashMap<usize, Vec<u8>> = HashMap::with_capacity(total);
+
+    // Feed up to `window` in-flight articles at a time, mirroring `stream_loop.rs`.
+    while in_flight < window {
+        if let Some(item) = pending.next() {
+            harness.send(item).await;
+            in_flight += 1;
+        } else {
+            break;
+        }
+    }
+
+    while got.len() < total {
+        let res = tokio::time::timeout(Duration::from_secs(5), harness.res_rx.recv())
+            .await
+            .expect("timed out waiting for fair-share article")
+            .expect("result channel closed before all fair-share articles arrived");
+        let body = res.outcome.expect("fair-share article must succeed");
+        assert!(
+            got.insert(res.id, body).is_none(),
+            "duplicate emission for article {}",
+            res.id
+        );
+        in_flight = in_flight.saturating_sub(1);
+        if let Some(next_item) = pending.next() {
+            harness.send(next_item).await;
+            in_flight += 1;
+        } else if in_flight == 0 {
+            harness.close_input();
+        }
+    }
+
+    let summary = harness
+        .close_and_finish(Duration::from_secs(5), "fair-share close")
+        .await;
+    assert!(summary.cancelled_items.is_empty());
+    assert_eq!(got.len(), total);
+    for (i, mid) in ids.iter().enumerate() {
+        assert_eq!(&got[&i], &bodies[mid], "payload mismatch for article {i}");
+    }
+
+    let peak_sessions = st.peak_active_sessions.load(Ordering::Relaxed);
+    let accepted_sessions = st.connections_accepted.load(Ordering::Relaxed);
+    assert_eq!(
+        peak_sessions, workers,
+        "all {workers} workers must be concurrently active under fair-share dispatch (accepted={accepted_sessions})"
+    );
+    assert!(
+        accepted_sessions >= workers,
+        "expected >= {workers} accepted connections, got {accepted_sessions}"
+    );
+
+    let snap = pool.pipeline_telemetry_snapshot();
+    assert_eq!(
+        snap.max_observed_effective_depth, 2,
+        "fair-share cap (16 / 8 = 2) must be reflected accurately in max_observed_effective_depth"
+    );
+    assert!(
+        snap.avg_effective_pipeline_depth() <= 2.01,
+        "avg_effective_pipeline_depth must stay at <= 2.0, got {:.3}",
+        snap.avg_effective_pipeline_depth()
+    );
+    assert!(
+        snap.worker_starved_ratio() < 0.25,
+        "worker_starved_ratio must remain low (< 0.25) when all 8 workers share the 16-item window, got {:.3} (starved_us={}, active_us={})",
+        snap.worker_starved_ratio(),
+        snap.worker_starved_wait_us,
+        snap.worker_active_conn_us
+    );
+}
+
+#[tokio::test]
+async fn fair_share_yield_ignores_ineligible_sibling_provider_idle_waiters() {
+    use crate::pool::dynamic_stream::FairShareWake;
+
+    // Part 1: Direct state-machine invariants for `pop_for_provider_fair`.
+    let mut state = make_test_group_state(&["prov_a", "prov_b"], &[true, true], &[2, 2]);
+    state.idle_waiters = 2;
+    state.idle_waiters_by_provider = vec![0, 2];
+
+    let mut only_a = make_test_queued_item(0, "<only-a-0@test>", 2);
+    only_a.done_providers[1] = true;
+    state.queue.push_back(only_a);
+
+    // Sibling prov_b's idle waiters MUST NOT make busy prov_a yield.
+    let (popped, wake) = state.pop_for_provider_fair(0, None, true);
+    assert_eq!(popped.expect("prov_a must pop item").item.id, 0);
+    assert_eq!(wake, FairShareWake::None);
+
+    // When prov_a itself has an idle waiter and an eligible item exists, busy prov_a yields
+    // and broadcasts (multi-provider group).
+    state.idle_waiters = 3;
+    state.idle_waiters_by_provider = vec![1, 2];
+    let mut only_a2 = make_test_queued_item(1, "<only-a-1@test>", 2);
+    only_a2.done_providers[1] = true;
+    state.queue.push_back(only_a2);
+
+    let (popped, wake) = state.pop_for_provider_fair(0, None, true);
+    assert!(
+        popped.is_none(),
+        "busy prov_a must yield to prov_a's own idle waiter"
+    );
+    assert_eq!(wake, FairShareWake::All);
+
+    // Idle worker (`already_busy == false`) NEVER yields even when sibling waiters exist.
+    let (popped, wake) = state.pop_for_provider_fair(0, None, false);
+    assert_eq!(popped.expect("idle worker must never yield").item.id, 1);
+    assert_eq!(wake, FairShareWake::None);
+
+    // If queued items are ineligible for prov_a, busy prov_a MUST NOT emit a spurious wake.
+    let mut only_b = make_test_queued_item(2, "<only-b-2@test>", 2);
+    only_b.done_providers[0] = true;
+    state.queue.push_back(only_b);
+    let (popped, wake) = state.pop_for_provider_fair(0, None, true);
+    assert!(popped.is_none());
+    assert_eq!(wake, FairShareWake::None);
+
+    // Single-provider group uses targeted `FairShareWake::One`, switching to `All` if parked
+    // ramp-probe workers share `work_notify`.
+    let mut single = make_test_group_state(&["solo"], &[true], &[2]);
+    single.idle_waiters = 1;
+    single.idle_waiters_by_provider = vec![1];
+    single
+        .queue
+        .push_back(make_test_queued_item(3, "<solo-3@test>", 1));
+    let (popped, wake) = single.pop_for_provider_fair(0, None, true);
+    assert!(popped.is_none());
+    assert_eq!(wake, FairShareWake::One);
+
+    single.excess_parked_by_provider[0] = 1;
+    let (popped, wake) = single.pop_for_provider_fair(0, None, true);
+    assert!(popped.is_none());
+    assert_eq!(wake, FairShareWake::All);
+
+    // Part 2: End-to-end 2-provider same-priority group where prov_b's 4 workers sit permanently
+    // idle on excluded items while prov_a pipelines deeply without stalling.
+    let count = 24usize;
+    let (ids, bodies) = make_numbered_bodies(
+        count,
+        |i| format!("<mp_fair_{i}@test>"),
+        |i| format!("multi-provider-fair-{i:04}\r\n"),
+    );
+
+    let st_a = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(12))
+        .into_arc();
+    let st_b = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(12))
+        .into_arc();
+    let (port_a, _srv_a) = spawn_mock_nntp(Arc::clone(&st_a)).await;
+    let (port_b, _srv_b) = spawn_mock_nntp(Arc::clone(&st_b)).await;
+
+    let mut cfg_a = make_server_cfg("prov_a", port_a, 0, 1, 6);
+    cfg_a.adaptive_pipeline = false;
+    cfg_a.max_pipeline_depth = 6;
+
+    let mut cfg_b = make_server_cfg("prov_b", port_b, 0, 4, 6);
+    cfg_b.adaptive_pipeline = false;
+    cfg_b.max_pipeline_depth = 6;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg_a, cfg_b],
+        ProxyConfig::default(),
+        6,
+        3,
+        0,
+        &[],
+    ));
+
+    let items: Vec<DynamicWorkItem> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, mid)| make_dyn_item_excluding(i, mid.clone(), vec!["prov_b".to_string()]))
+        .collect();
+    let (results, summary) =
+        collect_dynamic_stream(&pool, items, FetchStreamOptions::default()).await;
+
+    assert!(summary.cancelled_items.is_empty());
+    assert_eq!(results.len(), count);
+    assert_eq!(st_b.bodies_served.load(Ordering::Relaxed), 0);
+    for res in results {
+        assert_eq!(res.provider_id, "prov_a");
+        assert_eq!(
+            res.outcome.expect("prov_a fetch must succeed"),
+            bodies[&ids[res.id]]
+        );
+    }
+
+    let arrivals_a = st_a.in_flight_on_arrival.lock().clone();
+    let peak_depth_a = arrivals_a.iter().copied().max().unwrap_or(0) + 1;
+    assert!(
+        peak_depth_a >= 5,
+        "prov_a must pipeline freely (>= 5) despite 4 idle waiters on excluded sibling prov_b, got peak={peak_depth_a}; arrivals={arrivals_a:?}"
+    );
+}
+
+#[tokio::test]
+async fn fair_share_dispatch_pause_and_cancel_drain_cleanly_without_loss_or_hang() {
+    for abort_mode in [false, true] {
+        let workers = 8usize;
+        let window = 16usize;
+        let count = 48usize;
+        let (ids, bodies) = make_numbered_bodies(
+            count,
+            |i| format!("<fair_stop_{abort_mode}_{i}@test>"),
+            |i| format!("fair-stop-payload-{i:04}\r\n"),
+        );
+
+        let delay = if abort_mode {
+            Duration::from_millis(35)
+        } else {
+            Duration::from_millis(12)
+        };
+        let st = MockServerState::raw(bodies.clone())
+            .with_delay(delay)
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let mut srv_cfg = make_server_cfg("fair_stop_srv", port, 0, workers, 8);
+        srv_cfg.adaptive_pipeline = true;
+        srv_cfg.max_pipeline_depth = 8;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![srv_cfg],
+            ProxyConfig::default(),
+            8,
+            3,
+            0,
+            &[],
+        ));
+
+        let mut harness = DynamicStreamHarness::spawn(
+            &pool,
+            FetchStreamOptions {
+                max_inflight_hint: Some(window),
+                ..Default::default()
+            },
+            count + 8,
+        );
+        harness.send_all(make_dyn_items(&ids, 64)).await;
+
+        let mut delivered: HashSet<usize> = HashSet::new();
+        if abort_mode {
+            // Wait until multiple workers are actively in flight, then abort immediately.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while st.active_sessions.load(Ordering::Relaxed) < 4 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            harness.control.request_abort();
+        } else {
+            // Drain 8 completed articles under active fair-share dispatch, then pause gracefully.
+            let initial = harness
+                .recv_exact(8, Duration::from_secs(5), "fair-share pre-pause")
+                .await;
+            for res in initial {
+                let body = res.outcome.expect("pre-pause article must succeed");
+                assert_eq!(body, bodies[&ids[res.id]]);
+                assert!(delivered.insert(res.id), "duplicate id {}", res.id);
+            }
+            harness.control.request_stop_sending();
+        }
+
+        let (remaining, summary) = harness.collect_all_and_finish(Duration::from_secs(5)).await;
+        for res in remaining {
+            let body = res.outcome.expect("drained article must succeed");
+            assert_eq!(body, bodies[&ids[res.id]]);
+            assert!(
+                delivered.insert(res.id),
+                "duplicate delivered id {} (abort_mode={abort_mode})",
+                res.id
+            );
+        }
+
+        let mut accounted = delivered.clone();
+        for item in &summary.cancelled_items {
+            assert!(
+                accounted.insert(item.id),
+                "item {} both delivered and cancelled or duplicated in cancelled_items (abort_mode={abort_mode})",
+                item.id
+            );
+        }
+        assert_eq!(
+            accounted.len(),
+            count,
+            "every item must be either delivered or returned in cancelled_items (abort_mode={abort_mode}, delivered={}, cancelled={})",
+            delivered.len(),
+            summary.cancelled_items.len()
+        );
+        assert!(
+            !summary.cancelled_items.is_empty(),
+            "expected remaining items to be cancelled on stop (abort_mode={abort_mode})"
+        );
+    }
+}

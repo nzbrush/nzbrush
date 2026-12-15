@@ -350,6 +350,7 @@ impl EnginePar2Fetcher {
                 decode_yenc: true,
                 high_priority: true,
                 decode_budget: None,
+                max_inflight_hint: None,
             };
             let pool = Arc::clone(&self.pool);
             let stream_ctrl = control.clone();

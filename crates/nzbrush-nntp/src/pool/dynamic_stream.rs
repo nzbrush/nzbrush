@@ -321,6 +321,7 @@ impl ProviderPool {
                     queue: VecDeque::new(),
                     in_flight_total: 0,
                     idle_waiters: 0,
+                    idle_waiters_by_provider: vec![0; n_prov],
                     tier_activated: g_idx == 0,
                     input_closed: false,
                     provider_names,
@@ -884,6 +885,7 @@ impl ProviderPool {
             let decode_yenc_inline = options.decode_yenc;
             let high_priority = options.high_priority;
             let decode_budget = options.decode_budget.clone();
+            let max_inflight_hint = options.max_inflight_hint;
             let tier_servers: String = prio_group
                 .iter()
                 .map(|p| p.name())
@@ -1018,6 +1020,7 @@ impl ProviderPool {
                                 decode_yenc_inline,
                                 high_priority,
                                 decode_budget,
+                                max_inflight_hint,
                             )
                             .await;
                         }));
@@ -1218,6 +1221,7 @@ pub(super) struct DynamicGroupState {
     pub(super) queue: VecDeque<DynamicQueuedItem>,
     pub(super) in_flight_total: usize,
     pub(super) idle_waiters: usize,
+    pub(super) idle_waiters_by_provider: Vec<usize>,
     pub(super) tier_activated: bool,
     pub(super) input_closed: bool,
     pub(super) provider_names: Vec<String>,
@@ -1283,6 +1287,75 @@ impl DynamicGroupState {
             None
         }
     }
+
+    #[inline]
+    pub(super) fn has_eligible_for_provider(
+        &self,
+        p_idx: usize,
+        required_group: Option<&str>,
+    ) -> bool {
+        if !self.alive_providers[p_idx]
+            || self.required_failure.is_some()
+            || self.has_blocking_temporary_unavailable()
+            || self.auth_failure.is_some()
+        {
+            return false;
+        }
+        self.queue.iter().any(|q| {
+            !q.done_providers[p_idx]
+                && required_group
+                    .map(|rg| q.group.as_deref() == Some(rg))
+                    .unwrap_or(true)
+        })
+    }
+
+    #[inline]
+    fn should_broadcast_fair_wake(&self) -> bool {
+        self.provider_names.len() > 1 || self.excess_parked_by_provider.iter().any(|&p| p > 0)
+    }
+
+    /// Pop an eligible item for `p_idx`, yielding to idle waiters of the same provider when
+    /// this worker already holds at least one in-flight or queued item.
+    pub(super) fn pop_for_provider_fair(
+        &mut self,
+        p_idx: usize,
+        required_group: Option<&str>,
+        already_busy: bool,
+    ) -> (Option<DynamicQueuedItem>, FairShareWake) {
+        if already_busy && self.idle_waiters_by_provider[p_idx] > 0 {
+            if self.has_eligible_for_provider(p_idx, required_group) {
+                let wake = if self.should_broadcast_fair_wake() {
+                    FairShareWake::All
+                } else {
+                    FairShareWake::One
+                };
+                return (None, wake);
+            }
+            return (None, FairShareWake::None);
+        }
+        (
+            self.pop_for_provider(p_idx, required_group),
+            FairShareWake::None,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FairShareWake {
+    None,
+    One,
+    All,
+}
+
+impl FairShareWake {
+    #[inline]
+    pub(super) fn notify(self, work_notify: &Notify) {
+        match self {
+            Self::None => {}
+            Self::One => work_notify.notify_one(),
+            Self::All => work_notify.notify_waiters(),
+        }
+    }
 }
 
 #[inline]
@@ -1323,8 +1396,13 @@ pub(super) fn try_pop_dynamic_work(
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     required_group: Option<&str>,
+    work_notify: &Notify,
 ) -> Option<DynamicQueuedItem> {
-    shared.lock().pop_for_provider(p_idx, required_group)
+    let (item, wake) = shared
+        .lock()
+        .pop_for_provider_fair(p_idx, required_group, true);
+    wake.notify(work_notify);
+    item
 }
 
 pub(super) enum DynamicPermitAcquire {
@@ -1470,11 +1548,16 @@ pub(super) async fn pop_or_wait_dynamic_work(
     internal_stop: &AtomicBool,
     feeder_done: &AtomicBool,
 ) -> Option<DynamicQueuedItem> {
-    struct IdleWaiterGuard<'a>(&'a Mutex<DynamicGroupState>);
+    struct IdleWaiterGuard<'a> {
+        shared: &'a Mutex<DynamicGroupState>,
+        p_idx: usize,
+    }
     impl Drop for IdleWaiterGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.lock();
+            let mut st = self.shared.lock();
             st.idle_waiters = st.idle_waiters.saturating_sub(1);
+            st.idle_waiters_by_provider[self.p_idx] =
+                st.idle_waiters_by_provider[self.p_idx].saturating_sub(1);
         }
     }
 
@@ -1500,9 +1583,10 @@ pub(super) async fn pop_or_wait_dynamic_work(
                 return None;
             }
             st.idle_waiters += 1;
+            st.idle_waiters_by_provider[p_idx] += 1;
             has_open_conn && !st.input_closed && !feeder_done.load(Ordering::Acquire)
         };
-        let _waiter_guard = IdleWaiterGuard(shared);
+        let _waiter_guard = IdleWaiterGuard { shared, p_idx };
         let wait_started = track_starved.then(Instant::now);
 
         let stopped = tokio::select! {

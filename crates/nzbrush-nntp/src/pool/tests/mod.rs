@@ -896,6 +896,7 @@ pub(super) fn make_test_group_state(
         queue: VecDeque::new(),
         in_flight_total: 0,
         idle_waiters: 0,
+        idle_waiters_by_provider: vec![0; n],
         tier_activated: true,
         input_closed: false,
         provider_names: names.iter().map(|s| (*s).to_string()).collect(),
