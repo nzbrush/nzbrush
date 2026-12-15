@@ -139,7 +139,7 @@ impl NzbEngine {
         let has_runnable_work = !self.active_download_ids.lock().is_empty()
             || !self.active_postproc_ids.lock().is_empty()
             || self.select_next_downloadable_job().ok().flatten().is_some()
-            || self.select_next_postproc_job().ok().flatten().is_some();
+            || self.select_next_postproc_job(false).ok().flatten().is_some();
         let retain_bytes = if has_runnable_work {
             INTER_JOB_WARM_BUF_POOL_BYTES
         } else {

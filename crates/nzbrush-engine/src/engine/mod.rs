@@ -24,8 +24,9 @@ use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
-    extract_braced_password_after_cat_prefix, run_post_processing, sanitize_error_paths_for_config,
-    split_leading_category_prefix, Par2RecoveryFetchReport, Par2VolumeFetcher, PostProcResult,
+    extract_braced_password_after_cat_prefix, run_post_processing_with_publish_lock,
+    sanitize_error_paths_for_config, split_leading_category_prefix, Par2RecoveryFetchReport,
+    Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
     evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
@@ -297,10 +298,35 @@ fn us_to_ms_ceil_nonzero(us: u64) -> u64 {
 pub(super) struct PendingPostProcData {
     streaming_par2: Arc<StreamingPar2Verifier>,
     direct_unpack_report: Option<ExtractReport>,
+    segments_missing: u64,
     download_time: u64,
     download_duration_ms: u64,
     bytes_tried: u64,
     dl_perf: Option<checkpoint::DownloadPerfSnapshot>,
+}
+
+impl PendingPostProcData {
+    /// Conservative fast-lane check: Direct Unpack completed cleanly with zero missing segments,
+    /// zero streaming PAR2 slice mismatches, zero corrupt files, and zero aborted multi-set slots.
+    pub(super) fn is_fast_lane_eligible(&self) -> bool {
+        if self.segments_missing > 0 || self.streaming_par2.has_failed_slices() {
+            return false;
+        }
+        let Some(ref report) = self.direct_unpack_report else {
+            return false;
+        };
+        if !report.corrupt_files.is_empty() {
+            return false;
+        }
+        if report
+            .direct_unpack_multiset
+            .as_ref()
+            .is_some_and(|m| m.aborted_sets_count > 0 || m.had_partial_set_abort)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Active streaming download control entry registered on `NzbEngine` so pause/cancel/shutdown
@@ -313,7 +339,7 @@ pub(super) struct ActiveStreamEntry {
     control: StreamControl,
 }
 
-/// Handles to the 5 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
+/// Handles to the 6 background daemon loops spawned by `NzbEngine::spawn_background_loops`.
 pub struct BackgroundLoops {
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -356,6 +382,10 @@ type PostQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(test)]
 pub(in crate::engine) type DirectUnpackVolumeHook = Arc<dyn Fn(&str, usize) + Send + Sync>;
 
+#[cfg(test)]
+pub(in crate::engine) type PostProcBeforeRunHook =
+    Arc<dyn Fn(&str) -> Option<Arc<tokio::sync::Notify>> + Send + Sync>;
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -396,6 +426,9 @@ pub struct NzbEngine {
     /// single-set volume count, and active background OS worker teardown barriers.
     pub(in crate::engine) direct_unpack_progress: DirectUnpackProgressMap,
     active_postproc_ids: Mutex<HashSet<String>>,
+    /// Serializes atomic final destination slot selection & rename across concurrent post-processing
+    /// workers (standard + fast-lane) so identical sanitized job names never collide or clobber.
+    publish_lock: Arc<Mutex<()>>,
     /// Stop flags of running post-processing workers (see [`PostProcCancel`]).
     postproc_cancel: Mutex<HashMap<String, PostProcCancel>>,
 
@@ -473,6 +506,8 @@ pub struct NzbEngine {
     pub(super) direct_unpack_after_volume_hook: Mutex<Option<DirectUnpackVolumeHook>>,
     #[cfg(test)]
     pub(super) direct_unpack_fed_log: Arc<Mutex<Vec<(String, usize)>>>,
+    #[cfg(test)]
+    pub(super) postproc_before_run_hook: Mutex<Option<PostProcBeforeRunHook>>,
     #[cfg(test)]
     pause_drain_grace: Mutex<Option<Duration>>,
 }

@@ -488,6 +488,7 @@ impl NzbEngine {
                 DownloadPhaseOutcome::ReadyForPostProc {
                     streaming_par2: Box::new(StreamingPar2Verifier::default()),
                     direct_unpack_report: du_final.report.map(Box::new),
+                    segments_missing: 0,
                     bytes_tried: job.bytes_downloaded.max(job.bytes_total),
                     dl_perf: Box::new(skipped_perf),
                 },
@@ -895,6 +896,7 @@ impl NzbEngine {
                         DownloadPhaseOutcome::ReadyForPostProc {
                             streaming_par2: Box::new(streaming_par2),
                             direct_unpack_report: du_final.report.map(Box::new),
+                            segments_missing,
                             bytes_tried: job.bytes_downloaded,
                             dl_perf: Box::new(dl_perf),
                         },

@@ -1107,6 +1107,7 @@ impl NzbEngine {
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2: Box::new(streaming_par2),
             direct_unpack_report: du_final.report.map(Box::new),
+            segments_missing,
             bytes_tried: total_bytes_tried.max(job.bytes_downloaded),
             dl_perf: Box::new(dl_perf),
         })

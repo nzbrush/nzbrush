@@ -238,6 +238,44 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
 ) -> Result<PostProcResult> {
+    run_post_processing_with_publish_lock(
+        cfg,
+        store,
+        job,
+        primary_group,
+        download_time,
+        download_duration_ms,
+        bytes_tried,
+        streaming_par2,
+        direct_unpack_report,
+        indexer_header_pw,
+        fetcher,
+        faults,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Run the complete post-processing pipeline for a job with an optional shared publish slot lock
+/// to serialize atomic unique destination directory/file slot claims across concurrent PP workers.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_post_processing_with_publish_lock<F: Par2VolumeFetcher>(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    primary_group: &str,
+    download_time: u64,
+    download_duration_ms: u64,
+    bytes_tried: u64,
+    streaming_par2: Option<Arc<StreamingPar2Verifier>>,
+    direct_unpack_report: Option<ExtractReport>,
+    indexer_header_pw: Option<&str>,
+    fetcher: &F,
+    faults: &FaultInjector,
+    cancel: Arc<AtomicBool>,
+    publish_lock: Option<Arc<parking_lot::Mutex<()>>>,
+) -> Result<PostProcResult> {
     let pp_span = tracing::error_span!("postproc", nzo_id = %job.nzo_id);
     run_post_processing_inner(
         cfg,
@@ -253,6 +291,7 @@ pub async fn run_post_processing<F: Par2VolumeFetcher>(
         fetcher,
         faults,
         cancel,
+        publish_lock,
     )
     .instrument(pp_span)
     .await
@@ -324,6 +363,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     fetcher: &F,
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
+    publish_lock: Option<Arc<parking_lot::Mutex<()>>>,
 ) -> Result<PostProcResult> {
     let verifying_baseline = store
         .get_job(&job.nzo_id)
@@ -1722,6 +1762,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         primary_group,
         faults,
         cancel,
+        publish_lock,
         unpack_staging,
         unpack_on_target_fs,
         remote_staging_guard,

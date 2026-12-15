@@ -1423,6 +1423,7 @@ impl NzbEngine {
             local_unpack_ids: Mutex::new(HashSet::new()),
             direct_unpack_progress: Mutex::new(HashMap::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
+            publish_lock: Arc::new(Mutex::new(())),
             postproc_cancel: Mutex::new(HashMap::new()),
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),
@@ -1477,6 +1478,8 @@ impl NzbEngine {
             direct_unpack_after_volume_hook: Mutex::new(None),
             #[cfg(test)]
             direct_unpack_fed_log: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            postproc_before_run_hook: Mutex::new(None),
             #[cfg(test)]
             pause_drain_grace: Mutex::new(None),
         });

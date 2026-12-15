@@ -1,6 +1,7 @@
 mod par2_fetch;
 mod par2_select;
 mod perf_telemetry;
+mod postproc_lane;
 
 use super::checkpoint::{disk_signature_matches, DownloadPhaseOutcome};
 use super::*;
@@ -10,6 +11,7 @@ use par2_fetch::EnginePar2Fetcher;
 use par2_select::{count_par2_sets_in_dir, Par2FetchPause};
 #[cfg(test)]
 pub(super) use par2_select::{parse_par2_volume_slice_count, select_recovery_volume_batch};
+use postproc_lane::QueueWorkerKind;
 use tracing::Instrument;
 
 /// Clock-skew tolerance for file post timestamps when evaluating propagation delay.
@@ -411,34 +413,6 @@ impl NzbEngine {
             return Ok(Some(job));
         }
 
-        Ok(None)
-    }
-
-    /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
-    fn select_next_postproc_job(&self) -> Result<Option<JobRecord>> {
-        if self.pp_paused.load(Ordering::SeqCst) || self.is_shutdown_requested() {
-            return Ok(None);
-        }
-        let jobs = self.store.list_active_jobs()?;
-        if jobs.is_empty() {
-            return Ok(None);
-        }
-        let active_dl = self.active_download_ids.lock().clone();
-        let active_pp = self.active_postproc_ids.lock().clone();
-        let pp_provider_paused = self.pp_provider_paused_jobs.lock().clone();
-        let provider_paused = self.is_provider_fetch_paused();
-
-        for job in jobs {
-            if job.status == JobStatus::Verifying
-                && !job.paused
-                && !active_dl.contains(&job.nzo_id)
-                && !active_pp.contains(&job.nzo_id)
-                && !self.is_job_provider_deferred(&job.nzo_id)
-                && !(provider_paused && pp_provider_paused.contains(&job.nzo_id))
-            {
-                return Ok(Some(job));
-            }
-        }
         Ok(None)
     }
 
@@ -1013,6 +987,7 @@ impl NzbEngine {
             DownloadPhaseOutcome::ReadyForPostProc {
                 streaming_par2,
                 direct_unpack_report,
+                segments_missing,
                 bytes_tried,
                 dl_perf,
             } => {
@@ -1025,6 +1000,7 @@ impl NzbEngine {
                     PendingPostProcData {
                         streaming_par2: Arc::new(*streaming_par2),
                         direct_unpack_report: direct_unpack_report.map(|r| *r),
+                        segments_missing,
                         download_time,
                         download_duration_ms,
                         bytes_tried,
@@ -1092,12 +1068,12 @@ impl NzbEngine {
         Some(Arc::new(sv))
     }
 
-    pub async fn postproc_next_job(&self) -> Result<bool> {
-        let Some(mut job) = self.select_next_postproc_job()? else {
-            self.check_idle_and_end_of_queue().await?;
-            return Ok(false);
-        };
-
+    pub(super) async fn run_claimed_postproc_job(
+        &self,
+        mut job: JobRecord,
+        pp_cancel: PostProcCancel,
+        fast_lane: bool,
+    ) -> Result<bool> {
         struct PostProcCancelGuard<'a> {
             map: &'a Mutex<HashMap<String, PostProcCancel>>,
             nzo_id: String,
@@ -1106,18 +1082,6 @@ impl NzbEngine {
             fn drop(&mut self) {
                 self.map.lock().remove(&self.nzo_id);
             }
-        }
-        // The cancel handle is registered with the claim, before the History row shows the
-        // job as running, so a `cancel_pp` that sees it running always reaches the worker.
-        let pp_cancel = PostProcCancel::default();
-        {
-            let mut active = self.active_postproc_ids.lock();
-            if !active.insert(job.nzo_id.clone()) {
-                return Ok(false);
-            }
-            self.postproc_cancel
-                .lock()
-                .insert(job.nzo_id.clone(), pp_cancel.clone());
         }
         let _pp_cancel_guard = PostProcCancelGuard {
             map: &self.postproc_cancel,
@@ -1150,6 +1114,7 @@ impl NzbEngine {
         let (
             streaming_par2,
             direct_unpack_report,
+            handoff_segments_missing,
             download_time,
             download_duration_ms,
             bytes_tried,
@@ -1158,6 +1123,7 @@ impl NzbEngine {
             Some(d) => (
                 Some(d.streaming_par2),
                 d.direct_unpack_report,
+                d.segments_missing,
                 d.download_time,
                 d.download_duration_ms,
                 d.bytes_tried,
@@ -1166,6 +1132,7 @@ impl NzbEngine {
             None => (
                 restored,
                 None,
+                0,
                 0,
                 0,
                 job.bytes_downloaded.max(job.bytes_total),
@@ -1218,12 +1185,14 @@ impl NzbEngine {
         } else {
             job.script.trim()
         };
+        let pp_lane = if fast_lane { "fast" } else { "standard" };
         tracing::info!(
             component = "pipeline",
             nzo_id = %job.nzo_id,
             name = %job.name,
             category = %job.category,
             pp_level = ?job.pp_level,
+            lane = pp_lane,
             direct_unpack_completed = direct_unpack_report.is_some(),
             streaming_par2_sets,
             streaming_par2_slices,
@@ -1277,9 +1246,20 @@ impl NzbEngine {
             .unwrap_or_default();
         let job_id = job.nzo_id.clone();
         self.await_direct_unpack_worker_exit(&job.nzo_id).await;
-        let pp_span = tracing::error_span!("postproc", nzo_id = %job_id);
+        #[cfg(test)]
+        {
+            let gate = self
+                .postproc_before_run_hook
+                .lock()
+                .as_ref()
+                .and_then(|hook| hook(&job_id));
+            if let Some(notify) = gate {
+                notify.notified().await;
+            }
+        }
+        let pp_span = tracing::error_span!("postproc", nzo_id = %job_id, lane = pp_lane);
         let pp_outcome = {
-            let pp = run_post_processing(
+            let pp = run_post_processing_with_publish_lock(
                 &pp_cfg,
                 &self.store,
                 &mut job,
@@ -1293,6 +1273,7 @@ impl NzbEngine {
                 &fetcher,
                 &self.faults,
                 Arc::clone(&pp_cancel.stop),
+                Some(Arc::clone(&self.publish_lock)),
             )
             .instrument(pp_span);
             tokio::pin!(pp);
@@ -1525,6 +1506,8 @@ impl NzbEngine {
                             PendingPostProcData {
                                 streaming_par2: sv,
                                 direct_unpack_report: retry_direct_unpack_report,
+                                // Job already required supplemental PAR2 recovery fetch; keep it off fast lane on retry.
+                                segments_missing: handoff_segments_missing.max(1),
                                 download_time,
                                 download_duration_ms,
                                 bytes_tried,
@@ -1621,7 +1604,7 @@ impl NzbEngine {
         Ok(processed)
     }
 
-    async fn check_idle_and_end_of_queue(&self) -> Result<()> {
+    pub(super) async fn check_idle_and_end_of_queue(&self) -> Result<()> {
         if !self.active_download_ids.lock().is_empty()
             || !self.active_postproc_ids.lock().is_empty()
         {
@@ -1665,7 +1648,7 @@ impl NzbEngine {
         Ok(())
     }
 
-    async fn sleep_until_shutdown(&self, dur: Duration) -> bool {
+    pub(super) async fn sleep_until_shutdown(&self, dur: Duration) -> bool {
         let shutdown = self.shutdown_notify.notified();
         tokio::pin!(shutdown);
         shutdown.as_mut().enable();
@@ -1678,7 +1661,7 @@ impl NzbEngine {
         }
     }
 
-    async fn wait_notified_or_shutdown(
+    pub(super) async fn wait_notified_or_shutdown(
         &self,
         notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
         fallback: Duration,
@@ -1696,73 +1679,30 @@ impl NzbEngine {
         }
     }
 
-    async fn run_queue_worker_loop(self: Arc<Self>, is_postproc: bool) {
-        let (worker, err_msg) = if is_postproc {
-            (
-                "postproc",
-                "Post-processing worker loop error; backing off before retry",
-            )
-        } else {
-            (
-                "download",
-                "Download worker loop error; backing off before retry",
-            )
-        };
-        loop {
-            if self.is_shutdown_requested() {
-                break;
-            }
-            self.check_timed_pause_expiry();
-            let notified = self.queue_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let step = if is_postproc {
-                self.postproc_next_job().await
-            } else {
-                self.download_next_job().await
-            };
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {
-                    if self
-                        .wait_notified_or_shutdown(notified, Duration::from_secs(1))
-                        .await
-                    {
-                        break;
-                    }
-                }
-                Err(ref err) => {
-                    let clean =
-                        sanitize_error_paths_for_config(&err.to_string(), &self.config_snapshot());
-                    tracing::warn!(
-                        component = "pipeline",
-                        worker,
-                        error = %clean,
-                        "{err_msg}"
-                    );
-                    if self.sleep_until_shutdown(Duration::from_millis(250)).await {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Spawn all 5 background daemon loops:
+    /// Spawn all 6 background daemon loops:
     /// 1. Concurrent download worker
     /// 2. Concurrent post-processing worker (runs in parallel while next job downloads!)
-    /// 3. Periodic watch-folder scanner
-    /// 4. Periodic RSS poller (honors `rss_rate_secs` or `rss_rate_mins`)
-    /// 5. Periodic schedule ticker (fires due schedules promptly when crossing minute boundaries)
+    /// 3. Concurrent fast-lane post-processing worker (bypasses heavy repair/unpack head-of-line blocking)
+    /// 4. Periodic watch-folder scanner
+    /// 5. Periodic RSS poller (honors `rss_rate_secs` or `rss_rate_mins`)
+    /// 6. Periodic schedule ticker (fires due schedules promptly when crossing minute boundaries)
     pub fn spawn_background_loops(self: &Arc<Self>) -> BackgroundLoops {
         // Resume or finalize any URL fetch placeholders left in `Fetching` state across restarts.
         self.recover_pending_fetches();
 
         let mut handles = Vec::new();
 
-        // 1. Download & 2. Concurrent Post-Processing worker loops (event-driven idle wait with 1s fallback)
-        handles.push(tokio::spawn(self.clone().run_queue_worker_loop(false)));
-        handles.push(tokio::spawn(self.clone().run_queue_worker_loop(true)));
+        // 1. Download, 2. Standard Post-Processing, and 3. Fast-Lane Post-Processing worker loops
+        handles.push(tokio::spawn(
+            self.clone().run_queue_worker_loop(QueueWorkerKind::Download),
+        ));
+        handles.push(tokio::spawn(
+            self.clone().run_queue_worker_loop(QueueWorkerKind::PostProc),
+        ));
+        handles.push(tokio::spawn(
+            self.clone()
+                .run_queue_worker_loop(QueueWorkerKind::FastPostProc),
+        ));
 
         // 3. Watch-folder loop
         let w_eng = self.clone();

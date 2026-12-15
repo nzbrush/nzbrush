@@ -125,6 +125,7 @@ pub(super) enum DownloadPhaseOutcome {
     ReadyForPostProc {
         streaming_par2: Box<StreamingPar2Verifier>,
         direct_unpack_report: Option<Box<nzbrush_core::archive::ExtractReport>>,
+        segments_missing: u64,
         bytes_tried: u64,
         dl_perf: Box<DownloadPerfSnapshot>,
     },

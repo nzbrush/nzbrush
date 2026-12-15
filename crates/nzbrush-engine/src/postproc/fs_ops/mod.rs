@@ -310,6 +310,7 @@ pub(super) fn resolve_job_target_dir(cfg: &Config, category: &str) -> (PathBuf, 
 /// Publish directory atomically on same FS, or copy-to-temp-then-rename across filesystems.
 /// Checks `cancel` between 4 MiB copy chunks and right before final rename; cleans up the sibling
 /// temporary directory on cancellation or error so `dest_dir` is never partially created.
+#[cfg(test)]
 pub(super) fn publish_directory(
     src_dir: &Path,
     dest_dir: &Path,
@@ -351,6 +352,60 @@ pub(super) fn publish_directory(
     Ok(())
 }
 
+/// Publish `src_dir` into the first available unique slot derived from `desired_dest_dir`.
+///
+/// Acquires `publish_lock` ONLY around `unique_dir_path` + atomic `std::fs::rename` so two
+/// concurrent post-processing workers with identical job names can never claim the same slot or
+/// clobber each other, while slow cross-filesystem copies run in parallel into job-scoped
+/// `._nzbrush_tmp_<nzo_id>` staging directories without holding `publish_lock`.
+pub(super) fn publish_directory_unique(
+    src_dir: &Path,
+    desired_dest_dir: &Path,
+    nzo_id: &str,
+    force_cross_fs: bool,
+    cancel: &AtomicBool,
+    publish_lock: Option<&parking_lot::Mutex<()>>,
+) -> Result<PathBuf> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NzbError::Cancelled);
+    }
+    if !force_cross_fs {
+        let _guard = publish_lock.map(|m| m.lock());
+        let dest_dir = unique_dir_path(desired_dest_dir);
+        if std::fs::rename(src_dir, &dest_dir).is_ok() {
+            return Ok(dest_dir);
+        }
+    }
+    let parent = desired_dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        "._nzbrush_tmp_{}",
+        nzbrush_core::nzb::sanitize_filename(nzo_id)
+    );
+    let tmp_dest = parent.join(tmp_name);
+    if tmp_dest.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+    }
+    if let Err(err) = copy_dir_recursive_cancellable(src_dir, &tmp_dest, cancel) {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+        return Err(err);
+    }
+    let dest_dir = {
+        let _guard = publish_lock.map(|m| m.lock());
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            return Err(NzbError::Cancelled);
+        }
+        let dest_dir = unique_dir_path(desired_dest_dir);
+        if let Err(err) = std::fs::rename(&tmp_dest, &dest_dir) {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            return Err(err.into());
+        }
+        dest_dir
+    };
+    let _ = std::fs::remove_dir_all(src_dir);
+    Ok(dest_dir)
+}
+
 fn collect_empty_subdirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -371,12 +426,24 @@ fn collect_empty_subdirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn move_dir_contents(
     src_dir: &Path,
     dest_dir: &Path,
     nzo_id: &str,
     force_cross_fs: bool,
     cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>> {
+    move_dir_contents_locked(src_dir, dest_dir, nzo_id, force_cross_fs, cancel, None)
+}
+
+pub(super) fn move_dir_contents_locked(
+    src_dir: &Path,
+    dest_dir: &Path,
+    nzo_id: &str,
+    force_cross_fs: bool,
+    cancel: &AtomicBool,
+    publish_lock: Option<&parking_lot::Mutex<()>>,
 ) -> Result<Vec<PathBuf>> {
     if cancel.load(Ordering::Relaxed) {
         return Err(NzbError::Cancelled);
@@ -403,11 +470,15 @@ pub(super) fn move_dir_contents(
         }
         let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
         if !force_cross_fs {
-            let target = unique_file_path(&dest_dir.join(&rel));
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            if std::fs::rename(&src, &target).is_ok() {
+            let renamed = {
+                let _guard = publish_lock.map(|m| m.lock());
+                let target = unique_file_path(&dest_dir.join(&rel));
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                std::fs::rename(&src, &target).ok().map(|()| target)
+            };
+            if let Some(target) = renamed {
                 published.push(target);
                 continue;
             }
@@ -438,24 +509,27 @@ pub(super) fn move_dir_contents(
             }
             staged.push((src, tmp_path, rel));
         }
-        if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_dir_all(&tmp_root);
-            return Err(NzbError::Cancelled);
-        }
-        for (src, tmp_path, rel) in staged {
-            let target = unique_file_path(&dest_dir.join(&rel));
-            if let Some(p) = target.parent() {
-                if let Err(err) = std::fs::create_dir_all(p) {
+        {
+            let _guard = publish_lock.map(|m| m.lock());
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&tmp_root);
+                return Err(NzbError::Cancelled);
+            }
+            for (src, tmp_path, rel) in staged {
+                let target = unique_file_path(&dest_dir.join(&rel));
+                if let Some(p) = target.parent() {
+                    if let Err(err) = std::fs::create_dir_all(p) {
+                        let _ = std::fs::remove_dir_all(&tmp_root);
+                        return Err(err.into());
+                    }
+                }
+                if let Err(err) = std::fs::rename(&tmp_path, &target) {
                     let _ = std::fs::remove_dir_all(&tmp_root);
                     return Err(err.into());
                 }
+                let _ = std::fs::remove_file(&src);
+                published.push(target);
             }
-            if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-                return Err(err.into());
-            }
-            let _ = std::fs::remove_file(&src);
-            published.push(target);
         }
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

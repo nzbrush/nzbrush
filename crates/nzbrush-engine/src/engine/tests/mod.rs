@@ -9,6 +9,7 @@ mod lifecycle_streaming;
 mod mock_servers;
 mod perf_telemetry_and_du_drain;
 mod pipeline_concurrency;
+mod postproc_fast_lane;
 mod queue_retry_transport;
 mod retry_supplemental;
 mod retry_supplemental_sets;
