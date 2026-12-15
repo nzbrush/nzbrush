@@ -1,3 +1,4 @@
+use super::adaptive_depth::StreamPipelineTelemetry;
 use super::{
     ArticleProviderContext, DynamicWorkItem, FetchStreamOptions, FetchStreamSummary, FetchWorkItem,
     FetchWorkResult, ProviderAuthFailure, ProviderPool, ProviderRuntime, ProviderWaitScope,
@@ -322,6 +323,7 @@ impl ProviderPool {
                     in_flight_total: 0,
                     idle_waiters: 0,
                     idle_waiters_by_provider: vec![0; n_prov],
+                    permit_idle_waiters_by_provider: vec![0; n_prov],
                     tier_activated: g_idx == 0,
                     input_closed: false,
                     provider_names,
@@ -842,6 +844,9 @@ impl ProviderPool {
             }
         });
 
+        let stream_telemetry = Arc::new(StreamPipelineTelemetry::new(
+            self.backpressure_monotonic_active_us(),
+        ));
         let mut group_handles = Vec::with_capacity(num_groups);
         let group_done_flags: Vec<Arc<AtomicBool>> = (0..num_groups)
             .map(|_| Arc::new(AtomicBool::new(false)))
@@ -886,6 +891,7 @@ impl ProviderPool {
             let high_priority = options.high_priority;
             let decode_budget = options.decode_budget.clone();
             let max_inflight_hint = options.max_inflight_hint;
+            let stream_telemetry = Arc::clone(&stream_telemetry);
             let tier_servers: String = prio_group
                 .iter()
                 .map(|p| p.name())
@@ -1003,6 +1009,7 @@ impl ProviderPool {
                         let feeder_done = Arc::clone(&feeder_done);
                         let article_ctx = article_ctx.clone();
                         let decode_budget = decode_budget.clone();
+                        let stream_telemetry = Arc::clone(&stream_telemetry);
                         worker_handles.push(tokio::spawn(async move {
                             pool.run_dynamic_stream_worker_with_budget(
                                 provider,
@@ -1021,6 +1028,7 @@ impl ProviderPool {
                                 high_priority,
                                 decode_budget,
                                 max_inflight_hint,
+                                Some(stream_telemetry),
                             )
                             .await;
                         }));
@@ -1139,6 +1147,8 @@ impl ProviderPool {
                 .extend(st.queue.drain(..).map(|q| q.item));
         }
 
+        summary.pipeline_telemetry =
+            stream_telemetry.snapshot(self.backpressure_monotonic_active_us());
         summary
     }
 }
@@ -1222,6 +1232,7 @@ pub(super) struct DynamicGroupState {
     pub(super) in_flight_total: usize,
     pub(super) idle_waiters: usize,
     pub(super) idle_waiters_by_provider: Vec<usize>,
+    pub(super) permit_idle_waiters_by_provider: Vec<usize>,
     pub(super) tier_activated: bool,
     pub(super) input_closed: bool,
     pub(super) provider_names: Vec<String>,
@@ -1316,15 +1327,35 @@ impl DynamicGroupState {
 
     /// Pop an eligible item for `p_idx`, yielding to idle waiters of the same provider when
     /// this worker already holds at least one in-flight or queued item.
+    #[cfg(test)]
     pub(super) fn pop_for_provider_fair(
         &mut self,
         p_idx: usize,
         required_group: Option<&str>,
         already_busy: bool,
     ) -> (Option<DynamicQueuedItem>, FairShareWake) {
-        if already_busy && self.idle_waiters_by_provider[p_idx] > 0 {
+        self.pop_for_provider_fair_with_capacity(p_idx, required_group, already_busy, true)
+    }
+
+    /// Pop an eligible item for `p_idx`, yielding only to idle waiters of the same provider that
+    /// can actually execute work right now (waiters already holding a permit, or any idle waiter
+    /// while the provider still has idle permit capacity).
+    pub(super) fn pop_for_provider_fair_with_capacity(
+        &mut self,
+        p_idx: usize,
+        required_group: Option<&str>,
+        already_busy: bool,
+        has_idle_capacity: bool,
+    ) -> (Option<DynamicQueuedItem>, FairShareWake) {
+        let has_ready_waiter = self.permit_idle_waiters_by_provider[p_idx] > 0
+            || (has_idle_capacity && self.idle_waiters_by_provider[p_idx] > 0);
+        if already_busy && has_ready_waiter {
             if self.has_eligible_for_provider(p_idx, required_group) {
-                let wake = if self.should_broadcast_fair_wake() {
+                let wake = if self.should_broadcast_fair_wake()
+                    || (!has_idle_capacity
+                        && self.idle_waiters_by_provider[p_idx]
+                            > self.permit_idle_waiters_by_provider[p_idx])
+                {
                     FairShareWake::All
                 } else {
                     FairShareWake::One
@@ -1397,10 +1428,14 @@ pub(super) fn try_pop_dynamic_work(
     p_idx: usize,
     required_group: Option<&str>,
     work_notify: &Notify,
+    has_idle_capacity: bool,
 ) -> Option<DynamicQueuedItem> {
-    let (item, wake) = shared
-        .lock()
-        .pop_for_provider_fair(p_idx, required_group, true);
+    let (item, wake) = shared.lock().pop_for_provider_fair_with_capacity(
+        p_idx,
+        required_group,
+        true,
+        has_idle_capacity,
+    );
     wake.notify(work_notify);
     item
 }
@@ -1408,7 +1443,117 @@ pub(super) fn try_pop_dynamic_work(
 pub(super) enum DynamicPermitAcquire {
     Acquired(tokio::sync::OwnedSemaphorePermit),
     Preempted,
+    Retry,
     Stopped,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn wait_for_permit_or_stream_done(
+    provider: &ProviderRuntime,
+    shared: &Mutex<DynamicGroupState>,
+    p_idx: usize,
+    work_notify: &Notify,
+    control: &StreamControl,
+    internal_stop: &AtomicBool,
+    feeder_done: &AtomicBool,
+    high_priority: bool,
+) -> DynamicPermitAcquire {
+    let mut hp_guard = None;
+    loop {
+        let notified = work_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (should_exit, has_eligible_work) = {
+            let st = shared.lock();
+            let exit = is_dynamic_stop_sending(control, internal_stop)
+                || st.required_failure.is_some()
+                || st.has_blocking_temporary_unavailable()
+                || st.auth_failure.is_some()
+                || !st.alive_providers[p_idx]
+                || (st.input_closed
+                    && feeder_done.load(Ordering::Acquire)
+                    && st.in_flight_total == 0
+                    && !st.has_eligible_for_provider(p_idx, None));
+            let eligible = !exit && st.has_eligible_for_provider(p_idx, None);
+            (exit, eligible)
+        };
+        if should_exit {
+            return DynamicPermitAcquire::Stopped;
+        }
+
+        if !high_priority && provider.has_high_priority_waiters() {
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(control, internal_stop) => {
+                    return DynamicPermitAcquire::Stopped;
+                }
+                _ = provider.wait_high_priority_done() => {}
+                _ = notified => {}
+            }
+            continue;
+        }
+
+        if !has_eligible_work {
+            hp_guard = None;
+            if provider.has_idle_capacity() {
+                return DynamicPermitAcquire::Retry;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(control, internal_stop) => {
+                    return DynamicPermitAcquire::Stopped;
+                }
+                _ = notified => {}
+                _ = provider.wait_permit_available() => {
+                    return DynamicPermitAcquire::Retry;
+                }
+            }
+            continue;
+        }
+
+        if let Some(p) = provider.try_acquire_permit() {
+            drop(hp_guard);
+            return DynamicPermitAcquire::Acquired(p);
+        }
+
+        if high_priority {
+            if hp_guard.is_none() {
+                hp_guard = Some(provider.enter_high_priority());
+            }
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(control, internal_stop) => {
+                    return DynamicPermitAcquire::Stopped;
+                }
+                p = provider.acquire_permit() => {
+                    drop(hp_guard);
+                    return match p {
+                        Some(p) => DynamicPermitAcquire::Acquired(p),
+                        None => DynamicPermitAcquire::Stopped,
+                    };
+                }
+                _ = notified => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_dynamic_stop_sending(control, internal_stop) => {
+                    return DynamicPermitAcquire::Stopped;
+                }
+                _ = provider.wait_high_priority_start() => {
+                    return DynamicPermitAcquire::Preempted;
+                }
+                p = provider.acquire_permit() => {
+                    return match p {
+                        Some(p) => DynamicPermitAcquire::Acquired(p),
+                        None => DynamicPermitAcquire::Stopped,
+                    };
+                }
+                _ = notified => {}
+            }
+        }
+    }
 }
 
 pub(super) type LimitEscalator<'a> =
@@ -1541,6 +1686,8 @@ pub(super) async fn flush_group_stragglers(
 pub(super) async fn pop_or_wait_dynamic_work(
     provider: &ProviderRuntime,
     has_open_conn: bool,
+    holds_permit: bool,
+    stream_telemetry: Option<&StreamPipelineTelemetry>,
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     work_notify: &Notify,
@@ -1551,6 +1698,7 @@ pub(super) async fn pop_or_wait_dynamic_work(
     struct IdleWaiterGuard<'a> {
         shared: &'a Mutex<DynamicGroupState>,
         p_idx: usize,
+        holds_permit: bool,
     }
     impl Drop for IdleWaiterGuard<'_> {
         fn drop(&mut self) {
@@ -1558,6 +1706,25 @@ pub(super) async fn pop_or_wait_dynamic_work(
             st.idle_waiters = st.idle_waiters.saturating_sub(1);
             st.idle_waiters_by_provider[self.p_idx] =
                 st.idle_waiters_by_provider[self.p_idx].saturating_sub(1);
+            if self.holds_permit {
+                st.permit_idle_waiters_by_provider[self.p_idx] =
+                    st.permit_idle_waiters_by_provider[self.p_idx].saturating_sub(1);
+            }
+        }
+    }
+
+    struct StarvedWaitGuard<'a> {
+        provider: &'a ProviderRuntime,
+        stream_telemetry: Option<&'a StreamPipelineTelemetry>,
+        started: Instant,
+    }
+    impl Drop for StarvedWaitGuard<'_> {
+        fn drop(&mut self) {
+            let waited_us = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.provider.add_worker_starved_wait_us(waited_us);
+            if let Some(tel) = self.stream_telemetry {
+                tel.add_worker_starved_wait_us(waited_us);
+            }
         }
     }
 
@@ -1584,20 +1751,28 @@ pub(super) async fn pop_or_wait_dynamic_work(
             }
             st.idle_waiters += 1;
             st.idle_waiters_by_provider[p_idx] += 1;
+            if holds_permit {
+                st.permit_idle_waiters_by_provider[p_idx] += 1;
+            }
             has_open_conn && !st.input_closed && !feeder_done.load(Ordering::Acquire)
         };
-        let _waiter_guard = IdleWaiterGuard { shared, p_idx };
-        let wait_started = track_starved.then(Instant::now);
+        let _waiter_guard = IdleWaiterGuard {
+            shared,
+            p_idx,
+            holds_permit,
+        };
+        let _starved_guard = track_starved.then(|| StarvedWaitGuard {
+            provider,
+            stream_telemetry,
+            started: Instant::now(),
+        });
 
         let stopped = tokio::select! {
             biased;
             _ = wait_dynamic_stop_sending(control, internal_stop) => true,
             _ = notified => false,
         };
-        if let Some(started) = wait_started {
-            let waited_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            provider.add_worker_starved_wait_us(waited_us);
-        }
+        drop(_starved_guard);
         if stopped {
             return None;
         }

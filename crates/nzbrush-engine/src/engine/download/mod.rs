@@ -250,6 +250,7 @@ struct DownloadPipelineTelemetry {
     decoded_blocking_segs: u64,
     buf_pool_hits_at_start: u64,
     buf_pool_misses_at_start: u64,
+    nntp_pipeline: nzbrush_nntp::pool::PoolPipelineTelemetry,
 }
 
 impl DownloadPipelineTelemetry {
@@ -723,7 +724,7 @@ impl NzbEngine {
 
         let (du_log_summary, du_stage_line) = du_final.format_summary(include_du_report);
         let per_server_log = NzbEngine::format_per_server_log(per_server);
-        let nntp_tel = self.pool.pipeline_telemetry_snapshot();
+        let nntp_tel = telemetry.nntp_pipeline;
         let buf_stats = nzbrush_core::storage::article_buf_pool_stats();
         let buf_pool_hits = buf_stats
             .hits

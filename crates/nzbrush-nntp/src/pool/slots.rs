@@ -44,6 +44,8 @@ struct PermitScaleState {
 pub(super) struct ConnSlots {
     permits: Arc<Semaphore>,
     scale: Mutex<PermitScaleState>,
+    permit_released: Notify,
+    shrink_notify: Notify,
     generation: AtomicU64,
     idle_conns: Mutex<VecDeque<NntpConnection>>,
     active_conns: AtomicUsize,
@@ -63,6 +65,8 @@ impl ConnSlots {
                 max_conns: cap,
                 shrink_debt: 0,
             }),
+            permit_released: Notify::new(),
+            shrink_notify: Notify::new(),
             generation: AtomicU64::new(0),
             idle_conns: Mutex::new(VecDeque::new()),
             active_conns: AtomicUsize::new(0),
@@ -100,6 +104,7 @@ impl ConnSlots {
             if to_add > 0 {
                 self.permits.add_permits(to_add);
             }
+            self.permit_released.notify_waiters();
         } else {
             let mut to_shrink = st.max_conns - target;
             while to_shrink > 0 {
@@ -113,12 +118,38 @@ impl ConnSlots {
             }
             st.shrink_debt += to_shrink;
             st.max_conns = target;
+            let has_debt = st.shrink_debt > 0;
+            drop(st);
+            if has_debt {
+                self.shrink_notify.notify_waiters();
+            }
         }
+    }
+
+    pub(super) fn max_connections(&self) -> usize {
+        self.scale.lock().max_conns
+    }
+
+    pub(super) fn has_shrink_debt(&self) -> bool {
+        self.scale.lock().shrink_debt > 0
     }
 
     pub(super) fn has_idle_capacity(&self) -> bool {
         let debt = self.scale.lock().shrink_debt;
         self.permits.available_permits() > debt
+    }
+
+    pub(super) fn try_acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        loop {
+            let permit = self.permits.clone().try_acquire_owned().ok()?;
+            let mut st = self.scale.lock();
+            if st.shrink_debt > 0 {
+                st.shrink_debt -= 1;
+                permit.forget();
+                continue;
+            }
+            return Some(permit);
+        }
     }
 
     pub(super) async fn acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
@@ -131,6 +162,55 @@ impl ConnSlots {
                 continue;
             }
             return Some(permit);
+        }
+    }
+
+    /// If `shrink_debt > 0`, atomically retire `permit` to pay down 1 unit of debt and return
+    /// `None`; otherwise return `Some(permit)` untouched.
+    pub(super) fn retire_permit_if_shrunk(
+        &self,
+        permit: OwnedSemaphorePermit,
+    ) -> Option<OwnedSemaphorePermit> {
+        let mut st = self.scale.lock();
+        if st.shrink_debt > 0 {
+            st.shrink_debt -= 1;
+            drop(st);
+            permit.forget();
+            return None;
+        }
+        Some(permit)
+    }
+
+    /// Release a permit back to the pool (paying down `shrink_debt` eagerly when shrunk) and
+    /// wake any permit-capacity waiters.
+    pub(super) fn release_permit(&self, permit: OwnedSemaphorePermit) {
+        if let Some(permit) = self.retire_permit_if_shrunk(permit) {
+            drop(permit);
+            self.permit_released.notify_waiters();
+        }
+    }
+
+    pub(super) async fn wait_permit_available(&self) {
+        loop {
+            let notified = self.permit_released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_idle_capacity() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) async fn wait_shrink_debt(&self) {
+        loop {
+            let notified = self.shrink_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_shrink_debt() {
+                return;
+            }
+            notified.await;
         }
     }
 

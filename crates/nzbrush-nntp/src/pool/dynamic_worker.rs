@@ -1,8 +1,10 @@
+use super::adaptive_depth::StreamPipelineTelemetry;
 use super::dynamic_error::{ConnRecovery, DynamicWorkerCtx};
 use super::dynamic_stream::{
     is_dynamic_abort_reads, is_dynamic_stop_sending, pop_or_wait_dynamic_work,
-    try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending, DynamicGroupState,
-    DynamicPermitAcquire, DynamicQueuedItem, FairShareWake, NextDynamicGroup, TerminalErrorEntry,
+    try_pop_dynamic_work, wait_dynamic_abort_reads, wait_dynamic_stop_sending,
+    wait_for_permit_or_stream_done, DynamicGroupState, DynamicPermitAcquire, DynamicQueuedItem,
+    FairShareWake, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
     safe_nntp_err, ArticleProviderContext, AsyncDecodeBudget, FetchWorkResult, ProviderPool,
@@ -19,19 +21,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
-/// RAII wrapper keeping `ProviderRuntime`'s time-weighted active worker connection gauge exact
-/// across normal checkins, reconnect drops, high-priority yields, and task cancellations.
+/// RAII wrapper keeping `ProviderRuntime` and per-stream time-weighted active worker connection
+/// gauges exact across normal checkins, reconnect drops, high-priority yields, and cancellations.
 struct TrackedWorkerConn<'a> {
     conn: Option<NntpConnection>,
     provider: &'a ProviderRuntime,
+    stream_telemetry: Option<&'a StreamPipelineTelemetry>,
 }
 
 impl<'a> TrackedWorkerConn<'a> {
-    fn new(conn: NntpConnection, provider: &'a ProviderRuntime) -> Self {
+    fn new(
+        conn: NntpConnection,
+        provider: &'a ProviderRuntime,
+        stream_telemetry: Option<&'a StreamPipelineTelemetry>,
+    ) -> Self {
         provider.on_worker_conn_active();
+        if let Some(tel) = stream_telemetry {
+            tel.on_worker_conn_active();
+        }
         Self {
             conn: Some(conn),
             provider,
+            stream_telemetry,
         }
     }
 
@@ -61,6 +72,64 @@ impl DerefMut for TrackedWorkerConn<'_> {
 impl Drop for TrackedWorkerConn<'_> {
     fn drop(&mut self) {
         self.provider.on_worker_conn_inactive();
+        if let Some(tel) = self.stream_telemetry {
+            tel.on_worker_conn_inactive();
+        }
+    }
+}
+
+/// RAII wrapper ensuring permits released by workers always pay down `shrink_debt` or wake
+/// permit-availability waiters even on early exit or task cancellation.
+struct WorkerPermit<'a> {
+    inner: Option<tokio::sync::OwnedSemaphorePermit>,
+    provider: &'a ProviderRuntime,
+}
+
+impl<'a> WorkerPermit<'a> {
+    fn new(provider: &'a ProviderRuntime) -> Self {
+        Self {
+            inner: None,
+            provider,
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    #[inline]
+    fn is_none(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    #[inline]
+    fn set(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
+        if let Some(old) = self.inner.replace(permit) {
+            self.provider.release_permit(old);
+        }
+    }
+
+    #[inline]
+    fn release(&mut self) {
+        if let Some(p) = self.inner.take() {
+            self.provider.release_permit(p);
+        }
+    }
+
+    /// Retire our held permit if `shrink_debt > 0`, returning `true` iff the permit was retired.
+    fn retire_if_shrunk(&mut self) -> bool {
+        if let Some(p) = self.inner.take() {
+            self.inner = self.provider.retire_permit_if_shrunk(p);
+            return self.inner.is_none();
+        }
+        false
+    }
+}
+
+impl Drop for WorkerPermit<'_> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -101,6 +170,7 @@ impl ProviderPool {
             high_priority,
             None,
             None,
+            None,
         )
         .await;
     }
@@ -124,6 +194,7 @@ impl ProviderPool {
         high_priority: bool,
         decode_budget: Option<AsyncDecodeBudget>,
         max_inflight_hint: Option<usize>,
+        stream_telemetry: Option<Arc<StreamPipelineTelemetry>>,
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
@@ -168,7 +239,7 @@ impl ProviderPool {
         let send_group = env.send_group();
         let initial_depth = provider.target_pipeline_depth().max(1);
 
-        let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+        let mut permit = WorkerPermit::new(&provider);
         let mut conn: Option<TrackedWorkerConn<'_>> = None;
         let mut active_group: Option<String> = None;
         let mut prev_reply_done_at: Option<Instant> = None;
@@ -213,7 +284,7 @@ impl ProviderPool {
                     active_group = None;
                     prev_reply_done_at = None;
                 }
-                permit = None;
+                permit.release();
                 if !shared.lock().alive_providers[p_idx] {
                     break;
                 }
@@ -225,15 +296,57 @@ impl ProviderPool {
                 continue;
             }
 
+            // Invariant 2: When idle and holding a permit after a live connection shrink,
+            // pay down `shrink_debt` immediately and release the excess connection.
+            if local_in_flight.is_empty()
+                && to_send.is_empty()
+                && permit.is_some()
+                && provider.has_shrink_debt()
+                && permit.retire_if_shrunk()
+            {
+                if let Some(c) = conn.take() {
+                    self.checkin_conn(&provider, c.into_inner());
+                    active_group = None;
+                    prev_reply_done_at = None;
+                }
+                continue;
+            }
+
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
             let mut hp_preempted = false;
+            let mut shrink_triggered = false;
             if !is_dynamic_stop_sending(&control, &internal_stop) {
                 if local_in_flight.is_empty() && to_send.is_empty() {
                     if !high_priority && provider.has_high_priority_waiters() {
                         hp_preempted = true;
+                    } else if permit.is_none() && !provider.has_idle_capacity() {
+                        // Invariant 1 & 3: Permit-less workers do not register as `idle_waiters`
+                        // or pop work while no permit capacity is available.
+                        match wait_for_permit_or_stream_done(
+                            &provider,
+                            &shared,
+                            p_idx,
+                            &work_notify,
+                            &control,
+                            &internal_stop,
+                            &feeder_done,
+                            high_priority,
+                        )
+                        .await
+                        {
+                            DynamicPermitAcquire::Acquired(p) => {
+                                permit.set(p);
+                                continue;
+                            }
+                            DynamicPermitAcquire::Preempted | DynamicPermitAcquire::Retry => {
+                                continue;
+                            }
+                            DynamicPermitAcquire::Stopped => break,
+                        }
                     } else {
                         let has_open_conn = conn.is_some();
-                        let first_popped = if !high_priority && permit.is_some() {
+                        let holds_permit = permit.is_some();
+                        let first_popped = if holds_permit && !high_priority {
                             tokio::select! {
                                 biased;
                                 _ = provider.wait_high_priority_start() => {
@@ -242,9 +355,35 @@ impl ProviderPool {
                                     provider.notify_test_hp_preempt_fired().await;
                                     None
                                 }
+                                _ = provider.wait_shrink_debt() => {
+                                    shrink_triggered = true;
+                                    None
+                                }
                                 res = pop_or_wait_dynamic_work(
                                     &provider,
                                     has_open_conn,
+                                    true,
+                                    stream_telemetry.as_deref(),
+                                    &shared,
+                                    p_idx,
+                                    &work_notify,
+                                    &control,
+                                    &internal_stop,
+                                    &feeder_done,
+                                ) => res,
+                            }
+                        } else if holds_permit {
+                            tokio::select! {
+                                biased;
+                                _ = provider.wait_shrink_debt() => {
+                                    shrink_triggered = true;
+                                    None
+                                }
+                                res = pop_or_wait_dynamic_work(
+                                    &provider,
+                                    has_open_conn,
+                                    true,
+                                    stream_telemetry.as_deref(),
                                     &shared,
                                     p_idx,
                                     &work_notify,
@@ -257,6 +396,8 @@ impl ProviderPool {
                             pop_or_wait_dynamic_work(
                                 &provider,
                                 has_open_conn,
+                                false,
+                                stream_telemetry.as_deref(),
                                 &shared,
                                 p_idx,
                                 &work_notify,
@@ -274,15 +415,21 @@ impl ProviderPool {
 
                 if (!local_in_flight.is_empty() || !to_send.is_empty())
                     && !hp_preempted
+                    && !shrink_triggered
+                    && !provider.has_shrink_debt()
                     && !is_dynamic_stop_sending(&control, &internal_stop)
                 {
-                    let fair_cap = max_inflight_hint.filter(|&h| h > 0).map(|h| {
-                        let live = shared.lock().live_workers_by_provider[p_idx];
-                        h.div_ceil(live.max(1)).max(1)
-                    });
+                    let live = shared.lock().live_workers_by_provider[p_idx];
+                    let fair_cap =
+                        fair_share_depth_cap(max_inflight_hint, live, provider.max_connections());
                     let target_depth = self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+                    if let Some(ref tel) = stream_telemetry {
+                        tel.record_effective_depth(target_depth);
+                    }
                     while local_in_flight.len() + to_send.len() < target_depth {
-                        if is_dynamic_stop_sending(&control, &internal_stop) {
+                        if is_dynamic_stop_sending(&control, &internal_stop)
+                            || provider.has_shrink_debt()
+                        {
                             break;
                         }
                         if !high_priority && provider.has_high_priority_waiters() {
@@ -296,7 +443,13 @@ impl ProviderPool {
                         } else {
                             None
                         };
-                        match try_pop_dynamic_work(&shared, p_idx, req_group, &work_notify) {
+                        match try_pop_dynamic_work(
+                            &shared,
+                            p_idx,
+                            req_group,
+                            &work_notify,
+                            provider.has_idle_capacity(),
+                        ) {
                             Some(q) => {
                                 to_send.push(record_pop(q, "Retrying article in dynamic stream"));
                             }
@@ -312,6 +465,9 @@ impl ProviderPool {
             }
 
             if local_in_flight.is_empty() && to_send.is_empty() {
+                if shrink_triggered && !is_dynamic_stop_sending(&control, &internal_stop) {
+                    continue;
+                }
                 if !high_priority
                     && (hp_preempted || provider.has_high_priority_waiters())
                     && !is_dynamic_stop_sending(&control, &internal_stop)
@@ -324,66 +480,56 @@ impl ProviderPool {
             // Step 2: Acquire permit lazily, connect lazily, and send `to_send` ONLY if not stopped.
             if !to_send.is_empty() {
                 if permit.is_none() {
-                    if !high_priority {
-                        if provider.has_high_priority_waiters() {
-                            if !self
-                                .requeue_unsent_and_emit(
-                                    &env,
-                                    &mut to_send,
-                                    &mut terminal_errors,
-                                    &result_tx,
-                                )
-                                .await
-                            {
-                                break;
-                            }
-                            continue;
+                    if !high_priority && provider.has_high_priority_waiters() {
+                        if !self
+                            .requeue_unsent_and_emit(
+                                &env,
+                                &mut to_send,
+                                &mut terminal_errors,
+                                &result_tx,
+                            )
+                            .await
+                        {
+                            break;
                         }
-                        let acq = tokio::select! {
-                            biased;
-                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => DynamicPermitAcquire::Stopped,
-                            _ = provider.wait_high_priority_start() => DynamicPermitAcquire::Preempted,
-                            p = provider.acquire_permit() => match p {
-                                Some(p) => DynamicPermitAcquire::Acquired(p),
-                                None => DynamicPermitAcquire::Stopped,
-                            },
-                        };
-                        match acq {
-                            DynamicPermitAcquire::Acquired(p) => permit = Some(p),
-                            DynamicPermitAcquire::Preempted => {
-                                if !self
-                                    .requeue_unsent_and_emit(
-                                        &env,
-                                        &mut to_send,
-                                        &mut terminal_errors,
-                                        &result_tx,
-                                    )
-                                    .await
-                                {
-                                    break;
-                                }
+                        continue;
+                    }
+                    if let Some(p) = provider.try_acquire_permit() {
+                        permit.set(p);
+                    } else {
+                        // Invariant 1: NEVER hold popped work while blocking on permit acquisition!
+                        // Requeue immediately so permit-holding workers can drain without deadlock.
+                        if !self
+                            .requeue_unsent_and_emit(
+                                &env,
+                                &mut to_send,
+                                &mut terminal_errors,
+                                &result_tx,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        match wait_for_permit_or_stream_done(
+                            &provider,
+                            &shared,
+                            p_idx,
+                            &work_notify,
+                            &control,
+                            &internal_stop,
+                            &feeder_done,
+                            high_priority,
+                        )
+                        .await
+                        {
+                            DynamicPermitAcquire::Acquired(p) => {
+                                permit.set(p);
+                                continue;
+                            }
+                            DynamicPermitAcquire::Preempted | DynamicPermitAcquire::Retry => {
                                 continue;
                             }
                             DynamicPermitAcquire::Stopped => {
-                                env.cancel_unsent(&mut to_send);
-                                if local_in_flight.is_empty() {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                    } else {
-                        let _hp_guard = provider.enter_high_priority();
-                        let acq = tokio::select! {
-                            biased;
-                            _ = wait_dynamic_stop_sending(&control, &internal_stop) => None,
-                            p = provider.acquire_permit() => p,
-                        };
-                        drop(_hp_guard);
-                        match acq {
-                            Some(p) => permit = Some(p),
-                            None => {
-                                env.cancel_unsent(&mut to_send);
                                 if local_in_flight.is_empty() {
                                     break;
                                 }
@@ -419,7 +565,11 @@ impl ProviderPool {
                             }
                             active_group = c.current_group().map(str::to_owned);
                             prev_reply_done_at = None;
-                            conn = Some(TrackedWorkerConn::new(c, &provider));
+                            conn = Some(TrackedWorkerConn::new(
+                                c,
+                                &provider,
+                                stream_telemetry.as_deref(),
+                            ));
                         }
                         Some(Err(e)) => {
                             prev_reply_done_at = None;
@@ -457,7 +607,7 @@ impl ProviderPool {
                                             && env
                                                 .park_for_ramp_probe(
                                                     &feeder_done,
-                                                    &mut permit,
+                                                    || permit.release(),
                                                     &mut was_ramp_probe,
                                                     &mut live_guard.active,
                                                 )
@@ -837,8 +987,12 @@ impl ProviderPool {
                             first_byte_rtt,
                             queue_has_backlog,
                         );
+                        if let Some(ref tel) = stream_telemetry {
+                            tel.record_command_latencies(cmd_elapsed, first_byte_rtt);
+                        }
                         let can_topup = healthy
                             && conn.is_some()
+                            && !provider.has_shrink_debt()
                             && !is_dynamic_stop_sending(&control, &internal_stop)
                             && (high_priority || !provider.has_high_priority_waiters())
                             && (!send_group || active_group.is_some());
@@ -848,19 +1002,28 @@ impl ProviderPool {
                             let fair_cap = fair_share_depth_cap(
                                 max_inflight_hint,
                                 st.live_workers_by_provider[p_idx],
+                                provider.max_connections(),
                             );
                             let post_target_depth =
                                 self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+                            if let Some(ref tel) = stream_telemetry {
+                                tel.record_effective_depth(post_target_depth);
+                            }
                             let req_group = if send_group {
                                 active_group.as_deref()
                             } else {
                                 None
                             };
+                            let has_idle_cap = provider.has_idle_capacity();
                             while local_in_flight.len() + to_send.len() < post_target_depth {
                                 let already_busy =
                                     !local_in_flight.is_empty() || !to_send.is_empty();
-                                let (next_q, wake) =
-                                    st.pop_for_provider_fair(p_idx, req_group, already_busy);
+                                let (next_q, wake) = st.pop_for_provider_fair_with_capacity(
+                                    p_idx,
+                                    req_group,
+                                    already_busy,
+                                    has_idle_cap,
+                                );
                                 if wake != FairShareWake::None && post_wake != FairShareWake::All {
                                     post_wake = wake;
                                 }
@@ -873,7 +1036,11 @@ impl ProviderPool {
                                 ));
                             }
                         }
-                        if st.input_closed && st.in_flight_total == 0 {
+                        if (st.input_closed && st.in_flight_total == 0)
+                            || (high_priority
+                                && provider.has_high_priority_waiters()
+                                && !st.has_eligible_for_provider(p_idx, None))
+                        {
                             post_wake = FairShareWake::All;
                         }
                     }
@@ -1111,9 +1278,14 @@ impl ProviderPool {
 }
 
 #[inline]
-fn fair_share_depth_cap(max_inflight_hint: Option<usize>, live_workers: usize) -> Option<usize> {
+fn fair_share_depth_cap(
+    max_inflight_hint: Option<usize>,
+    live_workers: usize,
+    max_connections: usize,
+) -> Option<usize> {
     let hint = max_inflight_hint.filter(|&h| h > 0)?;
-    Some(hint.div_ceil(live_workers.max(1)).max(1))
+    let eff_workers = live_workers.min(max_connections.max(1)).max(1);
+    Some(hint.div_ceil(eff_workers).max(1))
 }
 
 #[inline]

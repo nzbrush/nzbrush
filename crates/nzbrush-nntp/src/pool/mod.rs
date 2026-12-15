@@ -329,6 +329,8 @@ pub struct FetchStreamSummary {
     pub quota_alerts: Vec<String>,
     /// Unfetched work items remaining when cancellation was triggered.
     pub cancelled_items: Vec<FetchWorkItem>,
+    /// Per-stream NNTP pipeline and contention telemetry isolated from concurrent pool streams.
+    pub pipeline_telemetry: PoolPipelineTelemetry,
 }
 
 /// Reason a Required server forced a global queue pause.
@@ -1491,6 +1493,11 @@ impl ProviderPool {
     #[inline]
     pub fn is_downstream_backpressured(&self) -> bool {
         self.downstream_backpressure.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn backpressure_monotonic_active_us(&self) -> u64 {
+        self.backpressure_telemetry.monotonic_active_us()
     }
 
     /// Return a lock-free aggregate snapshot of NNTP pipeline depth, first-byte response RTT,

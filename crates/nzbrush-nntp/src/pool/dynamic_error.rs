@@ -12,7 +12,7 @@ use crate::protocol::NntpError;
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, Notify};
 
 pub(super) enum ConnRecovery {
     Retry,
@@ -122,7 +122,7 @@ impl<'a> DynamicWorkerCtx<'a> {
     pub(super) async fn park_for_ramp_probe(
         &self,
         feeder_done: &AtomicBool,
-        permit: &mut Option<OwnedSemaphorePermit>,
+        release_permit: impl FnOnce(),
         was_ramp_probe: &mut bool,
         guard_active: &mut bool,
     ) -> bool {
@@ -141,7 +141,7 @@ impl<'a> DynamicWorkerCtx<'a> {
         if !should_park {
             return false;
         }
-        *permit = None;
+        release_permit();
         let mut woke_for_ramp = false;
         loop {
             let notified = self.work_notify.notified();

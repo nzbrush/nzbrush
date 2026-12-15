@@ -550,8 +550,10 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
         .find(|p| p.name() == "primary")
         .expect("primary provider must exist")
         .clone();
+    // Hold 1 of 3 permits so 2 workers acquire permits concurrently: the 1st hits the sole
+    // 502 auth failure and kills `primary` while the 2nd reaches BODY on `primary` so HP
+    // preemption races against an already-dead provider.
     let p1 = p_rt.acquire_permit().await.unwrap();
-    let p2 = p_rt.acquire_permit().await.unwrap();
 
     let mut harness = DynamicStreamHarness::spawn(&pool, FetchStreamOptions::default(), 16);
     harness.send_all(make_dyn_items(&ids, 0)).await;
@@ -585,7 +587,6 @@ async fn test_dynamic_stream_hp_preemption_after_provider_dies_does_not_strand_w
     }
 
     drop(p1);
-    drop(p2);
     let summary = harness
         .close_and_finish(Duration::from_secs(5), "HP preemption after provider death")
         .await;

@@ -1871,6 +1871,7 @@ impl NzbEngine {
         drop(rx);
         drop(decode_tasks);
         let summary = stream_handle.await.unwrap_or_default();
+        telemetry.nntp_pipeline = summary.pipeline_telemetry;
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 

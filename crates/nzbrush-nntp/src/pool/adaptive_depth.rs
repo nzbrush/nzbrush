@@ -90,6 +90,10 @@ pub(super) struct BackpressureTelemetry {
     accumulated_us: AtomicU64,
     /// `0` when inactive; `> 0` stores `(now - epoch).as_micros() + 1`.
     active_since_tick: AtomicU64,
+    /// Monotonic baseline subtracted by `active_us()` after `reset()`, while
+    /// `monotonic_active_us()` remains strictly monotonic so per-stream deltas are immune to
+    /// concurrent pool telemetry resets.
+    reset_baseline_us: AtomicU64,
 }
 
 impl Default for BackpressureTelemetry {
@@ -104,6 +108,7 @@ impl BackpressureTelemetry {
             epoch: Instant::now(),
             accumulated_us: AtomicU64::new(0),
             active_since_tick: AtomicU64::new(0),
+            reset_baseline_us: AtomicU64::new(0),
         }
     }
 
@@ -133,7 +138,7 @@ impl BackpressureTelemetry {
         }
     }
 
-    pub(super) fn active_us(&self) -> u64 {
+    pub(super) fn monotonic_active_us(&self) -> u64 {
         let acc = self.accumulated_us.load(Ordering::Relaxed);
         let start_tick = self.active_since_tick.load(Ordering::Acquire);
         if start_tick > 0 {
@@ -143,14 +148,14 @@ impl BackpressureTelemetry {
         }
     }
 
-    pub(super) fn reset(&self, currently_pressured: bool) {
-        self.accumulated_us.store(0, Ordering::Relaxed);
-        if currently_pressured {
-            self.active_since_tick
-                .store(self.now_tick(), Ordering::Release);
-        } else {
-            self.active_since_tick.store(0, Ordering::Release);
-        }
+    pub(super) fn active_us(&self) -> u64 {
+        self.monotonic_active_us()
+            .saturating_sub(self.reset_baseline_us.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn reset(&self, _currently_pressured: bool) {
+        let cur = self.monotonic_active_us();
+        self.reset_baseline_us.store(cur, Ordering::Relaxed);
     }
 }
 
@@ -217,6 +222,93 @@ impl ActiveWorkerConnTelemetry {
         let mut st = self.state.lock();
         st.last_updated = Instant::now();
         st.accumulated_us = 0;
+    }
+}
+
+/// Per-stream NNTP pipeline and contention telemetry accumulator owned by a single
+/// `fetch_stream*` execution so concurrent streams never contaminate each other's metrics.
+pub(super) struct StreamPipelineTelemetry {
+    max_observed_effective_depth: AtomicUsize,
+    worker_starved_wait_us: AtomicU64,
+    active_worker_conns: ActiveWorkerConnTelemetry,
+    effective_depth_sum: AtomicU64,
+    effective_depth_samples: AtomicU64,
+    backpressure_start_us: u64,
+    first_byte_rtt_ewma_us: AtomicU64,
+    sojourn_ewma_us: AtomicU64,
+    max_first_byte_rtt_ewma_us: AtomicU64,
+    max_sojourn_ewma_us: AtomicU64,
+}
+
+impl StreamPipelineTelemetry {
+    pub(super) fn new(backpressure_start_us: u64) -> Self {
+        Self {
+            max_observed_effective_depth: AtomicUsize::new(0),
+            worker_starved_wait_us: AtomicU64::new(0),
+            active_worker_conns: ActiveWorkerConnTelemetry::new(),
+            effective_depth_sum: AtomicU64::new(0),
+            effective_depth_samples: AtomicU64::new(0),
+            backpressure_start_us,
+            first_byte_rtt_ewma_us: AtomicU64::new(0),
+            sojourn_ewma_us: AtomicU64::new(0),
+            max_first_byte_rtt_ewma_us: AtomicU64::new(0),
+            max_sojourn_ewma_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_worker_conn_active(&self) {
+        self.active_worker_conns.on_active();
+    }
+
+    #[inline]
+    pub(super) fn on_worker_conn_inactive(&self) {
+        self.active_worker_conns.on_inactive();
+    }
+
+    #[inline]
+    pub(super) fn add_worker_starved_wait_us(&self, us: u64) {
+        if us > 0 {
+            self.worker_starved_wait_us.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_effective_depth(&self, eff: usize) {
+        record_max_usize(&self.max_observed_effective_depth, eff);
+        self.effective_depth_sum
+            .fetch_add(eff as u64, Ordering::Relaxed);
+        self.effective_depth_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_command_latencies(
+        &self,
+        sojourn: Duration,
+        first_byte_rtt: Option<Duration>,
+    ) {
+        let sojourn_us = (sojourn.as_micros().min(u64::MAX as u128) as u64).max(1);
+        let new_sojourn = update_ewma(&self.sojourn_ewma_us, sojourn_us);
+        record_max_u64(&self.max_sojourn_ewma_us, new_sojourn);
+        if let Some(fb) = first_byte_rtt {
+            let fb_us = (fb.as_micros().min(u64::MAX as u128) as u64).max(1);
+            let new_fb = update_ewma(&self.first_byte_rtt_ewma_us, fb_us);
+            record_max_u64(&self.max_first_byte_rtt_ewma_us, new_fb);
+        }
+    }
+
+    pub(super) fn snapshot(&self, current_backpressure_us: u64) -> PoolPipelineTelemetry {
+        PoolPipelineTelemetry {
+            max_observed_effective_depth: self.max_observed_effective_depth.load(Ordering::Relaxed),
+            worker_starved_wait_us: self.worker_starved_wait_us.load(Ordering::Relaxed),
+            worker_active_conn_us: self.active_worker_conns.active_us(),
+            effective_depth_sum: self.effective_depth_sum.load(Ordering::Relaxed),
+            effective_depth_samples: self.effective_depth_samples.load(Ordering::Relaxed),
+            backpressure_active_us: current_backpressure_us
+                .saturating_sub(self.backpressure_start_us),
+            max_first_byte_rtt_ewma_us: self.max_first_byte_rtt_ewma_us.load(Ordering::Relaxed),
+            max_sojourn_ewma_us: self.max_sojourn_ewma_us.load(Ordering::Relaxed),
+        }
     }
 }
 

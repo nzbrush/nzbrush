@@ -221,7 +221,7 @@ impl ProviderPool {
                             &mut last_primary_auth_err,
                             &mut last_transport_err,
                         );
-                        drop(permit);
+                        provider.release_permit(permit);
                         match action {
                             StatErrorAction::AbortRequired(rf) => {
                                 return StatCheckResult::RequiredFailure(rf);
@@ -252,7 +252,7 @@ impl ProviderPool {
                                 );
                                 drop(conn);
                                 provider.record_conn_closed();
-                                drop(permit);
+                                provider.release_permit(permit);
                                 match action {
                                     StatErrorAction::AbortRequired(rf) => {
                                         return StatCheckResult::RequiredFailure(rf);
@@ -274,13 +274,13 @@ impl ProviderPool {
                     Ok(true) => {
                         provider.on_command_success();
                         self.checkin_conn(&provider, conn);
-                        drop(permit);
+                        provider.release_permit(permit);
                         return StatCheckResult::Found;
                     }
                     Ok(false) => {
                         provider.on_command_success();
                         self.checkin_conn(&provider, conn);
-                        drop(permit);
+                        provider.release_permit(permit);
                     }
                     Err(e) => {
                         let action = self.classify_stat_provider_error(
@@ -295,7 +295,7 @@ impl ProviderPool {
                         );
                         drop(conn);
                         provider.record_conn_closed();
-                        drop(permit);
+                        provider.release_permit(permit);
                         match action {
                             StatErrorAction::AbortRequired(rf) => {
                                 return StatCheckResult::RequiredFailure(rf);

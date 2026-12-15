@@ -681,12 +681,43 @@ impl ProviderRuntime {
         self.slots.generation()
     }
 
+    pub(super) fn max_connections(&self) -> usize {
+        self.slots.max_connections()
+    }
+
+    pub(super) fn has_shrink_debt(&self) -> bool {
+        self.slots.has_shrink_debt()
+    }
+
     pub fn has_idle_capacity(&self) -> bool {
         self.slots.has_idle_capacity()
     }
 
+    pub(super) fn try_acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.slots.try_acquire_permit()
+    }
+
     pub(super) async fn acquire_permit(&self) -> Option<OwnedSemaphorePermit> {
         self.slots.acquire_permit().await
+    }
+
+    pub(super) fn retire_permit_if_shrunk(
+        &self,
+        permit: OwnedSemaphorePermit,
+    ) -> Option<OwnedSemaphorePermit> {
+        self.slots.retire_permit_if_shrunk(permit)
+    }
+
+    pub(super) fn release_permit(&self, permit: OwnedSemaphorePermit) {
+        self.slots.release_permit(permit);
+    }
+
+    pub(super) async fn wait_permit_available(&self) {
+        self.slots.wait_permit_available().await;
+    }
+
+    pub(super) async fn wait_shrink_debt(&self) {
+        self.slots.wait_shrink_debt().await;
     }
 
     pub(super) fn pop_idle_conn(&self) -> Option<NntpConnection> {

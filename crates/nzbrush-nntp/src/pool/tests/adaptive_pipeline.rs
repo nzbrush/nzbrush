@@ -1473,3 +1473,519 @@ async fn fair_share_dispatch_pause_and_cancel_drain_cleanly_without_loss_or_hang
         );
     }
 }
+
+#[tokio::test]
+async fn dynamic_shrink_2_to_1_completes_without_deadlock() {
+    use crate::pool::dynamic_stream::FairShareWake;
+
+    // Unit-check: busy worker MUST NOT yield to permit-less idle waiters when `has_idle_capacity == false`,
+    // but MUST yield to an idle waiter that already holds a permit.
+    let mut state = make_test_group_state(&["shrink_solo"], &[true], &[2]);
+    state.idle_waiters = 1;
+    state.idle_waiters_by_provider = vec![1];
+    state.permit_idle_waiters_by_provider = vec![0];
+    state
+        .queue
+        .push_back(make_test_queued_item(0, "<no-cap-0@test>", 1));
+    let (popped, wake) = state.pop_for_provider_fair_with_capacity(0, None, true, false);
+    assert_eq!(
+        popped
+            .expect("busy worker must pop when waiter has no permit and pool has no idle capacity")
+            .item
+            .id,
+        0
+    );
+    assert_eq!(wake, FairShareWake::None);
+
+    state.permit_idle_waiters_by_provider = vec![1];
+    state
+        .queue
+        .push_back(make_test_queued_item(1, "<has-perm-1@test>", 1));
+    let (popped, wake) = state.pop_for_provider_fair_with_capacity(0, None, true, false);
+    assert!(
+        popped.is_none(),
+        "busy worker must yield to idle waiter that already holds a permit"
+    );
+    assert_eq!(wake, FairShareWake::One);
+
+    // End-to-end repro: 2 conns -> fetch 1 seg (worker A holds sole permit, worker B has none)
+    // -> live shrink 2 -> 1 -> send 2 more segs and close input; all 3 must complete cleanly.
+    let (ids, bodies) = make_numbered_bodies(
+        3,
+        |i| format!("<shrink21_{i}@test>"),
+        |i| format!("shrink-2-to-1-payload-{i}\r\n"),
+    );
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(10))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut cfg = make_server_cfg("shrink21_srv", port, 0, 2, 4);
+    cfg.adaptive_pipeline = true;
+    cfg.max_pipeline_depth = 4;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg.clone()],
+        ProxyConfig::default(),
+        4,
+        3,
+        0,
+        &[],
+    ));
+
+    let mut harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            max_inflight_hint: Some(4),
+            ..Default::default()
+        },
+        8,
+    );
+
+    let items = make_dyn_items(&ids, 64);
+    harness.send(items[0].clone()).await;
+    let first = harness
+        .recv_exact(1, Duration::from_secs(5), "shrink 2->1 first seg")
+        .await;
+    assert_eq!(first[0].id, 0);
+    assert_eq!(first[0].outcome.as_ref().unwrap(), &bodies[&ids[0]]);
+
+    // Shrink live from 2 connections to 1 connection while worker A holds the permit.
+    cfg.connections = 1;
+    pool.upsert_server(cfg);
+
+    harness.send(items[1].clone()).await;
+    harness.send(items[2].clone()).await;
+    harness.close_input();
+
+    let (rest, summary) = harness.collect_all_and_finish(Duration::from_secs(5)).await;
+    assert!(summary.cancelled_items.is_empty());
+    let mut got: HashMap<usize, Vec<u8>> = HashMap::new();
+    got.insert(first[0].id, first[0].outcome.as_ref().unwrap().clone());
+    for res in rest {
+        let body = res.outcome.expect("post-shrink article must succeed");
+        assert!(
+            got.insert(res.id, body).is_none(),
+            "duplicate emission for article {}",
+            res.id
+        );
+    }
+    assert_eq!(got.len(), 3);
+    for (i, mid) in ids.iter().enumerate() {
+        assert_eq!(&got[&i], &bodies[mid], "payload mismatch for article {i}");
+    }
+}
+
+#[tokio::test]
+async fn dynamic_shrink_8_to_2_completes_all_segments_once() {
+    let total = 64usize;
+    let window = 16usize;
+    let (ids, bodies) = make_numbered_bodies(
+        total,
+        |i| format!("<shrink82_{i}@test>"),
+        |i| format!("shrink-8-to-2-payload-{i:04}\r\n"),
+    );
+
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(12))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut cfg = make_server_cfg("shrink82_srv", port, 0, 8, 8);
+    cfg.adaptive_pipeline = true;
+    cfg.max_pipeline_depth = 8;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg.clone()],
+        ProxyConfig::default(),
+        8,
+        3,
+        0,
+        &[],
+    ));
+
+    let mut harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            max_inflight_hint: Some(window),
+            ..Default::default()
+        },
+        window + 8,
+    );
+
+    let mut pending = make_dyn_items(&ids, 64).into_iter();
+    let mut in_flight = 0usize;
+    while in_flight < window {
+        if let Some(item) = pending.next() {
+            harness.send(item).await;
+            in_flight += 1;
+        }
+    }
+
+    // Wait until multiple workers are actively connected before shrinking 8 -> 2 live.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while st.active_sessions.load(Ordering::Relaxed) < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    cfg.connections = 2;
+    pool.upsert_server(cfg);
+
+    let mut got: HashMap<usize, Vec<u8>> = HashMap::with_capacity(total);
+    while got.len() < total {
+        let res = tokio::time::timeout(Duration::from_secs(5), harness.res_rx.recv())
+            .await
+            .expect("timed out waiting for shrink 8->2 article")
+            .expect("result channel closed before all shrink 8->2 articles arrived");
+        let body = res.outcome.expect("shrink 8->2 article must succeed");
+        assert!(
+            got.insert(res.id, body).is_none(),
+            "duplicate emission for article {}",
+            res.id
+        );
+        in_flight = in_flight.saturating_sub(1);
+        if let Some(next_item) = pending.next() {
+            harness.send(next_item).await;
+            in_flight += 1;
+        } else if in_flight == 0 {
+            harness.close_input();
+        }
+    }
+
+    let summary = harness
+        .close_and_finish(Duration::from_secs(5), "shrink 8->2 finish")
+        .await;
+    assert!(summary.cancelled_items.is_empty());
+    assert_eq!(got.len(), total);
+    for (i, mid) in ids.iter().enumerate() {
+        assert_eq!(&got[&i], &bodies[mid], "payload mismatch for article {i}");
+    }
+
+    let prov = pool.providers.lock()[0].clone();
+    assert_eq!(prov.max_connections(), 2);
+    assert!(
+        !prov.has_shrink_debt(),
+        "all 6 excess permits must be retired after shrink 8->2"
+    );
+    assert!(
+        summary.pipeline_telemetry.max_observed_effective_depth > 2,
+        "fair-share depth cap must expand beyond 16/8=2 once provider shrinks to 2 connections, got {}",
+        summary.pipeline_telemetry.max_observed_effective_depth
+    );
+}
+
+#[tokio::test]
+async fn dynamic_shrink_with_high_priority_preemption_completes_cleanly() {
+    let normal_count = 32usize;
+    let hp_count = 12usize;
+    let (normal_ids, mut bodies) = make_numbered_bodies(
+        normal_count,
+        |i| format!("<shrink_hp_norm_{i}@test>"),
+        |i| format!("shrink-hp-normal-{i:04}\r\n"),
+    );
+    let (hp_ids, hp_bodies) = make_numbered_bodies(
+        hp_count,
+        |i| format!("<shrink_hp_urg_{i}@test>"),
+        |i| format!("shrink-hp-urgent-{i:04}\r\n"),
+    );
+    bodies.extend(hp_bodies);
+
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(15))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut cfg = make_server_cfg("shrink_hp_srv", port, 0, 4, 4);
+    cfg.adaptive_pipeline = false;
+    cfg.max_pipeline_depth = 4;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg.clone()],
+        ProxyConfig::default(),
+        4,
+        3,
+        0,
+        &[],
+    ));
+
+    let mut normal_harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            high_priority: false,
+            max_inflight_hint: Some(8),
+            ..Default::default()
+        },
+        normal_count + 4,
+    );
+    normal_harness
+        .send_all(make_dyn_items(&normal_ids, 64))
+        .await;
+    normal_harness.close_input();
+
+    // Wait until normal workers are actively connected.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while st.active_sessions.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Shrink 4 -> 2 and launch a concurrent high-priority stream, then shrink again 2 -> 1.
+    cfg.connections = 2;
+    pool.upsert_server(cfg.clone());
+
+    let mut hp_harness = DynamicStreamHarness::spawn(
+        &pool,
+        FetchStreamOptions {
+            high_priority: true,
+            ..Default::default()
+        },
+        hp_count + 4,
+    );
+    hp_harness.send_all(make_dyn_items(&hp_ids, 64)).await;
+    hp_harness.close_input();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    cfg.connections = 1;
+    pool.upsert_server(cfg);
+
+    let ((hp_res, hp_summary), (norm_res, norm_summary)) = tokio::join!(
+        hp_harness.collect_all_and_finish(Duration::from_secs(8)),
+        normal_harness.collect_all_and_finish(Duration::from_secs(8)),
+    );
+
+    assert!(hp_summary.cancelled_items.is_empty());
+    assert!(norm_summary.cancelled_items.is_empty());
+    assert_eq!(hp_res.len(), hp_count);
+    assert_eq!(norm_res.len(), normal_count);
+
+    let mut hp_seen = HashSet::new();
+    for res in hp_res {
+        assert!(hp_seen.insert(res.id), "duplicate HP article {}", res.id);
+        assert_eq!(
+            res.outcome.expect("HP article must succeed"),
+            bodies[&hp_ids[res.id]]
+        );
+    }
+    let mut norm_seen = HashSet::new();
+    for res in norm_res {
+        assert!(
+            norm_seen.insert(res.id),
+            "duplicate normal article {}",
+            res.id
+        );
+        assert_eq!(
+            res.outcome.expect("normal article must succeed"),
+            bodies[&normal_ids[res.id]]
+        );
+    }
+}
+
+#[tokio::test]
+async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
+    use crate::pool::adaptive_depth::StreamPipelineTelemetry;
+    use crate::pool::dynamic_stream::pop_or_wait_dynamic_work;
+
+    let provider = ProviderRuntime::new(make_server_cfg("starve_cancel_srv", 119, 0, 1, 2), None);
+    let stream_tel = StreamPipelineTelemetry::new(0);
+    let shared = Arc::new(Mutex::new(make_test_group_state(
+        &["starve_cancel_srv"],
+        &[true],
+        &[1],
+    )));
+    let work_notify = Arc::new(Notify::new());
+    let control = StreamControl::new();
+    let internal_stop = AtomicBool::new(false);
+    let feeder_done = AtomicBool::new(false);
+
+    let cancelled = tokio::select! {
+        biased;
+        _ = tokio::time::sleep(Duration::from_millis(35)) => true,
+        _ = pop_or_wait_dynamic_work(
+            &provider,
+            true,
+            true,
+            Some(&stream_tel),
+            &shared,
+            0,
+            &work_notify,
+            &control,
+            &internal_stop,
+            &feeder_done,
+        ) => false,
+    };
+    assert!(cancelled, "select must cancel pop_or_wait_dynamic_work mid-wait");
+
+    let provider_wait_us = provider.worker_starved_wait_us();
+    let stream_wait_us = stream_tel.snapshot(0).worker_starved_wait_us;
+    assert!(
+        provider_wait_us >= 25_000,
+        "provider worker_starved_wait_us must be recorded on cancellation Drop, got {provider_wait_us}"
+    );
+    assert!(
+        stream_wait_us >= 25_000,
+        "stream worker_starved_wait_us must be recorded on cancellation Drop, got {stream_wait_us}"
+    );
+    let st = shared.lock();
+    assert_eq!(st.idle_waiters, 0);
+    assert_eq!(st.idle_waiters_by_provider[0], 0);
+    assert_eq!(st.permit_idle_waiters_by_provider[0], 0);
+}
+
+#[tokio::test]
+async fn concurrent_fetch_stream_by_file_isolates_per_stream_pipeline_telemetry() {
+    let a_count = 4usize;
+    let b_count = 24usize;
+    let (a_ids, mut bodies) = make_numbered_bodies(
+        a_count,
+        |i| format!("<iso_a_{i}@test>"),
+        |i| format!("isolated-stream-a-{i:04}\r\n"),
+    );
+    let (b_ids, b_bodies) = make_numbered_bodies(
+        b_count,
+        |i| format!("<iso_b_{i}@test>"),
+        |i| format!("isolated-stream-b-{i:04}\r\n"),
+    );
+    bodies.extend(b_bodies);
+
+    let st = MockServerState::raw(bodies.clone())
+        .with_delay(Duration::from_millis(20))
+        .into_arc();
+    let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+    let mut cfg = make_server_cfg("iso_srv", port, 0, 5, 6);
+    cfg.adaptive_pipeline = false;
+    cfg.max_pipeline_depth = 6;
+
+    let pool = Arc::new(ProviderPool::new(
+        vec![cfg],
+        ProxyConfig::default(),
+        6,
+        3,
+        0,
+        &[],
+    ));
+
+    // Stream A: 1 connection, fair-share cap 1 -> effective depth strictly 1, no starvation pause.
+    let (a_work_tx, a_work_rx) = mpsc::channel::<(DynamicWorkItem, Option<i64>)>(16);
+    let (a_res_tx, mut a_res_rx) = mpsc::channel::<FetchWorkResult>(16);
+    for item in make_dyn_items(&a_ids, 64) {
+        a_work_tx.send((item, None)).await.unwrap();
+    }
+    drop(a_work_tx);
+
+    // Stream B: 4 connections, fair-share cap 6 -> effective depth 6, plus deliberate starvation gap.
+    let (b_work_tx, b_work_rx) = mpsc::channel::<(DynamicWorkItem, Option<i64>)>(32);
+    let (b_res_tx, mut b_res_rx) = mpsc::channel::<FetchWorkResult>(32);
+    let b_items = make_dyn_items(&b_ids, 64);
+    for item in b_items.iter().take(4).cloned() {
+        b_work_tx.send((item, None)).await.unwrap();
+    }
+
+    let pool_a = Arc::clone(&pool);
+    let stream_a = tokio::spawn(async move {
+        pool_a
+            .fetch_stream_by_file(
+                a_work_rx,
+                FetchStreamOptions {
+                    max_connections: 1,
+                    max_inflight_hint: Some(1),
+                    ..Default::default()
+                },
+                a_res_tx,
+                StreamControl::new(),
+            )
+            .await
+    });
+
+    let pool_b = Arc::clone(&pool);
+    let stream_b = tokio::spawn(async move {
+        pool_b
+            .fetch_stream_by_file(
+                b_work_rx,
+                FetchStreamOptions {
+                    max_connections: 4,
+                    max_inflight_hint: Some(24),
+                    ..Default::default()
+                },
+                b_res_tx,
+                StreamControl::new(),
+            )
+            .await
+    });
+
+    // Drain Stream B's first 4 articles, starve Stream B's open workers for 60 ms, reset global
+    // pool telemetry mid-flight (verifying per-stream immunity), then feed Stream B's rest.
+    let mut b_got = HashMap::new();
+    while b_got.len() < 4 {
+        let res = tokio::time::timeout(Duration::from_secs(5), b_res_rx.recv())
+            .await
+            .expect("timed out waiting for stream B wave 1")
+            .expect("stream B closed early");
+        b_got.insert(res.id, res.outcome.expect("stream B wave 1 must succeed"));
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    pool.reset_pipeline_telemetry();
+    for item in b_items.into_iter().skip(4) {
+        b_work_tx.send((item, None)).await.unwrap();
+    }
+    drop(b_work_tx);
+
+    let mut a_got = HashMap::new();
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(5), a_res_rx.recv())
+        .await
+        .expect("timed out draining stream A")
+    {
+        a_got.insert(res.id, res.outcome.expect("stream A article must succeed"));
+    }
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(5), b_res_rx.recv())
+        .await
+        .expect("timed out draining stream B")
+    {
+        b_got.insert(res.id, res.outcome.expect("stream B article must succeed"));
+    }
+
+    let summary_a = stream_a.await.unwrap();
+    let summary_b = stream_b.await.unwrap();
+    assert_eq!(a_got.len(), a_count);
+    assert_eq!(b_got.len(), b_count);
+
+    let tel_a = summary_a.pipeline_telemetry;
+    let tel_b = summary_b.pipeline_telemetry;
+    assert_eq!(
+        tel_a.max_observed_effective_depth, 1,
+        "stream A depth must remain isolated at 1 despite concurrent depth-6 stream B, got {tel_a:?}"
+    );
+    assert!(
+        tel_a.avg_effective_pipeline_depth() <= 1.01,
+        "stream A avg depth must stay <= 1.0, got {:.3}",
+        tel_a.avg_effective_pipeline_depth()
+    );
+    assert_eq!(
+        tel_b.max_observed_effective_depth, 6,
+        "stream B depth must reflect its own depth-6 pipelining, got {tel_b:?}"
+    );
+    assert!(
+        tel_b.avg_effective_pipeline_depth() >= 5.0,
+        "stream B avg depth must stay >= 5.0, got {:.3}",
+        tel_b.avg_effective_pipeline_depth()
+    );
+    assert!(
+        tel_b.worker_active_conn_us > tel_a.worker_active_conn_us,
+        "4-conn stream B active conn time ({}) must exceed 1-conn stream A ({})",
+        tel_b.worker_active_conn_us,
+        tel_a.worker_active_conn_us
+    );
+    assert!(
+        tel_b.worker_starved_wait_us >= 30_000,
+        "stream B must record its own starved wait (>= 30ms), got {}",
+        tel_b.worker_starved_wait_us
+    );
+    assert_eq!(
+        tel_a.worker_starved_wait_us, 0,
+        "stream A (all work queued before start) must have 0 starved wait despite concurrent stream B starvation, got {}",
+        tel_a.worker_starved_wait_us
+    );
+    assert!(tel_a.max_first_byte_rtt_ewma_us > 0);
+    assert!(tel_a.max_sojourn_ewma_us > 0);
+    assert!(tel_b.max_first_byte_rtt_ewma_us > 0);
+    assert!(tel_b.max_sojourn_ewma_us > 0);
+}
