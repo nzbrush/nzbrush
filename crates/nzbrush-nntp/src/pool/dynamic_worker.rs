@@ -6,6 +6,7 @@ use super::dynamic_stream::{
     wait_for_permit_or_stream_done, DynamicGroupState, DynamicPermitAcquire, DynamicQueuedItem,
     FairShareWake, NextDynamicGroup, TerminalErrorEntry,
 };
+use super::slots::DynamicGroupNotify;
 use super::{
     safe_nntp_err, ArticleProviderContext, AsyncDecodeBudget, FetchWorkResult, ProviderPool,
     ProviderRuntime, StreamControl,
@@ -19,7 +20,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 /// RAII wrapper keeping `ProviderRuntime` and per-stream time-weighted active worker connection
 /// gauges exact across normal checkins, reconnect drops, high-priority yields, and cancellations.
@@ -144,7 +145,7 @@ impl ProviderPool {
         max_tries: usize,
         article_ctx: ArticleProviderContext,
         shared: Arc<Mutex<DynamicGroupState>>,
-        work_notify: Arc<Notify>,
+        work_notify: Arc<DynamicGroupNotify>,
         downstream_groups: Arc<[NextDynamicGroup]>,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
@@ -184,7 +185,7 @@ impl ProviderPool {
         max_tries: usize,
         article_ctx: ArticleProviderContext,
         shared: Arc<Mutex<DynamicGroupState>>,
-        work_notify: Arc<Notify>,
+        work_notify: Arc<DynamicGroupNotify>,
         downstream_groups: Arc<[NextDynamicGroup]>,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
@@ -198,7 +199,7 @@ impl ProviderPool {
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
-            work_notify: &'a Notify,
+            work_notify: &'a DynamicGroupNotify,
             p_idx: usize,
             active: bool,
         }

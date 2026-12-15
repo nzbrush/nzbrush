@@ -4,6 +4,7 @@ mod dynamic_failover;
 mod dynamic_workers;
 mod retention_and_proxy;
 mod retry_and_pipeline;
+mod shrink_open_input;
 mod static_stream;
 
 use super::dynamic_stream::{DynamicGroupState, DynamicQueuedItem};
@@ -896,6 +897,7 @@ pub(super) fn make_test_group_state(
         queue: VecDeque::new(),
         in_flight_total: 0,
         idle_waiters: 0,
+        permit_waiters: 0,
         idle_waiters_by_provider: vec![0; n],
         permit_idle_waiters_by_provider: vec![0; n],
         tier_activated: true,

@@ -3,6 +3,7 @@ use super::dynamic_stream::{
     requeue_or_route_dynamic_item, route_dynamic_after_provider_done, wait_dynamic_stop_sending,
     DynamicGroupState, DynamicQueuedItem, LimitEscalator, NextDynamicGroup, TerminalErrorEntry,
 };
+use super::slots::DynamicGroupNotify;
 use super::{
     safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderAuthFailure, ProviderPool,
     ProviderRuntime, ProviderWaitScope, RequiredServerFailure, StreamControl,
@@ -12,7 +13,7 @@ use crate::protocol::NntpError;
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 pub(super) enum ConnRecovery {
     Retry,
@@ -33,7 +34,7 @@ pub(super) struct DynamicWorkerCtx<'a> {
     send_group: bool,
     article_ctx: &'a ArticleProviderContext,
     shared: &'a Mutex<DynamicGroupState>,
-    work_notify: &'a Notify,
+    work_notify: &'a DynamicGroupNotify,
     downstream_groups: &'a [NextDynamicGroup],
     control: &'a StreamControl,
     internal_stop: &'a AtomicBool,
@@ -46,7 +47,7 @@ impl<'a> DynamicWorkerCtx<'a> {
         article_ctx: &'a ArticleProviderContext,
         group_io: (
             &'a Mutex<DynamicGroupState>,
-            &'a Notify,
+            &'a DynamicGroupNotify,
             &'a [NextDynamicGroup],
         ),
         stop_io: (&'a StreamControl, &'a AtomicBool),
@@ -144,7 +145,7 @@ impl<'a> DynamicWorkerCtx<'a> {
         release_permit();
         let mut woke_for_ramp = false;
         loop {
-            let notified = self.work_notify.notified();
+            let notified = self.work_notify.lifecycle_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {

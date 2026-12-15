@@ -1,3 +1,4 @@
+use super::super::slots::DynamicGroupNotify;
 use super::*;
 
 fn encode_test_yenc(payload: &[u8], name: &str) -> Vec<u8> {
@@ -721,8 +722,11 @@ async fn test_flush_group_stragglers_whitebox_routes_without_polluting_tried_pro
         VecDeque::from([item_untried, item_tried_a]),
     );
     let downstream = make_state(&["backup"], VecDeque::new());
-    let downstream_groups: Vec<NextDynamicGroup> =
-        vec![(Arc::clone(&downstream), Arc::new(Notify::new()), 1usize)];
+    let downstream_groups: Vec<NextDynamicGroup> = vec![(
+        Arc::clone(&downstream),
+        Arc::new(DynamicGroupNotify::new()),
+        1usize,
+    )];
 
     let (result_tx, mut result_rx) = mpsc::channel::<FetchWorkResult>(8);
     let control = StreamControl::new();

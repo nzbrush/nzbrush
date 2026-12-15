@@ -1,3 +1,4 @@
+use super::super::slots::DynamicGroupNotify;
 use super::*;
 
 #[tokio::test]
@@ -382,7 +383,7 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
         st.queue = VecDeque::from([item0, item1_straggler]);
         st.input_closed = true;
         let shared = Arc::new(Mutex::new(st));
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let downstream_groups: Arc<[NextDynamicGroup]> = Arc::from([]);
 
         let (result_tx, mut result_rx) = mpsc::channel::<FetchWorkResult>(1);
@@ -553,7 +554,7 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // Subcase A: last live worker exits with closed input -> provider marked dead and notified.
     {
         let shared = make_group(1, true);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -591,7 +592,7 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // Subcase B: non-last live worker exits with closed input and in_flight_total == 0.
     {
         let shared = make_group(2, true);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -631,7 +632,7 @@ async fn test_dynamic_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // Subcase C: last live worker exits while `input_closed == false`.
     {
         let shared = make_group(1, false);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -704,7 +705,7 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
         &[true],
         &[1],
     )));
-    let downstream_notify = Arc::new(Notify::new());
+    let downstream_notify = Arc::new(DynamicGroupNotify::new());
     let downstream_woke = downstream_notify.notified();
     tokio::pin!(downstream_woke);
     downstream_woke.as_mut().enable();
@@ -719,7 +720,7 @@ async fn test_handle_dynamic_conn_error_dead_provider_connect_limit_exits_cleanl
 
     let mut local_in_flight = VecDeque::new();
     let mut to_send = Vec::new();
-    let work_notify = Notify::new();
+    let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
     let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
@@ -797,7 +798,7 @@ async fn test_parked_excess_dynamic_worker_exits_when_only_done_items_remain_in_
     let mut st = make_test_group_state(&["prov_a", "prov_b"], &[true, false], &[2, 0]);
     st.queue.push_back(item_for_a);
     let shared = Arc::new(Mutex::new(st));
-    let work_notify = Arc::new(Notify::new());
+    let work_notify = Arc::new(DynamicGroupNotify::new());
     let downstream_groups: Arc<[NextDynamicGroup]> = Arc::from([]);
     let (result_tx, _result_rx) = mpsc::channel::<FetchWorkResult>(4);
     let feeder_done = Arc::new(AtomicBool::new(false));
@@ -892,7 +893,7 @@ async fn test_dynamic_worker_hp_yield_exits_immediately_when_provider_dead() {
             2,
             ArticleProviderContext::default(),
             Arc::clone(&shared),
-            Arc::new(Notify::new()),
+            Arc::new(DynamicGroupNotify::new()),
             downstream_groups,
             result_tx,
             StreamControl::new(),
@@ -925,7 +926,7 @@ async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
         &[true],
         &[1],
     )));
-    let backup_notify = Arc::new(Notify::new());
+    let backup_notify = Arc::new(DynamicGroupNotify::new());
     let backup_woke = backup_notify.notified();
     tokio::pin!(backup_woke);
     backup_woke.as_mut().enable();
@@ -936,7 +937,7 @@ async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
     let mut item = make_test_queued_item(42, "<m3-unsent-dead-group@test>", 1);
     item.attempts_by_provider = vec![1];
     let mut to_send = vec![item];
-    let work_notify = Notify::new();
+    let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
     let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();

@@ -1,4 +1,5 @@
 use super::adaptive_depth::StreamPipelineTelemetry;
+use super::slots::DynamicGroupNotify;
 use super::{
     ArticleProviderContext, DynamicWorkItem, FetchStreamOptions, FetchStreamSummary, FetchWorkItem,
     FetchWorkResult, ProviderAuthFailure, ProviderPool, ProviderRuntime, ProviderWaitScope,
@@ -322,6 +323,7 @@ impl ProviderPool {
                     queue: VecDeque::new(),
                     in_flight_total: 0,
                     idle_waiters: 0,
+                    permit_waiters: 0,
                     idle_waiters_by_provider: vec![0; n_prov],
                     permit_idle_waiters_by_provider: vec![0; n_prov],
                     tier_activated: g_idx == 0,
@@ -344,8 +346,9 @@ impl ProviderPool {
                 }))
             })
             .collect();
-        let group_notifies: Vec<Arc<Notify>> =
-            (0..num_groups).map(|_| Arc::new(Notify::new())).collect();
+        let group_notifies: Vec<Arc<DynamicGroupNotify>> = (0..num_groups)
+            .map(|_| Arc::new(DynamicGroupNotify::new()))
+            .collect();
 
         // Feeder routes dynamically pushed items directly to the first group that still has at
         // least one alive non-excluded provider, carrying any limit/auth provenance from dead
@@ -381,6 +384,7 @@ impl ProviderPool {
                     pushed: usize,
                     force_broadcast: bool,
                     idle_waiters: usize,
+                    has_permit_waiters: bool,
                 }
 
                 let flush_batch_wakes = |wakes: &mut [GroupBatchWake]| {
@@ -393,7 +397,10 @@ impl ProviderPool {
                         } else {
                             let count = wake.pushed.min(wake.idle_waiters);
                             for _ in 0..count {
-                                all_notifies[g].notify_one();
+                                all_notifies[g].notify_work_one();
+                            }
+                            if wake.has_permit_waiters {
+                                all_notifies[g].notify_lifecycle_waiters();
                             }
                         }
                         *wake = GroupBatchWake::default();
@@ -485,6 +492,7 @@ impl ProviderPool {
                                     batch_wakes[g].pushed += 1;
                                 }
                                 batch_wakes[g].idle_waiters = st.idle_waiters;
+                                batch_wakes[g].has_permit_waiters |= st.permit_waiters > 0;
                                 break;
                             }
                             if carried_limit.is_none() {
@@ -686,6 +694,7 @@ impl ProviderPool {
                                 st.queue.push_back(q);
                                 batch_wakes[g].pushed += 1;
                                 batch_wakes[g].idle_waiters = st.idle_waiters;
+                                batch_wakes[g].has_permit_waiters |= st.permit_waiters > 0;
                                 break;
                             }
                             if done_providers.iter().any(|&done| !done) {
@@ -903,7 +912,7 @@ impl ProviderPool {
                 // fails over (or is routed directly after earlier groups die) before spawning workers.
                 if g_idx > 0 {
                     loop {
-                        let notified = work_notify.notified();
+                        let notified = work_notify.lifecycle_notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         {
@@ -1074,7 +1083,7 @@ impl ProviderPool {
                     }
                 } else {
                     loop {
-                        let notified = work_notify.notified();
+                        let notified = work_notify.lifecycle_notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         if feeder_done.load(Ordering::Acquire)
@@ -1189,7 +1198,11 @@ pub(super) fn allocate_group_workers(caps: &[usize], max_connections: usize) -> 
     conns
 }
 
-pub(super) type NextDynamicGroup = (Arc<Mutex<DynamicGroupState>>, Arc<Notify>, usize);
+pub(super) type NextDynamicGroup = (
+    Arc<Mutex<DynamicGroupState>>,
+    Arc<DynamicGroupNotify>,
+    usize,
+);
 pub(super) type TerminalErrorEntry = (FetchWorkItem, Option<(String, NntpError)>, Vec<String>);
 
 pub(super) struct DynamicQueuedItem {
@@ -1231,6 +1244,7 @@ pub(super) struct DynamicGroupState {
     pub(super) queue: VecDeque<DynamicQueuedItem>,
     pub(super) in_flight_total: usize,
     pub(super) idle_waiters: usize,
+    pub(super) permit_waiters: usize,
     pub(super) idle_waiters_by_provider: Vec<usize>,
     pub(super) permit_idle_waiters_by_provider: Vec<usize>,
     pub(super) tier_activated: bool,
@@ -1380,10 +1394,10 @@ pub(super) enum FairShareWake {
 
 impl FairShareWake {
     #[inline]
-    pub(super) fn notify(self, work_notify: &Notify) {
+    pub(super) fn notify(self, work_notify: &DynamicGroupNotify) {
         match self {
             Self::None => {}
-            Self::One => work_notify.notify_one(),
+            Self::One => work_notify.notify_work_one(),
             Self::All => work_notify.notify_waiters(),
         }
     }
@@ -1427,7 +1441,7 @@ pub(super) fn try_pop_dynamic_work(
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     required_group: Option<&str>,
-    work_notify: &Notify,
+    work_notify: &DynamicGroupNotify,
     has_idle_capacity: bool,
 ) -> Option<DynamicQueuedItem> {
     let (item, wake) = shared.lock().pop_for_provider_fair_with_capacity(
@@ -1452,15 +1466,25 @@ pub(super) async fn wait_for_permit_or_stream_done(
     provider: &ProviderRuntime,
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
-    work_notify: &Notify,
+    work_notify: &DynamicGroupNotify,
     control: &StreamControl,
     internal_stop: &AtomicBool,
     feeder_done: &AtomicBool,
     high_priority: bool,
 ) -> DynamicPermitAcquire {
+    struct PermitWaiterGuard<'a>(&'a Mutex<DynamicGroupState>);
+    impl Drop for PermitWaiterGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.lock();
+            st.permit_waiters = st.permit_waiters.saturating_sub(1);
+        }
+    }
+    shared.lock().permit_waiters += 1;
+    let _permit_waiter_guard = PermitWaiterGuard(shared);
+
     let mut hp_guard = None;
     loop {
-        let notified = work_notify.notified();
+        let notified = work_notify.lifecycle_notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
@@ -1615,7 +1639,7 @@ pub(super) fn requeue_dynamic_unsent(
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
     to_send: &mut Vec<DynamicQueuedItem>,
-    work_notify: &Notify,
+    work_notify: &DynamicGroupNotify,
     downstream_groups: &[NextDynamicGroup],
     control: &StreamControl,
     internal_stop: &AtomicBool,
@@ -1690,7 +1714,7 @@ pub(super) async fn pop_or_wait_dynamic_work(
     stream_telemetry: Option<&StreamPipelineTelemetry>,
     shared: &Mutex<DynamicGroupState>,
     p_idx: usize,
-    work_notify: &Notify,
+    work_notify: &DynamicGroupNotify,
     control: &StreamControl,
     internal_stop: &AtomicBool,
     feeder_done: &AtomicBool,
@@ -1729,7 +1753,7 @@ pub(super) async fn pop_or_wait_dynamic_work(
     }
 
     loop {
-        let notified = work_notify.notified();
+        let notified = work_notify.work_notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 

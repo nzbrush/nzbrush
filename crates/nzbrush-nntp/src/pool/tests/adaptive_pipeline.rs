@@ -1783,6 +1783,7 @@ async fn dynamic_shrink_with_high_priority_preemption_completes_cleanly() {
 async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
     use crate::pool::adaptive_depth::StreamPipelineTelemetry;
     use crate::pool::dynamic_stream::pop_or_wait_dynamic_work;
+    use crate::pool::slots::DynamicGroupNotify;
 
     let provider = ProviderRuntime::new(make_server_cfg("starve_cancel_srv", 119, 0, 1, 2), None);
     let stream_tel = StreamPipelineTelemetry::new(0);
@@ -1791,7 +1792,7 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
         &[true],
         &[1],
     )));
-    let work_notify = Arc::new(Notify::new());
+    let work_notify = Arc::new(DynamicGroupNotify::new());
     let control = StreamControl::new();
     let internal_stop = AtomicBool::new(false);
     let feeder_done = AtomicBool::new(false);
@@ -1812,7 +1813,10 @@ async fn pop_or_wait_starved_wait_recorded_on_cancellation() {
             &feeder_done,
         ) => false,
     };
-    assert!(cancelled, "select must cancel pop_or_wait_dynamic_work mid-wait");
+    assert!(
+        cancelled,
+        "select must cancel pop_or_wait_dynamic_work mid-wait"
+    );
 
     let provider_wait_us = provider.worker_starved_wait_us();
     let stream_wait_us = stream_tel.snapshot(0).worker_starved_wait_us;

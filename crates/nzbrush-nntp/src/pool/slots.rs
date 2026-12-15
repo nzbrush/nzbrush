@@ -5,6 +5,55 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
+/// Dual-channel group notification separating runnable work waiters (`work`) from
+/// permit-less / ramp-parked / tier-lifecycle waiters (`lifecycle`) so `notify_work_one()`
+/// can never be intercepted by a worker that lacks a connection permit.
+pub(super) struct DynamicGroupNotify {
+    work: Notify,
+    lifecycle: Notify,
+}
+
+impl DynamicGroupNotify {
+    pub(super) fn new() -> Self {
+        Self {
+            work: Notify::new(),
+            lifecycle: Notify::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn work_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.work.notified()
+    }
+
+    #[inline]
+    pub(super) fn lifecycle_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.lifecycle.notified()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.lifecycle.notified()
+    }
+
+    #[inline]
+    pub(super) fn notify_work_one(&self) {
+        self.work.notify_one();
+    }
+
+    #[inline]
+    pub(super) fn notify_lifecycle_waiters(&self) {
+        self.lifecycle.notify_waiters();
+    }
+
+    #[inline]
+    pub(super) fn notify_waiters(&self) {
+        self.work.notify_waiters();
+        self.lifecycle.notify_waiters();
+    }
+}
+
 /// RAII guard tracking an in-flight TCP/TLS connect attempt on a provider.
 pub(super) struct ConnectInFlightGuard<'a> {
     counter: &'a AtomicUsize,

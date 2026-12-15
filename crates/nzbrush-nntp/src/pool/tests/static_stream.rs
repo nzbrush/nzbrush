@@ -1,3 +1,4 @@
+use super::super::slots::DynamicGroupNotify;
 use super::*;
 
 #[tokio::test]
@@ -75,7 +76,7 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // marked dead and work_notify fired.
     {
         let shared = make_group(1, 0);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -114,7 +115,7 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // stays alive and work_notify still fires.
     {
         let shared = make_group(2, 0);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -153,7 +154,7 @@ async fn test_stream_live_worker_guard_drop_marks_exhausted_dead_and_wakes() {
     // must mark provider dead and wake work_notify.
     {
         let shared = make_group(1, 1);
-        let work_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(DynamicGroupNotify::new());
         let woke = work_notify.notified();
         tokio::pin!(woke);
         woke.as_mut().enable();
@@ -237,8 +238,11 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
             &[true],
             &[1],
         )));
-        let groups: Vec<NextDynamicGroup> =
-            vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1usize)];
+        let groups: Vec<NextDynamicGroup> = vec![(
+            Arc::clone(&backup),
+            Arc::new(DynamicGroupNotify::new()),
+            1usize,
+        )];
         (backup, groups)
     };
 
@@ -254,7 +258,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
 
         let mut local_in_flight = VecDeque::new();
         let mut to_send = Vec::new();
-        let work_notify = Notify::new();
+        let work_notify = DynamicGroupNotify::new();
         let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
@@ -320,7 +324,7 @@ async fn test_handle_stream_conn_error_dead_provider_connect_limit_exits_and_pre
 
         let mut local_in_flight = VecDeque::from([collateral_item]);
         let mut to_send = Vec::new();
-        let work_notify = Notify::new();
+        let work_notify = DynamicGroupNotify::new();
         let control = StreamControl::new();
         let internal_stop = AtomicBool::new(false);
         let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
@@ -387,7 +391,8 @@ fn test_stream_requeue_or_fallthrough_routes_and_inherits_group_limit_when_dead(
             &[true],
             &[1],
         )));
-        let groups: Vec<NextDynamicGroup> = vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
+        let groups: Vec<NextDynamicGroup> =
+            vec![(Arc::clone(&backup), Arc::new(DynamicGroupNotify::new()), 1)];
         (backup, groups)
     };
 
@@ -487,14 +492,14 @@ async fn test_handle_stream_conn_error_transient_exits_when_provider_dead() {
         &[1],
     )));
     let downstream_groups: Vec<NextDynamicGroup> =
-        vec![(Arc::clone(&backup), Arc::new(Notify::new()), 1)];
+        vec![(Arc::clone(&backup), Arc::new(DynamicGroupNotify::new()), 1)];
 
     let mut item_with_attempts_1 = make_test_queued_item(31, "<s6-transient-dead@test>", 1);
     item_with_attempts_1.attempts_by_provider = vec![1];
 
     let mut local_in_flight = VecDeque::new();
     let mut to_send = Vec::new();
-    let work_notify = Notify::new();
+    let work_notify = DynamicGroupNotify::new();
     let control = StreamControl::new();
     let internal_stop = AtomicBool::new(false);
     let mut terminal_errors: Vec<TerminalErrorEntry> = Vec::new();
