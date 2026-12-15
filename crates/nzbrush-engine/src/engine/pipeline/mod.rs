@@ -444,7 +444,7 @@ impl NzbEngine {
 
     pub(super) async fn run_pre_check(&self, job: &mut JobRecord) -> Result<PreCheckOutcome> {
         let is_removed = || {
-            self.cancelled_jobs.lock().contains(&job.nzo_id)
+            self.is_job_cancelled(&job.nzo_id)
                 || matches!(self.store.get_job(&job.nzo_id), Ok(None))
         };
         if is_removed() {
@@ -704,7 +704,7 @@ impl NzbEngine {
                 }
                 PreCheckOutcome::Interrupted => {
                     if !self.is_shutdown_requested()
-                        && self.paused_jobs.lock().contains(&job.nzo_id)
+                        && self.is_job_paused(&job.nzo_id)
                         && matches!(self.store.get_job(&job.nzo_id), Ok(Some(_)))
                     {
                         job.paused = true;
@@ -744,7 +744,7 @@ impl NzbEngine {
         self.sync_pool_server_stats();
 
         let is_job_removed = || {
-            self.cancelled_jobs.lock().contains(&job.nzo_id)
+            self.is_job_cancelled(&job.nzo_id)
                 || matches!(self.store.get_job(&job.nzo_id), Ok(None))
         };
 
@@ -760,7 +760,7 @@ impl NzbEngine {
                         "Download cancelled"
                     );
                 } else {
-                    if self.paused_jobs.lock().contains(&job.nzo_id) {
+                    if self.is_job_paused(&job.nzo_id) {
                         job.paused = true;
                         job.status = JobStatus::Paused;
                     } else {
@@ -857,7 +857,7 @@ impl NzbEngine {
             }
             DownloadPhaseOutcome::PausedByUser | DownloadPhaseOutcome::PausedByShutdown => {
                 let is_shutdown = matches!(dl_outcome, DownloadPhaseOutcome::PausedByShutdown);
-                let job_explicitly_paused = self.paused_jobs.lock().contains(&job.nzo_id);
+                let job_explicitly_paused = self.is_job_paused(&job.nzo_id);
                 if job_explicitly_paused {
                     job.paused = true;
                     job.status = JobStatus::Paused;
@@ -890,6 +890,8 @@ impl NzbEngine {
                     self.pool.disconnect_idle().await;
                     self.pool.clear_speed_meter();
                 }
+                drop(_guard);
+                self.run_post_job_housekeeping();
                 Ok(true)
             }
             DownloadPhaseOutcome::PausedByRequiredServer(req_fail) => {
@@ -1048,6 +1050,7 @@ impl NzbEngine {
                 // Release download claim before notifying so concurrent PP worker immediately picks up this job
                 // while the download worker starts downloading the next job in the queue!
                 drop(_guard);
+                self.run_post_job_housekeeping();
                 self.notify_queue();
                 Ok(true)
             }
@@ -1366,6 +1369,7 @@ impl NzbEngine {
             )
             .await?;
             drop(_guard);
+            self.run_post_job_housekeeping();
             self.check_idle_and_end_of_queue().await?;
             return Ok(true);
         }
@@ -1590,6 +1594,7 @@ impl NzbEngine {
         }
 
         drop(_guard);
+        self.run_post_job_housekeeping();
         self.check_idle_and_end_of_queue().await?;
         Ok(true)
     }
@@ -1629,6 +1634,7 @@ impl NzbEngine {
                 self.pool.disconnect_idle().await;
             }
             if self.queue_was_active.swap(false, Ordering::SeqCst) {
+                self.run_post_job_housekeeping();
                 let completed_cnt = self.completed_since_idle.swap(0, Ordering::SeqCst);
                 let processed_cnt = self.processed_since_idle.swap(0, Ordering::SeqCst);
                 if processed_cnt > 0 {

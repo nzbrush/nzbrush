@@ -63,12 +63,13 @@ use nzbrush_core::state::{
     JobStatus, QueueRepairReport, RssItemRecord, ScriptLogRecord, SegmentState, ServerStatsRecord,
     StageLogEntry, StateStore, WarningEntry,
 };
+pub use nzbrush_core::storage::ArticleBufPoolStats;
 use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
 use nzbrush_nntp::client::NntpConnection;
 use nzbrush_nntp::pool::{
-    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, ProviderAuthFailure,
-    ProviderPool, ProviderWaitScope, RequiredServerFailure, StreamControl,
+    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, PoolPipelineTelemetry,
+    ProviderAuthFailure, ProviderPool, ProviderWaitScope, RequiredServerFailure, StreamControl,
     TemporaryProviderUnavailable,
 };
 use nzbrush_nntp::protocol::NntpError;
@@ -234,6 +235,16 @@ pub struct RssPreviewReport {
     pub url_errors: Vec<(String, String)>,
 }
 
+/// Lock-free aggregate NNTP pipeline telemetry snapshot exposed in [`EngineDiagnostics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NntpPipelineDiagnostics {
+    pub max_observed_effective_depth: usize,
+    pub worker_starved_wait_us: u64,
+    pub backpressure_active_us: u64,
+    pub max_first_byte_rtt_ewma_us: u64,
+    pub max_sojourn_ewma_us: u64,
+}
+
 /// Runtime diagnostic snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineDiagnostics {
@@ -256,6 +267,10 @@ pub struct EngineDiagnostics {
     pub pause_remaining_secs: u64,
     pub current_bytes_per_sec: f64,
     pub expiry_warnings: Vec<String>,
+    #[serde(default)]
+    pub article_buf_pool: ArticleBufPoolStats,
+    #[serde(default)]
+    pub nntp_pipeline: NntpPipelineDiagnostics,
 }
 
 #[inline]
@@ -385,9 +400,9 @@ pub struct NzbEngine {
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
     quota_paused: AtomicBool,
-    paused_categories: Mutex<HashSet<String>>,
-    paused_jobs: Mutex<HashSet<String>>,
-    cancelled_jobs: Mutex<HashSet<String>>,
+    paused_categories: TrackedStringSet,
+    paused_jobs: TrackedStringSet,
+    cancelled_jobs: TrackedStringSet,
     cancelled_del_files_jobs: Mutex<HashSet<String>>,
     last_pause_reason: Mutex<Option<String>>,
     pause_until: Mutex<Option<Timestamp>>,
@@ -1356,6 +1371,73 @@ struct ActiveStreamGuard<'a> {
 impl<'a> Drop for ActiveStreamGuard<'a> {
     fn drop(&mut self) {
         self.streams.lock().retain(|e| e.id != self.id);
+    }
+}
+
+/// Mutex-backed `HashSet<String>` maintaining an atomic length mirror so per-segment pause and
+/// cancel checks avoid lock acquisition and cloning when the set is empty.
+pub(super) struct TrackedStringSet {
+    inner: Mutex<HashSet<String>>,
+    len: AtomicUsize,
+}
+
+pub(super) struct TrackedStringSetGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, HashSet<String>>,
+    len: &'a AtomicUsize,
+    mutated: bool,
+}
+
+impl TrackedStringSet {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashSet::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, value: &str) -> bool {
+        !self.is_empty() && self.inner.lock().contains(value)
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> TrackedStringSetGuard<'_> {
+        TrackedStringSetGuard {
+            guard: self.inner.lock(),
+            len: &self.len,
+            mutated: false,
+        }
+    }
+}
+
+impl std::ops::Deref for TrackedStringSetGuard<'_> {
+    type Target = HashSet<String>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TrackedStringSetGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedStringSetGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.mutated {
+            self.len.store(self.guard.len(), Ordering::Release);
+        }
     }
 }
 

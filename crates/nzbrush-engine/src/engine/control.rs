@@ -47,25 +47,28 @@ impl NzbEngine {
     ) {
         let is_force = new_priority == Priority::Force;
         let new_cat_lower = new_category.map(str::to_ascii_lowercase);
-        let global_paused = self.global_paused.load(Ordering::SeqCst);
-        let paused_cats = self.paused_categories.lock().clone();
+        let global_paused = self.global_paused.load(Ordering::Acquire);
+        let has_paused_cats = !self.paused_categories.is_empty();
         let should_stop = new_priority == Priority::Paused
             || (!is_force
                 && (global_paused
-                    || new_cat_lower
-                        .as_ref()
-                        .is_some_and(|c| paused_cats.contains(c))));
+                    || (has_paused_cats
+                        && new_cat_lower
+                            .as_deref()
+                            .is_some_and(|c| self.paused_categories.contains(c)))));
         let mut streams = self.active_streams.lock();
         let mut notified_stop = should_stop;
         for entry in streams.iter_mut() {
             if entry.nzo_id == nzo_id {
                 if let Some(ref cat_l) = new_cat_lower {
-                    entry.category_lower = cat_l.clone();
+                    entry.category_lower.clone_from(cat_l);
                 }
                 entry.is_force = is_force;
                 let entry_stop = new_priority == Priority::Paused
                     || (!is_force
-                        && (global_paused || paused_cats.contains(&entry.category_lower)));
+                        && (global_paused
+                            || (has_paused_cats
+                                && self.paused_categories.contains(&entry.category_lower))));
                 if entry_stop {
                     entry.control.request_stop_sending();
                     notified_stop = true;
@@ -1130,42 +1133,69 @@ impl NzbEngine {
         self.apply_resume_job(nzo_id, resume_in_postproc)
     }
 
+    #[inline]
+    pub(in crate::engine) fn is_job_cancelled(&self, nzo_id: &str) -> bool {
+        self.cancelled_jobs.contains(nzo_id)
+    }
+
+    #[inline]
+    pub(in crate::engine) fn is_job_paused(&self, nzo_id: &str) -> bool {
+        self.paused_jobs.contains(nzo_id)
+    }
+
     pub(super) fn should_pause_download(&self, job: &JobRecord) -> bool {
-        if self.paused_jobs.lock().contains(&job.nzo_id) {
+        if self.paused_jobs.contains(&job.nzo_id) {
             return true;
         }
-        let live_stream_meta = self
-            .active_streams
-            .lock()
-            .iter()
-            .find(|e| e.nzo_id == job.nzo_id)
-            .map(|e| (e.is_force, e.category_lower.clone()));
-        let global_paused = self.global_paused.load(Ordering::SeqCst);
-        let paused_cats = self.paused_categories.lock().clone();
-        if !global_paused && paused_cats.is_empty() {
+        let global_paused = self.global_paused.load(Ordering::Acquire);
+        let has_paused_cats = !self.paused_categories.is_empty();
+        if !global_paused && !has_paused_cats {
             return false;
         }
-        let (is_force, cat_lower) = match live_stream_meta {
-            Some(meta) => meta,
-            None => self
-                .store
-                .get_job(&job.nzo_id)
-                .ok()
-                .flatten()
-                .map(|j| {
-                    (
-                        j.priority == Priority::Force,
-                        j.category.to_ascii_lowercase(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        job.priority == Priority::Force,
-                        job.category.to_ascii_lowercase(),
-                    )
-                }),
-        };
-        !is_force && (global_paused || paused_cats.contains(&cat_lower))
+        self.should_pause_download_slow(job, global_paused, has_paused_cats)
+    }
+
+    fn should_pause_download_slow(
+        &self,
+        job: &JobRecord,
+        global_paused: bool,
+        has_paused_cats: bool,
+    ) -> bool {
+        {
+            let streams = self.active_streams.lock();
+            if let Some(entry) = streams.iter().find(|e| e.nzo_id == job.nzo_id) {
+                if entry.is_force {
+                    return false;
+                }
+                if global_paused {
+                    return true;
+                }
+                return has_paused_cats
+                    && self
+                        .paused_categories
+                        .contains(entry.category_lower.as_str());
+            }
+        }
+        let (is_force, cat_lower) = self
+            .store
+            .get_job(&job.nzo_id)
+            .ok()
+            .flatten()
+            .map(|j| {
+                (
+                    j.priority == Priority::Force,
+                    j.category.to_ascii_lowercase(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    job.priority == Priority::Force,
+                    job.category.to_ascii_lowercase(),
+                )
+            });
+        !is_force
+            && (global_paused
+                || (has_paused_cats && self.paused_categories.contains(cat_lower.as_str())))
     }
 
     pub fn request_restart(&self) {
@@ -1274,6 +1304,16 @@ impl NzbEngine {
         }
         // Persist any jobs that finished downloading into `pending_postproc` while shutting down.
         self.persist_in_memory_clean_caches();
+        if crate::postproc::pending_async_gc_count() > 0 {
+            let gc_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(250));
+            let _ = tokio::time::timeout(
+                gc_budget,
+                tokio::task::spawn_blocking(crate::postproc::flush_async_gc),
+            )
+            .await;
+        }
     }
 
     /// Dispatch a daemon startup notification across configured channels.
@@ -1387,9 +1427,9 @@ impl NzbEngine {
             global_paused: AtomicBool::new(false),
             pp_paused: AtomicBool::new(false),
             quota_paused: AtomicBool::new(false),
-            paused_categories: Mutex::new(HashSet::new()),
-            paused_jobs: Mutex::new(HashSet::new()),
-            cancelled_jobs: Mutex::new(HashSet::new()),
+            paused_categories: TrackedStringSet::new(),
+            paused_jobs: TrackedStringSet::new(),
+            cancelled_jobs: TrackedStringSet::new(),
             cancelled_del_files_jobs: Mutex::new(HashSet::new()),
             last_pause_reason: Mutex::new(None),
             pause_until: Mutex::new(None),
@@ -1453,43 +1493,6 @@ impl NzbEngine {
         Ok(engine)
     }
 
-    pub fn diagnostics(&self) -> EngineDiagnostics {
-        self.check_timed_pause_expiry();
-        let m = &self.limiter.metrics;
-        let expiry_warnings: Vec<String> = self
-            .pool
-            .check_expiry_alerts()
-            .into_iter()
-            .map(|(_, msg)| msg)
-            .collect();
-        let now_s = Timestamp::now().as_second();
-        let pause_until_ts = self.pause_until.lock().map(|t| t.as_second());
-        let pause_remaining_secs = pause_until_ts
-            .map(|u| u.saturating_sub(now_s).max(0) as u64)
-            .unwrap_or(0);
-        EngineDiagnostics {
-            global_paused: self.global_paused.load(Ordering::Relaxed),
-            pp_paused: self.pp_paused.load(Ordering::Relaxed),
-            paused_categories: self.paused_categories.lock().iter().cloned().collect(),
-            bandwidth_limit_bps: self.pool.speed_limit_bps(),
-            active_connections: self.pool.active_connection_count(),
-            total_bytes_downloaded: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
-            total_retries: self.pool.total_retries.load(Ordering::Relaxed),
-            current_cache_bytes: m.current_cache_bytes.load(Ordering::Relaxed),
-            peak_cache_bytes: m.peak_cache_bytes.load(Ordering::Relaxed),
-            disk_bytes_written: m.total_bytes_written.load(Ordering::Relaxed),
-            disk_write_ops: m.total_write_ops.load(Ordering::Relaxed),
-            disk_bytes_read: m.total_bytes_read.load(Ordering::Relaxed),
-            disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
-            quota_paused: self.quota_paused.load(Ordering::Relaxed),
-            last_pause_reason: self.last_pause_reason.lock().clone(),
-            pause_until_ts,
-            pause_remaining_secs,
-            current_bytes_per_sec: self.pool.current_bytes_per_sec(),
-            expiry_warnings,
-        }
-    }
-
     pub(super) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {
         match action {
             ScheduleAction::PauseDownload => {
@@ -1545,5 +1548,220 @@ impl NzbEngine {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester@example.com" date="1700000000" subject="&quot;payload.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="512" number="1">seg-1@example.com</segment></segments>
+  </file>
+</nzb>"#;
+
+    fn build_test_engine() -> (tempfile::TempDir, Arc<NzbEngine>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..CategoryConfig::default()
+        });
+        cfg.categories.push(CategoryConfig {
+            name: "tv".into(),
+            ..CategoryConfig::default()
+        });
+        let engine = NzbEngine::new(cfg).expect("engine");
+        (dir, engine)
+    }
+
+    fn insert_test_job(
+        engine: &NzbEngine,
+        base_dir: &Path,
+        nzo_id: &str,
+        category: &str,
+        priority: Priority,
+    ) -> JobRecord {
+        let nzb = parse_nzb(SAMPLE_NZB.as_bytes(), false)
+            .expect("parse nzb")
+            .document;
+        let job = JobRecord {
+            nzo_id: nzo_id.to_string(),
+            name: format!("job-{nzo_id}"),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: format!("{nzo_id}.nzb"),
+                original_filename: None,
+            },
+            category: category.to_string(),
+            priority,
+            pp_level: PostProcessLevel::default(),
+            script: String::new(),
+            password: None,
+            status: JobStatus::Queued,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: format!("hash-{nzo_id}"),
+            failure_url: None,
+            work_dir: base_dir.join("incomplete").join(nzo_id),
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 512,
+            bytes_downloaded: 0,
+            post_date: Some(1_700_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        engine.store.insert_job(&job, &nzb).expect("insert job");
+        job
+    }
+
+    #[tokio::test]
+    async fn should_pause_download_covers_fast_path_global_job_category_and_force_modes() {
+        let (dir, engine) = build_test_engine();
+        let movies_job = insert_test_job(
+            &engine,
+            dir.path(),
+            "nzo_movies",
+            "Movies",
+            Priority::Normal,
+        );
+        let tv_job = insert_test_job(&engine, dir.path(), "nzo_tv", "tv", Priority::Normal);
+        let force_job =
+            insert_test_job(&engine, dir.path(), "nzo_force", "Movies", Priority::Force);
+
+        // 1. Unpaused atomic fast-path: empty sets and global_paused == false.
+        assert!(engine.paused_jobs.is_empty());
+        assert!(engine.paused_categories.is_empty());
+        assert!(engine.cancelled_jobs.is_empty());
+        assert!(!engine.should_pause_download(&movies_job));
+        assert!(!engine.should_pause_download(&tv_job));
+        assert!(!engine.should_pause_download(&force_job));
+        assert!(!engine.is_job_paused(&movies_job.nzo_id));
+        assert!(!engine.is_job_cancelled(&movies_job.nzo_id));
+
+        // 2. Global pause pauses normal jobs (both stored and live-stream), while Force bypasses.
+        engine.pause_global(Some("maintenance".into())).await;
+        assert!(engine.should_pause_download(&movies_job));
+        assert!(engine.should_pause_download(&tv_job));
+        assert!(!engine.should_pause_download(&force_job));
+
+        // Register a live stream for `movies_job` and verify live Force promotion & demotion.
+        let ctrl = StreamControl::new();
+        engine.active_streams.lock().push(ActiveStreamEntry {
+            id: 1,
+            nzo_id: movies_job.nzo_id.clone(),
+            category_lower: "movies".into(),
+            is_force: false,
+            control: ctrl.clone(),
+        });
+        assert!(engine.should_pause_download(&movies_job));
+        assert!(engine
+            .change_job_priority(&movies_job.nzo_id, Priority::Force)
+            .expect("promote to Force"));
+        assert!(
+            !engine.should_pause_download(&movies_job),
+            "live stream promoted to Priority::Force must bypass global pause without DB reload"
+        );
+        assert!(engine
+            .change_job_priority(&movies_job.nzo_id, Priority::Normal)
+            .expect("demote to Normal"));
+        assert!(
+            engine.should_pause_download(&movies_job),
+            "live stream demoted from Priority::Force must immediately observe global pause"
+        );
+        assert!(ctrl.is_stop_sending());
+        engine.active_streams.lock().clear();
+
+        engine.resume_global().await;
+        assert!(!engine.should_pause_download(&movies_job));
+
+        // 3. Category pause (case-insensitive) pauses matching normal jobs, spares other categories & Force.
+        engine.pause_category("MOVIES");
+        assert!(!engine.paused_categories.is_empty());
+        assert!(engine.should_pause_download(&movies_job));
+        assert!(!engine.should_pause_download(&tv_job));
+        assert!(!engine.should_pause_download(&force_job));
+
+        // Live category switch on an active stream updates pause decision immediately without cloning sets.
+        let tv_ctrl = StreamControl::new();
+        engine.active_streams.lock().push(ActiveStreamEntry {
+            id: 2,
+            nzo_id: tv_job.nzo_id.clone(),
+            category_lower: "tv".into(),
+            is_force: false,
+            control: tv_ctrl.clone(),
+        });
+        assert!(!engine.should_pause_download(&tv_job));
+        engine.refresh_active_streams_for_job(&tv_job.nzo_id, Some("Movies"), Priority::Normal);
+        assert!(engine.should_pause_download(&tv_job));
+        assert!(tv_ctrl.is_stop_sending());
+        engine.active_streams.lock().clear();
+
+        engine.resume_category("movies");
+        assert!(engine.paused_categories.is_empty());
+        assert!(!engine.should_pause_download(&movies_job));
+
+        // 4. Per-job pause pauses only the targeted job (even if Priority::Force) and restores fast-path on resume.
+        assert!(engine
+            .pause_job(&movies_job.nzo_id)
+            .expect("pause movies job"));
+        assert!(!engine.paused_jobs.is_empty());
+        assert!(engine.is_job_paused(&movies_job.nzo_id));
+        assert!(engine.should_pause_download(&movies_job));
+        assert!(!engine.should_pause_download(&tv_job));
+
+        assert!(engine
+            .pause_job(&force_job.nzo_id)
+            .expect("pause force job"));
+        assert!(
+            engine.should_pause_download(&force_job),
+            "explicit per-job pause must override Priority::Force"
+        );
+
+        assert!(engine
+            .resume_job(&movies_job.nzo_id)
+            .expect("resume movies job"));
+        assert!(engine
+            .resume_job(&force_job.nzo_id)
+            .expect("resume force job"));
+        assert!(engine.paused_jobs.is_empty());
+        assert!(!engine.should_pause_download(&movies_job));
+        assert!(!engine.should_pause_download(&force_job));
+
+        // 5. Cancel tracking maintains accurate atomic emptiness mirror across insert/remove.
+        engine
+            .cancelled_jobs
+            .lock()
+            .insert(movies_job.nzo_id.clone());
+        assert!(!engine.cancelled_jobs.is_empty());
+        assert!(engine.is_job_cancelled(&movies_job.nzo_id));
+        assert!(!engine.is_job_cancelled(&tv_job.nzo_id));
+        engine.cancelled_jobs.lock().remove(&movies_job.nzo_id);
+        assert!(engine.cancelled_jobs.is_empty());
+        assert!(!engine.is_job_cancelled(&movies_job.nzo_id));
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_flush_completes_cleanly() {
+        let (_dir, engine) = build_test_engine();
+        engine.request_shutdown();
+        engine
+            .wait_for_active_flush(Duration::from_millis(500))
+            .await;
+        assert!(engine.is_shutdown_requested());
+        assert_eq!(crate::postproc::pending_async_gc_count(), 0);
     }
 }

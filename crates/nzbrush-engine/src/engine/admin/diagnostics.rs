@@ -1,7 +1,58 @@
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 
+impl From<PoolPipelineTelemetry> for NntpPipelineDiagnostics {
+    fn from(snap: PoolPipelineTelemetry) -> Self {
+        Self {
+            max_observed_effective_depth: snap.max_observed_effective_depth,
+            worker_starved_wait_us: snap.worker_starved_wait_us,
+            backpressure_active_us: snap.backpressure_active_us,
+            max_first_byte_rtt_ewma_us: snap.max_first_byte_rtt_ewma_us,
+            max_sojourn_ewma_us: snap.max_sojourn_ewma_us,
+        }
+    }
+}
+
 impl NzbEngine {
+    pub fn diagnostics(&self) -> EngineDiagnostics {
+        self.check_timed_pause_expiry();
+        let m = &self.limiter.metrics;
+        let expiry_warnings: Vec<String> = self
+            .pool
+            .check_expiry_alerts()
+            .into_iter()
+            .map(|(_, msg)| msg)
+            .collect();
+        let now_s = Timestamp::now().as_second();
+        let pause_until_ts = self.pause_until.lock().map(|t| t.as_second());
+        let pause_remaining_secs = pause_until_ts
+            .map(|u| u.saturating_sub(now_s).max(0) as u64)
+            .unwrap_or(0);
+        EngineDiagnostics {
+            global_paused: self.global_paused.load(Ordering::Relaxed),
+            pp_paused: self.pp_paused.load(Ordering::Relaxed),
+            paused_categories: self.paused_categories.lock().iter().cloned().collect(),
+            bandwidth_limit_bps: self.pool.speed_limit_bps(),
+            active_connections: self.pool.active_connection_count(),
+            total_bytes_downloaded: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
+            total_retries: self.pool.total_retries.load(Ordering::Relaxed),
+            current_cache_bytes: m.current_cache_bytes.load(Ordering::Relaxed),
+            peak_cache_bytes: m.peak_cache_bytes.load(Ordering::Relaxed),
+            disk_bytes_written: m.total_bytes_written.load(Ordering::Relaxed),
+            disk_write_ops: m.total_write_ops.load(Ordering::Relaxed),
+            disk_bytes_read: m.total_bytes_read.load(Ordering::Relaxed),
+            disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
+            quota_paused: self.quota_paused.load(Ordering::Relaxed),
+            last_pause_reason: self.last_pause_reason.lock().clone(),
+            pause_until_ts,
+            pause_remaining_secs,
+            current_bytes_per_sec: self.pool.current_bytes_per_sec(),
+            expiry_warnings,
+            article_buf_pool: nzbrush_core::storage::article_buf_pool_stats(),
+            nntp_pipeline: NntpPipelineDiagnostics::from(self.pool.pipeline_telemetry_snapshot()),
+        }
+    }
+
     /// Test an NNTP provider configuration without mutating saved configuration.
     pub async fn test_server_connection(&self, candidate: &ServerConfig) -> ServerTestResult {
         let cfg = self.config_snapshot();
@@ -722,5 +773,64 @@ impl NzbEngine {
     ) -> std::result::Result<(usize, u64), String> {
         let cfg = self.config_snapshot();
         test_indexer(&cfg, idx).await
+    }
+}
+
+#[cfg(test)]
+mod control_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_exposes_article_buf_pool_and_nntp_pipeline_non_breaking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_base_dir(dir.path());
+        let engine = NzbEngine::new(cfg).expect("engine");
+
+        nzbrush_core::storage::release_article_buf(Vec::with_capacity(1024 * 1024));
+        engine.pool.set_downstream_backpressure(true);
+        engine.pool.set_downstream_backpressure(false);
+
+        let diag = engine.diagnostics();
+        assert!(diag.article_buf_pool.peak_retained_bytes >= 1024 * 1024);
+
+        let json = serde_json::to_value(&diag).expect("serialize diagnostics");
+        let pool_obj = json
+            .get("article_buf_pool")
+            .and_then(serde_json::Value::as_object)
+            .expect("article_buf_pool object");
+        for key in [
+            "hits",
+            "misses",
+            "oversize_bypasses",
+            "dropped_over_budget",
+            "retained_bytes",
+            "peak_retained_bytes",
+        ] {
+            assert!(pool_obj.contains_key(key), "missing article_buf_pool.{key}");
+        }
+
+        let pipe_obj = json
+            .get("nntp_pipeline")
+            .and_then(serde_json::Value::as_object)
+            .expect("nntp_pipeline object");
+        for key in [
+            "max_observed_effective_depth",
+            "worker_starved_wait_us",
+            "backpressure_active_us",
+            "max_first_byte_rtt_ewma_us",
+            "max_sojourn_ewma_us",
+        ] {
+            assert!(pipe_obj.contains_key(key), "missing nntp_pipeline.{key}");
+        }
+
+        // Legacy diagnostic JSON without the new telemetry objects still deserializes cleanly.
+        let mut legacy = json;
+        let map = legacy.as_object_mut().expect("diagnostics map");
+        map.remove("article_buf_pool");
+        map.remove("nntp_pipeline");
+        let parsed: EngineDiagnostics =
+            serde_json::from_value(legacy).expect("deserialize legacy diagnostics");
+        assert_eq!(parsed.article_buf_pool, ArticleBufPoolStats::default());
+        assert_eq!(parsed.nntp_pipeline, NntpPipelineDiagnostics::default());
     }
 }

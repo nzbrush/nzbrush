@@ -3,6 +3,10 @@ use super::super::*;
 use crate::postproc::PostProcPerfSnapshot;
 use nzbrush_core::state::JobPerfTelemetry;
 
+/// Warm capacity (16 MiB) retained in the global article buffer pool between queued jobs so
+/// consecutive downloads reuse 1 MiB buffers without holding the full 64 MiB peak once idle.
+const INTER_JOB_WARM_BUF_POOL_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) fn build_job_perf_telemetry(
     dl_perf: Option<&DownloadPerfSnapshot>,
     pp_perf: &PostProcPerfSnapshot,
@@ -119,5 +123,126 @@ impl NzbEngine {
             let _ = std::fs::remove_dir_all(work_dir);
         }
         let _ = self.sweep_target_fs_staging_for_job(cfg, &job.nzo_id);
+    }
+
+    /// Run inter-job SQLite passive WAL compaction and article buffer pool trimming once a worker
+    /// releases its job claim and no live NNTP streams are active.
+    pub(super) fn run_post_job_housekeeping(&self) {
+        if !self.active_streams.lock().is_empty() {
+            return;
+        }
+        if self.is_shutdown_requested() {
+            nzbrush_core::storage::trim_article_buf_pool(0);
+            return;
+        }
+        let _ = self.store.passive_wal_checkpoint();
+        let has_runnable_work = !self.active_download_ids.lock().is_empty()
+            || !self.active_postproc_ids.lock().is_empty()
+            || self.select_next_downloadable_job().ok().flatten().is_some()
+            || self.select_next_postproc_job().ok().flatten().is_some();
+        let retain_bytes = if has_runnable_work {
+            INTER_JOB_WARM_BUF_POOL_BYTES
+        } else {
+            0
+        };
+        nzbrush_core::storage::trim_article_buf_pool(retain_bytes);
+    }
+}
+
+#[cfg(test)]
+mod control_housekeeping_tests {
+    use super::*;
+
+    const SAMPLE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="tester@example.com" date="1700000000" subject="&quot;payload.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="512" number="1">seg-hk@example.com</segment></segments>
+  </file>
+</nzb>"#;
+
+    #[test]
+    fn post_job_housekeeping_trims_to_16_mib_between_jobs_and_zero_when_idle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_base_dir(dir.path());
+        let engine = NzbEngine::new(cfg).expect("engine");
+
+        let seed_24_mib = || {
+            let bufs: Vec<Vec<u8>> = (0..24).map(|_| Vec::with_capacity(1024 * 1024)).collect();
+            nzbrush_core::storage::release_article_bufs(bufs);
+        };
+
+        // 1. With a runnable queued job, housekeeping retains up to 16 MiB of warm buffers.
+        let nzb = parse_nzb(SAMPLE_NZB.as_bytes(), false)
+            .expect("parse nzb")
+            .document;
+        let job = JobRecord {
+            nzo_id: "hk_job".into(),
+            name: "hk".into(),
+            source: JobSource {
+                kind: "upload".into(),
+                origin: "hk.nzb".into(),
+                original_filename: None,
+            },
+            category: String::new(),
+            priority: Priority::Normal,
+            pp_level: PostProcessLevel::default(),
+            script: String::new(),
+            password: None,
+            status: JobStatus::Queued,
+            paused: false,
+            fail_message: String::new(),
+            recovered_incomplete: false,
+            recovered_files: 0,
+            recovered_segments: 0,
+            warnings: Vec::new(),
+            content_hash: "hk-hash".into(),
+            failure_url: None,
+            work_dir: dir.path().join("incomplete").join("hk_job"),
+            final_dir: None,
+            queue_order: 0,
+            created_at: 1_700_000_000,
+            completed_at: None,
+            bytes_total: 512,
+            bytes_downloaded: 0,
+            post_date: Some(1_700_000_000),
+            retry_count: 0,
+            pre_check_done: false,
+            duplicate_of: None,
+            published: false,
+            stage_log: Vec::new(),
+        };
+        engine.store.insert_job(&job, &nzb).expect("insert job");
+
+        seed_24_mib();
+        assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
+
+        // Active stream suppresses mid-stream trimming.
+        engine.active_streams.lock().push(ActiveStreamEntry {
+            id: 99,
+            nzo_id: "hk_job".into(),
+            category_lower: String::new(),
+            is_force: false,
+            control: StreamControl::new(),
+        });
+        engine.run_post_job_housekeeping();
+        assert!(nzbrush_core::storage::article_buf_pool_stats().retained_bytes >= 20 * 1024 * 1024);
+        engine.active_streams.lock().clear();
+
+        // Once stream finishes with queued work still runnable, trims down to 16 MiB warm budget.
+        engine.run_post_job_housekeeping();
+        let between_retained = nzbrush_core::storage::article_buf_pool_stats().retained_bytes;
+        assert!(
+            (15 * 1024 * 1024..=INTER_JOB_WARM_BUF_POOL_BYTES).contains(&between_retained),
+            "expected ~16 MiB warm pool between jobs, got {between_retained}"
+        );
+
+        // 2. Once no runnable jobs remain (engine transitioning to idle), trims retained pool to 0.
+        engine.store.delete_job("hk_job").expect("delete job");
+        engine.run_post_job_housekeeping();
+        assert_eq!(
+            nzbrush_core::storage::article_buf_pool_stats().retained_bytes,
+            0
+        );
     }
 }
