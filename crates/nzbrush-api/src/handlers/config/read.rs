@@ -129,6 +129,7 @@ fn build_misc_config_map(cfg: &Config) -> Map<String, Value> {
         "search_enabled": cfg.search_enabled,
         "language": cfg.language,
         "ui_color_scheme": cfg.ui_color_scheme,
+        "ui_theme": cfg.ui_theme,
         "ui_refresh_secs": cfg.ui_refresh_secs,
         "history_retention": cfg.history_retention,
         "default_pp": cfg.default_pp.as_i32(),

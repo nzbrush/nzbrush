@@ -103,7 +103,7 @@
         { label: "Cancel", className: "secondary", id: "modal-cancel-cfg-del" },
         {
           label: "Delete",
-          className: "danger",
+          className: "secondary danger",
           id: "modal-confirm-cfg-del",
           onClick: async () => {
             const r = await APP.apiRequest(mode, params, { method: "POST" });
@@ -141,6 +141,45 @@
   }
 
   /* ==================== 1. GENERAL ==================== */
+  /* Server-wide default design theme + colour mode (config `ui_theme` / `ui_color_scheme`). */
+  function mountServerAppearance(cfg) {
+    const mount = document.getElementById("cfg-appearance-host");
+    if (!mount || typeof APP.buildAppearancePanel !== "function") return;
+    const misc = (cfg && cfg.misc) || {};
+    let serverTheme = (APP.findUiTheme(misc.ui_theme) || APP.serverUiTheme()).id;
+    let serverMode = ["auto", "light", "dark"].includes(misc.ui_color_scheme) ? misc.ui_color_scheme : "auto";
+    const patchCachedMisc = (patch) => {
+      if (APP.state.config && APP.state.config.misc) Object.assign(APP.state.config.misc, patch);
+    };
+    const panel = APP.buildAppearancePanel({
+      scope: "server",
+      getTheme: () => serverTheme,
+      getMode: () => serverMode,
+      onTheme: async (id) => {
+        if (id === serverTheme) return;
+        const r = await saveMiscPair("ui_theme", id);
+        if (!r.ok) return;
+        serverTheme = id;
+        patchCachedMisc({ ui_theme: id });
+        APP.setServerUiDefaults({ theme: id });
+        // Make the new default visible right away in this browser too.
+        window.NZB_PREFS.set({ skin: "" });
+        APP.showToast(I18N.t("themeSaved", { name: APP.findUiTheme(id).name }), "ok");
+      },
+      onMode: async (mode) => {
+        if (mode === serverMode) return;
+        const r = await saveMiscPair("ui_color_scheme", mode);
+        if (!r.ok) return;
+        serverMode = mode;
+        patchCachedMisc({ ui_color_scheme: mode });
+        APP.setServerUiDefaults({ mode });
+        window.NZB_PREFS.set({ theme: mode });
+        APP.showToast(I18N.t("modeSaved", { mode: I18N.t(mode === "auto" ? "modeAuto" : mode === "dark" ? "modeDark" : "modeLight") }), "ok");
+      },
+    });
+    mount.replaceChildren(panel.el);
+  }
+
   function renderGeneral(host, cfg, lockBanner) {
     const m = cfg.misc || {};
     const sessions = APP.state.sessions || [];
@@ -148,6 +187,10 @@
 
     host.innerHTML = `
       ${lockBanner}
+      <div class="card stack" id="cfg-appearance-card">
+        <h2>${esc(I18N.t("appearanceServerTitle"))}</h2>
+        <div id="cfg-appearance-host"></div>
+      </div>
       <div class="card">
         <h2>General, Network &amp; Access</h2>
         <form id="cfg-general-form" class="stack">
@@ -188,7 +231,7 @@
             <div class="row">
               <button type="submit" class="sm">Save Web Login</button>
               <button type="button" class="secondary sm" id="btn-disable-weblogin">Disable Web Login</button>
-              <button type="button" class="danger sm" id="btn-revoke-all-sessions">Revoke All Sessions</button>
+              <button type="button" class="secondary danger sm" id="btn-revoke-all-sessions">Revoke All Sessions</button>
             </div>
           </form>
           <h3>Active Sessions (${sessions.length})</h3>
@@ -197,7 +240,7 @@
             headers: ["Session", "User", "IP", "Last Seen", "Action"],
             emptyText: "No active web login sessions.",
             rows: sessions.map(
-              (s) => `<tr><td class="mono">${esc(s.id_short)}${s.current ? " (this)" : ""}</td><td>${esc(s.username)}</td><td>${esc(s.remote_ip)}</td><td>${esc(I18N.formatTimestamp(s.last_seen))}</td><td><button type="button" class="danger sm" data-revoke-sid="${esc(s.id)}">Revoke</button></td></tr>`
+              (s) => `<tr><td class="mono">${esc(s.id_short)}${s.current ? " (this)" : ""}</td><td>${esc(s.username)}</td><td>${esc(s.remote_ip)}</td><td>${esc(I18N.formatTimestamp(s.last_seen))}</td><td><button type="button" class="secondary danger sm" data-revoke-sid="${esc(s.id)}">Revoke</button></td></tr>`
             ),
           })}
         </div>
@@ -229,6 +272,8 @@
         <div id="bk-result" aria-live="polite"></div>
       </div>
     `;
+
+    mountServerAppearance(cfg);
 
     bindMiscForm("cfg-general-form", {
       okMsg: "General settings saved (hot-applied).",
@@ -394,7 +439,9 @@
 
   /* ==================== 3. SERVERS ==================== */
   function renderServers(host, cfg, lockBanner) {
-    const servers = cfg.servers || [];
+    // Listed in the order the downloader tries them: priority 0 first; equal
+    // priorities keep their configured order (Array.prototype.sort is stable).
+    const servers = APP.byServerPriority(cfg.servers || [], (sv) => sv.priority);
     const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
     const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
     const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
@@ -447,7 +494,7 @@
                     <button type="button" class="secondary sm" data-srv-toggle="${sn}" data-enabled="${sv.enabled ? "1" : "0"}">${sv.enabled ? "Disable" : "Enable"}</button>
                     <button type="button" class="secondary sm" data-srv-test="${sn}">Test</button>
                     <button type="button" class="secondary sm" data-srv-reset="${sn}">Clear Stats</button>
-                    <button type="button" class="danger sm" data-srv-del="${sn}">Delete</button>
+                    <button type="button" class="secondary danger sm" data-srv-del="${sn}">Delete</button>
                   </div>
                 </td>
               </tr>`;
@@ -607,7 +654,7 @@
               <td data-label="Actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-cat-edit="${esc(c.name)}">Edit</button>
-                  ${c.name === "*" ? "" : `<button type="button" class="danger sm" data-cat-del="${esc(c.name)}">Delete</button>`}
+                  ${c.name === "*" ? "" : `<button type="button" class="secondary danger sm" data-cat-del="${esc(c.name)}">Delete</button>`}
                 </div>
               </td>
             </tr>`
@@ -784,7 +831,7 @@
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-sort-move="up" data-idx="${i}" ${i === 0 ? "disabled" : ""}>↑</button>
                   <button type="button" class="secondary sm" data-sort-move="down" data-idx="${i}" ${i === rules.length - 1 ? "disabled" : ""}>↓</button>
-                  <button type="button" class="danger sm" data-sort-del="${esc(r.name)}">Delete</button>
+                  <button type="button" class="secondary danger sm" data-sort-del="${esc(r.name)}">Delete</button>
                 </div>
               </td>
             </tr>`
@@ -896,7 +943,7 @@
               <td data-label="Actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-n-test="${esc(c.name)}">Test Saved</button>
-                  <button type="button" class="danger sm" data-n-del="${esc(c.name)}">Delete</button>
+                  <button type="button" class="secondary danger sm" data-n-del="${esc(c.name)}">Delete</button>
                 </div>
               </td>
             </tr>`
@@ -1028,7 +1075,7 @@
                   ${missingSrv ? `<div class="field-error">Warning: referenced provider "${esc(targetSrv)}" does not exist</div>` : ""}
                 </td>
                 <td data-label="Status"><span class="pill ${s.enabled ? "ok" : "warn"}">${s.enabled ? "Enabled (Saved)" : "Disabled"}</span></td>
-                <td data-label="Actions"><button type="button" class="danger sm" data-sch-del="${esc(s.id)}">Delete</button></td>
+                <td data-label="Actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">Delete</button></td>
               </tr>`;
           }),
         })}
@@ -1099,7 +1146,7 @@
                   <button type="button" class="secondary sm" data-rss-read="${fn}">Read Now</button>
                   <button type="button" class="ok sm" data-rss-force="${fn}">Force Download</button>
                   <button type="button" class="secondary sm" data-rss-clear="${fn}">Clear Downloaded</button>
-                  <button type="button" class="danger sm" data-rss-del="${fn}">Delete</button>
+                  <button type="button" class="secondary danger sm" data-rss-del="${fn}">Delete</button>
                 </div>
               </td>
             </tr>`;
@@ -1155,7 +1202,7 @@
             <div class="action-group">
               <button type="button" class="secondary sm" data-rf-move="up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
               <button type="button" class="secondary sm" data-rf-move="down" data-idx="${idx}" ${idx === editingRssFilters.length - 1 ? "disabled" : ""}>↓</button>
-              <button type="button" class="danger sm" data-rf-del="${idx}">Remove</button>
+              <button type="button" class="secondary danger sm" data-rf-del="${idx}">Remove</button>
             </div>
           </div>`
             )
@@ -1265,7 +1312,7 @@
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-idx-test="${esc(i.name)}">Test</button>
                   <button type="button" class="secondary sm" data-idx-toggle="${esc(i.name)}" data-en="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
-                  <button type="button" class="danger sm" data-idx-del="${esc(i.name)}">Delete</button>
+                  <button type="button" class="secondary danger sm" data-idx-del="${esc(i.name)}">Delete</button>
                 </div>
               </td>
             </tr>`

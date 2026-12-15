@@ -302,6 +302,24 @@ pub(super) fn handle_set_config(
             engine.update_config(|c| c.quota_period = p);
             return misc_ok("quota_period", p);
         }
+        "ui_theme" => {
+            let id = value.trim().to_ascii_lowercase();
+            if !crate::ui::is_known_ui_theme(&id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": false,
+                        "error": format!(
+                            "unknown ui_theme '{}'; expected one of: {}",
+                            value.trim(),
+                            crate::ui::UI_THEME_IDS.join(", ")
+                        ),
+                    }),
+                );
+            }
+            engine.update_config(|c| c.ui_theme = id.clone());
+            return misc_ok("ui_theme", id);
+        }
         "ui_color_scheme" => {
             let scheme = match value.trim().to_ascii_lowercase().as_str() {
                 "dark" => "dark",

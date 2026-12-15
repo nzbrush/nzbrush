@@ -1359,6 +1359,8 @@ pub struct Config {
     pub language: String,
     /// Preferred UI color scheme ("auto", "dark", "light").
     pub ui_color_scheme: String,
+    /// Design theme for browsers without a local preference.
+    pub ui_theme: String,
     /// Default UI auto-refresh interval in seconds (0 = off).
     pub ui_refresh_secs: u64,
     /// History retention policy ("all", "keep:<N>", "days:<N>", "archive").
@@ -1490,6 +1492,7 @@ impl Default for Config {
             search_enabled: true,
             language: "en".to_string(),
             ui_color_scheme: "auto".to_string(),
+            ui_theme: "rush".to_string(),
             ui_refresh_secs: 2,
             history_retention: "all".to_string(),
             config_lock: false,

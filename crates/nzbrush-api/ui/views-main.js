@@ -1,18 +1,7 @@
 (function () {
   const APP = window.NZB_APP;
   const I18N = window.NZB_I18N;
-  const {
-    esc,
-    uiField,
-    uiSelect,
-    uiCheck,
-    uiOptions,
-    renderPagePager,
-    syncCatFilterSelect,
-    bindSearchAndCatFilter,
-    createSelectionController,
-    openDeleteConfirmModal,
-  } = APP;
+  const { esc, uiField, uiSelect, uiCheck, uiOptions, openDeleteConfirmModal, createSelectionController } = APP;
 
   // Keep canonical mode references explicit for contract checks
   const MODES = {
@@ -23,56 +12,97 @@
   };
   void MODES;
 
-  const AUTH_PILLS = {
-    invalid_key: ["pill danger", "401 Invalid Key", "Auth Error (401)"],
-    unauthenticated: ["pill warn", "401 Sign-In Required", "Auth Required"],
-    scoped_nzb_only: ["pill warn", "Add-Only NZB Key (403 on Queue/Config)", "Add-Only Scope"],
-    network_error: ["pill danger", "Offline / Network Error", "Disconnected"],
-  };
+  function setMetric(el, text, show) {
+    if (!el) return;
+    const tile = el.closest(".metric");
+    if (tile) tile.hidden = !show;
+    if (show) el.textContent = text;
+  }
+
+  // "Manual pause" is the user's own doing; only an unrequested pause needs a banner.
+  function notableReason(reason) {
+    const r = String(reason || "").trim();
+    return r && !/^manual pause/i.test(r) ? r : "";
+  }
+
+  function freeSpace(q) {
+    const tempGb = Number(q.diskspace1);
+    const doneGb = Number(q.diskspace2);
+    const tempNorm = q.diskspace1_norm || `${q.diskspace1} GB`;
+    const doneNorm = q.diskspace2_norm || `${q.diskspace2} GB`;
+    const sameDisk = tempNorm === doneNorm;
+    const lowSide = Number.isFinite(tempGb) && Number.isFinite(doneGb) && doneGb < tempGb ? "complete" : "temp";
+    const freeGb = lowSide === "complete" ? doneGb : tempGb;
+    const totalGb = Number(lowSide === "complete" ? q.diskspacetotal2 : q.diskspacetotal1);
+    const low = Number.isFinite(freeGb) && (freeGb < 5 || (totalGb > 0 && freeGb / totalGb < 0.05));
+    return {
+      text: sameDisk ? tempNorm : lowSide === "complete" ? doneNorm : tempNorm,
+      title: `Temp: ${tempNorm} free${q.download_dir ? ` (${q.download_dir})` : ""}\nComplete: ${doneNorm} free${q.complete_dir ? ` (${q.complete_dir})` : ""}`,
+      low,
+    };
+  }
+
+  function identityLabel(st, info) {
+    if (st.authStatus === "scoped_nzb_only") return I18N.t("identityNzbKey");
+    if (info.authenticated_via === "session") return I18N.t("identitySession", { user: info.username || "admin" });
+    return I18N.t("identityAdminKey");
+  }
 
   function renderHeaderAndAuth() {
     const st = APP.state;
     const q = st.queue;
     const info = st.authInfo || {};
+    const authed = st.authStatus === "authenticated";
 
+    // Update nav labels & badges
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = I18N.t(el.dataset.i18n);
     });
+    document.querySelectorAll("[data-i18n-label]").forEach((el) => {
+      const label = I18N.t(el.dataset.i18nLabel);
+      el.setAttribute("aria-label", label);
+      el.title = label;
+    });
     const qBadge = document.getElementById("nav-queue-count");
-    if (qBadge) qBadge.textContent = st.authStatus === "authenticated" && q ? String(q.noofslots_total ?? q.noofslots ?? 0) : "—";
+    if (qBadge) {
+      const n = authed && q ? Number(q.noofslots_total ?? q.noofslots ?? 0) : 0;
+      qBadge.textContent = String(n);
+      qBadge.hidden = n === 0;
+    }
     const wBadge = document.getElementById("nav-warn-count");
     if (wBadge) {
-      const wc = st.authStatus === "authenticated" && q ? Number(q.have_warnings || 0) : 0;
+      const wc = authed && q ? Number(q.have_warnings || 0) : 0;
       wBadge.textContent = String(wc);
       wBadge.hidden = wc === 0;
     }
 
-    const idBadge = document.getElementById("identity-pill");
-    const switchBtn = document.getElementById("btn-switch-identity");
-    const logoutBtn = document.getElementById("btn-logout");
     const wizardLink = document.getElementById("nav-wizard-link");
-    if (wizardLink) wizardLink.hidden = !(st.authStatus === "authenticated" && info.needs_setup);
+    if (wizardLink) {
+      wizardLink.hidden = !(authed && info.needs_setup);
+    }
 
-    const authMeta = AUTH_PILLS[st.authStatus];
+    // Identity is only worth a badge when something is wrong with it; a healthy admin
+    // sign-in is the normal case and lives in the account menu.
+    const idBadge = document.getElementById("identity-pill");
     if (idBadge) {
-      if (st.authStatus === "authenticated") {
-        idBadge.className = "pill ok";
-        idBadge.textContent =
-          info.authenticated_via === "session"
-            ? `Session: ${info.username || "admin"}`
-            : info.config_lock
-            ? "Admin Key (Config Locked)"
-            : "Admin Key";
-      } else if (authMeta) {
-        idBadge.className = authMeta[0];
-        idBadge.textContent = authMeta[1];
-      } else {
-        idBadge.className = "pill";
-        idBadge.textContent = "Checking Auth...";
+      const problem =
+        st.authStatus === "scoped_nzb_only"
+          ? ["warn", "Add-only NZB key"]
+          : st.authStatus === "invalid_key"
+          ? ["danger", "401 Invalid key"]
+          : st.authStatus === "unauthenticated"
+          ? ["warn", "Sign-in required"]
+          : st.authStatus === "network_error"
+          ? ["danger", "Offline"]
+          : null;
+      idBadge.hidden = !problem;
+      if (problem) {
+        idBadge.className = `pill ${problem[0]}`;
+        idBadge.textContent = problem[1];
       }
     }
-    if (switchBtn) switchBtn.hidden = st.authStatus === "loading";
-    if (logoutBtn) logoutBtn.hidden = !(st.authStatus === "authenticated" || st.authStatus === "scoped_nzb_only");
+    const accountBtn = document.getElementById("btn-account");
+    if (accountBtn) accountBtn.hidden = !(authed || st.authStatus === "scoped_nzb_only");
 
     // Telemetry strip — NEVER show fake Idle / 0 speed on 401/network error!
     const stateEl = document.getElementById("stat-state");
@@ -85,84 +115,157 @@
     const ppEl = document.getElementById("stat-pp");
     const pauseReasonEl = document.getElementById("stat-pause-reason");
 
-    if (st.authStatus !== "authenticated" || !q) {
-      if (stateEl) stateEl.textContent = authMeta ? authMeta[2] : "Loading...";
-      for (const el of [speedEl, etaEl, remEl, diskEl, quotaEl, ppEl]) {
-        if (el) el.textContent = "—";
+    if (!authed || !q) {
+      if (stateEl) {
+        stateEl.textContent =
+          st.authStatus === "unauthenticated"
+            ? "Auth Required"
+            : st.authStatus === "invalid_key"
+            ? "Auth Error (401)"
+            : st.authStatus === "scoped_nzb_only"
+            ? "Add-Only Scope"
+            : st.authStatus === "network_error"
+            ? "Disconnected"
+            : "Loading...";
       }
+      for (const el of [speedEl, etaEl, remEl, diskEl, quotaEl, ppEl]) setMetric(el, "—", false);
       if (pauseReasonEl) pauseReasonEl.hidden = true;
     } else {
       const activity = q.activity || q.status || "Idle";
+      const downloading = activity === "Downloading";
       const qStatus = I18N.stageLabel(activity);
-      if (stateEl) stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} (${q.pause_int})` : qStatus;
+      if (stateEl) {
+        stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} · ${q.pause_int}` : qStatus;
+      }
       const bps = Number(q.bytespersec || 0);
-      if (speedEl) {
-        const limitTxt = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "" ? ` / limit ${q.speedlimit}` : "";
-        speedEl.textContent = `${I18N.formatSpeed(bps)}${limitTxt}`;
-      }
+      const limited = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "";
+      // Speed matters while data moves; a set limit is worth seeing even when idle.
+      const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: q.speedlimit })}` : "";
+      setMetric(speedEl, `${I18N.formatSpeed(bps)}${limitTxt}`, downloading || bps > 0 || limited);
+
       const estimate = q.download_estimate === undefined ? q : q.download_estimate;
-      if (etaEl) {
-        if (!estimate || !estimate.bytes_total || activity !== "Downloading") etaEl.textContent = "—";
-        else if (bps < 1) etaEl.textContent = I18N.t("etaUnknown");
-        else if (q.eta_known && estimate.bytes_left === q.bytes_left) etaEl.textContent = `${q.timeleft} (${q.eta})`;
-        else etaEl.textContent = I18N.formatDuration(Math.ceil(estimate.bytes_left / bps));
+      let etaText = "—";
+      if (estimate && estimate.bytes_total && downloading) {
+        if (bps < 1) etaText = I18N.t("etaUnknown");
+        else if (q.eta_known && estimate.bytes_left === q.bytes_left) etaText = q.timeleft;
+        else etaText = I18N.formatDuration(Math.ceil(estimate.bytes_left / bps));
       }
-      if (remEl) {
-        remEl.textContent =
-          estimate?.bytes_total > 0 ? `${I18N.formatBytes(estimate.bytes_left)} / ${I18N.formatBytes(estimate.bytes_total)}` : "—";
-      }
+      setMetric(etaEl, etaText, downloading && etaText !== "—");
+      if (etaEl && q.eta_known && q.eta) etaEl.title = q.eta;
+
+      const hasWork = estimate?.bytes_total > 0;
+      // Keep "1.60 GiB" on one line so a narrow tile wraps at the slash, never inside a size.
+      const left = hasWork ? I18N.formatBytes(estimate.bytes_left).replace(/ /g, " ") : "";
+      const total = hasWork ? I18N.formatBytes(estimate.bytes_total).replace(/ /g, " ") : "";
+      setMetric(remEl, left === total ? left : `${left} / ${total}`, hasWork);
+
       if (diskEl) {
-        diskEl.textContent = `Temp ${q.diskspace1_norm || q.diskspace1 + " GB"} | Complete ${q.diskspace2_norm || q.diskspace2 + " GB"}`;
-        diskEl.title = `Temp: ${q.download_dir || ""}\nComplete: ${q.complete_dir || ""}`;
+        const disk = freeSpace(q);
+        setMetric(diskEl, disk.text, true);
+        diskEl.title = disk.title;
+        diskEl.closest(".metric").classList.toggle("metric-alert", disk.low);
       }
       if (quotaEl) {
-        quotaEl.textContent = !q.have_quota
-          ? "Disabled"
-          : q.quota_paused || Number(q.left_quota_bytes || 0) === 0
-          ? `Exhausted (0 / ${q.quota}, ${q.quota_period || "period"})`
-          : `${q.left_quota} left / ${q.quota} (${q.quota_period || "period"})`;
+        const exhausted = q.quota_paused || Number(q.left_quota_bytes || 0) === 0;
+        setMetric(quotaEl, exhausted ? I18N.t("quotaExhausted") : I18N.t("quotaLeft", { left: q.left_quota }), !!q.have_quota);
+        quotaEl.title = q.have_quota ? `${q.left_quota} / ${q.quota} (${q.quota_period || "period"})` : "";
+        quotaEl.closest(".metric").classList.toggle("metric-alert", !!q.have_quota && exhausted);
       }
       if (ppEl) {
+        // Post-processing is invisible while it is enabled and idle; it surfaces when
+        // it has work or has been paused.
         const waiting = Number(q.pp_waiting || 0);
         const running = Number(q.pp_running || 0);
-        ppEl.textContent = q.pp_paused ? I18N.t("ppPaused", { waiting }) : running || waiting ? I18N.t("ppBusy", { running, waiting }) : I18N.t("ppIdle");
-        ppEl.className = q.pp_paused ? "pill warn" : "pill ok";
+        const show = !!q.pp_paused || running > 0 || waiting > 0;
+        setMetric(ppEl, q.pp_paused ? I18N.t("ppPaused", { waiting }) : I18N.t("ppBusy", { running, waiting }), show);
+        ppEl.closest(".metric").classList.toggle("metric-alert", !!q.pp_paused);
       }
       if (pauseReasonEl) {
-        const reasonText = q.paused ? q.pause_reason || (q.quota_paused ? "Quota reached" : "Manual pause") : "";
+        const reasonText = q.paused ? notableReason(q.pause_reason || (q.quota_paused ? "Quota reached" : "")) : "";
         pauseReasonEl.hidden = !reasonText;
-        pauseReasonEl.textContent = reasonText ? `Pause reason: ${reasonText}` : "";
+        pauseReasonEl.textContent = reasonText ? I18N.t("pausedBecause", { reason: reasonText }) : "";
       }
 
-      for (const [id, hidden] of [
-        ["btn-global-pause", !!q.paused],
-        ["btn-global-resume", !q.paused],
-        ["btn-pp-pause", !!q.pp_paused],
-        ["btn-pp-resume", !q.pp_paused],
-        ["btn-cancel-timer", !(q.pause_int && q.pause_int !== "0")],
-      ]) {
-        const el = document.getElementById(id);
-        if (el) el.hidden = hidden;
-      }
+      // Sync global pause/resume button states
+      const btnPause = document.getElementById("btn-global-pause");
+      const btnResume = document.getElementById("btn-global-resume");
+      const btnPpResume = document.getElementById("btn-pp-resume");
+      if (btnPause) btnPause.hidden = !!q.paused;
+      if (btnResume) btnResume.hidden = !q.paused;
+      // A paused post-processor blocks finished downloads, so its resume is promoted
+      // out of the overflow menu for as long as it is paused.
+      if (btnPpResume) btnPpResume.hidden = !q.pp_paused;
+    }
+
+    const alerts = document.getElementById("topbar-alerts");
+    if (alerts) {
+      alerts.hidden = !Array.from(alerts.children).some((el) => !el.hidden);
     }
 
     if (syncEl) {
+      const textEl = syncEl.querySelector(".sync-text");
+      const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+      let tone = "idle";
+      let text = "";
+      let title = "Not synced yet";
       if (st.lastSyncError) {
-        syncEl.className = "pill danger";
-        syncEl.textContent = `Sync failed (${st.lastSyncAt ? "last OK " + I18N.formatTimestamp(st.lastSyncAt) : "never synced"}): ${st.lastSyncError}`;
+        tone = "danger";
+        text = I18N.t("syncFailed");
+        title = `Sync failed (${st.lastSyncAt ? "last OK " + I18N.formatTimestamp(st.lastSyncAt) : "never synced"}): ${st.lastSyncError}`;
       } else if (st.lastSyncAt) {
-        const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
-        syncEl.className = "pill";
-        syncEl.textContent = `${I18N.t("lastUpdated")}: ${I18N.formatTimestamp(st.lastSyncAt)} (${secs > 0 ? secs + "s auto" : "manual"})`;
-      } else {
-        syncEl.className = "pill";
-        syncEl.textContent = "Not synced yet";
+        tone = secs > 0 ? "live" : "idle";
+        // With auto-refresh on, a running clock is noise: the dot says "live".
+        text = secs > 0 ? "" : `${I18N.t("lastUpdated")} ${I18N.formatTimestamp(st.lastSyncAt)}`;
+        title = `${I18N.t("lastUpdated")}: ${I18N.formatTimestamp(st.lastSyncAt)} (${secs > 0 ? `auto every ${secs}s` : "manual refresh"})`;
       }
+      syncEl.className = `sync-state ${tone}`;
+      syncEl.title = title;
+      syncEl.setAttribute("aria-label", title);
+      syncEl.hidden = !(authed || st.lastSyncError);
+      if (textEl) textEl.textContent = text;
     }
 
+    // Control strip visibility
     const ctrlStrip = document.getElementById("global-controls");
-    if (ctrlStrip) ctrlStrip.hidden = st.authStatus !== "authenticated";
+    if (ctrlStrip) ctrlStrip.hidden = !authed;
+
     renderAuthGate();
+  }
+
+  function openAccountMenu(trigger) {
+    const st = APP.state;
+    const info = st.authInfo || {};
+    APP.openMenu(trigger, [
+      { heading: identityLabel(st, info) + (info.config_lock ? ` · ${I18N.t("configLocked")}` : "") },
+      { label: `${I18N.t("authSwitchId")}…`, onSelect: (t) => openSwitchIdentityModal(t) },
+      { label: I18N.t("authLogout"), onSelect: () => APP.logout() },
+    ]);
+  }
+
+  async function postAndRefresh(mode, params, okMessage) {
+    const r = await APP.apiRequest(mode, params || {}, { method: "POST" });
+    if (!r.ok) APP.showToast(r.error, "danger", true);
+    else if (okMessage) APP.showToast(okMessage, "ok");
+    await APP.refreshActiveView(true);
+    return r;
+  }
+
+  function openMoreActionsMenu(trigger) {
+    const q = APP.state.queue || {};
+    const timed = q.pause_int && q.pause_int !== "0";
+    APP.openMenu(trigger, [
+      { label: `${I18N.t("pauseFor")}…`, onSelect: (t) => openTimedPauseModal(t) },
+      timed && {
+        label: I18N.t("cancelTimer"),
+        onSelect: () => postAndRefresh("queue", { name: "cancel_timed_pause" }, "Timed pause timer cancelled (queue remains paused until resumed)."),
+      },
+      q.pp_paused
+        ? { label: I18N.t("resumePp"), onSelect: () => postAndRefresh("resume_pp") }
+        : { label: I18N.t("pausePp"), onSelect: () => postAndRefresh("pause_pp") },
+      { sep: true },
+      { label: I18N.t("scanWatch"), onSelect: () => postAndRefresh("watched_now", {}, "Watch folder scan completed.") },
+      { label: I18N.t("pollRss"), onSelect: () => postAndRefresh("rss_now", {}, "RSS poll completed.") },
+    ], { align: "start" });
   }
 
   function renderAuthGate() {
@@ -311,10 +414,49 @@
   }
 
   /* ==================== QUEUE ==================== */
+  // Category filter: a funnel icon at rest that grows the chosen category's name while
+  // a filter is on, and disappears when no categories are configured. Runs on every
+  // render, so it only touches the DOM when something changed.
+  function syncCatFilter(btn, cats, current, onReset) {
+    if (!btn) return;
+    const real = cats.filter((c) => c !== "*");
+    if (current !== "*" && !real.includes(current)) {
+      // The category was removed from the config while it was the active filter.
+      onReset();
+      current = "*";
+    }
+    const active = current !== "*";
+    const label = active ? I18N.t("categoryFilterOn", { cat: current }) : I18N.t("filterByCategory");
+    const sig = `${real.length > 0}|${current}|${label}`;
+    if (btn.dataset.sig === sig) return;
+    btn.dataset.sig = sig;
+    btn.hidden = real.length === 0;
+    btn.classList.toggle("is-active", active);
+    btn.classList.toggle("icon-btn", !active);
+    btn.querySelector(".filter-cat-label").textContent = active ? current : "";
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+  }
+
+  function openCatFilterMenu(trigger, current, onPick) {
+    const cats = APP.state.cats.filter((c) => c !== "*");
+    APP.openMenu(
+      trigger,
+      [
+        { heading: I18N.t("filterByCategory") },
+        { label: I18N.t("allCategories"), selected: current === "*", onSelect: () => onPick("*") },
+        { sep: true },
+        ...cats.map((c) => ({ label: c, selected: current === c, onSelect: () => onPick(c) })),
+      ],
+      { listbox: true, label: I18N.t("filterByCategory") }
+    );
+  }
+
   function renderQueue() {
     const st = APP.state;
     const panel = document.getElementById("panel-queue");
-    if (!panel || panel.hidden || st.authStatus === "scoped_nzb_only") return;
+    if (!panel || panel.hidden) return;
+    if (st.authStatus === "scoped_nzb_only") return;
 
     const q = st.queue;
     const prefs = window.NZB_PREFS.get();
@@ -323,10 +465,14 @@
     const pagerEl = document.getElementById("queue-pager");
     const selBar = document.getElementById("queue-selection-bar");
 
-    syncCatFilterSelect("queue-cat-filter", st.queueCat);
+    syncCatFilter(document.getElementById("queue-cat-filter"), st.cats, st.queueCat, () => {
+      st.queueCat = "*";
+      st.queuePage = 0;
+      APP.refreshActiveView(true);
+    });
 
     if (!q) {
-      if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="muted">Loading queue...</td></tr>`;
+      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">Loading queue...</td></tr>`;
       return;
     }
 
@@ -335,14 +481,17 @@
     const totalCount = Number(q.noofslots_total ?? filteredCount);
     const pageSize = Math.max(1, Number(prefs.queuePageSize || 20));
     const totalPages = Math.max(1, Math.ceil(filteredCount / pageSize));
-    if (st.queuePage >= totalPages) st.queuePage = Math.max(0, totalPages - 1);
+    if (st.queuePage >= totalPages) {
+      st.queuePage = Math.max(0, totalPages - 1);
+    }
 
     if (summaryEl) {
-      const count =
-        filteredCount === totalCount
-          ? I18N.t("queueCount", { shown: slots.length, total: totalCount })
-          : I18N.t("filteredQueueCount", { matched: filteredCount, total: totalCount });
-      summaryEl.textContent = `${count} · ${I18N.t("nzbSize", { size: I18N.formatBytes(q.bytes_total) })}`;
+      const count = filteredCount !== totalCount
+        ? I18N.t("filteredQueueCount", { matched: filteredCount, total: totalCount })
+        : slots.length < totalCount
+        ? I18N.t("queueCount", { shown: slots.length, total: totalCount })
+        : I18N.t("jobCount", { n: totalCount });
+      summaryEl.textContent = totalCount > 0 ? `${count} · ${I18N.formatBytes(q.bytes_total)}` : "";
     }
 
     if (selBar) {
@@ -352,7 +501,10 @@
       if (cnt) cnt.textContent = `${n} job(s) selected across pages`;
     }
 
-    document.querySelectorAll(".q-extra-col").forEach((el) => el.classList.toggle("hide-col", !prefs.extraColumns));
+    // Update table header extra columns
+    document.querySelectorAll(".q-extra-col").forEach((el) => {
+      el.classList.toggle("hide-col", !prefs.extraColumns);
+    });
 
     if (tbody) {
       if (!slots.length) {
@@ -363,7 +515,7 @@
             : ppJobs > 0
             ? `Queue is empty; ${ppJobs} job(s) moved on to post-processing (see History).`
             : "Queue is empty (confirmed by server).";
-        tbody.innerHTML = `<tr><td colspan="9" class="muted">${esc(msg)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
       } else {
         tbody.innerHTML = slots
           .map((s) => {
@@ -374,7 +526,7 @@
             const pillClass =
               s.status === "Paused"
                 ? "warn"
-                : ["Downloading", "Fetching", "Extracting", "Verifying", "Repairing"].includes(s.status)
+                : s.status === "Downloading" || s.status === "Fetching" || s.status === "Extracting" || s.status === "Verifying" || s.status === "Repairing"
                 ? "info"
                 : s.status === "Failed"
                 ? "danger"
@@ -383,64 +535,83 @@
             const done = s.bytes_downloaded;
             const left = s.bytes_left;
             const unknownTotal = !(total > 0);
-            const pct = unknownTotal ? 0 : Math.min(100, Math.floor((done / total) * 1000) / 10);
-            const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps) ? I18N.formatSpeed(s.payloadBps) : "—";
+            const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
+            const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
+              ? I18N.formatSpeed(s.payloadBps) : "—";
             let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
-            let etaText = "—";
+            // An ETA only means something for a job that will actually move; paused and
+            // waiting rows show a dash instead of "Unknown".
+            let etaText = "";
             if (showTransferProgress) {
-              progressText = unknownTotal
-                ? I18N.t("unknownSize")
-                : I18N.t("downloadProgress", { pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total), left: I18N.formatBytes(left) });
-              etaText = !unknownTotal && left <= 0 ? "0:00:00" : !unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft ? s.timeleft : I18N.t("etaUnknown");
+              progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
+                pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total),
+              });
+              if (!unknownTotal && left <= 0) etaText = "0:00:00";
+              else if (!unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
+              else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
             }
+            const prio = String(s.priority || "Normal");
+            const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(prio)}</span>` : "";
             const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
             const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
-            const idAttr = esc(s.nzo_id);
-            const fnAttr = esc(s.filename);
-            const qBtn = (cls, act, label, extra = "") => `<button type="button" class="${cls} sm" data-q-act="${act}" data-id="${idAttr}"${extra}>${label}</button>`;
-            const actionsHtml =
-              s.status === "Fetching"
-                ? `${qBtn("secondary", "files", "Files")}${qBtn("danger", "cancel-pp", esc(I18N.t("abortPostProc")), ` title="${esc(I18N.t("abortPostProcTitle"))}"`)}`
-                : [
-                    s.status === "Paused" ? qBtn("ok", "resume", "Resume") : qBtn("secondary", "pause", "Pause"),
-                    qBtn("secondary", "edit", "Edit"),
-                    qBtn("secondary", "files", "Files"),
-                    qBtn("secondary", "up", "↑", ` data-idx="${s.index}" aria-label="Move ${fnAttr} up"`),
-                    qBtn("secondary", "down", "↓", ` data-idx="${s.index}" aria-label="Move ${fnAttr} down"`),
-                    qBtn("secondary", "top", "Top", ` aria-label="Move ${fnAttr} to top"`),
-                    qBtn("secondary", "bottom", "Bot", ` aria-label="Move ${fnAttr} to bottom"`),
-                    qBtn("danger", "delete", "Delete"),
-                  ].join("");
+            const isPaused = s.status === "Paused";
+            // A PAR2 volume fetch belongs to post-processing: it can be aborted, not paused,
+            // moved or deleted from the queue.
+            const isFetching = s.status === "Fetching";
+            const name = esc(s.filename);
+            const menuKey = `q:${s.nzo_id}`;
+            const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="More actions for ${name}" title="More actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
+            const actionsHtml = isFetching
+              ? menuBtn
+              : `${
+                  isPaused
+                    ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="Resume ${name}" title="Resume"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
+                    : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="Pause ${name}" title="Pause"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
+                }${menuBtn}`;
+            const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
+            const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
+            const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
             return `
-              <tr data-nzo-id="${idAttr}" class="${checked ? "selected-row" : ""}">
-                <td data-label="Select"><input type="checkbox" class="q-select" data-nzo-id="${idAttr}" aria-label="Select ${fnAttr}" ${checked ? "checked" : ""} /></td>
+              <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
+                <td data-label="Select">
+                  <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="Select ${name}" ${checked ? "checked" : ""} />
+                </td>
                 <td data-label="Job">
-                  <div class="job-title">${fnAttr}</div>
-                  <div class="muted mono">${idAttr} ${labelsHtml} ${pwBadge}</div>
+                  <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
+                  ${meta ? `<div class="job-meta">${meta}</div>` : ""}
                   ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
                 </td>
-                <td data-label="Stage"><span class="pill ${pillClass}">${esc(stage)}</span></td>
-                <td data-label="Category">${esc(s.cat || "*")}</td>
-                <td data-label="Priority">${esc(s.priority || "Normal")}</td>
+                <td data-label="Stage"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
+                <td data-label="Category"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
                 <td data-label="Progress">
                   <div>${esc(progressText)}</div>
                   ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
                   ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
                   ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
                 </td>
-                <td data-label="ETA">${esc(etaText)}</td>
+                <td data-label="ETA"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
                 <td data-label="Age / Script" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
                   <div>${esc(s.avg_age || "—")}</div>
-                  <div class="muted">PP:${esc(s.pp)} · ${esc(s.script || "None")}</div>
+                  ${script ? `<div class="muted">${esc(script)}</div>` : ""}
                 </td>
-                <td data-label="Actions"><div class="action-group">${actionsHtml}</div></td>
-              </tr>`;
+                <td data-label="" class="col-actions">
+                  <div class="row-actions">
+                    ${actionsHtml}
+                  </div>
+                </td>
+              </tr>
+            `;
           })
           .join("");
       }
     }
 
-    renderPagePager(pagerEl, "q", "queuePage", totalPages);
+    if (pagerEl) {
+      pagerEl.hidden = totalPages <= 1;
+      if (pagerEl.hidden) pagerEl.replaceChildren();
+      else APP.renderPagePager(pagerEl, "q", "queuePage", totalPages);
+    }
+
     renderFilesDrawer();
   }
 
@@ -455,32 +626,37 @@
     drawer.hidden = false;
     const titleEl = document.getElementById("files-job-id");
     if (titleEl) titleEl.textContent = st.openFilesJobId;
+    const skipSel = document.getElementById("btn-files-delete-sel");
+    if (skipSel) skipSel.title = I18N.t("fileSkipHint");
     const tbody = document.getElementById("files-body");
     const files = st.openFilesData || [];
     if (!tbody) return;
-    tbody.innerHTML = !files.length
-      ? `<tr><td colspan="6" class="muted">No active files for this job.</td></tr>`
-      : files
-          .map((f, idx) => {
-            const fid = esc(f.nzf_id);
-            return `
-            <tr>
-              <td data-label="Select"><input type="checkbox" class="f-select" data-nzf-id="${fid}" aria-label="Select ${esc(f.filename)}" ${st.selectedFileIds.has(f.nzf_id) ? "checked" : ""} /></td>
-              <td data-label="Filename" class="mono">${esc(f.filename)}</td>
-              <td data-label="Size">${esc(I18N.formatBytes(f.bytes))}</td>
-              <td data-label="Remaining">${esc(I18N.formatBytes(f.bytes_left))}</td>
-              <td data-label="Status"><span class="pill">${esc(f.status)}</span></td>
-              <td data-label="Actions">
-                <div class="action-group">
-                  <button type="button" class="secondary sm" data-f-act="top" data-nzf="${fid}">Top</button>
-                  <button type="button" class="secondary sm" data-f-act="up" data-nzf="${fid}" data-pos="${Math.max(0, idx - 1)}">↑</button>
-                  <button type="button" class="secondary sm" data-f-act="down" data-nzf="${fid}" data-pos="${idx + 1}">↓</button>
-                  <button type="button" class="danger sm" data-f-act="del" data-nzf="${fid}">Delete</button>
-                </div>
-              </td>
-            </tr>`;
-          })
-          .join("");
+    if (!files.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">No active files for this job.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = files
+      .map((f, idx) => {
+        const checked = st.selectedFileIds.has(f.nzf_id);
+        return `
+          <tr>
+            <td data-label="Select"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="Select ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
+            <td data-label="Filename" class="mono">${esc(f.filename)}</td>
+            <td data-label="Size">${esc(I18N.formatBytes(f.bytes))}</td>
+            <td data-label="Remaining">${esc(I18N.formatBytes(f.bytes_left))}</td>
+            <td data-label="Status"><span class="pill">${esc(f.status)}</span></td>
+            <td data-label="Actions">
+              <div class="action-group">
+                <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">Top</button>
+                <button type="button" class="secondary sm" data-f-act="up" data-nzf="${esc(f.nzf_id)}" data-pos="${Math.max(0, idx - 1)}">↑</button>
+                <button type="button" class="secondary sm" data-f-act="down" data-nzf="${esc(f.nzf_id)}" data-pos="${idx + 1}">↓</button>
+                <button type="button" class="secondary danger sm" data-f-act="del" data-nzf="${esc(f.nzf_id)}" title="${esc(I18N.t("fileSkipHint"))}">${esc(I18N.t("fileSkip"))}</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
   }
 
   function openEditJobModal(slot, triggerEl) {
@@ -539,6 +715,7 @@
     });
   }
 
+  /* Queue Delete Confirmation Modal */
   function confirmQueueDelete(ids, names, triggerEl, paths = []) {
     const idList = Array.from(ids);
     if (!idList.length) return;
@@ -578,78 +755,67 @@
     });
   }
 
-  function confirmQueueSlotsDelete(ids, triggerEl) {
-    const list = Array.from(ids);
-    const byId = new Map(((APP.state.queue && APP.state.queue.slots) || []).map((s) => [s.nzo_id, s]));
-    confirmQueueDelete(
-      list,
-      list.map((id) => (byId.has(id) ? `${byId.get(id).filename} (${id})` : id)),
-      triggerEl,
-      list.map((id) => byId.get(id)?.work_dir || "")
-    );
-  }
-
   /* ==================== ADD NZB ==================== */
   function renderAdd() {
+    const st = APP.state;
     const panel = document.getElementById("panel-add");
     if (!panel || panel.hidden) return;
     if (panel.dataset.init === "1") {
+      // Refresh dynamic category & script dropdowns without clobbering user input!
       syncAddDropdowns();
       return;
     }
     panel.dataset.init = "1";
+    // One card, ordered by how often each path is used: drop/pick files, paste a URL,
+    // then the rarely-touched job options and server-path import folded away.
     panel.innerHTML = `
-      <div class="card">
-        <h2>Shared Job Options</h2>
-        <div class="grid-3">
-          ${uiField({ id: "add-name", label: "Override Job Name (optional)", placeholder: "Use filename/header if blank" })}
-          ${uiField({ id: "add-pw", label: "Archive Password (optional)", placeholder: "Optional RAR/ZIP/7z password" })}
-          ${uiSelect({ id: "add-cat", label: "Category", optionsHtml: "" })}
-          ${uiSelect({ id: "add-prio", label: "Priority", optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, "Default"] }) })}
-          ${uiSelect({ id: "add-pp", label: "Post-Processing", optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, "Default (inherit)"] }) })}
-          ${uiSelect({ id: "add-script", label: "Post-Processing Script", optionsHtml: "" })}
-        </div>
-      </div>
+      <div class="card add-card stack">
+        <h2>Add NZB</h2>
+        <form id="add-file-form" class="stack">
+          <input id="add-files-input" class="sr-only" type="file" multiple accept=".nzb,.gz,.bz2,.zip,.rar" tabindex="-1" aria-hidden="true" />
+          <div id="add-dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-summary">
+            <div><strong>Drop NZB files here</strong> or click to choose</div>
+            <div class="muted" id="dropzone-summary">.nzb, .nzb.gz, .nzb.bz2, .zip or .rar</div>
+          </div>
+          <div class="row" id="add-file-actions" hidden>
+            <button type="submit" id="btn-upload-submit">Add files</button>
+            <button type="button" class="ghost" id="btn-upload-clear">Clear</button>
+          </div>
+        </form>
+        <div id="add-file-results" class="stack" aria-live="polite"></div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h2>Upload Local Browser Files</h2>
-          <p class="muted">Select or drag-and-drop one or more <code>.nzb</code>, <code>.nzb.gz</code>, <code>.nzb.bz2</code>, <code>.zip</code>, or <code>.rar</code> files from this browser (<code>mode=addfile</code>).</p>
-          <form id="add-file-form" class="stack">
-            <div id="add-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop NZB files here or choose files">
-              <div><strong>Drop NZB / archive files here</strong> or select below</div>
-              <div class="muted" id="dropzone-summary">No files selected</div>
-            </div>
-            ${uiField({ id: "add-files-input", type: "file", multiple: true, accept: ".nzb,.gz,.bz2,.zip,.rar", label: "Choose Files" })}
+        <form id="add-url-form" class="add-url-row" autocomplete="off">
+          <label class="sr-only" for="add-url-input">NZB URL</label>
+          <input id="add-url-input" type="url" placeholder="…or paste an NZB URL" required />
+          <button type="submit" id="btn-url-submit" class="secondary">Add URL</button>
+        </form>
+        <div id="add-url-result" aria-live="polite"></div>
+
+        <details class="disclosure" id="add-options">
+          <summary><span>Job options</span> <span class="muted" id="add-options-summary"></span></summary>
+          <div class="grid-3">
+            <label class="field"><span>Job name</span><input id="add-name" type="text" placeholder="From the file name" /></label>
+            <label class="field"><span>Archive password</span><input id="add-pw" type="text" placeholder="None" autocomplete="off" /></label>
+            <label class="field"><span>Category</span><select id="add-cat"></select></label>
+            ${uiSelect({ id: "add-prio", label: "Priority", optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, "Default"] }) })}
+            ${uiSelect({ id: "add-pp", label: "Post-Processing", optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, "Default (inherit)"] }) })}
+            <label class="field"><span>Script</span><select id="add-script"></select></label>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary><span>Add a file already on the server</span></summary>
+          <form id="add-local-form" class="stack">
+            <label class="field">
+              <span>Path on the NZBrush host</span>
+              <input id="add-local-input" type="text" placeholder="/path/on/server/release.nzb" required />
+            </label>
             <div class="row">
-              <button type="submit" id="btn-upload-submit">Upload &amp; Enqueue Selected</button>
-              <button type="button" class="secondary" id="btn-upload-clear">Clear List</button>
+              <button type="submit" id="btn-local-submit" class="secondary">Add server file</button>
             </div>
           </form>
-          <div id="add-file-results" class="stack" style="margin-top:0.75rem;" aria-live="polite"></div>
-        </div>
-
-        <div class="stack">
-          <div class="card">
-            <h2>Add by URL</h2>
-            <p class="muted">Daemon fetches the NZB from a remote HTTP(S) URL (<code>mode=addurl</code>).</p>
-            <form id="add-url-form" class="stack">
-              ${uiField({ id: "add-url-input", type: "url", label: "NZB URL", placeholder: "https://indexer.example/getnzb?id=...", required: true })}
-              <div class="row"><button type="submit" id="btn-url-submit">Fetch &amp; Enqueue URL</button></div>
-            </form>
-            <div id="add-url-result" style="margin-top:0.75rem;" aria-live="polite"></div>
-          </div>
-
-          <div class="card">
-            <h2>Add Daemon Local File Path</h2>
-            <p class="muted">Reads a file path directly on the <strong>NZBrush daemon host</strong> (not your browser computer, <code>mode=addlocalfile</code>).</p>
-            <form id="add-local-form" class="stack">
-              ${uiField({ id: "add-local-input", label: "Server Filesystem Path", placeholder: "/path/on/daemon/host/release.nzb", required: true })}
-              <div class="row"><button type="submit" id="btn-local-submit" class="secondary">Add Server File</button></div>
-            </form>
-            <div id="add-local-result" style="margin-top:0.75rem;" aria-live="polite"></div>
-          </div>
-        </div>
+          <div id="add-local-result" aria-live="polite"></div>
+        </details>
       </div>
     `;
     syncAddDropdowns();
@@ -658,13 +824,36 @@
     const fileInput = document.getElementById("add-files-input");
     const dropzone = document.getElementById("add-dropzone");
     const dzSummary = document.getElementById("dropzone-summary");
+    const fileActions = document.getElementById("add-file-actions");
+    const uploadBtn = document.getElementById("btn-upload-submit");
 
     function updatePickedFiles(list) {
       queuedLocalFiles = Array.from(list || []);
-      dzSummary.textContent = queuedLocalFiles.length
-        ? `${queuedLocalFiles.length} file(s) ready: ${queuedLocalFiles.map((f) => f.name).join(", ")}`
-        : "No files selected";
+      const n = queuedLocalFiles.length;
+      dzSummary.textContent = n
+        ? queuedLocalFiles.map((f) => f.name).join(", ")
+        : ".nzb, .nzb.gz, .nzb.bz2, .zip or .rar";
+      dropzone.classList.toggle("has-files", n > 0);
+      fileActions.hidden = n === 0;
+      uploadBtn.textContent = n === 1 ? "Add 1 file" : `Add ${n} files`;
     }
+
+    const optionsSummary = document.getElementById("add-options-summary");
+    function updateOptionsSummary() {
+      const pick = (id) => document.getElementById(id);
+      const selText = (el) => el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent : "";
+      const parts = [];
+      if (pick("add-name").value.trim()) parts.push("custom name");
+      if (pick("add-pw").value) parts.push("password");
+      if (pick("add-cat").value) parts.push(selText(pick("add-cat")));
+      if (pick("add-prio").value !== "0") parts.push(`${selText(pick("add-prio"))} priority`);
+      if (pick("add-pp").value !== "-1") parts.push(selText(pick("add-pp")));
+      if (pick("add-script").value && pick("add-script").value !== "Default") parts.push(selText(pick("add-script")));
+      optionsSummary.textContent = parts.length ? `· ${parts.join(", ")}` : "· defaults";
+    }
+    panel.querySelector("#add-options").addEventListener("input", updateOptionsSummary);
+    panel.querySelector("#add-options").addEventListener("change", updateOptionsSummary);
+    updateOptionsSummary();
 
     fileInput.addEventListener("change", () => updatePickedFiles(fileInput.files));
     dropzone.addEventListener("click", () => fileInput.click());
@@ -674,18 +863,24 @@
         fileInput.click();
       }
     });
-    dropzone.addEventListener("dragover", (ev) => { ev.preventDefault(); dropzone.classList.add("drag-over"); });
+    dropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add("drag-over");
+    });
     dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag-over"));
     dropzone.addEventListener("drop", (ev) => {
       ev.preventDefault();
       dropzone.classList.remove("drag-over");
-      if (ev.dataTransfer?.files?.length) updatePickedFiles(ev.dataTransfer.files);
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+        updatePickedFiles(ev.dataTransfer.files);
+      }
     });
 
     document.getElementById("btn-upload-clear").addEventListener("click", () => {
       fileInput.value = "";
       updatePickedFiles([]);
       document.getElementById("add-file-results").innerHTML = "";
+      dropzone.focus();
     });
 
     function collectSharedAddParams() {
@@ -724,6 +919,7 @@
         const fd = new FormData();
         fd.append("nzbfile", f, f.name);
         for (const [k, v] of Object.entries(shared)) {
+          // Only apply nzbname override when single file uploaded
           if (k === "nzbname" && files.length > 1) continue;
           fd.append(k, v);
         }
@@ -737,7 +933,9 @@
         }
       }
       resultsHost.innerHTML = cards.join("");
-      resultsHost.querySelectorAll("[data-jump-queue]").forEach((b) => b.addEventListener("click", () => APP.navigate("queue")));
+      resultsHost.querySelectorAll("[data-jump-queue]").forEach((b) => {
+        b.addEventListener("click", () => APP.navigate("queue"));
+      });
       fileInput.value = "";
       updatePickedFiles(failedFiles);
       btn.disabled = false;
@@ -754,21 +952,25 @@
       btn.disabled = true;
       const out = document.getElementById("add-url-result");
       out.innerHTML = `<div class="banner info"><span>Submitting URL to daemon...</span></div>`;
-      const res = await APP.apiRequest("addurl", Object.assign({ name: rawUrl }, collectSharedAddParams()), { method: "POST" });
+      const params = Object.assign({ name: rawUrl }, collectSharedAddParams());
+      const res = await APP.apiRequest("addurl", params, { method: "POST" });
       if (!res.ok) {
         out.innerHTML = `<div class="banner danger" role="alert"><span>URL rejected: ${esc(res.error)}</span></div>`;
         btn.disabled = false;
         return;
       }
-      const firstId = ((res.data && res.data.nzo_ids) || [])[0] || "";
+      const ids = (res.data && res.data.nzo_ids) || [];
+      const firstId = ids[0] || "";
       out.innerHTML = `<div class="banner info"><span>URL accepted by daemon (<code>${esc(firstId)}</code>) — Fetching NZB...</span>${APP.state.authStatus === "authenticated" ? `<button type="button" class="sm secondary" id="url-jump-q">View in Queue</button>` : ""}</div>`;
-      document.getElementById("url-jump-q")?.addEventListener("click", () => APP.navigate("queue"));
+      const jmp = document.getElementById("url-jump-q");
+      if (jmp) jmp.addEventListener("click", () => APP.navigate("queue"));
 
+      // Poll briefly to show Grabbing -> Queued or Failed outcome
       if (firstId && APP.state.authStatus === "authenticated") {
         for (let i = 0; i < 6; i++) {
           await new Promise((r) => setTimeout(r, 450));
           const qCheck = await APP.apiRequest("queue", { nzo_ids: firstId });
-          if (qCheck.ok && qCheck.data?.queue?.slots?.length) {
+          if (qCheck.ok && qCheck.data && qCheck.data.queue && qCheck.data.queue.slots.length) {
             const slot = qCheck.data.queue.slots[0];
             if (slot.status !== "Grabbing") {
               out.innerHTML = `<div class="banner ok"><span>Enqueued as <strong>${esc(slot.filename)}</strong> (${esc(I18N.stageLabel(slot.status))}, ID <code>${esc(firstId)}</code>)</span><button type="button" class="sm secondary" id="url-jump-q2">View in Queue</button></div>`;
@@ -778,7 +980,9 @@
             }
           } else {
             const hCheck = await APP.apiRequest("history", { limit: 10 });
-            const histMatch = hCheck.ok && (hCheck.data?.history?.slots || []).find((h) => h.nzo_id === firstId);
+            const histMatch =
+              hCheck.ok && hCheck.data && hCheck.data.history &&
+              (hCheck.data.history.slots || []).find((h) => h.nzo_id === firstId);
             if (histMatch) {
               const cls = histMatch.status === "Failed" ? "danger" : "ok";
               out.innerHTML = `<div class="banner ${cls}" role="${cls === "danger" ? "alert" : "status"}"><span>URL fetch ${esc(histMatch.status)}: ${esc(histMatch.fail_message || histMatch.name)}</span></div>`;
@@ -800,7 +1004,8 @@
       if (!p) return;
       btn.disabled = true;
       const out = document.getElementById("add-local-result");
-      const res = await APP.apiRequest("addlocalfile", Object.assign({ name: p }, collectSharedAddParams()), { method: "POST" });
+      const params = Object.assign({ name: p }, collectSharedAddParams());
+      const res = await APP.apiRequest("addlocalfile", params, { method: "POST" });
       if (!res.ok) {
         out.innerHTML = `<div class="banner danger" role="alert"><span>Failed: ${esc(res.error)}</span></div>`;
       } else {
@@ -837,7 +1042,8 @@
   function renderHistory() {
     const st = APP.state;
     const panel = document.getElementById("panel-history");
-    if (!panel || panel.hidden || st.authStatus === "scoped_nzb_only") return;
+    if (!panel || panel.hidden) return;
+    if (st.authStatus === "scoped_nzb_only") return;
 
     const h = st.history;
     const prefs = window.NZB_PREFS.get();
@@ -846,13 +1052,16 @@
     const pagerEl = document.getElementById("history-pager");
     const selBar = document.getElementById("history-selection-bar");
 
+    // Sync view tab pills
     document.querySelectorAll("[data-h-view]").forEach((btn) => {
-      const active = btn.dataset.hView === st.historyView;
-      btn.classList.toggle("secondary", !active);
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.setAttribute("aria-pressed", btn.dataset.hView === st.historyView ? "true" : "false");
     });
 
-    syncCatFilterSelect("history-cat-filter", st.historyCat);
+    syncCatFilter(document.getElementById("history-cat-filter"), st.cats, st.historyCat, () => {
+      st.historyCat = "*";
+      st.historyPage = 0;
+      APP.refreshActiveView(true);
+    });
 
     if (!h) {
       if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="muted">Loading history...</td></tr>`;
@@ -867,8 +1076,16 @@
     if (st.historyPage >= totalPages) st.historyPage = Math.max(0, totalPages - 1);
 
     if (summaryEl) {
-      summaryEl.textContent = `Showing ${slots.length} of ${filteredCount} matching (${totalCount} in ${st.historyView} view) · Totals: Today ${h.day_size || "0 B"} / Week ${h.week_size || "0 B"} / Total ${h.total_size || "0 B"}`;
+      const count = filteredCount !== totalCount
+        ? I18N.t("filteredHistoryCount", { matched: filteredCount, total: totalCount })
+        : slots.length < filteredCount
+        ? I18N.t("historyPageCount", { shown: slots.length, total: filteredCount })
+        : I18N.t("historyCount", { n: totalCount });
+      summaryEl.textContent = totalCount > 0 ? count : "";
+      summaryEl.title = `Downloaded today ${h.day_size || "0 B"} · this week ${h.week_size || "0 B"} · all time ${h.total_size || "0 B"}`;
     }
+    const retryAll = document.getElementById("btn-h-retry-all");
+    if (retryAll) retryAll.hidden = !(st.historyView === "failed" && totalCount > 0);
 
     if (selBar) {
       const n = st.selectedHistoryIds.size;
@@ -887,37 +1104,43 @@
             const checked = st.selectedHistoryIds.has(item.nzo_id);
             const expanded = st.expandedHistoryIds.has(item.nzo_id);
             const isFailed = String(item.status || "").toLowerCase() === "failed";
+            // Rows that are neither Completed nor Failed are jobs owned by post-processing:
+            // `Queued` waits for a PP slot, the rest name the stage that is actually running.
             const isActive = !isFailed && item.status !== "Completed";
             const isWaitingPP = isActive && item.status === "Queued";
             const ppPaused = !!(st.queue && st.queue.pp_paused);
             const pillClass = isFailed ? "danger" : item.status === "Completed" ? "ok" : isWaitingPP && ppPaused ? "warn" : "info";
             const stageText = isWaitingPP ? I18N.stageLabel("WaitingPP") : I18N.stageLabel(item.status);
-            const idAttr = esc(item.nzo_id);
             let detailRow = "";
             if (expanded) {
-              const stages = (item.stage_log || []).map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`).join("");
+              const stages = (item.stage_log || [])
+                .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
+                .join("");
               const slCache = st.scriptLogCache.get(item.nzo_id);
               let scriptHtml = `<div class="muted">Loading script log...</div>`;
               if (slCache) {
                 if (slCache.error) {
-                  scriptHtml = `<div class="banner danger"><span>Script log unavailable: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${idAttr}">Retry</button></div>`;
+                  scriptHtml = `<div class="banner danger"><span>Script log unavailable: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">Retry</button></div>`;
                 } else if (!slCache.entries || !slCache.entries.length) {
                   scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? "Script produced no output (empty log)." : "No post-processing script ran for this job."}</div>`;
                 } else {
-                  const entriesText = slCache.entries.map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`).join("\n---\n");
+                  const entriesText = slCache.entries
+                    .map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`)
+                    .join("\n---\n");
                   scriptHtml = `
                     <div class="row-between">
                       <strong>Script Output (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
-                      <button type="button" class="secondary sm" data-copy-scriptlog="${idAttr}">Copy Log</button>
+                      <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">Copy Log</button>
                     </div>
-                    <pre class="log-box" data-scriptlog-pre="${idAttr}">${esc(entriesText)}</pre>`;
+                    <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
+                  `;
                 }
               }
               detailRow = `
                 <tr class="detail-row">
                   <td colspan="7">
                     <div class="detail-box stack">
-                      ${isFailed ? `<div class="banner danger"><span><strong>Failure Reason:</strong> ${esc(item.fail_message || "Unknown failure")}</span></div>` : ""}
+                      ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>Failure Reason:</strong> Unknown failure</span></div>` : ""}
                       <div class="grid-3">
                         <div><strong>Completed:</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
                         <div><strong>Download / PP Time:</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
@@ -928,40 +1151,47 @@
                       <div>${scriptHtml}</div>
                     </div>
                   </td>
-                </tr>`;
+                </tr>
+              `;
             }
 
-            const hBtn = (cls, act, label, extra = "") => `<button type="button" class="${cls} sm" data-h-act="${act}" data-id="${idAttr}"${extra}>${label}</button>`;
+            const name = esc(item.name);
+            const menuKey = `h:${item.nzo_id}`;
+            const retryBtn = isFailed && item.retry
+              ? `<button type="button" class="secondary sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button>`
+              : "";
             return `
-              <tr data-h-id="${idAttr}" class="${checked ? "selected-row" : ""}">
-                <td data-label="Select"><input type="checkbox" class="h-select" data-h-id="${idAttr}" aria-label="Select ${esc(item.name)}" ${checked ? "checked" : ""} /></td>
+              <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
+                <td data-label="Select"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="Select ${name}" ${checked ? "checked" : ""} /></td>
                 <td data-label="Job">
-                  <div class="job-title">${esc(item.name)}</div>
+                  <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
+                    <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
+                  </button>
                   ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
-                  <div class="muted mono">${idAttr}</div>
                 </td>
                 <td data-label="Status"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ' <span class="pill">Archived</span>' : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
-                <td data-label="Category">${esc(item.category || "*")}</td>
+                <td data-label="Category"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
                 <td data-label="Size">${esc(I18N.formatBytes(item.bytes))}</td>
-                <td data-label="Completed" class="col-hide-sm">${isActive ? "—" : esc(I18N.formatTimestamp(item.completed))}</td>
-                <td data-label="Actions">
-                  <div class="action-group">
-                    ${hBtn("secondary", "toggle", expanded ? "Hide" : "Details", ` aria-expanded="${expanded ? "true" : "false"}"`)}
-                    ${isActive && item.loaded ? hBtn("danger", "cancel-pp", esc(I18N.t("abortPostProc")), ` title="${esc(I18N.t("abortPostProcTitle"))}"`) : ""}
-                    ${isFailed && item.retry ? hBtn("ok", "retry", "Retry") : ""}
-                    ${isFailed ? hBtn("secondary", "retry-opts", "Retry + PW/NZB") : ""}
-                    ${isActive ? "" : item.archive ? hBtn("secondary", "unarchive", "Unarchive") : hBtn("secondary", "archive", "Archive")}
-                    ${isActive && item.loaded ? "" : hBtn("danger", "delete", "Delete")}
+                <td data-label="Completed" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
+                <td data-label="" class="col-actions">
+                  <div class="row-actions">
+                    ${retryBtn}
+                    <button type="button" class="ghost icon-btn sm" data-h-act="menu" data-id="${esc(item.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="More actions for ${name}" title="More actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
                   </div>
                 </td>
               </tr>
-              ${detailRow}`;
+              ${detailRow}
+            `;
           })
           .join("");
       }
     }
 
-    renderPagePager(pagerEl, "h", "historyPage", totalPages);
+    if (pagerEl) {
+      pagerEl.hidden = totalPages <= 1;
+      if (pagerEl.hidden) pagerEl.replaceChildren();
+      else APP.renderPagePager(pagerEl, "h", "historyPage", totalPages);
+    }
   }
 
   async function loadScriptLog(nzoId) {
@@ -1019,6 +1249,7 @@
     });
   }
 
+  /* History Delete / Purge Confirmation Modal */
   function confirmHistoryDelete({ scopeLabel, valueParam, targetNames = [], targetPaths = [], showArchiveOption = false, triggerEl = null }) {
     openDeleteConfirmModal({
       title: "Confirm History Cleanup",
@@ -1060,20 +1291,6 @@
     });
   }
 
-  function confirmHistorySlotsDelete(scopeLabel, ids, triggerEl) {
-    const list = Array.from(ids);
-    if (!list.length) return;
-    const byId = new Map(((APP.state.history && APP.state.history.slots) || []).map((s) => [s.nzo_id, s]));
-    confirmHistoryDelete({
-      scopeLabel,
-      valueParam: list.join(","),
-      targetNames: list.map((id) => (byId.has(id) ? byId.get(id).name : id)),
-      targetPaths: list.map((id) => (byId.has(id) ? byId.get(id).storage || byId.get(id).path : "")),
-      showArchiveOption: false,
-      triggerEl,
-    });
-  }
-
   /* ==================== INDEXER SEARCH ==================== */
   function renderSearch() {
     const st = APP.state;
@@ -1083,6 +1300,16 @@
     const tbody = document.getElementById("search-body");
     const pager = document.getElementById("search-pager");
     if (!tbody || !statusBox) return;
+
+    // With no indexer there is nothing to search: point at the setup instead of a box
+    // that can only fail. An unloaded config keeps the search box (never guess "none").
+    const indexers = st.config && Array.isArray(st.config.indexers) ? st.config.indexers : null;
+    const noIndexer = !!indexers && indexers.length === 0;
+    const emptyEl = document.getElementById("search-empty");
+    const mainEl = document.getElementById("search-main");
+    if (emptyEl) emptyEl.hidden = !noIndexer;
+    if (mainEl) mainEl.hidden = noIndexer;
+    if (noIndexer) return;
 
     if (st.searchLoading) {
       statusBox.innerHTML = `<div class="banner info"><span>Querying enabled indexers in parallel...</span></div>`;
@@ -1179,22 +1406,40 @@
           wizardStep === 1
             ? `<div class="stack">
                  <p>Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.</p>
-                 ${uiSelect({ id: "wiz-lang", label: "Language", options: APP.LANG_OPTIONS, selected: prefs.lang })}
-                 ${uiSelect({ id: "wiz-theme", label: "Theme", options: APP.THEME_OPTIONS, selected: prefs.theme })}
+                 <label class="field"><span>Language</span>
+                   <select id="wiz-lang">
+                     <option value="en" ${prefs.lang === "en" ? "selected" : ""}>English</option>
+                     <option value="zh" ${prefs.lang === "zh" ? "selected" : ""}>中文 (Chinese)</option>
+                   </select>
+                 </label>
+                 <label class="field"><span>${esc(I18N.t("designTheme"))}</span>
+                   <select id="wiz-skin">
+                     ${APP.uiThemes
+                       .map((t) => `<option value="${esc(t.id)}" ${APP.currentUiTheme().id === t.id ? "selected" : ""}>${esc(t.name)} — ${esc(t.lineage || "")}</option>`)
+                       .join("")}
+                   </select>
+                 </label>
+                 <label class="field"><span>${esc(I18N.t("colorMode"))}</span>
+                   <select id="wiz-theme">
+                     <option value="auto" ${prefs.theme === "auto" ? "selected" : ""}>System Auto</option>
+                     <option value="dark" ${prefs.theme === "dark" ? "selected" : ""}>Dark</option>
+                     <option value="light" ${prefs.theme === "light" ? "selected" : ""}>Light</option>
+                   </select>
+                 </label>
                  <div class="row"><button type="button" id="wiz-next-1">Next: Configure News Server</button></div>
                </div>`
             : wizardStep === 2
             ? `<form id="wiz-srv-form" class="stack">
                  <p>Enter your first Usenet NNTP provider. Use <strong>Test Connection</strong> to verify credentials before saving.</p>
                  <div class="grid-2">
-                   ${uiField({ id: "wiz-name", param: "name", trim: true, label: "Name", value: "primary", required: true })}
-                   ${uiField({ id: "wiz-host", param: "host", trim: true, label: "Host", placeholder: "news.example.com", required: true })}
-                   ${uiField({ id: "wiz-port", param: "port", type: "number", min: 1, max: 65535, label: "Port", value: 563, required: true })}
-                   ${uiField({ id: "wiz-conns", param: "connections", type: "number", min: 1, max: 100, label: "Connections", value: 8, required: true })}
-                   ${uiField({ id: "wiz-user", param: "username", label: "Username" })}
-                   ${uiField({ id: "wiz-pass", param: "password", type: "password", label: "Password" })}
-                   ${uiSelect({ id: "wiz-ssl", param: "ssl", label: "TLS", options: [[1, "Enabled (TLS)"], [0, "Plain"]], selected: 1 })}
-                   ${uiSelect({ id: "wiz-verify", param: "ssl_verify", label: "Cert Verification", optionsHtml: APP.tlsVerifyOptions(2, true) })}
+                   <label class="field"><span>Name</span><input id="wiz-name" type="text" value="primary" required /></label>
+                   <label class="field"><span>Host</span><input id="wiz-host" type="text" placeholder="news.example.com" required /></label>
+                   <label class="field"><span>Port</span><input id="wiz-port" type="number" value="563" min="1" max="65535" required /></label>
+                   <label class="field"><span>Connections</span><input id="wiz-conns" type="number" value="8" min="1" max="100" required /></label>
+                   <label class="field"><span>Username</span><input id="wiz-user" type="text" /></label>
+                   <label class="field"><span>Password</span><input id="wiz-pass" type="password" /></label>
+                   <label class="field"><span>TLS</span><select id="wiz-ssl"><option value="1">Enabled (TLS)</option><option value="0">Plain</option></select></label>
+                   <label class="field"><span>Cert Verification</span><select id="wiz-verify"><option value="2">Medium (Chain + Hostname)</option><option value="3">Strict</option><option value="1">Minimal</option><option value="0">Disabled</option></select></label>
                  </div>
                  <div id="wiz-test-out">${wizardTestResult ? `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>` : ""}</div>
                  <div class="row">
@@ -1215,36 +1460,59 @@
     `;
     document.getElementById("wiz-skip").addEventListener("click", () => APP.navigate("queue"));
     if (wizardStep === 1) {
+      // Live preview of the design theme without persisting it yet.
+      document.getElementById("wiz-skin").addEventListener("change", (ev) => {
+        const t = APP.findUiTheme(ev.target.value);
+        if (!t) return;
+        document.documentElement.dataset.ui = t.id;
+        document.documentElement.dataset.layout = t.layout;
+      });
       document.getElementById("wiz-next-1").addEventListener("click", async () => {
         const lang = document.getElementById("wiz-lang").value;
         const theme = document.getElementById("wiz-theme").value;
-        window.NZB_PREFS.set({ lang, theme });
+        const skin = document.getElementById("wiz-skin").value;
         await APP.apiRequest("set_config", { section: "misc", keyword: "language", value: lang }, { method: "POST" });
         await APP.apiRequest("set_config", { section: "misc", keyword: "ui_color_scheme", value: theme }, { method: "POST" });
+        const themeRes = await APP.apiRequest("set_config", { section: "misc", keyword: "ui_theme", value: skin }, { method: "POST" });
+        // Saved as the server default: drop any per-browser override. If the
+        // server refused (e.g. config_lock), keep the pick for this browser.
+        if (themeRes.ok) APP.setServerUiDefaults({ theme: skin, mode: theme });
+        window.NZB_PREFS.set({ lang, theme, skin: themeRes.ok ? "" : skin });
         wizardStep = 2;
         renderWizard();
       });
     } else if (wizardStep === 2) {
-      const wizForm = document.getElementById("wiz-srv-form");
       document.getElementById("wiz-back-2").addEventListener("click", () => { wizardStep = 1; renderWizard(); });
+      const readWizParams = () => ({
+        name: document.getElementById("wiz-name").value.trim(),
+        host: document.getElementById("wiz-host").value.trim(),
+        port: document.getElementById("wiz-port").value,
+        connections: document.getElementById("wiz-conns").value,
+        username: document.getElementById("wiz-user").value,
+        password: document.getElementById("wiz-pass").value,
+        ssl: document.getElementById("wiz-ssl").value,
+        ssl_verify: document.getElementById("wiz-verify").value,
+      });
       document.getElementById("wiz-test-btn").addEventListener("click", async (ev) => {
         const btn = ev.currentTarget;
         btn.disabled = true;
-        const res = await APP.apiRequest("test_server", APP.collectFormParams(wizForm), { method: "POST" });
+        const res = await APP.apiRequest("test_server", readWizParams(), { method: "POST" });
         wizardTestResult = (res.data && res.data.result) || { ok: false, category: "error", message: res.error };
         const out = document.getElementById("wiz-test-out");
         if (out) out.innerHTML = `<div class="banner ${wizardTestResult.ok ? "ok" : "danger"}"><span>[${esc(wizardTestResult.category)}] ${esc(wizardTestResult.message)}</span></div>`;
         btn.disabled = false;
       });
-      APP.bindPostForm(wizForm, "set_server", {
-        errMsg: (r) => r.error || "Failed to save provider",
-        refresh: false,
-        onSuccess: async () => {
-          await APP.loadSharedMetadata();
-          if (APP.state.authInfo) APP.state.authInfo.needs_setup = false;
-          wizardStep = 3;
-          renderWizard();
-        },
+      document.getElementById("wiz-srv-form").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const res = await APP.apiRequest("set_server", readWizParams(), { method: "POST" });
+        if (!res.ok) {
+          APP.showToast(res.error || "Failed to save provider", "danger", true);
+          return;
+        }
+        await APP.loadSharedMetadata();
+        if (APP.state.authInfo) APP.state.authInfo.needs_setup = false;
+        wizardStep = 3;
+        renderWizard();
       });
     } else {
       document.getElementById("wiz-go-queue").addEventListener("click", () => APP.navigate("queue"));
@@ -1252,55 +1520,222 @@
     }
   }
 
+  /* ==================== QUEUE ROW ACTIONS ==================== */
+  async function runQueueAction(act, id, trigger) {
+    const slots = (APP.state.queue && APP.state.queue.slots) || [];
+    const slot = slots.find((s) => s.nzo_id === id);
+    if (act === "pause" || act === "resume") {
+      await postAndRefresh("queue", { name: act, value: id });
+    } else if (act === "edit" && slot) {
+      openEditJobModal(slot, trigger);
+    } else if (act === "files") {
+      APP.state.openFilesJobId = id;
+      APP.state.selectedFileIds.clear();
+      const r = await APP.apiRequest("get_files", { value: id }, { channel: "files" });
+      if (r.ok) {
+        APP.state.openFilesData = r.data.files || [];
+        renderFilesDrawer();
+        const drawer = document.getElementById("files-drawer");
+        if (drawer) drawer.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } else {
+        APP.showToast(r.error, "danger", true);
+      }
+    } else if (act === "up" || act === "down" || act === "top" || act === "bottom") {
+      const idx = Number(slot ? slot.index : 0);
+      const total = Number((APP.state.queue && APP.state.queue.noofslots_total) || slots.length);
+      const target =
+        act === "top"
+          ? 0
+          : act === "bottom"
+          ? Math.max(0, total - 1)
+          : act === "up"
+          ? Math.max(0, idx - 1)
+          : Math.min(Math.max(0, total - 1), idx + 1);
+      await postAndRefresh("switch", { value: id, value2: target });
+    } else if (act === "cancel-pp") {
+      await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
+    } else if (act === "delete") {
+      confirmQueueDelete([id], [slot ? `${slot.filename} (${id})` : id], trigger, [slot ? slot.work_dir || "" : ""]);
+    }
+  }
+
+  function openQueueRowMenu(trigger, id) {
+    const q = APP.state.queue || {};
+    const slot = (q.slots || []).find((s) => s.nzo_id === id);
+    if (!slot) return;
+    const run = (act) => (t) => runQueueAction(act, id, t);
+    if (slot.status === "Fetching") {
+      APP.openMenu(trigger, [
+        { label: I18N.t("showFiles"), onSelect: run("files") },
+        { sep: true },
+        { label: I18N.t("abortPostProc"), hint: "", tone: "danger", onSelect: run("cancel-pp") },
+      ], { label: slot.filename });
+      return;
+    }
+    const idx = Number(slot.index || 0);
+    const last = Math.max(0, Number(q.noofslots_total || (q.slots || []).length) - 1);
+    APP.openMenu(trigger, [
+      { label: `${I18N.t("editJob")}…`, onSelect: run("edit") },
+      { label: I18N.t("showFiles"), onSelect: run("files") },
+      { sep: true },
+      { label: I18N.t("moveTop"), disabled: idx <= 0, onSelect: run("top") },
+      { label: I18N.t("moveUp"), disabled: idx <= 0, onSelect: run("up") },
+      { label: I18N.t("moveDown"), disabled: idx >= last, onSelect: run("down") },
+      { label: I18N.t("moveBottom"), disabled: idx >= last, onSelect: run("bottom") },
+      { sep: true },
+      { label: `${I18N.t("delete")}…`, tone: "danger", onSelect: run("delete") },
+    ], { label: slot.filename });
+  }
+
+  /* ==================== HISTORY ROW ACTIONS ==================== */
+  async function retryAllFailed() {
+    const r = await APP.apiRequest("retry_all", {}, { method: "POST" });
+    if (!r.ok) APP.showToast(r.error, "danger", true);
+    else APP.showToast(`Re-queued ${(Array.isArray(r.data.status) ? r.data.status : []).length} failed job(s).`, "ok");
+    await APP.refreshActiveView(true);
+  }
+
+  async function runHistoryAction(act, id, trigger) {
+    const slots = (APP.state.history && APP.state.history.slots) || [];
+    const item = slots.find((s) => s.nzo_id === id);
+    if (act === "toggle") {
+      if (APP.state.expandedHistoryIds.has(id)) {
+        APP.state.expandedHistoryIds.delete(id);
+        renderHistory();
+      } else {
+        APP.state.expandedHistoryIds.add(id);
+        const cached = APP.state.scriptLogCache.get(id);
+        if (cached && cached.error) {
+          APP.state.scriptLogCache.delete(id);
+        }
+        renderHistory();
+        if (!APP.state.scriptLogCache.has(id)) {
+          await loadScriptLog(id);
+        }
+      }
+      const again = document.querySelector(`button.job-toggle[data-id="${CSS.escape(id)}"]`);
+      if (again && trigger && trigger.classList.contains("job-toggle")) again.focus();
+    } else if (act === "retry") {
+      const r = await APP.apiRequest("retry", { value: id }, { method: "POST" });
+      if (!r.ok) APP.showToast(r.error, "danger", true);
+      else APP.showToast(`Retrying "${item ? item.name : id}" as ${(r.data && r.data.nzo_id) || id}`, "ok");
+      await APP.refreshActiveView(true);
+    } else if (act === "cancel-pp") {
+      await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
+    } else if (act === "retry-opts" && item) {
+      openRetryWithOptsModal(item, trigger);
+    } else if (act === "archive" || act === "unarchive") {
+      await postAndRefresh("history", { name: act, value: id });
+    } else if (act === "delete") {
+      confirmHistoryDelete({
+        scopeLabel: `Single history entry`,
+        valueParam: id,
+        targetNames: [item ? item.name : id],
+        targetPaths: [item ? item.storage || item.path : ""],
+        showArchiveOption: false,
+        triggerEl: trigger,
+      });
+    }
+  }
+
+  function openHistoryRowMenu(trigger, id) {
+    const slots = (APP.state.history && APP.state.history.slots) || [];
+    const item = slots.find((s) => s.nzo_id === id);
+    if (!item) return;
+    const run = (act) => (t) => runHistoryAction(act, id, t);
+    const isFailed = String(item.status || "").toLowerCase() === "failed";
+    const isActive = !isFailed && item.status !== "Completed";
+    const expanded = APP.state.expandedHistoryIds.has(id);
+    APP.openMenu(trigger, [
+      { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
+      isFailed && { label: `${I18N.t("retryWithOptions")}…`, onSelect: run("retry-opts") },
+      !isActive && (item.archive
+        ? { label: I18N.t("unarchive"), onSelect: run("unarchive") }
+        : { label: I18N.t("archive"), onSelect: run("archive") }),
+      { sep: true },
+      isActive && item.loaded
+        ? { label: I18N.t("abortPostProc"), hint: "", tone: "danger", onSelect: run("cancel-pp") }
+        : { label: `${I18N.t("delete")}…`, tone: "danger", onSelect: run("delete") },
+    ], { label: item.name });
+  }
+
   /* ==================== GLOBAL EVENT DELEGATION ==================== */
   function bindStaticControls() {
-    const selQueueVal = () => (APP.state.selectedQueueIds.size ? Array.from(APP.state.selectedQueueIds).join(",") : null);
-    const selFileVal = () => (APP.state.selectedFileIds.size && APP.state.openFilesJobId ? Array.from(APP.state.selectedFileIds).join(",") : null);
+    const btn403Add = document.getElementById("btn-403-go-add");
+    if (btn403Add) btn403Add.addEventListener("click", () => APP.navigate("add"));
+    const btn403Sw = document.getElementById("btn-403-switch");
+    if (btn403Sw) btn403Sw.addEventListener("click", (ev) => openSwitchIdentityModal(ev.currentTarget));
+    document.getElementById("btn-account").addEventListener("click", (ev) => openAccountMenu(ev.currentTarget));
+    document.getElementById("btn-refresh-now").addEventListener("click", () => APP.refreshActiveView(true));
 
-    APP.bindActionButtons(document, [
-      { selector: "#btn-switch-identity, #btn-403-switch", onClick: (btn) => openSwitchIdentityModal(btn) },
-      { selector: "#btn-403-go-add", onClick: () => APP.navigate("add") },
-      { selector: "#btn-logout", onClick: () => APP.logout() },
-      { selector: "#btn-refresh-now", onClick: () => APP.refreshActiveView(true) },
-      { selector: "#btn-timed-pause", onClick: (btn) => openTimedPauseModal(btn) },
-      { selector: "#btn-global-pause", mode: "pause" },
-      { selector: "#btn-global-resume", mode: "resume" },
-      { selector: "#btn-cancel-timer", mode: "queue", params: { name: "cancel_timed_pause" }, okMsg: "Timed pause timer cancelled (queue remains paused until resumed)." },
-      { selector: "#btn-pp-pause", mode: "pause_pp" },
-      { selector: "#btn-pp-resume", mode: "resume_pp" },
-      { selector: "#btn-scan-watch", mode: "watched_now", okMsg: "Watch folder scan completed." },
-      { selector: "#btn-poll-rss", mode: "rss_now", okMsg: "RSS poll completed." },
-      {
-        selector: "#btn-set-speedlimit",
-        mode: "queue",
-        params: () => { const v = document.getElementById("speedlimit-val").value.trim(); return v ? { name: "speedlimit", value: v } : null; },
-        okMsg: () => `Speed limit set to ${document.getElementById("speedlimit-val").value.trim()}`,
-      },
-      { selector: "#btn-sort-queue", mode: "queue", params: () => ({ name: "sort", sort: document.getElementById("sort-field").value, dir: document.getElementById("sort-dir").value }) },
-      { selector: "#btn-q-batch-pause", mode: "queue", params: () => (selQueueVal() ? { name: "pause", value: selQueueVal() } : null) },
-      { selector: "#btn-q-batch-resume", mode: "queue", params: () => (selQueueVal() ? { name: "resume", value: selQueueVal() } : null) },
-      { selector: "#btn-q-batch-delete", onClick: (btn) => confirmQueueSlotsDelete(APP.state.selectedQueueIds, btn) },
-      { selector: "#btn-close-files", onClick: () => { APP.state.openFilesJobId = null; APP.state.openFilesData = null; renderFilesDrawer(); } },
-      { selector: "#btn-files-move-top", mode: "move_nzf_bulk", params: () => (selFileVal() ? { value: APP.state.openFilesJobId, nzf_ids: selFileVal(), pos: 0 } : null) },
-      { selector: "#btn-files-delete-sel", mode: "queue", params: () => (selFileVal() ? { name: "delete_nzf", value: APP.state.openFilesJobId, value2: selFileVal() } : null), onSuccess: () => APP.state.selectedFileIds.clear() },
-      { selector: "[data-h-view]", onClick: (btn) => { APP.state.historyView = btn.dataset.hView; APP.state.historyPage = 0; APP.refreshActiveView(true); } },
-      { selector: "#btn-h-retry-all", mode: "retry_all", okMsg: (r) => `Re-queued ${(Array.isArray(r.data.status) ? r.data.status : []).length} failed job(s).` },
-      {
-        selector: "#btn-h-purge-page",
-        onClick: (btn) => {
-          const ids = ((APP.state.history && APP.state.history.slots) || []).map((s) => s.nzo_id);
-          confirmHistorySlotsDelete(`Current filtered page (${ids.length} frozen entry/ies)`, ids, btn);
-        },
-      },
-      { selector: "#btn-h-purge-failed", onClick: (btn) => confirmHistoryDelete({ scopeLabel: "All failed history entries", valueParam: "failed", showArchiveOption: true, triggerEl: btn }) },
-      { selector: "#btn-h-purge-completed", onClick: (btn) => confirmHistoryDelete({ scopeLabel: "All completed history entries", valueParam: "completed", showArchiveOption: true, triggerEl: btn }) },
-      { selector: "#btn-h-batch-delete", onClick: (btn) => confirmHistorySlotsDelete(`${APP.state.selectedHistoryIds.size} selected history entry(ies)`, APP.state.selectedHistoryIds, btn) },
-      { selector: "#btn-h-batch-archive", mode: "history", params: () => (APP.state.selectedHistoryIds.size ? { name: "archive", value: Array.from(APP.state.selectedHistoryIds).join(",") } : null), onSuccess: () => APP.state.selectedHistoryIds.clear() },
-    ]);
+    document.getElementById("btn-global-pause").addEventListener("click", () => postAndRefresh("pause"));
+    document.getElementById("btn-global-resume").addEventListener("click", () => postAndRefresh("resume"));
+    document.getElementById("btn-pp-resume").addEventListener("click", () => postAndRefresh("resume_pp"));
+    document.getElementById("btn-more-actions").addEventListener("click", (ev) => openMoreActionsMenu(ev.currentTarget));
 
-    bindSearchAndCatFilter({ searchId: "queue-search-input", catId: "queue-cat-filter", searchKey: "queueSearch", catKey: "queueCat", pageKey: "queuePage" });
-    bindSearchAndCatFilter({ searchId: "history-search-input", catId: "history-cat-filter", searchKey: "historySearch", catKey: "historyCat", pageKey: "historyPage" });
+    // Speed limit: the Set button only appears once there is something to set; Enter works too.
+    const limitInput = document.getElementById("speedlimit-val");
+    const limitBtn = document.getElementById("btn-set-speedlimit");
+    const applyLimit = async () => {
+      const v = limitInput.value.trim();
+      if (!v) return;
+      const r = await APP.apiRequest("queue", { name: "speedlimit", value: v }, { method: "POST" });
+      if (!r.ok) {
+        APP.showToast(r.error, "danger", true);
+      } else {
+        APP.showToast(v === "0" ? "Speed limit removed" : `Speed limit set to ${v}`, "ok");
+        limitInput.value = "";
+        limitBtn.hidden = true;
+      }
+      await APP.refreshActiveView(true);
+    };
+    limitInput.addEventListener("input", () => {
+      limitBtn.hidden = !limitInput.value.trim();
+    });
+    limitInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyLimit();
+      }
+    });
+    limitBtn.addEventListener("click", applyLimit);
 
+    // Queue controls
+    APP.bindSearchInput("queue-search-input", "queueSearch", "queuePage");
+    // Escape on an empty search lets go of it so it folds back to the magnifier. With
+    // text in it, the browser's own Escape clears the field first.
+    for (const id of ["queue-search-input", "history-search-input"]) {
+      document.getElementById(id).addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && !ev.target.value) ev.target.blur();
+      });
+    }
+    document.getElementById("queue-cat-filter").addEventListener("click", (ev) => {
+      openCatFilterMenu(ev.currentTarget, APP.state.queueCat, (cat) => {
+        if (cat === APP.state.queueCat) return;
+        APP.state.queueCat = cat;
+        APP.state.queuePage = 0;
+        APP.refreshActiveView(true);
+      });
+    });
+    // Sorting rewrites the server's queue order, so it is a one-off command in a menu
+    // rather than a persistent sort control.
+    document.getElementById("btn-sort-queue").addEventListener("click", (ev) => {
+      const sortBy = (sort, dir) => () => postAndRefresh("queue", { name: "sort", sort, dir });
+      APP.openMenu(ev.currentTarget, [
+        { heading: I18N.t("reorderHeading") },
+        { label: I18N.t("sortNameAsc"), onSelect: sortBy("name", "asc") },
+        { label: I18N.t("sortNameDesc"), onSelect: sortBy("name", "desc") },
+        { sep: true },
+        { label: I18N.t("sortSizeAsc"), onSelect: sortBy("size", "asc") },
+        { label: I18N.t("sortSizeDesc"), onSelect: sortBy("size", "desc") },
+        { sep: true },
+        { label: I18N.t("sortAgeAsc"), onSelect: sortBy("avg_age", "asc") },
+        { label: I18N.t("sortAgeDesc"), onSelect: sortBy("avg_age", "desc") },
+        { sep: true },
+        { label: I18N.t("sortPriority"), onSelect: sortBy("priority", "desc") },
+        { label: I18N.t("sortCategory"), onSelect: sortBy("cat", "asc") },
+      ]);
+    });
     const qSel = createSelectionController({
       selectAllId: "queue-select-all-page",
       clearBtnId: "btn-q-clear-sel",
@@ -1311,52 +1746,86 @@
       anchorKey: "lastQueueAnchorId",
       rerender: renderQueue,
     });
-
-    const hSel = createSelectionController({
-      selectAllId: "history-select-all-page",
-      clearBtnId: "btn-h-clear-sel",
-      rowSelector: "input.h-select",
-      idDataKey: "hId",
-      getSlots: () => (APP.state.history && APP.state.history.slots) || [],
-      selectedSet: APP.state.selectedHistoryIds,
-      anchorKey: "lastHistoryAnchorId",
-      rerender: renderHistory,
+    document.getElementById("btn-q-batch-pause").addEventListener("click", async () => {
+      const ids = Array.from(APP.state.selectedQueueIds);
+      if (!ids.length) return;
+      const r = await APP.apiRequest("queue", { name: "pause", value: ids.join(",") }, { method: "POST" });
+      if (!r.ok) APP.showToast(r.error, "danger", true);
+      await APP.refreshActiveView(true);
     });
-
+    document.getElementById("btn-q-batch-resume").addEventListener("click", async () => {
+      const ids = Array.from(APP.state.selectedQueueIds);
+      if (!ids.length) return;
+      const r = await APP.apiRequest("queue", { name: "resume", value: ids.join(",") }, { method: "POST" });
+      if (!r.ok) APP.showToast(r.error, "danger", true);
+      await APP.refreshActiveView(true);
+    });
+    document.getElementById("btn-q-batch-delete").addEventListener("click", (ev) => {
+      const ids = Array.from(APP.state.selectedQueueIds);
+      const slots = (APP.state.queue && APP.state.queue.slots) || [];
+      const names = ids.map((id) => {
+        const s = slots.find((x) => x.nzo_id === id);
+        return s ? `${s.filename} (${id})` : id;
+      });
+      const paths = ids.map((id) => {
+        const s = slots.find((x) => x.nzo_id === id);
+        return s ? s.work_dir || "" : "";
+      });
+      confirmQueueDelete(ids, names, ev.currentTarget, paths);
+    });
     document.getElementById("queue-body").addEventListener("click", async (ev) => {
       if (qSel.handleRowClick(ev)) return;
       const btn = ev.target.closest("button[data-q-act]");
       if (!btn) return;
       const act = btn.dataset.qAct;
       const id = btn.dataset.id;
-      const slots = (APP.state.queue && APP.state.queue.slots) || [];
-      const slot = slots.find((s) => s.nzo_id === id);
-      if (act === "pause" || act === "resume") {
-        await APP.postAction("queue", { name: act, value: id });
-      } else if (act === "edit" && slot) {
-        openEditJobModal(slot, btn);
-      } else if (act === "files") {
-        APP.state.openFilesJobId = id;
-        APP.state.selectedFileIds.clear();
-        const r = await APP.apiRequest("get_files", { value: id }, { channel: "files" });
-        if (r.ok) {
-          APP.state.openFilesData = r.data.files || [];
-          renderFilesDrawer();
-        } else {
-          APP.showToast(r.error, "danger", true);
-        }
-      } else if (act === "up" || act === "down" || act === "top" || act === "bottom") {
-        const idx = Number(btn.dataset.idx || 0);
-        const last = Math.max(0, Number((APP.state.queue && APP.state.queue.noofslots_total) || slots.length) - 1);
-        const target = act === "top" ? 0 : act === "bottom" ? last : act === "up" ? Math.max(0, idx - 1) : Math.min(last, idx + 1);
-        await APP.postAction("switch", { value: id, value2: target });
-      } else if (act === "cancel-pp") {
-        await APP.postAction("cancel_pp", { value: id }, { okMsg: I18N.t("abortPostProcSent") });
-      } else if (act === "delete") {
-        confirmQueueSlotsDelete([id], btn);
-      }
+      if (act === "menu") openQueueRowMenu(btn, id);
+      else await runQueueAction(act, id, btn);
     });
 
+    // Files drawer controls
+    document.getElementById("btn-close-files").addEventListener("click", () => {
+      APP.state.openFilesJobId = null;
+      APP.state.openFilesData = null;
+      renderFilesDrawer();
+    });
+    document.getElementById("btn-files-move-top").addEventListener("click", async () => {
+      const ids = Array.from(APP.state.selectedFileIds);
+      if (!ids.length || !APP.state.openFilesJobId) return;
+      const r = await APP.apiRequest("move_nzf_bulk", { value: APP.state.openFilesJobId, nzf_ids: ids.join(","), pos: 0 }, { method: "POST" });
+      if (!r.ok) APP.showToast(r.error, "danger", true);
+      await APP.refreshActiveView(true);
+    });
+    // "Skip" is delete_nzf: the file leaves the job, is never downloaded, and any
+    // part already fetched is discarded. Not undoable, so it asks first.
+    function confirmSkipFiles(ids, triggerEl) {
+      const jobId = APP.state.openFilesJobId;
+      if (!ids.length || !jobId) return;
+      const body = document.createElement("p");
+      body.className = "muted";
+      body.textContent = I18N.t("fileSkipConfirmBody");
+      APP.openModal({
+        title: I18N.t("fileSkipConfirmTitle", { n: ids.length }),
+        bodyEl: body,
+        triggerEl,
+        actions: [
+          { label: I18N.t("cancel"), className: "secondary" },
+          {
+            label: I18N.t("fileSkip"),
+            className: "secondary danger",
+            onClick: async () => {
+              const r = await APP.apiRequest("queue", { name: "delete_nzf", value: jobId, value2: ids.join(",") }, { method: "POST" });
+              if (!r.ok) APP.showToast(r.error, "danger", true);
+              else ids.forEach((id) => APP.state.selectedFileIds.delete(id));
+              await APP.refreshActiveView(true);
+            },
+          },
+        ],
+      });
+    }
+    document.getElementById("btn-files-delete-sel").addEventListener("click", (ev) => {
+      confirmSkipFiles(Array.from(APP.state.selectedFileIds), ev.currentTarget);
+    });
     document.getElementById("files-body").addEventListener("click", async (ev) => {
       const chk = ev.target.closest("input.f-select");
       if (chk) {
@@ -1369,15 +1838,103 @@
       const act = btn.dataset.fAct;
       const nzf = btn.dataset.nzf;
       if (act === "top" || act === "up" || act === "down") {
-        await APP.postAction("move_nzf_bulk", { value: APP.state.openFilesJobId, nzf_ids: nzf, pos: act === "top" ? 0 : Number(btn.dataset.pos || 0) });
+        const pos = act === "top" ? 0 : Number(btn.dataset.pos || 0);
+        const r = await APP.apiRequest("move_nzf_bulk", { value: APP.state.openFilesJobId, nzf_ids: nzf, pos }, { method: "POST" });
+        if (!r.ok) APP.showToast(r.error, "danger", true);
       } else if (act === "del") {
-        await APP.postAction("queue", { name: "delete_nzf", value: APP.state.openFilesJobId, value2: nzf });
+        confirmSkipFiles([nzf], btn);
+        return;
       }
+      await APP.refreshActiveView(true);
     });
 
+    // History controls
+    document.querySelectorAll("[data-h-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        APP.state.historyView = btn.dataset.hView;
+        APP.state.historyPage = 0;
+        APP.refreshActiveView(true);
+      });
+    });
+    APP.bindSearchInput("history-search-input", "historySearch", "historyPage");
+    document.getElementById("history-cat-filter").addEventListener("click", (ev) => {
+      openCatFilterMenu(ev.currentTarget, APP.state.historyCat, (cat) => {
+        if (cat === APP.state.historyCat) return;
+        APP.state.historyCat = cat;
+        APP.state.historyPage = 0;
+        APP.refreshActiveView(true);
+      });
+    });
+    const hSel = createSelectionController({
+      selectAllId: "history-select-all-page",
+      clearBtnId: "btn-h-clear-sel",
+      rowSelector: "input.h-select",
+      idDataKey: "hId",
+      getSlots: () => (APP.state.history && APP.state.history.slots) || [],
+      selectedSet: APP.state.selectedHistoryIds,
+      anchorKey: "lastHistoryAnchorId",
+      rerender: renderHistory,
+    });
+    document.getElementById("btn-h-retry-all").addEventListener("click", retryAllFailed);
+    // Bulk history deletion is rare and destructive, so it sits behind one "Clean up" menu.
+    document.getElementById("btn-h-bulk").addEventListener("click", (ev) => {
+      const view = APP.state.historyView;
+      const slots = (APP.state.history && APP.state.history.slots) || [];
+      APP.openMenu(ev.currentTarget, [
+        view !== "failed" && { label: I18N.t("retryAllFailed"), onSelect: retryAllFailed },
+        view !== "failed" && { sep: true },
+        {
+          label: `${I18N.t("deletePageEntries", { n: slots.length })}…`,
+          tone: "danger",
+          disabled: !slots.length,
+          onSelect: (t) => {
+            // Freeze exact visible filtered page IDs at confirmation time!
+            const ids = slots.map((x) => x.nzo_id);
+            confirmHistoryDelete({
+              scopeLabel: `Current filtered page (${ids.length} frozen entry/ies)`,
+              valueParam: ids.join(","),
+              targetNames: slots.map((x) => x.name),
+              targetPaths: slots.map((x) => x.storage || x.path),
+              showArchiveOption: false,
+              triggerEl: t,
+            });
+          },
+        },
+        {
+          label: `${I18N.t("deleteAllFailed")}…`,
+          tone: "danger",
+          onSelect: (t) => confirmHistoryDelete({ scopeLabel: "All failed history entries", valueParam: "failed", showArchiveOption: true, triggerEl: t }),
+        },
+        {
+          label: `${I18N.t("deleteAllCompleted")}…`,
+          tone: "danger",
+          onSelect: (t) => confirmHistoryDelete({ scopeLabel: "All completed history entries", valueParam: "completed", showArchiveOption: true, triggerEl: t }),
+        },
+      ]);
+    });
+    document.getElementById("btn-h-batch-delete").addEventListener("click", (ev) => {
+      const ids = Array.from(APP.state.selectedHistoryIds);
+      if (!ids.length) return;
+      const slots = (APP.state.history && APP.state.history.slots) || [];
+      confirmHistoryDelete({
+        scopeLabel: `${ids.length} selected history entry(ies)`,
+        valueParam: ids.join(","),
+        targetNames: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.name : id; }),
+        targetPaths: ids.map((id) => { const s = slots.find((x) => x.nzo_id === id); return s ? s.storage || s.path : ""; }),
+        showArchiveOption: false,
+        triggerEl: ev.currentTarget,
+      });
+    });
+    document.getElementById("btn-h-batch-archive").addEventListener("click", async () => {
+      const ids = Array.from(APP.state.selectedHistoryIds);
+      if (!ids.length) return;
+      const r = await APP.apiRequest("history", { name: "archive", value: ids.join(",") }, { method: "POST" });
+      if (!r.ok) APP.showToast(r.error, "danger", true);
+      else APP.state.selectedHistoryIds.clear();
+      await APP.refreshActiveView(true);
+    });
     document.getElementById("history-body").addEventListener("click", async (ev) => {
       if (hSel.handleRowClick(ev)) return;
-
       const copyBtn = ev.target.closest("button[data-copy-scriptlog]");
       if (copyBtn) {
         const pre = document.querySelector(`pre[data-scriptlog-pre="${CSS.escape(copyBtn.dataset.copyScriptlog)}"]`);
@@ -1401,30 +1958,12 @@
       if (!btn) return;
       const act = btn.dataset.hAct;
       const id = btn.dataset.id;
-      const item = ((APP.state.history && APP.state.history.slots) || []).find((s) => s.nzo_id === id);
-      if (act === "toggle") {
-        if (APP.state.expandedHistoryIds.has(id)) {
-          APP.state.expandedHistoryIds.delete(id);
-          renderHistory();
-        } else {
-          APP.state.expandedHistoryIds.add(id);
-          if (APP.state.scriptLogCache.get(id)?.error) APP.state.scriptLogCache.delete(id);
-          renderHistory();
-          if (!APP.state.scriptLogCache.has(id)) await loadScriptLog(id);
-        }
-      } else if (act === "retry") {
-        await APP.postAction("retry", { value: id }, { okMsg: (r) => `Retrying "${item ? item.name : id}" as ${(r.data && r.data.nzo_id) || id}` });
-      } else if (act === "cancel-pp") {
-        await APP.postAction("cancel_pp", { value: id }, { okMsg: I18N.t("abortPostProcSent") });
-      } else if (act === "retry-opts" && item) {
-        openRetryWithOptsModal(item, btn);
-      } else if (act === "archive" || act === "unarchive") {
-        await APP.postAction("history", { name: act, value: id });
-      } else if (act === "delete") {
-        confirmHistorySlotsDelete("Single history entry", [id], btn);
-      }
+      if (act === "menu") openHistoryRowMenu(btn, id);
+      else await runHistoryAction(act, id, btn);
     });
 
+    // Indexer search controls
+    document.getElementById("search-empty-cta").addEventListener("click", () => APP.navigate("config", "nzbsearch"));
     document.getElementById("search-form").addEventListener("submit", (ev) => {
       ev.preventDefault();
       APP.state.searchQuery = document.getElementById("search-q").value;
@@ -1436,8 +1975,14 @@
       const btn = ev.target.closest("button[data-search-add]");
       if (!btn || btn.disabled) return;
       btn.disabled = true;
+      const tok = btn.dataset.searchAdd;
       const title = btn.dataset.searchTitle;
-      const res = await APP.apiRequest("addurl", { download_token: btn.dataset.searchAdd, nzbname: title, cat: btn.dataset.searchCat }, { method: "POST" });
+      const cat = btn.dataset.searchCat;
+      const res = await APP.apiRequest(
+        "addurl",
+        { download_token: tok, nzbname: title, cat },
+        { method: "POST" }
+      );
       if (!res.ok) {
         APP.showToast(`Failed to enqueue "${title}": ${res.error}`, "danger", true);
         btn.disabled = false;
@@ -1449,7 +1994,91 @@
     });
   }
 
+  /* Drop NZB files anywhere to queue them. Only *.nzb is taken; anything else in the
+     same drop is ignored without a word, as asked. The Add page's own drop zone keeps
+     its behaviour (it collects files so the options on that page can apply). */
+  function bindGlobalNzbDrop() {
+    const isNzb = (f) => /\.nzb$/i.test(f.name || "");
+    const canAdd = () => APP.state.authStatus === "authenticated" || APP.state.authStatus === "scoped_nzb_only";
+    const carriesFiles = (ev) => !!ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files");
+    const inAddZone = (ev) => ev.target instanceof Element && !!ev.target.closest("#add-dropzone");
+
+    const overlay = document.createElement("div");
+    overlay.className = "drop-overlay";
+    overlay.hidden = true;
+    overlay.innerHTML = `<div class="drop-card"><svg class="icon" aria-hidden="true"><use href="#i-add"/></svg><strong></strong><span class="muted"></span></div>`;
+    document.body.appendChild(overlay);
+    let depth = 0;
+    let idleTimer = null;
+    const hide = () => {
+      depth = 0;
+      overlay.hidden = true;
+      clearTimeout(idleTimer);
+    };
+    const show = () => {
+      if (!overlay.hidden) return;
+      overlay.querySelector("strong").textContent = I18N.t("dropNzbTitle");
+      overlay.querySelector(".muted").textContent = I18N.t("dropNzbHint");
+      overlay.hidden = false;
+    };
+
+    window.addEventListener("dragenter", (ev) => {
+      if (!carriesFiles(ev)) return;
+      depth += 1;
+      if (canAdd() && !inAddZone(ev)) show();
+    });
+    window.addEventListener("dragleave", (ev) => {
+      if (!carriesFiles(ev)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) hide();
+    });
+    window.addEventListener("dragover", (ev) => {
+      if (!carriesFiles(ev)) return;
+      // Always claim a file drag, so a stray drop never makes the browser navigate away
+      // to the file and leave the app.
+      ev.preventDefault();
+      if (!canAdd() || inAddZone(ev)) {
+        overlay.hidden = true;
+        if (ev.dataTransfer && !inAddZone(ev)) ev.dataTransfer.dropEffect = "none";
+      } else {
+        show();
+        ev.dataTransfer.dropEffect = "copy";
+      }
+      // Dragging back out of the window or pressing Escape does not always fire a
+      // final dragleave; drop the overlay once the drag stops reporting.
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(hide, 1000);
+    });
+    window.addEventListener("drop", (ev) => {
+      if (!carriesFiles(ev)) return;
+      hide();
+      if (inAddZone(ev)) return;
+      ev.preventDefault();
+      if (!canAdd()) return;
+      const files = Array.from(ev.dataTransfer.files || []).filter(isNzb);
+      if (files.length) uploadDroppedNzbs(files);
+    });
+  }
+
+  async function uploadDroppedNzbs(files) {
+    let ok = 0;
+    let lastError = "";
+    for (const f of files) {
+      const fd = new FormData();
+      fd.append("nzbfile", f, f.name);
+      const res = await APP.apiRequest("addfile", {}, { method: "POST", body: fd });
+      if (res.ok && ((res.data && res.data.nzo_ids) || []).length) ok += 1;
+      else lastError = `${f.name}: ${res.error || "Invalid NZB"}`;
+    }
+    const n = files.length;
+    if (ok === n) APP.showToast(I18N.t("dropAdded", { n }), "ok");
+    else if (ok > 0) APP.showToast(I18N.t("dropPartial", { ok, n, failed: n - ok }) + ` ${lastError}`, "warn", true);
+    else APP.showToast(I18N.t("dropFailed", { error: lastError }), "danger", true);
+    if (ok > 0 && APP.state.authStatus === "authenticated") await APP.refreshActiveView(true);
+  }
+
   window.addEventListener("DOMContentLoaded", bindStaticControls);
+  window.addEventListener("DOMContentLoaded", bindGlobalNzbDrop);
   window.NZB_VIEWS_MAIN = {
     renderHeaderAndAuth,
     renderQueue,

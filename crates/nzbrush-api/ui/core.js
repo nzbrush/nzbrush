@@ -12,13 +12,51 @@
     speedUnit: "bytes",
     sizeUnit: "binary",
     density: "default",
-    extraColumns: true,
+    extraColumns: false,
     confirmDelete: true,
     shortcuts: true,
     theme: "auto",
+    // Design theme for this browser only; "" follows the server default (config `ui_theme`).
+    skin: "",
     lang: "en",
     useGlobalPrefs: false,
   };
+
+  /* Design-theme registry (declared in index.html before first paint). */
+  const UI_THEMES =
+    Array.isArray(window.NZB_UI_THEMES) && window.NZB_UI_THEMES.length
+      ? window.NZB_UI_THEMES
+      : [{ id: "rush", layout: "sidebar", name: "Rush", lineage: "", desc: { en: "", zh: "" } }];
+  const UI_SERVER = window.NZB_UI_SERVER || (window.NZB_UI_SERVER = { theme: UI_THEMES[0].id, mode: "auto" });
+  const COLOR_MODES = ["auto", "light", "dark"];
+  const darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function tr(key, values) {
+    return window.NZB_I18N ? window.NZB_I18N.t(key, values) : key;
+  }
+
+  function findUiTheme(id) {
+    const name = String(id || "").trim().toLowerCase();
+    const key = name === "rusty" ? "rush" : name;
+    return UI_THEMES.find((t) => t.id === key) || null;
+  }
+
+  function serverUiTheme() {
+    return findUiTheme(UI_SERVER.theme) || UI_THEMES[0];
+  }
+
+  function effectiveUiTheme(prefs) {
+    return findUiTheme(prefs && prefs.skin) || serverUiTheme();
+  }
+
+  function normalizeColorMode(pref) {
+    return COLOR_MODES.includes(pref) ? pref : "auto";
+  }
+
+  function resolveColorMode(pref) {
+    if (pref === "dark" || pref === "light") return pref;
+    return darkQuery && darkQuery.matches ? "dark" : "light";
+  }
 
   function loadPrefs() {
     try {
@@ -27,16 +65,36 @@
         return Object.assign({}, DEFAULT_PREFS, JSON.parse(raw));
       }
     } catch (_) {}
-    return Object.assign({}, DEFAULT_PREFS);
+    // No local prefs yet: start from the server's default colour mode so the
+    // pre-paint choice in index.html is not flipped back to "auto".
+    return Object.assign({}, DEFAULT_PREFS, { theme: normalizeColorMode(UI_SERVER.mode) });
   }
 
   let currentPrefs = loadPrefs();
 
+  function syncModeToggle(mode) {
+    const next = mode === "dark" ? "light" : "dark";
+    const icon = document.getElementById("mode-toggle-icon");
+    if (icon) icon.setAttribute("href", next === "dark" ? "#i-moon" : "#i-sun");
+    const text = tr("toggleMode", { mode: tr(next === "dark" ? "modeDark" : "modeLight").toLowerCase() });
+    const label = document.getElementById("mode-toggle-label");
+    if (label) label.textContent = text;
+    const btn = document.getElementById("btn-mode-toggle");
+    if (btn) btn.title = text;
+  }
+
   function applyPrefsToDom() {
     const root = document.documentElement;
-    root.dataset.theme = currentPrefs.theme || "auto";
+    const theme = effectiveUiTheme(currentPrefs);
+    const pref = normalizeColorMode(currentPrefs.theme);
+    const mode = resolveColorMode(pref);
+    root.dataset.ui = theme.id;
+    root.dataset.layout = theme.layout || "sidebar";
+    root.dataset.theme = pref;
+    root.dataset.mode = mode;
     root.dataset.density = currentPrefs.density || "default";
     root.lang = currentPrefs.lang === "zh" ? "zh-CN" : "en";
+    syncModeToggle(mode);
   }
 
   window.NZB_PREFS = {
@@ -60,6 +118,212 @@
     },
   };
   applyPrefsToDom();
+
+  if (darkQuery) {
+    const onSystemScheme = () => {
+      if (normalizeColorMode(currentPrefs.theme) === "auto") applyPrefsToDom();
+    };
+    if (darkQuery.addEventListener) darkQuery.addEventListener("change", onSystemScheme);
+    else if (darkQuery.addListener) darkQuery.addListener(onSystemScheme);
+  }
+
+  /* Appearance: theme gallery shared by the header dialog (per browser) and
+     Config → General (server default). */
+  const MODE_ICON = { auto: "i-auto", light: "i-sun", dark: "i-moon" };
+  const MODE_LABEL = { auto: "modeAuto", light: "modeLight", dark: "modeDark" };
+  const LAYOUT_LABEL = { sidebar: "layoutSidebar", rail: "layoutRail", topnav: "layoutTopnav" };
+  const PREVIEW_HTML =
+    '<span class="tp-nav"><i class="tp-logo"></i><i class="tp-item on"></i><i class="tp-item"></i><i class="tp-item"></i><i class="tp-item"></i></span>' +
+    '<span class="tp-main"><span class="tp-top"><i class="tp-chip"></i><i class="tp-chip"></i><i class="tp-chip"></i></span>' +
+    '<span class="tp-card"><i class="tp-line w70"></i><i class="tp-line dim"></i><span class="tp-bar"><i></i></span><i class="tp-line dim w45"></i>' +
+    '<span class="tp-btns"><i class="tp-btn"></i><i class="tp-btn alt"></i><i class="tp-btn ok"></i></span></span></span>';
+
+  function buildThemePreview(theme, mode) {
+    const el = document.createElement("span");
+    el.className = "theme-preview";
+    el.dataset.ui = theme.id;
+    el.dataset.mode = mode;
+    el.dataset.layout = theme.layout || "sidebar";
+    el.setAttribute("aria-hidden", "true");
+    el.innerHTML = PREVIEW_HTML;
+    return el;
+  }
+
+  function makePill(text, kind) {
+    const pill = document.createElement("span");
+    pill.className = kind ? `pill ${kind}` : "pill";
+    pill.textContent = text;
+    return pill;
+  }
+
+  /**
+   * opts.scope   "browser" | "server"
+   * opts.getTheme() -> selected theme id;  opts.getMode() -> "auto"|"light"|"dark"
+   * opts.onTheme(id), opts.onMode(mode)    (may be async)
+   * opts.onFollowServer()                  (browser scope only)
+   */
+  function buildAppearancePanel(opts) {
+    const lang = window.NZB_I18N ? window.NZB_I18N.getLang() : "en";
+    const wrap = document.createElement("div");
+    wrap.className = "stack appearance-panel";
+
+    const head = document.createElement("div");
+    head.className = "appearance-head";
+    const hint = document.createElement("p");
+    hint.className = "muted appearance-hint";
+    hint.textContent = tr(opts.scope === "server" ? "appearanceScopeServer" : "appearanceScopeBrowser");
+    const seg = document.createElement("div");
+    seg.className = "segmented";
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", tr("colorMode"));
+    const segBtns = COLOR_MODES.map((m) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-btn plain";
+      b.dataset.colorMode = m;
+      b.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${MODE_ICON[m]}"/></svg><span></span>`;
+      b.querySelector("span").textContent = tr(MODE_LABEL[m]);
+      b.addEventListener("click", async () => {
+        await opts.onMode(m);
+        refresh();
+      });
+      seg.appendChild(b);
+      return b;
+    });
+    head.append(hint, seg);
+    wrap.appendChild(head);
+
+    let followRow = null;
+    let followText = null;
+    if (opts.scope === "browser") {
+      followRow = document.createElement("div");
+      followRow.className = "banner info";
+      followText = document.createElement("span");
+      const followBtn = document.createElement("button");
+      followBtn.type = "button";
+      followBtn.className = "secondary sm";
+      followBtn.textContent = tr("useServerDefault");
+      followBtn.addEventListener("click", async () => {
+        await opts.onFollowServer();
+        refresh();
+      });
+      followRow.append(followText, followBtn);
+      wrap.appendChild(followRow);
+    }
+
+    const gallery = document.createElement("div");
+    gallery.className = "theme-gallery";
+    gallery.setAttribute("role", "group");
+    gallery.setAttribute("aria-label", tr("designTheme"));
+    const tiles = UI_THEMES.map((theme) => {
+      const tile = document.createElement("button");
+      tile.type = "button";
+      tile.className = "theme-tile plain";
+      tile.dataset.themeId = theme.id;
+      const desc = (theme.desc && (theme.desc[lang] || theme.desc.en)) || "";
+      tile.setAttribute("aria-label", `${theme.name} — ${theme.lineage || ""}`);
+      tile.title = desc;
+
+      const name = document.createElement("span");
+      name.className = "theme-tile-name";
+      const nameText = document.createElement("span");
+      nameText.textContent = theme.name;
+      const tags = document.createElement("span");
+      tags.className = "theme-tile-tags";
+      name.append(nameText, tags);
+
+      const pair = document.createElement("span");
+      pair.className = "theme-preview-pair";
+      pair.append(buildThemePreview(theme, "light"), buildThemePreview(theme, "dark"));
+
+      const lineage = document.createElement("span");
+      lineage.className = "theme-tile-lineage";
+      lineage.textContent = `${theme.lineage || ""} · ${tr(LAYOUT_LABEL[theme.layout] || "layoutSidebar")}`;
+      const descEl = document.createElement("span");
+      descEl.className = "theme-tile-desc";
+      descEl.textContent = desc;
+
+      tile.append(pair, name, lineage, descEl);
+      tile.addEventListener("click", async () => {
+        await opts.onTheme(theme.id);
+        refresh();
+      });
+      gallery.appendChild(tile);
+      return { tile, tags, theme };
+    });
+    wrap.appendChild(gallery);
+
+    function refresh() {
+      const selTheme = opts.getTheme();
+      const selMode = normalizeColorMode(opts.getMode());
+      segBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.colorMode === selMode)));
+      const serverId = serverUiTheme().id;
+      const localId = effectiveUiTheme(currentPrefs).id;
+      for (const { tile, tags, theme } of tiles) {
+        tile.setAttribute("aria-pressed", String(theme.id === selTheme));
+        tags.replaceChildren();
+        if (opts.scope === "browser" && theme.id === serverId) tags.appendChild(makePill(tr("themeServerDefault"), "info"));
+        if (opts.scope === "server" && theme.id === localId && localId !== selTheme) tags.appendChild(makePill(tr("themeThisBrowser"), "warn"));
+      }
+      if (followRow) {
+        const override = findUiTheme(currentPrefs.skin);
+        followRow.hidden = !override;
+        if (override) {
+          followText.textContent =
+            override.id === serverUiTheme().id
+              ? tr("appearanceBrowserPinned", { name: override.name })
+              : tr("appearanceBrowserOverride", { name: override.name, server: serverUiTheme().name });
+        }
+      }
+    }
+    refresh();
+    return { el: wrap, refresh };
+  }
+
+  function openAppearanceDialog(triggerEl) {
+    const panel = buildAppearancePanel({
+      scope: "browser",
+      getTheme: () => effectiveUiTheme(currentPrefs).id,
+      getMode: () => currentPrefs.theme,
+      onTheme: (id) => window.NZB_PREFS.set({ skin: id }),
+      onMode: (m) => window.NZB_PREFS.set({ theme: m }),
+      onFollowServer: () => window.NZB_PREFS.set({ skin: "" }),
+    });
+    const dialog = openModal({
+      title: tr("appearanceTitle"),
+      bodyEl: panel.el,
+      triggerEl,
+      actions: [{ label: tr("done"), className: "primary", id: "modal-appearance-done" }],
+    });
+    dialog.classList.add("modal-wide");
+    const pressed = dialog.querySelector('.theme-tile[aria-pressed="true"]');
+    if (pressed) pressed.focus();
+  }
+
+  /** Server-side defaults changed (auth info or Config → General save). */
+  function setServerUiDefaults({ theme, mode } = {}) {
+    let changed = false;
+    if (theme && findUiTheme(theme) && UI_SERVER.theme !== findUiTheme(theme).id) {
+      UI_SERVER.theme = findUiTheme(theme).id;
+      changed = true;
+    }
+    if (mode && COLOR_MODES.includes(mode) && UI_SERVER.mode !== mode) {
+      UI_SERVER.mode = mode;
+    }
+    if (changed) applyPrefsToDom();
+  }
+
+  {
+    const modeBtn = document.getElementById("btn-mode-toggle");
+    if (modeBtn) {
+      modeBtn.addEventListener("click", () => {
+        const next = document.documentElement.dataset.mode === "dark" ? "light" : "dark";
+        window.NZB_PREFS.set({ theme: next });
+      });
+    }
+    const appearanceBtn = document.getElementById("btn-appearance");
+    if (appearanceBtn) appearanceBtn.addEventListener("click", () => openAppearanceDialog(appearanceBtn));
+  }
 
   const CONFIG_SECTIONS = [
     "general",
@@ -747,29 +1011,13 @@
     return form;
   }
 
-  function syncCatFilterSelect(id, selectedVal) {
-    const sel = document.getElementById(id);
-    if (!sel) return;
-    const sig = state.cats.join(",");
-    if (sel.dataset.sig !== sig) {
-      sel.dataset.sig = sig;
-      sel.innerHTML = `<option value="*">All Categories</option>` + uiOptions(state.cats.filter((c) => c !== "*"));
-      sel.value = selectedVal;
-    }
-  }
-
-  function bindSearchAndCatFilter({ searchId, catId, searchKey, catKey, pageKey }) {
+  function bindSearchInput(searchId, searchKey, pageKey) {
     let timer = null;
     document.getElementById(searchId)?.addEventListener("input", (ev) => {
       state[searchKey] = ev.target.value;
       state[pageKey] = 0;
       clearTimeout(timer);
       timer = setTimeout(() => refreshActiveView(true), 180);
-    });
-    document.getElementById(catId)?.addEventListener("change", (ev) => {
-      state[catKey] = ev.target.value;
-      state[pageKey] = 0;
-      refreshActiveView(true);
     });
   }
 
@@ -859,7 +1107,7 @@
         { label: "Cancel", className: "secondary", id: cancelId },
         {
           label: confirmLabel,
-          className: "danger",
+          className: "secondary danger",
           id: confirmId,
           onClick: async () => {
             const params = buildParams(wrap);
@@ -886,10 +1134,329 @@
     });
   }
 
+  /* Action menu (WAI-ARIA menu button). The popover lives on <body>, not inside the
+     trigger's table row, so the periodic re-render of queue/history rows cannot destroy
+     an open menu. Items carry their own callbacks; a trigger with data-menu-key can be
+     re-rendered while the menu is open and focus still returns to its replacement. */
+  let activeMenu = null;
+
+  function menuTrigger(menu) {
+    if (menu.trigger && document.contains(menu.trigger)) return menu.trigger;
+    return menu.key ? document.querySelector(`[data-menu-key="${CSS.escape(menu.key)}"]`) : null;
+  }
+
+  function closeMenu(restoreFocus = true) {
+    if (!activeMenu) return null;
+    const menu = activeMenu;
+    activeMenu = null;
+    menu.cleanup();
+    menu.pop.remove();
+    const trigger = menuTrigger(menu);
+    if (trigger) {
+      trigger.setAttribute("aria-expanded", "false");
+      if (restoreFocus) trigger.focus();
+    }
+    return trigger;
+  }
+
+  function isMenuOpen(key) {
+    return !!(activeMenu && key && activeMenu.key === key);
+  }
+
+  // listbox: true turns the same popover into a value picker for custom selects:
+  // options instead of menu items, aligned under the trigger at least as wide as it,
+  // with focus starting on the current value.
+  function openMenu(trigger, items, { label = "", listbox = false, align = "auto" } = {}) {
+    if (!trigger) return;
+    const key = trigger.dataset.menuKey || trigger.id || "";
+    if (activeMenu && (activeMenu.trigger === trigger || (key && activeMenu.key === key))) {
+      closeMenu(true);
+      return;
+    }
+    closeMenu(false);
+
+    const pop = document.createElement("div");
+    pop.className = listbox ? "menu-pop select-pop" : "menu-pop";
+    pop.setAttribute("role", listbox ? "listbox" : "menu");
+    pop.setAttribute("aria-label", label || trigger.getAttribute("aria-label") || trigger.textContent.trim());
+    for (const item of items) {
+      if (!item) continue;
+      if (item.sep) {
+        if (pop.lastElementChild && !pop.lastElementChild.classList.contains("menu-sep")) {
+          const sep = document.createElement("div");
+          sep.className = "menu-sep";
+          sep.setAttribute("role", "separator");
+          pop.appendChild(sep);
+        }
+        continue;
+      }
+      if (item.heading) {
+        const h = document.createElement("div");
+        h.className = "menu-heading";
+        h.setAttribute("role", "presentation");
+        h.textContent = item.heading;
+        pop.appendChild(h);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `plain menu-item${item.tone ? " tone-" + item.tone : ""}`;
+      btn.setAttribute("role", listbox ? "option" : "menuitem");
+      if (listbox) btn.setAttribute("aria-selected", item.selected ? "true" : "false");
+      btn.tabIndex = -1;
+      const text = document.createElement("span");
+      text.textContent = item.label;
+      btn.appendChild(text);
+      if (item.hint) {
+        const hint = document.createElement("span");
+        hint.className = "menu-hint";
+        hint.textContent = item.hint;
+        btn.appendChild(hint);
+      }
+      if (item.disabled) btn.setAttribute("aria-disabled", "true");
+      btn.addEventListener("click", () => {
+        if (item.disabled) return;
+        const liveTrigger = closeMenu(true);
+        if (item.onSelect) item.onSelect(liveTrigger || trigger);
+      });
+      pop.appendChild(btn);
+    }
+    if (pop.lastElementChild && pop.lastElementChild.classList.contains("menu-sep")) pop.lastElementChild.remove();
+
+    document.body.appendChild(pop);
+    const place = () => {
+      const anchor = menuTrigger(activeMenu || { trigger, key });
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth;
+      const vh = window.innerHeight;
+      const margin = 8;
+      const gap = 4;
+      const maxWidth = Math.max(0, vw - 2 * margin);
+      if (listbox) pop.style.minWidth = `${Math.min(r.width, maxWidth)}px`;
+
+      // Keep the trigger visible even when a long list cannot fit on either side.
+      const below = vh - margin - r.bottom - gap;
+      const above = r.top - gap - margin;
+      const up = pop.getBoundingClientRect().height > below && above > below;
+      pop.style.maxHeight = `${Math.max(0, up ? above : below)}px`;
+
+      // Measure after constraining height so the scrollbar is included.
+      const { width, height } = pop.getBoundingClientRect();
+      const start = listbox || align === "start" || (align === "auto" && r.left + r.width / 2 < vw / 2);
+      const left = start ? r.left : r.right - width;
+      pop.style.left = `${Math.max(margin, Math.min(left, vw - width - margin))}px`;
+      pop.style.top = `${up ? r.top - gap - height : r.bottom + gap}px`;
+    };
+
+    const enabledItems = () => Array.from(pop.querySelectorAll(".menu-item:not([aria-disabled='true'])"));
+    let typed = "";
+    let typedAt = 0;
+    const onKey = (ev) => {
+      const list = enabledItems();
+      const idx = list.indexOf(document.activeElement);
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMenu(true);
+      } else if (ev.key === "Tab") {
+        // Stop here so a surrounding modal's focus trap does not also act on it.
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMenu(true);
+      } else if (ev.key.length === 1 && ev.key !== " " && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        // Type-ahead: jump to the next item starting with what was typed.
+        ev.preventDefault();
+        ev.stopPropagation();
+        const now = performance.now();
+        typed = now - typedAt > 700 ? ev.key.toLowerCase() : typed + ev.key.toLowerCase();
+        typedAt = now;
+        const order = list.slice(idx + 1).concat(list.slice(0, idx + 1));
+        const hit = order.find((el) => el.textContent.trim().toLowerCase().startsWith(typed));
+        if (hit) hit.focus();
+      } else if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (list.length) list[(idx + 1) % list.length].focus();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (list.length) list[(idx - 1 + list.length) % list.length].focus();
+      } else if (ev.key === "Home" || ev.key === "End") {
+        ev.preventDefault();
+        if (list.length) list[ev.key === "Home" ? 0 : list.length - 1].focus();
+      }
+    };
+    const onPointer = (ev) => {
+      if (pop.contains(ev.target)) return;
+      const t = menuTrigger(activeMenu || { trigger, key });
+      if (t && t.contains(ev.target)) return;
+      closeMenu(false);
+    };
+    const onScroll = (ev) => {
+      if (ev.target instanceof Node && pop.contains(ev.target)) return;
+      closeMenu(false);
+    };
+    const onResize = () => closeMenu(false);
+    pop.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onPointer, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    activeMenu = {
+      pop,
+      trigger,
+      key,
+      listbox,
+      cleanup() {
+        document.removeEventListener("pointerdown", onPointer, true);
+        window.removeEventListener("scroll", onScroll, true);
+        window.removeEventListener("resize", onResize);
+      },
+    };
+    trigger.setAttribute("aria-expanded", "true");
+    place();
+    const current = listbox ? pop.querySelector(".menu-item[aria-selected='true']:not([aria-disabled='true'])") : null;
+    const first = current || enabledItems()[0];
+    if (first) {
+      first.focus();
+      if (current) current.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  /* Custom select. Native popups cannot follow the active theme, and a page that mixes
+     them with the app's own menus looks like two products, so every single-choice
+     <select> is shown through one themed trigger that opens the shared popover as a
+     listbox. The <select> stays in the DOM as the source of truth: ids, labels, .value,
+     change listeners and form reads are untouched. Opt out with data-native. */
+  const nativeSelectValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  const nativeSelectIndex = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex");
+  let selectSeq = 0;
+
+  function syncSelectTrigger(sel) {
+    const trigger = sel._selectTrigger;
+    if (!trigger) return;
+    const valueEl = trigger.firstElementChild;
+    const index = nativeSelectIndex.get.call(sel);
+    valueEl.textContent = "";
+    // Every option sits in the same grid cell, only the current one visible, so the
+    // trigger is as wide as its longest option and never resizes when the value does.
+    Array.from(sel.options).forEach((opt, i) => {
+      const span = document.createElement("span");
+      span.textContent = opt.textContent;
+      if (i === index) span.className = "select-current";
+      else span.setAttribute("aria-hidden", "true");
+      valueEl.appendChild(span);
+    });
+    trigger.disabled = sel.disabled;
+    trigger.hidden = sel.hidden;
+    for (const attr of ["style", "title", "aria-invalid"]) {
+      const v = sel.getAttribute(attr);
+      if (v == null) trigger.removeAttribute(attr);
+      else trigger.setAttribute(attr, v);
+    }
+  }
+
+  function openSelectList(sel) {
+    const trigger = sel._selectTrigger;
+    if (!trigger || sel.disabled) return;
+    const index = nativeSelectIndex.get.call(sel);
+    const items = Array.from(sel.options).map((opt, i) =>
+      opt.hidden
+        ? null
+        : {
+            label: opt.textContent,
+            selected: i === index,
+            disabled: opt.disabled,
+            onSelect: () => {
+              if (!sel.isConnected || i === nativeSelectIndex.get.call(sel)) return;
+              nativeSelectIndex.set.call(sel, i);
+              syncSelectTrigger(sel);
+              sel.dispatchEvent(new Event("input", { bubbles: true }));
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+            },
+          }
+    );
+    openMenu(trigger, items, { listbox: true, label: trigger.getAttribute("aria-label") || "" });
+  }
+
+  function enhanceSelect(sel) {
+    if (sel._selectTrigger || sel.multiple || sel.size > 1 || sel.hasAttribute("data-native")) return;
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "plain select-trigger";
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.innerHTML = `<span class="select-value"></span><svg class="icon select-chevron" aria-hidden="true"><use href="#i-chevron"/></svg>`;
+    if (sel.id) trigger.dataset.menuKey = `select:${sel.id}`;
+    // Name the trigger after the select's label (a wrapping label.field names it by its
+    // <span>, so the option texts inside the label are not read as part of the name).
+    const nameIds = Array.from(sel.labels || []).map((lab) => {
+      const target = lab.contains(sel) ? lab.querySelector(":scope > span") || lab : lab;
+      if (!target.id) target.id = `select-label-${++selectSeq}`;
+      return target.id;
+    });
+    if (nameIds.length) trigger.setAttribute("aria-labelledby", nameIds.join(" "));
+    else if (sel.getAttribute("aria-label")) trigger.setAttribute("aria-label", sel.getAttribute("aria-label"));
+
+    sel._selectTrigger = trigger;
+    sel.classList.add("select-native");
+    sel.tabIndex = -1;
+    sel.setAttribute("aria-hidden", "true");
+    sel.insertAdjacentElement("afterend", trigger);
+    syncSelectTrigger(sel);
+
+    // Code that sets .value / .selectedIndex directly must still update the trigger.
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      get: () => nativeSelectValue.get.call(sel),
+      set: (v) => {
+        nativeSelectValue.set.call(sel, v);
+        syncSelectTrigger(sel);
+      },
+    });
+    Object.defineProperty(sel, "selectedIndex", {
+      configurable: true,
+      get: () => nativeSelectIndex.get.call(sel),
+      set: (v) => {
+        nativeSelectIndex.set.call(sel, v);
+        syncSelectTrigger(sel);
+      },
+    });
+    new MutationObserver(() => syncSelectTrigger(sel)).observe(sel, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["disabled", "hidden", "style", "title", "aria-invalid", "selected", "label"],
+    });
+
+    trigger.addEventListener("click", () => openSelectList(sel));
+    trigger.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        openSelectList(sel);
+      }
+    });
+    // A <label for> click focuses the hidden select; hand focus to what the user sees.
+    sel.addEventListener("focus", () => trigger.focus());
+  }
+
+  function enhanceSelectsIn(node) {
+    if (!(node instanceof Element)) return;
+    if (node.tagName === "SELECT") enhanceSelect(node);
+    else node.querySelectorAll("select").forEach(enhanceSelect);
+  }
+
+  new MutationObserver((records) => {
+    for (const r of records) r.addedNodes.forEach(enhanceSelectsIn);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  if (document.body) enhanceSelectsIn(document.body);
+  else document.addEventListener("DOMContentLoaded", () => enhanceSelectsIn(document.body));
+
   /* Accessible Modal with inert background, focus trap, Escape & focus restore */
   let activeModal = null;
 
   function openModal({ title, bodyEl, actions = [], triggerEl = null, onClose = null }) {
+    closeMenu(false);
     closeModal(false);
     const prevFocus = triggerEl || document.activeElement;
     const shell = document.getElementById("app-shell");
@@ -1025,6 +1592,7 @@
     const info = authRes.data || {};
     state.authInfo = info;
     state.csrfToken = info.csrf_token || "";
+    setServerUiDefaults({ theme: info.ui_theme, mode: info.color_scheme });
 
     // Sync server default language/theme only if user has no explicit local override yet
     if (!localStorage.getItem(PREFS_KEY)) {
@@ -1093,10 +1661,13 @@
   }
 
   function hasActiveInlineEdit() {
+    // A select's value list is open: a re-render now would close it under the pointer.
+    if (activeMenu && activeMenu.listbox) return true;
     const ae = document.activeElement;
     if (!ae) return false;
     const tag = ae.tagName;
-    if ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && ae.closest("#config-content, #panel-add, #panel-wizard")) {
+    const field = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.classList.contains("select-trigger");
+    if (field && ae.closest("#config-content, #panel-add, #panel-wizard")) {
       return true;
     }
     return state.dirtyForms.size > 0;
@@ -1163,6 +1734,15 @@
           }
         })
       );
+
+      // Search needs to know whether any indexer exists before it offers a search box.
+      if (tab === "search") {
+        tasks.push(
+          apiRequest("get_config", {}, { channel: "config" }).then((r) => {
+            if (!r.stale && r.ok && r.data && r.data.config) state.config = r.data.config;
+          })
+        );
+      }
 
       if (tab === "queue" && state.openFilesJobId) {
         tasks.push(
@@ -1298,7 +1878,7 @@
   // Opt-in keyboard shortcuts (strictly ignored when focus is in form fields)
   document.addEventListener("keydown", (ev) => {
     if (!window.NZB_PREFS.get().shortcuts) return;
-    if (activeModal) return;
+    if (activeModal || activeMenu) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const ae = document.activeElement;
     if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) {
@@ -1353,7 +1933,18 @@
     }
   }
 
+  // Providers in the order the downloader uses them: lower priority number first,
+  // ties in their configured order. A missing priority sorts last.
+  function byServerPriority(list, priorityOf) {
+    const rank = (sv) => {
+      const n = Number(priorityOf(sv));
+      return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+    };
+    return list.slice().sort((a, b) => rank(a) - rank(b));
+  }
+
   window.NZB_APP = {
+    byServerPriority,
     state,
     CONFIG_SECTIONS,
     PRIORITY_LEVELS,
@@ -1376,8 +1967,7 @@
     renderPager,
     renderPagePager,
     uiTable,
-    syncCatFilterSelect,
-    bindSearchAndCatFilter,
+    bindSearchInput,
     createSelectionController,
     openDeleteConfirmModal,
     announce,
@@ -1387,6 +1977,9 @@
     apiRequest,
     openModal,
     closeModal,
+    openMenu,
+    closeMenu,
+    isMenuOpen,
     clearAllSensitiveState,
     navigate,
     checkAuthAndBoot,
@@ -1395,6 +1988,13 @@
     renderAll,
     startPolling,
     stopPolling,
+    uiThemes: UI_THEMES,
+    findUiTheme,
+    serverUiTheme,
+    currentUiTheme: () => effectiveUiTheme(currentPrefs),
+    buildAppearancePanel,
+    openAppearanceDialog,
+    setServerUiDefaults,
     onPrefsChanged() {
       startPolling();
       renderAll();

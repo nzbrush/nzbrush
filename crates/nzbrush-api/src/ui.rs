@@ -2,11 +2,106 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use nzbrush_engine::engine::NzbEngine;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
+
+/// Design themes selectable in the Web UI, in gallery order. The first id is the built-in
+/// default used when the configured `ui_theme` is unknown. Every id must have a matching
+/// `ui/themes/<id>.css` entry in [`THEME_CSS`] and a registry entry in `index.html`.
+pub const UI_THEME_IDS: &[&str] = &["rush", "phosphor", "brutal", "aurora", "tonal"];
+
+const THEME_CSS: &[(&str, &str)] = &[
+    ("rush", include_str!("../ui/themes/rush.css")),
+    ("phosphor", include_str!("../ui/themes/phosphor.css")),
+    ("brutal", include_str!("../ui/themes/brutal.css")),
+    ("aurora", include_str!("../ui/themes/aurora.css")),
+    ("tonal", include_str!("../ui/themes/tonal.css")),
+];
+
+/// Whether `id` names a built-in Web UI design theme.
+pub fn is_known_ui_theme(id: &str) -> bool {
+    UI_THEME_IDS.contains(&id)
+}
+
+fn effective_ui_theme(configured: &str) -> &'static str {
+    let id = configured.trim().to_ascii_lowercase();
+    if id == "rusty" {
+        return "rush";
+    }
+    UI_THEME_IDS
+        .iter()
+        .copied()
+        .find(|known| *known == id)
+        .unwrap_or(UI_THEME_IDS[0])
+}
+
+fn effective_color_scheme(configured: &str) -> &'static str {
+    match configured.trim().to_ascii_lowercase().as_str() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => "auto",
+    }
+}
+
+/// Base stylesheet plus every design theme, served as one immutable, cache-busted asset so
+/// the (no-store) index page does not re-download ~100 KiB of CSS on every load.
+struct UiStylesheet {
+    body: String,
+    version: String,
+}
+
+fn ui_stylesheet() -> &'static UiStylesheet {
+    static SHEET: OnceLock<UiStylesheet> = OnceLock::new();
+    SHEET.get_or_init(|| {
+        let mut body = String::with_capacity(
+            STYLES_CSS.len()
+                + THEME_CSS
+                    .iter()
+                    .map(|(_, css)| css.len() + 64)
+                    .sum::<usize>(),
+        );
+        body.push_str(STYLES_CSS);
+        for (id, css) in THEME_CSS {
+            body.push_str("\n/* ---- theme: ");
+            body.push_str(id);
+            body.push_str(" ---- */\n");
+            body.push_str(css);
+        }
+        // FNV-1a 64: stable across builds and processes, unlike `DefaultHasher`.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in body.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        UiStylesheet {
+            body,
+            version: format!("{hash:016x}"),
+        }
+    })
+}
+
+/// Serves the combined Web UI stylesheet. Requests carry `?v=<hash>` from the index page, so
+/// the response can be cached as immutable.
+pub async fn ui_stylesheet_handler() -> Response {
+    let sheet = ui_stylesheet();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    (headers, sheet.body.clone()).into_response()
+}
 const I18N_JS: &str = include_str!("../ui/i18n.js");
 const CORE_JS: &str = include_str!("../ui/core.js");
 const MAIN_JS: &str = include_str!("../ui/views-main.js");
@@ -21,9 +116,14 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
     let base_json = serde_json::to_string(&base).unwrap_or_else(|_| "\"\"".to_string());
     let nonce = Uuid::new_v4().simple().to_string();
 
+    let ui_theme = effective_ui_theme(&cfg.ui_theme);
+    let ui_mode = effective_color_scheme(&cfg.ui_color_scheme);
+
     let html = INDEX_HTML
         .replace("__CSP_NONCE__", &nonce)
-        .replace("/*__CSS__*/", STYLES_CSS)
+        .replace("__CSS_VERSION__", &ui_stylesheet().version)
+        .replace("__UI_THEME__", ui_theme)
+        .replace("__UI_MODE__", ui_mode)
         .replace("__BASE_JSON__", &base_json)
         .replace("__BASE__", &base)
         .replace("/*__I18N_JS__*/", I18N_JS)
@@ -70,6 +170,49 @@ pub fn normalize_url_base(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_theme_id_has_css_and_registry_entry() {
+        assert_eq!(UI_THEME_IDS.len(), THEME_CSS.len());
+        let gallery: Vec<_> = INDEX_HTML
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(r#"{ id: ""#))
+            .filter_map(|line| line.split_once(r#"", layout: "#).map(|(id, _)| id))
+            .collect();
+        assert_eq!(gallery, UI_THEME_IDS, "gallery must match server themes");
+        assert_eq!(
+            nzbrush_core::config::Config::default().ui_theme,
+            UI_THEME_IDS[0]
+        );
+        for (id, (css_id, css)) in UI_THEME_IDS.iter().zip(THEME_CSS) {
+            assert_eq!(id, css_id, "THEME_CSS must follow UI_THEME_IDS order");
+            let light = format!(r#"[data-ui="{id}"]"#);
+            let dark = format!(r#"[data-ui="{id}"][data-mode="dark"]"#);
+            assert!(css.contains(&light), "theme {id} must declare light tokens");
+            assert!(css.contains(&dark), "theme {id} must declare dark tokens");
+        }
+    }
+
+    #[test]
+    fn unknown_or_hostile_theme_config_falls_back_to_default() {
+        assert_eq!(effective_ui_theme("Phosphor "), "phosphor");
+        assert_eq!(effective_ui_theme("rusty"), "rush");
+        assert_eq!(effective_ui_theme("</script><script>alert(1)"), "rush");
+        assert_eq!(effective_ui_theme(""), "rush");
+        assert_eq!(effective_color_scheme("DARK"), "dark");
+        assert_eq!(effective_color_scheme("sepia"), "auto");
+    }
+
+    #[test]
+    fn stylesheet_bundles_base_and_all_themes_with_stable_version() {
+        let sheet = ui_stylesheet();
+        assert!(sheet.body.starts_with(STYLES_CSS));
+        for (id, _) in THEME_CSS {
+            assert!(sheet.body.contains(&format!("/* ---- theme: {id} ---- */")));
+        }
+        assert_eq!(sheet.version.len(), 16);
+        assert!(INDEX_HTML.contains("/ui/app.css?v=__CSS_VERSION__"));
+    }
 
     #[test]
     fn add_category_dropdown_separates_auto_and_explicit_default_star() {

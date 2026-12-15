@@ -1,0 +1,122 @@
+/* Rush — graphite navigation, oxidised copper and warm paper.
+   Keep the shared sidebar, controls and tables at their usual density. */
+[data-ui="rush"] {
+  --bg: #f4f1eb;
+  --surface: #fffefa;
+  --surface-2: #f7f4ee;
+  --surface-3: #eae5dc;
+  --input-bg: #fffefa;
+  --input-border: var(--border-strong);
+  --text: #342f2a;
+  --text-strong: #211e1b;
+  --muted: #6d6259;
+  --faint: #897d71;
+  --border: #dfd9cf;
+  --border-strong: #c9bfb2;
+
+  --accent: #b44113;
+  --accent-hover: #95350f;
+  --accent-contrast: #ffffff;
+  --accent-text: #a13a11;
+  --accent-soft: #fbe8dc;
+  --ok: #15705b;
+  --ok-bg: #e0f3eb;
+  --ok-text: #135e4c;
+  --warn: #916105;
+  --warn-bg: #fff1c9;
+  --warn-text: #795006;
+  --danger: #b72542;
+  --danger-bg: #ffe8ec;
+  --danger-text: #a31a36;
+
+  --brand: #ff905a;
+  --brand-ink: #241c18;
+  --nav-bg: #272729;
+  --nav-border: #404043;
+  --nav-text: #fff9f2;
+  --nav-muted: #c8c4bf;
+  --nav-indicator: var(--brand);
+  --nav-indicator-h: 18px;
+  --nav-icon: 17px;
+  --sidebar-w: 224px;
+
+  --title-size: 1rem;
+  --font-size: 13.5px;
+  --cell-px: 0.5rem;
+  --radius: 8px;
+  --radius-sm: 6px;
+  --pill-radius: 6px;
+  --card-shadow: 0 1px 2px rgb(62 40 20 / 5%);
+  --shadow: 0 12px 36px rgb(48 31 18 / 18%);
+  --subtitle-color: var(--text-strong);
+  --metric-font: var(--font-mono);
+  --progress-h: 5px;
+  --progress-fill: linear-gradient(90deg, var(--accent), #e3692f);
+  --row-hover: rgb(164 70 24 / 5%);
+}
+
+[data-ui="rush"][data-mode="dark"] {
+  --bg: #19191b;
+  --surface: #222225;
+  --surface-2: #2b2a2d;
+  --surface-3: #39373a;
+  --input-bg: #1c1c1e;
+  --text: #ebe6e0;
+  --text-strong: #fffaf4;
+  --muted: #bab1a8;
+  --faint: #978e87;
+  --border: #3e3b3a;
+  --border-strong: #57514d;
+
+  --accent: #ff905a;
+  --accent-hover: #ffab7c;
+  --accent-contrast: #26180e;
+  --accent-text: #ffa473;
+  --accent-soft: #482e24;
+  --ok: #60d6ad;
+  --ok-bg: #193c34;
+  --ok-text: #80e3bf;
+  --ok-contrast: #0e241e;
+  --warn: #edbf5a;
+  --warn-bg: #40331b;
+  --warn-text: #ffd67a;
+  --warn-contrast: #281c04;
+  --danger: #ff758c;
+  --danger-bg: #4a232e;
+  --danger-text: #ff96a6;
+  --danger-contrast: #2c0d16;
+
+  --nav-bg: #131315;
+  --nav-border: #333235;
+  --card-shadow: none;
+  --shadow: 0 16px 44px rgb(0 0 0 / 42%);
+  --progress-fill: linear-gradient(90deg, #e46a32, var(--accent));
+  --row-hover: rgb(255 144 90 / 6%);
+}
+
+/* Only the app navigation and its miniature use graphite in both modes.
+   The configuration links sit on the main surface. */
+:root[data-ui="rush"] .app-nav,
+.theme-preview[data-ui="rush"] .tp-nav {
+  --nav-hover-bg: #37373a;
+  --nav-active-bg: #50342a;
+  --nav-active-text: #ffb08a;
+  --badge-bg: #414144;
+  --badge-text: var(--nav-text);
+  --badge-active-bg: var(--brand);
+  --badge-active-text: var(--brand-ink);
+  --focus: var(--brand);
+}
+
+[data-ui="rush"] .filter-bar > h2 {
+  margin: 0 auto 0 0;
+}
+
+/* Keep the three filter controls together when the summary needs a second line. */
+@media (max-width: 420px) {
+  [data-ui="rush"] .filter-bar > .filter-summary {
+    order: 1;
+    flex-basis: 100%;
+    margin: 0;
+  }
+}

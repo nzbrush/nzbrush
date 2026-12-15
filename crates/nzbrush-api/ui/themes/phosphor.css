@@ -1,0 +1,520 @@
+/* Phosphor — a terminal UI rendered in HTML.
+   Lineage: btop / htop / lazygit TUIs, "The Monospace Web" (character-grid
+   layout), CRT phosphor palettes. Everything is monospace and snapped to a
+   character grid: box-drawn panels with ┤ titles ├, [bracketed] buttons,
+   keyboard-number navigation, block-character progress meters. Dark is P1
+   green phosphor; light is green ink on terminal paper. */
+
+[data-ui="phosphor"] {
+  --font-ui: "JetBrains Mono", "Berkeley Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Sarasa Mono SC", "Noto Sans Mono CJK SC", monospace;
+  --font-display: var(--font-ui);
+  --font-mono: var(--font-ui);
+  --font-size: 13px;
+  --line: 1.5;
+  --title-size: 0.95rem;
+  --title-weight: 700;
+  --title-tracking: 0;
+  --subtitle-size: 0.9rem;
+  --subtitle-color: var(--amber);
+  --label-size: 0.75rem;
+  --label-weight: 400;
+  --label-transform: lowercase;
+  --brand-weight: 700;
+  --brand-tracking: 0;
+
+  --amber: #8a5a00;
+  --cyan: #0b6e79;
+  --bg: #f2efe6;
+  --surface: #f2efe6;
+  --surface-2: #e9e5d8;
+  --surface-3: #ddd8c6;
+  --input-bg: #faf8f1;
+  --input-border: #116329;
+  --text: #1b2a1d;
+  --text-strong: #0a1a0d;
+  --muted: #56655a;
+  --faint: #8c978f;
+  --border: #116329;
+  --border-strong: #116329;
+
+  --accent: #116329;
+  --accent-hover: #0a4a1d;
+  --accent-contrast: #f2efe6;
+  --accent-soft: rgba(17, 99, 41, 0.12);
+  --accent-text: #116329;
+  --ok: #116329;
+  --ok-bg: rgba(17, 99, 41, 0.1);
+  --ok-text: #116329;
+  --ok-contrast: #f2efe6;
+  --warn: #8a5a00;
+  --warn-bg: rgba(138, 90, 0, 0.1);
+  --warn-text: #7a4f00;
+  --warn-contrast: #f2efe6;
+  --danger: #b3261e;
+  --danger-bg: rgba(179, 38, 30, 0.08);
+  --danger-text: #a1221b;
+  --danger-contrast: #f2efe6;
+  --info-bg: rgba(11, 110, 121, 0.08);
+  --info-border: #0b6e79;
+  --info-text: var(--text);
+  --focus: #8a5a00;
+
+  --radius: 0px;
+  --radius-sm: 0px;
+  --pill-radius: 0px;
+  --nav-radius: 0px;
+  --banner-radius: 0px;
+  --modal-radius: 0px;
+
+  --shadow: 6px 6px 0 rgba(17, 99, 41, 0.25);
+  --card-shadow: none;
+  --card-border: #116329;
+  --card-pad: 1rem;
+  --backdrop: rgba(242, 239, 230, 0.75);
+
+  --btn-h: 30px;
+  --btn-sm-h: 26px;
+  --control-h: 30px;
+  --btn-weight: 700;
+  --btn-transform: lowercase;
+  --btn-bg: transparent;
+  --btn-text: #116329;
+  --btn-border: transparent;
+  --btn-hover-bg: #116329;
+  --btn-hover-text: #f2efe6;
+  --btn2-bg: transparent;
+  --btn2-text: #56655a;
+  --btn2-border: transparent;
+  --btn2-hover: #56655a;
+  --btn2-hover-text: #f2efe6;
+
+  --nav-bg: #f2efe6;
+  --nav-border: #116329;
+  --nav-text: #1b2a1d;
+  --nav-muted: #56655a;
+  --nav-hover-bg: rgba(17, 99, 41, 0.1);
+  --nav-active-bg: #116329;
+  --nav-active-text: #f2efe6;
+  --nav-active-weight: 700;
+  --nav-item-h: 28px;
+  --nav-font-size: 0.85rem;
+  --nav-weight: 400;
+  --nav-indicator: transparent;
+  --topnav-h: 40px;
+  --brand: #116329;
+  --brand-ink: #f2efe6;
+
+  --topbar-bg: transparent;
+  --topbar-border: #116329;
+  --topbar-radius: 0px;
+  --topbar-pad: 0.9rem 1rem 0.75rem;
+
+  --metric-bg: transparent;
+  --metric-border: transparent;
+  --metric-radius: 0px;
+  --metric-pad: 0 0.75rem 0 0;
+  --metric-inner-gap: 0.5ch;
+  --metric-val-weight: 700;
+  --metric-val-color: #116329;
+
+  --progress-h: 1.1em;
+  --progress-bg: transparent;
+  --progress-radius: 0px;
+
+  --th-bg: transparent;
+  --th-text: #8a5a00;
+  --th-weight: 700;
+  --th-size: 0.8rem;
+  --row-hover: rgba(17, 99, 41, 0.08);
+  --row-selected: rgba(17, 99, 41, 0.16);
+  --zebra: transparent;
+  --cell-py: 0.28rem;
+  --cell-px: 0.6ch;
+  --code-bg: transparent;
+  --pill-bg: transparent;
+  --pill-border: currentColor;
+  --badge-bg: transparent;
+  --badge-text: #8a5a00;
+  --badge-active-bg: transparent;
+  --badge-active-text: #f2efe6;
+  --input-focus: none;
+  --field-label-weight: 400;
+  --field-label-color: #8a5a00;
+  --field-label-transform: lowercase;
+  --icon-stroke: 2;
+  --log-bg: #faf8f1;
+}
+
+[data-ui="phosphor"][data-mode="dark"] {
+  --amber: #ffb000;
+  --cyan: #4fd6e0;
+  --bg: #0a0e0a;
+  --surface: #0a0e0a;
+  --surface-2: #0f160f;
+  --surface-3: #162016;
+  --input-bg: #050805;
+  --input-border: #2c8a46;
+  --text: #b7f5c5;
+  --text-strong: #e3ffe9;
+  --muted: #5fa872;
+  --faint: #3b6b48;
+  --border: #2c8a46;
+  --border-strong: #3cff7a;
+
+  --accent: #3cff7a;
+  --accent-hover: #8dffb0;
+  --accent-contrast: #0a0e0a;
+  --accent-soft: rgba(60, 255, 122, 0.12);
+  --accent-text: #3cff7a;
+  --ok: #3cff7a;
+  --ok-bg: rgba(60, 255, 122, 0.08);
+  --ok-text: #3cff7a;
+  --ok-contrast: #0a0e0a;
+  --warn: #ffb000;
+  --warn-bg: rgba(255, 176, 0, 0.08);
+  --warn-text: #ffb000;
+  --warn-contrast: #0a0e0a;
+  --danger: #ff5f56;
+  --danger-bg: rgba(255, 95, 86, 0.08);
+  --danger-text: #ff7b73;
+  --danger-contrast: #0a0e0a;
+  --info-bg: rgba(79, 214, 224, 0.06);
+  --info-border: #4fd6e0;
+  --focus: #ffb000;
+
+  --shadow: 0 0 0 1px #3cff7a, 0 0 40px rgba(60, 255, 122, 0.18);
+  --card-border: #2c8a46;
+  --backdrop: rgba(0, 0, 0, 0.75);
+
+  --btn-text: #3cff7a;
+  --btn-hover-bg: #3cff7a;
+  --btn-hover-text: #0a0e0a;
+  --btn2-text: #8fd9a3;
+  --btn2-hover: #8fd9a3;
+  --btn2-hover-text: #0a0e0a;
+
+  --nav-bg: #0a0e0a;
+  --nav-border: #2c8a46;
+  --nav-text: #b7f5c5;
+  --nav-muted: #5fa872;
+  --nav-hover-bg: rgba(60, 255, 122, 0.1);
+  --nav-active-bg: #3cff7a;
+  --nav-active-text: #0a0e0a;
+  --brand: #3cff7a;
+  --brand-ink: #0a0e0a;
+
+  --topbar-border: #2c8a46;
+  --metric-val-color: #3cff7a;
+  --th-text: #ffb000;
+  --row-hover: rgba(60, 255, 122, 0.06);
+  --row-selected: rgba(60, 255, 122, 0.14);
+  --badge-text: #ffb000;
+  --badge-active-text: #0a0e0a;
+  --field-label-color: #ffb000;
+  --log-bg: #050805;
+}
+
+/* CRT glow on text in dark mode only. */
+[data-ui="phosphor"][data-mode="dark"] body {
+  text-shadow: 0 0 6px rgba(60, 255, 122, 0.18);
+}
+[data-ui="phosphor"][data-mode="dark"] body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  pointer-events: none;
+  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.14) 0 1px, transparent 1px 3px);
+}
+
+/* Header bar: `nzbrush` prompt + [1]queue [2]add … keyboard hints. */
+[data-ui="phosphor"] .brand-mark {
+  display: none;
+}
+[data-ui="phosphor"] .brand-name {
+  font-size: 0.95rem;
+  color: var(--accent);
+}
+[data-ui="phosphor"] .brand-name::before {
+  content: "▌";
+  margin-inline-end: 0.6ch;
+}
+[data-ui="phosphor"] .nav-ico {
+  display: none;
+}
+[data-ui="phosphor"] .nav-tab {
+  gap: 0;
+  padding: 0 0.8ch;
+  text-transform: lowercase;
+}
+[data-ui="phosphor"] .nav-tab[data-key]::before {
+  content: "[" attr(data-key) "]";
+  display: inline;
+  position: static;
+  width: auto;
+  height: auto;
+  margin-inline-end: 0.4ch;
+  background: none;
+  color: var(--warn);
+  transform: none;
+}
+[data-ui="phosphor"] .nav-tab.active[data-key]::before {
+  color: inherit;
+}
+[data-ui="phosphor"] .nav-tab::after {
+  display: none;
+}
+[data-ui="phosphor"] .nav-tab .badge {
+  border: 0;
+  padding: 0;
+  margin-inline-start: 0.6ch;
+  font-size: 0.8rem;
+}
+[data-ui="phosphor"] .nav-tab .badge::before {
+  content: "(";
+}
+[data-ui="phosphor"] .nav-tab .badge::after {
+  content: ")";
+}
+[data-ui="phosphor"] .nav-tab.active .badge {
+  color: var(--nav-active-text);
+}
+[data-ui="phosphor"] .nav-tool {
+  border-radius: 0;
+}
+
+/* Box-drawn panels with a title notched into the top border. */
+[data-ui="phosphor"] .card,
+[data-ui="phosphor"] .topbar,
+[data-ui="phosphor"] .config-nav,
+[data-ui="phosphor"] .modal-dialog {
+  border-style: solid;
+  border-width: 1px;
+}
+[data-ui="phosphor"] .card {
+  margin-top: 0.75rem;
+}
+:root[data-ui="phosphor"]:not([data-density="compact"]) .card {
+  padding-bottom: 0.85rem;
+}
+@media (max-width: 640px) {
+  /* Leave room above the border for a wrapped title. */
+  [data-ui="phosphor"] .card {
+    margin-top: 1.5rem;
+  }
+}
+[data-ui="phosphor"] .card > h2:first-child,
+[data-ui="phosphor"] .card > .row-between:first-child > h2 {
+  position: relative;
+  /* Center both standalone and toolbar titles on the 1px border. */
+  top: calc(-1 * var(--card-pad) - 0.5px);
+  transform: translateY(-50%);
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  align-self: flex-start;
+  margin: 0 0 -0.85rem -0.4ch;
+  padding: 0 0.6ch;
+  background: var(--card-bg);
+  color: var(--text-strong);
+  font-size: 0.9rem;
+  line-height: 1.3;
+}
+[data-ui="phosphor"] .card > .row-between:first-child > h2 {
+  margin-bottom: 0;
+}
+[data-ui="phosphor"] .card > h2:first-child::before,
+[data-ui="phosphor"] .card > .row-between:first-child > h2::before {
+  content: "┤ ";
+  color: var(--border);
+}
+[data-ui="phosphor"] .card > h2:first-child::after,
+[data-ui="phosphor"] .card > .row-between:first-child > h2::after {
+  content: " ├";
+  color: var(--border);
+}
+[data-ui="phosphor"] .card h3::before {
+  content: "## ";
+  color: var(--muted);
+}
+
+/* [ bracketed ] buttons */
+[data-ui="phosphor"] button:not(.plain) {
+  padding: 0 0.4ch;
+  letter-spacing: 0;
+}
+[data-ui="phosphor"] button:not(.plain)::before {
+  content: "[";
+  opacity: 0.75;
+}
+[data-ui="phosphor"] button:not(.plain)::after {
+  content: "]";
+  opacity: 0.75;
+}
+[data-ui="phosphor"] button.ok {
+  background: transparent;
+  color: var(--ok);
+}
+[data-ui="phosphor"] button.warn {
+  background: transparent;
+  color: var(--warn);
+}
+@media (hover: hover) {
+  [data-ui="phosphor"] button.ok:not(:disabled):hover {
+    background: var(--ok);
+    color: var(--ok-contrast);
+  }
+  [data-ui="phosphor"] button.warn:not(:disabled):hover {
+    background: var(--warn);
+    color: var(--warn-contrast);
+  }
+}
+/* Icon-only buttons are already glyphs; brackets would crowd them out. */
+[data-ui="phosphor"] button.icon-btn::before,
+[data-ui="phosphor"] button.icon-btn::after {
+  content: none;
+}
+[data-ui="phosphor"] .icon {
+  stroke-width: 2.2;
+}
+
+/* Inputs: underscored prompt fields. */
+[data-ui="phosphor"] input[type="text"],
+[data-ui="phosphor"] input[type="password"],
+[data-ui="phosphor"] input[type="number"],
+[data-ui="phosphor"] input[type="url"],
+[data-ui="phosphor"] input[type="search"],
+[data-ui="phosphor"] input[type="date"],
+[data-ui="phosphor"] select,
+[data-ui="phosphor"] .select-trigger,
+[data-ui="phosphor"] textarea {
+  border-style: dashed;
+  caret-color: var(--accent);
+}
+[data-ui="phosphor"] input:focus-visible,
+[data-ui="phosphor"] select:focus-visible,
+[data-ui="phosphor"] .select-trigger:focus-visible,
+[data-ui="phosphor"] textarea:focus-visible {
+  border-style: solid;
+  border-color: var(--warn);
+}
+[data-ui="phosphor"] input[type="checkbox"],
+[data-ui="phosphor"] input[type="radio"] {
+  accent-color: var(--accent);
+}
+
+/* Telemetry as a key:value status line. */
+[data-ui="phosphor"] {
+  --metric-gap: 0.25rem 1.6ch;
+}
+[data-ui="phosphor"] .metric-label::after {
+  content: ":";
+}
+[data-ui="phosphor"] .control-strip {
+  border-top-style: dashed;
+}
+[data-ui="phosphor"] .pill {
+  padding: 0 0.6ch;
+  font-weight: 400;
+}
+
+/* Block-character progress meter: ▮ cells over a ░ track. */
+[data-ui="phosphor"] .progress-bar {
+  position: relative;
+  border: 0;
+  background-image: repeating-linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent) 0 0.6em, transparent 0.6em 0.75em);
+}
+[data-ui="phosphor"] .progress-fill {
+  background: repeating-linear-gradient(90deg, var(--accent) 0 0.6em, transparent 0.6em 0.75em);
+}
+
+/* Tables: ascii rules. */
+[data-ui="phosphor"] th {
+  border-bottom: 1px dashed var(--border);
+}
+[data-ui="phosphor"] td {
+  border-bottom: 0;
+}
+[data-ui="phosphor"] tbody tr.selected-row td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+[data-ui="phosphor"] .banner {
+  border-style: dashed;
+}
+[data-ui="phosphor"] .banner.danger,
+[data-ui="phosphor"] .banner.warn {
+  border-style: double;
+  border-width: 3px;
+}
+[data-ui="phosphor"] .config-link {
+  text-transform: lowercase;
+}
+[data-ui="phosphor"] .config-link::before {
+  content: "  ";
+  white-space: pre;
+}
+[data-ui="phosphor"] .config-link.active {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+[data-ui="phosphor"] .config-link.active::before {
+  content: "> ";
+}
+[data-ui="phosphor"] .dropzone {
+  border-radius: 0;
+  border-style: dashed;
+  background: transparent;
+}
+[data-ui="phosphor"] .toast {
+  border-radius: 0;
+  border-width: 1px;
+  border-inline-start-width: 1px;
+}
+[data-ui="phosphor"] .toast::before {
+  content: "!";
+  color: var(--warn);
+  font-weight: 700;
+}
+[data-ui="phosphor"] .segmented {
+  border-radius: 0;
+  background: transparent;
+  border-color: var(--border);
+  padding: 0;
+  gap: 0;
+}
+[data-ui="phosphor"] .segmented .seg-btn {
+  border-radius: 0;
+}
+[data-ui="phosphor"] .segmented .seg-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  box-shadow: none;
+}
+[data-ui="phosphor"] .theme-tile {
+  border-radius: 0;
+}
+[data-ui="phosphor"] .theme-tile[aria-pressed="true"] {
+  box-shadow: 4px 4px 0 var(--accent);
+}
+.theme-preview[data-ui="phosphor"] {
+  border-radius: 0;
+}
+.theme-preview[data-ui="phosphor"] .tp-card,
+.theme-preview[data-ui="phosphor"] .tp-top {
+  border-color: var(--border);
+}
+.theme-preview[data-ui="phosphor"] .tp-line {
+  height: 3px;
+  background: repeating-linear-gradient(90deg, var(--text) 0 3px, transparent 3px 5px);
+}
+.theme-preview[data-ui="phosphor"] .tp-bar > i {
+  background: repeating-linear-gradient(90deg, var(--accent) 0 3px, transparent 3px 4px);
+}
+.theme-preview[data-ui="phosphor"] .tp-btn {
+  background: transparent;
+  border: 1px solid var(--accent);
+}
+.theme-preview[data-ui="phosphor"] .tp-logo {
+  border-radius: 0;
+  width: 4px;
+}

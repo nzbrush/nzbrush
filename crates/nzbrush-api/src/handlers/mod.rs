@@ -999,6 +999,7 @@ pub(crate) async fn route_api_mode(
                     "url_base": crate::ui::normalize_url_base(&cfg.url_base),
                     "language": cfg.language,
                     "color_scheme": cfg.ui_color_scheme,
+                    "ui_theme": cfg.ui_theme,
                     "ui_refresh_secs": cfg.ui_refresh_secs,
                     "search_enabled": cfg.search_enabled,
                     "version": API_VERSION,

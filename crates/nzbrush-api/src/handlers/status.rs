@@ -68,6 +68,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     obj.extend(json_map! {
         "uptime": process_uptime(),
         "color_scheme": cfg.ui_color_scheme,
+        "ui_theme": cfg.ui_theme,
         "confighelpuri": "",
         "pid": std::process::id(),
         "active_lang": cfg.language,

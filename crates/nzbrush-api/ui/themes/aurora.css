@@ -1,0 +1,160 @@
+/* Aurora — quiet, precise productivity UI.
+   Lineage: Linear (2025–26 refresh), Vercel Geist, Radix Colors.
+   Neutral surfaces with a single indigo accent, hairline borders, a dense
+   sidebar and very little chrome; contrast does the work instead of colour. */
+
+[data-ui="aurora"] {
+  --font-ui: "Inter Variable", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-size: 13.5px;
+  --title-size: 1.02rem;
+  --title-weight: 600;
+  --title-tracking: -0.012em;
+  --subtitle-size: 0.9rem;
+  --subtitle-color: var(--text-strong);
+  --label-size: 0.74rem;
+
+  --bg: #fbfbfc;
+  --surface: #ffffff;
+  --surface-2: #f6f6f8;
+  --surface-3: #ececf0;
+  --input-bg: #ffffff;
+  --text: #1b1b1f;
+  --text-strong: #0d0d10;
+  --muted: #6b6b76;
+  --faint: #a0a0aa;
+  --border: #e6e6ea;
+  --border-strong: #d4d4da;
+
+  --accent: #5b5bd6;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(91, 91, 214, 0.1);
+  --accent-text: #4b4bc4;
+  --ok: #18794e;
+  --ok-bg: #e9f6ef;
+  --ok-text: #135f3d;
+  --warn: #ad5700;
+  --warn-bg: #fff3e0;
+  --warn-text: #7a3d00;
+  --danger: #ce2c31;
+  --danger-bg: #fdecec;
+  --danger-text: #8f1f22;
+
+  --radius: 8px;
+  --radius-sm: 6px;
+  --pill-radius: 6px;
+  --nav-radius: 6px;
+
+  --shadow: 0 0 0 1px rgba(0, 0, 0, 0.04), 0 12px 32px -6px rgba(16, 16, 32, 0.18);
+  --card-shadow: 0 1px 2px rgba(16, 16, 32, 0.04);
+
+  --btn-h: 32px;
+  --btn-sm-h: 28px;
+  --control-h: 32px;
+  --btn-weight: 500;
+  --btn2-bg: #ffffff;
+  --btn2-border: var(--border);
+  --btn2-hover: var(--surface-2);
+  --btn-shadow: 0 1px 1px rgba(16, 16, 32, 0.06);
+
+  --nav-bg: #f7f7f9;
+  --nav-border: var(--border);
+  --nav-hover-bg: rgba(16, 16, 32, 0.045);
+  --nav-active-bg: #ffffff;
+  --nav-active-text: var(--text-strong);
+  --nav-item-h: 32px;
+  --nav-font-size: 0.86rem;
+  --nav-icon: 16px;
+  --sidebar-w: 228px;
+
+  --topbar-bg: transparent;
+  --topbar-border: transparent;
+  --topbar-shadow: none;
+  --topbar-pad: 0.15rem 0 0.25rem;
+
+  --metric-bg: var(--surface);
+  --metric-radius: 6px;
+
+  --progress-h: 4px;
+  --th-text: var(--muted);
+  --th-weight: 500;
+  --row-hover: rgba(16, 16, 32, 0.025);
+  --cell-py: 0.5rem;
+  --badge-bg: rgba(16, 16, 32, 0.06);
+  --badge-active-bg: var(--accent-soft);
+  --badge-active-text: var(--accent-text);
+}
+
+[data-ui="aurora"][data-mode="dark"] {
+  --bg: #0f0f11;
+  --surface: #16161a;
+  --surface-2: #1c1c21;
+  --surface-3: #26262c;
+  --input-bg: #121215;
+  --text: #ededf0;
+  --text-strong: #ffffff;
+  --muted: #8b8b96;
+  --faint: #5d5d68;
+  --border: #26262c;
+  --border-strong: #34343c;
+
+  --accent: #7c7ff2;
+  --accent-contrast: #0b0b1a;
+  --accent-soft: rgba(124, 127, 242, 0.14);
+  --accent-text: #a5a7ff;
+  --ok: #3dd68c;
+  --ok-bg: rgba(61, 214, 140, 0.1);
+  --ok-text: #6ee7a8;
+  --ok-contrast: #04140c;
+  --warn: #f5a524;
+  --warn-bg: rgba(245, 165, 36, 0.1);
+  --warn-text: #ffc66b;
+  --warn-contrast: #1a1000;
+  --danger: #f2555a;
+  --danger-bg: rgba(242, 85, 90, 0.1);
+  --danger-text: #ff8b8f;
+  --danger-contrast: #1a0506;
+
+  --shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 16px 40px rgba(0, 0, 0, 0.55);
+  --card-shadow: none;
+  --btn2-bg: #1c1c21;
+  --btn2-border: #2c2c33;
+  --btn2-hover: #24242a;
+  --btn-shadow: none;
+
+  --nav-bg: #0c0c0e;
+  --nav-hover-bg: rgba(255, 255, 255, 0.045);
+  --nav-active-bg: rgba(255, 255, 255, 0.07);
+  --row-hover: rgba(255, 255, 255, 0.025);
+  --badge-bg: rgba(255, 255, 255, 0.08);
+}
+
+/* Active nav item reads as a raised "chip" on the recessed sidebar. */
+[data-ui="aurora"] .nav-tab.active {
+  box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(16, 16, 32, 0.06);
+}
+[data-ui="aurora"][data-mode="dark"] .nav-tab.active {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+[data-ui="aurora"] .nav-tab.active .nav-ico {
+  color: var(--accent-text);
+}
+[data-ui="aurora"] .card h2 {
+  font-size: 0.98rem;
+}
+[data-ui="aurora"] .metric {
+  box-shadow: 0 1px 1px rgba(16, 16, 32, 0.03);
+}
+[data-ui="aurora"] .control-strip {
+  padding-top: 0.6rem;
+}
+[data-ui="aurora"] th {
+  border-bottom-color: var(--border);
+}
+[data-ui="aurora"] button:not(.plain):not(.secondary):not(.ok):not(.warn):not(.danger):not(.ghost) {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0));
+}
+.theme-preview[data-ui="aurora"] .tp-top {
+  background: transparent;
+  border-color: transparent;
+  padding-inline: 0;
+}

@@ -18,6 +18,7 @@
     { id: "pref-speed", key: "speedUnit", label: "Transfer Rate Unit", options: [["bytes", "Bytes/sec (KiB/s, MiB/s)"], ["bits", "Bits/sec (Kbit/s, Mbit/s)"]] },
     { id: "pref-size", key: "sizeUnit", label: "Size Unit", options: [["binary", "Binary (KiB / MiB / GiB)"], ["decimal", "Decimal (KB / MB / GB)"]] },
     { id: "pref-density", key: "density", label: "Layout Density", options: [["default", "Standard"], ["compact", "Compact"], ["wide", "Full-Width (Wide)"]] },
+    { id: "pref-skin", key: "skin" },
     { id: "pref-theme", key: "theme", label: "Theme", options: APP.THEME_OPTIONS },
     { id: "pref-lang", key: "lang", label: "Language", options: APP.LANG_OPTIONS },
   ];
@@ -54,7 +55,19 @@
     const orphans = st.orphans || [];
     const logs = st.logs || { loglevel: Number(s.loglevel || 1), entries: [] };
     const warnings = s.warnings || [];
-    const servers = s.servers || [];
+    const servers = APP.byServerPriority(s.servers || [], (sv) => sv.serverpriority);
+    const selects = PREF_SELECTS.map((f) => {
+      if (f.key === "theme") return { ...f, label: I18N.t("colorMode") };
+      if (f.key !== "skin") return f;
+      return {
+        ...f,
+        label: I18N.t("designTheme"),
+        options: [
+          ["", I18N.t("followServerTheme", { name: APP.serverUiTheme().name })],
+          ...APP.uiThemes.map((t) => [t.id, t.name + " — " + t.lineage]),
+        ],
+      };
+    });
 
     host.innerHTML = `
       <div class="grid-2">
@@ -70,11 +83,11 @@
             <tr><th>Active Connections</th><td>${esc(s.active_connections)}</td></tr>
             <tr><th>Active Proxy</th><td class="mono">${esc(s.active_socks5_proxy || (s.proxy && (s.proxy.https_proxy || s.proxy.http_proxy)) || "Direct (no explicit proxy)")}</td></tr>
           </tbody></table></div>
-          <div class="row">
+          <div class="btn-grid">
             <button type="button" class="secondary" id="st-disconnect">Disconnect Idle Sockets</button>
             <button type="button" class="secondary" id="st-repair">Repair Queue</button>
-            <button type="button" class="warn" id="st-restart">Restart Daemon</button>
-            <button type="button" class="danger" id="st-shutdown">Shutdown Daemon</button>
+            <button type="button" class="secondary caution" id="st-restart">Restart Daemon</button>
+            <button type="button" class="secondary danger" id="st-shutdown">Shutdown Daemon</button>
           </div>
           <div id="st-maint-out" aria-live="polite"></div>
         </div>
@@ -117,7 +130,7 @@
             headers: ["Folder", "Files / Size", "NZB", "Actions"],
             emptyText: "No orphan folders detected.",
             rows: orphans.map(
-              (o) => `<tr><td class="mono">${esc(o.folder)}</td><td>${o.file_count} file(s) · ${esc(I18N.formatBytes(o.size_bytes))}</td><td>${o.has_nzb ? '<span class="pill ok">Yes</span>' : '<span class="pill">No</span>'}</td><td><div class="action-group">${o.has_nzb ? `<button type="button" class="ok sm" data-orphan-act="add" data-folder="${esc(o.folder)}">Re-queue</button>` : ""}<button type="button" class="danger sm" data-orphan-act="delete" data-folder="${esc(o.folder)}">Delete</button></div></td></tr>`
+              (o) => `<tr><td class="mono">${esc(o.folder)}</td><td>${o.file_count} file(s) · ${esc(I18N.formatBytes(o.size_bytes))}</td><td>${o.has_nzb ? '<span class="pill ok">Yes</span>' : '<span class="pill">No</span>'}</td><td><div class="action-group">${o.has_nzb ? `<button type="button" class="ok sm" data-orphan-act="add" data-folder="${esc(o.folder)}">Re-queue</button>` : ""}<button type="button" class="secondary danger sm" data-orphan-act="delete" data-folder="${esc(o.folder)}">Delete</button></div></td></tr>`
             ),
           })}
         </div>
@@ -160,7 +173,7 @@
         <h2>Interface Preferences</h2>
         <p class="muted">Changes apply immediately and are saved in <strong>this browser (<code>localStorage</code>)</strong>. Use the buttons below to optionally persist or load global server-wide UI preferences (<code>admin_dir/ui_prefs.json</code>).</p>
         <div class="grid-3">
-          ${PREF_SELECTS.map((f) => uiSelect({ id: f.id, label: f.label, options: f.options, selected: f.num ? Number(prefs[f.key]) : prefs[f.key] })).join("")}
+          ${selects.map((f) => uiSelect({ id: f.id, label: f.label, options: f.options, selected: f.num ? Number(prefs[f.key]) : prefs[f.key] })).join("")}
         </div>
         <div class="row">
           ${PREF_CHECKS.map((c) => uiCheck({ id: c.id, checked: !!prefs[c.key], label: c.label })).join("")}
@@ -205,7 +218,7 @@
               { label: "Cancel", className: "secondary" },
               {
                 label: "Restart Now",
-                className: "warn",
+                className: "secondary caution",
                 onClick: async () => {
                   const r = await APP.apiRequest("restart", {}, { method: "POST" });
                   if (!r.ok) {
@@ -238,7 +251,7 @@
               { label: "Cancel", className: "secondary" },
               {
                 label: "Shutdown",
-                className: "danger",
+                className: "secondary danger",
                 onClick: async () => {
                   const r = await APP.apiRequest("shutdown", {}, { method: "POST" });
                   if (!r.ok) {
@@ -265,7 +278,7 @@
               triggerEl: btn,
               actions: [
                 { label: "Cancel", className: "secondary" },
-                { label: "Delete Folder", className: "danger", onClick: () => APP.postAction("orphan_action", { folder, action: "delete" }, { okMsg: (r) => r.data.result.message }) },
+                { label: "Delete Folder", className: "secondary danger", onClick: () => APP.postAction("orphan_action", { folder, action: "delete" }, { okMsg: (r) => r.data.result.message }) },
               ],
             });
           } else {
