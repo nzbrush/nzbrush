@@ -538,7 +538,16 @@ impl NzbEngine {
                             break;
                         }
                         Err(tokio::sync::TryAcquireError::NoPermits) => {
-                            match self.acquire_handle_permit_interruptible(job).await? {
+                            if ready_to_send.is_empty() {
+                                file_admission_blocked_since.get_or_insert_with(Instant::now);
+                                control.set_starvation_phase(StarvationPhase::Runnable);
+                            }
+                            let permit_res = self.acquire_handle_permit_interruptible(job).await;
+                            if let Some(since) = file_admission_blocked_since.take() {
+                                telemetry
+                                    .record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+                            }
+                            match permit_res? {
                                 Ok(permit) => permit,
                                 Err(stop_out) => {
                                     if matches!(stop_out, DownloadPhaseOutcome::Cancelled) {

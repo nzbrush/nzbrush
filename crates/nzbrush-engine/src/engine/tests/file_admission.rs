@@ -438,3 +438,96 @@ async fn hdd_nntp_inline_corrupt_failover_blocks_draining_admission() {
 async fn hdd_nntp_430_failover_blocks_draining_admission() {
     assert_nntp_internal_failover_blocks_draining_admission("hdd_430_failover", 1, true).await;
 }
+
+#[tokio::test]
+async fn cross_job_handle_contention_records_file_admission_blocked_time() {
+    let seg_size = 32 * 1024;
+    let specs_a: Vec<(String, Vec<u8>)> = (0..4)
+        .map(|i| {
+            (
+                format!("job_a_{i:02}.bin"),
+                deterministic_payload((8000 + i) as u64, 2 * seg_size),
+            )
+        })
+        .collect();
+    let specs_b: Vec<(String, Vec<u8>)> = (0..2)
+        .map(|i| {
+            (
+                format!("job_b_{i:02}.bin"),
+                deterministic_payload((8100 + i) as u64, 2 * seg_size),
+            )
+        })
+        .collect();
+    let refs_a: Vec<(&str, &[u8], usize)> = specs_a
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let refs_b: Vec<(&str, &[u8], usize)> = specs_b
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+
+    let (xml_a, mut bodies, mids_a) = build_yenc_nzb("handle_contention_a", &refs_a);
+    let (xml_b, bodies_b, mids_b) = build_yenc_nzb("handle_contention_b", &refs_b);
+    bodies.extend(bodies_b);
+
+    // Gate final segment of all 4 files in Job A so Job A holds all 4 handle permits.
+    let gated: Vec<String> = (0..4).map(|i| mids_a[i][1].clone()).collect();
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(gated)
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 12)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_open_file_handles = 4;
+            cfg.articles_per_request = 1;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+
+    let nzo_a = engine
+        .add_nzb("job_a.nzb", &xml_a, AddJobOptions::default())
+        .await;
+    let nzo_b = engine
+        .add_nzb("job_b.nzb", &xml_b, AddJobOptions::default())
+        .await;
+
+    let eng_a = Arc::<NzbEngine>::clone(&engine);
+    let task_a = tokio::spawn(async move { eng_a.download_next_job().await });
+    for mid_list in &mids_a {
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mid_list[1]))
+            .await
+            .expect("expected Job A to hold all 4 open file handles");
+    }
+
+    // Start Job B via public `download_next_job()` while all 4 handle permits are held by Job A.
+    let eng_b = Arc::<NzbEngine>::clone(&engine);
+    let task_b = tokio::spawn(async move { eng_b.download_next_job().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        srv.request_count_for(&mids_b[0][0]),
+        0,
+        "Job B must block waiting on open_handles_sem while Job A holds all 4 handles"
+    );
+
+    srv.release_all();
+    task_a.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+
+    engine.assert_history_completed(&nzo_a);
+    engine.assert_history_completed(&nzo_b);
+
+    let snap_b = take_job_disk_io_test_snapshot(&nzo_b).expect("expected Job B disk I/O snapshot");
+    assert!(
+        snap_b.file_admission_blocked_us >= 100_000,
+        "expected Job B cross-job handle wait to be billed into file_admission_blocked_us, got {} us",
+        snap_b.file_admission_blocked_us
+    );
+}
