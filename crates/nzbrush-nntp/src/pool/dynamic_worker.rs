@@ -608,6 +608,7 @@ impl ProviderPool {
                             decode_yenc_inline,
                             header_len,
                             expected_bytes,
+                            dbudget.capacity_bytes(),
                         );
                         let wait_started = Instant::now();
                         match dbudget
@@ -1035,16 +1036,20 @@ fn compute_article_budget_reservation(
     decode_yenc_inline: bool,
     header_len: Option<usize>,
     expected_bytes: usize,
+    budget_capacity: usize,
 ) -> usize {
     use crate::protocol::MAX_BODY_BYTES;
     let clamped_expected = expected_bytes.min(MAX_BODY_BYTES);
+    // Conservative unknown-size reservation: caps truly unknown-size concurrency to at most
+    // ~4 concurrent articles (up to 8 MiB each) until `adjust_to` reconciles actual bytes.
+    let unknown_fallback = (budget_capacity / 4).clamp(768 * 1024, 8 * 1024 * 1024);
     if decode_yenc_inline {
         if let Some(hlen) = header_len {
             hlen.clamp(1, MAX_BODY_BYTES)
         } else if clamped_expected > 0 {
             clamped_expected
         } else {
-            768 * 1024
+            unknown_fallback
         }
     } else if let Some(hlen) = header_len {
         hlen.saturating_add(hlen / 16)
@@ -1057,6 +1062,6 @@ fn compute_article_budget_reservation(
             .saturating_add(512)
             .min(MAX_BODY_BYTES)
     } else {
-        800 * 1024
+        unknown_fallback
     }
 }

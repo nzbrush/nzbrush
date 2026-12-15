@@ -631,63 +631,79 @@ impl NntpStreamReader {
     }
 
     /// Non-consumingly peek the upcoming RFC 3977 multiline body's `=ybegin` (and optional
-    /// `=ypart`) header lines to determine the exact decoded payload byte length before allocating
-    /// a payload buffer or reserving a [`nzbrush_core::storage::DecodeMemoryPermit`].
+    /// `=ypart`) header lines — skipping bounded leading preamble lines (blank lines or comments)
+    /// just like `YencStreamDecoder` — to determine the exact decoded payload byte length before
+    /// allocating a payload buffer or reserving a [`nzbrush_core::storage::DecodeMemoryPermit`].
     ///
     /// Protocol-safe on pipelined NNTP sockets: never modifies `bytes_consumed` or consumes any
-    /// unread body bytes, and never reads past the first line of a non-yEnc body or past `.\r\n`.
+    /// unread body bytes, always stops immediately at the RFC 3977 `.\r\n` / `.\n` terminator,
+    /// and never reads into a subsequent pipelined response.
     pub async fn peek_yenc_payload_len_hint<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
     ) -> NntpResult<Option<usize>> {
+        const MAX_PREAMBLE_LINES: usize = 32;
+        const MAX_PREAMBLE_BYTES: usize = 8 * 1024;
+        const MAX_YPART_SCAN_BYTES: usize = 1024;
+
         if self.pos == self.filled {
             self.fill_more(reader).await?;
         }
 
-        let lf1_rel = loop {
-            let avail = &self.buf[self.pos..self.filled];
-            if let Some(pos) = memchr::memchr(b'\n', avail) {
-                break pos;
+        let mut scan_rel = 0usize;
+        let mut lines_scanned = 0usize;
+        let (ybegin_size, has_part, after_ybegin_rel) = loop {
+            let lf_rel = loop {
+                let avail = &self.buf[self.pos..self.filled];
+                if let Some(rel) = memchr::memchr(b'\n', &avail[scan_rel..]) {
+                    break scan_rel + rel;
+                }
+                if avail.len() >= MAX_PREAMBLE_BYTES {
+                    return Ok(None);
+                }
+                self.fill_more(reader).await?;
+            };
+
+            let Some(line) =
+                trim_cr_and_unstuff_body_line(&self.buf[self.pos + scan_rel..self.pos + lf_rel])
+            else {
+                return Ok(None);
+            };
+            scan_rel = lf_rel + 1;
+            lines_scanned += 1;
+
+            if let Some(ybegin_rest) = line.strip_prefix(b"=ybegin ") {
+                let kv_part = split_ybegin_kv_before_name(ybegin_rest);
+                let mut ybegin_size: Option<u64> = None;
+                let mut has_part = false;
+                for tok in kv_part.split(|&b| b == b' ' || b == b'\t') {
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(v) = tok.strip_prefix(b"size=") {
+                        ybegin_size = parse_ascii_u64_hint(v);
+                    } else if tok.starts_with(b"part=") {
+                        has_part = true;
+                    }
+                }
+                break (ybegin_size, has_part, scan_rel);
             }
-            if avail.len() >= 512 {
+
+            if lines_scanned >= MAX_PREAMBLE_LINES || scan_rel >= MAX_PREAMBLE_BYTES {
                 return Ok(None);
             }
-            self.fill_more(reader).await?;
         };
-
-        let Some(line1) = trim_cr_and_unstuff_body_line(&self.buf[self.pos..self.pos + lf1_rel])
-        else {
-            return Ok(None);
-        };
-        let Some(ybegin_rest) = line1.strip_prefix(b"=ybegin ") else {
-            return Ok(None);
-        };
-
-        let kv_part = split_ybegin_kv_before_name(ybegin_rest);
-        let mut ybegin_size: Option<u64> = None;
-        let mut has_part = false;
-        for tok in kv_part.split(|&b| b == b' ' || b == b'\t') {
-            if tok.is_empty() {
-                continue;
-            }
-            if let Some(v) = tok.strip_prefix(b"size=") {
-                ybegin_size = parse_ascii_u64_hint(v);
-            } else if tok.starts_with(b"part=") {
-                has_part = true;
-            }
-        }
 
         if !has_part {
             return Ok(ybegin_size.map(|sz| sz.min(MAX_BODY_BYTES as u64) as usize));
         }
 
-        let line2_rel_start = lf1_rel + 1;
         let lf2_rel = loop {
             let avail = &self.buf[self.pos..self.filled];
-            if let Some(rel) = memchr::memchr(b'\n', &avail[line2_rel_start..]) {
-                break line2_rel_start + rel;
+            if let Some(rel) = memchr::memchr(b'\n', &avail[after_ybegin_rel..]) {
+                break after_ybegin_rel + rel;
             }
-            if avail.len() >= 1024 {
+            if avail.len() >= after_ybegin_rel.saturating_add(MAX_YPART_SCAN_BYTES) {
                 return Ok(ybegin_size
                     .filter(|&sz| sz > 0)
                     .map(|sz| sz.min(MAX_BODY_BYTES as u64) as usize));
@@ -695,9 +711,9 @@ impl NntpStreamReader {
             self.fill_more(reader).await?;
         };
 
-        if let Some(line2) =
-            trim_cr_and_unstuff_body_line(&self.buf[self.pos + line2_rel_start..self.pos + lf2_rel])
-        {
+        if let Some(line2) = trim_cr_and_unstuff_body_line(
+            &self.buf[self.pos + after_ybegin_rel..self.pos + lf2_rel],
+        ) {
             if let Some(ypart_rest) = line2.strip_prefix(b"=ypart ") {
                 let mut begin: Option<u64> = None;
                 let mut end: Option<u64> = None;
@@ -1916,5 +1932,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(frame.unwrap().data, second_payload);
+
+        // 3. Leading blank & text preamble lines before `=ybegin`, preamble followed by `.\r\n`,
+        //    and preamble spanning across a small 64-byte read buffer before a 2nd pipelined reply.
+        let p1 = vec![0x5Au8; 64 * 1024];
+        let mut pre_yenc = b"\r\nX-Banner: preamble\r\nMore text\r\n\r\n".to_vec();
+        pre_yenc.extend_from_slice(&nzbrush_core::yenc::encode_yenc(
+            &p1,
+            "pre.bin",
+            128,
+            Some((1, 2, 1, p1.len() as u64, 128 * 1024, None)),
+        ));
+        let mut wire = b"222 0 <pre1@test>\r\n".to_vec();
+        wire.extend_from_slice(&dot_stuff_body(&pre_yenc));
+        wire.extend_from_slice(b"222 0 <pre_term@test>\r\n\r\nJust preamble\r\n.\r\n");
+        wire.extend_from_slice(&second_resp);
+        for (chunk_size, buf_cap) in [(1usize, 64usize), (19usize, 64usize), (4096usize, 4096usize)] {
+            let mut r = ChunkedReader { data: &wire, pos: 0, chunk_size };
+            let mut sr = NntpStreamReader::with_capacity(buf_cap);
+            assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
+            let c0 = sr.bytes_consumed();
+            assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), Some(p1.len()));
+            assert_eq!(sr.bytes_consumed(), c0);
+            let (_, f1) = sr.read_multiline_yenc_with_hint(&mut r, p1.len()).await.unwrap();
+            assert_eq!(f1.unwrap().data, p1);
+            assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
+            assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), None);
+            assert_eq!(sr.read_multiline_body(&mut r).await.unwrap(), b"\r\nJust preamble\r\n");
+            assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
+            assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), Some(second_payload.len()));
+            let (_, f2) = sr.read_multiline_yenc_with_hint(&mut r, second_payload.len()).await.unwrap();
+            assert_eq!(f2.unwrap().data, second_payload);
+        }
     }
 }

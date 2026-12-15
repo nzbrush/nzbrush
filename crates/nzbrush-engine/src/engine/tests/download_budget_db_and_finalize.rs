@@ -1667,4 +1667,102 @@ async fn large_segments_missing_size_hints_and_noninline_strictly_respect_decode
             "{label}: budget must drain to 0 at completion"
         );
     }
+
+    // 7. Leading blank/text yEnc preamble lines with `bytes="0"` and underestimated `bytes="65536"`
+    //    on 8 MiB segments MUST stay strictly <= 32 MiB budget (never falling back to 768 KiB).
+    for (label, preamble, declared_override) in [
+        ("8m_zero_blank_preamble", b"\r\n".as_slice(), 0u64),
+        (
+            "8m_zero_text_preamble",
+            b"Posted by test\r\n\r\n".as_slice(),
+            0u64,
+        ),
+        (
+            "8m_underestimated_preamble",
+            b"\r\nComment line\r\n".as_slice(),
+            65_536u64,
+        ),
+    ] {
+        let seg_bytes = 8 * 1024 * 1024;
+        let seg_count = 12usize;
+        let fname = format!("strict_{label}.bin");
+        let data = deterministic_payload(5601 + declared_override, seg_bytes * seg_count);
+        let expected_sha = sha256_hex(&data);
+
+        let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut xml = format!(
+            "<?xml version=\"1.0\"?><nzb><file poster=\"t\" date=\"1700000000\" subject=\"&quot;{fname}&quot; yEnc (1/{seg_count})\"><groups><group>alt.binaries.test</group></groups><segments>"
+        );
+        for idx in 0..seg_count {
+            let start = idx * seg_bytes;
+            let chunk = &data[start..start + seg_bytes];
+            let mid = format!("{label}_s{idx}@test");
+            let mut body = preamble.to_vec();
+            body.extend_from_slice(&nzbrush_core::yenc::encode_yenc(
+                chunk,
+                &fname,
+                128,
+                Some((
+                    (idx + 1) as u32,
+                    seg_count as u32,
+                    (start + 1) as u64,
+                    (start + seg_bytes) as u64,
+                    data.len() as u64,
+                    None,
+                )),
+            ));
+            bodies.insert(format!("<{mid}>"), body);
+            xml.push_str(&format!(
+                "<segment bytes=\"{declared_override}\" number=\"{}\">{mid}</segment>",
+                idx + 1
+            ));
+        }
+        xml.push_str("</segments></file></nzb>");
+
+        let srv = MockNntpTestServer::builder(bodies)
+            .delay(Duration::from_millis(7))
+            .spawn()
+            .await;
+        let builder = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 54)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+                cfg.articles_per_request = 4;
+                cfg.max_inflight_articles = 256;
+                cfg.article_cache_limit_bytes = 4 * 1024 * 1024; // 32 MiB effective budget
+                cfg.servers[0].articles_per_request = Some(4);
+            });
+        let _delay_guard = register_path_write_delay(
+            builder.config_ref().download_dir.clone(),
+            Duration::from_millis(220),
+        );
+        let engine = builder.build();
+        let nzo_id = engine
+            .add_nzb(&format!("{label}.nzb"), &xml, AddJobOptions::default())
+            .await;
+        tokio::time::timeout(Duration::from_secs(45), engine.run_until_idle())
+            .await
+            .expect("preamble large-segment test timed out")
+            .unwrap();
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let storage_path = Path::new(&hist.storage);
+        let out_file = if storage_path.is_file() {
+            storage_path.to_path_buf()
+        } else {
+            storage_path.join(&fname)
+        };
+        assert_eq!(sha256_hex(&std::fs::read(&out_file).unwrap()), expected_sha);
+
+        let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+        assert!(
+            snap.peak_decode_budget_bytes <= BUDGET_BYTES,
+            "{label}: peak_decode_budget_bytes ({}) exceeded strict 32 MiB budget ({BUDGET_BYTES})",
+            snap.peak_decode_budget_bytes
+        );
+        assert_eq!(snap.decode_budget.used_bytes(), 0);
+    }
 }
