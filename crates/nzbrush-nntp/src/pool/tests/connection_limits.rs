@@ -176,7 +176,9 @@ async fn test_overprovisioned_connections_shrinks_excess_workers_without_pausing
         }
     });
 
-    let (results, summary) = harness.collect_all_and_finish(Duration::from_secs(10)).await;
+    let (results, summary) = harness
+        .collect_all_and_finish(Duration::from_secs(10))
+        .await;
     feeder.await.unwrap();
 
     let mut ok_ids = HashSet::new();
@@ -298,7 +300,9 @@ async fn test_dynamic_stream_late_items_failover_after_primary_group_dies() {
         }
     });
 
-    let (results, summary) = harness.collect_all_and_finish(Duration::from_secs(10)).await;
+    let (results, summary) = harness
+        .collect_all_and_finish(Duration::from_secs(10))
+        .await;
     feeder.await.unwrap();
 
     let mut ok_ids = HashSet::new();
@@ -358,7 +362,9 @@ async fn test_overprovisioned_connections_ramps_up_when_server_frees_slots() {
         }
     });
 
-    let (results, summary) = harness.collect_all_and_finish(Duration::from_secs(10)).await;
+    let (results, summary) = harness
+        .collect_all_and_finish(Duration::from_secs(10))
+        .await;
     feeder.await.unwrap();
 
     let mut ok_ids = HashSet::new();

@@ -20,6 +20,27 @@ const CONGESTED_TURNAROUND_US: u64 = 4_000_000;
 const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
 /// Number of consecutive healthy articles that also clears post-error cooldown on ultra-fast links.
 const DEFAULT_COOLDOWN_HEALTHY_ARTICLES: usize = 32;
+/// Idle gap threshold (500 ms) between the previous completion and the next command's transfer
+/// start above which partial window accumulators reset so inter-job idle pauses never dilute
+/// measured window throughput.
+const IDLE_WINDOW_RESET_GAP: Duration = Duration::from_millis(500);
+
+/// Per-command timing and byte sample recorded into [`AdaptivePipelineController`].
+#[derive(Debug, Clone, Copy)]
+pub struct CommandMetricsSample {
+    pub batch_len: usize,
+    pub wire_bytes: u64,
+    /// Full command sojourn time (`reply_done_at - sent_at`), including wait behind preceding
+    /// pipelined commands on the same socket.
+    pub sojourn: Duration,
+    /// Effective single-command transfer service interval (`reply_done_at - max(sent_at, prev_reply_done_at)`),
+    /// excluding preceding pipelined transfers and idle gaps. Defaults to `sojourn` when `None`.
+    pub service_time: Option<Duration>,
+    /// First-byte status response latency (`status_received_at - max(sent_at, prev_reply_done_at)`).
+    pub first_byte_rtt: Option<Duration>,
+    pub active_workers: usize,
+    pub queue_has_backlog: bool,
+}
 
 /// Lock-free aggregate NNTP pipeline and contention telemetry snapshot across [`super::ProviderPool`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,13 +123,16 @@ impl BackpressureTelemetry {
 }
 
 struct RollingWindow {
-    window_started_at: Instant,
+    last_completion_at: Option<Instant>,
+    window_started_at: Option<Instant>,
+    window_carried: bool,
     window_articles: usize,
     window_wire_bytes: u64,
     window_sojourn_us: u64,
     window_first_byte_rtt_us: u64,
     window_first_byte_samples: usize,
-    bps_window_started_at: Instant,
+    bps_window_started_at: Option<Instant>,
+    bps_window_carried: bool,
     bps_window_articles: usize,
     bps_window_wire_bytes: u64,
     prev_window_bps: u64,
@@ -121,15 +145,18 @@ struct RollingWindow {
 }
 
 impl RollingWindow {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
         Self {
-            window_started_at: now,
+            last_completion_at: None,
+            window_started_at: None,
+            window_carried: false,
             window_articles: 0,
             window_wire_bytes: 0,
             window_sojourn_us: 0,
             window_first_byte_rtt_us: 0,
             window_first_byte_samples: 0,
-            bps_window_started_at: now,
+            bps_window_started_at: None,
+            bps_window_carried: false,
             bps_window_articles: 0,
             bps_window_wire_bytes: 0,
             prev_window_bps: 0,
@@ -142,8 +169,9 @@ impl RollingWindow {
         }
     }
 
-    fn reset_scaling_window(&mut self, now: Instant) {
-        self.window_started_at = now;
+    fn reset_scaling_window(&mut self, carry_from: Option<Instant>) {
+        self.window_started_at = carry_from;
+        self.window_carried = carry_from.is_some();
         self.window_articles = 0;
         self.window_wire_bytes = 0;
         self.window_sojourn_us = 0;
@@ -151,8 +179,9 @@ impl RollingWindow {
         self.window_first_byte_samples = 0;
     }
 
-    fn reset_bps_window(&mut self, now: Instant) {
-        self.bps_window_started_at = now;
+    fn reset_bps_window(&mut self, carry_from: Option<Instant>) {
+        self.bps_window_started_at = carry_from;
+        self.bps_window_carried = carry_from.is_some();
         self.bps_window_articles = 0;
         self.bps_window_wire_bytes = 0;
     }
@@ -201,7 +230,7 @@ impl AdaptivePipelineController {
             max_sojourn_ewma_us: AtomicU64::new(0),
             consecutive_healthy_batches: AtomicU64::new(0),
             error_events: AtomicU64::new(0),
-            window: Mutex::new(RollingWindow::new(Instant::now())),
+            window: Mutex::new(RollingWindow::new()),
         }
     }
 
@@ -226,14 +255,14 @@ impl AdaptivePipelineController {
             self.current_depth
                 .store(cur.clamp(1, new_max), Ordering::Relaxed);
         }
-        let now = Instant::now();
+        win.last_completion_at = None;
         win.cooldown_until = None;
         win.cooldown_healthy_articles = 0;
         win.cooldown_errors = 0;
         win.prev_window_bps = 0;
         win.prev_per_article_wall_us = 0;
-        win.reset_scaling_window(now);
-        win.reset_bps_window(now);
+        win.reset_scaling_window(None);
+        win.reset_bps_window(None);
     }
 
     /// Override post-error cooldown parameters (primarily for fast deterministic tests).
@@ -364,7 +393,15 @@ impl AdaptivePipelineController {
         elapsed: Duration,
         queue_has_backlog: bool,
     ) {
-        self.record_command_metrics(batch_len, wire_bytes, elapsed, None, 1, queue_has_backlog);
+        self.record_command_sample(CommandMetricsSample {
+            batch_len,
+            wire_bytes,
+            sojourn: elapsed,
+            service_time: None,
+            first_byte_rtt: None,
+            active_workers: 1,
+            queue_has_backlog,
+        });
     }
 
     /// Record separated first-byte response latency, full command sojourn time, per-connection
@@ -378,10 +415,31 @@ impl AdaptivePipelineController {
         active_workers: usize,
         queue_has_backlog: bool,
     ) {
-        let articles = batch_len.max(1);
-        let sojourn_us = (sojourn.as_micros().min(u64::MAX as u128) as u64).max(1);
-        let fb_rtt_us = first_byte_rtt.map(|d| (d.as_micros().min(u64::MAX as u128) as u64).max(1));
-        let sample_bps = wire_bytes.saturating_mul(1_000_000) / sojourn_us;
+        self.record_command_sample(CommandMetricsSample {
+            batch_len,
+            wire_bytes,
+            sojourn,
+            service_time: None,
+            first_byte_rtt,
+            active_workers,
+            queue_has_backlog,
+        });
+    }
+
+    /// Record a full command telemetry sample including decoupled per-connection `service_time`
+    /// so pipelined socket depth never underestimates [`Self::per_conn_bps_ewma`], and contiguous
+    /// window boundaries never inflate [`Self::bytes_per_sec_ewma`].
+    pub fn record_command_sample(&self, sample: CommandMetricsSample) {
+        let articles = sample.batch_len.max(1);
+        let sojourn_us = (sample.sojourn.as_micros().min(u64::MAX as u128) as u64).max(1);
+        let service_us = sample
+            .service_time
+            .map(|d| (d.as_micros().min(u64::MAX as u128) as u64).max(1))
+            .unwrap_or(sojourn_us);
+        let fb_rtt_us = sample
+            .first_byte_rtt
+            .map(|d| (d.as_micros().min(u64::MAX as u128) as u64).max(1));
+        let sample_bps = sample.wire_bytes.saturating_mul(1_000_000) / service_us;
 
         let new_sojourn = update_ewma(&self.sojourn_ewma_us, sojourn_us);
         record_max_u64(&self.max_sojourn_ewma_us, new_sojourn);
@@ -389,38 +447,71 @@ impl AdaptivePipelineController {
             let new_fb = update_ewma(&self.first_byte_rtt_ewma_us, fb_us);
             record_max_u64(&self.max_first_byte_rtt_ewma_us, new_fb);
         }
-        if wire_bytes > 0 {
+        if sample.wire_bytes > 0 {
             update_ewma(&self.per_conn_bps_ewma, sample_bps);
         }
         self.consecutive_healthy_batches
             .fetch_add(1, Ordering::Relaxed);
 
-        if !self.is_adaptive() {
-            return;
-        }
-
         let now = Instant::now();
+        let est_transfer_start = sample
+            .service_time
+            .and_then(|svc| now.checked_sub(svc))
+            .unwrap_or(now);
+        let idle_threshold = if sample.service_time.is_some() {
+            IDLE_WINDOW_RESET_GAP
+        } else {
+            Duration::from_micros(CONGESTED_TURNAROUND_US)
+        };
+
+        let adaptive = self.is_adaptive();
         let max = self.max_depth();
-        let cur = self.current_depth.load(Ordering::Relaxed).clamp(1, max);
-        let eval_threshold = (cur * active_workers.clamp(1, 16)).clamp(4, 128);
+        let cur = if adaptive {
+            self.current_depth.load(Ordering::Relaxed).clamp(1, max)
+        } else {
+            self.base_depth()
+        };
+        let eval_threshold = (cur * sample.active_workers.clamp(1, 16)).clamp(4, 128);
         let mut win = self.window.lock();
 
-        if win.bps_window_articles == 0 {
-            win.bps_window_started_at = now;
+        if win.last_completion_at.is_some_and(|last| {
+            est_transfer_start.saturating_duration_since(last) >= idle_threshold
+        }) {
+            win.reset_bps_window(None);
+            win.prev_window_bps = 0;
+            win.prev_per_article_wall_us = 0;
+            win.reset_scaling_window(None);
+        }
+        win.last_completion_at = Some(now);
+
+        match win.bps_window_started_at {
+            None => {
+                win.bps_window_started_at = Some(est_transfer_start);
+                win.bps_window_carried = false;
+            }
+            Some(started) if !win.bps_window_carried && est_transfer_start < started => {
+                win.bps_window_started_at = Some(est_transfer_start);
+            }
+            _ => {}
         }
         win.bps_window_articles = win.bps_window_articles.saturating_add(articles);
-        win.bps_window_wire_bytes = win.bps_window_wire_bytes.saturating_add(wire_bytes);
+        win.bps_window_wire_bytes = win.bps_window_wire_bytes.saturating_add(sample.wire_bytes);
         if win.bps_window_articles >= eval_threshold {
             if win.bps_window_wire_bytes > 0 {
+                let started_at = win.bps_window_started_at.unwrap_or(est_transfer_start);
                 let bps_wall_us = (now
-                    .saturating_duration_since(win.bps_window_started_at)
+                    .saturating_duration_since(started_at)
                     .as_micros()
                     .min(u64::MAX as u128) as u64)
                     .max(1);
                 let agg_bps = win.bps_window_wire_bytes.saturating_mul(1_000_000) / bps_wall_us;
                 update_ewma(&self.bytes_per_sec_ewma, agg_bps);
             }
-            win.reset_bps_window(now);
+            win.reset_bps_window(Some(now));
+        }
+
+        if !adaptive {
+            return;
         }
 
         if let Some(until) = win.cooldown_until {
@@ -431,18 +522,28 @@ impl AdaptivePipelineController {
             win.cooldown_until = None;
             win.cooldown_healthy_articles = 0;
             win.cooldown_errors = 0;
-            win.reset_scaling_window(now);
+            win.reset_scaling_window(None);
         }
 
-        if !queue_has_backlog {
+        if !sample.queue_has_backlog {
+            win.prev_window_bps = 0;
+            win.prev_per_article_wall_us = 0;
+            win.reset_scaling_window(None);
             return;
         }
 
-        if win.window_articles == 0 {
-            win.window_started_at = now;
+        match win.window_started_at {
+            None => {
+                win.window_started_at = Some(est_transfer_start);
+                win.window_carried = false;
+            }
+            Some(started) if !win.window_carried && est_transfer_start < started => {
+                win.window_started_at = Some(est_transfer_start);
+            }
+            _ => {}
         }
         win.window_articles = win.window_articles.saturating_add(articles);
-        win.window_wire_bytes = win.window_wire_bytes.saturating_add(wire_bytes);
+        win.window_wire_bytes = win.window_wire_bytes.saturating_add(sample.wire_bytes);
         win.window_sojourn_us = win.window_sojourn_us.saturating_add(sojourn_us);
         if let Some(fb_us) = fb_rtt_us {
             win.window_first_byte_rtt_us = win.window_first_byte_rtt_us.saturating_add(fb_us);
@@ -455,8 +556,9 @@ impl AdaptivePipelineController {
 
         let window_articles_u64 = win.window_articles as u64;
         let window_avg_sojourn_us = win.window_sojourn_us / window_articles_u64.max(1);
+        let scaling_started_at = win.window_started_at.unwrap_or(est_transfer_start);
         let wall_us = (now
-            .saturating_duration_since(win.window_started_at)
+            .saturating_duration_since(scaling_started_at)
             .as_micros()
             .min(u64::MAX as u128) as u64)
             .max(1);
@@ -507,7 +609,7 @@ impl AdaptivePipelineController {
 
         win.prev_window_bps = window_bps;
         win.prev_per_article_wall_us = per_article_wall_us;
-        win.reset_scaling_window(now);
+        win.reset_scaling_window(Some(now));
     }
 
     /// Back off `current_depth` (floor `1`) and enter cooldown on socket timeout,
@@ -547,7 +649,7 @@ impl AdaptivePipelineController {
         win.cooldown_healthy_articles = 0;
         win.prev_window_bps = 0;
         win.prev_per_article_wall_us = 0;
-        win.reset_scaling_window(now);
+        win.reset_scaling_window(None);
     }
 }
 

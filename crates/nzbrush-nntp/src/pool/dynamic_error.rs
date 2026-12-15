@@ -803,13 +803,7 @@ impl ProviderPool {
             return should_exit;
         }
 
-        self.record_provider_error(
-            ctx.provider,
-            &err,
-            is_optional,
-            g_idx,
-            &mut st.quota_alerts,
-        );
+        self.record_provider_error(ctx.provider, &err, is_optional, g_idx, &mut st.quota_alerts);
         if is_required {
             tracing::warn!(
                 component = "nntp",

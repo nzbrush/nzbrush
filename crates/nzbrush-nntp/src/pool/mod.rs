@@ -10,7 +10,7 @@ mod stats;
 #[cfg(test)]
 mod tests;
 
-pub use adaptive_depth::{AdaptivePipelineController, PoolPipelineTelemetry};
+pub use adaptive_depth::{AdaptivePipelineController, CommandMetricsSample, PoolPipelineTelemetry};
 pub use runtime::ProviderRuntime;
 
 use crate::client::NntpConnection;

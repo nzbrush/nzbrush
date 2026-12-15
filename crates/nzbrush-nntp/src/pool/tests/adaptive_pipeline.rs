@@ -954,3 +954,154 @@ async fn pool_pipeline_telemetry_tracks_depth_rtt_sojourn_starved_wait_and_backp
         "reset_pipeline_telemetry must zero all peak and accumulated telemetry counters"
     );
 }
+
+#[tokio::test]
+async fn throughput_metrics_stay_invariant_across_pipeline_depth_without_fencepost_bias() {
+    let count = 40usize;
+    let line_128: Vec<u8> = {
+        let mut line = vec![b'x'; 126];
+        line.extend_from_slice(b"\r\n");
+        line
+    };
+    let article_64k: Vec<u8> = line_128.repeat(512);
+    assert_eq!(article_64k.len(), 64 * 1024);
+
+    async fn measure_at_depth(
+        depth: usize,
+        adaptive_pipeline: bool,
+        count: usize,
+        payload: &[u8],
+    ) -> (u64, u64, u64, usize) {
+        let mut bodies = HashMap::with_capacity(count);
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let mid = format!("<tp_d{depth}_ad{adaptive_pipeline}_{i}@test>");
+            bodies.insert(mid.clone(), payload.to_vec());
+            ids.push(mid);
+        }
+
+        let st = MockServerState::raw(bodies)
+            .with_delay(Duration::from_millis(25))
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp(Arc::clone(&st)).await;
+
+        let mut srv_cfg = make_server_cfg("tp_probe_srv", port, 0, 1, depth);
+        srv_cfg.adaptive_pipeline = adaptive_pipeline;
+        srv_cfg.max_pipeline_depth = depth;
+
+        let pool = Arc::new(ProviderPool::new(
+            vec![srv_cfg],
+            ProxyConfig::default(),
+            depth,
+            3,
+            0,
+            &[],
+        ));
+        let provider = Arc::clone(&pool.providers.lock()[0]);
+        let items = make_dyn_items(&ids, payload.len() + 128);
+
+        let started_at = Instant::now();
+        let (results, summary) =
+            collect_dynamic_stream(&pool, items, FetchStreamOptions::default()).await;
+        let elapsed = started_at.elapsed();
+
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(results.len(), count);
+        let mut total_wire_bytes = 0u64;
+        for res in &results {
+            let body = res.outcome.as_ref().expect("article fetch must succeed");
+            assert_eq!(body.len(), payload.len());
+            total_wire_bytes += res.wire_bytes;
+        }
+
+        let arrivals = st.in_flight_on_arrival.lock().clone();
+        assert_eq!(arrivals.len(), count);
+        let peak_wire_depth = arrivals.iter().copied().max().unwrap_or(0) + 1;
+
+        let actual_bps = ((total_wire_bytes as f64) / elapsed.as_secs_f64()).round() as u64;
+        let ctrl = provider.adaptive_pipeline_controller();
+        (
+            actual_bps,
+            ctrl.per_conn_bps_ewma(),
+            ctrl.bytes_per_sec_ewma(),
+            peak_wire_depth,
+        )
+    }
+
+    let (actual_d1, per_conn_d1, agg_d1, peak_d1) =
+        measure_at_depth(1, true, count, &article_64k).await;
+    let (actual_d4, per_conn_d4, agg_d4, peak_d4) =
+        measure_at_depth(4, true, count, &article_64k).await;
+    let (actual_d4_pinned, per_conn_d4_pinned, agg_d4_pinned, peak_d4_pinned) =
+        measure_at_depth(4, false, count, &article_64k).await;
+
+    assert_eq!(peak_d1, 1, "depth=1 stream must keep wire depth at 1");
+    assert_eq!(peak_d4, 4, "depth=4 stream must reach wire depth 4");
+    assert_eq!(
+        peak_d4_pinned, 4,
+        "pinned depth=4 stream must reach wire depth 4"
+    );
+
+    for (label, actual, per_conn, agg) in [
+        ("depth=1 (adaptive)", actual_d1, per_conn_d1, agg_d1),
+        ("depth=4 (adaptive)", actual_d4, per_conn_d4, agg_d4),
+        (
+            "depth=4 (pinned)",
+            actual_d4_pinned,
+            per_conn_d4_pinned,
+            agg_d4_pinned,
+        ),
+    ] {
+        let conn_ratio = (per_conn as f64) / (actual as f64);
+        assert!(
+            (0.75..=1.25).contains(&conn_ratio),
+            "{label}: per_conn_bps_ewma ({per_conn}) must stay within +-25% of actual_bps ({actual}), ratio={conn_ratio:.3}"
+        );
+        let agg_ratio = (agg as f64) / (actual as f64);
+        assert!(
+            (0.80..=1.20).contains(&agg_ratio),
+            "{label}: bytes_per_sec_ewma ({agg}) must stay within +-20% of actual_bps ({actual}) without +33% fencepost bias, ratio={agg_ratio:.3}"
+        );
+    }
+
+    let d4_vs_d1_ratio = (per_conn_d4 as f64) / (per_conn_d1 as f64);
+    assert!(
+        (0.75..=1.30).contains(&d4_vs_d1_ratio),
+        "depth=4 per_conn_bps_ewma ({per_conn_d4}) must not collapse by 1/depth relative to depth=1 ({per_conn_d1}), ratio={d4_vs_d1_ratio:.3}"
+    );
+
+    // Inter-burst idle gap (>= 500 ms) after a partial 2-article tail must discard the stale
+    // partial window rather than dividing 4 articles by the 600 ms idle pause.
+    let gap_ctrl = AdaptivePipelineController::new(2, true, 4);
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gap_ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 65_536,
+            sojourn: Duration::from_millis(20),
+            service_time: Some(Duration::from_millis(20)),
+            first_byte_rtt: Some(Duration::from_millis(5)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    assert_eq!(gap_ctrl.bytes_per_sec_ewma(), 0);
+    tokio::time::sleep(Duration::from_millis(560)).await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gap_ctrl.record_command_sample(crate::pool::CommandMetricsSample {
+            batch_len: 1,
+            wire_bytes: 65_536,
+            sojourn: Duration::from_millis(20),
+            service_time: Some(Duration::from_millis(20)),
+            first_byte_rtt: Some(Duration::from_millis(5)),
+            active_workers: 1,
+            queue_has_backlog: true,
+        });
+    }
+    let post_gap_bps = gap_ctrl.bytes_per_sec_ewma();
+    assert!(
+        (2_200_000..=3_600_000).contains(&post_gap_bps),
+        "post-idle-gap window must reflect ~3.2 MB/s active burst rather than 560 ms idle dilution, got {post_gap_bps}"
+    );
+}

@@ -80,14 +80,15 @@ async fn test_ensure_group_handles_411_vs_errors_without_pipelining_on_dirty_soc
             .await
             .unwrap());
 
-        let items: Vec<DynamicWorkItem> = [(0, "alt.valid"), (1, "alt.missing"), (2, "alt.missing")]
-            .into_iter()
-            .map(|(id, grp)| DynamicWorkItem {
-                item: make_work_item(id, format!("<g{id}@test>"), 0),
-                group: Some(grp.to_string()),
-                excluded_servers: Vec::new(),
-            })
-            .collect();
+        let items: Vec<DynamicWorkItem> =
+            [(0, "alt.valid"), (1, "alt.missing"), (2, "alt.missing")]
+                .into_iter()
+                .map(|(id, grp)| DynamicWorkItem {
+                    item: make_work_item(id, format!("<g{id}@test>"), 0),
+                    group: Some(grp.to_string()),
+                    excluded_servers: Vec::new(),
+                })
+                .collect();
         let (results, sum) =
             collect_dynamic_stream(&pool, items, FetchStreamOptions::default()).await;
         assert!(sum.cancelled_items.is_empty());
@@ -516,9 +517,9 @@ async fn test_post_connect_502_and_480_do_not_reset_backoff_and_failover_limit_e
                 FetchStreamOptions::default(),
             )
             .await;
-            let tu = sum
-                .temporary_unavailable
-                .expect("FailoverCarryingLimit + backup 430 must surface TemporaryProviderUnavailable");
+            let tu = sum.temporary_unavailable.expect(
+                "FailoverCarryingLimit + backup 430 must surface TemporaryProviderUnavailable",
+            );
             assert_eq!(tu.server_name, "primary");
             assert_eq!(
                 pool.provider_success_epoch("primary"),
@@ -803,7 +804,9 @@ async fn test_local_quota_reset_baseline_and_manual_resume_remote_quota_separati
     cfg.quota_bytes = 500;
     let pool = ProviderPool::new(vec![cfg.clone()], ProxyConfig::default(), 1, 1, 0, &[]);
 
-    let b1 = pool.fetch_batch(&["<q1@test>".to_string()], None, None).await;
+    let b1 = pool
+        .fetch_batch(&["<q1@test>".to_string()], None, None)
+        .await;
     assert!(b1.results[0].is_ok());
 
     let st_before = pool.all_stats();
@@ -821,14 +824,7 @@ async fn test_local_quota_reset_baseline_and_manual_resume_remote_quota_separati
     assert_eq!(st_after_reset[0].quota_baseline_bytes, total_after_first);
     assert!(pool.providers.lock()[0].is_available(None));
 
-    let reloaded = ProviderPool::new(
-        vec![cfg],
-        ProxyConfig::default(),
-        1,
-        1,
-        0,
-        &st_after_reset,
-    );
+    let reloaded = ProviderPool::new(vec![cfg], ProxyConfig::default(), 1, 1, 0, &st_after_reset);
     assert!(reloaded.providers.lock()[0].is_available(None));
 
     let b2 = reloaded

@@ -559,15 +559,16 @@ impl ProviderPool {
             let reply_done_at = Instant::now();
             let mut current = local_in_flight.pop_front().unwrap();
             let sent_at = sent_times.pop_front();
+            let transfer_start = sent_at
+                .map(|sent| prev_reply_done_at.map_or(sent, |prev_done| sent.max(prev_done)));
             let cmd_elapsed = sent_at
                 .map(|t| reply_done_at.saturating_duration_since(t))
                 .unwrap_or_default();
-            let first_byte_rtt = match (sent_at, status_received_at) {
-                (Some(sent), Some(status_at)) => {
-                    let baseline = match prev_reply_done_at {
-                        Some(prev_done) if prev_done > sent => prev_done,
-                        _ => sent,
-                    };
+            let service_elapsed = transfer_start
+                .map(|start| reply_done_at.saturating_duration_since(start))
+                .unwrap_or(cmd_elapsed);
+            let first_byte_rtt = match (transfer_start, status_received_at) {
+                (Some(baseline), Some(status_at)) => {
                     Some(status_at.saturating_duration_since(baseline))
                 }
                 _ => None,
@@ -643,6 +644,7 @@ impl ProviderPool {
                             1,
                             wire_bytes.max(blen),
                             cmd_elapsed,
+                            service_elapsed,
                             first_byte_rtt,
                             queue_has_backlog,
                         );

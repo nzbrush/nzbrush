@@ -355,7 +355,10 @@ impl ProviderPool {
         group: Option<&str>,
         post_date: Option<i64>,
     ) -> NntpResult<bool> {
-        match self.stat_article_checked(bracketed_id, group, post_date).await {
+        match self
+            .stat_article_checked(bracketed_id, group, post_date)
+            .await
+        {
             StatCheckResult::Found => Ok(true),
             StatCheckResult::NotFound => Ok(false),
             StatCheckResult::RequiredFailure(rf) => Err(NntpError::ConnectFailed(format!(

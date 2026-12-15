@@ -201,7 +201,11 @@ async fn test_dynamic_stream_inline_corrupt_primary_fails_over_to_backup() {
                 .await;
         }
         harness
-            .send(make_dyn_item_with_hint(i, format!("<p0-good-{i}@test>"), 128))
+            .send(make_dyn_item_with_hint(
+                i,
+                format!("<p0-good-{i}@test>"),
+                128,
+            ))
             .await;
     }
 
@@ -224,7 +228,10 @@ async fn test_dynamic_stream_inline_corrupt_primary_fails_over_to_backup() {
         } else {
             assert_eq!(res.provider_id, "prio0");
             assert!(res.outcome.is_ok());
-            assert_eq!(res.decoded.unwrap().unwrap().data, expected_payloads[&res.id]);
+            assert_eq!(
+                res.decoded.unwrap().unwrap().data,
+                expected_payloads[&res.id]
+            );
             good_seen.insert(res.id);
         }
     }

@@ -76,10 +76,9 @@ async fn test_dynamic_stream_same_tier_small_max_connections_serves_430_and_neve
         let got: HashMap<usize, FetchWorkResult> = results.into_iter().map(|r| (r.id, r)).collect();
         for res in got.values() {
             assert_eq!(
-                res.outcome.as_ref().unwrap_or_else(|e| panic!(
-                    "iter {iter}: unexpected error on {}: {e}",
-                    res.id
-                )),
+                res.outcome
+                    .as_ref()
+                    .unwrap_or_else(|e| panic!("iter {iter}: unexpected error on {}: {e}", res.id)),
                 &bodies_b[&res.message_id]
             );
         }
@@ -470,9 +469,11 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
             )
             .into_arc();
         let (port_a, _srv_a) = spawn_mock_nntp(st_a).await;
-        let (port_b, _srv_b) =
-            spawn_mock_nntp(MockServerState::new(HashMap::from([(mid1.clone(), body1.clone())])))
-                .await;
+        let (port_b, _srv_b) = spawn_mock_nntp(MockServerState::new(HashMap::from([(
+            mid1.clone(),
+            body1.clone(),
+        )])))
+        .await;
 
         let pool = Arc::new(ProviderPool::new(
             vec![

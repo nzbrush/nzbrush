@@ -276,18 +276,21 @@ impl ProviderRuntime {
         batch_len: usize,
         wire_bytes: u64,
         sojourn: Duration,
+        service_time: Duration,
         first_byte_rtt: Option<Duration>,
         queue_has_backlog: bool,
     ) {
         let active_workers = self.slots.active_count().max(1);
-        self.adaptive_pipeline.record_command_metrics(
-            batch_len,
-            wire_bytes,
-            sojourn,
-            first_byte_rtt,
-            active_workers,
-            queue_has_backlog,
-        );
+        self.adaptive_pipeline
+            .record_command_sample(super::adaptive_depth::CommandMetricsSample {
+                batch_len,
+                wire_bytes,
+                sojourn,
+                service_time: Some(service_time),
+                first_byte_rtt,
+                active_workers,
+                queue_has_backlog,
+            });
     }
 
     pub(super) fn record_pipeline_backoff(&self) {
