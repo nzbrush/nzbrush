@@ -254,6 +254,15 @@
       if (textEl) textEl.textContent = text;
     }
 
+    // With auto-refresh every couple of seconds a manual refresh adds nothing, so the
+    // button steps aside; it returns for slower or manual refresh and whenever a sync
+    // has failed, where retrying by hand is the obvious next move. "r" still works.
+    const refreshBtn = document.getElementById("btn-refresh-now");
+    if (refreshBtn) {
+      const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+      refreshBtn.hidden = secs > 0 && secs < 3 && !st.lastSyncError;
+    }
+
     // Control strip visibility
     const ctrlStrip = document.getElementById("global-controls");
     if (ctrlStrip) ctrlStrip.hidden = !authed;
