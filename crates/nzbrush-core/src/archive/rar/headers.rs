@@ -1372,6 +1372,9 @@ pub fn parse_rar4_unified_with_password(
     parse_rar4_from_source(&mut src, password, None, None).map(ParsedRarHeaders::into_unified_volume)
 }
 
+/// Minimum RAR slice size before advising `POSIX_FADV_DONTNEED` after a volume slice is consumed.
+const RAR_VOLUME_EVICT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Streaming `std::io::Read` over a sequence of packed chunk slices spanning multiple volume files.
 /// Opens at most one volume `File` at a time and never buffers whole volumes in RAM.
 pub struct MultiVolumeChunkReader {
@@ -1379,16 +1382,25 @@ pub struct MultiVolumeChunkReader {
     cur_idx: usize,
     cur_file: Option<File>,
     cur_remaining: u64,
+    evict_read_pages: bool,
     disk_fault: Arc<Mutex<Option<String>>>,
 }
 
 impl MultiVolumeChunkReader {
     pub fn new(slices: Vec<RarChunkDiskSlice>) -> Self {
+        Self::with_evict_read_pages(slices, false)
+    }
+
+    pub(crate) fn with_evict_read_pages(
+        slices: Vec<RarChunkDiskSlice>,
+        evict_read_pages: bool,
+    ) -> Self {
         Self {
             slices,
             cur_idx: 0,
             cur_file: None,
             cur_remaining: 0,
+            evict_read_pages,
             disk_fault: Arc::new(Mutex::new(None)),
         }
     }
@@ -1428,6 +1440,7 @@ impl Read for MultiVolumeChunkReader {
                     return Err(e);
                 }
             };
+            let _ = crate::storage::advise_sequential(&f);
             if let Err(e) = f.seek(SeekFrom::Start(sl.data_offset)) {
                 self.record_fault(format!(
                     "Failed seeking RAR volume '{}': {e}",
@@ -1462,6 +1475,18 @@ impl Read for MultiVolumeChunkReader {
         }
         self.cur_remaining -= n as u64;
         if self.cur_remaining == 0 {
+            if self.evict_read_pages {
+                let sl = &self.slices[self.cur_idx];
+                if sl.pack_size >= RAR_VOLUME_EVICT_MIN_BYTES {
+                    if let Some(ref f) = self.cur_file {
+                        let _ = crate::storage::advise_dontneed_safe(
+                            f,
+                            sl.data_offset,
+                            sl.pack_size,
+                        );
+                    }
+                }
+            }
             self.cur_file = None;
             self.cur_idx += 1;
         }

@@ -1,3 +1,4 @@
+use super::xor_fast::xor_bytes_in_place;
 use super::super::gf16::{
     build_nibble_table, deinterleave_slice, gf_div, gf_mul, gf_mul_add_bytes_1out,
     gf_mul_add_bytes_2out, gf_mul_add_bytes_4out, gf_mul_add_planar_1out, gf_mul_add_planar_2out,
@@ -179,7 +180,11 @@ impl BatchScratch {
                     let d0_hi = &mut rhs_hi[r][tw0..tw0 + tw_len];
                     for sl in 0..n_in {
                         let base_idx = sl * m + r;
-                        if coeffs[base_idx] != 0 {
+                        let coeff = coeffs[base_idx];
+                        if coeff == 1 {
+                            xor_bytes_in_place(d0_lo, &self.nib_n0[sl][..tw_len]);
+                            xor_bytes_in_place(d0_hi, &self.nib_n1[sl][..tw_len]);
+                        } else if coeff != 0 {
                             gf_mul_add_bytes_1out(
                                 d0_lo,
                                 d0_hi,

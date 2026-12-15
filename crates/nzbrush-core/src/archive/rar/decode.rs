@@ -107,6 +107,10 @@ impl<'t, 'r, 'o> RarDecodeAttemptGuard<'t, 'r, 'o> {
         }
     }
 
+    fn has_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
     fn commit(mut self) {
         self.committed = true;
         if let Some(obs) = self.observer.take() {
@@ -203,6 +207,37 @@ impl<W: Write> Write for CrcCountingWriter<'_, '_, W> {
     }
 }
 
+/// Upper bound for streaming RAR I/O buffers (1 MiB cuts read/write syscalls 16x vs 64 KiB
+/// and lets `BufWriter` bypass intermediate copies on full 1 MiB stored chunks).
+const RAR_STREAM_IO_BUF_MAX: usize = 1024 * 1024;
+const RAR_STREAM_IO_BUF_MIN: usize = 64 * 1024;
+/// Evict clean written pages of large non-archive extracted files (>= 64 MiB) after flush
+/// so multi-GB stored unpacks do not bloat host page cache.
+const RAR_OUTPUT_EVICT_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+#[inline]
+fn rar_io_buf_capacity(unpacked_size: u64, unp_unknown: bool) -> usize {
+    if unp_unknown {
+        RAR_STREAM_IO_BUF_MAX
+    } else {
+        unpacked_size.clamp(RAR_STREAM_IO_BUF_MIN as u64, RAR_STREAM_IO_BUF_MAX as u64) as usize
+    }
+}
+
+fn is_potential_nested_archive_or_par2(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "par2" | "sfv" | "rev" | "001"
+    ) || (lower.len() == 3
+        && lower.starts_with('r')
+        && lower.as_bytes()[1].is_ascii_digit()
+        && lower.as_bytes()[2].is_ascii_digit())
+}
+
 fn open_rar_output_writer<'a, 'o>(
     target: &Path,
     spec: &RarFileStreamSpec<'_>,
@@ -218,8 +253,9 @@ fn open_rar_output_writer<'a, 'o>(
     if !spec.unp_unknown {
         crate::storage::try_preallocate_file(&f, spec.unpacked_size);
     }
+    let buf_cap = rar_io_buf_capacity(spec.unpacked_size, spec.unp_unknown);
     Ok(CrcCountingWriter::new(
-        BufWriter::with_capacity(64 * 1024, f),
+        BufWriter::with_capacity(buf_cap, f),
         enable_blake2sp,
         cancel,
         observer,
@@ -234,7 +270,8 @@ fn stream_copy_stored<R: Read, W: Write>(
     out: &mut W,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<(), RarDecodeFailure> {
-    let mut buf = [0u8; 64 * 1024];
+    let buf_len = rar_io_buf_capacity(unpacked_size, unp_unknown);
+    let mut buf = vec![0u8; buf_len];
     let mut remaining = unpacked_size;
     loop {
         if is_cancelled(cancel) {
@@ -755,7 +792,8 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
                 Some(&mut state.key_cache),
             )
             .map_err(|_| RarDecodeFailure::Cancelled)?;
-            let chunk_reader = MultiVolumeChunkReader::new(slices.to_vec());
+            let chunk_reader =
+                MultiVolumeChunkReader::with_evict_read_pages(slices.to_vec(), rar4_pw_verified);
             let disk_fault = chunk_reader.disk_fault_handle();
             let reader = AesCbcStreamReader::new(
                 CancellableReader::new(chunk_reader, cancel),
@@ -794,7 +832,18 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
                 "RAR4 encrypted decode error",
                 cancel,
             ) {
-                Ok(_) => {
+                Ok(out_writer) => {
+                    if !spec.unp_unknown
+                        && spec.unpacked_size >= RAR_OUTPUT_EVICT_MIN_BYTES
+                        && !obs_guard.has_observer()
+                        && !is_potential_nested_archive_or_par2(target)
+                    {
+                        let _ = crate::storage::advise_dontneed_safe(
+                            out_writer.get_ref(),
+                            0,
+                            spec.unpacked_size,
+                        );
+                    }
                     if spec.unpacked_size > 0 {
                         state.confirmed_rar350_mode = Some(mode);
                     }
@@ -824,7 +873,8 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         obs_guard.as_observer_mut(),
     )?;
     let treat_err_as_wrong_pw = spec.encrypted && !rar5_pw_verified;
-    let chunk_reader = MultiVolumeChunkReader::new(slices.to_vec());
+    let chunk_reader =
+        MultiVolumeChunkReader::with_evict_read_pages(slices.to_vec(), !treat_err_as_wrong_pw);
     let disk_fault = chunk_reader.disk_fault_handle();
     let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
         let reader =
@@ -842,7 +892,7 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         decode_reader_into_writer(reader, spec, false, state, &mut writer, cancel)
     };
     let disk_fault_msg = disk_fault.lock().unwrap_or_else(|e| e.into_inner()).take();
-    finalize_decode_attempt(
+    let out_writer = finalize_decode_attempt(
         writer,
         Some(target),
         disk_fault_msg,
@@ -854,6 +904,13 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         "RAR5 decode error on encrypted stream",
         cancel,
     )?;
+    if !spec.unp_unknown
+        && spec.unpacked_size >= RAR_OUTPUT_EVICT_MIN_BYTES
+        && !obs_guard.has_observer()
+        && !is_potential_nested_archive_or_par2(target)
+    {
+        let _ = crate::storage::advise_dontneed_safe(out_writer.get_ref(), 0, spec.unpacked_size);
+    }
 
     obs_guard.commit();
     Ok(())

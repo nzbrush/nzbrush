@@ -1,5 +1,6 @@
 mod disambiguate;
 mod matrix;
+mod xor_fast;
 
 pub use disambiguate::disambiguate_par2_target_filenames;
 use disambiguate::paths_refer_to_same_file_or_eq;
@@ -14,9 +15,12 @@ use super::packets::{
     Par2FileDesc, Par2RecoverySliceData, Par2Set, Par2SliceChecksum, PAR2_MAGIC, TYPE_CREATOR,
     TYPE_FILEDESC, TYPE_IFSC, TYPE_MAIN, TYPE_RECV_SLIC,
 };
+#[cfg(unix)]
+use super::streaming::advise_dontneed_file;
 use super::streaming::{
     advise_sequential_file, atomic_rename_file, compute_slice_checksum, par2_temp_path_for_target,
-    safe_par2_target_path, verify_path_md5_streaming_inner, RepairMd5, TempFileGuard,
+    preallocate_file, safe_par2_target_path, verify_path_md5_streaming_inner, RepairMd5,
+    TempFileGuard,
 };
 use super::verify::{
     verify_file_md5_streaming, Par2FileVerifyStatus, Par2RepairReport, Par2VerifyReport,
@@ -31,9 +35,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// 1 MiB copy buffer for valid-slice reconstruction / oversized-file truncation.
+const REPAIR_COPY_BUF_SIZE: usize = 1024 * 1024;
+
 /// Optional sequential read-ahead hint for open source files (`POSIX_FADV_SEQUENTIAL` on Linux).
 #[inline]
-fn advise_sequential_read(file: &File) {
+pub(super) fn advise_sequential_read(file: &File) {
     advise_sequential_file(file);
 }
 
@@ -105,19 +112,20 @@ fn verify_prefix_md5_streaming(
     verify_path_md5_streaming_inner(path, prefix_len, expected_md5, false)
 }
 
-struct GlobalSlice {
-    file_id: [u8; 16],
-    filename: String,
-    file_len: u64,
-    local_idx: usize,
-    valid: bool,
-    source_path: PathBuf,
-    source_offset: u64,
+pub(super) struct GlobalSlice {
+    pub(super) file_id: [u8; 16],
+    pub(super) filename: String,
+    pub(super) file_len: u64,
+    pub(super) local_idx: usize,
+    pub(super) valid: bool,
+    pub(super) source_path: PathBuf,
+    pub(super) source_offset: u64,
 }
 
-fn create_staging_temp_file(
+pub(super) fn create_staging_temp_file(
     target_path: &Path,
     work_dir: &Path,
+    prealloc_len: Option<u64>,
     temp_guard: &mut TempFileGuard,
     write_dur: Option<&mut Duration>,
 ) -> Result<(PathBuf, File)> {
@@ -133,6 +141,9 @@ fn create_staging_temp_file(
         .read(true)
         .write(true)
         .open(&tmp_path)?;
+    if let Some(len) = prealloc_len {
+        preallocate_file(&file, len);
+    }
     if let Some(dur) = write_dur {
         *dur += t_open.elapsed();
     }
@@ -188,21 +199,18 @@ fn copy_valid_file_slices(
             dst_pos = Some(canonical_off);
         }
         let mut rem = want_len;
+        let t_slice_io = Instant::now();
         while rem > 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(NzbError::Cancelled);
             }
             let chunk = rem.min(copy_buf.len());
-            let t_r = Instant::now();
             if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
                 *src_pos = u64::MAX;
                 return Err(e.into());
             }
             *src_pos = src_pos.saturating_add(chunk as u64);
-            *read_dur += t_r.elapsed();
-            let t_w = Instant::now();
             dst_file.write_all(&copy_buf[..chunk])?;
-            *write_dur += t_w.elapsed();
             if let Some(pos) = dst_pos.as_mut() {
                 *pos = pos.saturating_add(chunk as u64);
             }
@@ -212,6 +220,9 @@ fn copy_valid_file_slices(
             *disk_read_bytes += chunk as u64;
             rem -= chunk;
         }
+        let slice_io = t_slice_io.elapsed();
+        *read_dur += slice_io / 2;
+        *write_dur += slice_io - slice_io / 2;
     }
     Ok(())
 }
@@ -249,7 +260,13 @@ fn maybe_truncate_oversized_canonical_file(
         f.set_len(desc.length)?;
         f.sync_data()?;
     } else {
-        let (_, mut dst) = create_staging_temp_file(&target_path, work_dir, temp_guard, None)?;
+        let (_, mut dst) = create_staging_temp_file(
+            &target_path,
+            work_dir,
+            Some(desc.length),
+            temp_guard,
+            None,
+        )?;
         let mut src = File::open(&target_path)?;
         advise_sequential_read(&src);
         let mut left = desc.length;
@@ -555,7 +572,7 @@ pub fn repair_par2_set_cancellable(
         let mut temp_guard = TempFileGuard::new();
         let mut open_ro_files: HashMap<PathBuf, (File, u64)> = HashMap::new();
         let mut repaired_files_set = BTreeSet::new();
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        let mut copy_buf = vec![0u8; REPAIR_COPY_BUF_SIZE];
         let mut disk_read_bytes = 0u64;
         let mut read_dur = Duration::ZERO;
         let mut write_dur = Duration::ZERO;
@@ -576,6 +593,7 @@ pub fn repair_par2_set_cancellable(
             let (_, mut tmp_file) = create_staging_temp_file(
                 &target_path,
                 work_dir,
+                Some(desc.length),
                 &mut temp_guard,
                 Some(&mut write_dur),
             )?;
@@ -698,11 +716,18 @@ pub fn repair_par2_set_cancellable(
         )));
     }
 
-    // Build & invert m x m Vandermonde matrix over GF(2^16) and precompute nibble tables.
-    let t_mat = Instant::now();
+    // Build & invert m x m Vandermonde matrix over GF(2^16) and precompute nibble tables
+    // (skipped on the pure XOR fast path `m == 1 && rec_exponents[0] == 0`).
     let rec_exponents: Vec<u32> = chosen_recovery.iter().map(|&(exp, _)| exp).collect();
-    let inv_matrix = InverseMatrix::invert(&constants, &missing_indices, &rec_exponents)?;
-    gf_dur += t_mat.elapsed();
+    let use_single_slice_xor = m == 1 && rec_exponents[0] == 0;
+    let inv_matrix = if use_single_slice_xor {
+        None
+    } else {
+        let t_mat = Instant::now();
+        let inv = InverseMatrix::invert(&constants, &missing_indices, &rec_exponents)?;
+        gf_dur += t_mat.elapsed();
+        Some(inv)
+    };
 
     // Bound stripe size so live stripe buffers (`<= 2 * m` during final multiply transition),
     // double-buffered input batch slots (`2 * batch_cap`), and ~25% scratch/allocator headroom
@@ -768,15 +793,46 @@ pub fn repair_par2_set_cancellable(
         }
     }
 
-    let slot_pair = [
-        std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
-        std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
-    ];
+    if use_single_slice_xor {
+        xor_fast::repair_single_slice_xor(
+            set,
+            work_dir,
+            &global_slices,
+            &valid_slice_indices,
+            missing_indices[0],
+            chosen_recovery[0].1,
+            #[cfg(unix)]
+            &rec_files,
+            &reconstruct_files,
+            in_place,
+            threads,
+            stripe_size,
+            batch_cap,
+            &mut open_ro_files,
+            &mut rw_files,
+            &mut repaired_files_set,
+            &mut temp_guard,
+            &mut crc_hashers[0],
+            &mut md5_groups[0],
+            &mut disk_read_bytes,
+            &mut stripes,
+            &mut read_dur,
+            &mut gf_dur,
+            &mut write_dur,
+            cancel,
+        )?;
+    } else {
+        let inv_matrix = inv_matrix.as_ref().unwrap();
+        let unit_table = build_nibble_table(1);
+        let slot_pair = [
+            std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
+            std::sync::RwLock::new(BatchSlot::new(batch_cap, stripe_size, m)),
+        ];
 
-    const TILE_WORDS: usize = 1024;
+        const TILE_WORDS: usize = 1024;
 
-    let mut stripe_off = 0usize;
-    while stripe_off < slice_size {
+        let mut stripe_off = 0usize;
+        while stripe_off < slice_size {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(NzbError::Cancelled);
         }
@@ -1026,7 +1082,7 @@ pub fn repair_par2_set_cancellable(
         let next_final_chunk = std::sync::atomic::AtomicUsize::new(0);
 
         let rec_ref = &chosen_recovery;
-        let inv_ref = &inv_matrix;
+        let inv_ref = inv_matrix;
         let slot_pair_ref = &slot_pair;
         let sync_mu_ref = &sync_mu;
         let sync_cv_ref = &sync_cv;
@@ -1181,13 +1237,13 @@ pub fn repair_par2_set_cancellable(
                     guard.n_in_batch = 0;
                     guard.tables.clear();
                     guard.coeffs.clear();
+                    let t_batch_read = Instant::now();
                     for (slot, &gidx) in batch_indices.iter().enumerate() {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             fill_err = Some(NzbError::Cancelled);
                             break;
                         }
                         let gs = &global_slices[gidx];
-                        let t_r = Instant::now();
                         let (file, cur_pos) = match open_ro_files.get_mut(&gs.source_path) {
                             Some(entry) => entry,
                             None => match File::open(&gs.source_path) {
@@ -1232,16 +1288,25 @@ pub fn repair_par2_set_cancellable(
                         } else {
                             buf.fill(0);
                         }
-                        read_dur += t_r.elapsed();
+                        guard.n_in_batch += 1;
+                    }
+                    read_dur += t_batch_read.elapsed();
+                    if fill_err.is_none() {
                         let t_coeff = Instant::now();
-                        let base = constants[gidx];
-                        for &(exp, _) in rec_ref {
-                            let coeff = gf_pow(base, exp);
-                            guard.coeffs.push(coeff);
-                            guard.tables.push(build_nibble_table(coeff));
+                        for &gidx in batch_indices.iter().take(guard.n_in_batch) {
+                            let base = constants[gidx];
+                            for &(exp, _) in rec_ref {
+                                if exp == 0 {
+                                    guard.coeffs.push(1);
+                                    guard.tables.push(unit_table);
+                                } else {
+                                    let coeff = gf_pow(base, exp);
+                                    guard.coeffs.push(coeff);
+                                    guard.tables.push(build_nibble_table(coeff));
+                                }
+                            }
                         }
                         gf_dur += t_coeff.elapsed();
-                        guard.n_in_batch += 1;
                     }
                 }
 
@@ -1333,7 +1398,14 @@ pub fn repair_par2_set_cancellable(
                 None => {
                     let fpath = safe_par2_target_path(work_dir, &gs.filename)?;
                     let f = if reconstruct_files.contains(&gs.filename) {
-                        create_staging_temp_file(&fpath, work_dir, &mut temp_guard, None)?.1
+                        create_staging_temp_file(
+                            &fpath,
+                            work_dir,
+                            Some(gs.file_len),
+                            &mut temp_guard,
+                            None,
+                        )?
+                        .1
                     } else {
                         if let Some(parent) = fpath.parent() {
                             std::fs::create_dir_all(parent)?;
@@ -1374,15 +1446,23 @@ pub fn repair_par2_set_cancellable(
         drop(chunks_done);
 
         stripe_off += stripe_len;
+        }
+        drop(slot_pair);
     }
 
     #[cfg(unix)]
-    drop(rec_files);
-    drop(slot_pair);
+    {
+        for f in rec_files.values() {
+            if let Ok(meta) = f.metadata() {
+                advise_dontneed_file(f, 0, meta.len());
+            }
+        }
+        drop(rec_files);
+    }
 
     // For files requiring atomic reconstruction (renamed, missing, or byte-shifted), copy all
     // their valid slices from `(source_path, source_offset)` into the sibling staging temp file.
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut copy_buf = vec![0u8; REPAIR_COPY_BUF_SIZE];
     if !reconstruct_files.is_empty() {
         for fid in &set.recovery_file_ids {
             let Some(desc) = set.files.get(fid) else {
@@ -1401,6 +1481,7 @@ pub fn repair_par2_set_cancellable(
                     let (_, f) = create_staging_temp_file(
                         &target_path,
                         work_dir,
+                        Some(desc.length),
                         &mut temp_guard,
                         Some(&mut write_dur),
                     )?;

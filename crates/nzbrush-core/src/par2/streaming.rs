@@ -345,6 +345,65 @@ pub(super) fn advise_sequential_file(file: &std::fs::File) {
     };
 }
 
+/// Best-effort OS page-cache eviction hint (`POSIX_FADV_DONTNEED` on Linux; safe no-op elsewhere).
+/// Kept local to `par2` so `par2` does not depend on `storage`.
+#[inline]
+#[cfg(unix)]
+pub(super) fn advise_dontneed_file(file: &std::fs::File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(off) = libc::off_t::try_from(offset) {
+            let max_len = (libc::off_t::MAX as u64).saturating_sub(offset);
+            if let Ok(len_off) = libc::off_t::try_from(len.min(max_len)) {
+                if len_off > 0 {
+                    // SAFETY: `file` owns a live open descriptor for the duration of the call, and
+                    // `posix_fadvise` is a pure kernel page-cache advisory syscall.
+                    unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            off,
+                            len_off,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
+/// Best-effort contiguous extent preallocation for staging files (kept local to `par2` to avoid
+/// a circular dependency on `storage`).
+#[inline]
+pub(super) fn preallocate_file(file: &std::fs::File, len: u64) {
+    if len < 64 * 1024 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(size) = libc::off_t::try_from(len) {
+            // SAFETY: `file` owns a live open writable descriptor; `posix_fallocate` only reserves
+            // backing blocks without mutating existing file contents.
+            unsafe {
+                let _ = libc::posix_fallocate(file.as_raw_fd(), 0, size);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, len);
+    }
+}
+
 /// Hash `[0..len)` of an already-open `file` using a bounded 256 KiB buffer and optional cancellation.
 pub(super) fn hash_open_file_prefix_md5(
     file: &mut std::fs::File,
@@ -898,6 +957,14 @@ impl StreamingPar2Verifier {
     /// with `full_md5_verify == true` (never mixed with CRC32-only verdicts or partial CRC runs).
     pub fn verified_with_full_md5(&self) -> bool {
         self.saw_full_md5_verdicts && !self.saw_crc_only_verdicts
+    }
+
+    /// Returns `true` if any streaming-verified PAR2 slice recorded a mismatch (`false`),
+    /// indicating PAR2 repair may be required.
+    pub fn has_failed_slices(&self) -> bool {
+        self.verified
+            .values()
+            .any(|slices| slices.values().any(|&ok| !ok))
     }
 
     /// Verify in memory whether `fragments` completely cover and verify every PAR2 slice

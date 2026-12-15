@@ -112,6 +112,7 @@ fn stream_volume_chunk_slices(
     mut on_slice: impl FnMut(&[u8]) -> Result<ChunkSliceControl>,
 ) -> Result<bool> {
     let mut vf = File::open(&ch.volume_path)?;
+    let _ = crate::storage::advise_sequential(&vf);
     vf.seek(SeekFrom::Start(ch.data_offset))?;
     let mut remaining = ch.pack_size;
     while remaining > 0 {
@@ -721,8 +722,8 @@ impl SingleSetDirectUnpacker {
             "DirectUnpack feeding RAR volume"
         );
 
-        let mut read_buf = vec![0u8; 64 * 1024];
-        let mut plain_buf = Vec::with_capacity(64 * 1024 + 16);
+        let mut read_buf = vec![0u8; 1024 * 1024];
+        let mut plain_buf = Vec::new();
 
         for ch in info.chunks {
             if ch.encrypted {
@@ -999,7 +1000,12 @@ impl SingleSetDirectUnpacker {
                     if !ch.unp_unknown {
                         crate::storage::try_preallocate_file(&reserved_file, ch.unpacked_size);
                     }
-                    Some(BufWriter::with_capacity(64 * 1024, reserved_file))
+                    let buf_cap = if ch.unp_unknown {
+                        1024 * 1024
+                    } else {
+                        ch.unpacked_size.clamp(64 * 1024, 1024 * 1024) as usize
+                    };
+                    Some(BufWriter::with_capacity(buf_cap, reserved_file))
                 } else {
                     drop(reserved_file);
                     None
