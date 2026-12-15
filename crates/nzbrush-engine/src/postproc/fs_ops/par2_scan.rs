@@ -1,6 +1,6 @@
 use nzbrush_core::error::Result;
-use nzbrush_core::state::{JobFileRecord, StateStore};
-use std::collections::HashSet;
+use nzbrush_core::state::{FileSegmentSummary, JobFileRecord, StateStore};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Named extensions whose files are never sniffed for the PAR2 magic.
@@ -1150,15 +1150,13 @@ pub(crate) fn is_par2_file_path(path: &Path) -> bool {
 /// — a verified segment covering `[0..8)` was committed). A real Usenet PAR2 file with an intact
 /// segment 0 always starts with `PAR2\0PKT`, never `[0u8; 8]`, so zero-prefixed heuristic PAR2
 /// scanning must never run on these paths.
-pub(crate) fn collect_intact_prefix_paths_for_files(
-    store: &StateStore,
-    nzo_id: &str,
+pub(in crate::postproc) fn collect_intact_prefix_paths_with_summaries(
     work_dir: &Path,
     files: &[JobFileRecord],
+    seg_summaries: Option<&HashMap<usize, FileSegmentSummary>>,
     allow_partial_verified_prefix: bool,
 ) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
-    let seg_summaries = store.get_job_file_segment_summaries(nzo_id).ok();
     for f in files {
         if f.deleted {
             continue;
@@ -1174,10 +1172,7 @@ pub(crate) fn collect_intact_prefix_paths_for_files(
                     continue;
                 }
             }
-            let segs_ok = match seg_summaries
-                .as_ref()
-                .and_then(|m| m.get(&f.file_index))
-            {
+            let segs_ok = match seg_summaries.and_then(|m| m.get(&f.file_index)) {
                 Some(sum) if sum.total_count > 0 => {
                     sum.all_verified() || sum.has_verified_prefix_8b
                 }
@@ -1188,7 +1183,6 @@ pub(crate) fn collect_intact_prefix_paths_for_files(
             }
         } else if allow_partial_verified_prefix
             && seg_summaries
-                .as_ref()
                 .and_then(|m| m.get(&f.file_index))
                 .is_some_and(|sum| sum.has_verified_prefix_8b)
         {
@@ -1196,6 +1190,22 @@ pub(crate) fn collect_intact_prefix_paths_for_files(
         }
     }
     out
+}
+
+pub(crate) fn collect_intact_prefix_paths_for_files(
+    store: &StateStore,
+    nzo_id: &str,
+    work_dir: &Path,
+    files: &[JobFileRecord],
+    allow_partial_verified_prefix: bool,
+) -> HashSet<PathBuf> {
+    let seg_summaries = store.get_job_file_segment_summaries(nzo_id).ok();
+    collect_intact_prefix_paths_with_summaries(
+        work_dir,
+        files,
+        seg_summaries.as_ref(),
+        allow_partial_verified_prefix,
+    )
 }
 
 pub(crate) fn collect_intact_prefix_paths(

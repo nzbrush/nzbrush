@@ -1,12 +1,12 @@
 use super::archive_ops::{parse_split_7z_volume_with_dedup, parse_split_zip_volume_with_dedup};
 use super::fs_ops::{
-    collect_intact_prefix_paths_for_files, dedup_base_key, find_par2_files_with_intact,
-    insert_normalized_path, path_matches_path_set, path_rel_forward_slash, paths_refer_to_same_dir,
-    paths_refer_to_same_file,
+    dedup_base_key, find_par2_files_with_intact, insert_normalized_path, path_matches_path_set,
+    path_rel_forward_slash, paths_refer_to_same_dir, paths_refer_to_same_file,
 };
 use super::par2_helpers::{
     append_repair_stage_actions, format_capped_list, ObfuscatedPar2SetAllowance,
 };
+use super::snapshot::JobFileSnapshot;
 use nzbrush_core::archive::{parse_rar_volume_name, strip_dedup_numeric_suffix, RarVolumeScheme};
 use nzbrush_core::config::{Config, PostProcessLevel};
 use nzbrush_core::error::{NzbError, Result};
@@ -14,8 +14,8 @@ use nzbrush_core::par2::{is_quick_check_ignored_file, Par2RepairReport, Par2Veri
 use nzbrush_core::rar_recovery::is_rar_rev_file;
 use nzbrush_core::sorting::is_obfuscated_filename;
 use nzbrush_core::state::{
-    strip_dedup_filename_suffix, JobFileRecord, JobRecord, JobSegmentRecord, SegmentState,
-    StageLogEntry, StateStore,
+    strip_dedup_filename_suffix, FileSegmentSummary, JobFileRecord, JobRecord, JobSegmentRecord,
+    SegmentState, StageLogEntry, StateStore,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -479,17 +479,16 @@ struct VerifiedPrimaryReplacement {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_intact_sibling_candidates(
-    store: &StateStore,
-    nzo_id: &str,
     work_dir: &Path,
     job_files: &[JobFileRecord],
+    seg_summaries: &HashMap<usize, FileSegmentSummary>,
     par2_covered_paths: &HashSet<PathBuf>,
     rar_repaired_paths: &HashSet<PathBuf>,
     broken_output_files: &HashSet<PathBuf>,
     par2_broken_covered_paths: &HashSet<PathBuf>,
     par2_detected_paths: &HashSet<PathBuf>,
     claimed_protected_paths: &HashSet<PathBuf>,
-) -> Result<HashMap<String, Vec<IntactSiblingCandidate>>> {
+) -> HashMap<String, Vec<IntactSiblingCandidate>> {
     let mut map: HashMap<String, Vec<IntactSiblingCandidate>> = HashMap::new();
     let push_candidate = |buckets: &mut HashMap<String, Vec<IntactSiblingCandidate>>,
                           key: String,
@@ -503,7 +502,6 @@ fn collect_intact_sibling_candidates(
         }
     };
 
-    let seg_summaries = store.get_job_file_segment_summaries(nzo_id)?;
     for other in job_files {
         if other.deleted || other.is_par2 || other.is_par2_recovery {
             continue;
@@ -621,7 +619,7 @@ fn collect_intact_sibling_candidates(
         });
     }
 
-    Ok(map)
+    map
 }
 
 fn lookup_intact_siblings<'a>(
@@ -661,6 +659,7 @@ fn lookup_intact_siblings<'a>(
 pub(super) async fn run_completeness_gate(
     cfg: &Config,
     store: &Arc<StateStore>,
+    file_snapshot: &mut JobFileSnapshot<'_>,
     job: &JobRecord,
     unpack_staging: &Path,
     extracted_any: bool,
@@ -682,11 +681,11 @@ pub(super) async fn run_completeness_gate(
     stages: &mut Vec<StageLogEntry>,
 ) -> Result<Option<String>> {
     let allow_dup_cleanup = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
-    let job_files = store.get_job_files(&job.nzo_id)?;
-    let seg_summaries = store.get_job_file_segment_summaries(&job.nzo_id)?;
+    let job_files = file_snapshot.files()?;
+    let seg_summaries = file_snapshot.segment_summaries()?;
     let mut incomplete_candidates = Vec::new();
     let mut vanished_completed_candidates = Vec::new();
-    for f in &job_files {
+    for f in job_files.iter() {
         if f.deleted || f.is_par2 || f.is_par2_recovery {
             continue;
         }
@@ -715,13 +714,7 @@ pub(super) async fn run_completeness_gate(
     if !allow_dup_cleanup {
         // Step 1 (`pp_level >= Repair`) did not run, so detect obfuscated on-disk PAR2
         // files here using the same intact-prefix guard as Step 1 and download checkpointing.
-        let intact_prefix_paths = collect_intact_prefix_paths_for_files(
-            store,
-            &job.nzo_id,
-            &job.work_dir,
-            &job_files,
-            true,
-        );
+        let intact_prefix_paths = file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
         let work_dir_scan = job.work_dir.clone();
         let span = tracing::Span::current();
         let detected = tokio::task::spawn_blocking(move || {
@@ -832,17 +825,16 @@ pub(super) async fn run_completeness_gate(
             if allow_dup_cleanup {
                 if intact_siblings_by_base.is_none() {
                     intact_siblings_by_base = Some(collect_intact_sibling_candidates(
-                        store,
-                        &job.nzo_id,
                         &job.work_dir,
                         &job_files,
+                        &seg_summaries,
                         par2_covered_paths,
                         rar_repaired_paths,
                         broken_output_files,
                         par2_broken_covered_paths,
                         par2_detected_paths,
                         claimed_protected_paths,
-                    )?);
+                    ));
                 }
                 let siblings_map = intact_siblings_by_base
                     .as_ref()
@@ -944,17 +936,16 @@ pub(super) async fn run_completeness_gate(
             if let Some(sfv_sib_path) = sfv_verified_siblings.get(&f_leaf_lower) {
                 if intact_siblings_by_base.is_none() {
                     intact_siblings_by_base = Some(collect_intact_sibling_candidates(
-                        store,
-                        &job.nzo_id,
                         &job.work_dir,
                         &job_files,
+                        &seg_summaries,
                         par2_covered_paths,
                         rar_repaired_paths,
                         broken_output_files,
                         par2_broken_covered_paths,
                         par2_detected_paths,
                         claimed_protected_paths,
-                    )?);
+                    ));
                 }
                 let siblings_map = intact_siblings_by_base
                     .as_ref()
@@ -1003,17 +994,16 @@ pub(super) async fn run_completeness_gate(
                 if job.pp_level == PostProcessLevel::Unpack && f_stripped.is_none() {
                     if intact_siblings_by_base.is_none() {
                         intact_siblings_by_base = Some(collect_intact_sibling_candidates(
-                            store,
-                            &job.nzo_id,
                             &job.work_dir,
                             &job_files,
+                            &seg_summaries,
                             par2_covered_paths,
                             rar_repaired_paths,
                             broken_output_files,
                             par2_broken_covered_paths,
                             par2_detected_paths,
                             claimed_protected_paths,
-                        )?);
+                        ));
                     }
                     let siblings_map = intact_siblings_by_base
                         .as_ref()
@@ -1154,17 +1144,16 @@ pub(super) async fn run_completeness_gate(
             if allow_dup_cleanup {
                 if intact_siblings_by_base.is_none() {
                     intact_siblings_by_base = Some(collect_intact_sibling_candidates(
-                        store,
-                        &job.nzo_id,
                         &job.work_dir,
                         &job_files,
+                        &seg_summaries,
                         par2_covered_paths,
                         rar_repaired_paths,
                         broken_output_files,
                         par2_broken_covered_paths,
                         par2_detected_paths,
                         claimed_protected_paths,
-                    )?);
+                    ));
                 }
                 let siblings_map = intact_siblings_by_base
                     .as_ref()
@@ -1204,12 +1193,14 @@ pub(super) async fn run_completeness_gate(
         && (!verified_damaged_duplicates.is_empty() || !verified_primary_replacements.is_empty())
     {
         let mut gate_cleanup_actions: Vec<String> = Vec::new();
+        let mut mutated_store_or_disk = false;
         // Execute all Case A removals BEFORE Case B renames so any intact sibling scheduled
         // for primary replacement remains untouched on disk until all removals succeed.
         for dup in verified_damaged_duplicates {
             match std::fs::remove_file(&dup.dup_path) {
                 Ok(()) => {
                     let _ = store.mark_job_file_deleted(&job.nzo_id, dup.dup_file_index);
+                    mutated_store_or_disk = true;
                     tracing::info!(
                         component = "postproc",
                         nzo_id = %job.nzo_id,
@@ -1278,6 +1269,7 @@ pub(super) async fn run_completeness_gate(
                                 &rep.damaged_name,
                             );
                         }
+                        mutated_store_or_disk = true;
                         if ref_was_archive {
                             insert_normalized_path(archive_source_files, rep.damaged_path.clone());
                         }
@@ -1336,6 +1328,9 @@ pub(super) async fn run_completeness_gate(
                     }
                 }
             }
+        }
+        if mutated_store_or_disk {
+            file_snapshot.invalidate();
         }
         if !gate_cleanup_actions.is_empty() {
             append_repair_stage_actions(stages, gate_cleanup_actions);

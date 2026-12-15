@@ -13,6 +13,7 @@ pub(crate) use par2_scan::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
     is_primary_par2_file_path,
 };
+pub(super) use par2_scan::collect_intact_prefix_paths_with_summaries;
 #[allow(unused_imports)]
 pub(super) use par2_scan::{find_par2_files, find_par2_files_with_intact};
 #[allow(unused_imports)]
@@ -901,19 +902,53 @@ fn collect_allowed_target_dirs(cfg: &Config) -> Vec<PathBuf> {
     dirs
 }
 
+fn sweep_gc_trash_tombstones_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy();
+        if !super::async_gc::is_gc_trash_tombstone_name(&name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        if super::async_gc::is_live_async_gc_tombstone(&entry_path) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&entry_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && std::fs::remove_dir_all(&entry_path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Sweep orphaned `.nzbrush_unpack_<id>`, `.nzbrush_publish_<id>`, and `.nzbrush_trash_<id>.__*`
-/// staging directories left behind in configured target/category directories after a hard crash
+/// staging directories left behind in configured target/category directories (plus crash-leftover
+/// `.nzbrush_trash_gc_*` committed post-publish tombstones in `download_dir`) after a hard crash
 /// (`SIGKILL` / power loss).
 ///
 /// Safety guarantees:
-/// - **Instance ownership**: Only sweeps staging directories whose sanitized job ID exists in
-///   `known_job_ids` (`sanitized_nzo_id -> raw_nzo_id`) from this instance's `StateStore`.
-///   Directories belonging to another NZBrush instance sharing the same NAS/target mount are
-///   never touched.
+/// - **Instance ownership**: For target-FS staging directories, only sweeps directories whose
+///   sanitized job ID exists in `known_job_ids` (`sanitized_nzo_id -> raw_nzo_id`) from this
+///   instance's `StateStore`. Directories belonging to another NZBrush instance sharing the same
+///   NAS/target mount are never touched.
 /// - **Zero-TOCTOU**: For live `.nzbrush_unpack_*` / `.nzbrush_publish_*` directories, invokes
 ///   `claim_trash_if_not_busy(raw_nzo_id, src_path, trash_path)` which atomically re-checks
 ///   liveness under the engine's active-job locks and renames `src_path -> trash_path` before
-///   releasing the locks; recursive deletion runs strictly outside all locks.
+///   releasing the locks; recursive deletion runs strictly outside all locks. For committed
+///   `.nzbrush_trash_gc_*` tombstones in `download_dir`, skips any tombstone currently reserved,
+///   queued, or actively unlinking in this process's `nzbrush-async-gc` worker.
 /// - Never follows symlinks and never deletes regular files or paths outside `allowed_root_dirs`.
 pub(crate) fn sweep_orphaned_target_fs_staging_dirs<F>(
     cfg: &Config,
@@ -926,13 +961,15 @@ where
     use std::sync::atomic::AtomicU64;
     static SWEEP_NONCE: AtomicU64 = AtomicU64::new(1);
 
-    if known_job_ids.is_empty() {
-        return 0;
-    }
-
     let mut removed = 0usize;
-    for dir in collect_allowed_target_dirs(cfg) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    let target_dirs = if known_job_ids.is_empty() {
+        Vec::new()
+    } else {
+        collect_allowed_target_dirs(cfg)
+    };
+
+    for dir in &target_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -944,6 +981,17 @@ where
             }
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();
+            let entry_path = entry.path();
+            if super::async_gc::is_gc_trash_tombstone_name(&name) {
+                if !super::async_gc::is_live_async_gc_tombstone(&entry_path)
+                    && std::fs::symlink_metadata(&entry_path)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    && std::fs::remove_dir_all(&entry_path).is_ok()
+                {
+                    removed += 1;
+                }
+                continue;
+            }
             let (is_trash, suffix) = if let Some(s) = name
                 .strip_prefix(".nzbrush_unpack_")
                 .or_else(|| name.strip_prefix(".nzbrush_publish_"))
@@ -964,7 +1012,6 @@ where
                 // Unknown job ID (e.g. owned by another NZBrush instance sharing this mount).
                 continue;
             };
-            let entry_path = entry.path();
             if is_trash {
                 // Already isolated under a unique trash name; verify still a real dir and delete.
                 if std::fs::symlink_metadata(&entry_path)
@@ -987,6 +1034,16 @@ where
             }
         }
     }
+
+    if cfg.download_dir.is_dir()
+        && assert_within_allowed_roots(&cfg.download_dir, &cfg.effective_root_dirs()).is_ok()
+        && !target_dirs
+            .iter()
+            .any(|d| paths_refer_to_same_dir(d, &cfg.download_dir))
+    {
+        removed += sweep_gc_trash_tombstones_in_dir(&cfg.download_dir);
+    }
+
     removed
 }
 

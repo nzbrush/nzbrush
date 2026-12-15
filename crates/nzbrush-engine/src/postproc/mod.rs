@@ -1,13 +1,17 @@
 mod archive_ops;
+mod async_gc;
 mod completeness;
 mod du_reuse;
 mod fs_ops;
 mod par2_helpers;
 mod publish;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod unpack;
 
+#[allow(unused_imports)]
+pub(crate) use async_gc::{flush_async_gc, pending_async_gc_count};
 #[cfg(test)]
 pub(crate) use fs_ops::cleanup_target_fs_staging_dirs_for_job;
 pub(crate) use fs_ops::{
@@ -55,6 +59,7 @@ use par2_helpers::{
 #[cfg(test)]
 use publish::resolve_safe_publish_staging_dest;
 use publish::{fail_postproc_with_script, stage_and_publish_output};
+use snapshot::JobFileSnapshot;
 use unpack::{run_unpack_stage, UnpackStageOutcome, UnpackStageOutput};
 
 use crate::fault::FaultInjector;
@@ -92,8 +97,12 @@ pub struct PostProcPerfSnapshot {
     pub par2_verify_ms: u64,
     pub par2_reread_bytes: u64,
     pub par2_repair_ms: u64,
+    pub sfv_rar_verify_ms: u64,
+    pub completeness_ms: u64,
     pub unpack_ms: u64,
     pub publish_ms: u64,
+    pub publish_rename_ms: u64,
+    pub cleanup_ms: u64,
     pub script_ms: u64,
     pub publish_method: Option<String>,
     pub db_commit_us: u64,
@@ -345,7 +354,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     let mut any_par2_set_failed = false;
     let mut par2_verify_us: u64 = 0;
     let mut par2_repair_us: u64 = 0;
+    let mut sfv_rar_verify_us: u64 = 0;
+    let mut completeness_us: u64 = 0;
     let mut pp_db_commit_us: u64 = 0;
+    let mut file_snapshot = JobFileSnapshot::new(store, job.nzo_id.clone());
     let dur_us = |d: std::time::Duration| -> u64 {
         if d.is_zero() {
             0
@@ -363,8 +375,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     // Step 1: Verification & Repair (Level >= 1)
     if job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32() {
         let mut verify_actions = Vec::new();
+        let t_intact = Instant::now();
         let mut intact_downloaded_paths =
-            collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
+            file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
+        completeness_us = completeness_us.saturating_add(dur_us(t_intact.elapsed()));
         let mut par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
 
         let LoadedPar2Sets {
@@ -401,12 +415,17 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 .bytes_tried
                 .saturating_add(bootstrap_report.bytes_downloaded);
         }
+        if bootstrap_report.attempted_volumes() > 0 || bootstrap_report.has_disk_volumes() {
+            file_snapshot.invalidate();
+        }
         if bootstrap_report.attempted_volumes() > 0 {
             verify_actions.push(format_par2_bootstrap_action(&bootstrap_report));
         }
         if bootstrap_report.has_disk_volumes() {
+            let t_intact = Instant::now();
             intact_downloaded_paths =
-                collect_intact_prefix_paths(store, &job.nzo_id, &job.work_dir, true);
+                file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
+            completeness_us = completeness_us.saturating_add(dur_us(t_intact.elapsed()));
             par2_paths = find_par2_files_with_intact(&job.work_dir, &intact_downloaded_paths)?;
             if !par2_paths.is_empty() {
                 let reloaded = load_discovered_par2_sets(par2_paths.clone()).await?;
@@ -804,16 +823,21 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                             }
                             let after_disk_par2 = snapshot_work_dir_file_sizes(&job.work_dir);
                             let disk_par2_changed = after_disk_par2 != before_disk_par2;
+                            if fetch_report.attempted_volumes() > 0
+                                || fetch_report.has_disk_volumes()
+                                || disk_par2_changed
+                            {
+                                file_snapshot.invalidate();
+                            }
                             let mut added_recovery_blocks = 0usize;
                             let mut gained_ifsc = false;
                             if fetch_report.has_disk_volumes() || disk_par2_changed {
                                 any_recovery_fetched = true;
-                                let intact_dl = collect_intact_prefix_paths(
-                                    store,
-                                    &job.nzo_id,
-                                    &job.work_dir,
-                                    true,
-                                );
+                                let t_intact = Instant::now();
+                                let intact_dl =
+                                    file_snapshot.collect_intact_prefix_paths(&job.work_dir, true);
+                                completeness_us =
+                                    completeness_us.saturating_add(dur_us(t_intact.elapsed()));
                                 let disk_par2_paths =
                                     find_par2_files_with_intact(&job.work_dir, &intact_dl)?;
                                 for p in &disk_par2_paths {
@@ -984,8 +1008,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         .await?;
                         set = next_set;
                         if let Some(out) = rar_shortfall {
+                            file_snapshot.invalidate();
                             pp_db_commit_us = pp_db_commit_us.saturating_add(dur_us(out.db_elapsed));
-                            par2_repair_us = par2_repair_us.saturating_add(dur_us(out.rar_elapsed));
+                            let rar_us = dur_us(out.rar_elapsed);
+                            par2_repair_us = par2_repair_us.saturating_add(rar_us);
+                            sfv_rar_verify_us = sfv_rar_verify_us.saturating_add(rar_us);
                             if let Some(reverify_d) = out.reverify_elapsed {
                                 had_rar_repair = true;
                                 record_rar_repaired_paths(
@@ -1186,6 +1213,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     &mut par2_ignored_missing_specs,
                                 );
                             }
+                            file_snapshot.invalidate();
                             verify_actions.push(format_par2_repair_action(
                                 "Reconstructed/realigned",
                                 "Repaired",
@@ -1305,8 +1333,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         // Step 1b: Attempt RAR Recovery Record / `.rev` repair when incomplete non-PAR2 file(s)
         // remain uncovered after PAR2 (e.g. `pp=Repair` with RAR5 `-rr` / `.rev` and no PAR2),
         // before running the SFV fallback so repaired RAR volumes pass SFV verification.
+        let sfv_rar_stage_start = Instant::now();
         if !outer_rar_recovery_attempted {
-            let job_files_rr = store.get_job_files(&job.nzo_id)?;
+            let job_files_rr = file_snapshot.files()?;
             let non_par2_data_count_rr = job_files_rr
                 .iter()
                 .filter(|f| {
@@ -1317,9 +1346,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         && !is_quick_check_ignored_file(&f.filename, &cfg.quick_check_ext_ignore)
                 })
                 .count();
-            let seg_summaries_rr = store.get_job_file_segment_summaries(&job.nzo_id)?;
+            let seg_summaries_rr = file_snapshot.segment_summaries()?;
             let mut has_uncovered_incomplete = false;
-            for f in &job_files_rr {
+            for f in job_files_rr.iter() {
                 if f.deleted || f.is_par2 || f.is_par2_recovery {
                     continue;
                 }
@@ -1381,6 +1410,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     let rrep = run_rar_recovery_in_dir(&job.work_dir, rar_cands, &cancel).await?;
                     par2_repair_us = par2_repair_us.saturating_add(dur_us(rar_rec_start.elapsed()));
                     if rrep.did_repair() {
+                        file_snapshot.invalidate();
                         had_rar_repair = true;
                         if !any_par2_set_failed {
                             verified_ok = true;
@@ -1402,10 +1432,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         if par2_paths.is_empty() && cfg.sfv_check {
             let sfv_files = find_sfv_files(&job.work_dir)?;
             if !sfv_files.is_empty() {
-                let sfv_job_files = store.get_job_files(&job.nzo_id)?;
-                let sfv_seg_summaries = store.get_job_file_segment_summaries(&job.nzo_id)?;
+                let sfv_job_files = file_snapshot.files()?;
+                let sfv_seg_summaries = file_snapshot.segment_summaries()?;
                 let mut incomplete_job_paths: HashSet<PathBuf> = HashSet::new();
-                for f in &sfv_job_files {
+                for f in sfv_job_files.iter() {
                     if f.deleted {
                         continue;
                     }
@@ -1556,9 +1586,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 }
             }
         }
+        sfv_rar_verify_us = sfv_rar_verify_us.saturating_add(dur_us(sfv_rar_stage_start.elapsed()));
     }
 
     // Step 2: Unpack (Level >= 2)
+    let rar_repaired_before_unpack = rar_repaired_paths.len();
+    let par2_repairs_before_unpack = par2_repair_reports.len();
     let unpack_stage_start = Instant::now();
     let UnpackStageOutput {
         unpack_staging,
@@ -1595,6 +1628,11 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         UnpackStageOutcome::Continue(output) => output,
         UnpackStageOutcome::Finish(result) => return Ok(result),
     };
+    if rar_repaired_paths.len() != rar_repaired_before_unpack
+        || par2_repair_reports.len() != par2_repairs_before_unpack
+    {
+        file_snapshot.invalidate();
+    }
     let unpack_stage_d = unpack_stage_start.elapsed();
     let unpack_ms = if job.pp_level.as_i32() < PostProcessLevel::Unpack.as_i32() {
         0
@@ -1605,10 +1643,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     };
 
     // Completeness Gate (runs at ALL `pp_level`s, including `PostProcessLevel::Download`)
+    let completeness_gate_start = Instant::now();
     sync_live_user_edits_with_baseline(store, job, verifying_baseline.as_ref());
-    if let Some(reason) = run_completeness_gate(
+    let gate_failure = run_completeness_gate(
         cfg,
         store,
+        &mut file_snapshot,
         job,
         &unpack_staging,
         extracted_any,
@@ -1629,8 +1669,9 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         &mut par2_detected_paths,
         &mut stages,
     )
-    .await?
-    {
+    .await?;
+    completeness_us = completeness_us.saturating_add(dur_us(completeness_gate_start.elapsed()));
+    if let Some(reason) = gate_failure {
         return Ok(fail_postproc_with_script(
             cfg,
             job,
@@ -1660,8 +1701,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         } else {
             (par2_repair_us / 1000).max(1)
         },
+        sfv_rar_verify_ms: sfv_rar_verify_us / 1000,
+        completeness_ms: completeness_us / 1000,
         unpack_ms,
         publish_ms: 0,
+        publish_rename_ms: 0,
+        cleanup_ms: 0,
         script_ms: 0,
         publish_method: None,
         db_commit_us: pp_db_commit_us,
@@ -1671,6 +1716,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     stage_and_publish_output(
         cfg,
         store,
+        &mut file_snapshot,
         job,
         verifying_baseline.as_ref(),
         primary_group,

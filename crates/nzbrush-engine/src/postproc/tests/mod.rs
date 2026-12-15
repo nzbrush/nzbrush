@@ -21,6 +21,7 @@ mod par2_detection;
 mod par2_verify_and_unpack;
 mod sfv_advanced;
 mod sfv_fallback;
+mod snapshot_and_async_gc;
 
 pub(super) fn build_test_tar_archive(entries: &[(&str, &[u8])], ustar: bool) -> Vec<u8> {
     let mut out = Vec::new();
