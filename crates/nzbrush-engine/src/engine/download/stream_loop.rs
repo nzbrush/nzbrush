@@ -345,12 +345,14 @@ impl NzbEngine {
             .clamp(2, 8)
             .min(max_inflight)
             .max(1);
+        let decode_budget = AsyncDecodeBudget::new(pipeline_limits.inflight_byte_budget);
         let mut disk_coord = DiskWriteCoordinator::spawn(
             &job.nzo_id,
             &job.work_dir,
             &cfg,
             pipeline_limits,
             self.pool.clone(),
+            Arc::clone(decode_budget.budget()),
             self.limiter.metrics.clone(),
             self.faults.storage_fault_probe(),
         )?;
@@ -371,6 +373,7 @@ impl NzbEngine {
             max_connections: effective_max_conns,
             decode_yenc: effective_depth >= 2,
             high_priority: false,
+            decode_budget: Some(decode_budget.clone()),
         };
         let pool_clone = self.pool.clone();
         let control_for_stream = control.clone();
@@ -387,16 +390,15 @@ impl NzbEngine {
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
-        let mut in_flight_decode_bytes: usize = 0;
         let mut budget_blocked_since: Option<Instant> = None;
 
         type DecodeTaskOutput = (
             usize,
             String,
             Instant,
-            usize,
             Result<YencFrame>,
             StreamingPar2Work,
+            Option<DecodeMemoryPermit>,
         );
         let mut decode_tasks: FuturesUnordered<tokio::task::JoinHandle<DecodeTaskOutput>> =
             FuturesUnordered::new();
@@ -663,18 +665,11 @@ impl NzbEngine {
                 let disk_budget_ok = disk_coord
                     .queue_budget(awaiting_fail_fast_finalize)
                     .can_dispatch_work;
-                let total_assembler_cached_bytes: usize = active_files
-                    .values()
-                    .map(|af| af.assembler.cached_bytes())
-                    .sum();
-                let resident_payload_bytes = disk_coord
-                    .queued_bytes()
-                    .saturating_add(total_assembler_cached_bytes)
-                    .saturating_add(in_flight_decode_bytes);
                 if let Some(ref tx) = work_tx {
                     let mut dispatched_this_step = 0usize;
                     let mut stopped_on_budget = false;
                     while let Some(&(_, next_budget)) = ready_to_send.front() {
+                        let resident_payload_bytes = decode_budget.used_bytes();
                         let within_budget = disk_budget_ok
                             && (in_flight_segments == 0
                                 || (resident_payload_bytes < pipeline_limits.inflight_byte_budget
@@ -736,6 +731,13 @@ impl NzbEngine {
                 }
             }
 
+            if !control.is_abort_reads() {
+                disk_coord.spill_assemblers_under_memory_pressure(
+                    &mut active_files,
+                    pipeline_limits.inflight_byte_budget,
+                )?;
+            }
+
             if disk_coord.has_queued_completions() {
                 continue;
             }
@@ -749,7 +751,6 @@ impl NzbEngine {
                         .any(|af| af.awaiting_finalize_op.is_some()));
             let DiskQueueBudget {
                 has_pending_work: has_disk_work,
-                can_accept_decode,
                 can_dispatch_work: disk_ok_for_wait,
             } = disk_coord.queue_budget(awaiting_fail_fast_for_wait);
             if rx_closed
@@ -768,26 +769,23 @@ impl NzbEngine {
                 Tick,
             }
 
-            let can_recv = !rx_closed && decode_tasks.len() < decode_limit && can_accept_decode;
+            let can_recv = !rx_closed && decode_tasks.len() < decode_limit;
             let has_decodes = !decode_tasks.is_empty();
-            let resident_for_wait = disk_coord
-                .queued_bytes()
-                .saturating_add(
-                    active_files
-                        .values()
-                        .map(|af| af.assembler.cached_bytes())
-                        .sum::<usize>(),
-                )
-                .saturating_add(in_flight_decode_bytes);
-            let can_feed_wait = !control.is_stop_sending()
+            let resident_for_wait = decode_budget.used_bytes();
+            let can_feed_wire = !control.is_stop_sending()
                 && work_tx.is_some()
                 && disk_ok_for_wait
                 && ready_to_send.front().is_some_and(|&(_, b)| {
                     in_flight_segments == 0
-                        || (resident_for_wait < pipeline_limits.inflight_byte_budget
-                            && in_flight_budget_bytes.saturating_add(b) <= wire_byte_ceiling
+                        || (in_flight_budget_bytes.saturating_add(b) <= wire_byte_ceiling
                             && in_flight_segments < wire_max_inflight)
                 });
+            let can_feed_wait = can_feed_wire
+                && (in_flight_segments == 0
+                    || resident_for_wait < pipeline_limits.inflight_byte_budget);
+            let wait_decode_budget = can_feed_wire
+                && in_flight_segments > 0
+                && resident_for_wait >= pipeline_limits.inflight_byte_budget;
 
             let select_started = Instant::now();
             let event = tokio::select! {
@@ -814,6 +812,9 @@ impl NzbEngine {
                     if !res {
                         work_tx.take();
                     }
+                    StepEvent::CanFeed
+                }
+                _ = decode_budget.wait_below(pipeline_limits.inflight_byte_budget), if wait_decode_budget => {
                     StepEvent::CanFeed
                 }
                 _ = self.shutdown_notify.notified(), if !control.is_stop_sending() || pause_drain_started_at.is_some() => {
@@ -999,6 +1000,7 @@ impl NzbEngine {
                     } else {
                         work_res.provider_id.clone()
                     };
+                    let mut memory_permit = work_res.memory_permit;
                     match work_res.outcome {
                         Ok(raw_body) => {
                             {
@@ -1022,31 +1024,48 @@ impl NzbEngine {
                             let full_md5 = cfg.par2_full_md5_verify;
                             if pre_decoded.is_none() || (par2_spec.is_some() && full_md5) {
                                 telemetry.record(TelemetryEvent::DecodedBlocking);
-                                let task_bytes = raw_body.capacity().max(
-                                    pre_decoded
-                                        .as_ref()
-                                        .and_then(|r| r.as_ref().ok())
-                                        .map_or(0, |f| f.data.len()),
-                                );
-                                in_flight_decode_bytes =
-                                    in_flight_decode_bytes.saturating_add(task_bytes);
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
                                     let decoded = match pre_decoded {
-                                        Some(d) => d,
+                                        Some(d) => {
+                                            if !raw_body.is_empty() {
+                                                nzbrush_core::storage::release_article_buf(
+                                                    raw_body,
+                                                );
+                                            }
+                                            d
+                                        }
                                         None => {
                                             let d = decode_yenc(&raw_body);
                                             nzbrush_core::storage::release_article_buf(raw_body);
                                             d
                                         }
                                     };
+                                    if let Some(ref mut p) = memory_permit {
+                                        let len = decoded.as_ref().ok().map_or(0, |f| f.data.len());
+                                        p.adjust_to(len);
+                                    }
                                     let par2_work = NzbEngine::compute_streaming_par2_work(
                                         &decoded,
                                         par2_spec.as_deref(),
                                         full_md5,
                                     );
-                                    (id, provider_id, received_at, task_bytes, decoded, par2_work)
+                                    (
+                                        id,
+                                        provider_id,
+                                        received_at,
+                                        decoded,
+                                        par2_work,
+                                        memory_permit,
+                                    )
                                 }));
                             } else if let Some(decoded) = pre_decoded {
+                                if !raw_body.is_empty() {
+                                    nzbrush_core::storage::release_article_buf(raw_body);
+                                }
+                                if let Some(ref mut p) = memory_permit {
+                                    let len = decoded.as_ref().ok().map_or(0, |f| f.data.len());
+                                    p.adjust_to(len);
+                                }
                                 telemetry.record(TelemetryEvent::DecodedInline);
                                 // Fast CRC32-first streaming verification reuses yEnc's already-verified
                                 // segment CRC32 for segments inside a slice and combines partial runs
@@ -1056,11 +1075,18 @@ impl NzbEngine {
                                     par2_spec.as_deref(),
                                     false,
                                 );
-                                ready_decoded =
-                                    Some((id, provider_id, received_at, decoded, par2_work));
+                                ready_decoded = Some((
+                                    id,
+                                    provider_id,
+                                    received_at,
+                                    decoded,
+                                    par2_work,
+                                    memory_permit,
+                                ));
                             }
                         }
                         Err(err) => {
+                            drop(memory_permit);
                             let mut meta = dispatch_meta.remove(work_res.id);
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
@@ -1308,19 +1334,31 @@ impl NzbEngine {
                     id,
                     provider_id,
                     received_at,
-                    task_bytes,
                     decoded,
                     par2_work,
+                    memory_permit,
                 ))) => {
-                    in_flight_decode_bytes = in_flight_decode_bytes.saturating_sub(task_bytes);
                     last_progress_at = Instant::now();
                     last_stall_warn_at = None;
-                    ready_decoded = Some((id, provider_id, received_at, decoded, par2_work));
+                    ready_decoded = Some((
+                        id,
+                        provider_id,
+                        received_at,
+                        decoded,
+                        par2_work,
+                        memory_permit,
+                    ));
                 }
             }
 
-            if let Some((work_id, first_srv, received_at, decoded_res, mut par2_work)) =
-                ready_decoded
+            if let Some((
+                work_id,
+                first_srv,
+                received_at,
+                decoded_res,
+                mut par2_work,
+                mut memory_permit,
+            )) = ready_decoded
             {
                 let (budget_bytes, file_index, post_date, seg_number) = {
                     let meta_ref = dispatch_meta.get(work_id);
@@ -1347,6 +1385,7 @@ impl NzbEngine {
                 let (final_decoded, meta) = match checked_decoded {
                     Ok(frame) => (Ok(frame), dispatch_meta.remove(work_id)),
                     Err(first_err) => {
+                        drop(memory_permit.take());
                         let failover_fname = active_files
                             .get(&file_index)
                             .map(|af| sanitize_log_filename(&af.file.filename))
@@ -1473,13 +1512,14 @@ impl NzbEngine {
                             }
 
                             let missing_part_crc = frame.declared_part_crc32.is_none();
-                            let write_seg_res = af.assembler.accept_segment_staged(
+                            let write_seg_res = af.assembler.accept_segment_staged_with_permit(
                                 meta.seg_number,
                                 frame_offset,
                                 frame.data,
                                 frame_crc32,
                                 frame.total_size,
                                 frame.declared_file_crc32,
+                                memory_permit.take(),
                             );
                             match write_seg_res {
                                 Ok(accepted_new) => {
@@ -1719,6 +1759,11 @@ impl NzbEngine {
                     if !stop_for_quota {
                         af.remaining_segments = af.remaining_segments.saturating_sub(1);
                     }
+                } else {
+                    if let Ok(frame) = final_decoded {
+                        nzbrush_core::storage::release_article_buf(frame.data);
+                    }
+                    drop(memory_permit);
                 }
 
                 if active_file_present {
@@ -1729,6 +1774,10 @@ impl NzbEngine {
                         accepted_caching_now,
                         pipeline_limits.inflight_byte_budget,
                         !stop_for_quota,
+                    )?;
+                    disk_coord.spill_assemblers_under_memory_pressure(
+                        &mut active_files,
+                        pipeline_limits.inflight_byte_budget,
                     )?;
                 }
                 if stop_for_quota {

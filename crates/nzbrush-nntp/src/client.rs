@@ -403,6 +403,46 @@ impl NntpConnection {
         }
     }
 
+    pub(crate) async fn begin_body_response(&mut self) -> (u64, Result<(), (NntpError, bool)>) {
+        let start_wire = self.reader.bytes_consumed();
+        let status = self.read_body_status().await;
+        (start_wire, status)
+    }
+
+    pub(crate) fn finish_body_status_error<T>(
+        &self,
+        start_wire: u64,
+        err_pair: (NntpError, bool),
+    ) -> (NntpResult<T>, u64, bool) {
+        self.finish_body_read(start_wire, Err(err_pair))
+    }
+
+    pub(crate) async fn finish_raw_body_payload(
+        &mut self,
+        start_wire: u64,
+        expected_bytes: usize,
+    ) -> (NntpResult<Vec<u8>>, u64, bool) {
+        let res = self.read_body_timeout_with_hint(expected_bytes).await;
+        self.finish_body_read(start_wire, Ok(res))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn finish_yenc_body_payload(
+        &mut self,
+        start_wire: u64,
+        expected_bytes: usize,
+    ) -> (
+        NntpResult<(
+            usize,
+            nzbrush_core::error::Result<nzbrush_core::yenc::YencFrame>,
+        )>,
+        u64,
+        bool,
+    ) {
+        let res = self.read_yenc_body_timeout_with_hint(expected_bytes).await;
+        self.finish_body_read(start_wire, Ok(res))
+    }
+
     /// Read a single in-flight `BODY` response from the connection.
     ///
     /// Returns `(outcome, wire_bytes, healthy)`:
@@ -415,12 +455,14 @@ impl NntpConnection {
         &mut self,
         expected_bytes: usize,
     ) -> (NntpResult<Vec<u8>>, u64, bool) {
-        let start_wire = self.reader.bytes_consumed();
-        let outcome = match self.read_body_status().await {
-            Ok(()) => Ok(self.read_body_timeout_with_hint(expected_bytes).await),
-            Err(e) => Err(e),
-        };
-        self.finish_body_read(start_wire, outcome)
+        let (start_wire, status) = self.begin_body_response().await;
+        match status {
+            Ok(()) => {
+                self.finish_raw_body_payload(start_wire, expected_bytes)
+                    .await
+            }
+            Err(err_pair) => self.finish_body_status_error(start_wire, err_pair),
+        }
     }
 
     /// Read a single in-flight `BODY` response and incrementally yEnc-decode directly from the
@@ -437,12 +479,14 @@ impl NntpConnection {
         u64,
         bool,
     ) {
-        let start_wire = self.reader.bytes_consumed();
-        let outcome = match self.read_body_status().await {
-            Ok(()) => Ok(self.read_yenc_body_timeout_with_hint(expected_bytes).await),
-            Err(e) => Err(e),
-        };
-        self.finish_body_read(start_wire, outcome)
+        let (start_wire, status) = self.begin_body_response().await;
+        match status {
+            Ok(()) => {
+                self.finish_yenc_body_payload(start_wire, expected_bytes)
+                    .await
+            }
+            Err(err_pair) => self.finish_body_status_error(start_wire, err_pair),
+        }
     }
 
     pub async fn quit(mut self) {

@@ -1055,3 +1055,385 @@ async fn configured_max_inflight_articles_strictly_caps_concurrent_nntp_requests
     // 32 segments -> strictly `<= 6` concurrent BODY requests!
     run_capped_case("cap6_adapt8", 6, 8, 4, true, 32).await;
 }
+
+#[tokio::test]
+async fn slow_disk_high_concurrency_bounds_total_resident_decoded_payload_including_rx() {
+    // Exact review probe: 100 MiB = 4 files x 25 x 1 MiB segments, adaptive pipeline,
+    // `max_inflight_articles = 256`, `article_cache_limit_bytes = 4 MiB` (`inflight_byte_budget = 32 MiB`),
+    // `220 ms` per-batch disk write delay, tested at both 16 connections and 54 connections.
+    let files_data: Vec<(String, Vec<u8>, String)> = (0..4)
+        .map(|i| {
+            let fname = format!("probe_rx_{i:02}.bin");
+            let payload = deterministic_payload((4100 + i) as u64, 25 * 1024 * 1024);
+            let sha = sha256_hex(&payload);
+            (fname, payload, sha)
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = files_data
+        .iter()
+        .map(|(n, d, _)| (n.as_str(), d.as_slice(), 1024 * 1024))
+        .collect();
+    let (xml, bodies, _) = build_yenc_nzb("probe_rx_budget", &refs);
+
+    for connections in [16usize, 54usize] {
+        let srv = MockNntpTestServer::spawn(bodies.clone()).await;
+        let builder = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, connections)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+                cfg.articles_per_request = 6;
+                cfg.max_inflight_articles = 256;
+                cfg.article_cache_limit_bytes = 4 * 1024 * 1024; // 32 MiB inflight_byte_budget
+                cfg.servers[0].articles_per_request = Some(6);
+                cfg.servers[0].adaptive_pipeline = true;
+                cfg.servers[0].max_pipeline_depth = 0;
+            });
+        let _delay_guard = register_path_write_delay(
+            builder.config_ref().download_dir.clone(),
+            Duration::from_millis(220),
+        );
+        let engine = builder.build();
+        let nzo_id = engine
+            .add_and_run_idle(
+                &format!("probe_rx_{connections}.nzb"),
+                &xml,
+                AddJobOptions::default(),
+            )
+            .await;
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, _, expected_sha) in &files_data {
+            let disk_bytes = std::fs::read(out_dir.join(fname)).unwrap();
+            assert_eq!(&sha256_hex(&disk_bytes), expected_sha);
+        }
+
+        let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+        assert!(
+            snap.peak_decode_budget_bytes >= 24 * 1024 * 1024,
+            "connections={connections}: expected slow disk probe to saturate budget (>= 24 MiB), got {}",
+            snap.peak_decode_budget_bytes
+        );
+        assert!(
+            snap.peak_decode_budget_bytes <= 33 * 1024 * 1024,
+            "connections={connections}: total resident decoded payload across workers + rx + assemblers + DiskWriter must stay bounded by 32 MiB budget (<= 33 MiB), got {}",
+            snap.peak_decode_budget_bytes
+        );
+        assert_eq!(
+            snap.decode_budget.used_bytes(),
+            0,
+            "connections={connections}: DecodeMemoryBudget must return to 0 used bytes at completion"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_inline_decode_mixed_segments_and_indirect_out_of_order_spill_without_deadlock() {
+    // 48 MiB single file split into 48 mixed-size segments cycling [512 KiB, 1024 KiB, 1536 KiB],
+    // with `articles_per_request = 1` (`decode_yenc = false`, exercising `spawn_blocking` permit
+    // adjustment), intentionally under-declared and over-declared NZB `<segment bytes="...">` hints,
+    // `direct_write = false`, and `32 MiB` budget (`article_cache_limit_bytes = 32 MiB`).
+    // Gating segment #1 (offset 0) forces segments 2..=48 (47.5 MiB) to arrive out-of-order past
+    // the leading gap, requiring `spill_assemblers_under_memory_pressure` to spill `FileAssembler`
+    // into `DiskWriter` so segment #48 can be served without deadlocking on `DecodeMemoryBudget`.
+    let fname = "indirect_ooo_48m.bin";
+    let payload = deterministic_payload(4201, 48 * 1024 * 1024);
+    let expected_sha = sha256_hex(&payload);
+    let full_crc = crc32fast::hash(&payload);
+    let chunk_cycle = [512 * 1024usize, 1024 * 1024, 1536 * 1024];
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut mids: Vec<String> = Vec::new();
+    let mut segs_xml = String::new();
+    let mut cursor = 0usize;
+    let total_segs = 48usize;
+    for sidx in 0..total_segs {
+        let seg_len = chunk_cycle[sidx % chunk_cycle.len()];
+        let seg_num = (sidx + 1) as u32;
+        let begin = (cursor + 1) as u64;
+        let end = (cursor + seg_len) as u64;
+        let chunk = &payload[cursor..cursor + seg_len];
+        cursor += seg_len;
+        let last_crc = (sidx + 1 == total_segs).then_some(full_crc);
+        let mid = format!("ooo_mix_s{seg_num}@engine.test");
+        let bracketed = format!("<{mid}>");
+        let yenc = encode_yenc(
+            chunk,
+            fname,
+            128,
+            Some((
+                seg_num,
+                total_segs as u32,
+                begin,
+                end,
+                payload.len() as u64,
+                last_crc,
+            )),
+        );
+        // Alternate underestimated (-25%) and overestimated (+20%) NZB byte hints to exercise both
+        // grow and shrink branches of `DecodeMemoryPermit::adjust_to`.
+        let declared_hint = if sidx % 2 == 0 {
+            (yenc.len() * 3) / 4
+        } else {
+            (yenc.len() * 6) / 5
+        };
+        bodies.insert(bracketed.clone(), yenc);
+        mids.push(bracketed);
+        segs_xml.push_str(&format!(
+            "      <segment bytes=\"{declared_hint}\" number=\"{seg_num}\">{mid}</segment>\n"
+        ));
+    }
+    assert_eq!(cursor, payload.len());
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+           <file poster=\"t@test\" date=\"1700000000\" subject=\"&quot;{fname}&quot; yEnc (1/{total_segs})\">\n\
+             <groups><group>alt.binaries.test</group></groups>\n\
+             <segments>\n{segs_xml}    </segments>\n\
+           </file>\n\
+         </nzb>"
+    );
+
+    // Gate `seg_1` at offset 0 so all 47.5 MiB of `seg_2..=seg_48` arrive out-of-order first!
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids([mids[0].clone()])
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(false)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 8)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.articles_per_request = 1; // `effective_depth == 1` -> `decode_yenc = false`
+            cfg.max_inflight_articles = 64;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024; // 32 MiB budget & cache limit
+            cfg.servers[0].articles_per_request = Some(1);
+            cfg.servers[0].adaptive_pipeline = false;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("indirect_ooo_48m.nzb", &nzb_xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let run_task = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+    // Segment #48 (at the end of the 48 MiB file) can ONLY be served under a 32 MiB budget while
+    // segment #1 is still gated if `spill_assemblers_under_memory_pressure` spilled `FileAssembler`!
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        srv.wait_until_served(&mids[total_segs - 1], 1),
+    )
+    .await
+    .expect(
+        "out-of-order indirect download deadlocked before serving segment #48 under 32 MiB budget",
+    );
+
+    srv.release_all();
+    tokio::time::timeout(Duration::from_secs(10), run_task)
+        .await
+        .expect("completion timed out after releasing segment #1")
+        .unwrap()
+        .unwrap();
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let storage_path = Path::new(&hist.storage);
+    let file_path = if storage_path.is_file() {
+        storage_path.to_path_buf()
+    } else {
+        storage_path.join(fname)
+    };
+    let out_bytes = std::fs::read(&file_path).unwrap();
+    assert_eq!(sha256_hex(&out_bytes), expected_sha);
+
+    let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+    assert!(
+        snap.peak_decode_budget_bytes <= 34 * 1024 * 1024,
+        "mixed-segment non-inline decode with pressure spill must keep peak_decode_budget_bytes <= 34 MiB, got {}",
+        snap.peak_decode_budget_bytes
+    );
+    assert_eq!(snap.decode_budget.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn decode_budget_returns_all_permits_on_pause_cancel_and_disk_full_while_throttled() {
+    let files_data: Vec<(String, Vec<u8>, String)> = (0..4)
+        .map(|i| {
+            let fname = format!("abort_budget_{i:02}.bin");
+            let payload = deterministic_payload((4300 + i) as u64, 16 * 1024 * 1024);
+            let sha = sha256_hex(&payload);
+            (fname, payload, sha)
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = files_data
+        .iter()
+        .map(|(n, d, _)| (n.as_str(), d.as_slice(), 1024 * 1024))
+        .collect();
+    let (xml, bodies, _) = build_yenc_nzb("abort_budget", &refs);
+
+    let build_throttled_engine = |srv: &MockNntpTestServer| {
+        TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(srv, 16)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+                cfg.articles_per_request = 6;
+                cfg.max_inflight_articles = 256;
+                cfg.article_cache_limit_bytes = 4 * 1024 * 1024; // 32 MiB budget
+                cfg.servers[0].articles_per_request = Some(6);
+                cfg.servers[0].adaptive_pipeline = true;
+            })
+            .build()
+    };
+
+    // 1. Pause while NNTP workers are actively throttled on `DecodeMemoryBudget` under 250ms disk delay.
+    {
+        let srv = MockNntpTestServer::spawn(bodies.clone()).await;
+        let engine = build_throttled_engine(&srv);
+        engine.set_pause_drain_grace(Some(Duration::from_millis(120)));
+        let nzo_id = engine
+            .add_nzb("pause_throttled.nzb", &xml, AddJobOptions::default())
+            .await;
+        let delay_guard =
+            register_path_write_delay(engine.job(&nzo_id).work_dir, Duration::from_millis(250));
+
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
+            .await
+            .expect("expected >= 48 BODY requests before pause");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(engine.pause_job(&nzo_id).unwrap());
+        tokio::time::timeout(Duration::from_secs(6), dl_task)
+            .await
+            .expect("pause hung while NNTP workers were throttled on DecodeMemoryBudget")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(engine.job(&nzo_id).status, JobStatus::Paused);
+        let pause_snap = take_job_disk_io_test_snapshot(&nzo_id).expect("pause disk I/O snapshot");
+        assert!(pause_snap.peak_decode_budget_bytes <= 33 * 1024 * 1024);
+        assert_eq!(
+            pause_snap.decode_budget.used_bytes(),
+            0,
+            "pause must leave 0 leaked bytes in DecodeMemoryBudget"
+        );
+
+        drop(delay_guard);
+        engine.set_pause_drain_grace(None);
+        engine.resume_job_async(&nzo_id).await.unwrap();
+        engine.run_until_idle().await.unwrap();
+        let hist = engine.assert_history_completed(&nzo_id);
+        let out_dir = Path::new(&hist.storage);
+        for (fname, _, expected_sha) in &files_data {
+            assert_eq!(
+                &sha256_hex(&std::fs::read(out_dir.join(fname)).unwrap()),
+                expected_sha
+            );
+        }
+        let resume_snap =
+            take_job_disk_io_test_snapshot(&nzo_id).expect("resume disk I/O snapshot");
+        assert_eq!(resume_snap.decode_budget.used_bytes(), 0);
+    }
+
+    // 2. Cancel while NNTP workers are actively throttled on `DecodeMemoryBudget` under 250ms disk delay.
+    {
+        let srv = MockNntpTestServer::spawn(bodies.clone()).await;
+        let engine = build_throttled_engine(&srv);
+        let nzo_id = engine
+            .add_nzb("cancel_throttled.nzb", &xml, AddJobOptions::default())
+            .await;
+        let _delay_guard =
+            register_path_write_delay(engine.job(&nzo_id).work_dir, Duration::from_millis(250));
+
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
+            .await
+            .expect("expected >= 48 BODY requests before cancel");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(engine.delete_job(&nzo_id, true).unwrap());
+        tokio::time::timeout(Duration::from_secs(4), dl_task)
+            .await
+            .expect("cancel hung while NNTP workers were throttled on DecodeMemoryBudget")
+            .unwrap()
+            .unwrap();
+
+        let cancel_snap =
+            take_job_disk_io_test_snapshot(&nzo_id).expect("cancel disk I/O snapshot");
+        assert!(cancel_snap.peak_decode_budget_bytes <= 33 * 1024 * 1024);
+        assert_eq!(
+            cancel_snap.decode_budget.used_bytes(),
+            0,
+            "cancel must leave 0 leaked bytes in DecodeMemoryBudget"
+        );
+        assert_eq!(
+            engine
+                .limiter
+                .metrics
+                .current_cache_bytes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    // 3. `StorageFault::DiskFullTemp` while NNTP workers are throttled on `DecodeMemoryBudget` under 250ms disk delay.
+    {
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = build_throttled_engine(&srv);
+        let nzo_id = engine
+            .add_nzb("diskfull_throttled.nzb", &xml, AddJobOptions::default())
+            .await;
+        let _delay_guard =
+            register_path_write_delay(engine.job(&nzo_id).work_dir, Duration::from_millis(250));
+
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_body_calls_at_least(48))
+            .await
+            .expect("expected >= 48 BODY requests before disk full");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        engine.faults.disk_full_temp.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(4), dl_task)
+            .await
+            .expect("DiskFullTemp hung while NNTP workers were throttled on DecodeMemoryBudget")
+            .unwrap()
+            .unwrap();
+
+        let paused_job = engine.job(&nzo_id);
+        assert_eq!(paused_job.status, JobStatus::Paused);
+        assert!(paused_job
+            .fail_message
+            .to_ascii_lowercase()
+            .contains("disk full"));
+        let df_snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk-full disk I/O snapshot");
+        assert!(df_snap.peak_decode_budget_bytes <= 33 * 1024 * 1024);
+        assert_eq!(
+            df_snap.decode_budget.used_bytes(),
+            0,
+            "DiskFullTemp abort must leave 0 leaked bytes in DecodeMemoryBudget"
+        );
+        assert_eq!(
+            engine
+                .limiter
+                .metrics
+                .current_cache_bytes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+}

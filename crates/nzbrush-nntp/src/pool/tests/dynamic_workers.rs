@@ -340,6 +340,7 @@ async fn test_dynamic_and_static_worker_notify_on_in_flight_zero_with_nonempty_q
         decoded: None,
         wire_bytes: 0,
         tried_providers: Vec::new(),
+        memory_permit: None,
     };
 
     // ── Part A: dynamic_worker.rs (`run_dynamic_stream_worker`) ───────────────

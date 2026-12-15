@@ -125,6 +125,118 @@ impl StreamControl {
     }
 }
 
+struct TokioNotifyPermitWaker {
+    notify: Arc<Notify>,
+}
+
+impl nzbrush_core::storage::DecodePermitWaker for TokioNotifyPermitWaker {
+    fn wake_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+}
+
+/// Async wrapper pairing [`nzbrush_core::storage::DecodeMemoryBudget`] with a [`tokio::sync::Notify`]
+/// so NNTP workers wait race-free when decoded payload RAM reaches the resident byte budget.
+#[derive(Debug, Clone)]
+pub struct AsyncDecodeBudget {
+    budget: Arc<nzbrush_core::storage::DecodeMemoryBudget>,
+    notify: Arc<Notify>,
+}
+
+impl AsyncDecodeBudget {
+    pub fn new(capacity_bytes: usize) -> Self {
+        let notify = Arc::new(Notify::new());
+        let waker = Arc::new(TokioNotifyPermitWaker {
+            notify: Arc::clone(&notify),
+        });
+        let budget = nzbrush_core::storage::DecodeMemoryBudget::new(capacity_bytes, waker);
+        Self { budget, notify }
+    }
+
+    #[inline]
+    pub fn budget(&self) -> &Arc<nzbrush_core::storage::DecodeMemoryBudget> {
+        &self.budget
+    }
+
+    #[inline]
+    pub fn notify(&self) -> &Arc<Notify> {
+        &self.notify
+    }
+
+    #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.budget.capacity_bytes()
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.budget.used_bytes()
+    }
+
+    #[inline]
+    pub fn peak_used_bytes(&self) -> usize {
+        self.budget.peak_used_bytes()
+    }
+
+    #[inline]
+    pub fn available_bytes(&self) -> usize {
+        self.budget.available_bytes()
+    }
+
+    /// Wait race-free until [`Self::used_bytes`] drops strictly below `threshold_bytes`.
+    pub async fn wait_below(&self, threshold_bytes: usize) {
+        loop {
+            if self.budget.used_bytes() < threshold_bytes {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.budget.used_bytes() < threshold_bytes {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn acquire_for_article(
+        &self,
+        expected_bytes: usize,
+        control: &StreamControl,
+        internal_stop: &AtomicBool,
+    ) -> Option<nzbrush_core::storage::DecodeMemoryPermit> {
+        const DEFAULT_ARTICLE_CHARGE_BYTES: usize = 768 * 1024;
+        let req = if expected_bytes > 0 {
+            expected_bytes
+        } else {
+            DEFAULT_ARTICLE_CHARGE_BYTES
+        };
+        loop {
+            if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
+                return None;
+            }
+            if let Some(p) = self.budget.try_acquire(req) {
+                return Some(p);
+            }
+            // Register waiter BEFORE re-checking `try_acquire` so zero wakeups can ever be lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
+                return None;
+            }
+            if let Some(p) = self.budget.try_acquire(req) {
+                return Some(p);
+            }
+            tokio::select! {
+                biased;
+                _ = dynamic_stream::wait_dynamic_abort_reads(control, internal_stop) => return None,
+                _ = notified => {}
+            }
+        }
+    }
+}
+
 /// Outcome emitted for a single article from [`ProviderPool::fetch_stream`].
 #[derive(Debug)]
 pub struct FetchWorkResult {
@@ -137,6 +249,8 @@ pub struct FetchWorkResult {
     pub wire_bytes: u64,
     /// Provider names already attempted or excluded for this article before emission.
     pub tried_providers: Vec<String>,
+    /// Optional RAII decoded-payload memory permit tracking this result's resident bytes.
+    pub memory_permit: Option<nzbrush_core::storage::DecodeMemoryPermit>,
 }
 
 /// Options controlling a [`ProviderPool::fetch_stream`] execution.
@@ -163,6 +277,9 @@ pub struct FetchStreamOptions {
     /// urgent fetches (such as on-demand PAR2 recovery volumes) acquire connection permits
     /// without waiting behind large active downloads, while strictly honoring server caps.
     pub high_priority: bool,
+    /// Optional end-to-end byte budget gating response body allocation/decoding when downstream
+    /// result channels, decode workers, assemblers, or disk queues hold full resident RAM.
+    pub decode_budget: Option<AsyncDecodeBudget>,
 }
 
 /// Summary returned when [`ProviderPool::fetch_stream`] completes or is cancelled.

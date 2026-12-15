@@ -5,8 +5,8 @@ use super::dynamic_stream::{
     DynamicPermitAcquire, DynamicQueuedItem, NextDynamicGroup, TerminalErrorEntry,
 };
 use super::{
-    safe_nntp_err, ArticleProviderContext, FetchWorkResult, ProviderPool, ProviderRuntime,
-    StreamControl,
+    safe_nntp_err, ArticleProviderContext, AsyncDecodeBudget, FetchWorkResult, ProviderPool,
+    ProviderRuntime, StreamControl,
 };
 use crate::client::NntpConnection;
 use crate::protocol::NntpError;
@@ -15,10 +15,11 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 impl ProviderPool {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_dynamic_stream_worker(
         &self,
@@ -36,6 +37,45 @@ impl ProviderPool {
         feeder_done: Arc<AtomicBool>,
         decode_yenc_inline: bool,
         high_priority: bool,
+    ) {
+        self.run_dynamic_stream_worker_with_budget(
+            provider,
+            g_idx,
+            p_idx,
+            max_tries,
+            article_ctx,
+            shared,
+            work_notify,
+            downstream_groups,
+            result_tx,
+            control,
+            internal_stop,
+            feeder_done,
+            decode_yenc_inline,
+            high_priority,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_dynamic_stream_worker_with_budget(
+        &self,
+        provider: Arc<ProviderRuntime>,
+        g_idx: usize,
+        p_idx: usize,
+        max_tries: usize,
+        article_ctx: ArticleProviderContext,
+        shared: Arc<Mutex<DynamicGroupState>>,
+        work_notify: Arc<Notify>,
+        downstream_groups: Arc<[NextDynamicGroup]>,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+        internal_stop: Arc<AtomicBool>,
+        feeder_done: Arc<AtomicBool>,
+        decode_yenc_inline: bool,
+        high_priority: bool,
+        decode_budget: Option<AsyncDecodeBudget>,
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
@@ -529,27 +569,67 @@ impl ProviderPool {
             let c = conn
                 .as_mut()
                 .expect("connection must be active while commands are in flight");
-            let read_res = if decode_yenc_inline {
-                tokio::select! {
-                    biased;
-                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                    res = c.read_yenc_body_response(expected_bytes) => {
-                        let (out, wire, healthy) = res;
-                        Some((out.map(|(blen, dec)| (blen as u64, Vec::new(), Some(dec))), wire, healthy))
+            let status_step = tokio::select! {
+                biased;
+                _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                res = c.begin_body_response() => Some(res),
+            };
+            let Some((start_wire, status_res)) = status_step else {
+                conn = None;
+                provider.record_conn_closed();
+                break;
+            };
+
+            let mut permit_wait_elapsed = Duration::ZERO;
+            let mut body_permit = None;
+            let read_res = match status_res {
+                Err(err_pair) => Some(c.finish_body_status_error(start_wire, err_pair)),
+                Ok(()) => {
+                    if let Some(ref dbudget) = decode_budget {
+                        let wait_started = Instant::now();
+                        match dbudget
+                            .acquire_for_article(expected_bytes, &control, &internal_stop)
+                            .await
+                        {
+                            Some(p) => {
+                                permit_wait_elapsed = wait_started.elapsed();
+                                body_permit = Some(p);
+                            }
+                            None => {
+                                conn = None;
+                                provider.record_conn_closed();
+                                break;
+                            }
+                        }
                     }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                    res = c.read_body_response(expected_bytes) => {
-                        let (out, wire, healthy) = res;
-                        Some((out.map(|body| (body.len() as u64, body, None)), wire, healthy))
+                    if decode_yenc_inline {
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            res = c.finish_yenc_body_payload(start_wire, expected_bytes) => {
+                                let (out, wire, healthy) = res;
+                                Some((
+                                    out.map(|(blen, dec)| (blen as u64, Vec::new(), Some(dec))),
+                                    wire,
+                                    healthy,
+                                ))
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            res = c.finish_raw_body_payload(start_wire, expected_bytes) => {
+                                let (out, wire, healthy) = res;
+                                Some((out.map(|body| (body.len() as u64, body, None)), wire, healthy))
+                            }
+                        }
                     }
                 }
             };
 
             let Some((outcome, wire_bytes, healthy)) = read_res else {
+                drop(body_permit);
                 conn = None;
                 provider.record_conn_closed();
                 break;
@@ -559,13 +639,27 @@ impl ProviderPool {
             let reply_done_at = Instant::now();
             let mut current = local_in_flight.pop_front().unwrap();
             let sent_at = sent_times.pop_front();
+            let local_memory_waited = permit_wait_elapsed >= Duration::from_millis(1);
+            if permit_wait_elapsed > Duration::ZERO {
+                for t in &mut sent_times {
+                    *t += permit_wait_elapsed;
+                }
+            }
             let transfer_start = sent_at
                 .map(|sent| prev_reply_done_at.map_or(sent, |prev_done| sent.max(prev_done)));
             let cmd_elapsed = sent_at
-                .map(|t| reply_done_at.saturating_duration_since(t))
+                .map(|t| {
+                    reply_done_at
+                        .saturating_duration_since(t)
+                        .saturating_sub(permit_wait_elapsed)
+                })
                 .unwrap_or_default();
             let service_elapsed = transfer_start
-                .map(|start| reply_done_at.saturating_duration_since(start))
+                .map(|start| {
+                    reply_done_at
+                        .saturating_duration_since(start)
+                        .saturating_sub(permit_wait_elapsed)
+                })
                 .unwrap_or(cmd_elapsed);
             let first_byte_rtt = match (transfer_start, status_received_at) {
                 (Some(baseline), Some(status_at)) => {
@@ -582,6 +676,7 @@ impl ProviderPool {
 
             match outcome {
                 Ok((blen, _body, Some(Err(yenc_err)))) => {
+                    drop(body_permit);
                     let yenc_err_str = yenc_err.to_string();
                     provider.on_command_success();
                     provider.on_article_failed();
@@ -620,6 +715,13 @@ impl ProviderPool {
                     }
                 }
                 Ok((blen, body, decoded)) => {
+                    let actual_resident = match &decoded {
+                        Some(Ok(frame)) => frame.data.len().saturating_add(body.len()),
+                        _ => body.len(),
+                    };
+                    if let Some(ref mut p) = body_permit {
+                        p.adjust_to(actual_resident);
+                    }
                     provider.on_article_success(blen, Timestamp::now());
                     self.record_downloaded_bytes(blen, &control, &internal_stop)
                         .await;
@@ -639,6 +741,7 @@ impl ProviderPool {
                             }
                         }
                         let queue_has_backlog = !self.is_downstream_backpressured()
+                            && !local_memory_waited
                             && st.queue.iter().any(|q| !q.done_providers[p_idx]);
                         provider.record_pipeline_command_metrics(
                             1,
@@ -729,6 +832,7 @@ impl ProviderPool {
                         decoded,
                         wire_bytes,
                         tried_providers: current.tried_providers,
+                        memory_permit: body_permit,
                     };
                     match result_tx.try_send(work_res) {
                         Ok(()) => {}
@@ -776,6 +880,7 @@ impl ProviderPool {
                     }
                 }
                 Err(NntpError::ArticleNotFound) => {
+                    drop(body_permit);
                     provider.on_article_not_found();
                     tracing::trace!(
                         component = "nntp",
@@ -801,6 +906,7 @@ impl ProviderPool {
                     }
                 }
                 Err(e) if healthy => {
+                    drop(body_permit);
                     provider.on_article_failed();
                     provider.record_pipeline_backoff();
                     tracing::trace!(
@@ -826,6 +932,7 @@ impl ProviderPool {
                     }
                 }
                 Err(e) => {
+                    drop(body_permit);
                     conn = None;
                     active_group = None;
                     prev_reply_done_at = None;

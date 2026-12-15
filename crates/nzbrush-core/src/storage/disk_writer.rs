@@ -2,8 +2,8 @@ use super::fadvise::advise_sequential;
 use super::pool::release_article_bufs;
 use super::prealloc::{set_len_and_trim_prealloc, try_preallocate_file};
 use super::{
-    map_disk_err, write_all_vectored, StorageFault, StorageFaultProbe, StorageMetrics,
-    VerifiedSegmentRecord,
+    map_disk_err, write_all_vectored, DecodeMemoryPermit, StorageFault, StorageFaultProbe,
+    StorageMetrics, VerifiedSegmentRecord,
 };
 use crate::error::{NzbError, Result};
 use parking_lot::{Condvar, Mutex};
@@ -72,6 +72,7 @@ pub struct DiskWriteRun {
     pub start: u64,
     pub end: u64,
     pub segs: Vec<(u64, Vec<u8>)>,
+    pub permits: Vec<DecodeMemoryPermit>,
 }
 
 /// Self-releasing batch of decoded segment buffers extracted from [`super::FileAssembler`].
@@ -119,15 +120,16 @@ impl DiskWriteBatch {
 
 impl Drop for DiskWriteBatch {
     fn drop(&mut self) {
-        release_article_bufs(
-            self.runs
-                .drain(..)
-                .flat_map(|run| run.segs.into_iter().map(|(_, buf)| buf)),
-        );
+        let mut permits = Vec::new();
+        release_article_bufs(self.runs.drain(..).flat_map(|mut run| {
+            permits.append(&mut run.permits);
+            run.segs.into_iter().map(|(_, buf)| buf)
+        }));
         if self.unaccounted_cache_bytes > 0 {
             self.metrics.record_cache_sub(self.unaccounted_cache_bytes);
             self.unaccounted_cache_bytes = 0;
         }
+        drop(permits);
     }
 }
 
@@ -780,12 +782,13 @@ fn run_disk_writer_loop<F>(
                 let mut written_runs = Vec::with_capacity(runs.len());
                 let total_seg_bufs: usize = runs.iter().map(|r| r.segs.len()).sum();
                 let mut recycle_bufs = Vec::with_capacity(total_seg_bufs);
+                let mut permits_to_release = Vec::with_capacity(total_seg_bufs);
                 let mut written_bytes_total = 0usize;
                 let mut write_ops = 0u64;
                 let mut write_err: Option<NzbError> = None;
 
                 let mut runs_iter = runs.into_iter();
-                for run in &mut runs_iter {
+                for mut run in &mut runs_iter {
                     let run_start = run.start;
                     let run_end = run.end;
                     let run_bytes = (run_end - run_start) as usize;
@@ -805,6 +808,7 @@ fn run_disk_writer_loop<F>(
                             entry.cursor = None;
                             write_err = Some(map_disk_err(e));
                             recycle_bufs.extend(run.segs.into_iter().map(|(_, buf)| buf));
+                            permits_to_release.append(&mut run.permits);
                             break;
                         }
                         entry.cursor = Some(run_end);
@@ -814,9 +818,11 @@ fn run_disk_writer_loop<F>(
                         metrics.record_write(run_bytes as u64);
                     }
                     recycle_bufs.extend(run.segs.into_iter().map(|(_, buf)| buf));
+                    permits_to_release.append(&mut run.permits);
                 }
-                for rem_run in runs_iter {
+                for mut rem_run in runs_iter {
                     recycle_bufs.extend(rem_run.segs.into_iter().map(|(_, buf)| buf));
+                    permits_to_release.append(&mut rem_run.permits);
                 }
 
                 release_article_bufs(recycle_bufs);
@@ -826,6 +832,7 @@ fn run_disk_writer_loop<F>(
                         .unaccounted_cache_bytes
                         .saturating_sub(written_bytes_total);
                 }
+                drop(permits_to_release);
 
                 if let Some(err) = write_err {
                     let filename = std::mem::take(&mut batch.filename);
@@ -1245,13 +1252,21 @@ impl super::FileAssembler {
                     if last.end == off {
                         last.end = end;
                         last.segs.push((off, seg.data));
+                        if let Some(permit) = seg.permit {
+                            last.permits.push(permit);
+                        }
                         continue;
                     }
+                }
+                let mut permits = Vec::new();
+                if let Some(permit) = seg.permit {
+                    permits.push(permit);
                 }
                 runs.push(DiskWriteRun {
                     start: off,
                     end,
                     segs: vec![(off, seg.data)],
+                    permits,
                 });
             }
         }

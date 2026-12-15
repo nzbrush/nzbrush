@@ -93,6 +93,7 @@ impl ProviderPool {
                             decoded: None,
                             wire_bytes: 0,
                             tried_providers: vec![af.server_name.clone()],
+                            memory_permit: None,
                         })
                         .await;
                 }
@@ -268,6 +269,7 @@ impl ProviderPool {
                         decoded: None,
                         wire_bytes: 0,
                         tried_providers: w.excluded_servers,
+                        memory_permit: None,
                     })
                     .await;
             }
@@ -732,6 +734,7 @@ impl ProviderPool {
                                         decoded: None,
                                         wire_bytes: 0,
                                         tried_providers: w.excluded_servers,
+                                        memory_permit: None,
                                     };
                                     let sent = tokio::select! {
                                         biased;
@@ -791,6 +794,7 @@ impl ProviderPool {
                                     decoded: None,
                                     wire_bytes: 0,
                                     tried_providers: w.excluded_servers,
+                                    memory_permit: None,
                                 };
                                 let sent = tokio::select! {
                                     biased;
@@ -879,6 +883,7 @@ impl ProviderPool {
             let max_connections = options.max_connections;
             let decode_yenc_inline = options.decode_yenc;
             let high_priority = options.high_priority;
+            let decode_budget = options.decode_budget.clone();
             let tier_servers: String = prio_group
                 .iter()
                 .map(|p| p.name())
@@ -995,8 +1000,9 @@ impl ProviderPool {
                         let internal_stop = Arc::clone(&internal_stop);
                         let feeder_done = Arc::clone(&feeder_done);
                         let article_ctx = article_ctx.clone();
+                        let decode_budget = decode_budget.clone();
                         worker_handles.push(tokio::spawn(async move {
-                            pool.run_dynamic_stream_worker(
+                            pool.run_dynamic_stream_worker_with_budget(
                                 provider,
                                 g_idx,
                                 p_idx,
@@ -1011,6 +1017,7 @@ impl ProviderPool {
                                 feeder_done,
                                 decode_yenc_inline,
                                 high_priority,
+                                decode_budget,
                             )
                             .await;
                         }));
@@ -1651,6 +1658,7 @@ pub(super) async fn emit_terminal_errors(
             decoded: None,
             wire_bytes: 0,
             tried_providers,
+            memory_permit: None,
         };
         let sent = tokio::select! {
             biased;

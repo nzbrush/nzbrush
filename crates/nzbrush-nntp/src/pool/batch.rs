@@ -433,6 +433,7 @@ impl ProviderPool {
             max_connections: 1,
             decode_yenc: false,
             high_priority: true,
+            decode_budget: None,
         };
         let control = StreamControl::new();
         let shared_pool = self.shallow_clone_for_batch();

@@ -1,3 +1,4 @@
+mod decode_budget;
 mod disk_writer;
 mod fadvise;
 mod io_profile;
@@ -5,6 +6,7 @@ mod pool;
 mod prealloc;
 mod range_set;
 
+pub use decode_budget::{DecodeMemoryBudget, DecodeMemoryPermit, DecodePermitWaker};
 pub use disk_writer::{
     register_path_write_delay, sha256_hex, DiskFinalizeResult, DiskOpOutcome, DiskWriteBatch,
     DiskWriteCommand, DiskWriteEvent, DiskWriteRun, DiskWriter, PathWriteDelayGuard,
@@ -110,6 +112,7 @@ const PREFIX_CACHE_BYTES: usize = 16 * 1024;
 struct CachedSegment {
     data: Vec<u8>,
     record: VerifiedSegmentRecord,
+    permit: Option<DecodeMemoryPermit>,
 }
 
 /// File assembly writer supporting Direct Write (sparse positional writes with vectored I/O)
@@ -373,12 +376,16 @@ impl FileAssembler {
             .collect();
         let mut evicted_unflushed_bytes = 0u64;
         let mut evicted_bufs = Vec::with_capacity(bad_cache_offsets.len());
+        let mut evicted_permits = Vec::with_capacity(bad_cache_offsets.len());
         for off in bad_cache_offsets {
             if let Some(seg) = self.pending_cache.remove(&off) {
                 let blen = seg.data.len();
                 evicted_unflushed_bytes = evicted_unflushed_bytes.saturating_add(blen as u64);
                 self.cached_bytes = self.cached_bytes.saturating_sub(blen);
                 evicted_bufs.push(seg.data);
+                if let Some(permit) = seg.permit {
+                    evicted_permits.push(permit);
+                }
             }
         }
         if evicted_unflushed_bytes > 0 {
@@ -386,6 +393,7 @@ impl FileAssembler {
                 .record_cache_sub(evicted_unflushed_bytes as usize);
         }
         release_article_bufs(evicted_bufs);
+        drop(evicted_permits);
 
         // 2. Evict any verified segment records extending past `authoritative_len`.
         let bad_seg_nums: Vec<u32> = self
@@ -962,9 +970,35 @@ impl FileAssembler {
         total_size: u64,
         declared_file_crc32: Option<u32>,
     ) -> Result<bool> {
+        self.accept_segment_staged_with_permit(
+            seg_number,
+            offset,
+            data,
+            seg_crc32,
+            total_size,
+            declared_file_crc32,
+            None,
+        )
+    }
+
+    /// Accept and validate a decoded segment purely in memory alongside an optional RAII
+    /// [`DecodeMemoryPermit`] that remains attached until the segment is written by [`DiskWriter`]
+    /// or evicted/dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_segment_staged_with_permit(
+        &mut self,
+        seg_number: u32,
+        offset: u64,
+        data: Vec<u8>,
+        seg_crc32: u32,
+        total_size: u64,
+        declared_file_crc32: Option<u32>,
+        permit: Option<DecodeMemoryPermit>,
+    ) -> Result<bool> {
         let len = data.len() as u64;
         let Some(end) = offset.checked_add(len) else {
             release_article_buf(data);
+            drop(permit);
             return Err(NzbError::Integrity("Segment offset overflow".into()));
         };
 
@@ -974,6 +1008,7 @@ impl FileAssembler {
         if let Some(existing) = self.verified_segments.get(&seg_number) {
             if existing.offset == offset && existing.len == len && existing.crc32 == seg_crc32 {
                 release_article_buf(data);
+                drop(permit);
                 return Ok(false);
             }
             let msg = format!(
@@ -984,6 +1019,7 @@ impl FileAssembler {
             );
             self.overlap_conflict = Some(msg.clone());
             release_article_buf(data);
+            drop(permit);
             return Err(NzbError::Integrity(msg));
         }
 
@@ -995,6 +1031,7 @@ impl FileAssembler {
                 || self.authoritative_size.is_some_and(|a| a > 0))
         {
             release_article_buf(data);
+            drop(permit);
             return Err(NzbError::Integrity(format!(
                 "Conflicting 0-byte segment #{seg_number} at offset {offset} on non-empty file"
             )));
@@ -1018,6 +1055,7 @@ impl FileAssembler {
             self.total_size = Some(auth_len);
             if end > auth_len {
                 release_article_buf(data);
+                drop(permit);
                 return Err(NzbError::Integrity(format!(
                     "Segment #{seg_number} range [{offset}, {end}) exceeds authoritative PAR2 file size {auth_len}"
                 )));
@@ -1025,6 +1063,7 @@ impl FileAssembler {
         } else {
             if end > MAX_TENTATIVE_FILE_OFFSET {
                 release_article_buf(data);
+                drop(permit);
                 return Err(NzbError::Integrity(format!(
                     "Segment #{seg_number} range [{offset}, {end}) exceeds maximum tentative file offset"
                 )));
@@ -1065,6 +1104,7 @@ impl FileAssembler {
                 .any(|s| s.offset == offset && s.len == len && s.crc32 == seg_crc32);
             if exact_seg_match {
                 release_article_buf(data);
+                drop(permit);
                 return Ok(false);
             }
             let overlaps_known_seg = self.verified_segments.values().any(|s| {
@@ -1077,6 +1117,7 @@ impl FileAssembler {
                         && crc32fast::hash(&existing_bytes) == seg_crc32
                     {
                         release_article_buf(data);
+                        drop(permit);
                         return Ok(false);
                     }
                 }
@@ -1086,6 +1127,7 @@ impl FileAssembler {
             );
             self.overlap_conflict = Some(msg.clone());
             release_article_buf(data);
+            drop(permit);
             return Err(NzbError::Integrity(msg));
         }
 
@@ -1105,12 +1147,14 @@ impl FileAssembler {
             CachedSegment {
                 data,
                 record: rec.clone(),
+                permit,
             },
         ) {
             let prev_len = prev.data.len();
             self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
             self.metrics.record_cache_sub(prev_len);
             release_article_buf(prev.data);
+            drop(prev.permit);
         }
         self.cached_bytes += chunk_len;
         self.metrics.record_cache_add(chunk_len);
@@ -1289,6 +1333,7 @@ impl FileAssembler {
             end: u64,
             segs: Vec<(u64, Vec<u8>)>,
             records: Vec<VerifiedSegmentRecord>,
+            permits: Vec<Option<DecodeMemoryPermit>>,
         }
         let mut runs: Vec<FlushRun> = Vec::new();
         for off in keys_to_flush {
@@ -1299,6 +1344,7 @@ impl FileAssembler {
                         last.end = end;
                         last.segs.push((off, seg.data));
                         last.records.push(seg.record);
+                        last.permits.push(seg.permit);
                         continue;
                     }
                 }
@@ -1307,6 +1353,7 @@ impl FileAssembler {
                     end,
                     segs: vec![(off, seg.data)],
                     records: vec![seg.record],
+                    permits: vec![seg.permit],
                 });
             }
         }
@@ -1318,6 +1365,7 @@ impl FileAssembler {
             end: run_end,
             segs: run_segs,
             records: run_records,
+            permits: run_permits,
         }) = run_iter.next()
         {
             let run_bytes = (run_end - run_start) as usize;
@@ -1336,27 +1384,41 @@ impl FileAssembler {
 
             if let Err(e) = write_res {
                 // Restore this failed run and any remaining unattempted runs so callers can retry.
-                for ((seg_off, buf), record) in run_segs.into_iter().zip(run_records) {
-                    if let Some(prev) = self
-                        .pending_cache
-                        .insert(seg_off, CachedSegment { data: buf, record })
-                    {
+                for (((seg_off, buf), record), permit) in
+                    run_segs.into_iter().zip(run_records).zip(run_permits)
+                {
+                    if let Some(prev) = self.pending_cache.insert(
+                        seg_off,
+                        CachedSegment {
+                            data: buf,
+                            record,
+                            permit,
+                        },
+                    ) {
                         let prev_len = prev.data.len();
                         self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
                         self.metrics.record_cache_sub(prev_len);
                         release_article_buf(prev.data);
+                        drop(prev.permit);
                     }
                 }
                 for rem in run_iter {
-                    for ((seg_off, buf), record) in rem.segs.into_iter().zip(rem.records) {
-                        if let Some(prev) = self
-                            .pending_cache
-                            .insert(seg_off, CachedSegment { data: buf, record })
-                        {
+                    for (((seg_off, buf), record), permit) in
+                        rem.segs.into_iter().zip(rem.records).zip(rem.permits)
+                    {
+                        if let Some(prev) = self.pending_cache.insert(
+                            seg_off,
+                            CachedSegment {
+                                data: buf,
+                                record,
+                                permit,
+                            },
+                        ) {
                             let prev_len = prev.data.len();
                             self.cached_bytes = self.cached_bytes.saturating_sub(prev_len);
                             self.metrics.record_cache_sub(prev_len);
                             release_article_buf(prev.data);
+                            drop(prev.permit);
                         }
                     }
                 }
@@ -1374,6 +1436,7 @@ impl FileAssembler {
             flushed_bytes += run_bytes;
             // Return all written segment buffers in this run to the reusable article buffer pool.
             release_article_bufs(run_segs.into_iter().map(|(_, seg_buf)| seg_buf));
+            drop(run_permits);
         }
 
         self.seq_cursor = self.written_ranges.contiguous_prefix();
@@ -1653,15 +1716,22 @@ pub struct FileResumeCheckpoint {
 
 impl Drop for FileAssembler {
     fn drop(&mut self) {
+        let mut permits = Vec::with_capacity(self.pending_cache.len());
         release_article_bufs(
             std::mem::take(&mut self.pending_cache)
                 .into_values()
-                .map(|seg| seg.data),
+                .map(|seg| {
+                    if let Some(permit) = seg.permit {
+                        permits.push(permit);
+                    }
+                    seg.data
+                }),
         );
         if self.cached_bytes > 0 {
             self.metrics.record_cache_sub(self.cached_bytes);
             self.cached_bytes = 0;
         }
+        drop(permits);
     }
 }
 

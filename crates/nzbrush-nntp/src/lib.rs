@@ -5,8 +5,8 @@ pub mod proxy;
 pub mod throttle;
 
 pub use pool::{
-    BatchFetchOutcome, FetchStreamOptions, FetchStreamSummary, FetchWorkItem, FetchWorkResult,
-    PoolPipelineTelemetry, ProviderAuthFailure, ProviderPool, ProviderWaitScope,
+    AsyncDecodeBudget, BatchFetchOutcome, FetchStreamOptions, FetchStreamSummary, FetchWorkItem,
+    FetchWorkResult, PoolPipelineTelemetry, ProviderAuthFailure, ProviderPool, ProviderWaitScope,
     RequiredServerFailure, TemporaryProviderUnavailable,
 };
 pub use protocol::{NntpError, NntpResult, NntpStreamReader, StatusLine};

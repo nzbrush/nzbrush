@@ -64,13 +64,15 @@ use nzbrush_core::state::{
     StageLogEntry, StateStore, WarningEntry,
 };
 pub use nzbrush_core::storage::ArticleBufPoolStats;
-use nzbrush_core::storage::{FileAssembler, ResourceLimiter};
+use nzbrush_core::storage::{
+    DecodeMemoryBudget, DecodeMemoryPermit, FileAssembler, ResourceLimiter,
+};
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
 use nzbrush_nntp::client::NntpConnection;
 use nzbrush_nntp::pool::{
-    DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult, PoolPipelineTelemetry,
-    ProviderAuthFailure, ProviderPool, ProviderWaitScope, RequiredServerFailure, StreamControl,
-    TemporaryProviderUnavailable,
+    AsyncDecodeBudget, DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult,
+    PoolPipelineTelemetry, ProviderAuthFailure, ProviderPool, ProviderWaitScope,
+    RequiredServerFailure, StreamControl, TemporaryProviderUnavailable,
 };
 use nzbrush_nntp::protocol::NntpError;
 use nzbrush_nntp::proxy::is_no_proxy;

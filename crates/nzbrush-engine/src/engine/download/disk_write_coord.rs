@@ -14,6 +14,8 @@ use nzbrush_core::storage::{
 pub(in crate::engine) struct JobDiskIoTestSnapshot {
     pub(in crate::engine) peak_active_files: usize,
     pub(in crate::engine) peak_queued_bytes: usize,
+    pub(in crate::engine) peak_decode_budget_bytes: usize,
+    pub(in crate::engine) decode_budget: Arc<DecodeMemoryBudget>,
     pub(in crate::engine) batch_count: u64,
     pub(in crate::engine) max_batch_bytes: usize,
     pub(in crate::engine) saw_downstream_backpressure: bool,
@@ -60,7 +62,6 @@ pub(super) struct DiskPollStep {
 
 pub(super) struct DiskQueueBudget {
     pub(super) has_pending_work: bool,
-    pub(super) can_accept_decode: bool,
     pub(super) can_dispatch_work: bool,
 }
 
@@ -107,6 +108,7 @@ pub(super) struct DiskWriteCoordinator {
     writer: Option<DiskWriter>,
     event_rx: mpsc::UnboundedReceiver<DiskWriteEvent>,
     pool: Arc<ProviderPool>,
+    decode_budget: Arc<DecodeMemoryBudget>,
     write_latency_monitor: AdaptiveWriteLatencyMonitor,
     #[cfg(test)]
     initial_profile: ResolvedStorageProfile,
@@ -130,12 +132,14 @@ pub(super) struct DiskWriteCoordinator {
 }
 
 impl DiskWriteCoordinator {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         nzo_id: &str,
         work_dir: &Path,
         cfg: &Config,
         pipeline_limits: DownloadPipelineLimits,
         pool: Arc<ProviderPool>,
+        decode_budget: Arc<DecodeMemoryBudget>,
         metrics: Arc<StorageMetrics>,
         fault_probe: StorageFaultProbe,
     ) -> Result<Self> {
@@ -160,6 +164,7 @@ impl DiskWriteCoordinator {
             writer: Some(writer),
             event_rx: ev_rx,
             pool,
+            decode_budget,
             #[cfg(test)]
             initial_profile: base_io_profile.profile,
             write_latency_monitor,
@@ -190,6 +195,8 @@ impl DiskWriteCoordinator {
             JobDiskIoTestSnapshot {
                 peak_active_files: self.peak_active_files,
                 peak_queued_bytes: self.peak_queued_bytes,
+                peak_decode_budget_bytes: self.decode_budget.peak_used_bytes(),
+                decode_budget: Arc::clone(&self.decode_budget),
                 batch_count: self.batch_count,
                 max_batch_bytes: self.max_batch_bytes,
                 saw_downstream_backpressure: self.saw_downstream_backpressure,
@@ -204,11 +211,6 @@ impl DiskWriteCoordinator {
         if active_count > self.peak_active_files {
             self.peak_active_files = active_count;
         }
-    }
-
-    #[inline]
-    pub(super) fn queued_bytes(&self) -> usize {
-        self.queued_bytes
     }
 
     #[inline]
@@ -245,11 +247,10 @@ impl DiskWriteCoordinator {
 
     pub(super) fn queue_budget(&self, awaiting_fail_fast_finalize: bool) -> DiskQueueBudget {
         let has_pending_work = self.pending_batches > 0 || self.pending_ops > 0;
-        let can_accept_decode = self.queued_bytes < self.queue_cap_bytes;
-        let can_dispatch_work = !awaiting_fail_fast_finalize && can_accept_decode;
+        let can_dispatch_work =
+            !awaiting_fail_fast_finalize && self.queued_bytes < self.queue_cap_bytes;
         DiskQueueBudget {
             has_pending_work,
-            can_accept_decode,
             can_dispatch_work,
         }
     }
@@ -463,6 +464,89 @@ impl DiskWriteCoordinator {
                     self.enqueue_write_batch(batch)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Deterministically spill `FileAssembler` RAM caches into `DiskWriter` when end-to-end
+    /// [`DecodeMemoryBudget`] pressure could otherwise trap permits behind an out-of-order gap.
+    pub(super) fn spill_assemblers_under_memory_pressure(
+        &mut self,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        inflight_byte_budget: usize,
+    ) -> Result<()> {
+        const MAX_ARTICLE_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
+        let high_water = (inflight_byte_budget / 4).saturating_mul(3);
+        let used = self.decode_budget.used_bytes();
+        let avail = self.decode_budget.available_bytes();
+        if used < high_water && avail >= MAX_ARTICLE_RESERVATION_BYTES {
+            return Ok(());
+        }
+        let mut total_cached: usize = active_files
+            .values()
+            .filter(|a| a.awaiting_finalize_op.is_none())
+            .map(|a| a.assembler.cached_bytes())
+            .sum();
+        if total_cached == 0 {
+            return Ok(());
+        }
+        let half_budget = inflight_byte_budget / 2;
+        if self.pending_batches > 0 && total_cached < half_budget {
+            return Ok(());
+        }
+
+        let target_cached_after = if self.pending_batches == 0 {
+            0
+        } else {
+            inflight_byte_budget / 4
+        };
+
+        let mut fidxs: Vec<usize> = active_files.keys().copied().collect();
+        fidxs.sort_unstable();
+        for fidx in &fidxs {
+            if total_cached <= target_cached_after {
+                break;
+            }
+            if let Some(a) = active_files.get_mut(fidx) {
+                if a.awaiting_finalize_op.is_none() {
+                    if let Some(batch) = a.assembler.take_sequential_flush_batch(
+                        a.file.file_index,
+                        &a.file.filename,
+                        1,
+                    ) {
+                        total_cached = total_cached.saturating_sub(batch.total_bytes);
+                        self.enqueue_write_batch(batch)?;
+                    }
+                }
+            }
+        }
+
+        if self.decode_budget.used_bytes() < high_water
+            && self.decode_budget.available_bytes() >= MAX_ARTICLE_RESERVATION_BYTES
+        {
+            return Ok(());
+        }
+
+        while total_cached > target_cached_after {
+            let Some(victim_idx) = active_files
+                .iter()
+                .filter(|(_, a)| a.awaiting_finalize_op.is_none() && a.assembler.cached_bytes() > 0)
+                .max_by_key(|(idx, a)| (a.assembler.cached_bytes(), *idx))
+                .map(|(&idx, _)| idx)
+            else {
+                break;
+            };
+            let Some(a) = active_files.get_mut(&victim_idx) else {
+                break;
+            };
+            let Some(batch) = a
+                .assembler
+                .take_all_flush_batch(a.file.file_index, &a.file.filename)
+            else {
+                break;
+            };
+            total_cached = total_cached.saturating_sub(batch.total_bytes);
+            self.enqueue_write_batch(batch)?;
         }
         Ok(())
     }

@@ -349,6 +349,7 @@ impl EnginePar2Fetcher {
                 max_connections: total_items.max(1),
                 decode_yenc: true,
                 high_priority: true,
+                decode_budget: None,
             };
             let pool = Arc::clone(&self.pool);
             let stream_ctrl = control.clone();
