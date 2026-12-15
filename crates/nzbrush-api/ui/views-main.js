@@ -54,20 +54,6 @@
     const info = st.authInfo || {};
     const authed = st.authStatus === "authenticated";
 
-    // Update static labels, including the accessible names of icon-only controls.
-    for (const attr of ["aria-label", "placeholder", "title"]) {
-      document.querySelectorAll(`[data-i18n-${attr}]`).forEach((el) => {
-        el.setAttribute(attr, I18N.t(el.getAttribute("data-i18n-" + attr)));
-      });
-    }
-    document.querySelectorAll("[data-i18n]").forEach((el) => {
-      el.textContent = I18N.t(el.dataset.i18n);
-    });
-    document.querySelectorAll("[data-i18n-label]").forEach((el) => {
-      const label = I18N.t(el.dataset.i18nLabel);
-      el.setAttribute("aria-label", label);
-      el.title = label;
-    });
     const qBadge = document.getElementById("nav-queue-count");
     if (qBadge) {
       const n = authed && q ? Number(q.noofslots_total ?? q.noofslots ?? 0) : 0;
@@ -131,7 +117,7 @@
             ? I18N.t("Add-Only Scope")
             : st.authStatus === "network_error"
             ? I18N.t("Disconnected")
-            : "Loading...";
+            : I18N.t("loading");
       }
       for (const el of [speedEl, etaEl, remEl, diskEl, quotaEl, ppEl]) setMetric(el, "—", false);
       if (pauseReasonEl) pauseReasonEl.hidden = true;
@@ -1489,13 +1475,14 @@
         const lang = document.getElementById("wiz-lang").value;
         const theme = document.getElementById("wiz-theme").value;
         const skin = document.getElementById("wiz-skin").value;
-        await APP.apiRequest("set_config", { section: "misc", keyword: "language", value: lang }, { method: "POST" });
+        const langRes = await APP.apiRequest("set_config", { section: "misc", keyword: "language", value: lang }, { method: "POST" });
         await APP.apiRequest("set_config", { section: "misc", keyword: "ui_color_scheme", value: theme }, { method: "POST" });
         const themeRes = await APP.apiRequest("set_config", { section: "misc", keyword: "ui_theme", value: skin }, { method: "POST" });
         // Saved as the server default: drop any per-browser override. If the
         // server refused (e.g. config_lock), keep the pick for this browser.
         if (themeRes.ok) APP.setServerUiDefaults({ theme: skin, mode: theme });
-        window.NZB_PREFS.set({ lang, theme, skin: themeRes.ok ? "" : skin });
+        if (langRes.ok) APP.setServerUiDefaults({ language: lang });
+        window.NZB_PREFS.set({ lang: langRes.ok ? "" : lang, theme, skin: themeRes.ok ? "" : skin });
         wizardStep = 2;
         renderWizard();
       });

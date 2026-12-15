@@ -51,3 +51,42 @@ test("locale aliases, interpolation and user data", () => {
     }
   }
 });
+
+test("the shell is translated before display and can resume following the server", () => {
+  assert.match(html, /<body hidden>/);
+  const nav = { dataset: { i18n: "navQueue" }, textContent: "Queue" };
+  const paints = [];
+  const document = {
+    documentElement: { lang: "en", dataset: {} },
+    body: { set hidden(value) { if (!value) paints.push(nav.textContent); } },
+    querySelectorAll: selector => selector === "[data-i18n]" ? [nav] : [],
+    getElementById: () => null,
+    addEventListener() {},
+  };
+  let stored = { lang: "zh", refreshSecs: 0 };
+  const window = { NZB_LOCALES: catalogs, addEventListener() {} };
+  const context = vm.createContext({
+    window, document, Intl,
+    localStorage: {
+      getItem: key => key === "nzbrush_ui_prefs_v2" ? JSON.stringify(stored) : null,
+      setItem: (_, value) => { stored = JSON.parse(value); },
+    },
+    HTMLSelectElement: class {},
+    Element: class {},
+    MutationObserver: class { observe() {} },
+  });
+  vm.runInContext(read("i18n.js"), context);
+  vm.runInContext(read("core.js"), context);
+  assert.deepEqual(paints, ["队列"]);
+  const app = window.NZB_APP;
+  app.onPrefsChanged = () => {};
+  app.setServerUiDefaults({ language: "ja" });
+  assert.equal(nav.textContent, "队列");
+  window.NZB_PREFS.set({ lang: "" });
+  assert.equal(nav.textContent, "キュー");
+  assert.equal(document.documentElement.lang, "ja-JP");
+  window.NZB_PREFS.set({ density: "compact" });
+  assert.equal(stored.lang, "");
+  app.setServerUiDefaults({ language: "zh" });
+  assert.equal(nav.textContent, "队列");
+});

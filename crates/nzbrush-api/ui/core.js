@@ -18,7 +18,7 @@
     theme: "auto",
     // Design theme for this browser only; "" follows the server default (config `ui_theme`).
     skin: "",
-    lang: window.NZB_I18N.normalize(document.documentElement.lang),
+    lang: "", // Follow the server until this browser explicitly chooses a language.
     useGlobalPrefs: false,
   };
 
@@ -58,11 +58,15 @@
     return darkQuery && darkQuery.matches ? "dark" : "light";
   }
 
+  let serverLanguage = window.NZB_I18N.normalize(document.documentElement.lang);
+  let hasStoredPrefs = false;
   function loadPrefs() {
     try {
       const raw = localStorage.getItem(PREFS_KEY);
       if (raw) {
-        return Object.assign({}, DEFAULT_PREFS, JSON.parse(raw));
+        const stored = JSON.parse(raw);
+        hasStoredPrefs = true;
+        return Object.assign({}, DEFAULT_PREFS, stored);
       }
     } catch (_) {}
     // No local prefs yet: start from the server's default colour mode so the
@@ -71,7 +75,7 @@
   }
 
   let currentPrefs = loadPrefs();
-  currentPrefs.lang = window.NZB_I18N.normalize(currentPrefs.lang);
+  currentPrefs.lang = currentPrefs.lang ? window.NZB_I18N.normalize(currentPrefs.lang) : "";
 
   function syncModeToggle(mode) {
     const next = mode === "dark" ? "light" : "dark";
@@ -84,6 +88,26 @@
     if (btn) btn.title = text;
   }
 
+  let renderedLanguage;
+  function translateShell() {
+    document.querySelectorAll(".config-link[data-section]").forEach((el) => {
+      el.textContent = window.NZB_I18N.configLabel(el.dataset.section);
+    });
+    for (const attr of ["aria-label", "placeholder", "title"]) {
+      document.querySelectorAll(`[data-i18n-${attr}]`).forEach((el) => {
+        el.setAttribute(attr, tr(el.getAttribute("data-i18n-" + attr)));
+      });
+    }
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = tr(el.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-label]").forEach((el) => {
+      const label = tr(el.dataset.i18nLabel);
+      el.setAttribute("aria-label", label);
+      el.title = label;
+    });
+  }
+
   function applyPrefsToDom() {
     const root = document.documentElement;
     const theme = effectiveUiTheme(currentPrefs);
@@ -94,32 +118,39 @@
     root.dataset.theme = pref;
     root.dataset.mode = mode;
     root.dataset.density = currentPrefs.density || "default";
-    root.lang = window.NZB_I18N.locale(currentPrefs.lang);
+    const language = currentPrefs.lang || serverLanguage;
+    if (language !== renderedLanguage) {
+      root.lang = window.NZB_I18N.locale(language);
+      translateShell();
+      renderedLanguage = language;
+    }
     syncModeToggle(mode);
   }
 
   window.NZB_PREFS = {
     defaults: DEFAULT_PREFS,
     get() {
-      return Object.assign({}, currentPrefs);
+      return { ...currentPrefs, lang: currentPrefs.lang || serverLanguage };
     },
     set(patch) {
       currentPrefs = Object.assign({}, currentPrefs, patch);
-      currentPrefs.lang = window.NZB_I18N.normalize(currentPrefs.lang);
+      currentPrefs.lang = currentPrefs.lang ? window.NZB_I18N.normalize(currentPrefs.lang) : "";
       try {
         localStorage.setItem(PREFS_KEY, JSON.stringify(currentPrefs));
+        hasStoredPrefs = true;
       } catch (_) {}
       applyPrefsToDom();
       if (window.NZB_APP && window.NZB_APP.onPrefsChanged) {
-        window.NZB_APP.onPrefsChanged(currentPrefs);
+        window.NZB_APP.onPrefsChanged(this.get());
       }
-      return currentPrefs;
+      return this.get();
     },
     reset() {
       return this.set(DEFAULT_PREFS);
     },
   };
   applyPrefsToDom();
+  document.body.hidden = false;
 
   if (darkQuery) {
     const onSystemScheme = () => {
@@ -302,8 +333,12 @@
   }
 
   /** Server-side defaults changed (auth info or Config → General save). */
-  function setServerUiDefaults({ theme, mode } = {}) {
+  function setServerUiDefaults({ theme, mode, language } = {}) {
     let changed = false;
+    if (language && serverLanguage !== window.NZB_I18N.normalize(language)) {
+      serverLanguage = window.NZB_I18N.normalize(language);
+      changed = true;
+    }
     if (theme && findUiTheme(theme) && UI_SERVER.theme !== findUiTheme(theme).id) {
       UI_SERVER.theme = findUiTheme(theme).id;
       changed = true;
@@ -1592,12 +1627,11 @@
     const info = authRes.data || {};
     state.authInfo = info;
     state.csrfToken = info.csrf_token || "";
-    setServerUiDefaults({ theme: info.ui_theme, mode: info.color_scheme });
+    setServerUiDefaults({ theme: info.ui_theme, mode: info.color_scheme, language: info.language });
 
-    // Sync server default language/theme only if user has no explicit local override yet
-    if (!localStorage.getItem(PREFS_KEY)) {
+    // Sync server default theme and refresh interval only if user has no explicit local override yet
+    if (!hasStoredPrefs) {
       const patch = {};
-      if (info.language) patch.lang = info.language;
       if (info.color_scheme) patch.theme = info.color_scheme;
       if (typeof info.ui_refresh_secs === "number") patch.refreshSecs = info.ui_refresh_secs;
       if (Object.keys(patch).length) window.NZB_PREFS.set(patch);

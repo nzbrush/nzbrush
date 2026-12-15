@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title data-i18n="NZBrush — Usenet NZB Downloader">NZBrush — Usenet NZB Downloader</title>
+  <title data-i18n="NZBrush — Usenet NZB Downloader">NZBrush</title>
   <script nonce="__CSP_NONCE__">
     /* Design-theme registry + pre-paint resolution (runs before first paint to avoid a theme flash). */
     window.NZB_UI_THEMES = [
@@ -49,8 +49,9 @@
     })();
   </script>
   <link rel="stylesheet" href="__BASE__/ui/app.css?v=__CSS_VERSION__">
+  <script nonce="__CSP_NONCE__" src="__BASE__/ui/locales.js?v=__LOCALES_VERSION__"></script>
 </head>
-<body>
+<body hidden>
   <svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
     <symbol id="i-logo" viewBox="0 0 32 32"><rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="currentColor"/><path d="M10.5 22.5v-13l11 13v-13" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" style="stroke:var(--brand-ink,#fff)"/></symbol>
     <symbol id="i-queue" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 5.5v1M4 11.5v1M4 17.5v1"/></symbol>
@@ -107,7 +108,7 @@
 
         <div class="topbar-main">
           <div class="telemetry-strip" aria-label="Live daemon telemetry" data-i18n-aria-label="Live daemon telemetry">
-            <div class="metric metric-state"><span class="metric-label" data-i18n="metricStatus">Status</span><span class="metric-val" id="stat-state">Loading...</span></div>
+            <div class="metric metric-state"><span class="metric-label" data-i18n="metricStatus">Status</span><span class="metric-val" id="stat-state" data-i18n="loading">Loading...</span></div>
             <div class="metric metric-speed" hidden><span class="metric-label" data-i18n="networkSpeed">Speed</span><span class="metric-val" id="stat-speed">—</span></div>
             <div class="metric metric-eta" hidden><span class="metric-label" data-i18n="downloadEta">ETA</span><span class="metric-val" id="stat-eta">—</span></div>
             <div class="metric metric-remaining" hidden><span class="metric-label" data-i18n="transferRemaining">Remaining</span><span class="metric-val" id="stat-remaining">—</span></div>
@@ -161,7 +162,7 @@
             <div class="card stack">
               <div class="row-between filter-bar">
                 <h2 data-i18n="Active Queue">Active Queue</h2>
-                <div class="muted filter-summary" id="queue-summary">Loading...</div>
+                <div class="muted filter-summary" id="queue-summary" data-i18n="loading">Loading...</div>
                 <label class="sr-only" for="queue-search-input" data-i18n="Search queue">Search queue</label>
                 <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="queue-search-input" type="search" data-role="search" placeholder="Search queue (try cat:tv status:paused)" data-i18n-placeholder="Search queue (try cat:tv status:paused)" /></span>
                 <button type="button" class="ghost icon-btn sm filter-cat" id="queue-cat-filter" aria-haspopup="listbox" aria-expanded="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span class="filter-cat-label"></span></button>
@@ -169,7 +170,7 @@
               </div>
 
               <div id="queue-selection-bar" class="banner info" hidden>
-                <strong id="queue-sel-count">0 selected</strong>
+                <strong id="queue-sel-count">0</strong>
                 <div class="row">
                   <button type="button" class="secondary sm" id="btn-q-batch-pause" data-i18n="Pause Selected">Pause Selected</button>
                   <button type="button" class="ok sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
@@ -225,7 +226,7 @@
             <div class="card stack">
               <div class="row-between filter-bar">
                 <h2 data-i18n="Download History">Download History</h2>
-                <div class="muted filter-summary" id="history-summary">Loading...</div>
+                <div class="muted filter-summary" id="history-summary" data-i18n="loading">Loading...</div>
                 <label class="sr-only" for="history-search-input" data-i18n="Search history">Search history</label>
                 <span class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="history-search-input" type="search" data-role="search" placeholder="Search history (try cat:tv status:failed)" data-i18n-placeholder="Search history (try cat:tv status:failed)" /></span>
                 <button type="button" class="ghost icon-btn sm filter-cat" id="history-cat-filter" aria-haspopup="listbox" aria-expanded="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span class="filter-cat-label"></span></button>
@@ -244,7 +245,7 @@
               </div>
 
               <div id="history-selection-bar" class="banner info" hidden>
-                <strong id="history-sel-count">0 selected</strong>
+                <strong id="history-sel-count">0</strong>
                 <div class="row">
                   <button type="button" class="secondary sm" id="btn-h-batch-archive" data-i18n="Archive Selected">Archive Selected</button>
                   <button type="button" class="secondary danger sm" id="btn-h-batch-delete" data-i18n="Delete Selected">Delete Selected</button>
@@ -339,7 +340,6 @@
   <div id="toast-container" aria-live="polite"></div>
 
   <script nonce="__CSP_NONCE__">window.NZB_BASE = __BASE_JSON__; window.NZB_API = "__BASE__/api";</script>
-  <script nonce="__CSP_NONCE__" src="__BASE__/ui/locales.js?v=__LOCALES_VERSION__"></script>
   <script nonce="__CSP_NONCE__">/*__I18N_JS__*/</script>
   <script nonce="__CSP_NONCE__">/*__CORE_JS__*/</script>
   <script nonce="__CSP_NONCE__">/*__MAIN_JS__*/</script>

@@ -71,7 +71,7 @@
     return res;
   }
 
-  function bindMiscForm(formId, { okMsg, restartMsg = "", reloadMeta = false }) {
+  function bindMiscForm(formId, { okMsg, restartMsg = "", reloadMeta = false, onSaved }) {
     const form = document.getElementById(formId);
     if (!form) return;
     form.addEventListener("submit", async (ev) => {
@@ -80,10 +80,11 @@
       for (const [k, v] of APP.collectFormEntries(form)) {
         const r = await saveMiscPair(k, v);
         if (!r.ok) return;
+        onSaved?.(k, v);
         if (r.data && r.data.restart_required) restartNeeded = true;
       }
       if (reloadMeta) await APP.loadSharedMetadata();
-      APP.showToast(restartNeeded && restartMsg ? restartMsg : okMsg, "ok");
+      APP.showToast(I18N.t(restartNeeded && restartMsg ? restartMsg : okMsg), "ok");
       await APP.refreshActiveView(true);
     });
   }
@@ -202,7 +203,10 @@
             ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)"), value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
             ${uiField({ id: "g-xff", param: "xff_trusted_hosts", trim: true, label: I18N.t("Trusted Proxy Hosts (CSV / CIDR)"), value: (m.xff_trusted_hosts || []).join(", "), placeholder: "127.0.0.1, 10.0.0.0/8" })}
             ${uiField({ id: "g-prefixes", param: "script_env_prefixes", trim: true, label: I18N.t("Script Env Prefixes (CSV)"), value: (m.script_env_prefixes || []).join(",") })}
-            ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
+            <div class="stack">
+              ${uiSelect({ id: "g-lang", param: "language", label: I18N.t("Default UI Language"), options: APP.LANG_OPTIONS, selected: I18N.normalize(m.language) })}
+              ${I18N.getLang() !== I18N.normalize(m.language) ? `<button type="button" class="secondary sm" id="g-follow-language">${esc(I18N.t("useServerDefault"))}</button>` : ""}
+            </div>
             ${uiField({ id: "g-refresh", param: "ui_refresh_secs", type: "number", min: 0, max: 3600, label: I18N.t("Default UI Refresh (secs, 0=off)"), value: m.ui_refresh_secs ?? 2 })}
           </div>
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
@@ -275,9 +279,20 @@
 
     mountServerAppearance(cfg);
 
+    const followLanguage = () => {
+      APP.setServerUiDefaults({ language: m.language });
+      window.NZB_PREFS.set({ lang: "" });
+    };
+    document.getElementById("g-follow-language")?.addEventListener("click", followLanguage);
     bindMiscForm("cfg-general-form", {
-      okMsg: I18N.t("General settings saved (hot-applied)."),
-      restartMsg: I18N.t("General settings saved. Network changes (host/port/url_base) require a daemon restart to take effect."),
+      onSaved(key, value) {
+        // The form posts every field, including an unchanged server default.
+        if (key !== "language" || value === I18N.normalize(m.language)) return;
+        m.language = value;
+        followLanguage();
+      },
+      okMsg: "General settings saved (hot-applied).",
+      restartMsg: "General settings saved. Network changes (host/port/url_base) require a daemon restart to take effect.",
     });
 
     const bindRotate = (btnId, keyword, field, label, applyKey = false) => {
@@ -434,7 +449,7 @@
       </div>
     `;
     APP.bindActionButtons(host, [{ selector: "[data-browse-for]", onClick: (btn) => openDirBrowserModal(btn.dataset.browseFor, btn) }]);
-    bindMiscForm("cfg-folders-form", { okMsg: I18N.t("Folder settings saved."), reloadMeta: true });
+    bindMiscForm("cfg-folders-form", { okMsg: "Folder settings saved.", reloadMeta: true });
   }
 
   /* ==================== 3. SERVERS ==================== */
@@ -805,7 +820,7 @@
     };
     updateHretPreview();
     document.getElementById("sw-hret").addEventListener("input", updateHretPreview);
-    bindMiscForm("cfg-switches-form", { okMsg: I18N.t("Switches saved.") });
+    bindMiscForm("cfg-switches-form", { okMsg: "Switches saved." });
   }
 
   /* ==================== 6. SORTING ==================== */
@@ -1583,7 +1598,6 @@
     }
 
     document.querySelectorAll(".config-link[data-section]").forEach((el) => {
-      el.textContent = I18N.configLabel(el.dataset.section);
       const active = el.dataset.section === sec;
       el.classList.toggle("active", active);
       if (active) el.setAttribute("aria-current", "page");
