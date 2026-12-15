@@ -939,5 +939,6 @@ pub(super) fn make_test_queued_item(
         primary_auth_hit: None,
         saw_healthy_430: false,
         from_corrupt_failover: false,
+        retry_guard: None,
     }
 }

@@ -488,6 +488,7 @@ impl ProviderPool {
                                         primary_auth_hit: carried_auth.clone(),
                                         saw_healthy_430: false,
                                         from_corrupt_failover: false,
+                                        retry_guard: None,
                                     });
                                     batch_wakes[g].pushed += 1;
                                 }
@@ -690,6 +691,7 @@ impl ProviderPool {
                                     primary_auth_hit: carried_auth.take(),
                                     saw_healthy_430: false,
                                     from_corrupt_failover: is_corrupt_failover,
+                                    retry_guard: None,
                                 };
                                 st.queue.push_back(q);
                                 batch_wakes[g].pushed += 1;
@@ -1221,9 +1223,16 @@ pub(super) struct DynamicQueuedItem {
     pub(super) primary_auth_hit: Option<ProviderAuthFailure>,
     pub(super) saw_healthy_430: bool,
     pub(super) from_corrupt_failover: bool,
+    pub(super) retry_guard: Option<super::RetryingWorkGuard>,
 }
 
 impl DynamicQueuedItem {
+    #[inline]
+    pub(super) fn mark_retrying(&mut self, control: &StreamControl) {
+        if self.retry_guard.is_none() {
+            self.retry_guard = Some(control.enter_retrying_work(self.item.id));
+        }
+    }
     #[inline]
     pub(super) fn has_healthy_response(&self) -> bool {
         self.saw_healthy_430 || self.corrupt_payload_err.is_some() || self.from_corrupt_failover
@@ -1598,6 +1607,12 @@ pub(super) fn requeue_or_route_dynamic_item(
     terminal_errors: &mut Vec<TerminalErrorEntry>,
 ) {
     if st.has_untried_alive_provider(&item) {
+        if item.last_error.is_some()
+            || !item.tried_providers.is_empty()
+            || item.attempts_by_provider.iter().any(|&a| a > 0)
+        {
+            item.mark_retrying(control);
+        }
         st.queue.push_front(item);
         return;
     }
@@ -1822,13 +1837,14 @@ pub(super) async fn pop_or_wait_dynamic_work(
 pub(super) fn route_dynamic_after_provider_done(
     escalate_limit: LimitEscalator<'_>,
     st: &mut DynamicGroupState,
-    item: DynamicQueuedItem,
+    mut item: DynamicQueuedItem,
     downstream_groups: &[NextDynamicGroup],
     control: &StreamControl,
     internal_stop: &AtomicBool,
     terminal_errors: &mut Vec<TerminalErrorEntry>,
 ) {
     if st.has_untried_alive_provider(&item) {
+        item.mark_retrying(control);
         st.queue.push_back(item);
         return;
     }
@@ -1849,6 +1865,7 @@ pub(super) fn route_dynamic_after_provider_done(
             .zip(done_providers.iter())
             .any(|(&alive, &done)| alive && !done)
         {
+            item.mark_retrying(control);
             let forwarded = DynamicQueuedItem {
                 item: item.item,
                 group: item.group,
@@ -1863,6 +1880,7 @@ pub(super) fn route_dynamic_after_provider_done(
                 primary_auth_hit: carried_auth,
                 saw_healthy_430: item.saw_healthy_430,
                 from_corrupt_failover: item.from_corrupt_failover,
+                retry_guard: item.retry_guard,
             };
             nst.queue.push_back(forwarded);
             drop(nst);

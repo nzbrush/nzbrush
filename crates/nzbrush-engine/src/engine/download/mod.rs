@@ -1166,6 +1166,11 @@ impl SegmentDispatchSlab {
     }
 
     #[inline]
+    fn try_get(&self, id: usize) -> Option<&SegmentDispatchMeta> {
+        self.slots.get(id).and_then(Option::as_ref)
+    }
+
+    #[inline]
     fn get_mut(&mut self, id: usize) -> &mut SegmentDispatchMeta {
         self.slots[id]
             .as_mut()

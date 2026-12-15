@@ -18,7 +18,9 @@ pub use runtime::ProviderRuntime;
 use crate::client::NntpConnection;
 use crate::protocol::{NntpError, NntpResult};
 use crate::throttle::BandwidthLimiter;
-use adaptive_depth::{BackpressureTelemetry, StarvationWaitTracker};
+use adaptive_depth::{
+    BackpressureTelemetry, RetryingWorkGuard, RetryingWorkTracker, StarvationWaitTracker,
+};
 use jiff::civil::Date;
 use jiff::Timestamp;
 use nzbrush_core::config::{redact_urls_in_text, ProxyConfig, ServerConfig};
@@ -87,6 +89,7 @@ pub struct StreamControl {
     pub abort_reads: Arc<AtomicBool>,
     pub notify: Arc<Notify>,
     starvation_tracker: Arc<StarvationWaitTracker>,
+    retrying_tracker: Arc<RetryingWorkTracker>,
 }
 
 impl Default for StreamControl {
@@ -102,7 +105,23 @@ impl StreamControl {
             abort_reads: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             starvation_tracker: Arc::new(StarvationWaitTracker::new()),
+            retrying_tracker: Arc::new(RetryingWorkTracker::new()),
         }
+    }
+
+    #[inline]
+    pub fn has_retrying_work(&self) -> bool {
+        self.retrying_tracker.has_active()
+    }
+
+    #[inline]
+    pub fn for_each_retrying_work_id(&self, f: impl FnMut(usize)) {
+        self.retrying_tracker.for_each_active(f);
+    }
+
+    #[inline]
+    fn enter_retrying_work(&self, work_id: usize) -> RetryingWorkGuard {
+        self.retrying_tracker.enter(work_id)
     }
 
     #[inline]

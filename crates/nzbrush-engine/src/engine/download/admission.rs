@@ -1,7 +1,8 @@
 use super::super::checkpoint::ActiveFileState;
-use super::SegmentDispatchSlab;
-use nzbrush_nntp::pool::{DynamicWorkItem, StarvationPhase};
+use super::{DownloadPipelineTelemetry, SegmentDispatchSlab, TelemetryEvent};
+use nzbrush_nntp::pool::{DynamicWorkItem, StarvationPhase, StreamControl};
 use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 /// Remaining-segment threshold at or below which an active file may enter `Draining` state,
 /// releasing a normal active file slot on HDD while waiting on tail straggler segments.
@@ -52,11 +53,12 @@ pub(super) fn is_file_draining_fields(
 }
 
 #[inline]
-pub(super) fn is_file_draining(af: &ActiveFileState) -> bool {
+pub(super) fn is_file_draining(af: &ActiveFileState, has_nntp_retry: bool) -> bool {
+    let total_pending_retries = af.pending_retry_segments + usize::from(has_nntp_retry);
     is_file_draining_fields(
         af.remaining_segments,
         af.undispatched_segments,
-        af.pending_retry_segments,
+        total_pending_retries,
         af.assembler.cached_bytes(),
         af.awaiting_finalize_op.is_some(),
     )
@@ -64,10 +66,22 @@ pub(super) fn is_file_draining(af: &ActiveFileState) -> bool {
 
 pub(super) fn classify_active_files(
     active_files: &HashMap<usize, ActiveFileState>,
+    dispatch_meta: &SegmentDispatchSlab,
+    control: &StreamControl,
 ) -> FileAdmissionSnapshot {
+    let mut nntp_retrying_files: Vec<usize> = Vec::new();
+    if control.has_retrying_work() {
+        control.for_each_retrying_work_id(|work_id| {
+            if let Some(meta) = dispatch_meta.try_get(work_id) {
+                nntp_retrying_files.push(meta.file_index);
+            }
+        });
+    }
     let mut draining = 0usize;
     for af in active_files.values() {
-        if is_file_draining(af) {
+        let has_nntp_retry =
+            !nntp_retrying_files.is_empty() && nntp_retrying_files.contains(&af.file.file_index);
+        if is_file_draining(af, has_nntp_retry) {
             draining += 1;
         }
     }
@@ -77,6 +91,51 @@ pub(super) fn classify_active_files(
         draining,
         total_files,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_wait_admission_telemetry(
+    control: &StreamControl,
+    work_tx_open: bool,
+    has_pending_files: bool,
+    par2_barrier_active: bool,
+    ready_to_send_empty: bool,
+    budget_blocked: bool,
+    has_dispatch_budget_headroom: bool,
+    disk_backpressured: bool,
+    handle_permits_available: bool,
+    post_snapshot: FileAdmissionSnapshot,
+    policy: FileAdmissionPolicy,
+    file_admission_blocked_since: &mut Option<Instant>,
+    telemetry: &mut DownloadPipelineTelemetry,
+) {
+    let active_sending = !control.is_stop_sending() && work_tx_open;
+    let admission_blocked_now = active_sending
+        && is_file_admission_blocked(
+            has_pending_files,
+            par2_barrier_active,
+            ready_to_send_empty,
+            has_dispatch_budget_headroom,
+            disk_backpressured,
+            post_snapshot,
+            policy,
+            handle_permits_available,
+        );
+    if admission_blocked_now {
+        file_admission_blocked_since.get_or_insert_with(Instant::now);
+    } else if let Some(since) = file_admission_blocked_since.take() {
+        telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+    }
+    let extra_suppressed =
+        is_extra_admission_suppressed_by_disk_bp(post_snapshot, policy, disk_backpressured);
+    control.set_starvation_phase(classify_starvation_phase(
+        !active_sending,
+        has_pending_files,
+        ready_to_send_empty,
+        budget_blocked,
+        has_dispatch_budget_headroom,
+        extra_suppressed,
+    ));
 }
 
 #[inline]

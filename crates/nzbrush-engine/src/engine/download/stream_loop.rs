@@ -501,7 +501,8 @@ impl NzbEngine {
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
-                    let admit_snap = admission::classify_active_files(&active_files);
+                    let admit_snap =
+                        admission::classify_active_files(&active_files, &dispatch_meta, &control);
                     let disk_bp_for_admit = disk_coord
                         .queue_budget(awaiting_fail_fast_for_admit)
                         .disk_backpressured;
@@ -606,7 +607,11 @@ impl NzbEngine {
                     {
                         telemetry.record(TelemetryEvent::ExtraAdmission);
                     }
-                    disk_coord.observe_active_files(&active_files);
+                    disk_coord.observe_admission_snapshot(admission::classify_active_files(
+                        &active_files,
+                        &dispatch_meta,
+                        &control,
+                    ));
                 }
 
                 if early_outcome.is_some() {
@@ -749,9 +754,10 @@ impl NzbEngine {
                 can_dispatch_work: disk_ok_for_wait,
                 disk_backpressured: disk_bp_for_wait,
             } = disk_coord.queue_budget(awaiting_fail_fast_for_wait);
-            let post_snapshot = admission::classify_active_files(&active_files);
+            let post_snapshot =
+                admission::classify_active_files(&active_files, &dispatch_meta, &control);
             telemetry.record(TelemetryEvent::DrainingFiles(post_snapshot.draining));
-            disk_coord.observe_active_files(&active_files);
+            disk_coord.observe_admission_snapshot(post_snapshot);
 
             let par2_barrier_active = par2_pending_files > 0
                 && !pending_files
@@ -788,37 +794,21 @@ impl NzbEngine {
             let handle_permits_available = (active_files.is_empty()
                 && pending_finalizations.is_empty())
                 || self.open_handles_sem.available_permits() > 0;
-            let admission_blocked_now = !control.is_stop_sending()
-                && work_tx.is_some()
-                && admission::is_file_admission_blocked(
-                    !pending_files.is_empty(),
-                    par2_barrier_active,
-                    ready_to_send.is_empty(),
-                    has_dispatch_budget_headroom,
-                    disk_bp_for_wait,
-                    post_snapshot,
-                    admission_policy,
-                    handle_permits_available,
-                );
-            if admission_blocked_now {
-                file_admission_blocked_since.get_or_insert_with(Instant::now);
-            } else if let Some(since) = file_admission_blocked_since.take() {
-                telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
-            }
-            let extra_admission_suppressed_by_disk_bp =
-                admission::is_extra_admission_suppressed_by_disk_bp(
-                    post_snapshot,
-                    admission_policy,
-                    disk_bp_for_wait,
-                );
-            control.set_starvation_phase(admission::classify_starvation_phase(
-                control.is_stop_sending() || work_tx.is_none(),
+            admission::update_wait_admission_telemetry(
+                &control,
+                work_tx.is_some(),
                 !pending_files.is_empty(),
+                par2_barrier_active,
                 ready_to_send.is_empty(),
                 budget_blocked_since.is_some(),
                 has_dispatch_budget_headroom,
-                extra_admission_suppressed_by_disk_bp,
-            ));
+                disk_bp_for_wait,
+                handle_permits_available,
+                post_snapshot,
+                admission_policy,
+                &mut file_admission_blocked_since,
+                &mut telemetry,
+            );
 
             enum StepEvent {
                 DiskWrite(DiskEventStep),

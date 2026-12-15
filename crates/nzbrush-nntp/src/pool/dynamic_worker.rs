@@ -1092,6 +1092,7 @@ impl ProviderPool {
                         }
                     }
 
+                    drop(current.retry_guard.take());
                     current.push_tried_provider(env.srv_name());
                     let work_res = FetchWorkResult {
                         id: current.item.id,

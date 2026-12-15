@@ -197,3 +197,25 @@ async fn starvation_phase_tracker_splits_continuous_wait_across_runnable_budget_
         "2 waiters * ~25ms should accumulate >= 30ms tail, got {tail_us}"
     );
 }
+
+#[test]
+fn retrying_work_tracker_deduplicates_multi_hop_and_clears_on_drop() {
+    let control = StreamControl::new();
+    assert!(!control.has_retrying_work());
+
+    let mut q = make_test_queued_item(42, "<seg42@test>", 2);
+    q.mark_retrying(&control);
+    // Repeated mark_retrying across additional provider hops must not double-count or overwrite.
+    q.mark_retrying(&control);
+    assert!(control.has_retrying_work());
+
+    let mut seen = Vec::new();
+    control.for_each_retrying_work_id(|id| seen.push(id));
+    assert_eq!(seen, vec![42]);
+
+    drop(q);
+    assert!(!control.has_retrying_work());
+    seen.clear();
+    control.for_each_retrying_work_id(|id| seen.push(id));
+    assert!(seen.is_empty());
+}

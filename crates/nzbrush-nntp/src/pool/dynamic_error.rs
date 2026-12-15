@@ -627,6 +627,7 @@ impl ProviderPool {
                                 item.connection_limit_hit = Some(escalated_tu.clone());
                             }
                             if st.has_untried_alive_provider(&item) {
+                                item.mark_retrying(ctx.control);
                                 keep.push_back(item);
                             } else {
                                 route_dynamic_after_provider_done(

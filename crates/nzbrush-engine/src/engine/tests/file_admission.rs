@@ -300,3 +300,141 @@ async fn hdd_corrupt_failover_retry_demotes_draining_file_back_to_normal_active(
         );
     }
 }
+
+async fn assert_nntp_internal_failover_blocks_draining_admission(
+    tag: &str,
+    articles_per_request: usize,
+    missing_on_primary: bool,
+) {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..7)
+        .map(|i| {
+            (
+                format!("{tag}_{i:02}.bin"),
+                deterministic_payload((7000 + i) as u64, 4 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let (xml, clean_bodies, mids) = build_yenc_nzb(tag, &refs);
+
+    let mut primary_bodies = clean_bodies.clone();
+    // Target File 0's first segment (`mids[0][0]`) so it is always at the head of a socket
+    // (never pipelined behind a gated segment even when `articles_per_request >= 2`).
+    let failover_target = mids[0][0].clone();
+    if missing_on_primary {
+        // Primary returns 430 ArticleNotFound -> NNTP worker fails over internally to backup.
+        primary_bodies.remove(&failover_target);
+    } else {
+        // Primary returns corrupt CRC with inline yEnc decoding (`articles_per_request >= 2`)
+        // -> NNTP worker detects CRC error and fails over internally to backup.
+        let orig = primary_bodies.get_mut(&failover_target).unwrap();
+        if let Some(pos) = orig.windows(7).position(|w| w == b"pcrc32=") {
+            orig[pos + 7] = if orig[pos + 7] == b'0' { b'1' } else { b'0' };
+        }
+    }
+
+    // Gate File 0's segs 1..=2 (seg 3 finishes cleanly, so File 0 starts with remaining == 3:
+    // seg 0 on backup + segs 1..=2 on primary) and segs 1..=3 on files 1..5 (`remaining >= 3`).
+    let mut primary_gated = vec![mids[0][1].clone(), mids[0][2].clone()];
+    for mid_list in &mids[1..6] {
+        primary_gated.extend(mid_list[1..=3].iter().cloned());
+    }
+    let primary_srv = MockNntpTestServer::builder(primary_bodies)
+        .gate_mids(primary_gated)
+        .spawn()
+        .await;
+    let backup_srv = MockNntpTestServer::builder(clean_bodies)
+        .gate_mids(vec![failover_target.clone()])
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .add_server(primary_srv.sim_server("primary", 0, 32))
+        .add_server(backup_srv.sim_server("backup", 1, 4))
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_open_file_handles = 16;
+            cfg.articles_per_request = articles_per_request;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb(&format!("{tag}.nzb"), &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        backup_srv.wait_for_hit(&failover_target),
+    )
+    .await
+    .expect("expected NNTP-internal failover to reach backup provider");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        primary_srv.wait_for_hit(&mids[0][1]),
+    )
+    .await
+    .expect("expected File 0 seg 1 gate on primary");
+    for mid_list in &mids[1..6] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            primary_srv.wait_for_hit(&mid_list[1]),
+        )
+        .await
+        .expect("expected active file gated segment on primary");
+    }
+
+    // Release File 0 seg 1 -> File 0 now has remaining == 2 (seg 0 on backup + seg 2 on primary),
+    // undispatched == 0, Engine pending_retry_segments == 0, while NNTP-internal failover is active!
+    primary_srv.release_mid(&mids[0][1]);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        primary_srv.request_count_for(&mids[6][0]),
+        0,
+        "{tag}: file_06 must NOT be admitted while File 0 has an active NNTP-internal retry on backup"
+    );
+
+    // Releasing backup clears the NNTP retry guard and brings File 0 to remaining == 1 -> Draining!
+    backup_srv.release_mid(&failover_target);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        primary_srv.wait_for_hit(&mids[6][0]),
+    )
+    .await
+    .expect("file_06 must be admitted once File 0's NNTP-internal backup retry finishes");
+
+    backup_srv.release_all();
+    primary_srv.release_all();
+    dl_task.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, expected) in &specs {
+        assert_eq!(
+            &std::fs::read(out_dir.join(fname)).unwrap(),
+            expected,
+            "byte mismatch on {fname}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hdd_nntp_inline_corrupt_failover_blocks_draining_admission() {
+    assert_nntp_internal_failover_blocks_draining_admission("hdd_inline_crc_failover", 2, false)
+        .await;
+}
+
+#[tokio::test]
+async fn hdd_nntp_430_failover_blocks_draining_admission() {
+    assert_nntp_internal_failover_blocks_draining_admission("hdd_430_failover", 1, true).await;
+}

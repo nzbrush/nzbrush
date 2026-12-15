@@ -1,6 +1,6 @@
 use super::super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
 use super::super::*;
-use super::admission::{classify_active_files, FileAdmissionPolicy};
+use super::admission::{FileAdmissionPolicy, FileAdmissionSnapshot};
 use super::{DownloadPipelineLimits, DownloadPipelineTelemetry, TelemetryEvent};
 #[cfg(test)]
 use nzbrush_core::storage::ResolvedStorageProfile;
@@ -219,11 +219,15 @@ impl DiskWriteCoordinator {
     }
 
     #[inline]
-    pub(super) fn observe_active_files(&mut self, active_files: &HashMap<usize, ActiveFileState>) {
-        let snap = classify_active_files(active_files);
-        if snap.total_files > self.peak_active_files {
-            self.peak_active_files = snap.total_files;
+    fn observe_active_file_count(&mut self, total_files: usize) {
+        if total_files > self.peak_active_files {
+            self.peak_active_files = total_files;
         }
+    }
+
+    #[inline]
+    pub(super) fn observe_admission_snapshot(&mut self, snap: FileAdmissionSnapshot) {
+        self.observe_active_file_count(snap.total_files);
         if snap.normal_active > self.peak_normal_active_files {
             self.peak_normal_active_files = snap.normal_active;
         }
@@ -247,7 +251,7 @@ impl DiskWriteCoordinator {
         open_handles_capacity: usize,
     ) -> std::result::Result<DiskPollStep, DownloadPhaseOutcome> {
         self.drain_deferred_flushes(active_files);
-        self.observe_active_files(active_files);
+        self.observe_active_file_count(active_files.len());
         if let Some(err_out) = self.latched_error.take() {
             return Err(err_out);
         }
@@ -421,7 +425,7 @@ impl DiskWriteCoordinator {
         inflight_byte_budget: usize,
         finalize_if_complete: bool,
     ) -> Result<()> {
-        self.observe_active_files(active_files);
+        self.observe_active_file_count(active_files.len());
         let thresholds = caching_files_if_accepted
             .map(|caching| self.flush_and_spill_bytes(cfg, caching, inflight_byte_budget));
         if let Some(af) = active_files.get_mut(&file_idx) {
@@ -603,7 +607,7 @@ impl DiskWriteCoordinator {
         telemetry: &mut DownloadPipelineTelemetry,
     ) -> Option<DiskEventStep> {
         let ev = self.event_rx.recv().await?;
-        self.observe_active_files(active_files);
+        self.observe_active_file_count(active_files.len());
         Some(self.handle_stream_event(ev, active_files, telemetry))
     }
 
@@ -983,7 +987,7 @@ impl DiskWriteCoordinator {
         deferred_tentative: &mut [DeferredTentativeFile],
         telemetry: &mut DownloadPipelineTelemetry,
     ) -> Option<DownloadPhaseOutcome> {
-        self.observe_active_files(active_files);
+        self.observe_active_file_count(active_files.len());
         if abort {
             self.abort_and_join(active_files, telemetry).await;
             None

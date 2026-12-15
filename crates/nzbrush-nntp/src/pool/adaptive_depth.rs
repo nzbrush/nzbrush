@@ -1,5 +1,7 @@
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Automatic upper ceiling when `ServerConfig::max_pipeline_depth == 0`.
@@ -164,6 +166,67 @@ impl StarvationWaitTracker {
         let mut st = self.state.lock();
         Self::advance(&mut st, Instant::now());
         (st.runnable_us, st.budget_us, st.tail_us)
+    }
+}
+
+/// Tracks `work_id`s currently undergoing NNTP-internal retry or cross-provider failover.
+/// The hot-path `has_active()` check is a single `AtomicUsize::load(Acquire)` with zero locking
+/// whenever no segments are retrying.
+#[derive(Debug, Default)]
+pub(super) struct RetryingWorkTracker {
+    active_count: AtomicUsize,
+    work_ids: Mutex<HashSet<usize>>,
+}
+
+impl RetryingWorkTracker {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn enter(self: &Arc<Self>, work_id: usize) -> RetryingWorkGuard {
+        let mut ids = self.work_ids.lock();
+        if ids.insert(work_id) {
+            self.active_count.store(ids.len(), Ordering::Release);
+        }
+        RetryingWorkGuard {
+            work_id,
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn leave(&self, work_id: usize) {
+        let mut ids = self.work_ids.lock();
+        if ids.remove(&work_id) {
+            self.active_count.store(ids.len(), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) fn for_each_active(&self, mut f: impl FnMut(usize)) {
+        if !self.has_active() {
+            return;
+        }
+        let ids = self.work_ids.lock();
+        for &id in ids.iter() {
+            f(id);
+        }
+    }
+}
+
+/// RAII guard clearing a `work_id` from [`RetryingWorkTracker`] on completion, cancellation,
+/// abort, or drop.
+pub(super) struct RetryingWorkGuard {
+    work_id: usize,
+    tracker: Arc<RetryingWorkTracker>,
+}
+
+impl Drop for RetryingWorkGuard {
+    fn drop(&mut self) {
+        self.tracker.leave(self.work_id);
     }
 }
 
