@@ -24,7 +24,7 @@ use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
 use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
 use crate::postproc::{
-    extract_braced_password_after_cat_prefix, run_post_processing_with_publish_lock,
+    extract_braced_password_after_cat_prefix, run_post_processing_for_lane,
     sanitize_error_paths_for_config, split_leading_category_prefix, Par2RecoveryFetchReport,
     Par2VolumeFetcher, PostProcResult,
 };
@@ -303,13 +303,31 @@ pub(super) struct PendingPostProcData {
     download_duration_ms: u64,
     bytes_tried: u64,
     dl_perf: Option<checkpoint::DownloadPerfSnapshot>,
+    fast_lane_disqualified: bool,
+}
+
+pub(super) fn is_nested_par2_path(path: &Path) -> bool {
+    crate::postproc::is_par2_file_path(path)
+        || path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(nzbrush_core::par2::is_par2_filename)
+}
+
+fn is_nested_archive_path(path: &Path) -> bool {
+    crate::postproc::is_archive_or_volume_path(path)
+        || nzbrush_core::rar_recovery::is_rar_rev_file(path)
 }
 
 impl PendingPostProcData {
     /// Conservative fast-lane check: Direct Unpack completed cleanly with zero missing segments,
-    /// zero streaming PAR2 slice mismatches, zero corrupt files, and zero aborted multi-set slots.
-    pub(super) fn is_fast_lane_eligible(&self) -> bool {
-        if self.segments_missing > 0 || self.streaming_par2.has_failed_slices() {
+    /// zero streaming PAR2 slice mismatches, zero corrupt files, zero aborted multi-set slots,
+    /// no nested `.par2` files, and (when `cfg.recursive_unpack` is enabled) no nested archives.
+    pub(super) fn is_fast_lane_eligible(&self, cfg: &Config) -> bool {
+        if self.fast_lane_disqualified
+            || self.segments_missing > 0
+            || self.streaming_par2.has_failed_slices()
+        {
             return false;
         }
         let Some(ref report) = self.direct_unpack_report else {
@@ -318,14 +336,31 @@ impl PendingPostProcData {
         if !report.corrupt_files.is_empty() {
             return false;
         }
-        if report
-            .direct_unpack_multiset
-            .as_ref()
-            .is_some_and(|m| m.aborted_sets_count > 0 || m.had_partial_set_abort)
-        {
-            return false;
+        let mut extracted_count = 0usize;
+        let mut source_count = report.source_volumes.len();
+        for ef in &report.extracted_files {
+            extracted_count += 1;
+            if is_nested_par2_path(ef) || (cfg.recursive_unpack && is_nested_archive_path(ef)) {
+                return false;
+            }
         }
-        true
+        if let Some(ref multiset) = report.direct_unpack_multiset {
+            if multiset.aborted_sets_count > 0 || multiset.had_partial_set_abort {
+                return false;
+            }
+            for set in &multiset.completed_sets {
+                source_count += set.source_volumes.len();
+                for ef in &set.extracted_files {
+                    extracted_count += 1;
+                    if is_nested_par2_path(ef)
+                        || (cfg.recursive_unpack && is_nested_archive_path(ef))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        extracted_count > 0 && source_count > 0
     }
 }
 
@@ -426,11 +461,17 @@ pub struct NzbEngine {
     /// single-set volume count, and active background OS worker teardown barriers.
     pub(in crate::engine) direct_unpack_progress: DirectUnpackProgressMap,
     active_postproc_ids: Mutex<HashSet<String>>,
+    /// Serializes post-processing selection and claim across concurrent standard and fast-lane
+    /// workers so a stalled worker never re-claims a job from a stale `Verifying` snapshot.
+    postproc_claim_lock: Mutex<()>,
+    /// Monotonic token distinguishing consecutive post-processing claims of the same `nzo_id`.
+    next_postproc_claim_token: AtomicU64,
     /// Serializes atomic final destination slot selection & rename across concurrent post-processing
     /// workers (standard + fast-lane) so identical sanitized job names never collide or clobber.
     publish_lock: Arc<Mutex<()>>,
-    /// Stop flags of running post-processing workers (see [`PostProcCancel`]).
-    postproc_cancel: Mutex<HashMap<String, PostProcCancel>>,
+    /// Stop flags of running post-processing workers keyed by `nzo_id` and claim token
+    /// (see [`PostProcCancel`]).
+    postproc_cancel: Mutex<HashMap<String, (u64, PostProcCancel)>>,
 
     global_paused: AtomicBool,
     pp_paused: AtomicBool,
@@ -509,6 +550,8 @@ pub struct NzbEngine {
     #[cfg(test)]
     pub(super) postproc_before_run_hook: Mutex<Option<PostProcBeforeRunHook>>,
     #[cfg(test)]
+    pub(super) postproc_claim_after_select_hook: Mutex<Option<PostQueryHook>>,
+    #[cfg(test)]
     pause_drain_grace: Mutex<Option<Duration>>,
 }
 
@@ -582,7 +625,7 @@ impl NzbEngine {
             self.store.get_job(nzo_id),
             Ok(Some(ref job)) if job.status.is_postproc()
         );
-        if let Some(c) = self.postproc_cancel.lock().get(nzo_id) {
+        if let Some((_, c)) = self.postproc_cancel.lock().get(nzo_id) {
             c.user.store(true, Ordering::SeqCst);
             c.stop.store(true, Ordering::SeqCst);
             return true;
@@ -596,8 +639,8 @@ impl NzbEngine {
         self.postproc_cancel
             .lock()
             .iter()
-            .filter(|(_, c)| c.fetch.active.load(Ordering::Acquire))
-            .map(|(id, c)| (id.clone(), c.fetch.snapshot()))
+            .filter(|(_, (_, c))| c.fetch.active.load(Ordering::Acquire))
+            .map(|(id, (_, c))| (id.clone(), c.fetch.snapshot()))
             .collect()
     }
 

@@ -38,22 +38,101 @@ pub(super) fn has_custom_pp_script(script: &str) -> bool {
 }
 
 impl NzbEngine {
-    fn is_job_fast_lane_eligible(&self, job: &JobRecord) -> bool {
+    fn is_job_fast_lane_eligible(&self, job: &JobRecord, cfg: &Config) -> bool {
         if has_custom_pp_script(&job.script) {
             return false;
         }
         if job.pp_level == PostProcessLevel::Download {
-            return true;
+            return !self
+                .pending_postproc
+                .lock()
+                .get(&job.nzo_id)
+                .is_some_and(|d| d.fast_lane_disqualified);
         }
-        self.pending_postproc
-            .lock()
-            .get(&job.nzo_id)
-            .is_some_and(PendingPostProcData::is_fast_lane_eligible)
+        let covered_sources: Vec<PathBuf> = {
+            let pending = self.pending_postproc.lock();
+            let Some(data) = pending.get(&job.nzo_id) else {
+                return false;
+            };
+            if !data.is_fast_lane_eligible(cfg) {
+                return false;
+            }
+            let Some(ref report) = data.direct_unpack_report else {
+                return false;
+            };
+            let mut srcs = report.source_volumes.clone();
+            if let Some(ref multiset) = report.direct_unpack_multiset {
+                for set in &multiset.completed_sets {
+                    srcs.extend(set.source_volumes.iter().cloned());
+                }
+            }
+            srcs
+        };
+
+        let mut covered_set: HashSet<PathBuf> = HashSet::with_capacity(covered_sources.len() * 2);
+        for src in covered_sources {
+            crate::postproc::insert_normalized_path(&mut covered_set, src);
+        }
+        let covered_index = crate::postproc::PathMatchIndex::from_set(&covered_set);
+
+        let Ok(job_files) = self.store.get_job_files(&job.nzo_id) else {
+            return false;
+        };
+        for f in &job_files {
+            if f.deleted || f.is_par2 || f.is_par2_recovery {
+                continue;
+            }
+            let path = job.work_dir.join(&f.filename);
+            if covered_index.contains(&path) {
+                continue;
+            }
+            if crate::postproc::is_archive_or_volume_path(&path) {
+                return false;
+            }
+        }
+
+        if job.work_dir.is_dir() {
+            let Ok(work_files) = crate::postproc::list_non_meta_files(&job.work_dir) else {
+                return false;
+            };
+            for path in work_files {
+                if covered_index.contains(&path) || is_nested_par2_path(&path) {
+                    continue;
+                }
+                if crate::postproc::is_archive_or_volume_path(&path) {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
-    /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
-    /// When `fast_lane_only` is `true`, only selects jobs that satisfy strict fast-lane criteria.
-    pub(super) fn select_next_postproc_job(&self, fast_lane_only: bool) -> Result<Option<JobRecord>> {
+    fn is_postproc_candidate_runnable(
+        &self,
+        job: &JobRecord,
+        fast_lane_only: bool,
+        cfg: &Config,
+        active_dl: &HashSet<String>,
+        active_pp: &HashSet<String>,
+        pp_provider_paused: Option<&HashSet<String>>,
+    ) -> bool {
+        job.status == JobStatus::Verifying
+            && !job.paused
+            && !self.paused_jobs.contains(&job.nzo_id)
+            && !self.is_job_cancelled(&job.nzo_id)
+            && !active_dl.contains(&job.nzo_id)
+            && !active_pp.contains(&job.nzo_id)
+            && !self.is_job_provider_deferred(&job.nzo_id)
+            && !pp_provider_paused.is_some_and(|s| s.contains(&job.nzo_id))
+            && (!fast_lane_only || self.is_job_fast_lane_eligible(job, cfg))
+    }
+
+    fn select_next_postproc_job_unlocked(
+        &self,
+        fast_lane_only: bool,
+        cfg: &Config,
+    ) -> Result<Option<JobRecord>> {
         if self.pp_paused.load(Ordering::SeqCst) || self.is_shutdown_requested() {
             return Ok(None);
         }
@@ -63,76 +142,124 @@ impl NzbEngine {
         }
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
-        let pp_provider_paused = self.pp_provider_paused_jobs.lock().clone();
-        let provider_paused = self.is_provider_fetch_paused();
+        let pp_provider_paused = self
+            .is_provider_fetch_paused()
+            .then(|| self.pp_provider_paused_jobs.lock().clone());
 
         for job in jobs {
-            if job.status == JobStatus::Verifying
-                && !job.paused
-                && !active_dl.contains(&job.nzo_id)
-                && !active_pp.contains(&job.nzo_id)
-                && !self.is_job_provider_deferred(&job.nzo_id)
-                && !(provider_paused && pp_provider_paused.contains(&job.nzo_id))
-                && (!fast_lane_only || self.is_job_fast_lane_eligible(&job))
-            {
+            if self.is_postproc_candidate_runnable(
+                &job,
+                fast_lane_only,
+                cfg,
+                &active_dl,
+                &active_pp,
+                pp_provider_paused.as_ref(),
+            ) {
                 return Ok(Some(job));
             }
         }
         Ok(None)
     }
 
-    /// Atomically select and claim the next eligible post-processing job into `active_postproc_ids`
-    /// and register its [`PostProcCancel`] handle before returning.
-    ///
-    /// If a sibling post-processing worker claims the selected `nzo_id` between selection and
-    /// insertion, this retries selection immediately so remaining eligible jobs are never skipped.
-    pub(super) fn claim_next_postproc_job(
+    /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
+    /// When `fast_lane_only` is `true`, only selects jobs that satisfy strict fast-lane criteria.
+    pub(super) fn select_next_postproc_job(&self, fast_lane_only: bool) -> Result<Option<JobRecord>> {
+        let cfg = self.config_snapshot();
+        self.select_next_postproc_job_unlocked(fast_lane_only, &cfg)
+    }
+
+    /// Atomically select, re-validate from fresh store state, and claim the next eligible
+    /// post-processing job into `active_postproc_ids` while registering its unique claim token
+    /// and [`PostProcCancel`] handle under `postproc_claim_lock`.
+    pub(in crate::engine) fn claim_next_postproc_job(
         &self,
         fast_lane_only: bool,
-    ) -> Result<Option<(JobRecord, PostProcCancel)>> {
-        loop {
-            let Some(job) = self.select_next_postproc_job(fast_lane_only)? else {
+    ) -> Result<Option<(JobRecord, u64, PostProcCancel)>> {
+        const MAX_CLAIM_RETRIES: usize = 64;
+        let _claim_guard = self.postproc_claim_lock.lock();
+        for _ in 0..MAX_CLAIM_RETRIES {
+            let cfg = self.config_snapshot();
+            let Some(candidate) = self.select_next_postproc_job_unlocked(fast_lane_only, &cfg)?
+            else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            if let Some(hook) = self.postproc_claim_after_select_hook.lock().clone() {
+                hook(&candidate.nzo_id);
+            }
+            if self.pp_paused.load(Ordering::SeqCst) || self.is_shutdown_requested() {
+                return Ok(None);
+            }
+            let Some(fresh) = self.store.get_job(&candidate.nzo_id)? else {
+                continue;
+            };
+            let fresh_cfg = self.config_snapshot();
+            let provider_paused = self.is_provider_fetch_paused();
+            let pp_provider_paused = self.pp_provider_paused_jobs.lock().clone();
+            if fresh.status != JobStatus::Verifying
+                || fresh.paused
+                || self.paused_jobs.contains(&fresh.nzo_id)
+                || self.is_job_cancelled(&fresh.nzo_id)
+                || self.is_job_provider_deferred(&fresh.nzo_id)
+                || (provider_paused && pp_provider_paused.contains(&fresh.nzo_id))
+                || (fast_lane_only && !self.is_job_fast_lane_eligible(&fresh, &fresh_cfg))
+            {
+                continue;
+            }
+
             let pp_cancel = PostProcCancel::default();
-            let claimed = {
-                let mut active = self.active_postproc_ids.lock();
-                if active.insert(job.nzo_id.clone()) {
-                    // The cancel handle is registered with the claim, before the History row shows
-                    // the job as running, so a `cancel_pp` that sees it running always reaches it.
-                    self.postproc_cancel
-                        .lock()
-                        .insert(job.nzo_id.clone(), pp_cancel.clone());
-                    true
+            let claimed_token = {
+                // Lock order matches `admin::retry::apply_retry_in_place`:
+                // `active_download_ids` -> `active_postproc_ids` -> `postproc_cancel`.
+                let active_dl = self.active_download_ids.lock();
+                if active_dl.contains(&fresh.nzo_id) {
+                    None
                 } else {
-                    false
+                    let mut active_pp = self.active_postproc_ids.lock();
+                    if active_pp.insert(fresh.nzo_id.clone()) {
+                        let token = self
+                            .next_postproc_claim_token
+                            .fetch_add(1, Ordering::Relaxed);
+                        // The cancel handle is registered with the claim, before the History row
+                        // shows the job as running, so a `cancel_pp` that sees it running always
+                        // reaches it.
+                        self.postproc_cancel
+                            .lock()
+                            .insert(fresh.nzo_id.clone(), (token, pp_cancel.clone()));
+                        Some(token)
+                    } else {
+                        None
+                    }
                 }
             };
-            if claimed {
-                return Ok(Some((job, pp_cancel)));
+            if let Some(claim_token) = claimed_token {
+                return Ok(Some((fresh, claim_token, pp_cancel)));
             }
         }
+        Ok(None)
     }
 
     /// Execute the post-processing phase (verify -> repair -> unpack -> script -> publish)
     /// for the next job waiting in `JobStatus::Verifying`.
     /// Runs independently and concurrently with `download_next_job()`.
     pub async fn postproc_next_job(&self) -> Result<bool> {
-        let Some((job, pp_cancel)) = self.claim_next_postproc_job(false)? else {
+        let Some((job, claim_token, pp_cancel)) = self.claim_next_postproc_job(false)? else {
             self.check_idle_and_end_of_queue().await?;
             return Ok(false);
         };
-        self.run_claimed_postproc_job(job, pp_cancel, false).await
+        self.run_claimed_postproc_job(job, claim_token, pp_cancel, false)
+            .await
     }
 
     /// Execute the post-processing phase for the next fast-lane-eligible job waiting in
     /// `JobStatus::Verifying` without waiting behind a heavy repair/unpack job on the standard lane.
     pub async fn postproc_next_fast_job(&self) -> Result<bool> {
-        let Some((job, pp_cancel)) = self.claim_next_postproc_job(true)? else {
+        let Some((job, claim_token, pp_cancel)) = self.claim_next_postproc_job(true)? else {
             self.check_idle_and_end_of_queue().await?;
             return Ok(false);
         };
-        self.run_claimed_postproc_job(job, pp_cancel, true).await
+        self.run_claimed_postproc_job(job, claim_token, pp_cancel, true)
+            .await
     }
 
     pub(super) async fn run_queue_worker_loop(self: Arc<Self>, kind: QueueWorkerKind) {

@@ -1005,6 +1005,7 @@ impl NzbEngine {
                         download_duration_ms,
                         bytes_tried,
                         dl_perf: Some(*dl_perf),
+                        fast_lane_disqualified: false,
                     },
                 );
                 job.status = JobStatus::Verifying;
@@ -1071,21 +1072,30 @@ impl NzbEngine {
     pub(super) async fn run_claimed_postproc_job(
         &self,
         mut job: JobRecord,
+        claim_token: u64,
         pp_cancel: PostProcCancel,
         fast_lane: bool,
     ) -> Result<bool> {
         struct PostProcCancelGuard<'a> {
-            map: &'a Mutex<HashMap<String, PostProcCancel>>,
+            map: &'a Mutex<HashMap<String, (u64, PostProcCancel)>>,
             nzo_id: String,
+            claim_token: u64,
         }
         impl Drop for PostProcCancelGuard<'_> {
             fn drop(&mut self) {
-                self.map.lock().remove(&self.nzo_id);
+                let mut map = self.map.lock();
+                if map
+                    .get(&self.nzo_id)
+                    .is_some_and(|(tok, _)| *tok == self.claim_token)
+                {
+                    map.remove(&self.nzo_id);
+                }
             }
         }
         let _pp_cancel_guard = PostProcCancelGuard {
             map: &self.postproc_cancel,
             nzo_id: job.nzo_id.clone(),
+            claim_token,
         };
         // Claiming and releasing a PP slot changes the History row ("Queued" waiting vs. a
         // running stage) without necessarily writing the job, so bump the update marker on
@@ -1259,7 +1269,7 @@ impl NzbEngine {
         }
         let pp_span = tracing::error_span!("postproc", nzo_id = %job_id, lane = pp_lane);
         let pp_outcome = {
-            let pp = run_post_processing_with_publish_lock(
+            let pp = run_post_processing_for_lane(
                 &pp_cfg,
                 &self.store,
                 &mut job,
@@ -1274,6 +1284,7 @@ impl NzbEngine {
                 &self.faults,
                 Arc::clone(&pp_cancel.stop),
                 Some(Arc::clone(&self.publish_lock)),
+                fast_lane,
             )
             .instrument(pp_span);
             tokio::pin!(pp);
@@ -1498,6 +1509,45 @@ impl NzbEngine {
                 self.finalize_failed_job(&mut job, reason, download_time, pp_time)
                     .await?;
             }
+            Ok(PostProcResult::DeferToStandardLane {
+                reason,
+                updated_direct_unpack_report,
+            }) => {
+                let sv = retry_streaming_par2
+                    .unwrap_or_else(|| Arc::new(StreamingPar2Verifier::default()));
+                let handoff_du = updated_direct_unpack_report
+                    .map(|b| *b)
+                    .or(retry_direct_unpack_report);
+                self.pending_postproc.lock().insert(
+                    job.nzo_id.clone(),
+                    PendingPostProcData {
+                        streaming_par2: sv,
+                        direct_unpack_report: handoff_du,
+                        segments_missing: handoff_segments_missing,
+                        download_time,
+                        download_duration_ms,
+                        bytes_tried,
+                        dl_perf: retry_dl_perf,
+                        fast_lane_disqualified: true,
+                    },
+                );
+                if job.status != JobStatus::Verifying {
+                    job.status = JobStatus::Verifying;
+                    self.store.update_job_progress(&job)?;
+                }
+                tracing::info!(
+                    component = "pipeline",
+                    nzo_id = %job.nzo_id,
+                    name = %job.name,
+                    reason = %reason,
+                    "Deferring fast-lane post-processing job to standard worker"
+                );
+                drop(_active_pp_par2_guard);
+                drop(_guard);
+                drop(_pp_cancel_guard);
+                self.queue_notify.notify_waiters();
+                return Ok(true);
+            }
             Err(NzbError::Cancelled) => {
                 if let Some(pause) = par2_pause {
                     if let Some(sv) = retry_streaming_par2 {
@@ -1512,6 +1562,7 @@ impl NzbEngine {
                                 download_duration_ms,
                                 bytes_tried,
                                 dl_perf: retry_dl_perf,
+                                fast_lane_disqualified: true,
                             },
                         );
                     }

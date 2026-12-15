@@ -359,7 +359,7 @@ fn stage_retained_from_work_dir_and_publish(
     cancel: &AtomicBool,
     publish_lock: Option<&parking_lot::Mutex<()>>,
 ) -> Result<(PathBuf, Option<Vec<PathBuf>>)> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return Err(NzbError::Cancelled);
     }
     if staging_dir.exists() {
@@ -372,7 +372,7 @@ fn stage_retained_from_work_dir_and_publish(
     created_dirs.insert(staging_dir.to_path_buf());
 
     for rel in retained_rel_paths {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_dir_all(staging_dir);
             return Err(NzbError::Cancelled);
         }
@@ -1190,7 +1190,7 @@ pub(super) async fn stage_and_publish_output(
     }
 
     // Step 5: Atomic / Cross-Volume Publish to Category Target Directory
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         let _ = std::fs::remove_dir_all(&publish_staging);
         if moved_from_unpack_staging {
             let _ = std::fs::remove_dir_all(&unpack_staging);
@@ -1308,77 +1308,81 @@ pub(super) async fn stage_and_publish_output(
         let published_outcome: Result<(PathBuf, Option<Vec<PathBuf>>)> =
             if use_non_mutating_work_dir_plan {
                 if try_direct_work_dir_rename {
-                    let work_parent = work_dir_c
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf();
-                    stash_dir = work_parent.join(format!(
-                        ".nzbrush_pubstash_{}",
-                        nzbrush_core::nzb::sanitize_filename(&job_snap.nzo_id)
-                    ));
-                    match stash_unretained_work_dir_entries(
-                        &work_dir_c,
-                        &stash_dir,
-                        &retained_rel_paths,
-                    ) {
-                        Ok(moves) => {
-                            let direct_res = {
-                                let _pub_guard = publish_lock_ref.map(|m| m.lock());
-                                if cancel_pub.load(Ordering::Relaxed) {
-                                    Err(NzbError::Cancelled)
-                                } else {
-                                    let dest_c = unique_dir_path(&desired_dest_c);
-                                    if !paths_overlap(&work_dir_c, &dest_c)
-                                        && std::fs::rename(&work_dir_c, &dest_c).is_ok()
-                                    {
-                                        Ok(Some(dest_c))
+                    if cancel_pub.load(Ordering::Acquire) {
+                        Err(NzbError::Cancelled)
+                    } else {
+                        let work_parent = work_dir_c
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf();
+                        stash_dir = work_parent.join(format!(
+                            ".nzbrush_pubstash_{}",
+                            nzbrush_core::nzb::sanitize_filename(&job_snap.nzo_id)
+                        ));
+                        match stash_unretained_work_dir_entries(
+                            &work_dir_c,
+                            &stash_dir,
+                            &retained_rel_paths,
+                        ) {
+                            Ok(moves) => {
+                                let direct_res = {
+                                    let _pub_guard = publish_lock_ref.map(|m| m.lock());
+                                    if cancel_pub.load(Ordering::Acquire) {
+                                        Err(NzbError::Cancelled)
                                     } else {
-                                        Ok(None)
+                                        let dest_c = unique_dir_path(&desired_dest_c);
+                                        if !paths_overlap(&work_dir_c, &dest_c)
+                                            && std::fs::rename(&work_dir_c, &dest_c).is_ok()
+                                        {
+                                            Ok(Some(dest_c))
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    }
+                                };
+                                match direct_res {
+                                    Err(err) => {
+                                        restore_work_dir_stash(&moves, &stash_dir);
+                                        Err(err)
+                                    }
+                                    Ok(Some(dest_c)) => {
+                                        used_direct_work_dir_rename = true;
+                                        stashed_moves = moves;
+                                        Ok((dest_c, None))
+                                    }
+                                    Ok(None) => {
+                                        // Cross-mount `EXDEV` or directory rename failure: restore `work_dir_c`
+                                        // completely, then stage retained files into `staging_c` and publish!
+                                        restore_work_dir_stash(&moves, &stash_dir);
+                                        stage_retained_from_work_dir_and_publish(
+                                            &work_dir_c,
+                                            &staging_c,
+                                            &desired_dest_c,
+                                            &job_snap.nzo_id,
+                                            omit_subdir,
+                                            &retained_rel_paths,
+                                            force_cross,
+                                            &cancel_pub,
+                                            publish_lock_ref,
+                                        )
                                     }
                                 }
-                            };
-                            match direct_res {
-                                Err(err) => {
-                                    restore_work_dir_stash(&moves, &stash_dir);
-                                    Err(err)
-                                }
-                                Ok(Some(dest_c)) => {
-                                    used_direct_work_dir_rename = true;
-                                    stashed_moves = moves;
-                                    Ok((dest_c, None))
-                                }
-                                Ok(None) => {
-                                    // Cross-mount `EXDEV` or directory rename failure: restore `work_dir_c`
-                                    // completely, then stage retained files into `staging_c` and publish!
-                                    restore_work_dir_stash(&moves, &stash_dir);
-                                    stage_retained_from_work_dir_and_publish(
-                                        &work_dir_c,
-                                        &staging_c,
-                                        &desired_dest_c,
-                                        &job_snap.nzo_id,
-                                        omit_subdir,
-                                        &retained_rel_paths,
-                                        force_cross,
-                                        &cancel_pub,
-                                        publish_lock_ref,
-                                    )
-                                }
                             }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                Err(NzbError::Storage(err.to_string()))
+                            }
+                            Err(_) => stage_retained_from_work_dir_and_publish(
+                                &work_dir_c,
+                                &staging_c,
+                                &desired_dest_c,
+                                &job_snap.nzo_id,
+                                omit_subdir,
+                                &retained_rel_paths,
+                                force_cross,
+                                &cancel_pub,
+                                publish_lock_ref,
+                            ),
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            Err(NzbError::Storage(err.to_string()))
-                        }
-                        Err(_) => stage_retained_from_work_dir_and_publish(
-                            &work_dir_c,
-                            &staging_c,
-                            &desired_dest_c,
-                            &job_snap.nzo_id,
-                            omit_subdir,
-                            &retained_rel_paths,
-                            force_cross,
-                            &cancel_pub,
-                            publish_lock_ref,
-                        ),
                     }
                 } else {
                     stage_retained_from_work_dir_and_publish(

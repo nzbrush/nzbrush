@@ -379,7 +379,7 @@ pub(super) fn logical_path_eq(work_dir: &Path, a: &Path, b: &Path) -> bool {
 /// Returns `true` if `path` looks like an archive or split archive volume by magic bytes OR
 /// filename extension (including `.rar`, `.partN.rar`, `.r00`..`.z99`, `.zip`, `.zip.NNN`, `.7z`,
 /// `.7z.NNN`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`, `.xz`, `.txz`, and `.001`..`.999`).
-pub(super) fn is_archive_or_volume_path(path: &Path) -> bool {
+pub(crate) fn is_archive_or_volume_path(path: &Path) -> bool {
     detect_archive_format(path).is_some() || has_explicit_archive_or_volume_ext(path)
 }
 
@@ -541,6 +541,7 @@ fn has_unmatched_renamed_archive_dest(
 /// (`DirectUnpacker::finish_preserving_set_slots`), falling back to legacy single-report
 /// evaluation when no per-set slot metadata is present.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
     work_dir: &Path,
     unpack_staging: &Path,
@@ -551,6 +552,37 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
     partial_broken_pp_status: i32,
     passwords: &[PasswordCandidate],
     job_name: Option<&str>,
+) -> Result<DirectUnpackReuseDecision> {
+    evaluate_direct_unpack_reuse_for_job_with_sets_ex(
+        work_dir,
+        unpack_staging,
+        du_rep,
+        par2_repair_reports,
+        had_rar_repair,
+        rar_repaired_paths,
+        partial_broken_pp_status,
+        passwords,
+        job_name,
+        false,
+    )
+}
+
+/// Variant of [`evaluate_direct_unpack_reuse_for_job_with_sets`] with `dry_run_on_non_full_reuse`:
+/// when `true` (fast-lane mode), any multi-set outcome other than full `Reuse` returns `Fallback`
+/// WITHOUT mutating or deleting any `.du_set_*` slot directories on disk so the standard
+/// post-processing worker receives an intact handoff.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets_ex(
+    work_dir: &Path,
+    unpack_staging: &Path,
+    du_rep: &mut ExtractReport,
+    par2_repair_reports: &[Par2RepairReport],
+    had_rar_repair: bool,
+    rar_repaired_paths: &HashSet<PathBuf>,
+    partial_broken_pp_status: i32,
+    passwords: &[PasswordCandidate],
+    job_name: Option<&str>,
+    dry_run_on_non_full_reuse: bool,
 ) -> Result<DirectUnpackReuseDecision> {
     let Some(meta) = du_rep.direct_unpack_multiset.take() else {
         return evaluate_direct_unpack_reuse_for_job(
@@ -576,6 +608,7 @@ pub(super) fn evaluate_direct_unpack_reuse_for_job_with_sets(
         partial_broken_pp_status,
         passwords,
         job_name,
+        dry_run_on_non_full_reuse,
     )
 }
 
@@ -591,6 +624,7 @@ fn evaluate_multiset_direct_unpack_reuse(
     partial_broken_pp_status: i32,
     passwords: &[PasswordCandidate],
     job_name: Option<&str>,
+    dry_run_on_non_full_reuse: bool,
 ) -> Result<DirectUnpackReuseDecision> {
     if partial_broken_pp_status != 0 {
         return Ok(DirectUnpackReuseDecision::Fallback {
@@ -686,6 +720,11 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     for set in meta.completed_sets {
         if set.source_volumes.is_empty() {
+            if dry_run_on_non_full_reuse {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "direct_unpack_sources_empty",
+                });
+            }
             set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = "direct_unpack_sources_empty";
@@ -695,6 +734,11 @@ fn evaluate_multiset_direct_unpack_reuse(
             || set.extracted_files.is_empty()
             || set.extracted_files.iter().any(|ef| !ef.is_file())
         {
+            if dry_run_on_non_full_reuse {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: "direct_unpack_output_missing",
+                });
+            }
             set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = "direct_unpack_output_missing";
@@ -772,6 +816,9 @@ fn evaluate_multiset_direct_unpack_reuse(
         }
 
         if let Some(reason) = set_invalid {
+            if dry_run_on_non_full_reuse {
+                return Ok(DirectUnpackReuseDecision::Fallback { reason });
+            }
             set.cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
             last_invalid_reason = reason;
@@ -797,9 +844,11 @@ fn evaluate_multiset_direct_unpack_reuse(
         find_archive_entrypoints_for_job(&post_rename_work_files, passwords, job_name);
 
     if post_rename_entrypoints.is_empty() {
-        for cand in valid_candidates.into_iter().flatten() {
-            cand.set
-                .cleanup_on_disk_with_cache(unpack_staging, du_cache);
+        if !dry_run_on_non_full_reuse {
+            for cand in valid_candidates.into_iter().flatten() {
+                cand.set
+                    .cleanup_on_disk_with_cache(unpack_staging, du_cache);
+            }
         }
         return Ok(DirectUnpackReuseDecision::Fallback {
             reason: if invalidated_by_rar {
@@ -876,6 +925,15 @@ fn evaluate_multiset_direct_unpack_reuse(
         }
 
         if !volume_set_intact {
+            if dry_run_on_non_full_reuse {
+                return Ok(DirectUnpackReuseDecision::Fallback {
+                    reason: if had_any_par2_byte_repair {
+                        "par2_byte_repair_occurred"
+                    } else {
+                        "direct_unpack_volume_set_incomplete"
+                    },
+                });
+            }
             cand.set
                 .cleanup_on_disk_with_cache(unpack_staging, du_cache);
             invalidated_sets += 1;
@@ -891,6 +949,11 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     // Any validated candidate that did not match a post-PAR2 archive entrypoint must be discarded.
     for unmatched in valid_candidates.into_iter().flatten() {
+        if dry_run_on_non_full_reuse {
+            return Ok(DirectUnpackReuseDecision::Fallback {
+                reason: "direct_unpack_unmatched_set",
+            });
+        }
         unmatched
             .set
             .cleanup_on_disk_with_cache(unpack_staging, du_cache);
@@ -1017,6 +1080,11 @@ fn evaluate_multiset_direct_unpack_reuse(
 
     // Case 2 (`PartialReuse`): Park any inline root set into `.du_set_0` so `unpack_staging` root
     // is completely clean for sequential interleaving of reused slots and fresh extractions.
+    if dry_run_on_non_full_reuse {
+        return Ok(DirectUnpackReuseDecision::Fallback {
+            reason: "direct_unpack_partial_reuse_required",
+        });
+    }
     let mut reusable_sets: Vec<DirectUnpackReusableSet> = Vec::with_capacity(matched_count);
     let mut active_slot_dirs: HashSet<PathBuf> = HashSet::with_capacity(matched_count);
 

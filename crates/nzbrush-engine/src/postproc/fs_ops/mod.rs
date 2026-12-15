@@ -358,7 +358,7 @@ pub(super) fn publish_directory(
 /// concurrent post-processing workers with identical job names can never claim the same slot or
 /// clobber each other, while slow cross-filesystem copies run in parallel into job-scoped
 /// `._nzbrush_tmp_<nzo_id>` staging directories without holding `publish_lock`.
-pub(super) fn publish_directory_unique(
+pub(crate) fn publish_directory_unique(
     src_dir: &Path,
     desired_dest_dir: &Path,
     nzo_id: &str,
@@ -366,11 +366,14 @@ pub(super) fn publish_directory_unique(
     cancel: &AtomicBool,
     publish_lock: Option<&parking_lot::Mutex<()>>,
 ) -> Result<PathBuf> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return Err(NzbError::Cancelled);
     }
     if !force_cross_fs {
         let _guard = publish_lock.map(|m| m.lock());
+        if cancel.load(Ordering::Acquire) {
+            return Err(NzbError::Cancelled);
+        }
         let dest_dir = unique_dir_path(desired_dest_dir);
         if std::fs::rename(src_dir, &dest_dir).is_ok() {
             return Ok(dest_dir);
@@ -391,7 +394,7 @@ pub(super) fn publish_directory_unique(
     }
     let dest_dir = {
         let _guard = publish_lock.map(|m| m.lock());
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             let _ = std::fs::remove_dir_all(&tmp_dest);
             return Err(NzbError::Cancelled);
         }
@@ -437,7 +440,7 @@ pub(super) fn move_dir_contents(
     move_dir_contents_locked(src_dir, dest_dir, nzo_id, force_cross_fs, cancel, None)
 }
 
-pub(super) fn move_dir_contents_locked(
+pub(crate) fn move_dir_contents_locked(
     src_dir: &Path,
     dest_dir: &Path,
     nzo_id: &str,
@@ -445,7 +448,7 @@ pub(super) fn move_dir_contents_locked(
     cancel: &AtomicBool,
     publish_lock: Option<&parking_lot::Mutex<()>>,
 ) -> Result<Vec<PathBuf>> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return Err(NzbError::Cancelled);
     }
 
@@ -465,13 +468,16 @@ pub(super) fn move_dir_contents_locked(
     let mut cross_fs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for src in files {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Err(NzbError::Cancelled);
         }
         let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
         if !force_cross_fs {
             let renamed = {
                 let _guard = publish_lock.map(|m| m.lock());
+                if cancel.load(Ordering::Acquire) {
+                    return Err(NzbError::Cancelled);
+                }
                 let target = unique_file_path(&dest_dir.join(&rel));
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
@@ -496,6 +502,10 @@ pub(super) fn move_dir_contents_locked(
         std::fs::create_dir_all(&tmp_root)?;
         let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(cross_fs_files.len());
         for (src, rel) in cross_fs_files {
+            if cancel.load(Ordering::Acquire) {
+                let _ = std::fs::remove_dir_all(&tmp_root);
+                return Err(NzbError::Cancelled);
+            }
             let tmp_path = tmp_root.join(&rel);
             if let Some(p) = tmp_path.parent() {
                 if let Err(e) = std::fs::create_dir_all(p) {
@@ -511,11 +521,15 @@ pub(super) fn move_dir_contents_locked(
         }
         {
             let _guard = publish_lock.map(|m| m.lock());
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 let _ = std::fs::remove_dir_all(&tmp_root);
                 return Err(NzbError::Cancelled);
             }
             for (src, tmp_path, rel) in staged {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_dir_all(&tmp_root);
+                    return Err(NzbError::Cancelled);
+                }
                 let target = unique_file_path(&dest_dir.join(&rel));
                 if let Some(p) = target.parent() {
                     if let Err(err) = std::fs::create_dir_all(p) {
@@ -534,6 +548,9 @@ pub(super) fn move_dir_contents_locked(
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(NzbError::Cancelled);
+    }
     for rel_dir in empty_dirs {
         let target_dir = dest_dir.join(&rel_dir);
         if !target_dir.exists() {
@@ -606,7 +623,7 @@ pub(super) fn unique_file_path(base: &Path) -> PathBuf {
     base.to_path_buf()
 }
 
-pub(super) fn insert_normalized_path(set: &mut HashSet<PathBuf>, path: PathBuf) {
+pub(crate) fn insert_normalized_path(set: &mut HashSet<PathBuf>, path: PathBuf) {
     if let Ok(canon) = std::fs::canonicalize(&path) {
         set.insert(canon);
     }
@@ -634,14 +651,14 @@ pub(super) fn path_matches_path_set(set: &HashSet<PathBuf>, path: &Path) -> bool
 
 /// O(1) membership index for matching filesystem paths by exact path, canonical path, or Unix
 /// `(dev, ino)` device+inode identity (avoiding `O(N * M)` linear `stat` scans in publish loops).
-pub(super) struct PathMatchIndex {
+pub(crate) struct PathMatchIndex {
     exact: HashSet<PathBuf>,
     #[cfg(unix)]
     dev_inos: HashSet<(u64, u64)>,
 }
 
 impl PathMatchIndex {
-    pub(super) fn from_set(paths: &HashSet<PathBuf>) -> Self {
+    pub(crate) fn from_set(paths: &HashSet<PathBuf>) -> Self {
         let mut exact = HashSet::with_capacity(paths.len().saturating_mul(2));
         #[cfg(unix)]
         let mut dev_inos = HashSet::with_capacity(paths.len());
@@ -669,7 +686,7 @@ impl PathMatchIndex {
         }
     }
 
-    pub(super) fn contains(&self, path: &Path) -> bool {
+    pub(crate) fn contains(&self, path: &Path) -> bool {
         if self.exact.is_empty() {
             return false;
         }
@@ -781,7 +798,7 @@ pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
     false
 }
 
-pub(super) fn list_non_meta_files(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn list_non_meta_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !dir.exists() {
         return Ok(out);

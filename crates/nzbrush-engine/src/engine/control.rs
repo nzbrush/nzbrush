@@ -1234,7 +1234,7 @@ impl NzbEngine {
             "Graceful shutdown requested"
         );
         self.shutdown_requested.store(true, Ordering::SeqCst);
-        for c in self.postproc_cancel.lock().values() {
+        for (_, c) in self.postproc_cancel.lock().values() {
             c.stop.store(true, Ordering::SeqCst);
         }
         self.stop_all_active_streams();
@@ -1423,6 +1423,8 @@ impl NzbEngine {
             local_unpack_ids: Mutex::new(HashSet::new()),
             direct_unpack_progress: Mutex::new(HashMap::new()),
             active_postproc_ids: Mutex::new(HashSet::new()),
+            postproc_claim_lock: Mutex::new(()),
+            next_postproc_claim_token: AtomicU64::new(1),
             publish_lock: Arc::new(Mutex::new(())),
             postproc_cancel: Mutex::new(HashMap::new()),
             global_paused: AtomicBool::new(false),
@@ -1480,6 +1482,8 @@ impl NzbEngine {
             direct_unpack_fed_log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             postproc_before_run_hook: Mutex::new(None),
+            #[cfg(test)]
+            postproc_claim_after_select_hook: Mutex::new(None),
             #[cfg(test)]
             pause_drain_grace: Mutex::new(None),
         });

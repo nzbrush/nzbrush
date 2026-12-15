@@ -5,14 +5,14 @@ use super::archive_ops::{
     run_nested_par2_verify_and_repair, run_rar_recovery_in_dir, NestedPar2Outcome,
 };
 use super::du_reuse::{
-    apply_nested_par2_mutations, evaluate_direct_unpack_reuse_for_job_with_sets,
+    apply_nested_par2_mutations, evaluate_direct_unpack_reuse_for_job_with_sets_ex,
     invalidate_rar_repaired_reusable_sets, try_prepare_target_fs_unpack_staging,
     DirectUnpackReusableSet, DirectUnpackReuseDecision, PartialReuseSlotsGuard,
 };
 use super::fs_ops::{
-    extract_braced_password_after_cat_prefix, insert_normalized_path, list_non_meta_files,
-    path_matches_path_set, paths_refer_to_same_file, sanitize_error_paths_for_config,
-    StagingDirGuard,
+    extract_braced_password_after_cat_prefix, find_par2_files, insert_normalized_path,
+    list_non_meta_files, path_matches_path_set, paths_refer_to_same_file,
+    sanitize_error_paths_for_config, StagingDirGuard,
 };
 use super::par2_helpers::{append_repair_stage_actions, record_rar_repaired_paths};
 use super::publish::{fail_postproc_with_script, persist_postproc_checkpoint};
@@ -1190,6 +1190,7 @@ async fn verify_and_repair_nested_par2_stage(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn run_unpack_stage(
     cfg: &Config,
     store: &Arc<StateStore>,
@@ -1200,6 +1201,56 @@ pub(super) async fn run_unpack_stage(
     indexer_header_pw: Option<&str>,
     faults: &FaultInjector,
     cancel: &Arc<AtomicBool>,
+    verified_ok: bool,
+    had_rar_repair: bool,
+    outer_rar_recovery_attempted: &mut bool,
+    par2_verify_reports: &mut Vec<Par2VerifyReport>,
+    par2_repair_reports: &mut Vec<Par2RepairReport>,
+    stages: &mut Vec<StageLogEntry>,
+    partial_broken_reasons: &mut Vec<String>,
+    partial_broken_pp_status: &mut i32,
+    broken_output_files: &mut HashSet<PathBuf>,
+    rar_repaired_paths: &mut HashSet<PathBuf>,
+    script_ctx: &mut PostProcScriptContext,
+) -> Result<UnpackStageOutcome> {
+    run_unpack_stage_for_lane(
+        cfg,
+        store,
+        job,
+        verifying_baseline,
+        primary_group,
+        direct_unpack_report,
+        indexer_header_pw,
+        faults,
+        cancel,
+        false,
+        verified_ok,
+        had_rar_repair,
+        outer_rar_recovery_attempted,
+        par2_verify_reports,
+        par2_repair_reports,
+        stages,
+        partial_broken_reasons,
+        partial_broken_pp_status,
+        broken_output_files,
+        rar_repaired_paths,
+        script_ctx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_unpack_stage_for_lane(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    verifying_baseline: Option<&JobRecord>,
+    primary_group: &str,
+    direct_unpack_report: Option<ExtractReport>,
+    indexer_header_pw: Option<&str>,
+    faults: &FaultInjector,
+    cancel: &Arc<AtomicBool>,
+    fast_lane: bool,
     verified_ok: bool,
     had_rar_repair: bool,
     outer_rar_recovery_attempted: &mut bool,
@@ -1238,7 +1289,15 @@ pub(super) async fn run_unpack_stage(
     let mut extracted_any = false;
 
     if !skip_unpack && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32() {
-        if job.status != JobStatus::Unpacking {
+        if fast_lane && direct_unpack_report.is_none() {
+            return Ok(UnpackStageOutcome::Finish(
+                PostProcResult::DeferToStandardLane {
+                    reason: "direct_unpack_report_missing".into(),
+                    updated_direct_unpack_report: None,
+                },
+            ));
+        }
+        if !fast_lane && job.status != JobStatus::Unpacking {
             job.status = JobStatus::Unpacking;
             let _ = store.update_job_progress(job);
         }
@@ -1278,7 +1337,7 @@ pub(super) async fn run_unpack_stage(
                 &unpack_staging,
                 Arc::clone(&nested_par2_cache),
             ));
-            match evaluate_direct_unpack_reuse_for_job_with_sets(
+            match evaluate_direct_unpack_reuse_for_job_with_sets_ex(
                 &job.work_dir,
                 &unpack_staging,
                 &mut du_rep,
@@ -1288,11 +1347,42 @@ pub(super) async fn run_unpack_stage(
                 *partial_broken_pp_status,
                 &passwords,
                 Some(&job.name),
+                fast_lane,
             )? {
                 DirectUnpackReuseDecision::Reuse {
                     remapped_sources,
                     renamed_volumes,
                 } => {
+                    if fast_lane {
+                        if unpack_staging.exists() && !find_par2_files(&unpack_staging)?.is_empty()
+                        {
+                            return Ok(UnpackStageOutcome::Finish(
+                                PostProcResult::DeferToStandardLane {
+                                    reason: "nested_par2_detected".into(),
+                                    updated_direct_unpack_report: Some(Box::new(du_rep)),
+                                },
+                            ));
+                        }
+                        if cfg.recursive_unpack
+                            && (!find_archive_entrypoints_with_passwords(
+                                &du_rep.extracted_files,
+                                &passwords,
+                            )
+                            .is_empty()
+                                || needs_pre_unpack_rar_recovery(&du_rep.extracted_files, &[]))
+                        {
+                            return Ok(UnpackStageOutcome::Finish(
+                                PostProcResult::DeferToStandardLane {
+                                    reason: "nested_archive_detected".into(),
+                                    updated_direct_unpack_report: Some(Box::new(du_rep)),
+                                },
+                            ));
+                        }
+                        if job.status != JobStatus::Unpacking {
+                            job.status = JobStatus::Unpacking;
+                            let _ = store.update_job_progress(job);
+                        }
+                    }
                     used_direct_unpack = true;
                     if !had_du_par2_cache {
                         nested_par2_cache
@@ -1338,6 +1428,14 @@ pub(super) async fn run_unpack_stage(
                     reusable_sets,
                     invalidated_sets,
                 } => {
+                    if fast_lane {
+                        return Ok(UnpackStageOutcome::Finish(
+                            PostProcResult::DeferToStandardLane {
+                                reason: "direct_unpack_partial_reuse".into(),
+                                updated_direct_unpack_report: None,
+                            },
+                        ));
+                    }
                     tracing::info!(
                         component = "unpack",
                         nzo_id = %job.nzo_id,
@@ -1349,6 +1447,14 @@ pub(super) async fn run_unpack_stage(
                     partial_reuse_sets = reusable_sets;
                 }
                 DirectUnpackReuseDecision::Fallback { reason } => {
+                    if fast_lane {
+                        return Ok(UnpackStageOutcome::Finish(
+                            PostProcResult::DeferToStandardLane {
+                                reason: format!("direct_unpack_fallback({reason})"),
+                                updated_direct_unpack_report: None,
+                            },
+                        ));
+                    }
                     _unpack_cache_guard = None;
                     nested_par2_cache = Arc::new(Mutex::new(NestedPar2Cache::new()));
                     tracing::info!(

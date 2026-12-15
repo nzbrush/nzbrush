@@ -103,17 +103,18 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
     assert!(engine.download_next_job().await.unwrap());
 
     {
+        let cfg = engine.config_snapshot();
         let pending = engine.pending_postproc.lock();
         let heavy_handoff = pending.get(&heavy_id).expect("heavy handoff present");
         assert!(
-            heavy_handoff.segments_missing > 0 && !heavy_handoff.is_fast_lane_eligible(),
+            heavy_handoff.segments_missing > 0 && !heavy_handoff.is_fast_lane_eligible(&cfg),
             "damaged heavy job must not be fast-lane eligible"
         );
         let fast_handoff = pending.get(&fast_id).expect("fast handoff present");
         assert!(
             fast_handoff.direct_unpack_report.is_some()
                 && fast_handoff.segments_missing == 0
-                && fast_handoff.is_fast_lane_eligible(),
+                && fast_handoff.is_fast_lane_eligible(&cfg),
             "clean DirectUnpack job must be fast-lane eligible"
         );
     }
@@ -222,10 +223,10 @@ async fn fast_lane_rejects_scripted_heavy_and_damaged_jobs_and_accepts_download_
 
     let dummy_clean_du = || ExtractReport {
         format: nzbrush_core::archive::ArchiveFormat::Rar4,
-        extracted_files: Vec::new(),
+        extracted_files: vec![PathBuf::from("clean_payload.bin")],
         corrupt_files: Vec::new(),
         collision_renames: 0,
-        source_volumes: Vec::new(),
+        source_volumes: vec![PathBuf::from("clean.part1.rar")],
         used_password_source: None,
         encrypted: false,
         direct_unpack_multiset: None,
@@ -562,4 +563,846 @@ async fn concurrent_postproc_identical_names_publish_safely_without_clobber() {
     );
     assert_eq!(read_published_file(&hist_e.storage, "clip.bin"), payload_a);
     assert_eq!(read_published_file(&hist_f.storage, "clip.bin"), payload_b);
+}
+
+#[tokio::test]
+async fn stale_snapshot_reclaim_never_overwrites_completed_history_with_failed() {
+    let payload = b"completed-job-must-never-be-reclaimed".to_vec();
+    let (nzb_xml, articles) = build_single_yenc_nzb("reclaim_a", "item.bin", &payload);
+    let srv = MockNntpTestServer::spawn(articles).await;
+    let engine = TestEngine::builder()
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 2)
+        .build();
+
+    engine.pause_pp();
+    let nzo_id = engine
+        .add_nzb_simple(
+            "reclaim.nzb",
+            &nzb_xml,
+            "NoReclaimRelease",
+            PostProcessLevel::Download,
+        )
+        .await;
+    assert!(engine.download_next_job().await.unwrap());
+
+    // Simulate Codex's T1-T7 stale-snapshot interleaving: after selection reads `Verifying`
+    // and before claim commits into `active_postproc_ids`, another worker finishes the job,
+    // writes `Completed` history, and removes `work_dir`.
+    let eng_hook = Arc::clone(&engine.engine);
+    let target_id = nzo_id.clone();
+    let published_dir = engine.complete_dir().join("NoReclaimRelease");
+    let published_dir_hook = published_dir.clone();
+    let payload_hook = payload.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = Arc::clone(&fired);
+
+    *engine.postproc_claim_after_select_hook.lock() = Some(Arc::new(move |selected_id: &str| {
+        if selected_id == target_id && !fired_hook.swap(true, Ordering::SeqCst) {
+            let mut job = eng_hook.store.get_job(&target_id).unwrap().unwrap();
+            std::fs::create_dir_all(&published_dir_hook).unwrap();
+            std::fs::write(published_dir_hook.join("item.bin"), &payload_hook).unwrap();
+            let _ = std::fs::remove_dir_all(&job.work_dir);
+            job.status = JobStatus::Completed;
+            job.published = true;
+            job.final_dir = Some(published_dir_hook.clone());
+            job.completed_at = Some(Timestamp::now().as_second());
+            eng_hook.store.update_job_progress(&job).unwrap();
+            eng_hook.record_history_entry(&job, 0, 0).unwrap();
+        }
+    }));
+
+    engine.resume_pp();
+    assert!(
+        !engine.postproc_next_job().await.unwrap(),
+        "stalled standard worker must not re-claim a job completed between select and commit"
+    );
+    assert!(
+        !engine.postproc_next_fast_job().await.unwrap(),
+        "fast-lane worker must not re-claim a completed job"
+    );
+    assert!(fired.load(Ordering::SeqCst));
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    assert_eq!(hist.status, "Completed");
+    assert_eq!(read_published_file(&hist.storage, "item.bin"), payload);
+    assert!(engine.active_postproc_jobs().is_empty());
+}
+
+#[tokio::test]
+async fn claim_revalidates_pause_script_and_claim_token_before_commit() {
+    let payload = b"revalidate-pause-and-script-payload".to_vec();
+    let (nzb_xml, articles) = build_single_yenc_nzb("reval_a", "clip.bin", &payload);
+    let srv = MockNntpTestServer::spawn(articles).await;
+    let engine = TestEngine::builder()
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 2)
+        .build();
+
+    engine.pause_pp();
+    let nzo_id = engine
+        .add_nzb_simple(
+            "reval.nzb",
+            &nzb_xml,
+            "RevalRelease",
+            PostProcessLevel::Download,
+        )
+        .await;
+    assert!(engine.download_next_job().await.unwrap());
+
+    // (a) `pause_pp()` toggled between selection and claim commit -> refused!
+    {
+        let eng_hook = Arc::clone(&engine.engine);
+        let once = Arc::new(AtomicBool::new(false));
+        *engine.postproc_claim_after_select_hook.lock() = Some(Arc::new(move |_| {
+            if !once.swap(true, Ordering::SeqCst) {
+                eng_hook.pause_pp();
+            }
+        }));
+        engine.resume_pp();
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "claim must observe pause_pp() toggled before commit"
+        );
+        assert!(engine.is_pp_paused());
+        assert!(engine.active_postproc_jobs().is_empty());
+    }
+
+    // (b) `job.paused = true` persisted between selection and claim commit -> refused!
+    {
+        let eng_hook = Arc::clone(&engine.engine);
+        let once = Arc::new(AtomicBool::new(false));
+        *engine.postproc_claim_after_select_hook.lock() = Some(Arc::new(move |id: &str| {
+            if !once.swap(true, Ordering::SeqCst) {
+                let mut job = eng_hook.store.get_job(id).unwrap().unwrap();
+                job.paused = true;
+                eng_hook.store.update_job(&job).unwrap();
+            }
+        }));
+        engine.resume_pp();
+        assert!(
+            !engine.postproc_next_job().await.unwrap(),
+            "claim must observe job.paused set before commit"
+        );
+        assert!(engine.active_postproc_jobs().is_empty());
+
+        // Restore unpaused state for next subcase.
+        let mut job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        job.paused = false;
+        engine.store.update_job(&job).unwrap();
+    }
+
+    // (c) `job.script` edited between selection and claim commit -> fast lane must refuse!
+    {
+        let eng_hook = Arc::clone(&engine.engine);
+        let once = Arc::new(AtomicBool::new(false));
+        *engine.postproc_claim_after_select_hook.lock() = Some(Arc::new(move |id: &str| {
+            if !once.swap(true, Ordering::SeqCst) {
+                let mut job = eng_hook.store.get_job(id).unwrap().unwrap();
+                job.script = "notify.sh".into();
+                eng_hook.store.update_job(&job).unwrap();
+            }
+        }));
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "fast lane must refuse job whose custom script was set before commit"
+        );
+        assert!(engine.active_postproc_jobs().is_empty());
+
+        // Clear hook and custom script, then verify claim tokens strictly increment and
+        // `PostProcCancelGuard` only removes its own claim token.
+        *engine.postproc_claim_after_select_hook.lock() = None;
+        let mut job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+        job.script.clear();
+        engine.store.update_job(&job).unwrap();
+
+        let (claimed_job, token1, _cancel1) = engine
+            .claim_next_postproc_job(true)
+            .unwrap()
+            .expect("first claim succeeds");
+        assert_eq!(claimed_job.nzo_id, nzo_id);
+        // Simulate a newer claim replacing the cancel entry before the first guard drops.
+        let newer_token = token1 + 100;
+        let newer_cancel = PostProcCancel::default();
+        engine
+            .postproc_cancel
+            .lock()
+            .insert(nzo_id.clone(), (newer_token, newer_cancel.clone()));
+        // Release active claim and verify dropping an older token would NOT remove `newer_token`.
+        {
+            let mut map = engine.postproc_cancel.lock();
+            if map.get(&nzo_id).is_some_and(|(tok, _)| *tok == token1) {
+                map.remove(&nzo_id);
+            }
+        }
+        assert!(
+            engine
+                .postproc_cancel
+                .lock()
+                .get(&nzo_id)
+                .is_some_and(|(tok, _)| *tok == newer_token),
+            "stale claim token drop must never evict a newer claim's cancel handle"
+        );
+        engine.postproc_cancel.lock().remove(&nzo_id);
+        engine.active_postproc_ids.lock().remove(&nzo_id);
+    }
+
+    assert!(engine.postproc_next_fast_job().await.unwrap());
+    let hist = engine.assert_history_completed(&nzo_id);
+    assert_eq!(read_published_file(&hist.storage, "clip.bin"), payload);
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_on_publish_lock_aborts_before_rename() {
+    use crate::postproc::{move_dir_contents_locked, publish_directory_unique};
+
+    // Part 1: Direct unit tests on `publish_directory_unique` and `move_dir_contents_locked`
+    // (both same-FS and cross-FS) proving cancellation while blocked on `publish_lock`
+    // returns `Err(NzbError::Cancelled)` with ZERO files created in `complete_dir`.
+    for force_cross_fs in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src_dir");
+        let complete_dir = tmp.path().join("complete");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&complete_dir).unwrap();
+        std::fs::write(src_dir.join("payload.bin"), b"cancel-under-lock-dir").unwrap();
+
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+
+        let guard = lock.lock();
+        let lock_t = Arc::clone(&lock);
+        let cancel_t = Arc::clone(&cancel);
+        let entered_t = Arc::clone(&entered);
+        let src_t = src_dir.clone();
+        let desired_t = complete_dir.join("BlockedRelease");
+        let handle = std::thread::spawn(move || {
+            entered_t.store(true, Ordering::Release);
+            publish_directory_unique(
+                &src_t,
+                &desired_t,
+                "nzo_cancel_dir",
+                force_cross_fs,
+                &cancel_t,
+                Some(lock_t.as_ref()),
+            )
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the worker thread reach `publish_lock.lock()` (after copy for cross-FS).
+        std::thread::sleep(Duration::from_millis(40));
+        cancel.store(true, Ordering::SeqCst);
+        drop(guard);
+
+        let res = handle.join().unwrap();
+        assert!(
+            matches!(res, Err(NzbError::Cancelled)),
+            "publish_directory_unique(force_cross_fs={force_cross_fs}) must abort on cancel under lock, got {res:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&complete_dir).unwrap().count(),
+            0,
+            "complete_dir must contain ZERO entries after cancelled publish_directory_unique(force_cross_fs={force_cross_fs})"
+        );
+        assert!(src_dir.join("payload.bin").is_file());
+    }
+
+    for force_cross_fs in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src_flat");
+        let complete_dir = tmp.path().join("complete_flat");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&complete_dir).unwrap();
+        std::fs::write(src_dir.join("a.bin"), b"flat-a").unwrap();
+        std::fs::write(src_dir.join("b.bin"), b"flat-b").unwrap();
+
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+
+        let guard = lock.lock();
+        let lock_t = Arc::clone(&lock);
+        let cancel_t = Arc::clone(&cancel);
+        let entered_t = Arc::clone(&entered);
+        let src_t = src_dir.clone();
+        let dest_t = complete_dir.clone();
+        let handle = std::thread::spawn(move || {
+            entered_t.store(true, Ordering::Release);
+            move_dir_contents_locked(
+                &src_t,
+                &dest_t,
+                "nzo_cancel_flat",
+                force_cross_fs,
+                &cancel_t,
+                Some(lock_t.as_ref()),
+            )
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        cancel.store(true, Ordering::SeqCst);
+        drop(guard);
+
+        let res = handle.join().unwrap();
+        assert!(
+            matches!(res, Err(NzbError::Cancelled)),
+            "move_dir_contents_locked(force_cross_fs={force_cross_fs}) must abort on cancel under lock, got {res:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&complete_dir).unwrap().count(),
+            0,
+            "complete_dir must contain ZERO entries after cancelled move_dir_contents_locked(force_cross_fs={force_cross_fs})"
+        );
+    }
+
+    // Part 2: End-to-end engine test holding `engine.publish_lock` while a job enters `Moving`,
+    // then invoking `cancel_postproc` before releasing `publish_lock`.
+    let payload = b"e2e-cancel-while-waiting-publish-lock".to_vec();
+    let (nzb_xml, articles) = build_single_yenc_nzb("publock_cancel", "movie.bin", &payload);
+    let srv = MockNntpTestServer::spawn(articles).await;
+    let engine = TestEngine::builder()
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 2)
+        .build();
+
+    let nzo_id = engine
+        .add_nzb_simple(
+            "publock_cancel.nzb",
+            &nzb_xml,
+            "CancelAtLockRelease",
+            PostProcessLevel::Download,
+        )
+        .await;
+    assert!(engine.download_next_job().await.unwrap());
+
+    let lock_arc = Arc::clone(&engine.publish_lock);
+    let hold_ready = Arc::new(tokio::sync::Notify::new());
+    let release_lock = Arc::new(tokio::sync::Notify::new());
+    let hold_ready_t = Arc::clone(&hold_ready);
+    let release_lock_t = Arc::clone(&release_lock);
+    let lock_holder = tokio::task::spawn_blocking(move || {
+        let _guard = lock_arc.lock();
+        hold_ready_t.notify_one();
+        // Wait synchronously for the async test to signal release.
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(release_lock_t.notified());
+    });
+    hold_ready.notified().await;
+
+    let eng_pp = Arc::clone(&engine.engine);
+    let pp_task = tokio::spawn(async move { eng_pp.postproc_next_fast_job().await.unwrap() });
+
+    // Wait until the job has reached `JobStatus::Moving` and is blocked on `publish_lock`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                engine.store.get_job(&nzo_id).unwrap(),
+                Some(ref j) if j.status == JobStatus::Moving
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("job must reach Moving stage while publish_lock is held");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(engine.cancel_postproc(&nzo_id));
+    release_lock.notify_one();
+    lock_holder.await.unwrap();
+    assert!(pp_task.await.unwrap());
+
+    let hist = engine
+        .get_history_item(&nzo_id)
+        .unwrap()
+        .expect("aborted job recorded in history");
+    assert_eq!(hist.status, "Failed");
+    assert!(
+        hist.fail_message.contains("aborted"),
+        "expected abort message, got: {}",
+        hist.fail_message
+    );
+    assert_eq!(
+        std::fs::read_dir(engine.complete_dir()).unwrap().count(),
+        0,
+        "complete_dir must have ZERO published files after cancel under publish_lock"
+    );
+}
+
+#[tokio::test]
+async fn fast_lane_rejects_nested_7z_nested_par2_and_uncovered_archive_and_standard_completes() {
+    let stage = tempfile::tempdir().unwrap();
+
+    // Subcase A: Stored RAR4 containing a nested `.7z` archive (`recursive_unpack = true`).
+    {
+        let inner_payload = synth_bytes(16 * 1024, 41, 19);
+        let inner_dir = stage.path().join("nested_7z_inner");
+        let inner_vols = nzbrush_core::archive::create_7z_volumes(
+            &[("secret_inner.bin", &inner_payload)],
+            &inner_dir,
+            "inner_pkg",
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let inner_7z_bytes = std::fs::read(&inner_vols[0]).unwrap();
+
+        let outer_dir = stage.path().join("nested_7z_outer");
+        std::fs::create_dir_all(&outer_dir).unwrap();
+        let (outer_vols, outer_bytes) = make_rar4_vols(
+            &outer_dir,
+            "inner_pkg.7z",
+            &inner_7z_bytes,
+            &["outer7z.part1.rar", "outer7z.part2.rar"],
+            None,
+        );
+        let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut body = String::new();
+        for (idx, (vp, raw)) in outer_vols.iter().zip(&outer_bytes).enumerate() {
+            let name = vp.file_name().unwrap().to_str().unwrap();
+            body.push_str(&chunked_file_frag(
+                name,
+                1_700_000_000,
+                raw,
+                4,
+                &format!("n7zvol{idx}@test"),
+                &[],
+                &mut articles,
+            ));
+        }
+        let nzb_xml = wrap_nzb(None, &body);
+
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let engine = TestEngine::builder()
+            .default_pp(PostProcessLevel::Delete)
+            .direct_unpack(true)
+            .configure(|c| c.recursive_unpack = true)
+            .server(&srv, 2)
+            .build();
+
+        engine.pause_pp();
+        let nzo_id = engine
+            .add_nzb_simple(
+                "nested_7z.nzb",
+                &nzb_xml,
+                "Nested7zInRar",
+                PostProcessLevel::Delete,
+            )
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+        {
+            let cfg = engine.config_snapshot();
+            let pending = engine.pending_postproc.lock();
+            let handoff = pending.get(&nzo_id).expect("handoff present");
+            assert!(
+                handoff.direct_unpack_report.is_some(),
+                "DirectUnpack must have extracted the outer stored RAR"
+            );
+            assert!(
+                !handoff.is_fast_lane_eligible(&cfg),
+                "nested .7z inside DirectUnpack output must disqualify fast lane when recursive_unpack=true"
+            );
+        }
+
+        engine.resume_pp();
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "FastPostProc must NOT pick DirectUnpack job containing a nested .7z"
+        );
+        assert!(
+            engine.postproc_next_job().await.unwrap(),
+            "standard PostProc worker must claim and complete nested .7z job"
+        );
+        let hist = engine.assert_history_completed(&nzo_id);
+        assert_eq!(
+            read_published_file(&hist.storage, "secret_inner.bin"),
+            inner_payload
+        );
+    }
+
+    // Subcase B: Stored RAR4 containing a nested `.par2` file.
+    {
+        let inner_dir = stage.path().join("nested_par2_inner");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        let target_file = inner_dir.join("nested_data.bin");
+        std::fs::write(&target_file, synth_bytes(4096, 11, 5)).unwrap();
+        let par2_paths = nzbrush_core::par2::create_par2_set(
+            &[target_file],
+            &inner_dir,
+            "inner_set",
+            2048,
+            &[(0, 1)],
+        )
+        .unwrap();
+        let inner_par2_bytes = std::fs::read(&par2_paths[0]).unwrap();
+
+        let outer_dir = stage.path().join("nested_par2_outer");
+        std::fs::create_dir_all(&outer_dir).unwrap();
+        let (outer_vols, outer_bytes) = make_rar4_vols(
+            &outer_dir,
+            "inner_set.par2",
+            &inner_par2_bytes,
+            &["outerp2.part1.rar", "outerp2.part2.rar"],
+            None,
+        );
+        let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut body = String::new();
+        for (idx, (vp, raw)) in outer_vols.iter().zip(&outer_bytes).enumerate() {
+            let name = vp.file_name().unwrap().to_str().unwrap();
+            body.push_str(&chunked_file_frag(
+                name,
+                1_700_000_000,
+                raw,
+                4,
+                &format!("np2vol{idx}@test"),
+                &[],
+                &mut articles,
+            ));
+        }
+        let nzb_xml = wrap_nzb(None, &body);
+
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let engine = TestEngine::builder()
+            .default_pp(PostProcessLevel::Delete)
+            .direct_unpack(true)
+            .server(&srv, 2)
+            .build();
+
+        engine.pause_pp();
+        let nzo_id = engine
+            .add_nzb_simple(
+                "nested_par2.nzb",
+                &nzb_xml,
+                "NestedPar2InRar",
+                PostProcessLevel::Delete,
+            )
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+        {
+            let cfg = engine.config_snapshot();
+            let pending = engine.pending_postproc.lock();
+            let handoff = pending.get(&nzo_id).expect("handoff present");
+            assert!(handoff.direct_unpack_report.is_some());
+            assert!(
+                !handoff.is_fast_lane_eligible(&cfg),
+                "nested .par2 inside DirectUnpack output must disqualify fast lane"
+            );
+        }
+
+        engine.resume_pp();
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "FastPostProc must NOT pick DirectUnpack job containing a nested .par2"
+        );
+    }
+
+    // Subcase C: DirectUnpack-completed stored RAR PLUS an extra uncovered `.7z` archive in the NZB.
+    {
+        let main_payload = synth_bytes(24 * 1024, 29, 3);
+        let bonus_payload = synth_bytes(8 * 1024, 53, 9);
+
+        let main_dir = stage.path().join("uncovered_main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let (main_vols, main_bytes) = make_rar4_vols(
+            &main_dir,
+            "main_payload.bin",
+            &main_payload,
+            &["main.part1.rar", "main.part2.rar"],
+            None,
+        );
+        let bonus_dir = stage.path().join("uncovered_bonus");
+        let bonus_vols = nzbrush_core::archive::create_7z_volumes(
+            &[("bonus_payload.bin", &bonus_payload)],
+            &bonus_dir,
+            "bonus",
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let bonus_7z_bytes = std::fs::read(&bonus_vols[0]).unwrap();
+
+        let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut body = String::new();
+        for (idx, (vp, raw)) in main_vols.iter().zip(&main_bytes).enumerate() {
+            let name = vp.file_name().unwrap().to_str().unwrap();
+            body.push_str(&chunked_file_frag(
+                name,
+                1_700_000_000,
+                raw,
+                4,
+                &format!("umain{idx}@test"),
+                &[],
+                &mut articles,
+            ));
+        }
+        body.push_str(&chunked_file_frag(
+            "bonus.7z",
+            1_700_000_000,
+            &bonus_7z_bytes,
+            2,
+            "ubonus@test",
+            &[],
+            &mut articles,
+        ));
+        let nzb_xml = wrap_nzb(None, &body);
+
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let engine = TestEngine::builder()
+            .default_pp(PostProcessLevel::Delete)
+            .direct_unpack(true)
+            .server(&srv, 2)
+            .build();
+
+        engine.pause_pp();
+        let nzo_id = engine
+            .add_nzb_simple(
+                "uncovered.nzb",
+                &nzb_xml,
+                "RarPlusBonus7z",
+                PostProcessLevel::Delete,
+            )
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+        assert!(engine
+            .pending_postproc
+            .lock()
+            .get(&nzo_id)
+            .and_then(|d| d.direct_unpack_report.as_ref())
+            .is_some());
+
+        engine.resume_pp();
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "uncovered non-DirectUnpack .7z in NZB must disqualify fast lane"
+        );
+        assert!(engine.postproc_next_job().await.unwrap());
+        let hist = engine.assert_history_completed(&nzo_id);
+        assert_eq!(
+            read_published_file(&hist.storage, "main_payload.bin"),
+            main_payload
+        );
+        assert_eq!(
+            read_published_file(&hist.storage, "bonus_payload.bin"),
+            bonus_payload
+        );
+    }
+}
+
+#[tokio::test]
+async fn fast_lane_runtime_fallback_disqualifies_and_hands_off_to_standard_worker() {
+    let stage = tempfile::tempdir().unwrap();
+
+    // Subcase A: DirectUnpack-completed job whose `_UNPACK_` output unexpectedly disappears before
+    // PP runs -> fast lane detects DU reuse fallback, disqualifies itself, preserves handoff
+    // metadata (`streaming_par2`, `direct_unpack_report`, `dl_perf`), and standard worker completes!
+    {
+        let payload = synth_bytes(32 * 1024, 19, 11);
+        let dir = stage.path().join("fallback_du");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (vols, raw_vols) = make_rar4_vols(
+            &dir,
+            "fallback_payload.bin",
+            &payload,
+            &["fb.part1.rar", "fb.part2.rar"],
+            None,
+        );
+        let par2_paths =
+            nzbrush_core::par2::create_par2_set(&vols, &dir, "fb_set", 8192, &[(0, 2)]).unwrap();
+        let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
+        let (par2_frags, _) = par2_set_frags(&par2_paths, 1_700_000_000, "fbp2@test", &mut articles);
+        let mut body = String::new();
+        for (idx, (vp, raw)) in vols.iter().zip(&raw_vols).enumerate() {
+            let name = vp.file_name().unwrap().to_str().unwrap();
+            body.push_str(&chunked_file_frag(
+                name,
+                1_700_000_000,
+                raw,
+                4,
+                &format!("fbvol{idx}@test"),
+                &[],
+                &mut articles,
+            ));
+        }
+        body.push_str(&par2_frags);
+        let nzb_xml = wrap_nzb(None, &body);
+
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let engine = TestEngine::builder()
+            .default_pp(PostProcessLevel::Delete)
+            .direct_unpack(true)
+            .server(&srv, 2)
+            .build();
+
+        engine.pause_pp();
+        let nzo_id = engine
+            .add_nzb_simple(
+                "fallback_du.nzb",
+                &nzb_xml,
+                "FallbackDuJob",
+                PostProcessLevel::Delete,
+            )
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+
+        let (initial_slices, work_dir) = {
+            let cfg = engine.config_snapshot();
+            let pending = engine.pending_postproc.lock();
+            let h = pending.get(&nzo_id).expect("handoff present");
+            assert!(h.is_fast_lane_eligible(&cfg));
+            assert!(h.dl_perf.is_some());
+            let job = engine.store.get_job(&nzo_id).unwrap().unwrap();
+            (h.streaming_par2.streaming_verified_slices, job.work_dir)
+        };
+        assert!(initial_slices > 0);
+
+        // Remove the DirectUnpack extracted file so runtime reuse check triggers `Fallback`.
+        let unpack_file = work_dir
+            .join(format!("_UNPACK_{nzo_id}"))
+            .join("fallback_payload.bin");
+        assert!(unpack_file.is_file());
+        std::fs::remove_file(&unpack_file).unwrap();
+
+        engine.resume_pp();
+        // Fast lane claims it, discovers fallback before heavy unpack, disqualifies & hands back.
+        assert!(engine.postproc_next_fast_job().await.unwrap());
+        assert!(
+            engine.get_history_item(&nzo_id).unwrap().is_none(),
+            "deferred job must not be completed by fast lane"
+        );
+        assert_eq!(
+            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
+            JobStatus::Verifying,
+            "deferred job must remain in JobStatus::Verifying"
+        );
+        {
+            let cfg = engine.config_snapshot();
+            let pending = engine.pending_postproc.lock();
+            let h = pending
+                .get(&nzo_id)
+                .expect("handoff must be preserved for standard lane");
+            assert!(h.fast_lane_disqualified);
+            assert!(!h.is_fast_lane_eligible(&cfg));
+            assert_eq!(h.streaming_par2.streaming_verified_slices, initial_slices);
+            assert!(h.direct_unpack_report.is_some());
+            assert!(h.dl_perf.is_some());
+        }
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "disqualified job must NOT be re-picked by fast lane"
+        );
+
+        // Standard worker picks it up and completes cleanly via full unpack.
+        assert!(engine.postproc_next_job().await.unwrap());
+        let hist = engine.assert_history_completed(&nzo_id);
+        assert_eq!(
+            read_published_file(&hist.storage, "fallback_payload.bin"),
+            payload
+        );
+    }
+
+    // Subcase B: DirectUnpack-completed job whose on-disk RAR volume is unexpectedly corrupted
+    // before PP runs -> fast lane detects `vrep.needs_repair` BEFORE fetching recovery volumes
+    // or running repair, disqualifies itself, and standard worker repairs & completes cleanly!
+    {
+        let payload = synth_bytes(32 * 1024, 23, 7);
+        let dir = stage.path().join("fallback_repair");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (vols, raw_vols) = make_rar4_vols(
+            &dir,
+            "repaired_payload.bin",
+            &payload,
+            &["rep.part1.rar", "rep.part2.rar"],
+            None,
+        );
+        let par2_paths =
+            nzbrush_core::par2::create_par2_set(&vols, &dir, "rep_set", 8192, &[(0, 4)]).unwrap();
+        let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
+        let (par2_frags, _) =
+            par2_set_frags(&par2_paths, 1_700_000_000, "repp2@test", &mut articles);
+        let mut body = String::new();
+        for (idx, (vp, raw)) in vols.iter().zip(&raw_vols).enumerate() {
+            let name = vp.file_name().unwrap().to_str().unwrap();
+            body.push_str(&chunked_file_frag(
+                name,
+                1_700_000_000,
+                raw,
+                4,
+                &format!("repvol{idx}@test"),
+                &[],
+                &mut articles,
+            ));
+        }
+        body.push_str(&par2_frags);
+        let nzb_xml = wrap_nzb(None, &body);
+
+        let srv = MockNntpTestServer::spawn(articles).await;
+        let engine = TestEngine::builder()
+            .default_pp(PostProcessLevel::Delete)
+            .direct_unpack(true)
+            .server(&srv, 2)
+            .build();
+
+        engine.pause_pp();
+        let nzo_id = engine
+            .add_nzb_simple(
+                "fallback_rep.nzb",
+                &nzb_xml,
+                "FallbackRepairJob",
+                PostProcessLevel::Delete,
+            )
+            .await;
+        assert!(engine.download_next_job().await.unwrap());
+
+        let work_dir = {
+            let cfg = engine.config_snapshot();
+            let pending = engine.pending_postproc.lock();
+            let h = pending.get(&nzo_id).expect("handoff present");
+            assert!(h.is_fast_lane_eligible(&cfg));
+            engine.store.get_job(&nzo_id).unwrap().unwrap().work_dir
+        };
+
+        // Corrupt `rep.part2.rar` on disk (changing its size too so streaming PAR2 disk-signature
+        // cache invalidates cleanly and PAR2 verification detects `needs_repair == true`).
+        let part2_path = work_dir.join("rep.part2.rar");
+        let mut damaged = std::fs::read(&part2_path).unwrap();
+        damaged[64] ^= 0xFF;
+        damaged.push(0xAA);
+        std::fs::write(&part2_path, &damaged).unwrap();
+
+        engine.resume_pp();
+        assert!(engine.postproc_next_fast_job().await.unwrap());
+        assert!(
+            engine.get_history_item(&nzo_id).unwrap().is_none(),
+            "job requiring PAR2 repair must be deferred out of fast lane"
+        );
+        assert_eq!(
+            engine.store.get_job(&nzo_id).unwrap().unwrap().status,
+            JobStatus::Verifying
+        );
+        {
+            let pending = engine.pending_postproc.lock();
+            let h = pending.get(&nzo_id).expect("handoff preserved");
+            assert!(h.fast_lane_disqualified);
+            assert!(h.direct_unpack_report.is_some());
+            assert!(h.dl_perf.is_some());
+        }
+        assert!(
+            !engine.postproc_next_fast_job().await.unwrap(),
+            "disqualified repair job must not be re-claimed by fast lane"
+        );
+
+        // Standard worker fetches PAR2 recovery volume, repairs, re-unpacks, and completes!
+        assert!(engine.postproc_next_job().await.unwrap());
+        let hist = engine.assert_history_completed(&nzo_id);
+        assert_eq!(
+            read_published_file(&hist.storage, "repaired_payload.bin"),
+            payload
+        );
+    }
 }

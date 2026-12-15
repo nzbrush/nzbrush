@@ -919,6 +919,78 @@ impl EnginePar2Fetcher {
             disk_targets,
         })
     }
+
+    async fn collect_missing_index_groups(
+        &self,
+        discovered_set_ids: &HashSet<[u8; 16]>,
+    ) -> Result<(Vec<JobFileRecord>, BTreeMap<String, Vec<JobFileRecord>>)> {
+        let files = self.store.get_job_files(&self.nzo_id)?;
+        let all_remaining: Vec<JobFileRecord> = files
+            .iter()
+            .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
+            .cloned()
+            .collect();
+        if all_remaining.is_empty() {
+            return Ok((files, BTreeMap::new()));
+        }
+
+        let coverage = if discovered_set_ids.is_empty() {
+            DiscoveredPar2Coverage {
+                stems: HashSet::new(),
+                obfuscated_par2_names: HashSet::new(),
+                protected_filenames_lower: HashSet::new(),
+            }
+        } else {
+            let work_dir_stems = self.work_dir.clone();
+            let set_ids_owned = discovered_set_ids.clone();
+            tokio::task::spawn_blocking(move || {
+                inspect_discovered_par2_coverage(&work_dir_stems, &set_ids_owned, true)
+            })
+            .await
+            .unwrap_or(DiscoveredPar2Coverage {
+                stems: HashSet::new(),
+                obfuscated_par2_names: HashSet::new(),
+                protected_filenames_lower: HashSet::new(),
+            })
+        };
+
+        // Base `.par2` stems declared in the NZB: if one failed to produce a discovered set
+        // (i.e. not in `coverage.stems`), always bootstrap from its deferred `.vol` files.
+        let base_par2_stems: HashSet<String> = files
+            .iter()
+            .filter(|f| !f.deleted && f.is_par2 && !f.is_par2_recovery)
+            .filter_map(|f| par2_base_stem(&f.filename))
+            .collect();
+
+        // When an index file had an obfuscated non-`.par2` name (e.g. `idx_blob.bin` alongside
+        // deferred `volume.vol00+04.par2`), `coverage.stems` will not contain `"volume"`, yet all
+        // job data files are already covered by the loaded obfuscated PAR2 set. Only bootstrap
+        // stemless/no-base-par2 recovery groups when no sets were discovered yet or when at least
+        // one non-PAR2 data file is still uncovered by the discovered obfuscated PAR2 set(s).
+        let has_uncovered_data_file = discovered_set_ids.is_empty()
+            || files.iter().any(|f| {
+                if f.deleted || f.is_par2 || f.is_par2_recovery {
+                    return false;
+                }
+                let lower = f.filename.to_ascii_lowercase();
+                !coverage.obfuscated_par2_names.contains(&lower)
+                    && !coverage.protected_filenames_lower.contains(&lower)
+            });
+
+        let mut uncovered_groups: BTreeMap<String, Vec<JobFileRecord>> = BTreeMap::new();
+        for vol in all_remaining {
+            let stem = par2_base_stem(&vol.filename)
+                .unwrap_or_else(|| vol.filename.trim().to_ascii_lowercase());
+            if coverage.stems.contains(&stem) {
+                continue;
+            }
+            if !base_par2_stems.contains(&stem) && !has_uncovered_data_file {
+                continue;
+            }
+            uncovered_groups.entry(stem).or_default().push(vol);
+        }
+        Ok((files, uncovered_groups))
+    }
 }
 
 impl Par2VolumeFetcher for EnginePar2Fetcher {
@@ -1145,75 +1217,20 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         })
     }
 
+    async fn has_missing_index_volumes(
+        &self,
+        discovered_set_ids: &HashSet<[u8; 16]>,
+    ) -> Result<bool> {
+        let (_, uncovered_groups) = self.collect_missing_index_groups(discovered_set_ids).await?;
+        Ok(!uncovered_groups.is_empty())
+    }
+
     async fn fetch_missing_index_volumes(
         &self,
         discovered_set_ids: &HashSet<[u8; 16]>,
     ) -> Result<Par2RecoveryFetchReport> {
-        let files = self.store.get_job_files(&self.nzo_id)?;
-        let all_remaining: Vec<JobFileRecord> = files
-            .iter()
-            .filter(|f| !f.deleted && f.is_par2_recovery && !f.completed)
-            .cloned()
-            .collect();
-        if all_remaining.is_empty() {
-            return Ok(Par2RecoveryFetchReport::default());
-        }
-
-        let coverage = if discovered_set_ids.is_empty() {
-            DiscoveredPar2Coverage {
-                stems: HashSet::new(),
-                obfuscated_par2_names: HashSet::new(),
-                protected_filenames_lower: HashSet::new(),
-            }
-        } else {
-            let work_dir_stems = self.work_dir.clone();
-            let set_ids_owned = discovered_set_ids.clone();
-            tokio::task::spawn_blocking(move || {
-                inspect_discovered_par2_coverage(&work_dir_stems, &set_ids_owned, true)
-            })
-            .await
-            .unwrap_or(DiscoveredPar2Coverage {
-                stems: HashSet::new(),
-                obfuscated_par2_names: HashSet::new(),
-                protected_filenames_lower: HashSet::new(),
-            })
-        };
-
-        // Base `.par2` stems declared in the NZB: if one failed to produce a discovered set
-        // (i.e. not in `coverage.stems`), always bootstrap from its deferred `.vol` files.
-        let base_par2_stems: HashSet<String> = files
-            .iter()
-            .filter(|f| !f.deleted && f.is_par2 && !f.is_par2_recovery)
-            .filter_map(|f| par2_base_stem(&f.filename))
-            .collect();
-
-        // When an index file had an obfuscated non-`.par2` name (e.g. `idx_blob.bin` alongside
-        // deferred `volume.vol00+04.par2`), `coverage.stems` will not contain `"volume"`, yet all
-        // job data files are already covered by the loaded obfuscated PAR2 set. Only bootstrap
-        // stemless/no-base-par2 recovery groups when no sets were discovered yet or when at least
-        // one non-PAR2 data file is still uncovered by the discovered obfuscated PAR2 set(s).
-        let has_uncovered_data_file = discovered_set_ids.is_empty()
-            || files.iter().any(|f| {
-                if f.deleted || f.is_par2 || f.is_par2_recovery {
-                    return false;
-                }
-                let lower = f.filename.to_ascii_lowercase();
-                !coverage.obfuscated_par2_names.contains(&lower)
-                    && !coverage.protected_filenames_lower.contains(&lower)
-            });
-
-        let mut uncovered_groups: BTreeMap<String, Vec<JobFileRecord>> = BTreeMap::new();
-        for vol in all_remaining {
-            let stem = par2_base_stem(&vol.filename)
-                .unwrap_or_else(|| vol.filename.trim().to_ascii_lowercase());
-            if coverage.stems.contains(&stem) {
-                continue;
-            }
-            if !base_par2_stems.contains(&stem) && !has_uncovered_data_file {
-                continue;
-            }
-            uncovered_groups.entry(stem).or_default().push(vol);
-        }
+        let (files, mut uncovered_groups) =
+            self.collect_missing_index_groups(discovered_set_ids).await?;
         if uncovered_groups.is_empty() {
             return Ok(Par2RecoveryFetchReport::default());
         }

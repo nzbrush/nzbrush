@@ -12,13 +12,16 @@ mod unpack;
 
 #[allow(unused_imports)]
 pub(crate) use async_gc::{flush_async_gc, pending_async_gc_count};
+pub(crate) use du_reuse::is_archive_or_volume_path;
 #[cfg(test)]
-pub(crate) use fs_ops::cleanup_target_fs_staging_dirs_for_job;
+pub(crate) use fs_ops::{
+    cleanup_target_fs_staging_dirs_for_job, move_dir_contents_locked, publish_directory_unique,
+};
 pub(crate) use fs_ops::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files,
-    extract_braced_password_after_cat_prefix, is_par2_file_path, is_primary_par2_file_path,
-    sanitize_error_paths_for_config, split_leading_category_prefix,
-    sweep_orphaned_target_fs_staging_dirs,
+    extract_braced_password_after_cat_prefix, insert_normalized_path, is_par2_file_path,
+    is_primary_par2_file_path, list_non_meta_files, sanitize_error_paths_for_config,
+    split_leading_category_prefix, sweep_orphaned_target_fs_staging_dirs, PathMatchIndex,
 };
 pub(crate) use par2_helpers::par2_set_has_complete_index;
 pub(crate) use unpack::{append_extra_nzb_meta_passwords, load_job_nzb_meta_passwords};
@@ -37,15 +40,11 @@ use completeness::run_completeness_gate;
 #[cfg(test)]
 use du_reuse::{
     apply_nested_par2_mutations, dir_is_case_insensitive, evaluate_direct_unpack_reuse,
-    is_archive_or_volume_path, logical_path_eq, swap_first_ascii_case, DirectUnpackReuseDecision,
-    WorkDirPathNormalizer,
+    logical_path_eq, swap_first_ascii_case, DirectUnpackReuseDecision, WorkDirPathNormalizer,
 };
-use fs_ops::{
-    find_par2_files_with_intact, find_sfv_files, insert_normalized_path, list_non_meta_files,
-    path_matches_path_set, verify_sfv_files,
-};
+use fs_ops::{find_par2_files_with_intact, find_sfv_files, path_matches_path_set, verify_sfv_files};
 #[cfg(test)]
-use fs_ops::{paths_refer_to_same_file, publish_directory, PathMatchIndex};
+use fs_ops::{paths_refer_to_same_file, publish_directory};
 use par2_helpers::{
     append_repair_stage_actions, apply_and_record_quick_check_ext_ignore,
     collect_colliding_par2_targets, collect_other_set_exclusions, format_capped_list,
@@ -60,7 +59,7 @@ use par2_helpers::{
 use publish::resolve_safe_publish_staging_dest;
 use publish::{fail_postproc_with_script, stage_and_publish_output};
 use snapshot::JobFileSnapshot;
-use unpack::{run_unpack_stage, UnpackStageOutcome, UnpackStageOutput};
+use unpack::{run_unpack_stage_for_lane, UnpackStageOutcome, UnpackStageOutput};
 
 use crate::fault::FaultInjector;
 use crate::scripts::PostProcScriptContext;
@@ -145,6 +144,12 @@ pub enum PostProcResult {
         stages: Vec<StageLogEntry>,
         script_log: Option<ScriptLogRecord>,
     },
+    /// Fast-lane worker discovered heavy work (PAR2 repair/fetch, full unpack, nested PAR2,
+    /// nested archive, or custom script) and hands the job back to the standard PP worker.
+    DeferToStandardLane {
+        reason: String,
+        updated_direct_unpack_report: Option<Box<ExtractReport>>,
+    },
 }
 
 /// Summary of an on-demand PAR2 recovery volume fetch pass.
@@ -219,6 +224,15 @@ pub trait Par2VolumeFetcher {
     ) -> impl std::future::Future<Output = Result<Par2RecoveryFetchReport>> + Send {
         async { Ok(Par2RecoveryFetchReport::default()) }
     }
+
+    /// Lightweight read-only probe checking whether [`Self::fetch_missing_index_volumes`] would
+    /// need to transfer recovery volumes over NNTP, allowing fast-lane workers to defer before I/O.
+    fn has_missing_index_volumes(
+        &self,
+        _discovered_set_ids: &HashSet<[u8; 16]>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Run the complete post-processing pipeline for a job.
@@ -276,6 +290,47 @@ pub async fn run_post_processing_with_publish_lock<F: Par2VolumeFetcher>(
     cancel: Arc<AtomicBool>,
     publish_lock: Option<Arc<parking_lot::Mutex<()>>>,
 ) -> Result<PostProcResult> {
+    run_post_processing_for_lane(
+        cfg,
+        store,
+        job,
+        primary_group,
+        download_time,
+        download_duration_ms,
+        bytes_tried,
+        streaming_par2,
+        direct_unpack_report,
+        indexer_header_pw,
+        fetcher,
+        faults,
+        cancel,
+        publish_lock,
+        false,
+    )
+    .await
+}
+
+/// Run the post-processing pipeline on either the standard lane (`fast_lane == false`) or the
+/// fast lane (`fast_lane == true`, which defers back to the standard worker before any heavy
+/// PAR2 fetch/repair, RAR recovery, full unpack, nested PAR2, or nested archive work).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_post_processing_for_lane<F: Par2VolumeFetcher>(
+    cfg: &Config,
+    store: &Arc<StateStore>,
+    job: &mut JobRecord,
+    primary_group: &str,
+    download_time: u64,
+    download_duration_ms: u64,
+    bytes_tried: u64,
+    streaming_par2: Option<Arc<StreamingPar2Verifier>>,
+    direct_unpack_report: Option<ExtractReport>,
+    indexer_header_pw: Option<&str>,
+    fetcher: &F,
+    faults: &FaultInjector,
+    cancel: Arc<AtomicBool>,
+    publish_lock: Option<Arc<parking_lot::Mutex<()>>>,
+    fast_lane: bool,
+) -> Result<PostProcResult> {
     let pp_span = tracing::error_span!("postproc", nzo_id = %job.nzo_id);
     run_post_processing_inner(
         cfg,
@@ -292,6 +347,7 @@ pub async fn run_post_processing_with_publish_lock<F: Par2VolumeFetcher>(
         faults,
         cancel,
         publish_lock,
+        fast_lane,
     )
     .instrument(pp_span)
     .await
@@ -364,6 +420,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
     faults: &FaultInjector,
     cancel: Arc<AtomicBool>,
     publish_lock: Option<Arc<parking_lot::Mutex<()>>>,
+    fast_lane: bool,
 ) -> Result<PostProcResult> {
     let verifying_baseline = store
         .get_job(&job.nzo_id)
@@ -371,6 +428,24 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         .flatten()
         .filter(|b| b.status == JobStatus::Verifying);
     sync_live_user_edits_with_baseline(store, job, verifying_baseline.as_ref());
+
+    if fast_lane {
+        let s = job.script.trim();
+        let has_script =
+            !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("default");
+        if has_script {
+            return Ok(PostProcResult::DeferToStandardLane {
+                reason: "custom_script_configured".into(),
+                updated_direct_unpack_report: None,
+            });
+        }
+        if job.pp_level != PostProcessLevel::Download && direct_unpack_report.is_none() {
+            return Ok(PostProcResult::DeferToStandardLane {
+                reason: "missing_direct_unpack_report".into(),
+                updated_direct_unpack_report: None,
+            });
+        }
+    }
 
     let mut stages: Vec<StageLogEntry> = Vec::new();
     let mut par2_verify_reports = Vec::new();
@@ -444,6 +519,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
             .filter(|(sid, set)| primary_set_ids.contains(*sid) && par2_set_has_complete_index(set))
             .map(|(sid, _)| *sid)
             .collect();
+        if fast_lane
+            && fetcher
+                .has_missing_index_volumes(&initial_discovered_set_ids)
+                .await?
+        {
+            return Ok(PostProcResult::DeferToStandardLane {
+                reason: "par2_missing_index_bootstrap_needed".into(),
+                updated_direct_unpack_report: None,
+            });
+        }
         let bootstrap_report = fetcher
             .fetch_missing_index_volumes(&initial_discovered_set_ids)
             .await?;
@@ -799,6 +884,16 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                     );
 
                     if vrep.needs_repair {
+                        if fast_lane {
+                            return Ok(PostProcResult::DeferToStandardLane {
+                                reason: format!(
+                                    "par2_repair_needed(set={},missing_or_damaged={})",
+                                    &vrep.set_id[..8],
+                                    vrep.missing_or_damaged_slices
+                                ),
+                                updated_direct_unpack_report: None,
+                            });
+                        }
                         let has_unsafe_entries = vrep.files.iter().any(|f| f.unsafe_path);
                         // If an earlier set in this multi-set job already fetched extra `.par2` volumes
                         // into `work_dir`, merge any recovery slices for `sid` on disk BEFORE fetching more.
@@ -1431,6 +1526,12 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                 let rar_cands = collect_rar_candidates(&work_files_rr);
                 let has_rev = work_files_rr.iter().any(|p| is_rar_rev_file(p));
                 if has_rev || !rar_cands.is_empty() {
+                    if fast_lane {
+                        return Ok(PostProcResult::DeferToStandardLane {
+                            reason: "rar_recovery_needed".into(),
+                            updated_direct_unpack_report: None,
+                        });
+                    }
                     outer_rar_recovery_attempted = true;
                     tracing::info!(
                         component = "unpack",
@@ -1641,7 +1742,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         mut archive_source_files,
         expected_extracted_files,
         extracted_any,
-    } = match run_unpack_stage(
+    } = match run_unpack_stage_for_lane(
         cfg,
         store,
         job,
@@ -1651,6 +1752,7 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
         indexer_header_pw,
         faults,
         &cancel,
+        fast_lane,
         verified_ok,
         had_rar_repair,
         &mut outer_rar_recovery_attempted,
