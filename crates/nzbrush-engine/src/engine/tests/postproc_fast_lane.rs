@@ -18,17 +18,16 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
         &["heavy.part1.rar", "heavy.part2.rar"],
         None,
     );
-    let heavy_par2_paths = nzbrush_core::par2::create_par2_set(
-        &heavy_vols,
-        &heavy_dir,
-        "heavy_set",
-        8192,
-        &[(0, 4)],
-    )
-    .unwrap();
+    let heavy_par2_paths =
+        nzbrush_core::par2::create_par2_set(&heavy_vols, &heavy_dir, "heavy_set", 8192, &[(0, 4)])
+            .unwrap();
     let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
-    let (heavy_par2_frags, _) =
-        par2_set_frags(&heavy_par2_paths, 1_700_000_000, "hpar2@test", &mut articles);
+    let (heavy_par2_frags, _) = par2_set_frags(
+        &heavy_par2_paths,
+        1_700_000_000,
+        "hpar2@test",
+        &mut articles,
+    );
     let mut heavy_body = String::new();
     for (idx, (vp, raw)) in heavy_vols.iter().zip(&heavy_bytes).enumerate() {
         let name = vp.file_name().unwrap().to_str().unwrap();
@@ -57,14 +56,9 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
         &["fast.part1.rar", "fast.part2.rar"],
         None,
     );
-    let fast_par2_paths = nzbrush_core::par2::create_par2_set(
-        &fast_vols,
-        &fast_dir,
-        "fast_set",
-        8192,
-        &[(0, 2)],
-    )
-    .unwrap();
+    let fast_par2_paths =
+        nzbrush_core::par2::create_par2_set(&fast_vols, &fast_dir, "fast_set", 8192, &[(0, 2)])
+            .unwrap();
     let (fast_par2_frags, _) =
         par2_set_frags(&fast_par2_paths, 1_700_000_000, "fpar2@test", &mut articles);
     let mut fast_body = String::new();
@@ -93,7 +87,12 @@ async fn fast_lane_bypasses_blocked_heavy_postproc_worker_via_background_loops()
     // Pause PP while downloading both jobs so we deterministically queue HeavyJob before FastJob.
     engine.pause_pp();
     let heavy_id = engine
-        .add_nzb_simple("heavy.nzb", &heavy_xml, "HeavyJob", PostProcessLevel::Delete)
+        .add_nzb_simple(
+            "heavy.nzb",
+            &heavy_xml,
+            "HeavyJob",
+            PostProcessLevel::Delete,
+        )
         .await;
     let fast_id = engine
         .add_nzb_simple("fast.nzb", &fast_xml, "FastJob", PostProcessLevel::Delete)
@@ -1215,7 +1214,8 @@ async fn fast_lane_runtime_fallback_disqualifies_and_hands_off_to_standard_worke
         let par2_paths =
             nzbrush_core::par2::create_par2_set(&vols, &dir, "fb_set", 8192, &[(0, 2)]).unwrap();
         let mut articles: HashMap<String, Vec<u8>> = HashMap::new();
-        let (par2_frags, _) = par2_set_frags(&par2_paths, 1_700_000_000, "fbp2@test", &mut articles);
+        let (par2_frags, _) =
+            par2_set_frags(&par2_paths, 1_700_000_000, "fbp2@test", &mut articles);
         let mut body = String::new();
         for (idx, (vp, raw)) in vols.iter().zip(&raw_vols).enumerate() {
             let name = vp.file_name().unwrap().to_str().unwrap();
@@ -1404,5 +1404,113 @@ async fn fast_lane_runtime_fallback_disqualifies_and_hands_off_to_standard_worke
             read_published_file(&hist.storage, "repaired_payload.bin"),
             payload
         );
+    }
+}
+
+#[test]
+fn concurrent_flat_publish_keeps_companion_files_paired_per_job() {
+    use crate::postproc::move_dir_contents_locked;
+
+    for round in 0..20usize {
+        let dir = tempfile::tempdir().unwrap();
+        let src_a = dir.path().join("src_a");
+        let src_b = dir.path().join("src_b");
+        let dest = dir.path().join("flat_dest");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        for ep in 1..=12usize {
+            std::fs::write(
+                src_a.join(format!("episode{ep:02}.mkv")),
+                format!("JOB_A_MKV_{round}_{ep}"),
+            )
+            .unwrap();
+            std::fs::write(
+                src_a.join(format!("episode{ep:02}.srt")),
+                format!("JOB_A_SRT_{round}_{ep}"),
+            )
+            .unwrap();
+            std::fs::write(
+                src_b.join(format!("episode{ep:02}.mkv")),
+                format!("JOB_B_MKV_{round}_{ep}"),
+            )
+            .unwrap();
+            std::fs::write(
+                src_b.join(format!("episode{ep:02}.srt")),
+                format!("JOB_B_SRT_{round}_{ep}"),
+            )
+            .unwrap();
+        }
+
+        let publish_lock = Arc::new(parking_lot::Mutex::new(()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (pa, pb) = std::thread::scope(|s| {
+            let lock_a = Arc::clone(&publish_lock);
+            let bar_a = Arc::clone(&barrier);
+            let cancel_a = Arc::clone(&cancel);
+            let dest_a = dest.clone();
+            let ha = s.spawn(move || {
+                bar_a.wait();
+                move_dir_contents_locked(
+                    &src_a,
+                    &dest_a,
+                    &format!("flat_a_{round}"),
+                    false,
+                    &cancel_a,
+                    Some(&lock_a),
+                )
+                .unwrap()
+            });
+
+            let lock_b = Arc::clone(&publish_lock);
+            let bar_b = Arc::clone(&barrier);
+            let cancel_b = Arc::clone(&cancel);
+            let dest_b = dest.clone();
+            let hb = s.spawn(move || {
+                bar_b.wait();
+                move_dir_contents_locked(
+                    &src_b,
+                    &dest_b,
+                    &format!("flat_b_{round}"),
+                    false,
+                    &cancel_b,
+                    Some(&lock_b),
+                )
+                .unwrap()
+            });
+
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+
+        assert_eq!(pa.len(), 24);
+        assert_eq!(pb.len(), 24);
+
+        // Every matching `(episodeXX.mkv, episodeXX.srt)` AND `(episodeXX.1.mkv, episodeXX.1.srt)`
+        // must originate from the exact same job (zero cross-job companion interleaving).
+        for ep in 1..=12usize {
+            let mkv0 = std::fs::read_to_string(dest.join(format!("episode{ep:02}.mkv"))).unwrap();
+            let srt0 = std::fs::read_to_string(dest.join(format!("episode{ep:02}.srt"))).unwrap();
+            let mkv1 = std::fs::read_to_string(dest.join(format!("episode{ep:02}.1.mkv"))).unwrap();
+            let srt1 = std::fs::read_to_string(dest.join(format!("episode{ep:02}.1.srt"))).unwrap();
+
+            assert_eq!(
+                mkv0.starts_with("JOB_A_"),
+                srt0.starts_with("JOB_A_"),
+                "round {round} ep {ep}: base video/subtitle interleaved: mkv0={mkv0}, srt0={srt0}"
+            );
+            assert_eq!(
+                mkv1.starts_with("JOB_A_"),
+                srt1.starts_with("JOB_A_"),
+                "round {round} ep {ep}: suffixed video/subtitle interleaved: mkv1={mkv1}, srt1={srt1}"
+            );
+            assert_ne!(
+                mkv0.starts_with("JOB_A_"),
+                mkv1.starts_with("JOB_A_"),
+                "round {round} ep {ep}: both base and suffixed came from same job"
+            );
+        }
     }
 }

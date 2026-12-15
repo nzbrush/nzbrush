@@ -9,11 +9,11 @@ pub(super) use fast_copy::{
 #[cfg(test)]
 pub(super) use fast_copy::{copy_remaining_read_write, try_copy_via_range_fn, RangeCopyOutcome};
 
+pub(super) use par2_scan::collect_intact_prefix_paths_with_summaries;
 pub(crate) use par2_scan::{
     collect_intact_prefix_paths, collect_intact_prefix_paths_for_files, is_par2_file_path,
     is_primary_par2_file_path,
 };
-pub(super) use par2_scan::collect_intact_prefix_paths_with_summaries;
 #[allow(unused_imports)]
 pub(super) use par2_scan::{find_par2_files, find_par2_files_with_intact};
 #[allow(unused_imports)]
@@ -467,29 +467,34 @@ pub(crate) fn move_dir_contents_locked(
     let mut published: Vec<PathBuf> = Vec::with_capacity(files.len());
     let mut cross_fs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-    for src in files {
-        if cancel.load(Ordering::Acquire) {
-            return Err(NzbError::Cancelled);
+    if force_cross_fs {
+        for src in files {
+            if cancel.load(Ordering::Acquire) {
+                return Err(NzbError::Cancelled);
+            }
+            let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
+            cross_fs_files.push((src, rel));
         }
-        let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
-        if !force_cross_fs {
-            let renamed = {
-                let _guard = publish_lock.map(|m| m.lock());
-                if cancel.load(Ordering::Acquire) {
-                    return Err(NzbError::Cancelled);
-                }
-                let target = unique_file_path(&dest_dir.join(&rel));
-                if let Some(p) = target.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::rename(&src, &target).ok().map(|()| target)
-            };
-            if let Some(target) = renamed {
+    } else {
+        // Hold `publish_lock` across the entire same-FS rename batch so companion files
+        // belonging to the same job (e.g. `episode01.mkv` + `episode01.srt` + `.nfo`) get
+        // consistent collision suffixes and cannot interleave with a concurrent flat publish.
+        let _guard = publish_lock.map(|m| m.lock());
+        for src in files {
+            if cancel.load(Ordering::Acquire) {
+                return Err(NzbError::Cancelled);
+            }
+            let rel = src.strip_prefix(src_dir).unwrap_or(&src).to_path_buf();
+            let target = unique_file_path(&dest_dir.join(&rel));
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if std::fs::rename(&src, &target).is_ok() {
                 published.push(target);
-                continue;
+            } else {
+                cross_fs_files.push((src, rel));
             }
         }
-        cross_fs_files.push((src, rel));
     }
 
     if !cross_fs_files.is_empty() {
