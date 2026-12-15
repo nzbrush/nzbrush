@@ -47,6 +47,85 @@ impl XorBatchSlot {
     }
 }
 
+#[derive(Default)]
+struct XorBatchSync {
+    gen: usize,
+    active_slot: usize,
+    expected_workers: usize,
+    done_workers: usize,
+    finished: bool,
+    cancelled: bool,
+}
+
+/// RAII shutdown guard created before spawning scoped XOR workers so any early return,
+/// error, or panic/unwind wakes waiting workers before `std::thread::scope` joins them.
+struct XorWorkerShutdownGuard<'a> {
+    sync_mu: &'a Mutex<XorBatchSync>,
+    sync_cv: &'a Condvar,
+}
+
+impl<'a> XorWorkerShutdownGuard<'a> {
+    fn new(sync_mu: &'a Mutex<XorBatchSync>, sync_cv: &'a Condvar) -> Self {
+        Self { sync_mu, sync_cv }
+    }
+
+    fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for XorWorkerShutdownGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.finished = true;
+        self.sync_cv.notify_all();
+    }
+}
+
+/// Worker-side unwind guard so a panicking worker wakes the coordinator and sibling workers
+/// instead of leaving the coordinator waiting forever for `done_workers == expected_workers`.
+struct XorWorkerUnwindGuard<'a> {
+    sync_mu: &'a Mutex<XorBatchSync>,
+    sync_cv: &'a Condvar,
+    clean_exit: bool,
+}
+
+impl Drop for XorWorkerUnwindGuard<'_> {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            let mut st = self.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancelled = true;
+            st.finished = true;
+            self.sync_cv.notify_all();
+        }
+    }
+}
+
+fn xor_chunk_from_batch(
+    b0: usize,
+    out_chunk: &mut [u8],
+    bufs: &[Vec<u8>],
+    n_in: usize,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let mut off = 0usize;
+    while off < out_chunk.len() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return true;
+        }
+        let tile_len = (out_chunk.len() - off).min(XOR_TILE_BYTES);
+        let dst = &mut out_chunk[off..off + tile_len];
+        let abs0 = b0 + off;
+        let abs1 = abs0 + tile_len;
+        for buf in bufs.iter().take(n_in) {
+            xor_bytes_in_place(dst, &buf[abs0..abs1]);
+        }
+        off += tile_len;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn repair_single_slice_xor(
     set: &Par2Set,
@@ -159,86 +238,100 @@ pub(super) fn repair_single_slice_xor(
             .map(|(idx, ch)| (idx * chunk_len, ch))
             .collect();
         let actual_workers = out_chunks.len();
-
-        #[derive(Default)]
-        struct XorBatchSync {
-            gen: usize,
-            active_slot: usize,
-            done_workers: usize,
-            finished: bool,
-            cancelled: bool,
-        }
-        let sync_mu = Mutex::new(XorBatchSync {
-            gen: 0,
-            active_slot: 0,
-            done_workers: actual_workers,
-            finished: false,
-            cancelled: false,
-        });
+        let chunk_slots: Vec<_> = out_chunks.into_iter().map(|ch| Mutex::new(Some(ch))).collect();
+        let sync_mu = Mutex::new(XorBatchSync::default());
         let sync_cv = Condvar::new();
         let slot_pair_ref = &slot_pair;
+        let chunk_slots_ref = &chunk_slots;
         let sync_mu_ref = &sync_mu;
         let sync_cv_ref = &sync_cv;
         let mut io_error: Option<NzbError> = None;
 
         std::thread::scope(|s| {
+            let shutdown_guard = XorWorkerShutdownGuard::new(sync_mu_ref, sync_cv_ref);
             let mut handles = Vec::with_capacity(actual_workers);
-            for (b0, out_chunk) in out_chunks {
-                handles.push(s.spawn(move || {
-                    let mut seen_gen = 0usize;
-                    let mut aborted = false;
-                    loop {
-                        let slot_idx = {
-                            let mut st = sync_mu_ref.lock().unwrap();
-                            while st.gen == seen_gen && !st.finished {
-                                st = sync_cv_ref.wait(st).unwrap();
-                            }
-                            if st.cancelled {
-                                break;
-                            }
-                            if st.gen == seen_gen && st.finished {
-                                break;
-                            }
-                            seen_gen = st.gen;
-                            st.active_slot
+            for (worker_idx, chunk_slot) in chunk_slots_ref.iter().enumerate() {
+                let spawn_res = std::thread::Builder::new()
+                    .name(format!("par2-xor-{worker_idx}"))
+                    .spawn_scoped(s, move || {
+                        let mut unwind_guard = XorWorkerUnwindGuard {
+                            sync_mu: sync_mu_ref,
+                            sync_cv: sync_cv_ref,
+                            clean_exit: false,
                         };
-
-                        {
-                            let guard = slot_pair_ref[slot_idx].read().unwrap();
-                            let n_in = guard.n_in_batch;
-                            let mut off = 0usize;
-                            while off < out_chunk.len() {
-                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                    aborted = true;
+                        let Some((b0, out_chunk)) = chunk_slot.lock().unwrap().take() else {
+                            unwind_guard.clean_exit = true;
+                            return;
+                        };
+                        let mut seen_gen = 0usize;
+                        loop {
+                            let slot_idx = {
+                                let mut st = sync_mu_ref.lock().unwrap();
+                                while st.gen == seen_gen && !st.finished {
+                                    st = sync_cv_ref.wait(st).unwrap();
+                                }
+                                if st.cancelled {
                                     break;
                                 }
-                                let tile_len = (out_chunk.len() - off).min(XOR_TILE_BYTES);
-                                let dst = &mut out_chunk[off..off + tile_len];
-                                let abs0 = b0 + off;
-                                let abs1 = abs0 + tile_len;
-                                for buf in guard.bufs.iter().take(n_in) {
-                                    xor_bytes_in_place(dst, &buf[abs0..abs1]);
+                                if st.gen == seen_gen && st.finished {
+                                    break;
                                 }
-                                off += tile_len;
-                            }
-                        }
+                                seen_gen = st.gen;
+                                st.active_slot
+                            };
 
-                        {
-                            let mut st = sync_mu_ref.lock().unwrap();
-                            st.done_workers += 1;
+                            let aborted = {
+                                let guard = slot_pair_ref[slot_idx].read().unwrap();
+                                xor_chunk_from_batch(
+                                    b0,
+                                    out_chunk,
+                                    &guard.bufs,
+                                    guard.n_in_batch,
+                                    cancel,
+                                )
+                            };
+
+                            {
+                                let mut st = sync_mu_ref.lock().unwrap();
+                                st.done_workers += 1;
+                                if aborted {
+                                    st.cancelled = true;
+                                }
+                                if aborted || st.done_workers == st.expected_workers {
+                                    sync_cv_ref.notify_all();
+                                }
+                            }
                             if aborted {
-                                st.cancelled = true;
-                            }
-                            if aborted || st.done_workers == actual_workers {
-                                sync_cv_ref.notify_all();
+                                break;
                             }
                         }
-                        if aborted {
-                            break;
-                        }
+                        unwind_guard.clean_exit = true;
+                    });
+                match spawn_res {
+                    Ok(handle) => handles.push(handle),
+                    Err(err) => {
+                        tracing::warn!(
+                            worker_idx,
+                            requested_workers = actual_workers,
+                            spawned_workers = handles.len(),
+                            error = %err,
+                            "PAR2 XOR worker thread spawn failed; falling back to spawned workers and inline XOR"
+                        );
+                        break;
                     }
-                }));
+                }
             }
+
+            let spawned_workers = handles.len();
+            {
+                let mut st = sync_mu_ref.lock().unwrap();
+                st.expected_workers = spawned_workers;
+                st.done_workers = spawned_workers;
+            }
+            let mut inline_chunks: Vec<(usize, &mut [u8])> = chunk_slots_ref[spawned_workers..]
+                .iter()
+                .filter_map(|slot| slot.lock().unwrap().take())
+                .collect();
 
             let mut next_write_slot = 0usize;
             for batch_indices in valid_slice_indices.chunks(batch_cap) {
@@ -319,10 +412,10 @@ pub(super) fn repair_single_slice_xor(
                     break;
                 }
 
-                {
+                if spawned_workers > 0 {
                     let t_wait = Instant::now();
                     let mut st = sync_mu_ref.lock().unwrap();
-                    while st.done_workers < actual_workers && !st.cancelled {
+                    while st.done_workers < spawned_workers && !st.cancelled {
                         st = sync_cv_ref.wait(st).unwrap();
                     }
                     if st.cancelled {
@@ -337,13 +430,43 @@ pub(super) fn repair_single_slice_xor(
                     sync_cv_ref.notify_all();
                     *gf_dur += t_wait.elapsed();
                 }
+
+                if !inline_chunks.is_empty() {
+                    let t_inline = Instant::now();
+                    let aborted = {
+                        let guard = slot_pair_ref[next_write_slot].read().unwrap();
+                        let mut cancelled_inline = false;
+                        for (b0, out_chunk) in &mut inline_chunks {
+                            if xor_chunk_from_batch(
+                                *b0,
+                                out_chunk,
+                                &guard.bufs,
+                                guard.n_in_batch,
+                                cancel,
+                            ) {
+                                cancelled_inline = true;
+                                break;
+                            }
+                        }
+                        cancelled_inline
+                    };
+                    *gf_dur += t_inline.elapsed();
+                    if aborted {
+                        let mut st = sync_mu_ref.lock().unwrap();
+                        st.cancelled = true;
+                        st.finished = true;
+                        sync_cv_ref.notify_all();
+                        break;
+                    }
+                }
+
                 next_write_slot ^= 1;
             }
 
             let t_final = Instant::now();
             {
                 let mut st = sync_mu_ref.lock().unwrap();
-                while st.done_workers < actual_workers && !st.cancelled {
+                while st.done_workers < spawned_workers && !st.cancelled {
                     st = sync_cv_ref.wait(st).unwrap();
                 }
                 st.finished = true;
@@ -352,6 +475,7 @@ pub(super) fn repair_single_slice_xor(
             for h in handles {
                 h.join().expect("PAR2 XOR repair worker panicked");
             }
+            shutdown_guard.disarm();
             *gf_dur += t_final.elapsed();
         });
 
@@ -413,23 +537,27 @@ pub(super) fn repair_single_slice_xor(
 #[cfg(test)]
 mod tests {
     use super::super::{create_par2_set, repair_par2_set_cancellable};
+    use super::{XorBatchSync, XorWorkerShutdownGuard};
     use crate::error::NzbError;
     use crate::par2::{load_par2_files, verify_par2_set};
     use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
     use tempfile::tempdir;
 
     #[test]
     fn single_slice_xor_fast_path_repairs_single_and_multi_stripe_and_handles_exp1() {
         let dir = tempdir().unwrap();
-        let slice_size = 131_072u64; // 128 KiB -> forces multi-stripe at max_memory_mb = 1
+        // 512 KiB slices: at max_memory_mb = 1 (max_stripe = 192 KiB), each slice requires 3 stripes.
+        let slice_size = 524_288u64;
         let f1 = dir.path().join("alpha.bin");
         let f2 = dir.path().join("beta.bin");
-        let data1: Vec<u8> = (0..(6 * slice_size as usize))
+        let data1: Vec<u8> = (0..(3 * slice_size as usize))
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8)
             .collect();
-        let data2: Vec<u8> = (0..(3 * slice_size as usize + 19_123))
+        // Odd/partial final slice (410,123 bytes = 192 KiB + 192 KiB + 16,907 bytes) spans all 3 stripes.
+        let data2: Vec<u8> = (0..(2 * slice_size as usize + 410_123))
             .map(|i| ((i.wrapping_mul(53).wrapping_add(11)) & 0xFF) as u8)
             .collect();
         fs::write(&f1, &data1).unwrap();
@@ -444,14 +572,20 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Single-slice exp=0 single-stripe (256 MiB budget) + multi-stripe (1 MiB budget)
+        // 1. Single-slice exp=0: single-stripe (256 MiB budget) + multi-stripe >= 3 (1 MiB budget),
+        //    covering both a full interior slice and the odd/partial final slice.
         let sets_exp0 = load_par2_files(&[paths[0].clone(), paths[1].clone()]).unwrap();
         let set_exp0 = sets_exp0.values().next().unwrap();
         assert!(set_exp0.recovery_slices.contains_key(&0));
 
-        for (mem_mb, expected_min_stripes) in [(256usize, 1usize), (1usize, 1usize)] {
+        let mut low_budget_stripes = 0usize;
+        for (mem_mb, corrupt_offset, expected_min_stripes) in [
+            (256usize, slice_size + 77, 1usize),
+            (1usize, slice_size + 77, 3usize),
+            (1usize, 2 * slice_size + 400_003, 3usize),
+        ] {
             let mut f = OpenOptions::new().write(true).open(&f2).unwrap();
-            f.seek(SeekFrom::Start(slice_size + 77)).unwrap();
+            f.seek(SeekFrom::Start(corrupt_offset)).unwrap();
             f.write_all(&[0xFF; 32]).unwrap();
             drop(f);
 
@@ -462,10 +596,18 @@ mod tests {
                     .unwrap();
             assert!(rrep.verified_after_repair);
             assert_eq!(rrep.repaired_slices, 1);
-            assert!(rrep.stripes >= expected_min_stripes);
+            assert!(
+                rrep.stripes >= expected_min_stripes,
+                "mem_mb={mem_mb} expected >= {expected_min_stripes} stripes, got {}",
+                rrep.stripes
+            );
+            if mem_mb == 1 {
+                low_budget_stripes = rrep.stripes;
+            }
             assert_eq!(fs::read(&f1).unwrap(), data1);
             assert_eq!(fs::read(&f2).unwrap(), data2);
         }
+        assert!(low_budget_stripes >= 3);
 
         // 2. Single-slice exp=1 (non-zero exponent) routes through GF16 and repairs bit-identically
         let sets_exp1 = load_par2_files(&[paths[0].clone(), paths[2].clone()]).unwrap();
@@ -505,5 +647,91 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, NzbError::Cancelled));
         cancel.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn xor_worker_shutdown_guard_wakes_waiting_workers_on_early_exit_and_panic() {
+        // 1. Early drop wakes waiting workers cleanly without hanging.
+        {
+            let sync_mu = Mutex::new(XorBatchSync::default());
+            let sync_cv = Condvar::new();
+            let ready = Mutex::new(0usize);
+            let ready_cv = Condvar::new();
+            let exited = AtomicUsize::new(0);
+
+            std::thread::scope(|s| {
+                let guard = XorWorkerShutdownGuard::new(&sync_mu, &sync_cv);
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        let mut st = sync_mu.lock().unwrap();
+                        {
+                            let mut r = ready.lock().unwrap();
+                            *r += 1;
+                            ready_cv.notify_all();
+                        }
+                        while st.gen == 0 && !st.finished {
+                            st = sync_cv.wait(st).unwrap();
+                        }
+                        assert!(st.cancelled && st.finished);
+                        exited.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+
+                let mut r = ready.lock().unwrap();
+                while *r < 2 {
+                    r = ready_cv.wait(r).unwrap();
+                }
+                drop(r);
+                // Early exit drops guard before scope joins workers.
+                drop(guard);
+            });
+
+            assert_eq!(exited.load(Ordering::SeqCst), 2);
+            let st = sync_mu.lock().unwrap();
+            assert!(st.cancelled && st.finished);
+        }
+
+        // 2. Panic/unwind inside std::thread::scope drops guard and wakes waiting workers
+        //    before std::thread::scope joins them (preventing infinite deadlock).
+        {
+            let sync_mu = Mutex::new(XorBatchSync::default());
+            let sync_cv = Condvar::new();
+            let ready = Mutex::new(0usize);
+            let ready_cv = Condvar::new();
+            let exited = AtomicUsize::new(0);
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::scope(|s| {
+                    let _guard = XorWorkerShutdownGuard::new(&sync_mu, &sync_cv);
+                    for _ in 0..2 {
+                        s.spawn(|| {
+                            let mut st = sync_mu.lock().unwrap();
+                            {
+                                let mut r = ready.lock().unwrap();
+                                *r += 1;
+                                ready_cv.notify_all();
+                            }
+                            while st.gen == 0 && !st.finished {
+                                st = sync_cv.wait(st).unwrap();
+                            }
+                            assert!(st.cancelled && st.finished);
+                            exited.fetch_add(1, Ordering::SeqCst);
+                        });
+                    }
+
+                    let mut r = ready.lock().unwrap();
+                    while *r < 2 {
+                        r = ready_cv.wait(r).unwrap();
+                    }
+                    drop(r);
+                    panic!("simulated partial spawn panic");
+                });
+            }));
+
+            assert!(res.is_err());
+            assert_eq!(exited.load(Ordering::SeqCst), 2);
+            let st = sync_mu.lock().unwrap();
+            assert!(st.cancelled && st.finished);
+        }
     }
 }

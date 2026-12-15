@@ -199,18 +199,21 @@ fn copy_valid_file_slices(
             dst_pos = Some(canonical_off);
         }
         let mut rem = want_len;
-        let t_slice_io = Instant::now();
         while rem > 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(NzbError::Cancelled);
             }
             let chunk = rem.min(copy_buf.len());
+            let t_read = Instant::now();
             if let Err(e) = src_file.read_exact(&mut copy_buf[..chunk]) {
                 *src_pos = u64::MAX;
                 return Err(e.into());
             }
+            *read_dur += t_read.elapsed();
             *src_pos = src_pos.saturating_add(chunk as u64);
+            let t_write = Instant::now();
             dst_file.write_all(&copy_buf[..chunk])?;
+            *write_dur += t_write.elapsed();
             if let Some(pos) = dst_pos.as_mut() {
                 *pos = pos.saturating_add(chunk as u64);
             }
@@ -220,9 +223,6 @@ fn copy_valid_file_slices(
             *disk_read_bytes += chunk as u64;
             rem -= chunk;
         }
-        let slice_io = t_slice_io.elapsed();
-        *read_dur += slice_io / 2;
-        *write_dur += slice_io - slice_io / 2;
     }
     Ok(())
 }

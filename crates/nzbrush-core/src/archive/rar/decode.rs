@@ -224,16 +224,97 @@ fn rar_io_buf_capacity(unpacked_size: u64, unp_unknown: bool) -> usize {
     }
 }
 
+fn is_ascii_digits_min(s: &str, min_len: usize) -> bool {
+    s.len() >= min_len
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().is_ok_and(|n| n >= 1)
+}
+
+fn is_dedup_counter_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes[0] != b'0'
+        && bytes.iter().all(|b| b.is_ascii_digit())
+        && s.parse::<usize>().is_ok_and(|n| n >= 1)
+}
+
+fn has_archive_stem_ext(base: &str, ext_with_dot: &[u8]) -> bool {
+    let bytes = base.as_bytes();
+    bytes.len() > ext_with_dot.len()
+        && bytes[bytes.len() - ext_with_dot.len()..].eq_ignore_ascii_case(ext_with_dot)
+}
+
+fn is_z_split_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 3
+        && matches!(bytes[0], b'z' | b'Z')
+        && is_ascii_digits_min(&token[1..], 2)
+}
+
+/// Returns `true` if `path` looks like a nested archive, split volume (`.7z.001`/`.7z.002+`,
+/// `.zip.001+`, `.z01+`, `.partNN.rar`, `.r00`–`.z99`, `.rev`), or PAR2/SFV file that should stay
+/// hot in page cache for subsequent nested verification/extraction.
+///
+/// Mirrors `archive::io_helpers` / `archive::rar_recovery` volume-naming rules directly without
+/// importing those sibling modules so `archive::io_helpers -> rar_recovery -> rar` stays acyclic.
 fn is_potential_nested_archive_or_par2(path: &Path) -> bool {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if crate::par2::is_par2_filename(fname) {
+        return true;
+    }
+    if let Some((before_last, last)) = fname.rsplit_once('.') {
+        if !before_last.is_empty() {
+            // Split 7z (`<stem>.7z.<digits>`, `<stem>.7z.<N>.<digits>`) and byte-split ZIP
+            // (`<stem>.zip.<digits>`, `<stem>.zip.<N>.<digits>`).
+            if is_ascii_digits_min(last, 1) {
+                if has_archive_stem_ext(before_last, b".7z")
+                    || (last.len() >= 2 && has_archive_stem_ext(before_last, b".zip"))
+                {
+                    return true;
+                }
+                if last.len() >= 2 {
+                    if let Some((base, mid)) = before_last.rsplit_once('.') {
+                        if is_dedup_counter_token(mid)
+                            && (has_archive_stem_ext(base, b".7z")
+                                || has_archive_stem_ext(base, b".zip"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // PKWARE split-ZIP companion (`<stem>.z01`..`<stem>.zNN`, `<stem>.<N>.z01`).
+            if is_z_split_token(last) {
+                return true;
+            }
+            // Trailing dedup forms: `<stem>.(7z|zip).<digits>.<N>` and `<stem>.z<digits>.<N>`.
+            if is_dedup_counter_token(last) {
+                if let Some((base_or_stem, vol_tok)) = before_last.rsplit_once('.') {
+                    if !base_or_stem.is_empty() && is_z_split_token(vol_tok) {
+                        return true;
+                    }
+                    if is_ascii_digits_min(vol_tok, 2)
+                        && (has_archive_stem_ext(base_or_stem, b".7z")
+                            || has_archive_stem_ext(base_or_stem, b".zip"))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower = ext.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "par2" | "sfv" | "rev" | "001"
+        "rar" | "zip" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "sfv" | "rev" | "001"
     ) || (lower.len() == 3
-        && lower.starts_with('r')
+        && (b'r'..=b'z').contains(&lower.as_bytes()[0])
         && lower.as_bytes()[1].is_ascii_digit()
         && lower.as_bytes()[2].is_ascii_digit())
 }
@@ -1094,4 +1175,90 @@ pub enum RarDecodeFailure {
     /// partial output to disk that was flushed and retained because `keep_broken` is enabled.
     PartialCorrupt(String),
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_potential_nested_archive_or_par2;
+    use std::path::Path;
+
+    #[test]
+    fn detects_nested_archives_split_volumes_and_par2_without_flagging_media() {
+        for should_keep_hot in [
+            "movie.7z.001",
+            "movie.7z.002",
+            "movie.7z.003",
+            "Archive.7Z.041",
+            "movie.7z.1.002",
+            "movie.7z.002.1",
+            "movie.zip.001",
+            "movie.zip.002",
+            "movie.zip.1.002",
+            "movie.zip.002.1",
+            "movie.part01.rar",
+            "movie.part02.rar",
+            "movie.rar",
+            "movie.r00",
+            "movie.r05",
+            "movie.r99",
+            "movie.s00",
+            "movie.z01",
+            "movie.z01.1",
+            "movie.z99",
+            "movie.zip",
+            "movie.7z",
+            "movie.tar.gz",
+            "movie.tgz",
+            "movie.tar.bz2",
+            "movie.tbz2",
+            "movie.tar.xz",
+            "movie.par2",
+            "movie.vol0+1.par2",
+            "MOVIE.PAR2",
+            "movie.rev",
+            "movie.sfv",
+            "generic.001",
+        ] {
+            assert!(
+                is_potential_nested_archive_or_par2(Path::new(should_keep_hot)),
+                "expected {should_keep_hot} to be classified as nested archive/par2"
+            );
+        }
+
+        for should_evict in [
+            "movie.mp4",
+            "movie.mkv",
+            "MOVIE.MKV",
+            "movie.avi",
+            "movie.iso",
+            "readme.nfo",
+            "movie.002",
+            "no_extension",
+        ] {
+            assert!(
+                !is_potential_nested_archive_or_par2(Path::new(should_evict)),
+                "expected {should_evict} NOT to be classified as nested archive/par2"
+            );
+        }
+
+        // Cross-check parity with archive::io_helpers split-7z / split-zip parsers.
+        for split_7z in [
+            "movie.7z.001",
+            "movie.7z.002",
+            "movie.7z.003",
+            "Archive.7Z.041",
+            "movie.7z.1.002",
+            "movie.7z.002.1",
+        ] {
+            let p = Path::new(split_7z);
+            assert!(crate::archive::parse_7z_volume_path(p).is_some());
+            assert!(is_potential_nested_archive_or_par2(p));
+        }
+        assert!(crate::archive::is_7z_continuation_volume(Path::new(
+            "movie.7z.002"
+        )));
+        assert!(is_potential_nested_archive_or_par2(Path::new(
+            "movie.7z.002"
+        )));
+    }
 }
