@@ -782,13 +782,15 @@ impl NzbEngine {
         );
         let wire_max_inflight = max_inflight;
         let wire_byte_ceiling = if max_inflight <= 1 {
-            pipeline_limits.inflight_byte_budget
+            pipeline_limits
+                .inflight_byte_budget
+                .max(nzbrush_nntp::protocol::MAX_BODY_BYTES)
         } else {
             pipeline_limits
                 .inflight_byte_budget
                 .saturating_mul(2)
                 .max(wire_max_inflight.saturating_mul(768 * 1024))
-                .min(512 * 1024 * 1024)
+                .clamp(nzbrush_nntp::protocol::MAX_BODY_BYTES, 512 * 1024 * 1024)
         };
         let mut telemetry =
             DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);
@@ -1502,7 +1504,10 @@ impl NzbEngine {
         let group_arc: Option<Arc<str>> = group.map(|g| Arc::from(g.as_str()));
         let remaining_segments = pending.len();
         for seg in pending {
-            let budget_bytes = (seg.declared_bytes as usize).clamp(64 * 1024, 4 * 1024 * 1024);
+            let expected_bytes =
+                seg.declared_bytes
+                    .min(nzbrush_nntp::protocol::MAX_BODY_BYTES as u64) as usize;
+            let budget_bytes = expected_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
             let bid = format!(
                 "<{}>",
                 seg.message_id.trim_matches(|c| c == '<' || c == '>')
@@ -1524,7 +1529,7 @@ impl NzbEngine {
                     item: FetchWorkItem {
                         id: work_id,
                         message_id: bid,
-                        expected_bytes: seg.declared_bytes.min(4 * 1024 * 1024) as usize,
+                        expected_bytes,
                     },
                     group: group.cloned(),
                     excluded_servers: Vec::new(),

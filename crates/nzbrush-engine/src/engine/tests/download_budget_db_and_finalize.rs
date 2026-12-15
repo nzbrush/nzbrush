@@ -1437,3 +1437,234 @@ async fn decode_budget_returns_all_permits_on_pause_cancel_and_disk_full_while_t
         );
     }
 }
+
+#[tokio::test]
+async fn large_segments_missing_size_hints_and_noninline_strictly_respect_decode_budget() {
+    const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+    let build_custom_nzb = |tag: &str,
+                            fname: &str,
+                            data: &[u8],
+                            seg_sizes: &[usize],
+                            zero_declared: bool|
+     -> (String, HashMap<String, Vec<u8>>, Vec<String>) {
+        let total_segs = seg_sizes.len();
+        let full_crc = crc32fast::hash(data);
+        let mut bodies = HashMap::with_capacity(total_segs);
+        let mut mids = Vec::with_capacity(total_segs);
+        let mut segs_xml = String::new();
+        let mut cursor = 0usize;
+        for (sidx, &seg_len) in seg_sizes.iter().enumerate() {
+            let seg_num = (sidx + 1) as u32;
+            let begin = (cursor + 1) as u64;
+            let end = (cursor + seg_len) as u64;
+            let chunk = &data[cursor..cursor + seg_len];
+            cursor += seg_len;
+            let last_crc = (sidx + 1 == total_segs).then_some(full_crc);
+            let mid = format!("{tag}_s{seg_num}@engine.test");
+            let bracketed = format!("<{mid}>");
+            let yenc = encode_yenc(
+                chunk,
+                fname,
+                128,
+                Some((
+                    seg_num,
+                    total_segs as u32,
+                    begin,
+                    end,
+                    data.len() as u64,
+                    last_crc,
+                )),
+            );
+            let declared_attr = if zero_declared { 0 } else { seg_len };
+            bodies.insert(bracketed.clone(), yenc);
+            mids.push(bracketed);
+            segs_xml.push_str(&format!(
+                "      <segment bytes=\"{declared_attr}\" number=\"{seg_num}\">{mid}</segment>\n"
+            ));
+        }
+        assert_eq!(cursor, data.len());
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+               <file poster=\"t@test\" date=\"1700000000\" subject=\"&quot;{fname}&quot; yEnc (1/{total_segs})\">\n\
+                 <groups><group>alt.binaries.test</group></groups>\n\
+                 <segments>\n{segs_xml}    </segments>\n\
+               </file>\n\
+             </nzb>"
+        );
+        (xml, bodies, mids)
+    };
+
+    // Cases 1..=5: 32 MiB budget (`article_cache_limit_bytes = 4 MiB`), 54 connections,
+    // `max_inflight_articles = 256`, 220 ms per-batch disk write delay.
+    let cases: [(&str, usize, usize, bool, usize); 5] = [
+        ("1m_zero_depth4", 1024 * 1024, 40, true, 4),
+        ("6m_declared_depth4", 6 * 1024 * 1024, 12, false, 4),
+        ("8m_declared_depth4", 8 * 1024 * 1024, 12, false, 4),
+        ("8m_zero_depth4", 8 * 1024 * 1024, 12, true, 4),
+        ("1m_noninline_depth1", 1024 * 1024, 40, false, 1),
+    ];
+
+    for (idx, (label, seg_size, seg_count, zero_declared, depth)) in cases.into_iter().enumerate() {
+        let fname = format!("strict_{label}.bin");
+        let data = deterministic_payload((4500 + idx) as u64, seg_size * seg_count);
+        let expected_sha = sha256_hex(&data);
+        let seg_sizes = vec![seg_size; seg_count];
+        let (xml, bodies, _) = build_custom_nzb(label, &fname, &data, &seg_sizes, zero_declared);
+
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let builder = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 54)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+                cfg.articles_per_request = depth;
+                cfg.max_inflight_articles = 256;
+                cfg.article_cache_limit_bytes = 4 * 1024 * 1024; // 32 MiB inflight_byte_budget
+                cfg.servers[0].articles_per_request = Some(depth);
+                cfg.servers[0].adaptive_pipeline = depth >= 2;
+                cfg.servers[0].max_pipeline_depth = 0;
+            });
+        let _delay_guard = register_path_write_delay(
+            builder.config_ref().download_dir.clone(),
+            Duration::from_millis(220),
+        );
+        let engine = builder.build();
+        let nzo_id = engine
+            .add_and_run_idle(&format!("{label}.nzb"), &xml, AddJobOptions::default())
+            .await;
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let storage_path = Path::new(&hist.storage);
+        let out_file = if storage_path.is_file() {
+            storage_path.to_path_buf()
+        } else {
+            storage_path.join(&fname)
+        };
+        let out_bytes = std::fs::read(&out_file).unwrap();
+        assert_eq!(
+            sha256_hex(&out_bytes),
+            expected_sha,
+            "{label}: SHA mismatch"
+        );
+
+        let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+        assert!(
+            snap.peak_decode_budget_bytes >= 24 * 1024 * 1024,
+            "{label}: expected slow-disk run to exercise budget (>= 24 MiB), got {}",
+            snap.peak_decode_budget_bytes
+        );
+        assert!(
+            snap.peak_decode_budget_bytes <= BUDGET_BYTES,
+            "{label}: peak_decode_budget_bytes ({}) exceeded strict 32 MiB budget ({BUDGET_BYTES})",
+            snap.peak_decode_budget_bytes
+        );
+        assert_eq!(
+            snap.decode_budget.used_bytes(),
+            0,
+            "{label}: budget must drain to 0 at completion"
+        );
+    }
+
+    // Case 6: Out-of-order 16 MiB segments (`direct_write = false`, 32 MiB budget).
+    // With fixed pipeline `depth = 2`, gating `seg_0` (16 MiB, offset 0) holds at most `[seg_0, seg_1]`
+    // on one connection while `seg_2` (16 MiB) + `seg_3` (4 MiB) = 20 MiB download on another
+    // connection and sit in `FileAssembler` (`used = 20 MiB < high_water = 24 MiB`,
+    // `avail = 12 MiB >= 4 MiB`) as `stream_loop` parks idle in `select!`. Releasing `seg_0` then
+    // forces `seg_0` (16 MiB) + `seg_1` (16 MiB) to contend against `avail = 12 MiB`, verifying
+    // `wait_memory_pressure` + `max_waiting_bytes()` spills `FileAssembler` immediately without deadlock.
+    {
+        let label = "16m_ooo_waiter_spill";
+        let fname = "strict_16m_ooo.bin";
+        let seg_sizes = [
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            4 * 1024 * 1024,
+        ];
+        let total_len: usize = seg_sizes.iter().sum();
+        let data = deterministic_payload(4599, total_len);
+        let expected_sha = sha256_hex(&data);
+        let (xml, bodies, mids) = build_custom_nzb(label, fname, &data, &seg_sizes, false);
+
+        let srv = MockNntpTestServer::builder(bodies)
+            .gate_mids([mids[0].clone()])
+            .spawn()
+            .await;
+
+        let builder = TestEngine::builder()
+            .direct_write(false)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 54)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+                cfg.articles_per_request = 2;
+                cfg.max_inflight_articles = 256;
+                cfg.article_cache_limit_bytes = BUDGET_BYTES; // 32 MiB budget & assembler cache cap
+                cfg.servers[0].articles_per_request = Some(2);
+                cfg.servers[0].adaptive_pipeline = false;
+                cfg.servers[0].max_pipeline_depth = 2;
+            });
+        let _delay_guard = register_path_write_delay(
+            builder.config_ref().download_dir.clone(),
+            Duration::from_millis(220),
+        );
+        let engine = builder.build();
+        let nzo_id = engine
+            .add_nzb("16m_ooo.nzb", &xml, AddJobOptions::default())
+            .await;
+        let eng_bg = Arc::<NzbEngine>::clone(&engine);
+        let run_task = tokio::spawn(async move { eng_bg.run_until_idle().await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            srv.wait_until_served(&mids[2], 1).await;
+            srv.wait_until_served(&mids[3], 1).await;
+        })
+        .await
+        .expect("out-of-order seg_2 (16 MiB) and seg_3 (4 MiB) were not served");
+        // Allow `stream_loop` to stage `seg_2` + `seg_3` (>= 20 MiB) in `FileAssembler` and park in `select!`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        srv.release_all();
+        tokio::time::timeout(Duration::from_secs(15), run_task)
+            .await
+            .expect("16 MiB waiter-demand spill deadlocked after releasing seg_0 and seg_2")
+            .unwrap()
+            .unwrap();
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let storage_path = Path::new(&hist.storage);
+        let out_file = if storage_path.is_file() {
+            storage_path.to_path_buf()
+        } else {
+            storage_path.join(fname)
+        };
+        let out_bytes = std::fs::read(&out_file).unwrap();
+        assert_eq!(
+            sha256_hex(&out_bytes),
+            expected_sha,
+            "{label}: SHA mismatch"
+        );
+
+        let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+        assert!(
+            snap.peak_decode_budget_bytes >= 24 * 1024 * 1024,
+            "{label}: expected 16 MiB contention to exercise budget (>= 24 MiB), got {}",
+            snap.peak_decode_budget_bytes
+        );
+        assert!(
+            snap.peak_decode_budget_bytes <= BUDGET_BYTES,
+            "{label}: peak_decode_budget_bytes ({}) exceeded strict 32 MiB budget ({BUDGET_BYTES})",
+            snap.peak_decode_budget_bytes
+        );
+        assert_eq!(
+            snap.decode_budget.used_bytes(),
+            0,
+            "{label}: budget must drain to 0 at completion"
+        );
+    }
+}

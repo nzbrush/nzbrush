@@ -630,6 +630,99 @@ impl NntpStreamReader {
         .await
     }
 
+    /// Non-consumingly peek the upcoming RFC 3977 multiline body's `=ybegin` (and optional
+    /// `=ypart`) header lines to determine the exact decoded payload byte length before allocating
+    /// a payload buffer or reserving a [`nzbrush_core::storage::DecodeMemoryPermit`].
+    ///
+    /// Protocol-safe on pipelined NNTP sockets: never modifies `bytes_consumed` or consumes any
+    /// unread body bytes, and never reads past the first line of a non-yEnc body or past `.\r\n`.
+    pub async fn peek_yenc_payload_len_hint<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> NntpResult<Option<usize>> {
+        if self.pos == self.filled {
+            self.fill_more(reader).await?;
+        }
+
+        let lf1_rel = loop {
+            let avail = &self.buf[self.pos..self.filled];
+            if let Some(pos) = memchr::memchr(b'\n', avail) {
+                break pos;
+            }
+            if avail.len() >= 512 {
+                return Ok(None);
+            }
+            self.fill_more(reader).await?;
+        };
+
+        let Some(line1) = trim_cr_and_unstuff_body_line(&self.buf[self.pos..self.pos + lf1_rel])
+        else {
+            return Ok(None);
+        };
+        let Some(ybegin_rest) = line1.strip_prefix(b"=ybegin ") else {
+            return Ok(None);
+        };
+
+        let kv_part = split_ybegin_kv_before_name(ybegin_rest);
+        let mut ybegin_size: Option<u64> = None;
+        let mut has_part = false;
+        for tok in kv_part.split(|&b| b == b' ' || b == b'\t') {
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(v) = tok.strip_prefix(b"size=") {
+                ybegin_size = parse_ascii_u64_hint(v);
+            } else if tok.starts_with(b"part=") {
+                has_part = true;
+            }
+        }
+
+        if !has_part {
+            return Ok(ybegin_size.map(|sz| sz.min(MAX_BODY_BYTES as u64) as usize));
+        }
+
+        let line2_rel_start = lf1_rel + 1;
+        let lf2_rel = loop {
+            let avail = &self.buf[self.pos..self.filled];
+            if let Some(rel) = memchr::memchr(b'\n', &avail[line2_rel_start..]) {
+                break line2_rel_start + rel;
+            }
+            if avail.len() >= 1024 {
+                return Ok(ybegin_size
+                    .filter(|&sz| sz > 0)
+                    .map(|sz| sz.min(MAX_BODY_BYTES as u64) as usize));
+            }
+            self.fill_more(reader).await?;
+        };
+
+        if let Some(line2) =
+            trim_cr_and_unstuff_body_line(&self.buf[self.pos + line2_rel_start..self.pos + lf2_rel])
+        {
+            if let Some(ypart_rest) = line2.strip_prefix(b"=ypart ") {
+                let mut begin: Option<u64> = None;
+                let mut end: Option<u64> = None;
+                for tok in ypart_rest.split(|&b| b == b' ' || b == b'\t') {
+                    if let Some(v) = tok.strip_prefix(b"begin=") {
+                        begin = parse_ascii_u64_hint(v);
+                    } else if let Some(v) = tok.strip_prefix(b"end=") {
+                        end = parse_ascii_u64_hint(v);
+                    }
+                }
+                if let (Some(b), Some(e)) = (begin, end) {
+                    if b >= 1 && e >= b {
+                        let part_len =
+                            (e - b).saturating_add(1).min(MAX_BODY_BYTES as u64) as usize;
+                        return Ok(Some(part_len));
+                    }
+                }
+            }
+        }
+
+        Ok(ybegin_size
+            .filter(|&sz| sz > 0)
+            .map(|sz| sz.min(MAX_BODY_BYTES as u64) as usize))
+    }
+
     /// Read an RFC 3977 dot-stuffed multiline response body until the terminating `.\r\n` (or `.\n` fallback).
     /// Returns the complete unstuffed body (with original line endings preserved).
     /// If EOF occurs before the terminator, returns `Err(NntpError::ConnectionClosed)` and discards partial data.
@@ -791,6 +884,49 @@ impl NntpStreamReader {
             }
         }
     }
+}
+
+#[inline]
+fn trim_cr_and_unstuff_body_line(raw_no_lf: &[u8]) -> Option<&[u8]> {
+    let trimmed = raw_no_lf.strip_suffix(b"\r").unwrap_or(raw_no_lf);
+    if trimmed == b"." {
+        return None;
+    }
+    if trimmed.starts_with(b"..") {
+        Some(&trimmed[1..])
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[inline]
+fn split_ybegin_kv_before_name(rest: &[u8]) -> &[u8] {
+    if rest.starts_with(b"name=") {
+        return &[];
+    }
+    if rest.len() >= 6 {
+        for i in 0..=rest.len() - 6 {
+            if (rest[i] == b' ' || rest[i] == b'\t') && &rest[i + 1..i + 6] == b"name=" {
+                return &rest[..i];
+            }
+        }
+    }
+    rest
+}
+
+#[inline]
+fn parse_ascii_u64_hint(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
 }
 
 /// Apply RFC 3977 dot-stuffing and terminating `.\r\n` to raw article bytes (used by mock servers & tests).
@@ -1592,5 +1728,193 @@ mod tests {
             16,
             "fill_more MUST compact to index 0 when pos >= 64 KiB and free space < 64 KiB"
         );
+    }
+
+    #[tokio::test]
+    async fn test_peek_yenc_payload_len_hint_multipart_singlepart_dot_stuffed_and_1byte_chunks() {
+        let part_payload: Vec<u8> = (0..96u8).map(|i| i.wrapping_mul(13)).collect();
+        let multipart_yenc = nzbrush_core::yenc::encode_yenc(
+            &part_payload,
+            "archive part=9 size=999999.bin",
+            64,
+            Some((2, 5, 97, 192, 480, None)),
+        );
+        let mut multipart_wire = b"222 0 <mp@test>\r\n".to_vec();
+        multipart_wire.extend_from_slice(&dot_stuff_body(&multipart_yenc));
+
+        // Single-part yEnc whose payload produces leading dots on the wire and whose filename
+        // embeds `part=` / `size=` tokens that must NOT confuse header parsing.
+        let mut single_payload = vec![b'.'.wrapping_sub(42); 8];
+        single_payload.extend((0..56u8).map(|i| i.wrapping_add(7)));
+        let single_yenc = nzbrush_core::yenc::encode_yenc(
+            &single_payload,
+            "single part=2 size=999999.bin",
+            32,
+            None,
+        );
+        let mut single_wire = b"222 0 <sp@test>\r\n".to_vec();
+        single_wire.extend_from_slice(&dot_stuff_body(&single_yenc));
+
+        for chunk_size in [1usize, 2, 7, 31, 4096] {
+            // 1. Multipart `=ybegin` + `=ypart`
+            let mut reader = ChunkedReader {
+                data: &multipart_wire,
+                pos: 0,
+                chunk_size,
+            };
+            let mut sr = NntpStreamReader::with_capacity(4096);
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            let consumed_before = sr.bytes_consumed();
+            let pos_before = sr.buffer_pos();
+            let hint = sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap();
+            assert_eq!(hint, Some(part_payload.len()));
+            assert_eq!(sr.bytes_consumed(), consumed_before);
+            if chunk_size == 4096 {
+                assert_eq!(sr.buffer_pos(), pos_before);
+            }
+            let (_blen, frame) = sr
+                .read_multiline_yenc_with_hint(&mut reader, hint.unwrap())
+                .await
+                .unwrap();
+            let frame = frame.unwrap();
+            assert_eq!(frame.data, part_payload);
+            assert_eq!(frame.offset, 96);
+
+            // 2. Single-part `=ybegin`
+            let mut reader = ChunkedReader {
+                data: &single_wire,
+                pos: 0,
+                chunk_size,
+            };
+            let mut sr = NntpStreamReader::with_capacity(4096);
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            let consumed_before = sr.bytes_consumed();
+            let hint = sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap();
+            assert_eq!(hint, Some(single_payload.len()));
+            assert_eq!(sr.bytes_consumed(), consumed_before);
+            let (_blen, frame) = sr
+                .read_multiline_yenc_with_hint(&mut reader, hint.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(frame.unwrap().data, single_payload);
+
+            // 3. Dot-stuffed leading lines (`..\r\n` and `..=ybegin ...`) and empty body `.\r\n`
+            let dot_wire = concat!(
+                "222 0 <d1@test>\r\n..\r\n..=ybegin line=128 size=10 name=fake.bin\r\n.\r\n",
+                "222 0 <empty@test>\r\n.\r\n"
+            )
+            .as_bytes();
+            let mut reader = ChunkedReader {
+                data: dot_wire,
+                pos: 0,
+                chunk_size,
+            };
+            let mut sr = NntpStreamReader::with_capacity(4096);
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            let consumed_before = sr.bytes_consumed();
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap(),
+                None
+            );
+            assert_eq!(sr.bytes_consumed(), consumed_before);
+            let body1 = sr.read_multiline_body(&mut reader).await.unwrap();
+            assert_eq!(body1, b".\r\n.=ybegin line=128 size=10 name=fake.bin\r\n");
+
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap(),
+                None
+            );
+            let body2 = sr.read_multiline_body(&mut reader).await.unwrap();
+            assert!(body2.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peek_yenc_payload_len_hint_pipelined_non_yenc_zero_consume_and_zero_blocking() {
+        use tokio::io::AsyncWriteExt;
+
+        let second_payload = b"hello pipelined yenc payload!";
+        let second_yenc = nzbrush_core::yenc::encode_yenc(second_payload, "second.bin", 128, None);
+        let mut second_resp = b"222 0 <second@test>\r\n".to_vec();
+        second_resp.extend_from_slice(&dot_stuff_body(&second_yenc));
+
+        // 1. Back-to-back pipelined responses on the same stream across 1-byte and full chunks:
+        //    `222 ...\r\nbad\r\n.\r\n` followed immediately by `222 ...\r\n=ybegin ...`.
+        let mut combined = b"222 0 <first@test>\r\nbad\r\n.\r\n".to_vec();
+        combined.extend_from_slice(&second_resp);
+        for chunk_size in [1usize, 4096] {
+            let mut reader = ChunkedReader {
+                data: &combined,
+                pos: 0,
+                chunk_size,
+            };
+            let mut sr = NntpStreamReader::with_capacity(4096);
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            let pos_before = sr.buffer_pos();
+            let consumed_before = sr.bytes_consumed();
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap(),
+                None
+            );
+            assert_eq!(sr.bytes_consumed(), consumed_before);
+            if chunk_size == 4096 {
+                assert_eq!(sr.buffer_pos(), pos_before);
+            }
+            assert_eq!(
+                sr.read_multiline_body(&mut reader).await.unwrap(),
+                b"bad\r\n"
+            );
+
+            assert_eq!(sr.read_status_code(&mut reader).await.unwrap(), 222);
+            let consumed_second = sr.bytes_consumed();
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut reader).await.unwrap(),
+                Some(second_payload.len())
+            );
+            assert_eq!(sr.bytes_consumed(), consumed_second);
+            let (_blen, frame) = sr
+                .read_multiline_yenc_with_hint(&mut reader, second_payload.len())
+                .await
+                .unwrap();
+            assert_eq!(frame.unwrap().data, second_payload);
+        }
+
+        // 2. Live open duplex socket where the peer sends ONLY `222 ...\r\nbad\r\n.\r\n` (kept open,
+        //    no EOF, 2nd pipelined response NOT sent yet): peek MUST return `Ok(None)` immediately
+        //    without blocking for bytes after `.\r\n`.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"222 0 <live1@test>\r\n").await.unwrap();
+        let mut sr = NntpStreamReader::with_capacity(4096);
+        assert_eq!(sr.read_status_code(&mut client).await.unwrap(), 222);
+        // Body arrives in a separate packet while `sr.pos == sr.filled`.
+        server.write_all(b"bad\r\n.\r\n").await.unwrap();
+        let consumed_before = sr.bytes_consumed();
+        let peek_out = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            sr.peek_yenc_payload_len_hint(&mut client),
+        )
+        .await
+        .expect("peek_yenc_payload_len_hint must never block past short non-yEnc body")
+        .unwrap();
+        assert_eq!(peek_out, None);
+        assert_eq!(sr.bytes_consumed(), consumed_before);
+        assert_eq!(
+            sr.read_multiline_body(&mut client).await.unwrap(),
+            b"bad\r\n"
+        );
+
+        // Now send the 2nd pipelined response on the same live stream and verify synchronization.
+        server.write_all(&second_resp).await.unwrap();
+        assert_eq!(sr.read_status_code(&mut client).await.unwrap(), 222);
+        assert_eq!(
+            sr.peek_yenc_payload_len_hint(&mut client).await.unwrap(),
+            Some(second_payload.len())
+        );
+        let (_blen, frame) = sr
+            .read_multiline_yenc_with_hint(&mut client, second_payload.len())
+            .await
+            .unwrap();
+        assert_eq!(frame.unwrap().data, second_payload);
     }
 }

@@ -1,12 +1,14 @@
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const MIN_DECODE_BUDGET_CAPACITY_BYTES: usize = 4096;
 
-/// Runtime-agnostic wakeup hook notified whenever decoded-payload budget bytes are released.
+/// Runtime-agnostic wakeup hook notified whenever decoded-payload budget bytes are released
+/// or a reservation waiter blocks on insufficient capacity.
 pub trait DecodePermitWaker: Send + Sync + 'static {
     fn wake_waiters(&self);
+    fn on_waiter_blocked(&self) {}
 }
 
 /// Atomic byte-level memory budget bounding total resident decoded (or raw in-flight) payloads
@@ -16,6 +18,9 @@ pub struct DecodeMemoryBudget {
     capacity_bytes: usize,
     used_bytes: AtomicUsize,
     peak_used_bytes: AtomicUsize,
+    waiter_count: AtomicUsize,
+    next_waiter_id: AtomicU64,
+    waiters: parking_lot::Mutex<Vec<(u64, usize)>>,
     waker: Arc<dyn DecodePermitWaker>,
 }
 
@@ -25,6 +30,8 @@ impl fmt::Debug for DecodeMemoryBudget {
             .field("capacity_bytes", &self.capacity_bytes)
             .field("used_bytes", &self.used_bytes())
             .field("peak_used_bytes", &self.peak_used_bytes())
+            .field("waiter_count", &self.waiter_count.load(Ordering::Relaxed))
+            .field("max_waiting_bytes", &self.max_waiting_bytes())
             .finish()
     }
 }
@@ -35,6 +42,9 @@ impl DecodeMemoryBudget {
             capacity_bytes: capacity_bytes.max(MIN_DECODE_BUDGET_CAPACITY_BYTES),
             used_bytes: AtomicUsize::new(0),
             peak_used_bytes: AtomicUsize::new(0),
+            waiter_count: AtomicUsize::new(0),
+            next_waiter_id: AtomicU64::new(1),
+            waiters: parking_lot::Mutex::new(Vec::new()),
             waker,
         })
     }
@@ -91,6 +101,38 @@ impl DecodeMemoryBudget {
         }
     }
 
+    /// Register an active blocked reservation demand of `needed_bytes` (clamped to
+    /// `[1, self.capacity_bytes]`), notifying the downstream consumer via
+    /// [`DecodePermitWaker::on_waiter_blocked`] and unregistering automatically on drop.
+    pub fn register_waiter(self: &Arc<Self>, needed_bytes: usize) -> DecodeWaiterGuard {
+        let clamped = needed_bytes.max(1).min(self.capacity_bytes);
+        let id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut waiters = self.waiters.lock();
+            waiters.push((id, clamped));
+            self.waiter_count.fetch_add(1, Ordering::Release);
+        }
+        self.waker.on_waiter_blocked();
+        DecodeWaiterGuard {
+            budget: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Largest active blocked reservation demand in bytes, or `0` when no waiters are blocked.
+    #[inline]
+    pub fn max_waiting_bytes(&self) -> usize {
+        if self.waiter_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.waiters
+            .lock()
+            .iter()
+            .map(|&(_, b)| b)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn release_raw(&self, bytes: usize) {
         if bytes == 0 {
             return;
@@ -101,6 +143,23 @@ impl DecodeMemoryBudget {
             "DecodeMemoryBudget underflow: releasing {bytes} from {prev}"
         );
         self.waker.wake_waiters();
+    }
+}
+
+/// RAII guard tracking an active blocked reservation demand on [`DecodeMemoryBudget`].
+#[derive(Debug)]
+pub struct DecodeWaiterGuard {
+    budget: Arc<DecodeMemoryBudget>,
+    id: u64,
+}
+
+impl Drop for DecodeWaiterGuard {
+    fn drop(&mut self) {
+        let mut waiters = self.budget.waiters.lock();
+        if let Some(pos) = waiters.iter().position(|&(id, _)| id == self.id) {
+            waiters.swap_remove(pos);
+            self.budget.waiter_count.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -165,11 +224,16 @@ mod tests {
     #[derive(Default)]
     struct CountingWaker {
         wakes: AtomicUsize,
+        blocked: AtomicUsize,
     }
 
     impl DecodePermitWaker for CountingWaker {
         fn wake_waiters(&self) {
             self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_waiter_blocked(&self) {
+            self.blocked.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -274,5 +338,33 @@ mod tests {
         }
         assert_eq!(budget.used_bytes(), 0);
         writer.shutdown_and_join_blocking();
+    }
+
+    #[test]
+    fn waiter_demand_tracking_updates_max_waiting_bytes_and_notifies_pressure() {
+        let waker = Arc::new(CountingWaker::default());
+        let budget = DecodeMemoryBudget::new(32 * 1024 * 1024, waker.clone());
+        assert_eq!(budget.max_waiting_bytes(), 0);
+        assert_eq!(waker.blocked.load(Ordering::Relaxed), 0);
+
+        let g1 = budget.register_waiter(8 * 1024 * 1024);
+        assert_eq!(budget.max_waiting_bytes(), 8 * 1024 * 1024);
+        assert_eq!(waker.blocked.load(Ordering::Relaxed), 1);
+
+        let g2 = budget.register_waiter(16 * 1024 * 1024);
+        assert_eq!(budget.max_waiting_bytes(), 16 * 1024 * 1024);
+        assert_eq!(waker.blocked.load(Ordering::Relaxed), 2);
+
+        // Oversize demand clamps to budget capacity so waiter satisfaction checks remain achievable.
+        let g3 = budget.register_waiter(64 * 1024 * 1024);
+        assert_eq!(budget.max_waiting_bytes(), 32 * 1024 * 1024);
+        assert_eq!(waker.blocked.load(Ordering::Relaxed), 3);
+
+        drop(g3);
+        assert_eq!(budget.max_waiting_bytes(), 16 * 1024 * 1024);
+        drop(g2);
+        assert_eq!(budget.max_waiting_bytes(), 8 * 1024 * 1024);
+        drop(g1);
+        assert_eq!(budget.max_waiting_bytes(), 0);
     }
 }

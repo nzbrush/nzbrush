@@ -6,7 +6,9 @@ mod pool;
 mod prealloc;
 mod range_set;
 
-pub use decode_budget::{DecodeMemoryBudget, DecodeMemoryPermit, DecodePermitWaker};
+pub use decode_budget::{
+    DecodeMemoryBudget, DecodeMemoryPermit, DecodePermitWaker, DecodeWaiterGuard,
+};
 pub use disk_writer::{
     register_path_write_delay, sha256_hex, DiskFinalizeResult, DiskOpOutcome, DiskWriteBatch,
     DiskWriteCommand, DiskWriteEvent, DiskWriteRun, DiskWriter, PathWriteDelayGuard,

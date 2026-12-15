@@ -584,11 +584,34 @@ impl ProviderPool {
             let mut body_permit = None;
             let read_res = match status_res {
                 Err(err_pair) => Some(c.finish_body_status_error(start_wire, err_pair)),
-                Ok(()) => {
+                Ok(()) => 'body_ok: {
+                    let mut size_hint = expected_bytes;
                     if let Some(ref dbudget) = decode_budget {
+                        let peek_res = tokio::select! {
+                            biased;
+                            _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
+                            res = c.peek_yenc_payload_len_hint() => Some(res),
+                        };
+                        let header_len = match peek_res {
+                            None => break 'body_ok None,
+                            Some(Err(e)) => {
+                                break 'body_ok Some(
+                                    c.finish_body_status_error(start_wire, (e, false)),
+                                );
+                            }
+                            Some(Ok(hlen)) => hlen,
+                        };
+                        if let Some(hlen) = header_len {
+                            size_hint = hlen;
+                        }
+                        let reserve_bytes = compute_article_budget_reservation(
+                            decode_yenc_inline,
+                            header_len,
+                            expected_bytes,
+                        );
                         let wait_started = Instant::now();
                         match dbudget
-                            .acquire_for_article(expected_bytes, &control, &internal_stop)
+                            .acquire_for_article(reserve_bytes, &control, &internal_stop)
                             .await
                         {
                             Some(p) => {
@@ -596,9 +619,7 @@ impl ProviderPool {
                                 body_permit = Some(p);
                             }
                             None => {
-                                conn = None;
-                                provider.record_conn_closed();
-                                break;
+                                break 'body_ok None;
                             }
                         }
                     }
@@ -606,7 +627,7 @@ impl ProviderPool {
                         tokio::select! {
                             biased;
                             _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                            res = c.finish_yenc_body_payload(start_wire, expected_bytes) => {
+                            res = c.finish_yenc_body_payload(start_wire, size_hint) => {
                                 let (out, wire, healthy) = res;
                                 Some((
                                     out.map(|(blen, dec)| (blen as u64, Vec::new(), Some(dec))),
@@ -619,7 +640,7 @@ impl ProviderPool {
                         tokio::select! {
                             biased;
                             _ = wait_dynamic_abort_reads(&control, &internal_stop) => None,
-                            res = c.finish_raw_body_payload(start_wire, expected_bytes) => {
+                            res = c.finish_raw_body_payload(start_wire, size_hint) => {
                                 let (out, wire, healthy) = res;
                                 Some((out.map(|body| (body.len() as u64, body, None)), wire, healthy))
                             }
@@ -1006,5 +1027,36 @@ impl ProviderPool {
                 _ = self.limiter.consume(blen) => {}
             }
         }
+    }
+}
+
+#[inline]
+fn compute_article_budget_reservation(
+    decode_yenc_inline: bool,
+    header_len: Option<usize>,
+    expected_bytes: usize,
+) -> usize {
+    use crate::protocol::MAX_BODY_BYTES;
+    let clamped_expected = expected_bytes.min(MAX_BODY_BYTES);
+    if decode_yenc_inline {
+        if let Some(hlen) = header_len {
+            hlen.clamp(1, MAX_BODY_BYTES)
+        } else if clamped_expected > 0 {
+            clamped_expected
+        } else {
+            768 * 1024
+        }
+    } else if let Some(hlen) = header_len {
+        hlen.saturating_add(hlen / 16)
+            .saturating_add(512)
+            .min(MAX_BODY_BYTES)
+            .max(clamped_expected)
+    } else if clamped_expected > 0 {
+        clamped_expected
+            .saturating_add(clamped_expected / 16)
+            .saturating_add(512)
+            .min(MAX_BODY_BYTES)
+    } else {
+        800 * 1024
     }
 }

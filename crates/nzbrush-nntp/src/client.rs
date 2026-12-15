@@ -409,6 +409,17 @@ impl NntpConnection {
         (start_wire, status)
     }
 
+    /// Non-consumingly peek the upcoming article body's `=ybegin` / `=ypart` decoded payload byte
+    /// length before allocating a body buffer or reserving a decode memory permit.
+    pub async fn peek_yenc_payload_len_hint(&mut self) -> NntpResult<Option<usize>> {
+        tokio::time::timeout(
+            self.timeout,
+            self.reader.peek_yenc_payload_len_hint(&mut self.transport),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)?
+    }
+
     pub(crate) fn finish_body_status_error<T>(
         &self,
         start_wire: u64,

@@ -469,17 +469,20 @@ impl DiskWriteCoordinator {
     }
 
     /// Deterministically spill `FileAssembler` RAM caches into `DiskWriter` when end-to-end
-    /// [`DecodeMemoryBudget`] pressure could otherwise trap permits behind an out-of-order gap.
+    /// [`DecodeMemoryBudget`] pressure or a blocked large-segment reservation demand could
+    /// otherwise trap permits behind an out-of-order gap.
     pub(super) fn spill_assemblers_under_memory_pressure(
         &mut self,
         active_files: &mut HashMap<usize, ActiveFileState>,
         inflight_byte_budget: usize,
     ) -> Result<()> {
-        const MAX_ARTICLE_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
+        const MIN_PROACTIVE_RESERVATION_BYTES: usize = 4 * 1024 * 1024;
         let high_water = (inflight_byte_budget / 4).saturating_mul(3);
         let used = self.decode_budget.used_bytes();
         let avail = self.decode_budget.available_bytes();
-        if used < high_water && avail >= MAX_ARTICLE_RESERVATION_BYTES {
+        let max_waiter = self.decode_budget.max_waiting_bytes();
+        let waiter_blocked = max_waiter > 0 && avail < max_waiter;
+        if !waiter_blocked && used < high_water && avail >= MIN_PROACTIVE_RESERVATION_BYTES {
             return Ok(());
         }
         let mut total_cached: usize = active_files
@@ -491,14 +494,26 @@ impl DiskWriteCoordinator {
             return Ok(());
         }
         let half_budget = inflight_byte_budget / 2;
-        if self.pending_batches > 0 && total_cached < half_budget {
+        if self.pending_batches > 0
+            && total_cached < half_budget
+            && (!waiter_blocked || self.queued_bytes.saturating_add(avail) >= max_waiter)
+        {
             return Ok(());
         }
 
-        let target_cached_after = if self.pending_batches == 0 {
+        let base_target = if self.pending_batches == 0 {
             0
         } else {
             inflight_byte_budget / 4
+        };
+        let target_cached_after = if waiter_blocked {
+            let needed_from_cache =
+                max_waiter.saturating_sub(avail.saturating_add(self.queued_bytes));
+            total_cached
+                .saturating_sub(needed_from_cache)
+                .min(base_target)
+        } else {
+            base_target
         };
 
         let mut fidxs: Vec<usize> = active_files.keys().copied().collect();
@@ -521,8 +536,12 @@ impl DiskWriteCoordinator {
             }
         }
 
-        if self.decode_budget.used_bytes() < high_water
-            && self.decode_budget.available_bytes() >= MAX_ARTICLE_RESERVATION_BYTES
+        let cur_avail = self.decode_budget.available_bytes();
+        let waiter_satisfied =
+            !waiter_blocked || cur_avail.saturating_add(self.queued_bytes) >= max_waiter;
+        if waiter_satisfied
+            && self.decode_budget.used_bytes() < high_water
+            && cur_avail >= MIN_PROACTIVE_RESERVATION_BYTES
         {
             return Ok(());
         }

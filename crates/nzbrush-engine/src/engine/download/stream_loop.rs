@@ -515,6 +515,12 @@ impl NzbEngine {
             if early_outcome.is_some() {
                 break;
             }
+            if !control.is_abort_reads() {
+                disk_coord.spill_assemblers_under_memory_pressure(
+                    &mut active_files,
+                    pipeline_limits.inflight_byte_budget,
+                )?;
+            }
 
             // 1. Check stop / cancel / pause signals
             if self.is_job_cancelled(&job.nzo_id) {
@@ -786,6 +792,10 @@ impl NzbEngine {
             let wait_decode_budget = can_feed_wire
                 && in_flight_segments > 0
                 && resident_for_wait >= pipeline_limits.inflight_byte_budget;
+            let has_assembler_cache = !control.is_abort_reads()
+                && active_files
+                    .values()
+                    .any(|af| af.awaiting_finalize_op.is_none() && af.assembler.cached_bytes() > 0);
 
             let select_started = Instant::now();
             let event = tokio::select! {
@@ -816,6 +826,9 @@ impl NzbEngine {
                 }
                 _ = decode_budget.wait_below(pipeline_limits.inflight_byte_budget), if wait_decode_budget => {
                     StepEvent::CanFeed
+                }
+                _ = decode_budget.wait_memory_pressure(), if has_assembler_cache => {
+                    StepEvent::Tick
                 }
                 _ = self.shutdown_notify.notified(), if !control.is_stop_sending() || pause_drain_started_at.is_some() => {
                     control.request_stop_sending();
@@ -1446,7 +1459,9 @@ impl NzbEngine {
                                     item: FetchWorkItem {
                                         id: work_id,
                                         message_id: bid,
-                                        expected_bytes: meta_ref.declared_bytes.min(4 * 1024 * 1024)
+                                        expected_bytes: meta_ref
+                                            .declared_bytes
+                                            .min(nzbrush_nntp::protocol::MAX_BODY_BYTES as u64)
                                             as usize,
                                     },
                                     group: meta_ref.group.as_deref().map(str::to_owned),

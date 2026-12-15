@@ -127,30 +127,43 @@ impl StreamControl {
 
 struct TokioNotifyPermitWaker {
     notify: Arc<Notify>,
+    pressure_notify: Arc<Notify>,
 }
 
 impl nzbrush_core::storage::DecodePermitWaker for TokioNotifyPermitWaker {
     fn wake_waiters(&self) {
         self.notify.notify_waiters();
     }
+
+    fn on_waiter_blocked(&self) {
+        self.pressure_notify.notify_one();
+    }
 }
 
-/// Async wrapper pairing [`nzbrush_core::storage::DecodeMemoryBudget`] with a [`tokio::sync::Notify`]
-/// so NNTP workers wait race-free when decoded payload RAM reaches the resident byte budget.
+/// Async wrapper pairing [`nzbrush_core::storage::DecodeMemoryBudget`] with [`tokio::sync::Notify`]
+/// channels so NNTP workers wait race-free when decoded payload RAM reaches the resident byte
+/// budget and downstream assemblers wake immediately when a large reservation blocks.
 #[derive(Debug, Clone)]
 pub struct AsyncDecodeBudget {
     budget: Arc<nzbrush_core::storage::DecodeMemoryBudget>,
     notify: Arc<Notify>,
+    pressure_notify: Arc<Notify>,
 }
 
 impl AsyncDecodeBudget {
     pub fn new(capacity_bytes: usize) -> Self {
         let notify = Arc::new(Notify::new());
+        let pressure_notify = Arc::new(Notify::new());
         let waker = Arc::new(TokioNotifyPermitWaker {
             notify: Arc::clone(&notify),
+            pressure_notify: Arc::clone(&pressure_notify),
         });
         let budget = nzbrush_core::storage::DecodeMemoryBudget::new(capacity_bytes, waker);
-        Self { budget, notify }
+        Self {
+            budget,
+            notify,
+            pressure_notify,
+        }
     }
 
     #[inline]
@@ -183,6 +196,16 @@ impl AsyncDecodeBudget {
         self.budget.available_bytes()
     }
 
+    #[inline]
+    pub fn max_waiting_bytes(&self) -> usize {
+        self.budget.max_waiting_bytes()
+    }
+
+    /// Wait until a worker blocks on an unsatisfied reservation demand.
+    pub async fn wait_memory_pressure(&self) {
+        self.pressure_notify.notified().await;
+    }
+
     /// Wait race-free until [`Self::used_bytes`] drops strictly below `threshold_bytes`.
     pub async fn wait_below(&self, threshold_bytes: usize) {
         loop {
@@ -211,13 +234,14 @@ impl AsyncDecodeBudget {
         } else {
             DEFAULT_ARTICLE_CHARGE_BYTES
         };
+        if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
+            return None;
+        }
+        if let Some(p) = self.budget.try_acquire(req) {
+            return Some(p);
+        }
+        let _waiter_guard = self.budget.register_waiter(req);
         loop {
-            if dynamic_stream::is_dynamic_abort_reads(control, internal_stop) {
-                return None;
-            }
-            if let Some(p) = self.budget.try_acquire(req) {
-                return Some(p);
-            }
             // Register waiter BEFORE re-checking `try_acquire` so zero wakeups can ever be lost.
             let notified = self.notify.notified();
             tokio::pin!(notified);
