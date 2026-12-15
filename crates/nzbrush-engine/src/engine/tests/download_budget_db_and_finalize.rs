@@ -467,18 +467,22 @@ async fn non_blocking_finalize_admits_and_downloads_next_files_during_disk_backl
     // it must immediately free File 0's `active_files` slot, admit File 6, and download File 6
     // within < 300ms (while File 1's 600ms write is still in progress!).
     let seg_size = 256 * 1024;
-    let file_0_data = deterministic_payload(1001, 2 * seg_size); // 512 KiB (2 segs)
-    let file_1_data = deterministic_payload(1002, 4 * seg_size); // 1 MiB (4 segs -> 512 KiB batch 1 + gated seg 4)
+    let file_0_data = deterministic_payload(1001, 4 * seg_size); // 1 MiB (4 segs; 3 gated -> non-draining)
+    let file_1_data = deterministic_payload(1002, 6 * seg_size); // 1.5 MiB (6 segs -> 768 KiB batch 1 + 3 gated segs)
     let mut specs: Vec<(String, Vec<u8>)> = vec![
         ("file_00.bin".into(), file_0_data),
         ("file_01.bin".into(), file_1_data),
     ];
-    for idx in 2..=6 {
+    for idx in 2..=5 {
         specs.push((
             format!("file_{idx:02}.bin"),
-            deterministic_payload((1001 + idx) as u64, 2 * seg_size),
+            deterministic_payload((1001 + idx) as u64, 4 * seg_size),
         ));
     }
+    specs.push((
+        "file_06.bin".into(),
+        deterministic_payload(1007, 2 * seg_size),
+    ));
     let refs: Vec<(&str, &[u8], usize)> = specs
         .iter()
         .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
@@ -490,11 +494,18 @@ async fn non_blocking_finalize_admits_and_downloads_next_files_during_disk_backl
     let f0_s1 = bodies.remove(&mids[0][0]).unwrap();
     bodies.insert(mids[0][0].clone(), strip_part_crc_from_yenc(&f0_s1));
 
-    // Gate final segments of files 1..5 so they keep occupying 5 of the 6 HDD `active_files` slots,
-    // and gate File 0's 2nd segment briefly until File 1's 1st batch (512 KiB) is on the wire.
-    let mut gated = vec![mids[0][1].clone(), mids[1][3].clone()];
+    // Gate 3 segments on each of files 0..5 so all 6 files remain Normal Active (`remaining = 3 > 2`)
+    // and occupy all 6 HDD normal active slots until File 0's gated segments are released.
+    let mut gated = vec![
+        mids[0][1].clone(),
+        mids[0][2].clone(),
+        mids[0][3].clone(),
+        mids[1][3].clone(),
+        mids[1][4].clone(),
+        mids[1][5].clone(),
+    ];
     for f in &mids[2..=5] {
-        gated.push(f[1].clone());
+        gated.extend(f[1..=3].iter().cloned());
     }
     let srv = MockNntpTestServer::builder(bodies)
         .gate_mids(gated)
@@ -505,7 +516,7 @@ async fn non_blocking_finalize_admits_and_downloads_next_files_during_disk_backl
         .direct_write(true)
         .direct_unpack(false)
         .default_pp(PostProcessLevel::Download)
-        .server(&srv, 8)
+        .server(&srv, 24)
         .configure(|cfg| {
             cfg.storage_io_profile = StorageIoProfile::Hdd; // max_active_files = 6
             cfg.max_open_file_handles = 16;
@@ -549,6 +560,8 @@ async fn non_blocking_finalize_admits_and_downloads_next_files_during_disk_backl
     // write, and verify File 0's `FlushBarrier` + non-blocking `FinalizeFile(need_disk_crc32=true)`
     // admits `file_06.bin` and completes `file_06.bin` while files 1..5 are still gated!
     srv.release_mid(&mids[0][1]);
+    srv.release_mid(&mids[0][2]);
+    srv.release_mid(&mids[0][3]);
     tokio::time::timeout(Duration::from_secs(3), srv.wait_for_hit(&mids[6][0]))
         .await
         .expect("file_06 must be admitted once file_00 moves out of active_files");

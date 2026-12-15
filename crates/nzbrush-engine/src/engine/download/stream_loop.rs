@@ -4,11 +4,14 @@ use super::super::checkpoint::{
 };
 use super::super::ingest::sanitize_log_filename;
 use super::super::*;
+use super::admission;
 use super::{
-    BudgetBlockReasons, DiskEventStep, DiskPollStep, DiskQueueBudget, DiskWriteCoordinator,
-    DownloadDbWriter, DownloadPrepOutcome, DownloadTeardownState, PendingFinalizingFile,
-    PreparedDownload, SegmentDispatchSlab, StreamingPar2Work, TelemetryEvent,
+    BudgetBlockReasons, CorruptWarnTracker, DiskEventStep, DiskPollStep, DiskQueueBudget,
+    DiskWriteCoordinator, DownloadDbWriter, DownloadPrepOutcome, DownloadTeardownState,
+    PendingFinalizingFile, PreparedDownload, SegmentDispatchSlab, StreamingPar2Work,
+    TelemetryEvent,
 };
+use nzbrush_nntp::pool::StarvationPhase;
 
 struct DownstreamBackpressureGuard<'a> {
     pool: &'a ProviderPool,
@@ -24,97 +27,6 @@ impl<'a> DownstreamBackpressureGuard<'a> {
 impl Drop for DownstreamBackpressureGuard<'_> {
     fn drop(&mut self) {
         self.pool.set_downstream_backpressure(false);
-    }
-}
-
-#[cfg(test)]
-pub(super) struct CorruptWarnTracker {
-    nzo_id: String,
-    logged: usize,
-    suppressed: usize,
-}
-
-#[cfg(not(test))]
-struct CorruptWarnTracker {
-    nzo_id: String,
-    logged: usize,
-    suppressed: usize,
-}
-
-impl CorruptWarnTracker {
-    #[cfg(test)]
-    pub(super) const MAX_WARN_LOGS: usize = 5;
-    #[cfg(not(test))]
-    const MAX_WARN_LOGS: usize = 5;
-
-    #[cfg(test)]
-    pub(super) fn new(nzo_id: String) -> Self {
-        Self {
-            nzo_id,
-            logged: 0,
-            suppressed: 0,
-        }
-    }
-
-    #[cfg(not(test))]
-    fn new(nzo_id: String) -> Self {
-        Self {
-            nzo_id,
-            logged: 0,
-            suppressed: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn allow_warn(&mut self) -> bool {
-        if self.logged < Self::MAX_WARN_LOGS {
-            self.logged += 1;
-            true
-        } else {
-            self.suppressed += 1;
-            false
-        }
-    }
-
-    #[cfg(not(test))]
-    fn allow_warn(&mut self) -> bool {
-        if self.logged < Self::MAX_WARN_LOGS {
-            self.logged += 1;
-            true
-        } else {
-            self.suppressed += 1;
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn emit_suppressed_summary(&mut self) {
-        self.emit_suppressed_summary_inner();
-    }
-
-    #[cfg(not(test))]
-    fn emit_suppressed_summary(&mut self) {
-        self.emit_suppressed_summary_inner();
-    }
-
-    fn emit_suppressed_summary_inner(&mut self) {
-        if self.suppressed > 0 {
-            tracing::warn!(
-                component = "download",
-                nzo_id = %self.nzo_id,
-                logged = self.logged,
-                suppressed = self.suppressed,
-                total_corrupt_events = self.logged + self.suppressed,
-                "Suppressed additional per-segment corrupt payload warnings during download"
-            );
-            self.suppressed = 0;
-        }
-    }
-}
-
-impl Drop for CorruptWarnTracker {
-    fn drop(&mut self) {
-        self.emit_suppressed_summary_inner();
     }
 }
 
@@ -392,6 +304,7 @@ impl NzbEngine {
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
         let mut budget_blocked_since: Option<(Instant, BudgetBlockReasons)> = None;
+        let mut file_admission_blocked_since: Option<Instant> = None;
 
         type DecodeTaskOutput = (
             usize,
@@ -423,15 +336,17 @@ impl NzbEngine {
             let DiskPollStep {
                 ready_to_finalize,
                 completed_finalizations,
-                max_active_files,
+                admission_policy,
             } = match disk_coord.poll_step(&mut active_files, &cfg, open_handles_cap) {
                 Ok(step) => step,
                 Err(err_out) => {
                     control.request_abort();
                     work_tx.take();
-                    for (work, _) in ready_to_send.drain(..) {
-                        dispatch_meta.remove(work.item.id);
-                    }
+                    admission::clear_ready_to_send(
+                        &mut ready_to_send,
+                        &mut dispatch_meta,
+                        &mut active_files,
+                    );
                     early_outcome = Some(err_out);
                     break;
                 }
@@ -527,9 +442,11 @@ impl NzbEngine {
             if self.is_job_cancelled(&job.nzo_id) {
                 control.request_abort();
                 work_tx.take();
-                for (work, _) in ready_to_send.drain(..) {
-                    dispatch_meta.remove(work.item.id);
-                }
+                admission::clear_ready_to_send(
+                    &mut ready_to_send,
+                    &mut dispatch_meta,
+                    &mut active_files,
+                );
                 early_outcome = Some(DownloadPhaseOutcome::Cancelled);
                 break;
             }
@@ -542,10 +459,16 @@ impl NzbEngine {
                 if let Some((stalled_at, reasons)) = budget_blocked_since.take() {
                     telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed(), reasons));
                 }
-                work_tx.take();
-                for (work, _) in ready_to_send.drain(..) {
-                    dispatch_meta.remove(work.item.id);
+                if let Some(since) = file_admission_blocked_since.take() {
+                    telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
                 }
+                control.set_starvation_phase(StarvationPhase::TailDrain);
+                work_tx.take();
+                admission::clear_ready_to_send(
+                    &mut ready_to_send,
+                    &mut dispatch_meta,
+                    &mut active_files,
+                );
                 if self.is_shutdown_requested() {
                     pause_drain_started_at = None;
                 } else if !control.is_abort_reads() {
@@ -561,16 +484,34 @@ impl NzbEngine {
                     }
                 }
             } else {
-                // 2. Admit next files lazily while keeping `active_files` bounded by adaptive
-                //    `max_active_files` (6 on HDD, up to 32 on SSD) and never blocking on a handle
-                //    permit while `active_files`, `pending_finalizations`, or in-flight pipeline
-                //    stages still hold work that requires `stream_loop` polling to complete.
-                while active_files.len() < max_active_files
+                // 2. Admit next files lazily via 3-stage Active/Draining admission (HDD: 6 normal
+                //    active + up to 10 tail-draining files capped at `open_handles_cap`, disabled
+                //    under disk backpressure; SSD: up to 32) without blocking on a handle permit
+                //    while live work requires `stream_loop` polling to complete.
+                let awaiting_fail_fast_for_admit = missing_data_segments > 0
+                    && !(can_repair
+                        && (has_confirmed_recovery || !uninspected_recovery_candidates.is_empty()))
+                    && (!pending_finalizations.is_empty()
+                        || active_files
+                            .values()
+                            .any(|af| af.awaiting_finalize_op.is_some()));
+                while work_tx.is_some()
                     && ((active_files.is_empty() && pending_finalizations.is_empty())
                         || self.open_handles_sem.available_permits() > 0)
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
+                    let admit_snap = admission::classify_active_files(&active_files);
+                    let disk_bp_for_admit = disk_coord
+                        .queue_budget(awaiting_fail_fast_for_admit)
+                        .disk_backpressured;
+                    if !admission::can_admit_next_file(
+                        admit_snap,
+                        admission_policy,
+                        disk_bp_for_admit,
+                    ) {
+                        break;
+                    }
                     if par2_pending_files > 0
                         && !pending_files
                             .front()
@@ -605,15 +546,21 @@ impl NzbEngine {
                                         control.request_stop_sending();
                                     }
                                     work_tx.take();
-                                    for (work, _) in ready_to_send.drain(..) {
-                                        dispatch_meta.remove(work.item.id);
-                                    }
+                                    admission::clear_ready_to_send(
+                                        &mut ready_to_send,
+                                        &mut dispatch_meta,
+                                        &mut active_files,
+                                    );
                                     early_outcome = Some(stop_out);
                                     break;
                                 }
                             }
                         }
                     };
+                    if let Some(since) = file_admission_blocked_since.take() {
+                        telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+                    }
+                    let pre_active_len = active_files.len();
                     let (order_idx, file) = pending_files.pop_front().unwrap();
                     if let Some(fail_out) = self
                         .admit_next_pending_file(
@@ -654,6 +601,12 @@ impl NzbEngine {
                         early_outcome = Some(fail_out);
                         break;
                     }
+                    if pre_active_len >= admission_policy.max_active_files
+                        && active_files.len() > pre_active_len
+                    {
+                        telemetry.record(TelemetryEvent::ExtraAdmission);
+                    }
+                    disk_coord.observe_active_files(&active_files);
                 }
 
                 if early_outcome.is_some() {
@@ -692,10 +645,17 @@ impl NzbEngine {
                             break;
                         }
                         let (work, budget) = ready_to_send.pop_front().unwrap();
-                        let date = dispatch_meta.get(work.item.id).post_date;
+                        let (date, dispatched_fidx) = {
+                            let meta_ref = dispatch_meta.get(work.item.id);
+                            (meta_ref.post_date, meta_ref.file_index)
+                        };
                         match tx.try_send((work, date)) {
                             Ok(()) => {
                                 dispatched_this_step += 1;
+                                if let Some(af) = active_files.get_mut(&dispatched_fidx) {
+                                    af.undispatched_segments =
+                                        af.undispatched_segments.saturating_sub(1);
+                                }
                                 if let Some((stalled_at, prev_reasons)) =
                                     budget_blocked_since.take()
                                 {
@@ -718,7 +678,15 @@ impl NzbEngine {
                                 break;
                             }
                             Err(mpsc::error::TrySendError::Closed((work, _))) => {
-                                dispatch_meta.remove(work.item.id);
+                                let meta = dispatch_meta.remove(work.item.id);
+                                if let Some(af) = active_files.get_mut(&meta.file_index) {
+                                    af.undispatched_segments =
+                                        af.undispatched_segments.saturating_sub(1);
+                                    if meta.is_retry {
+                                        af.pending_retry_segments =
+                                            af.pending_retry_segments.saturating_sub(1);
+                                    }
+                                }
                                 work_tx.take();
                                 break;
                             }
@@ -779,7 +747,30 @@ impl NzbEngine {
             let DiskQueueBudget {
                 has_pending_work: has_disk_work,
                 can_dispatch_work: disk_ok_for_wait,
+                disk_backpressured: disk_bp_for_wait,
             } = disk_coord.queue_budget(awaiting_fail_fast_for_wait);
+            let post_snapshot = admission::classify_active_files(&active_files);
+            telemetry.record(TelemetryEvent::DrainingFiles(post_snapshot.draining));
+            disk_coord.observe_active_files(&active_files);
+
+            let par2_barrier_active = par2_pending_files > 0
+                && !pending_files
+                    .front()
+                    .map(|(_, f)| f.is_par2)
+                    .unwrap_or(false);
+            if !control.is_stop_sending()
+                && work_tx.is_some()
+                && !pending_files.is_empty()
+                && !par2_barrier_active
+                && ready_to_send.len() < pipeline_limits.ready_queue_cap
+                && self.open_handles_sem.available_permits() > 0
+                && admission::can_admit_next_file(post_snapshot, admission_policy, disk_bp_for_wait)
+            {
+                if let Some(since) = file_admission_blocked_since.take() {
+                    telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+                }
+                continue;
+            }
             if rx_closed
                 && decode_tasks.is_empty()
                 && !has_disk_work
@@ -787,6 +778,47 @@ impl NzbEngine {
             {
                 break;
             }
+
+            let resident_for_wait = decode_budget.used_bytes();
+            let has_dispatch_budget_headroom = disk_ok_for_wait
+                && (in_flight_segments == 0
+                    || (in_flight_segments < wire_max_inflight
+                        && in_flight_budget_bytes < wire_byte_ceiling
+                        && resident_for_wait < pipeline_limits.inflight_byte_budget));
+            let handle_permits_available = (active_files.is_empty()
+                && pending_finalizations.is_empty())
+                || self.open_handles_sem.available_permits() > 0;
+            let admission_blocked_now = !control.is_stop_sending()
+                && work_tx.is_some()
+                && admission::is_file_admission_blocked(
+                    !pending_files.is_empty(),
+                    par2_barrier_active,
+                    ready_to_send.is_empty(),
+                    has_dispatch_budget_headroom,
+                    disk_bp_for_wait,
+                    post_snapshot,
+                    admission_policy,
+                    handle_permits_available,
+                );
+            if admission_blocked_now {
+                file_admission_blocked_since.get_or_insert_with(Instant::now);
+            } else if let Some(since) = file_admission_blocked_since.take() {
+                telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+            }
+            let extra_admission_suppressed_by_disk_bp =
+                admission::is_extra_admission_suppressed_by_disk_bp(
+                    post_snapshot,
+                    admission_policy,
+                    disk_bp_for_wait,
+                );
+            control.set_starvation_phase(admission::classify_starvation_phase(
+                control.is_stop_sending() || work_tx.is_none(),
+                !pending_files.is_empty(),
+                ready_to_send.is_empty(),
+                budget_blocked_since.is_some(),
+                has_dispatch_budget_headroom,
+                extra_admission_suppressed_by_disk_bp,
+            ));
 
             enum StepEvent {
                 DiskWrite(DiskEventStep),
@@ -798,7 +830,6 @@ impl NzbEngine {
 
             let can_recv = !rx_closed && decode_tasks.len() < decode_limit;
             let has_decodes = !decode_tasks.is_empty();
-            let resident_for_wait = decode_budget.used_bytes();
             let can_feed_wire = !control.is_stop_sending()
                 && work_tx.is_some()
                 && disk_ok_for_wait
@@ -1122,6 +1153,12 @@ impl NzbEngine {
                         Err(err) => {
                             drop(memory_permit);
                             let mut meta = dispatch_meta.remove(work_res.id);
+                            if meta.is_retry {
+                                if let Some(af) = active_files.get_mut(&meta.file_index) {
+                                    af.pending_retry_segments =
+                                        af.pending_retry_segments.saturating_sub(1);
+                                }
+                            }
                             in_flight_budget_bytes =
                                 in_flight_budget_bytes.saturating_sub(meta.budget_bytes);
                             in_flight_segments = in_flight_segments.saturating_sub(1);
@@ -1475,8 +1512,26 @@ impl NzbEngine {
                         }
                         if has_remaining_provider {
                             if control.is_stop_sending() || work_tx.is_none() {
-                                dispatch_meta.remove(work_id);
+                                let meta = dispatch_meta.remove(work_id);
+                                if meta.is_retry {
+                                    if let Some(af) = active_files.get_mut(&meta.file_index) {
+                                        af.pending_retry_segments =
+                                            af.pending_retry_segments.saturating_sub(1);
+                                    }
+                                }
                                 continue;
+                            }
+                            let was_retry = {
+                                let meta_mut = dispatch_meta.get_mut(work_id);
+                                let prev = meta_mut.is_retry;
+                                meta_mut.is_retry = true;
+                                prev
+                            };
+                            if let Some(af) = active_files.get_mut(&file_index) {
+                                af.undispatched_segments += 1;
+                                if !was_retry {
+                                    af.pending_retry_segments += 1;
+                                }
                             }
                             let work_item = {
                                 let meta_ref = dispatch_meta.get(work_id);
@@ -1505,6 +1560,11 @@ impl NzbEngine {
                 };
 
                 let file_idx = meta.file_index;
+                if meta.is_retry {
+                    if let Some(af) = active_files.get_mut(&file_idx) {
+                        af.pending_retry_segments = af.pending_retry_segments.saturating_sub(1);
+                    }
+                }
                 let pre_caching_files = active_files
                     .values()
                     .filter(|af| af.assembler.cached_bytes() > 0)
@@ -1864,7 +1924,13 @@ impl NzbEngine {
         if let Some((stalled_at, reasons)) = budget_blocked_since.take() {
             telemetry.record(TelemetryEvent::BudgetBlocked(stalled_at.elapsed(), reasons));
         }
-        telemetry.flush_inflight(Instant::now());
+        if let Some(since) = file_admission_blocked_since.take() {
+            telemetry.record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
+        }
+        let exit_now = Instant::now();
+        telemetry.flush_inflight(exit_now);
+        telemetry.flush_draining(exit_now);
+        control.set_starvation_phase(StarvationPhase::TailDrain);
 
         // Clean shutdown of stream & decode tasks
         work_tx.take();

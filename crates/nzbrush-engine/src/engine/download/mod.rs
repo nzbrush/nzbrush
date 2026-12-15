@@ -1,3 +1,4 @@
+mod admission;
 mod async_finalize;
 mod db_writer;
 mod direct_unpack_worker;
@@ -32,8 +33,6 @@ use disk_write_coord::{
 pub(super) use prepare::{
     compute_download_pipeline_limits, compute_download_pipeline_limits_adaptive,
 };
-#[cfg(test)]
-use stream_loop::CorruptWarnTracker;
 
 use super::checkpoint::{
     ActiveFileState, DeferredTentativeFile, DirectUnpackStats, DownloadPerfSnapshot,
@@ -132,6 +131,9 @@ enum TelemetryEvent {
     FileFinalize(Duration),
     BudgetThrottleHit,
     BudgetBlocked(Duration, BudgetBlockReasons),
+    FileAdmissionBlocked(Duration),
+    DrainingFiles(usize),
+    ExtraAdmission,
     WorkChanFullHit,
     DecodedInline,
     DecodedBlocking,
@@ -245,6 +247,13 @@ struct DownloadPipelineTelemetry {
     wire_bytes_blocked_us: u64,
     decode_memory_blocked_us: u64,
     disk_queue_blocked_us: u64,
+    file_admission_blocked_us: u64,
+    draining_files_peak: usize,
+    current_draining_files: usize,
+    draining_last_changed_at: Option<Instant>,
+    draining_files_us_sum: u128,
+    draining_tracked_us: u64,
+    extra_admissions: u64,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
     decoded_blocking_segs: u64,
@@ -261,6 +270,7 @@ impl DownloadPipelineTelemetry {
         limits: DownloadPipelineLimits,
     ) -> Self {
         let buf_stats = nzbrush_core::storage::article_buf_pool_stats();
+        let now = Instant::now();
         Self {
             effective_max_conns,
             effective_depth,
@@ -268,7 +278,8 @@ impl DownloadPipelineTelemetry {
             work_cap: limits.work_cap,
             result_cap: limits.result_cap,
             inflight_byte_budget: limits.inflight_byte_budget,
-            inflight_last_changed_at: Some(Instant::now()),
+            inflight_last_changed_at: Some(now),
+            draining_last_changed_at: Some(now),
             buf_pool_hits_at_start: buf_stats.hits,
             buf_pool_misses_at_start: buf_stats.misses,
             ..Self::default()
@@ -292,7 +303,8 @@ impl DownloadPipelineTelemetry {
                 self.inflight_seg_us_sum = self
                     .inflight_seg_us_sum
                     .saturating_add((self.current_inflight_segs as u128) * (dt_us as u128));
-                if self.wire_max_inflight > 0 && self.current_inflight_segs >= self.wire_max_inflight
+                if self.wire_max_inflight > 0
+                    && self.current_inflight_segs >= self.wire_max_inflight
                 {
                     self.inflight_saturated_us = self.inflight_saturated_us.saturating_add(dt_us);
                 }
@@ -305,6 +317,36 @@ impl DownloadPipelineTelemetry {
     fn flush_inflight(&mut self, now: Instant) {
         self.integrate_inflight_until(now);
         self.inflight_last_changed_at = None;
+    }
+
+    #[inline]
+    fn integrate_draining_until(&mut self, now: Instant) {
+        if let Some(prev) = self.draining_last_changed_at {
+            let dt_us = now
+                .saturating_duration_since(prev)
+                .as_micros()
+                .min(u64::MAX as u128) as u64;
+            if dt_us > 0 {
+                self.draining_files_us_sum = self
+                    .draining_files_us_sum
+                    .saturating_add((self.current_draining_files as u128) * (dt_us as u128));
+                self.draining_tracked_us = self.draining_tracked_us.saturating_add(dt_us);
+            }
+        }
+        self.draining_last_changed_at = Some(now);
+    }
+
+    fn flush_draining(&mut self, now: Instant) {
+        self.integrate_draining_until(now);
+        self.draining_last_changed_at = None;
+    }
+
+    fn avg_draining_files(&self) -> f64 {
+        if self.draining_tracked_us > 0 {
+            (self.draining_files_us_sum as f64) / (self.draining_tracked_us as f64)
+        } else {
+            0.0
+        }
     }
 
     fn avg_inflight_segs(&self) -> f64 {
@@ -368,6 +410,21 @@ impl DownloadPipelineTelemetry {
                 if reasons.has(BudgetBlockReasons::DISK_QUEUE) {
                     Self::record_us(&mut self.disk_queue_blocked_us, d);
                 }
+            }
+            TelemetryEvent::FileAdmissionBlocked(d) => {
+                Self::record_us(&mut self.file_admission_blocked_us, d);
+            }
+            TelemetryEvent::DrainingFiles(count) => {
+                if count > self.draining_files_peak {
+                    self.draining_files_peak = count;
+                }
+                if count != self.current_draining_files {
+                    self.integrate_draining_until(Instant::now());
+                    self.current_draining_files = count;
+                }
+            }
+            TelemetryEvent::ExtraAdmission => {
+                self.extra_admissions = self.extra_admissions.saturating_add(1);
             }
             TelemetryEvent::WorkChanFullHit => {
                 self.work_chan_full_hits = self.work_chan_full_hits.saturating_add(1);
@@ -735,6 +792,7 @@ impl NzbEngine {
         let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         let avg_inflight_segs = telemetry.avg_inflight_segs();
         let inflight_saturation_ratio = telemetry.inflight_saturation_ratio();
+        let draining_files_avg = telemetry.avg_draining_files();
         let avg_active_connections = nntp_tel.avg_active_connections(elapsed_us);
         let avg_effective_pipeline_depth = nntp_tel.avg_effective_pipeline_depth();
         let worker_starved_ratio = nntp_tel.worker_starved_ratio();
@@ -773,6 +831,10 @@ impl NzbEngine {
             wire_bytes_blocked_ms = telemetry.wire_bytes_blocked_us / 1000,
             decode_memory_blocked_ms = telemetry.decode_memory_blocked_us / 1000,
             disk_queue_blocked_ms = telemetry.disk_queue_blocked_us / 1000,
+            file_admission_blocked_ms = telemetry.file_admission_blocked_us / 1000,
+            draining_files_peak = telemetry.draining_files_peak,
+            draining_files_avg,
+            extra_admissions = telemetry.extra_admissions,
             work_chan_full_hits = telemetry.work_chan_full_hits,
             decoded_inline_segs = telemetry.decoded_inline_segs,
             decoded_blocking_segs = telemetry.decoded_blocking_segs,
@@ -780,6 +842,9 @@ impl NzbEngine {
             avg_effective_pipeline_depth,
             avg_active_connections,
             nntp_starved_ms = nntp_tel.worker_starved_wait_us / 1000,
+            runnable_starved_ms = nntp_tel.runnable_starved_wait_us / 1000,
+            budget_starved_ms = nntp_tel.budget_starved_wait_us / 1000,
+            tail_starved_ms = nntp_tel.tail_starved_wait_us / 1000,
             worker_starved_ratio = %format_args!("{worker_starved_ratio:.3}"),
             nntp_bp_ms = nntp_tel.backpressure_active_us / 1000,
             nntp_first_byte_rtt_us = nntp_tel.max_first_byte_rtt_ewma_us,
@@ -1001,6 +1066,54 @@ struct ServerDownloadStats {
     bytes: u64,
 }
 
+struct CorruptWarnTracker {
+    nzo_id: String,
+    logged: usize,
+    suppressed: usize,
+}
+
+impl CorruptWarnTracker {
+    const MAX_WARN_LOGS: usize = 5;
+
+    fn new(nzo_id: String) -> Self {
+        Self {
+            nzo_id,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn allow_warn(&mut self) -> bool {
+        if self.logged < Self::MAX_WARN_LOGS {
+            self.logged += 1;
+            true
+        } else {
+            self.suppressed += 1;
+            false
+        }
+    }
+
+    fn emit_suppressed_summary(&mut self) {
+        if self.suppressed > 0 {
+            tracing::warn!(
+                component = "download",
+                nzo_id = %self.nzo_id,
+                logged = self.logged,
+                suppressed = self.suppressed,
+                total_corrupt_events = self.logged + self.suppressed,
+                "Suppressed additional per-segment corrupt payload warnings during download"
+            );
+            self.suppressed = 0;
+        }
+    }
+}
+
+impl Drop for CorruptWarnTracker {
+    fn drop(&mut self) {
+        self.emit_suppressed_summary();
+    }
+}
+
 #[derive(Debug)]
 struct SegmentDispatchMeta {
     post_date: Option<i64>,
@@ -1013,6 +1126,7 @@ struct SegmentDispatchMeta {
     budget_bytes: usize,
     excluded_servers: Vec<String>,
     last_corrupt_err: Option<String>,
+    is_retry: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1230,6 +1344,7 @@ mod tests {
             budget_bytes: 768 * 1024,
             excluded_servers: Vec::new(),
             last_corrupt_err: None,
+            is_retry: false,
         }
     }
 
@@ -1374,7 +1489,9 @@ mod tests {
     #[test]
     fn budget_block_reasons_split_and_combine() {
         // When in_flight_segments == 0, only disk_queue can block dispatch.
-        assert!(BudgetBlockReasons::from_conditions(true, 0, 1, 1000, 1000, 100, 1000, 100).is_empty());
+        assert!(
+            BudgetBlockReasons::from_conditions(true, 0, 1, 1000, 1000, 100, 1000, 100).is_empty()
+        );
         let disk_only =
             BudgetBlockReasons::from_conditions(false, 0, 1, 1000, 1000, 100, 1000, 100);
         assert!(disk_only.has(BudgetBlockReasons::DISK_QUEUE));
@@ -1387,12 +1504,10 @@ mod tests {
             BudgetBlockReasons::from_conditions(true, 256, 256, 100, 10, 1000, 100, 1000);
         assert_eq!(r_inflight, BudgetBlockReasons::INFLIGHT_LIMIT);
 
-        let r_wire =
-            BudgetBlockReasons::from_conditions(true, 10, 256, 950, 100, 1000, 100, 1000);
+        let r_wire = BudgetBlockReasons::from_conditions(true, 10, 256, 950, 100, 1000, 100, 1000);
         assert_eq!(r_wire, BudgetBlockReasons::WIRE_BYTES);
 
-        let r_mem =
-            BudgetBlockReasons::from_conditions(true, 10, 256, 100, 10, 1000, 1000, 1000);
+        let r_mem = BudgetBlockReasons::from_conditions(true, 10, 256, 100, 10, 1000, 1000, 1000);
         assert_eq!(r_mem, BudgetBlockReasons::DECODE_MEMORY);
 
         // Combined simultaneous limits.
@@ -1448,5 +1563,26 @@ mod tests {
         assert_eq!(tel.wire_bytes_blocked_us, 15_000);
         assert_eq!(tel.decode_memory_blocked_us, 20_000);
         assert_eq!(tel.disk_queue_blocked_us, 20_000);
+
+        // Verify draining file time-weighted average, peak, extra admissions, and admission block.
+        tel.draining_last_changed_at = Some(t0);
+        tel.current_draining_files = 0;
+        tel.integrate_draining_until(t0 + Duration::from_millis(100));
+        tel.current_draining_files = 4;
+        tel.draining_files_peak = 4;
+        tel.integrate_draining_until(t0 + Duration::from_millis(300));
+        tel.current_draining_files = 2;
+        tel.flush_draining(t0 + Duration::from_millis(400));
+        // Expected weighted avg = (0*100 + 4*200 + 2*100) / 400 = 2.5
+        assert!((tel.avg_draining_files() - 2.5).abs() < 0.01);
+        assert_eq!(tel.draining_files_peak, 4);
+
+        tel.record(TelemetryEvent::ExtraAdmission);
+        tel.record(TelemetryEvent::ExtraAdmission);
+        tel.record(TelemetryEvent::FileAdmissionBlocked(Duration::from_millis(
+            35,
+        )));
+        assert_eq!(tel.extra_admissions, 2);
+        assert_eq!(tel.file_admission_blocked_us, 35_000);
     }
 }

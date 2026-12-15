@@ -1,0 +1,302 @@
+use super::*;
+use crate::engine::download::take_job_disk_io_test_snapshot;
+use nzbrush_core::config::StorageIoProfile;
+
+#[tokio::test]
+async fn hdd_draining_files_admit_extra_files_and_stay_within_total_cap() {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..12)
+        .map(|i| {
+            (
+                format!("part_{i:02}.bin"),
+                deterministic_payload((4000 + i) as u64, 4 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("hdd_drain_admit", &refs);
+
+    // Gate only the final segment of files 0..5 so each transitions to `Draining`
+    // (`remaining == 1 <= 2`, `undispatched == 0`, `pending_retry == 0`, `cached <= 4 MiB`).
+    let gated: Vec<String> = (0..6).map(|i| mids[i][3].clone()).collect();
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(gated)
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 12)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_open_file_handles = 16;
+            cfg.articles_per_request = 1;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("hdd_drain_admit.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    // Wait until files 0..5 are all sitting on their single straggler segment.
+    for mid_list in &mids[0..6] {
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mid_list[3]))
+            .await
+            .expect("expected straggler segment of initial 6 HDD files to be in flight");
+    }
+
+    // Because files 0..5 are all `Draining`, Plan D MUST admit and download files 6..11
+    // completely while files 0..5 remain gated!
+    for (idx, mid_list) in mids[6..12].iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mid_list[3]))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected extra HDD file {} to be admitted while initial 6 files are draining",
+                    idx + 6
+                )
+            });
+    }
+
+    srv.release_all();
+    dl_task.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, expected) in &specs {
+        assert_eq!(
+            &std::fs::read(out_dir.join(fname)).unwrap(),
+            expected,
+            "byte mismatch on {fname}"
+        );
+    }
+
+    let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("expected disk I/O snapshot");
+    assert!(
+        snap.peak_draining_files >= 6,
+        "expected peak_draining_files >= 6, got {}",
+        snap.peak_draining_files
+    );
+    assert!(
+        snap.extra_admissions >= 6,
+        "expected extra_admissions >= 6, got {}",
+        snap.extra_admissions
+    );
+    assert!(
+        snap.peak_active_files >= 7 && snap.peak_active_files <= 16,
+        "expected peak_active_files in 7..=16, got {}",
+        snap.peak_active_files
+    );
+    assert!(
+        snap.peak_normal_active_files <= 6,
+        "expected peak_normal_active_files <= 6, got {}",
+        snap.peak_normal_active_files
+    );
+}
+
+#[tokio::test]
+async fn hdd_non_draining_files_above_threshold_block_extra_admission_and_record_blocked_time() {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..8)
+        .map(|i| {
+            (
+                format!("active_{i:02}.bin"),
+                deterministic_payload((5000 + i) as u64, 4 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("hdd_active_hol", &refs);
+
+    // Gate 3 segments on each of files 0..5 so all 6 files have `remaining == 3 > 2`
+    // even after all segments are dispatched (`undispatched == 0`).
+    let mut gated = Vec::new();
+    for mid_list in &mids[0..6] {
+        gated.extend(mid_list[1..=3].iter().cloned());
+    }
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(gated)
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 24)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_open_file_handles = 16;
+            cfg.articles_per_request = 1;
+            cfg.max_inflight_articles = 256;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("hdd_active_hol.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    // Wait until every gated segment of files 0..5 is in flight (so ready_to_send is empty,
+    // in_flight_segments == 18 < 256, and all 6 active files have remaining == 3 > 2).
+    for mid_list in &mids[0..6] {
+        for mid in &mid_list[1..=3] {
+            tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(mid))
+                .await
+                .expect("expected gated active segment in flight");
+        }
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        srv.request_count_for(&mids[6][0]),
+        0,
+        "file_06 must NOT be admitted while 6 files each have remaining_segments == 3 > 2"
+    );
+
+    srv.release_all();
+    dl_task.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+    engine.assert_history_completed(&nzo_id);
+
+    let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("expected disk I/O snapshot");
+    assert!(
+        snap.file_admission_blocked_us >= 15_000,
+        "expected measurable file_admission_blocked_us while 6 active files held cap, got {} us",
+        snap.file_admission_blocked_us
+    );
+}
+
+#[tokio::test]
+async fn hdd_corrupt_failover_retry_demotes_draining_file_back_to_normal_active() {
+    let seg_size = 64 * 1024;
+    let specs: Vec<(String, Vec<u8>)> = (0..7)
+        .map(|i| {
+            (
+                format!("retry_{i:02}.bin"),
+                deterministic_payload((6000 + i) as u64, 4 * seg_size),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let (xml, clean_bodies, mids) = build_yenc_nzb("hdd_retry_demote", &refs);
+
+    // Primary serves a corrupt CRC on File 0's seg 3, while gating File 0's segs 1..=2 AND
+    // 3 segments on each of files 1..5 (so all 6 files start as Normal Active with remaining >= 3).
+    // Once seg 3 fails over to backup (`pending_retry_segments == 1`), releasing File 0's seg 1
+    // brings File 0 to `remaining == 2, undispatched == 0, pending_retry == 1` — which MUST still
+    // prevent File 6 admission. Releasing backup seg 3 then clears `pending_retry_segments` to 0
+    // (`remaining == 1`), immediately transitioning File 0 to `Draining` and admitting File 6!
+    let mut primary_bodies = clean_bodies.clone();
+    let corrupt_target = mids[0][3].clone();
+    let orig = primary_bodies.get_mut(&corrupt_target).unwrap();
+    if let Some(pos) = orig.windows(7).position(|w| w == b"pcrc32=") {
+        orig[pos + 7] = if orig[pos + 7] == b'0' { b'1' } else { b'0' };
+    }
+
+    let mut primary_gated = vec![mids[0][1].clone(), mids[0][2].clone()];
+    for mid_list in &mids[1..6] {
+        primary_gated.extend(mid_list[1..=3].iter().cloned());
+    }
+    let primary_srv = MockNntpTestServer::builder(primary_bodies)
+        .gate_mids(primary_gated)
+        .spawn()
+        .await;
+    let backup_srv = MockNntpTestServer::builder(clean_bodies)
+        .gate_mids(vec![corrupt_target.clone()])
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .add_server(primary_srv.sim_server("primary", 0, 24))
+        .add_server(backup_srv.sim_server("backup", 1, 4))
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd;
+            cfg.max_open_file_handles = 16;
+            cfg.articles_per_request = 1;
+            cfg.article_cache_limit_bytes = 32 * 1024 * 1024;
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("hdd_retry_demote.nzb", &xml, AddJobOptions::default())
+        .await;
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    // Wait until backup receives the corrupt failover retry for File 0's seg 3 and all gated
+    // segments on primary are in flight.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        backup_srv.wait_for_hit(&corrupt_target),
+    )
+    .await
+    .expect("expected corrupt segment to fail over to backup provider");
+    for mid in [&mids[0][1], &mids[0][2]] {
+        tokio::time::timeout(Duration::from_secs(5), primary_srv.wait_for_hit(mid))
+            .await
+            .expect("expected File 0 gated segment on primary");
+    }
+    for mid_list in &mids[1..6] {
+        for mid in &mid_list[1..=3] {
+            tokio::time::timeout(Duration::from_secs(5), primary_srv.wait_for_hit(mid))
+                .await
+                .expect("expected active file gated segment on primary");
+        }
+    }
+
+    // Release File 0 seg 1 -> File 0 now has remaining == 2, undispatched == 0, pending_retry == 1.
+    primary_srv.release_mid(&mids[0][1]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        primary_srv.request_count_for(&mids[6][0]),
+        0,
+        "file_06 must NOT be admitted while File 0 has pending_retry_segments == 1"
+    );
+
+    // Release backup retry -> File 0's pending_retry_segments drops to 0 (remaining == 1),
+    // transitioning File 0 to Draining and immediately admitting File 6 while File 0 seg 2
+    // and files 1..5 remain gated!
+    backup_srv.release_mid(&corrupt_target);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        primary_srv.wait_for_hit(&mids[6][0]),
+    )
+    .await
+    .expect("file_06 must be admitted once File 0's corrupt failover retry completes");
+
+    backup_srv.release_all();
+    primary_srv.release_all();
+    dl_task.await.unwrap().unwrap();
+    engine.run_until_idle().await.unwrap();
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, expected) in &specs {
+        assert_eq!(
+            &std::fs::read(out_dir.join(fname)).unwrap(),
+            expected,
+            "byte mismatch on {fname}"
+        );
+    }
+}

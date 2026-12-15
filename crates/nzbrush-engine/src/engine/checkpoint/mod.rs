@@ -21,6 +21,10 @@ pub(super) struct ActiveFileState {
     pub(super) assembler: FileAssembler,
     pub(super) _handle_permit: tokio::sync::OwnedSemaphorePermit,
     pub(super) remaining_segments: usize,
+    /// Segments of this file still sitting in `ready_to_send` (not yet submitted to NNTP).
+    pub(super) undispatched_segments: usize,
+    /// Segments of this file currently retrying corrupt-payload failover across providers.
+    pub(super) pending_retry_segments: usize,
     pub(super) deferred_segments: usize,
     pub(super) verified_segment_count: usize,
     pub(super) total_segments: u64,

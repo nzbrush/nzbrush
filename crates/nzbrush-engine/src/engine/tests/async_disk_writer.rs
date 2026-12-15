@@ -507,15 +507,17 @@ async fn hdd_vs_ssd_storage_io_profile_caps_active_files_and_adapts_flush_batche
         }
     };
 
-    for (profile, resolved, max_active_bounds) in [
+    for (profile, resolved, normal_bounds, total_bounds) in [
         (
             StorageIoProfile::Hdd,
             ResolvedStorageProfile::Hdd,
             (1usize, 6usize),
+            (1usize, 16usize),
         ),
         (
             StorageIoProfile::Ssd,
             ResolvedStorageProfile::Ssd,
+            (10usize, 10usize),
             (10usize, 10usize),
         ),
     ] {
@@ -523,11 +525,19 @@ async fn hdd_vs_ssd_storage_io_profile_caps_active_files_and_adapts_flush_batche
         assert_eq!(snap.initial_profile, resolved);
         assert_eq!(snap.final_profile, resolved);
         assert!(
-            snap.peak_active_files >= max_active_bounds.0
-                && snap.peak_active_files <= max_active_bounds.1,
-            "{profile:?} expected peak_active_files in {max_active_bounds:?}, got {}",
+            snap.peak_normal_active_files >= normal_bounds.0
+                && snap.peak_normal_active_files <= normal_bounds.1,
+            "{profile:?} expected peak_normal_active_files in {normal_bounds:?}, got {}",
+            snap.peak_normal_active_files
+        );
+        assert!(
+            snap.peak_active_files >= total_bounds.0 && snap.peak_active_files <= total_bounds.1,
+            "{profile:?} expected peak_active_files in {total_bounds:?}, got {}",
             snap.peak_active_files
         );
+        if profile == StorageIoProfile::Ssd {
+            assert_eq!(snap.extra_admissions, 0);
+        }
     }
 
     // Part B: 25 MiB sequential file (`25 x 1 MiB` segments in strict order via `connections = 1`):

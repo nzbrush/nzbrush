@@ -1399,6 +1399,8 @@ impl NzbEngine {
                 assembler,
                 _handle_permit: handle_permit,
                 remaining_segments: 0,
+                undispatched_segments: 0,
+                pending_retry_segments: 0,
                 deferred_segments: 0,
                 verified_segment_count,
                 total_segments,
@@ -1529,6 +1531,7 @@ impl NzbEngine {
                 budget_bytes,
                 excluded_servers: Vec::new(),
                 last_corrupt_err: None,
+                is_retry: false,
             });
             ready_to_send.push_back((
                 DynamicWorkItem {
@@ -1558,6 +1561,8 @@ impl NzbEngine {
                 assembler,
                 _handle_permit: handle_permit,
                 remaining_segments,
+                undispatched_segments: remaining_segments,
+                pending_retry_segments: 0,
                 deferred_segments: 0,
                 verified_segment_count,
                 total_segments,

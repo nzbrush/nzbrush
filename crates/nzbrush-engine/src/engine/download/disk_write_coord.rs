@@ -1,5 +1,6 @@
 use super::super::checkpoint::{ActiveFileState, DeferredTentativeFile, DownloadPhaseOutcome};
 use super::super::*;
+use super::admission::{classify_active_files, FileAdmissionPolicy};
 use super::{DownloadPipelineLimits, DownloadPipelineTelemetry, TelemetryEvent};
 #[cfg(test)]
 use nzbrush_core::storage::ResolvedStorageProfile;
@@ -13,6 +14,10 @@ use nzbrush_core::storage::{
 #[derive(Debug, Clone)]
 pub(in crate::engine) struct JobDiskIoTestSnapshot {
     pub(in crate::engine) peak_active_files: usize,
+    pub(in crate::engine) peak_normal_active_files: usize,
+    pub(in crate::engine) peak_draining_files: usize,
+    pub(in crate::engine) extra_admissions: u64,
+    pub(in crate::engine) file_admission_blocked_us: u64,
     pub(in crate::engine) peak_queued_bytes: usize,
     pub(in crate::engine) peak_decode_budget_bytes: usize,
     pub(in crate::engine) decode_budget: Arc<DecodeMemoryBudget>,
@@ -57,12 +62,13 @@ type CompletedFinalizeList = Vec<(u64, usize, Result<DiskFinalizeResult>)>;
 pub(super) struct DiskPollStep {
     pub(super) ready_to_finalize: ReadyFinalizeList,
     pub(super) completed_finalizations: CompletedFinalizeList,
-    pub(super) max_active_files: usize,
+    pub(super) admission_policy: FileAdmissionPolicy,
 }
 
 pub(super) struct DiskQueueBudget {
     pub(super) has_pending_work: bool,
     pub(super) can_dispatch_work: bool,
+    pub(super) disk_backpressured: bool,
 }
 
 pub(super) enum DiskFileOp {
@@ -115,6 +121,7 @@ pub(super) struct DiskWriteCoordinator {
     queued_bytes: usize,
     peak_queued_bytes: usize,
     peak_active_files: usize,
+    peak_normal_active_files: usize,
     batch_count: u64,
     max_batch_bytes: usize,
     pending_batches: usize,
@@ -171,6 +178,7 @@ impl DiskWriteCoordinator {
             queued_bytes: 0,
             peak_queued_bytes: 0,
             peak_active_files: 0,
+            peak_normal_active_files: 0,
             batch_count: 0,
             max_batch_bytes: 0,
             pending_batches: 0,
@@ -189,11 +197,15 @@ impl DiskWriteCoordinator {
     }
 
     #[cfg(test)]
-    fn record_test_snapshot(&self) {
+    fn record_test_snapshot(&self, telemetry: &DownloadPipelineTelemetry) {
         JOB_DISK_IO_TEST_SNAPSHOTS.lock().insert(
             self.nzo_id.clone(),
             JobDiskIoTestSnapshot {
                 peak_active_files: self.peak_active_files,
+                peak_normal_active_files: self.peak_normal_active_files,
+                peak_draining_files: telemetry.draining_files_peak,
+                extra_admissions: telemetry.extra_admissions,
+                file_admission_blocked_us: telemetry.file_admission_blocked_us,
                 peak_queued_bytes: self.peak_queued_bytes,
                 peak_decode_budget_bytes: self.decode_budget.peak_used_bytes(),
                 decode_budget: Arc::clone(&self.decode_budget),
@@ -207,9 +219,13 @@ impl DiskWriteCoordinator {
     }
 
     #[inline]
-    fn observe_active_file_count(&mut self, active_count: usize) {
-        if active_count > self.peak_active_files {
-            self.peak_active_files = active_count;
+    pub(super) fn observe_active_files(&mut self, active_files: &HashMap<usize, ActiveFileState>) {
+        let snap = classify_active_files(active_files);
+        if snap.total_files > self.peak_active_files {
+            self.peak_active_files = snap.total_files;
+        }
+        if snap.normal_active > self.peak_normal_active_files {
+            self.peak_normal_active_files = snap.normal_active;
         }
     }
 
@@ -231,17 +247,17 @@ impl DiskWriteCoordinator {
         open_handles_capacity: usize,
     ) -> std::result::Result<DiskPollStep, DownloadPhaseOutcome> {
         self.drain_deferred_flushes(active_files);
-        self.observe_active_file_count(active_files.len());
+        self.observe_active_files(active_files);
         if let Some(err_out) = self.latched_error.take() {
             return Err(err_out);
         }
         let ready_to_finalize = self.ready_finalize_files.drain(..).collect();
         let completed_finalizations = self.completed_finalize_files.drain(..).collect();
-        let max_active_files = self.max_active_files(cfg, open_handles_capacity);
+        let admission_policy = self.admission_policy(cfg, open_handles_capacity);
         Ok(DiskPollStep {
             ready_to_finalize,
             completed_finalizations,
-            max_active_files,
+            admission_policy,
         })
     }
 
@@ -249,19 +265,30 @@ impl DiskWriteCoordinator {
         let has_pending_work = self.pending_batches > 0 || self.pending_ops > 0;
         let can_dispatch_work =
             !awaiting_fail_fast_finalize && self.queued_bytes < self.queue_cap_bytes;
+        let disk_backpressured = !can_dispatch_work
+            || self.downstream_bp_active
+            || self.pool.is_downstream_backpressured()
+            || self.queued_bytes >= self.bp_low_bytes;
         DiskQueueBudget {
             has_pending_work,
             can_dispatch_work,
+            disk_backpressured,
         }
     }
 
-    fn max_active_files(&self, cfg: &Config, open_handles_capacity: usize) -> usize {
-        self.write_latency_monitor
-            .current_params()
-            .max_active_files
-            .min(cfg.max_open_file_handles.clamp(4, 32))
+    fn admission_policy(&self, cfg: &Config, open_handles_capacity: usize) -> FileAdmissionPolicy {
+        let open_handles_cap = cfg
+            .max_open_file_handles
+            .clamp(4, 32)
             .min(open_handles_capacity)
-            .max(1)
+            .max(1);
+        let params = self.write_latency_monitor.current_params();
+        let max_active_files = params.max_active_files.min(open_handles_cap).max(1);
+        FileAdmissionPolicy {
+            max_active_files,
+            max_draining_files: params.max_draining_files,
+            open_handles_cap,
+        }
     }
 
     fn flush_and_spill_bytes(
@@ -394,7 +421,7 @@ impl DiskWriteCoordinator {
         inflight_byte_budget: usize,
         finalize_if_complete: bool,
     ) -> Result<()> {
-        self.observe_active_file_count(active_files.len());
+        self.observe_active_files(active_files);
         let thresholds = caching_files_if_accepted
             .map(|caching| self.flush_and_spill_bytes(cfg, caching, inflight_byte_budget));
         if let Some(af) = active_files.get_mut(&file_idx) {
@@ -576,7 +603,7 @@ impl DiskWriteCoordinator {
         telemetry: &mut DownloadPipelineTelemetry,
     ) -> Option<DiskEventStep> {
         let ev = self.event_rx.recv().await?;
-        self.observe_active_file_count(active_files.len());
+        self.observe_active_files(active_files);
         Some(self.handle_stream_event(ev, active_files, telemetry))
     }
 
@@ -956,7 +983,7 @@ impl DiskWriteCoordinator {
         deferred_tentative: &mut [DeferredTentativeFile],
         telemetry: &mut DownloadPipelineTelemetry,
     ) -> Option<DownloadPhaseOutcome> {
-        self.observe_active_file_count(active_files.len());
+        self.observe_active_files(active_files);
         if abort {
             self.abort_and_join(active_files, telemetry).await;
             None
@@ -1078,7 +1105,7 @@ impl DiskWriteCoordinator {
         self.pending_ops = 0;
         self.reset_backpressure();
         #[cfg(test)]
-        self.record_test_snapshot();
+        self.record_test_snapshot(telemetry);
         self.latched_error.take()
     }
 
@@ -1133,7 +1160,7 @@ impl DiskWriteCoordinator {
         self.pending_ops = 0;
         self.reset_backpressure();
         #[cfg(test)]
-        self.record_test_snapshot();
+        self.record_test_snapshot(telemetry);
     }
 }
 
