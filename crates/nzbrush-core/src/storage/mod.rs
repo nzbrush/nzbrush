@@ -15,9 +15,15 @@ pub use io_profile::{
     detect_storage_io_profile, AdaptiveWriteLatencyMonitor, ResolvedStorageProfile,
     StorageProfileParams,
 };
-pub use pool::{acquire_article_buf, clear_article_buf_pool, release_article_buf};
+pub use pool::{
+    acquire_article_buf, article_buf_pool_stats, clear_article_buf_pool, release_article_buf,
+    release_article_bufs, trim_article_buf_pool, ArticleBufPoolStats,
+};
 #[cfg(test)]
-use pool::{ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL, ARTICLE_BUF_POOL_MAX_COUNT};
+use pool::{
+    global_pool_buffered_count, ArticleBufPool, ARTICLE_BUF_MIN_CAP, ARTICLE_BUF_POOL_BUDGET_BYTES,
+    BUCKET_CAPS, POOL_TEST_LOCK,
+};
 use prealloc::set_len_and_trim_prealloc;
 pub use prealloc::try_preallocate_file;
 pub use range_set::{ByteRange, RangeSet};
@@ -64,25 +70,23 @@ pub struct StorageMetrics {
 
 impl StorageMetrics {
     pub fn record_cache_add(&self, delta: usize) {
-        let now = self.current_cache_bytes.fetch_add(delta, Ordering::SeqCst) + delta;
-        let mut peak = self.peak_cache_bytes.load(Ordering::Relaxed);
-        while now > peak {
-            match self.peak_cache_bytes.compare_exchange_weak(
-                peak,
-                now,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(p) => peak = p,
-            }
+        if delta == 0 {
+            return;
         }
+        let now = self
+            .current_cache_bytes
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        self.peak_cache_bytes.fetch_max(now, Ordering::Relaxed);
     }
 
     pub fn record_cache_sub(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
         let _ = self
             .current_cache_bytes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(delta))
             });
     }
@@ -368,15 +372,20 @@ impl FileAssembler {
             .map(|(&off, _)| off)
             .collect();
         let mut evicted_unflushed_bytes = 0u64;
+        let mut evicted_bufs = Vec::with_capacity(bad_cache_offsets.len());
         for off in bad_cache_offsets {
             if let Some(seg) = self.pending_cache.remove(&off) {
                 let blen = seg.data.len();
                 evicted_unflushed_bytes = evicted_unflushed_bytes.saturating_add(blen as u64);
                 self.cached_bytes = self.cached_bytes.saturating_sub(blen);
-                self.metrics.record_cache_sub(blen);
-                release_article_buf(seg.data);
+                evicted_bufs.push(seg.data);
             }
         }
+        if evicted_unflushed_bytes > 0 {
+            self.metrics
+                .record_cache_sub(evicted_unflushed_bytes as usize);
+        }
+        release_article_bufs(evicted_bufs);
 
         // 2. Evict any verified segment records extending past `authoritative_len`.
         let bad_seg_nums: Vec<u32> = self
@@ -1363,10 +1372,8 @@ impl FileAssembler {
             self.dispatched_ranges.insert(run_start, run_end);
             self.metrics.record_write(run_bytes as u64);
             flushed_bytes += run_bytes;
-            // Return each written segment buffer to the reusable article buffer pool.
-            for (_, seg_buf) in run_segs {
-                release_article_buf(seg_buf);
-            }
+            // Return all written segment buffers in this run to the reusable article buffer pool.
+            release_article_bufs(run_segs.into_iter().map(|(_, seg_buf)| seg_buf));
         }
 
         self.seq_cursor = self.written_ranges.contiguous_prefix();
@@ -1646,9 +1653,11 @@ pub struct FileResumeCheckpoint {
 
 impl Drop for FileAssembler {
     fn drop(&mut self) {
-        for (_, seg) in std::mem::take(&mut self.pending_cache) {
-            release_article_buf(seg.data);
-        }
+        release_article_bufs(
+            std::mem::take(&mut self.pending_cache)
+                .into_values()
+                .map(|seg| seg.data),
+        );
         if self.cached_bytes > 0 {
             self.metrics.record_cache_sub(self.cached_bytes);
             self.cached_bytes = 0;

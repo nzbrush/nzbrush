@@ -90,6 +90,7 @@ fn prefix_16k_cache_never_touches_disk_while_batch_is_inflight() {
 
 #[test]
 fn disk_writer_staged_flush_fifo_metrics_pool_and_zero_reread_finalize() {
+    let pool_guard = POOL_TEST_LOCK.lock();
     clear_article_buf_pool();
     let dir = tempfile::tempdir().unwrap();
     let fpath = dir.path().join("staged_movie.bin");
@@ -174,9 +175,10 @@ fn disk_writer_staged_flush_fifo_metrics_pool_and_zero_reread_finalize() {
     // Pooled buffers were returned and live cache bytes dropped to 0.
     assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
     assert!(
-        ARTICLE_BUF_POOL.lock().len() >= num_segs.min(ARTICLE_BUF_POOL_MAX_COUNT),
-        "written buffers must be recycled into ARTICLE_BUF_POOL"
+        global_pool_buffered_count() >= num_segs,
+        "written buffers must be recycled into the sharded article buffer pool"
     );
+    drop(pool_guard);
     assert!(asm.is_range_written(0, total_len as u64));
     assert_eq!(
         asm.resume_checkpoint().unwrap().ranges,
@@ -389,7 +391,6 @@ fn disk_writer_fifo_truncate_after_inflight_write_and_abort_cleanup() {
 
 #[test]
 fn take_flush_batch_respects_direct_write_false_sequential_policy_and_emergency_cap() {
-    clear_article_buf_pool();
     let dir = tempfile::tempdir().unwrap();
     let metrics = Arc::new(StorageMetrics::default());
 
@@ -523,4 +524,198 @@ fn take_flush_batch_respects_direct_write_false_sequential_policy_and_emergency_
         drop(bridged);
     }
     assert_eq!(metrics.current_cache_bytes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn disk_writer_offloads_fallback_crc32_without_blocking_concurrent_writes_and_waits_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(StorageMetrics::default());
+
+    // Prepare File 0 on disk requiring fallback full-file disk CRC32 (`need_disk_crc32 = true`).
+    let f0_path = dir.path().join("fallback_crc0.bin");
+    let f0_payload = make_deterministic_bytes(1024 * 1024, 17);
+    let f0_crc = crc32fast::hash(&f0_payload);
+    std::fs::write(&f0_path, &f0_payload).unwrap();
+
+    let (mut writer, rx) = DiskWriter::spawn_channel(Arc::clone(&metrics), None).unwrap();
+    // Deterministic 140ms background CRC duration so concurrent WriteBatches prove non-blocking execution.
+    writer.set_crc_delay_ms(140);
+
+    writer
+        .send(DiskWriteCommand::FinalizeFile {
+            op_id: 1,
+            file_index: 0,
+            filename: "fallback_crc0.bin".into(),
+            path: f0_path.clone(),
+            total_size: f0_payload.len() as u64,
+            prealloc_target: None,
+            need_disk_crc32: true,
+        })
+        .unwrap();
+
+    // Immediately enqueue concurrent WriteBatch commands for File 1 and File 2 (including
+    // non-contiguous multi-run segments to exercise linear run draining + batch pool release).
+    let f1_path = dir.path().join("concurrent_1.bin");
+    let f2_path = dir.path().join("concurrent_2.bin");
+    let seg_len = 128 * 1024;
+    let f1_payload = make_deterministic_bytes(seg_len * 3, 29);
+    let f2_payload = make_deterministic_bytes(seg_len * 2, 41);
+
+    let mut asm1 = FileAssembler::new(f1_path.clone(), true, 4 * 1024 * 1024, Arc::clone(&metrics));
+    // Non-contiguous runs `[0..128K)` and `[256K..384K)` (2 runs in 1 batch)
+    for &idx in &[0usize, 2usize] {
+        let s = idx * seg_len;
+        let mut buf = acquire_article_buf(seg_len);
+        buf.extend_from_slice(&f1_payload[s..s + seg_len]);
+        let crc = crc32fast::hash(&buf);
+        asm1.accept_segment_staged(
+            (idx + 1) as u32,
+            s as u64,
+            buf,
+            crc,
+            (seg_len * 3) as u64,
+            None,
+        )
+        .unwrap();
+    }
+    let batch1 = asm1.take_all_flush_batch(1, "concurrent_1.bin").unwrap();
+    assert_eq!(batch1.runs.len(), 2);
+
+    let mut asm2 = FileAssembler::new(f2_path.clone(), true, 4 * 1024 * 1024, Arc::clone(&metrics));
+    for idx in 0..2usize {
+        let s = idx * seg_len;
+        let mut buf = acquire_article_buf(seg_len);
+        buf.extend_from_slice(&f2_payload[s..s + seg_len]);
+        let crc = crc32fast::hash(&buf);
+        asm2.accept_segment_staged(
+            (idx + 1) as u32,
+            s as u64,
+            buf,
+            crc,
+            (seg_len * 2) as u64,
+            None,
+        )
+        .unwrap();
+    }
+    let batch2 = asm2.take_all_flush_batch(2, "concurrent_2.bin").unwrap();
+
+    writer.send(DiskWriteCommand::WriteBatch(batch1)).unwrap();
+    writer.send(DiskWriteCommand::WriteBatch(batch2)).unwrap();
+
+    // Both WriteBatch events MUST complete BEFORE File 0's 140ms background CRC32 finishes!
+    let ev1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let ev2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    match (&ev1, &ev2) {
+        (
+            DiskWriteEvent::BatchFlushed {
+                file_index: 1,
+                written_runs: r1,
+                ..
+            },
+            DiskWriteEvent::BatchFlushed {
+                file_index: 2,
+                written_runs: r2,
+                ..
+            },
+        ) => {
+            assert_eq!(r1.len(), 2);
+            assert_eq!(r2.len(), 1);
+        }
+        other => panic!(
+            "expected concurrent WriteBatches for files 1 & 2 to complete before background FinalizeFile CRC32, got {other:?}"
+        ),
+    }
+
+    // Next, File 0's offloaded FinalizeFile completes with the exact full-file CRC32.
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 1,
+            file_index: 0,
+            outcome: DiskOpOutcome::Finalized(Ok(res)),
+        } => {
+            assert_eq!(res.disk_crc32, Some(f0_crc));
+        }
+        other => panic!("expected Finalized(Ok) for op_id 1, got {other:?}"),
+    }
+    assert_eq!(metrics.current_cache_bytes.load(Ordering::Relaxed), 0);
+
+    // Verify `FlushBarrier` ordering: a barrier sent after `FinalizeFile(need_disk_crc32 = true)`
+    // MUST NOT complete while the prior `FinalizeFile` is still pending.
+    writer.set_crc_delay_ms(80);
+    let f2_crc = crc32fast::hash(&f2_payload);
+    writer
+        .send(DiskWriteCommand::FinalizeFile {
+            op_id: 10,
+            file_index: 2,
+            filename: "concurrent_2.bin".into(),
+            path: f2_path.clone(),
+            total_size: f2_payload.len() as u64,
+            prealloc_target: None,
+            need_disk_crc32: true,
+        })
+        .unwrap();
+    writer
+        .send(DiskWriteCommand::FlushBarrier {
+            op_id: 11,
+            file_index: 1,
+            close_handle: false,
+        })
+        .unwrap();
+
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 10,
+            file_index: 2,
+            outcome: DiskOpOutcome::Finalized(Ok(res)),
+        } => assert_eq!(res.disk_crc32, Some(f2_crc)),
+        other => panic!("FlushBarrier must wait for prior FinalizeFile(op_id=10), got {other:?}"),
+    }
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        DiskWriteEvent::OpCompleted {
+            op_id: 11,
+            file_index: 1,
+            outcome: DiskOpOutcome::Flushed { .. },
+        } => {}
+        other => panic!("expected Flushed for op_id=11 after op_id=10, got {other:?}"),
+    }
+
+    // Verify graceful `Shutdown` drains and joins in-flight background CRC workers before returning!
+    let f3_path = dir.path().join("shutdown_crc.bin");
+    let f3_payload = make_deterministic_bytes(512 * 1024, 73);
+    let f3_crc = crc32fast::hash(&f3_payload);
+    std::fs::write(&f3_path, &f3_payload).unwrap();
+
+    writer.set_crc_delay_ms(80);
+    writer
+        .send(DiskWriteCommand::FinalizeFile {
+            op_id: 20,
+            file_index: 3,
+            filename: "shutdown_crc.bin".into(),
+            path: f3_path,
+            total_size: f3_payload.len() as u64,
+            prealloc_target: None,
+            need_disk_crc32: true,
+        })
+        .unwrap();
+
+    writer.shutdown_and_join_blocking();
+
+    // Because `shutdown_and_join_blocking` joined all CRC workers, op_id=20 MUST already be in `rx`
+    // and the event channel must be closed immediately afterward.
+    match rx
+        .try_recv()
+        .expect("FinalizeFile op_id=20 must complete before shutdown returns")
+    {
+        DiskWriteEvent::OpCompleted {
+            op_id: 20,
+            file_index: 3,
+            outcome: DiskOpOutcome::Finalized(Ok(res)),
+        } => assert_eq!(res.disk_crc32, Some(f3_crc)),
+        other => panic!("expected Finalized(Ok) for op_id=20, got {other:?}"),
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "all event_sink clones must be dropped once shutdown_and_join_blocking returns"
+    );
+    assert_eq!(writer.open_handle_count(), 0);
 }

@@ -537,8 +537,21 @@ fn unescape_mountinfo_path(raw: &str) -> String {
 
 const LATENCY_WINDOW_CAP: usize = 32;
 const MIN_PROMOTION_SAMPLES: usize = 16;
-const HDD_PROMOTION_P95_US: u64 = 25_000; // 25ms
-const SSD_RECOVERY_P95_US: u64 = 5_000; // 5ms
+const HDD_PROMOTION_P95_US: u64 = 25_000; // 25ms stall/seek threshold
+const SSD_RECOVERY_P95_US: u64 = 5_000; // 5ms stall/seek recovery threshold
+/// Conservative sequential transfer allowance (`4,000 us / MiB` = `250 MiB/s`) subtracted from
+/// raw whole-batch write duration so large multi-MiB coalesced SSD batches never trigger false
+/// `Hdd` promotion or become permanently trapped above the 5ms recovery threshold.
+const SEQ_TRANSFER_ALLOWANCE_US_PER_MIB: u64 = 4_000;
+
+#[inline]
+fn normalize_batch_latency_us(duration: Duration, bytes: usize) -> u64 {
+    let raw_us = duration.as_micros().min(u64::MAX as u128) as u64;
+    let transfer_allowance_us = ((bytes as u128) * (SEQ_TRANSFER_ALLOWANCE_US_PER_MIB as u128)
+        / (MIB as u128))
+        .min(u64::MAX as u128) as u64;
+    raw_us.saturating_sub(transfer_allowance_us)
+}
 
 struct LatencyRing {
     samples_us: [u64; LATENCY_WINDOW_CAP],
@@ -629,12 +642,20 @@ impl AdaptiveWriteLatencyMonitor {
     /// Record a completed disk flush duration and return the updated [`StorageProfileParams`].
     #[inline]
     pub fn observe(&self, duration: Duration) -> StorageProfileParams {
-        self.record_flush_latency(duration)
+        self.observe_batch(duration, 0)
     }
 
     /// Record a completed disk flush duration and return the updated [`StorageProfileParams`].
+    #[inline]
     pub fn record_flush_latency(&self, duration: Duration) -> StorageProfileParams {
-        let sample_us = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.observe_batch(duration, 0)
+    }
+
+    /// Record a completed write batch duration and byte volume, normalizing out conservative
+    /// sequential transfer time (`250 MiB/s` = `4,000 us/MiB`) before evaluating seek/stall p95
+    /// promotion (`>= 25ms` -> `Hdd`) and recovery (`< 5ms` -> `Ssd`) thresholds.
+    pub fn observe_batch(&self, duration: Duration, bytes: usize) -> StorageProfileParams {
+        let sample_us = normalize_batch_latency_us(duration, bytes);
         let mut ring = self.ring.lock();
         ring.push(sample_us);
 

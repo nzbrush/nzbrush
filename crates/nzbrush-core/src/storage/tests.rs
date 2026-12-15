@@ -247,51 +247,121 @@ fn test_preexisting_partial_file_preserved_and_resumed() {
 
 #[test]
 fn test_article_buf_pool_reuse_and_bounds() {
-    // Clear any pre-existing pooled buffers from concurrent tests in this process,
-    // using a test-only mutex so parallel pool tests cannot interleave.
-    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
     let _guard = POOL_TEST_LOCK.lock();
-    ARTICLE_BUF_POOL.lock().clear();
+    clear_article_buf_pool();
 
-    // Out-of-range buffers (< 64 KiB or > 2 MiB) are never pooled.
-    release_article_buf(Vec::with_capacity(16 * 1024));
-    release_article_buf(Vec::with_capacity(3 * 1024 * 1024));
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
+    // 1. White-box verification on an isolated pool instance (immune to parallel crate tests).
+    let pool = ArticleBufPool::new(ARTICLE_BUF_POOL_BUDGET_BYTES);
 
-    // Exact reuse returns the same backing allocation, cleared.
-    let mut buf = Vec::with_capacity(256 * 1024);
-    buf.extend_from_slice(&[0xAB; 1024]);
-    let ptr_before = buf.as_ptr();
-    release_article_buf(buf);
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 1);
+    // Out-of-range buffers (< 128 KiB bucket floor or > 8 MiB max retainable cap) are dropped.
+    pool.release_one(Vec::with_capacity(16 * 1024));
+    pool.release_one(Vec::with_capacity(64 * 1024));
+    pool.release_one(Vec::with_capacity(12 * 1024 * 1024));
+    assert_eq!(pool.buffered_count(), 0);
+    assert_eq!(pool.stats().retained_bytes, 0);
 
-    let reused = acquire_article_buf(256 * 1024);
-    assert!(reused.is_empty());
-    assert!(reused.capacity() >= 256 * 1024);
-    assert_eq!(reused.as_ptr(), ptr_before);
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
-
-    // Within-2x reuse grows and pops the largest qualifying buffer.
-    release_article_buf(reused);
-    let grown = acquire_article_buf(384 * 1024);
-    assert!(grown.is_empty());
-    assert!(grown.capacity() >= 384 * 1024);
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), 0);
-    drop(grown);
-
-    // Pool capacity is strictly capped at ARTICLE_BUF_POOL_MAX_COUNT (24).
-    for _ in 0..40 {
-        release_article_buf(Vec::with_capacity(128 * 1024));
+    // Quantized size-class allocation across all 5 buckets:
+    // [128 KiB, 512 KiB, 1 MiB, 2 MiB, 4 MiB].
+    let requests = [
+        (64 * 1024, BUCKET_CAPS[0]),
+        (256 * 1024, BUCKET_CAPS[1]),
+        (750 * 1024 + 64, BUCKET_CAPS[2]), // standard ~750 KiB Usenet article + 64B SIMD slack -> 1 MiB
+        (1500 * 1024, BUCKET_CAPS[3]),
+        (3 * 1024 * 1024, BUCKET_CAPS[4]),
+    ];
+    let mut acquired = Vec::new();
+    for &(req, expected_cap) in &requests {
+        let mut buf = pool.acquire(req);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), expected_cap);
+        buf.extend_from_slice(&[0xAB; 128]);
+        acquired.push((req, expected_cap, buf.as_ptr(), buf));
     }
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+    assert_eq!(pool.stats().misses, 5);
+    assert_eq!(pool.stats().hits, 0);
 
-    // Requests outside [64 KiB, 2 MiB] bypass the pool without draining it.
-    let tiny = acquire_article_buf(1024);
+    // Batch release returns all 5 buffers and updates retained_bytes accurately.
+    let expected_retained: usize = BUCKET_CAPS.iter().sum();
+    pool.release_many(acquired.iter_mut().map(|(_, _, _, b)| std::mem::take(b)));
+    assert_eq!(pool.buffered_count(), 5);
+    assert_eq!(pool.stats().retained_bytes, expected_retained);
+    assert_eq!(pool.stats().peak_retained_bytes, expected_retained);
+
+    // O(1) acquire pops each bucket's exact backing buffer cleared, with ZERO reallocation!
+    for (req, expected_cap, ptr_before, _) in acquired {
+        let reused = pool.acquire(req);
+        assert!(reused.is_empty());
+        assert_eq!(reused.capacity(), expected_cap);
+        assert_eq!(
+            reused.as_ptr(),
+            ptr_before,
+            "bucket acquire for {req} must reuse backing allocation without reserve_exact realloc"
+        );
+    }
+    assert_eq!(pool.stats().hits, 5);
+    assert_eq!(pool.stats().retained_bytes, 0);
+
+    // Non-standard capacity (e.g. 384 KiB) maps to highest bucket i where cap >= BUCKET_CAPS[i]
+    // (Bucket 0: 128 KiB), so any Bucket 0 request (<= 128 KiB) pops it with ZERO reallocation!
+    let non_std = Vec::with_capacity(384 * 1024);
+    let non_std_ptr = non_std.as_ptr();
+    let non_std_cap = non_std.capacity();
+    pool.release_one(non_std);
+    let hit_b0 = pool.acquire(128 * 1024);
+    assert_eq!(hit_b0.as_ptr(), non_std_ptr);
+    assert_eq!(hit_b0.capacity(), non_std_cap);
+    drop(hit_b0);
+
+    // Tiny (< 64 KiB) and oversize (> 4 MiB) requests bypass the pool cleanly.
+    let tiny = pool.acquire(1024);
     assert!(tiny.capacity() >= 1024 && tiny.capacity() < ARTICLE_BUF_MIN_CAP);
-    assert_eq!(ARTICLE_BUF_POOL.lock().len(), ARTICLE_BUF_POOL_MAX_COUNT);
+    let oversize = pool.acquire(5 * 1024 * 1024);
+    assert!(oversize.capacity() >= 5 * 1024 * 1024);
+    assert_eq!(pool.stats().oversize_bypasses, 1);
 
-    // Clean up after test
-    ARTICLE_BUF_POOL.lock().clear();
+    // 64 MiB byte budget enforcement: releasing 20 x 4 MiB (80 MiB) retains 16 x 4 MiB (64 MiB)
+    // and drops 4 buffers over budget.
+    let eighty_mib: Vec<Vec<u8>> = (0..20)
+        .map(|_| Vec::with_capacity(4 * 1024 * 1024))
+        .collect();
+    pool.release_many(eighty_mib);
+    let st_full = pool.stats();
+    assert_eq!(st_full.retained_bytes, ARTICLE_BUF_POOL_BUDGET_BYTES);
+    assert_eq!(st_full.peak_retained_bytes, ARTICLE_BUF_POOL_BUDGET_BYTES);
+    assert_eq!(st_full.dropped_over_budget, 4);
+    assert_eq!(pool.buffered_count(), 16);
+
+    // `trim(12 MiB)` decays retained memory down to <= 12 MiB, and `trim(0)` drains completely.
+    pool.trim(12 * 1024 * 1024);
+    assert_eq!(pool.stats().retained_bytes, 12 * 1024 * 1024);
+    assert_eq!(pool.buffered_count(), 3);
+    pool.trim(0);
+    assert_eq!(pool.stats().retained_bytes, 0);
+    assert_eq!(pool.buffered_count(), 0);
+
+    // 2. Public global API smoke check (`acquire_article_buf`, `release_article_bufs`,
+    //    `trim_article_buf_pool`, `article_buf_pool_stats`).
+    let before = article_buf_pool_stats();
+    let mut b1 = acquire_article_buf(750 * 1024 + 64);
+    b1.extend_from_slice(&[0x5A; 64]);
+    let p1 = b1.as_ptr();
+    let b2 = acquire_article_buf(2 * 1024 * 1024);
+    release_article_bufs([b1, b2]);
+    assert!(article_buf_pool_stats().retained_bytes >= 3 * 1024 * 1024);
+
+    let b1_reused = acquire_article_buf(800 * 1024);
+    assert_eq!(b1_reused.as_ptr(), p1);
+    release_article_buf(b1_reused);
+
+    let _ = acquire_article_buf(6 * 1024 * 1024);
+    let after = article_buf_pool_stats();
+    assert!(after.hits > before.hits);
+    assert!(after.oversize_bypasses > before.oversize_bypasses);
+
+    trim_article_buf_pool(1024 * 1024);
+    assert!(article_buf_pool_stats().retained_bytes <= 1024 * 1024);
+    clear_article_buf_pool();
+    assert_eq!(global_pool_buffered_count(), 0);
 }
 
 #[test]
@@ -1641,6 +1711,56 @@ fn adaptive_write_latency_monitor_promotes_auto_ssd_to_hdd_and_recovers() {
     }
     assert_eq!(pinned_ssd.current_profile(), ResolvedStorageProfile::Ssd);
     assert_eq!(physical_hdd.current_profile(), ResolvedStorageProfile::Hdd);
+}
+
+#[test]
+fn adaptive_write_latency_monitor_normalizes_large_ssd_batches_and_promotes_slow_small_batches() {
+    use crate::config::StorageIoProfile;
+    use std::time::Duration;
+
+    // 1. Large 16 MiB coalesced SSD batches at 400 MiB/s (40ms raw duration) MUST NOT false-promote
+    //    to `Hdd` (16 MiB * 4ms/MiB allowance = 64ms >= 40ms -> 0ms normalized stall).
+    let ssd_mon =
+        AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Auto, ResolvedStorageProfile::Ssd);
+    for _ in 0..32 {
+        let params = ssd_mon.observe_batch(Duration::from_millis(40), 16 * 1024 * 1024);
+        assert_eq!(
+            params.profile,
+            ResolvedStorageProfile::Ssd,
+            "healthy 16 MiB SSD batch at 400 MiB/s (40ms) must never falsely promote to Hdd"
+        );
+    }
+    assert_eq!(ssd_mon.current_profile(), ResolvedStorageProfile::Ssd);
+
+    // 2. Genuinely slow 512 KiB batches taking 40ms (~12.5 MiB/s / high seek stall:
+    //    40ms - 2ms allowance = 38ms >= 25ms) MUST still promote `Auto` to `Hdd`!
+    let slow_mon =
+        AdaptiveWriteLatencyMonitor::new(StorageIoProfile::Auto, ResolvedStorageProfile::Ssd);
+    for _ in 0..20 {
+        slow_mon.observe_batch(Duration::from_millis(40), 512 * 1024);
+    }
+    assert_eq!(
+        slow_mon.current_profile(),
+        ResolvedStorageProfile::Hdd,
+        "genuinely slow 512 KiB batches taking 40ms must promote to Hdd"
+    );
+
+    // 3. Once promoted to `Hdd` (12 MiB flush batches), genuinely slow 12 MiB HDD writes taking
+    //    90ms (~133 MiB/s -> 42ms normalized stall) stay `Hdd`, whereas healthy 12 MiB SSD writes
+    //    at 400 MiB/s (30ms raw -> 0ms normalized stall < 5ms) cleanly recover back to `Ssd`!
+    for _ in 0..32 {
+        slow_mon.observe_batch(Duration::from_millis(90), 12 * 1024 * 1024);
+    }
+    assert_eq!(slow_mon.current_profile(), ResolvedStorageProfile::Hdd);
+
+    for _ in 0..32 {
+        slow_mon.observe_batch(Duration::from_millis(30), 12 * 1024 * 1024);
+    }
+    assert_eq!(
+        slow_mon.current_profile(),
+        ResolvedStorageProfile::Ssd,
+        "12 MiB batches at 400 MiB/s must recover back to Ssd instead of staying trapped in Hdd"
+    );
 }
 
 #[test]
