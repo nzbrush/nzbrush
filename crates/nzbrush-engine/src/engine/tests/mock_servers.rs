@@ -474,6 +474,12 @@ impl MockNntpTestServer {
             .insert(mid.into(), MidGate::new(true));
     }
 
+    pub(in crate::engine) fn release_mid(&self, mid: &str) {
+        if let Some(gate) = self.state.gates.lock().remove(mid) {
+            let _ = gate.tx.send(true);
+        }
+    }
+
     pub(in crate::engine) fn release_all(&self) {
         let drained: Vec<Arc<MidGate>> = self
             .state

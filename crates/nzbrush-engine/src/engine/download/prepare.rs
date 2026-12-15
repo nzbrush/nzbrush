@@ -7,9 +7,10 @@ use super::super::ingest::sanitize_log_filename;
 use super::super::*;
 use super::{
     check_rar_volume, DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackSession,
-    DirectUnpackStats, DirectUnpackVolume, DiskFileOp, DownloadPipelineLimits,
-    DownloadPipelineTelemetry, DownloadPrepOutcome, PreparedDownload, SegmentDispatchMeta,
-    ServerDownloadStats, TelemetryEvent, INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET,
+    DirectUnpackStats, DirectUnpackVolume, DiskFileOp, DownloadDbWriter, DownloadPipelineLimits,
+    DownloadPipelineTelemetry, DownloadPrepOutcome, OwnedDownloadDbFlush, OwnedFileDbFlush,
+    PendingFinalizingFile, PreparedDownload, SegmentDispatchMeta, ServerDownloadStats,
+    TelemetryEvent, INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET,
 };
 
 #[cfg(test)]
@@ -22,6 +23,24 @@ pub(in crate::engine) fn compute_download_pipeline_limits(
     compute_download_pipeline_limits_inner(
         effective_max_conns,
         effective_depth,
+        effective_depth,
+        max_inflight,
+        article_cache_limit_bytes,
+    )
+}
+
+#[cfg(test)]
+pub(in crate::engine) fn compute_download_pipeline_limits_adaptive(
+    effective_max_conns: usize,
+    effective_depth: usize,
+    adaptive_max_depth: usize,
+    max_inflight: usize,
+    article_cache_limit_bytes: usize,
+) -> DownloadPipelineLimits {
+    compute_download_pipeline_limits_inner(
+        effective_max_conns,
+        effective_depth,
+        adaptive_max_depth,
         max_inflight,
         article_cache_limit_bytes,
     )
@@ -31,18 +50,26 @@ pub(in crate::engine) fn compute_download_pipeline_limits(
 fn compute_download_pipeline_limits_inner(
     effective_max_conns: usize,
     effective_depth: usize,
+    adaptive_max_depth: usize,
     max_inflight: usize,
     article_cache_limit_bytes: usize,
 ) -> DownloadPipelineLimits {
-    let pipeline_slots = effective_max_conns.saturating_mul(effective_depth);
-    let result_cap = pipeline_slots.clamp(4, 128);
-    let work_cap = pipeline_slots.clamp(4, 256);
-    let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 512);
-    let inflight_byte_budget = if max_inflight <= 1 {
-        INFLIGHT_BYTE_BUDGET
-    } else {
-        article_cache_limit_bytes.clamp(INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET)
-    };
+    if max_inflight <= 1 {
+        return DownloadPipelineLimits {
+            work_cap: 4,
+            result_cap: 4,
+            inflight_byte_budget: INFLIGHT_BYTE_BUDGET,
+            ready_queue_cap: 8,
+        };
+    }
+    let max_depth = adaptive_max_depth.max(effective_depth).max(1);
+    let work_cap = effective_max_conns.saturating_mul(max_depth).clamp(4, 1024);
+    let result_cap = effective_max_conns
+        .saturating_mul(effective_depth.max(4))
+        .clamp(4, 256);
+    let ready_queue_cap = work_cap.saturating_mul(2).clamp(8, 2048);
+    let inflight_byte_budget =
+        article_cache_limit_bytes.clamp(INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET);
     DownloadPipelineLimits {
         work_cap,
         result_cap,
@@ -183,6 +210,9 @@ impl NzbEngine {
     ) -> Result<DownloadPrepOutcome<'a>> {
         self.await_direct_unpack_worker_exit(&job.nzo_id).await;
         std::fs::create_dir_all(&job.work_dir)?;
+        if self.active_streams.lock().is_empty() {
+            self.pool.reset_pipeline_telemetry();
+        }
         self.pool.allow_backup_auth_probe_for_new_job();
         let cooldown_warnings_at_start = self.pool.active_backup_auth_cooldown_warnings();
 
@@ -716,12 +746,52 @@ impl NzbEngine {
             max_conns_concurrency.min(max_inflight).max(1)
         };
         let effective_depth = cfg.articles_per_request.max(1);
+        let adaptive_max_depth = if max_inflight <= 1 {
+            1
+        } else {
+            cfg.servers
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| {
+                    let server_base = s.articles_per_request.unwrap_or(effective_depth).max(1);
+                    if s.adaptive_pipeline {
+                        nzbrush_nntp::pool::AdaptivePipelineController::new(
+                            server_base,
+                            true,
+                            s.max_pipeline_depth,
+                        )
+                        .max_depth()
+                    } else {
+                        server_base
+                    }
+                })
+                .max()
+                .unwrap_or(effective_depth)
+                .max(effective_depth)
+        };
         let pipeline_limits = compute_download_pipeline_limits_inner(
             effective_max_conns,
             effective_depth,
+            adaptive_max_depth,
             max_inflight,
             cfg.article_cache_limit_bytes,
         );
+        let wire_max_inflight = if max_inflight <= 1 {
+            1
+        } else {
+            max_inflight
+                .max(effective_max_conns.saturating_mul(adaptive_max_depth))
+                .min(2048)
+        };
+        let wire_byte_ceiling = if max_inflight <= 1 {
+            pipeline_limits.inflight_byte_budget
+        } else {
+            pipeline_limits
+                .inflight_byte_budget
+                .saturating_mul(2)
+                .max(wire_max_inflight.saturating_mul(768 * 1024))
+                .min(768 * 1024 * 1024)
+        };
         let mut telemetry =
             DownloadPipelineTelemetry::new(effective_max_conns, effective_depth, pipeline_limits);
         if !meta_db_elapsed.is_zero() {
@@ -736,7 +806,7 @@ impl NzbEngine {
                     &self.shutdown_notify,
                     &self.drain_interrupt_notify,
                     || {
-                        if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                        if self.is_job_cancelled(&job.nzo_id) {
                             DirectUnpackDrainPoll::Cancel
                         } else if self.is_shutdown_requested() {
                             DirectUnpackDrainPoll::Shutdown
@@ -849,6 +919,8 @@ impl NzbEngine {
             max_inflight,
             effective_max_conns,
             effective_depth,
+            wire_max_inflight,
+            wire_byte_ceiling,
             pipeline_limits,
             telemetry,
         })))
@@ -896,6 +968,7 @@ impl NzbEngine {
         persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
         job_file_crc_flags: &HashMap<usize, (bool, bool)>,
         active_files: &mut HashMap<usize, ActiveFileState>,
+        pending_finalizations: &mut HashMap<u64, PendingFinalizingFile>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         du_session: &mut DirectUnpackSession,
         missing_data_segments: &mut usize,
@@ -909,6 +982,7 @@ impl NzbEngine {
         file_total_segs: &HashMap<usize, (String, u64)>,
         telemetry: &mut DownloadPipelineTelemetry,
         disk_coord: &mut super::disk_write_coord::DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
         dispatch_meta: &mut super::SegmentDispatchSlab,
         ready_to_send: &mut VecDeque<(DynamicWorkItem, usize)>,
     ) -> Result<Option<DownloadPhaseOutcome>> {
@@ -918,7 +992,7 @@ impl NzbEngine {
                 return Err(NzbError::Storage("Open file handle limiter closed".into()));
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => loop {
-                if self.cancelled_jobs.lock().contains(&job.nzo_id) {
+                if self.is_job_cancelled(&job.nzo_id) {
                     return Ok(Some(DownloadPhaseOutcome::Cancelled));
                 }
                 if self.is_shutdown_requested() {
@@ -971,6 +1045,7 @@ impl NzbEngine {
             })
             .collect();
         if !untracked_verified.is_empty() {
+            db_writer.barrier(telemetry).await?;
             *segments_ok = segments_ok.saturating_sub(untracked_verified.len() as u64);
             self.store.mark_segments_state_batch(
                 &job.nzo_id,
@@ -1207,6 +1282,9 @@ impl NzbEngine {
                 }
             }
 
+            if !invalidated_segs.is_empty() || invalidated_bytes > 0 {
+                db_writer.barrier(telemetry).await?;
+            }
             if !invalidated_segs.is_empty() {
                 invalidated_segs.sort_unstable();
                 invalidated_segs.dedup();
@@ -1260,13 +1338,26 @@ impl NzbEngine {
             }
             if file.actual_total_size != Some(spec.length) {
                 file.actual_total_size = Some(spec.length);
-                self.store.update_job_file_meta(
-                    &job.nzo_id,
-                    file.file_index,
-                    Some(spec.length),
-                    assembler.declared_file_crc32().or(file.declared_crc32),
-                    false,
-                )?;
+                db_writer
+                    .enqueue_flush(
+                        OwnedDownloadDbFlush {
+                            nzo_id: job.nzo_id.clone(),
+                            files: vec![OwnedFileDbFlush {
+                                file_index: file.file_index,
+                                update_meta: true,
+                                actual_total_size: Some(spec.length),
+                                declared_crc32: assembler
+                                    .declared_file_crc32()
+                                    .or(file.declared_crc32),
+                                completed: false,
+                                ..Default::default()
+                            }],
+                            job_progress: None,
+                            server_stats: Vec::new(),
+                        },
+                        telemetry,
+                    )
+                    .await?;
             }
         }
 
@@ -1306,10 +1397,43 @@ impl NzbEngine {
                 counted_missing_data_segs: 0,
                 overlap_reject_count: 0,
             };
-            let has_more_files = !pending_files_empty || !active_files.is_empty();
+            let has_more_files = !pending_files_empty
+                || !active_files.is_empty()
+                || !pending_finalizations.is_empty();
             if af.file.is_par2 {
                 *par2_pending_files = par2_pending_files.saturating_sub(1);
             }
+            if !NzbEngine::verified_non_par2_in_memory(&af) && !pending_finalizations.is_empty() {
+                if let Some(fail_out) = NzbEngine::drain_pending_finalizations(
+                    job,
+                    cfg,
+                    active_files,
+                    pending_finalizations,
+                    persisted_clean_files,
+                    persisted_clean_crc_flags,
+                    deferred_tentative,
+                    streaming_par2,
+                    du_session,
+                    disk_coord,
+                    db_writer,
+                    telemetry,
+                    missing_data_segments,
+                    &self.limiter.metrics,
+                    has_confirmed_recovery,
+                    uninspected_recovery_candidates,
+                    segments_missing,
+                    file_missing_segs,
+                    file_total_segs,
+                )
+                .await?
+                {
+                    return Ok(Some(fail_out));
+                }
+            }
+            let extra_unflushed_ram: u64 = pending_finalizations
+                .values()
+                .map(|pf| pf.af.accepted_unflushed_bytes)
+                .sum();
             let af_idx = af.file.file_index;
             let af_name = af.file.filename.clone();
             let af_is_par2 = af.file.is_par2;
@@ -1322,16 +1446,19 @@ impl NzbEngine {
             let missing_before = *missing_data_segments;
             let finalize_started = Instant::now();
             let fin_res = NzbEngine::finalize_or_defer_active_file(
-                &self.store,
                 job,
                 cfg,
                 af,
                 None,
+                extra_unflushed_ram,
                 active_files,
+                persisted_clean_files,
+                persisted_clean_crc_flags,
                 deferred_tentative,
                 streaming_par2,
                 du_session,
                 disk_coord,
+                db_writer,
                 telemetry,
                 missing_data_segments,
                 &self.limiter.metrics,
@@ -1344,18 +1471,7 @@ impl NzbEngine {
             .await;
             telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
             let fin_res = fin_res?;
-            let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
-            if missing_delta > 0 {
-                *segments_missing = segments_missing.saturating_add(missing_delta);
-                NzbEngine::record_file_missing(
-                    file_missing_segs,
-                    file_total_segs,
-                    af_idx,
-                    &af_name,
-                    missing_delta,
-                );
-            }
-            NzbEngine::log_file_completed(
+            NzbEngine::record_completed_file_accounting(
                 &job.nzo_id,
                 af_idx,
                 &af_name,
@@ -1363,10 +1479,11 @@ impl NzbEngine {
                 af_size,
                 af_crc,
                 af_verified,
-                file_missing_segs
-                    .get(&af_idx)
-                    .map(|(_, m, _)| *m)
-                    .unwrap_or(0),
+                missing_before,
+                *missing_data_segments,
+                segments_missing,
+                file_missing_segs,
+                file_total_segs,
             );
             return Ok(fin_res);
         }

@@ -40,9 +40,7 @@ struct DeferredFileFlush {
 }
 
 pub(super) enum DiskEventStep {
-    BatchFlushed {
-        file_index: usize,
-    },
+    BatchFlushed,
     ReadyToFinalize {
         file_index: usize,
         flushed_len: Option<u64>,
@@ -52,6 +50,13 @@ pub(super) enum DiskEventStep {
 }
 
 type ReadyFinalizeList = Vec<(u64, usize, Option<u64>)>;
+type CompletedFinalizeList = Vec<(u64, usize, Result<DiskFinalizeResult>)>;
+
+pub(super) struct DiskPollStep {
+    pub(super) ready_to_finalize: ReadyFinalizeList,
+    pub(super) completed_finalizations: CompletedFinalizeList,
+    pub(super) max_active_files: usize,
+}
 
 pub(super) struct DiskQueueBudget {
     pub(super) has_pending_work: bool,
@@ -120,6 +125,7 @@ pub(super) struct DiskWriteCoordinator {
     saw_downstream_backpressure: bool,
     deferred_flushes: VecDeque<DeferredFileFlush>,
     ready_finalize_files: VecDeque<(u64, usize, Option<u64>)>,
+    completed_finalize_files: VecDeque<(u64, usize, Result<DiskFinalizeResult>)>,
     latched_error: Option<DownloadPhaseOutcome>,
 }
 
@@ -172,6 +178,7 @@ impl DiskWriteCoordinator {
             saw_downstream_backpressure: false,
             deferred_flushes: VecDeque::new(),
             ready_finalize_files: VecDeque::new(),
+            completed_finalize_files: VecDeque::new(),
             latched_error: None,
         })
     }
@@ -199,34 +206,45 @@ impl DiskWriteCoordinator {
         }
     }
 
+    #[inline]
+    pub(super) fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    #[inline]
+    pub(super) fn has_queued_completions(&self) -> bool {
+        !self.ready_finalize_files.is_empty() || !self.completed_finalize_files.is_empty()
+    }
+
+    pub(super) fn take_completed_finalizations(&mut self) -> CompletedFinalizeList {
+        self.completed_finalize_files.drain(..).collect()
+    }
+
     pub(super) fn poll_step(
         &mut self,
         active_files: &mut HashMap<usize, ActiveFileState>,
         cfg: &Config,
         open_handles_capacity: usize,
-    ) -> std::result::Result<(ReadyFinalizeList, usize), DownloadPhaseOutcome> {
+    ) -> std::result::Result<DiskPollStep, DownloadPhaseOutcome> {
         self.drain_deferred_flushes(active_files);
         self.observe_active_file_count(active_files.len());
         if let Some(err_out) = self.latched_error.take() {
             return Err(err_out);
         }
-        let ready = self.ready_finalize_files.drain(..).collect();
-        let max_active = self.max_active_files(cfg, open_handles_capacity);
-        Ok((ready, max_active))
+        let ready_to_finalize = self.ready_finalize_files.drain(..).collect();
+        let completed_finalizations = self.completed_finalize_files.drain(..).collect();
+        let max_active_files = self.max_active_files(cfg, open_handles_capacity);
+        Ok(DiskPollStep {
+            ready_to_finalize,
+            completed_finalizations,
+            max_active_files,
+        })
     }
 
-    pub(super) fn queue_budget(
-        &self,
-        in_flight_budget_bytes: usize,
-        inflight_byte_budget: usize,
-        awaiting_fail_fast_finalize: bool,
-    ) -> DiskQueueBudget {
+    pub(super) fn queue_budget(&self, awaiting_fail_fast_finalize: bool) -> DiskQueueBudget {
         let has_pending_work = self.pending_batches > 0 || self.pending_ops > 0;
         let can_accept_decode = self.queued_bytes < self.queue_cap_bytes;
-        let can_dispatch_work = !awaiting_fail_fast_finalize
-            && can_accept_decode
-            && in_flight_budget_bytes.saturating_add(self.queued_bytes)
-                <= inflight_byte_budget.saturating_mul(2);
+        let can_dispatch_work = !awaiting_fail_fast_finalize && can_accept_decode;
         DiskQueueBudget {
             has_pending_work,
             can_accept_decode,
@@ -334,6 +352,32 @@ impl DiskWriteCoordinator {
         self.pending_ops += 1;
         af.awaiting_finalize_op = Some(op_id);
         Ok(())
+    }
+
+    pub(super) fn enqueue_finalize_file(
+        &mut self,
+        file_index: usize,
+        filename: String,
+        path: PathBuf,
+        total_size: u64,
+        prealloc_target: Option<u64>,
+        need_disk_crc32: bool,
+    ) -> Result<u64> {
+        let op_id = self.alloc_op_id();
+        let Some(ref writer) = self.writer else {
+            return Err(NzbError::Storage("Disk writer already shut down".into()));
+        };
+        writer.send(DiskWriteCommand::FinalizeFile {
+            op_id,
+            file_index,
+            filename,
+            path,
+            total_size,
+            prealloc_target,
+            need_disk_crc32,
+        })?;
+        self.pending_ops += 1;
+        Ok(op_id)
     }
 
     /// Flush per-file threshold batches, enqueue end-of-file barrier when `remaining_segments == 0`,
@@ -487,7 +531,8 @@ impl DiskWriteCoordinator {
                 self.pending_batches = self.pending_batches.saturating_sub(1);
                 self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
                 self.update_backpressure_after_drain();
-                self.write_latency_monitor.observe(elapsed);
+                self.write_latency_monitor
+                    .observe_batch(elapsed, queued_bytes);
                 telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                 if write_ops > 0 {
                     telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -495,7 +540,7 @@ impl DiskWriteCoordinator {
                 if let Some(af) = active_files.get_mut(&file_index) {
                     Self::apply_flush_to_active_file(af, &written_runs, verified_segs);
                 }
-                DiskEventStep::BatchFlushed { file_index }
+                DiskEventStep::BatchFlushed
             }
             DiskWriteEvent::BatchError {
                 file_index: _,
@@ -514,20 +559,60 @@ impl DiskWriteCoordinator {
                 outcome,
             } => {
                 self.pending_ops = self.pending_ops.saturating_sub(1);
-                if let DiskOpOutcome::Flushed { file_len, .. } = outcome {
-                    if active_files
-                        .get(&file_index)
-                        .is_some_and(|af| af.awaiting_finalize_op == Some(op_id))
-                    {
-                        return DiskEventStep::ReadyToFinalize {
-                            file_index,
-                            flushed_len: file_len,
-                        };
+                match outcome {
+                    DiskOpOutcome::Flushed { file_len, .. } => {
+                        if active_files
+                            .get(&file_index)
+                            .is_some_and(|af| af.awaiting_finalize_op == Some(op_id))
+                        {
+                            return DiskEventStep::ReadyToFinalize {
+                                file_index,
+                                flushed_len: file_len,
+                            };
+                        }
                     }
+                    DiskOpOutcome::Finalized(res) => {
+                        self.completed_finalize_files
+                            .push_back((op_id, file_index, res));
+                    }
+                    _ => {}
                 }
                 DiskEventStep::OtherOpCompleted
             }
         }
+    }
+
+    pub(super) async fn wait_next_finalization(
+        &mut self,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        telemetry: &mut DownloadPipelineTelemetry,
+    ) -> Result<bool> {
+        while self.completed_finalize_files.is_empty() {
+            let Some(ev) = self.event_rx.recv().await else {
+                return Ok(false);
+            };
+            match self.handle_stream_event(ev, active_files, telemetry) {
+                DiskEventStep::ReadyToFinalize {
+                    file_index,
+                    flushed_len,
+                } => {
+                    let op_id = active_files
+                        .get(&file_index)
+                        .and_then(|af| af.awaiting_finalize_op)
+                        .unwrap_or(0);
+                    self.ready_finalize_files
+                        .push_back((op_id, file_index, flushed_len));
+                }
+                DiskEventStep::FatalError(err_out) => {
+                    if self.latched_error.is_none() {
+                        self.latched_error = Some(err_out);
+                    }
+                    return Ok(false);
+                }
+                DiskEventStep::BatchFlushed | DiskEventStep::OtherOpCompleted => {}
+            }
+        }
+        Ok(true)
     }
 
     async fn wait_for_op(
@@ -549,7 +634,8 @@ impl DiskWriteCoordinator {
                     self.pending_batches = self.pending_batches.saturating_sub(1);
                     self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
                     self.update_backpressure_after_drain();
-                    self.write_latency_monitor.observe(elapsed);
+                    self.write_latency_monitor
+                        .observe_batch(elapsed, queued_bytes);
                     telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                     if write_ops > 0 {
                         telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -598,9 +684,16 @@ impl DiskWriteCoordinator {
                     if op_id == target_op_id {
                         return Ok(outcome);
                     }
-                    if let DiskOpOutcome::Flushed { file_len, .. } = outcome {
-                        self.ready_finalize_files
-                            .push_back((op_id, file_index, file_len));
+                    match outcome {
+                        DiskOpOutcome::Flushed { file_len, .. } => {
+                            self.ready_finalize_files
+                                .push_back((op_id, file_index, file_len));
+                        }
+                        DiskOpOutcome::Finalized(res) => {
+                            self.completed_finalize_files
+                                .push_back((op_id, file_index, res));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -828,7 +921,8 @@ impl DiskWriteCoordinator {
                 } => {
                     self.pending_batches = self.pending_batches.saturating_sub(1);
                     self.queued_bytes = self.queued_bytes.saturating_sub(queued_bytes);
-                    self.write_latency_monitor.observe(elapsed);
+                    self.write_latency_monitor
+                        .observe_batch(elapsed, queued_bytes);
                     telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                     if write_ops > 0 {
                         telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));
@@ -854,8 +948,16 @@ impl DiskWriteCoordinator {
                         self.latched_error = Some(map_batch_err(&filename, err));
                     }
                 }
-                DiskWriteEvent::OpCompleted { .. } => {
+                DiskWriteEvent::OpCompleted {
+                    op_id,
+                    file_index,
+                    outcome,
+                } => {
                     self.pending_ops = self.pending_ops.saturating_sub(1);
+                    if let DiskOpOutcome::Finalized(res) = outcome {
+                        self.completed_finalize_files
+                            .push_back((op_id, file_index, res));
+                    }
                 }
             }
         }
@@ -902,14 +1004,15 @@ impl DiskWriteCoordinator {
         while let Ok(ev) = self.event_rx.try_recv() {
             if let DiskWriteEvent::BatchFlushed {
                 file_index,
-                queued_bytes: _,
+                queued_bytes,
                 written_runs,
                 verified_segs,
                 write_ops,
                 elapsed,
             } = ev
             {
-                self.write_latency_monitor.observe(elapsed);
+                self.write_latency_monitor
+                    .observe_batch(elapsed, queued_bytes);
                 telemetry.record(TelemetryEvent::WriteSeg(elapsed));
                 if write_ops > 0 {
                     telemetry.record(TelemetryEvent::DiskWriteOp(elapsed));

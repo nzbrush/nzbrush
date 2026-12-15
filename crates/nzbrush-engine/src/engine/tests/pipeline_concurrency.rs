@@ -65,7 +65,8 @@ fn direct_unpack_progress_formats_known_and_unknown_set_sizes() {
 #[test]
 fn compute_download_pipeline_limits_scales_and_clamps_safely() {
     use download::{
-        compute_download_pipeline_limits, DownloadPipelineLimits, INFLIGHT_BYTE_BUDGET,
+        compute_download_pipeline_limits, compute_download_pipeline_limits_adaptive,
+        DownloadPipelineLimits, INFLIGHT_BYTE_BUDGET, MAX_INFLIGHT_BYTE_BUDGET,
     };
 
     const MIB: usize = 1024 * 1024;
@@ -82,16 +83,38 @@ fn compute_download_pipeline_limits_scales_and_clamps_safely() {
             }
         );
     };
+    let check_adaptive =
+        |conns, depth, adaptive_depth, max_inf, cache, work_cap, result_cap, budget, ready_cap| {
+            assert_eq!(
+                compute_download_pipeline_limits_adaptive(
+                    conns,
+                    depth,
+                    adaptive_depth,
+                    max_inf,
+                    cache,
+                ),
+                DownloadPipelineLimits {
+                    work_cap,
+                    result_cap,
+                    inflight_byte_budget: budget,
+                    ready_queue_cap: ready_cap,
+                }
+            );
+        };
 
     // Single in-flight article preserves 32 MiB byte budget and small channel caps (no deadlock risk).
     check(1, 2, 1, 64 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
     check(1, 1, 1, 256 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
-    // High-connection production pool (60 conns, depth 2, 256 max inflight, 64 MiB cache).
-    check(60, 2, 256, 64 * MIB, 120, 120, 64 * MIB, 240);
-    // Extreme config clamps safely so channel depth and in-flight RAM stay bounded.
-    check(200, 8, 2048, GIB, 256, 128, 128 * MIB, 512);
+    check_adaptive(1, 2, 12, 1, 64 * MIB, 4, 4, INFLIGHT_BYTE_BUDGET, 8);
+    // High-connection production pool with fixed depth (60 conns, depth 2, 256 max inflight, 64 MiB cache).
+    check(60, 2, 256, 64 * MIB, 120, 240, 64 * MIB, 240);
+    // Adaptive production pools (50-60 conns, base depth 2, auto max depth 12).
+    check_adaptive(50, 2, 12, 256, 128 * MIB, 600, 200, 128 * MIB, 1200);
+    check_adaptive(60, 2, 12, 256, 256 * MIB, 720, 240, 256 * MIB, 1440);
+    // Extreme config clamps safely so channel depth and in-flight RAM stay bounded at 384 MiB.
+    check(200, 8, 2048, GIB, 1024, 256, MAX_INFLIGHT_BYTE_BUDGET, 2048);
     // Tiny article cache retains backward-compatible 32 MiB minimum byte budget.
-    check(60, 2, 256, 2 * MIB, 120, 120, 32 * MIB, 240);
+    check(60, 2, 256, 2 * MIB, 120, 240, 32 * MIB, 240);
     // Degenerate/overflowing inputs clamp cleanly without panicking.
     check(0, 0, 0, 0, 4, 4, 32 * MIB, 8);
     check(
@@ -99,10 +122,10 @@ fn compute_download_pipeline_limits_scales_and_clamps_safely() {
         8,
         usize::MAX,
         usize::MAX,
+        1024,
         256,
-        128,
-        128 * MIB,
-        512,
+        MAX_INFLIGHT_BYTE_BUDGET,
+        2048,
     );
 }
 
@@ -221,8 +244,8 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
         &[
             ("effective_max_conns", "16"),
             ("effective_depth", "2"),
-            ("work_cap", "32"),
-            ("result_cap", "32"),
+            ("work_cap", "192"),
+            ("result_cap", "64"),
             ("inflight_byte_budget", &hi_budget),
             ("decoded_inline_segs", "120"),
             ("decoded_blocking_segs", "0"),
@@ -241,7 +264,14 @@ async fn high_concurrency_download_and_single_inflight_complete_with_telemetry()
         "db_flush_ms",
         "file_finalize_ms",
         "budget_throttle_hits",
+        "budget_blocked_ms",
         "work_chan_full_hits",
+        "nntp_max_depth",
+        "nntp_starved_ms",
+        "nntp_bp_ms",
+        "nntp_first_byte_rtt_us",
+        "buf_pool_hits",
+        "buf_pool_misses",
     ] {
         assert!(
             completed_hi.contains_key(key),

@@ -1,3 +1,5 @@
+mod async_finalize;
+mod db_writer;
 mod direct_unpack_worker;
 mod disk_write_coord;
 mod par2_finalize;
@@ -5,6 +7,11 @@ mod prepare;
 mod stream_loop;
 mod summary;
 
+use async_finalize::PendingFinalizingFile;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(in crate::engine) use db_writer::{take_job_db_writer_test_snapshot, JobDbWriterTestSnapshot};
+use db_writer::{DownloadDbWriter, OwnedDownloadDbFlush, OwnedFileDbFlush};
 use direct_unpack_worker::{
     check_rar_volume, DirectUnpackDrainOutcome, DirectUnpackDrainPoll, DirectUnpackVolume,
 };
@@ -18,10 +25,13 @@ pub(in crate::engine) use disk_write_coord::{
     take_job_disk_io_test_snapshot, JobDiskIoTestSnapshot,
 };
 use disk_write_coord::{
-    DiskEventStep, DiskFileOp, DiskFileOpResult, DiskQueueBudget, DiskWriteCoordinator,
+    DiskEventStep, DiskFileOp, DiskFileOpResult, DiskPollStep, DiskQueueBudget,
+    DiskWriteCoordinator,
 };
 #[cfg(test)]
-pub(super) use prepare::compute_download_pipeline_limits;
+pub(super) use prepare::{
+    compute_download_pipeline_limits, compute_download_pipeline_limits_adaptive,
+};
 #[cfg(test)]
 use stream_loop::CorruptWarnTracker;
 
@@ -37,7 +47,10 @@ pub(super) const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minim
 #[cfg(not(test))]
 const INFLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024; // 32 MiB minimum / single-inflight byte budget
 const ARTICLES_MISSING: &str = "Download failed - Not on your server(s)";
-const MAX_INFLIGHT_BYTE_BUDGET: usize = 128 * 1024 * 1024; // 128 MiB ceiling
+#[cfg(test)]
+pub(super) const MAX_INFLIGHT_BYTE_BUDGET: usize = 384 * 1024 * 1024; // 384 MiB ceiling
+#[cfg(not(test))]
+const MAX_INFLIGHT_BYTE_BUDGET: usize = 384 * 1024 * 1024; // 384 MiB ceiling
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +80,7 @@ enum TelemetryEvent {
     DbFlush(Duration),
     FileFinalize(Duration),
     BudgetThrottleHit,
+    BudgetBlocked(Duration),
     WorkChanFullHit,
     DecodedInline,
     DecodedBlocking,
@@ -169,9 +183,12 @@ struct DownloadPipelineTelemetry {
     file_finalize_us: u64,
     disk_write_hist: DiskWriteHistogram,
     budget_throttle_hits: u64,
+    budget_blocked_us: u64,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
     decoded_blocking_segs: u64,
+    buf_pool_hits_at_start: u64,
+    buf_pool_misses_at_start: u64,
 }
 
 impl DownloadPipelineTelemetry {
@@ -180,12 +197,15 @@ impl DownloadPipelineTelemetry {
         effective_depth: usize,
         limits: DownloadPipelineLimits,
     ) -> Self {
+        let buf_stats = nzbrush_core::storage::article_buf_pool_stats();
         Self {
             effective_max_conns,
             effective_depth,
             work_cap: limits.work_cap,
             result_cap: limits.result_cap,
             inflight_byte_budget: limits.inflight_byte_budget,
+            buf_pool_hits_at_start: buf_stats.hits,
+            buf_pool_misses_at_start: buf_stats.misses,
             ..Self::default()
         }
     }
@@ -225,6 +245,7 @@ impl DownloadPipelineTelemetry {
             TelemetryEvent::BudgetThrottleHit => {
                 self.budget_throttle_hits = self.budget_throttle_hits.saturating_add(1);
             }
+            TelemetryEvent::BudgetBlocked(d) => Self::record_us(&mut self.budget_blocked_us, d),
             TelemetryEvent::WorkChanFullHit => {
                 self.work_chan_full_hits = self.work_chan_full_hits.saturating_add(1);
             }
@@ -328,6 +349,8 @@ struct PreparedDownload<'a> {
     max_inflight: usize,
     effective_max_conns: usize,
     effective_depth: usize,
+    wire_max_inflight: usize,
+    wire_byte_ceiling: usize,
     pipeline_limits: DownloadPipelineLimits,
     telemetry: DownloadPipelineTelemetry,
 }
@@ -341,6 +364,7 @@ struct DownloadTeardownState {
     summary: nzbrush_nntp::pool::FetchStreamSummary,
     control: StreamControl,
     active_files: HashMap<usize, ActiveFileState>,
+    pending_finalizations: HashMap<u64, PendingFinalizingFile>,
     deferred_tentative: Vec<DeferredTentativeFile>,
     pending_files: VecDeque<(usize, JobFileRecord)>,
     ready_to_send_empty: bool,
@@ -349,6 +373,7 @@ struct DownloadTeardownState {
     streaming_par2: StreamingPar2Verifier,
     du_session: DirectUnpackSession,
     stats_dirty_segs: usize,
+    last_flushed_warnings_len: usize,
     missing_data_segments: usize,
     total_bytes_tried: u64,
     segments_ok: u64,
@@ -369,6 +394,7 @@ struct DownloadTeardownState {
     ignorable_aux_indices: HashSet<usize>,
     telemetry: DownloadPipelineTelemetry,
     disk_coord: DiskWriteCoordinator,
+    db_writer: DownloadDbWriter,
 }
 
 enum StreamingPar2Work {
@@ -456,55 +482,6 @@ impl NzbEngine {
             }
             (other, _) => other,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_segment_db_batches(
-        store: &StateStore,
-        nzo_id: &str,
-        file_index: usize,
-        pending_verified: &mut Vec<(u32, u64, u64, u32)>,
-        pending_delta_bytes: &mut u64,
-        pending_states: &mut Vec<(u32, SegmentState, u32)>,
-        file_meta_dirty: &mut bool,
-        last_total_size: Option<u64>,
-        last_declared_crc32: Option<u32>,
-        has_unverified_part_crc: bool,
-        declared_file_crc_conflicted: bool,
-    ) -> Result<()> {
-        if *file_meta_dirty {
-            store.update_job_file_meta(
-                nzo_id,
-                file_index,
-                last_total_size,
-                last_declared_crc32,
-                false,
-            )?;
-            if has_unverified_part_crc || declared_file_crc_conflicted {
-                store.update_job_file_crc_flags(
-                    nzo_id,
-                    file_index,
-                    has_unverified_part_crc,
-                    declared_file_crc_conflicted,
-                )?;
-            }
-            *file_meta_dirty = false;
-        }
-        if !pending_verified.is_empty() || *pending_delta_bytes > 0 {
-            store.mark_segments_verified_batch(
-                nzo_id,
-                file_index,
-                pending_verified,
-                *pending_delta_bytes,
-            )?;
-            pending_verified.clear();
-            *pending_delta_bytes = 0;
-        }
-        if !pending_states.is_empty() {
-            store.mark_segments_state_batch(nzo_id, file_index, pending_states)?;
-            pending_states.clear();
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,6 +601,14 @@ impl NzbEngine {
 
         let (du_log_summary, du_stage_line) = du_final.format_summary(include_du_report);
         let per_server_log = NzbEngine::format_per_server_log(per_server);
+        let nntp_tel = self.pool.pipeline_telemetry_snapshot();
+        let buf_stats = nzbrush_core::storage::article_buf_pool_stats();
+        let buf_pool_hits = buf_stats
+            .hits
+            .saturating_sub(telemetry.buf_pool_hits_at_start);
+        let buf_pool_misses = buf_stats
+            .misses
+            .saturating_sub(telemetry.buf_pool_misses_at_start);
 
         tracing::info!(
             component = "download",
@@ -652,9 +637,16 @@ impl NzbEngine {
             db_flush_ms = telemetry.db_flush_us / 1000,
             file_finalize_ms = telemetry.file_finalize_us / 1000,
             budget_throttle_hits = telemetry.budget_throttle_hits,
+            budget_blocked_ms = telemetry.budget_blocked_us / 1000,
             work_chan_full_hits = telemetry.work_chan_full_hits,
             decoded_inline_segs = telemetry.decoded_inline_segs,
             decoded_blocking_segs = telemetry.decoded_blocking_segs,
+            nntp_max_depth = nntp_tel.max_observed_effective_depth,
+            nntp_starved_ms = nntp_tel.worker_starved_wait_us / 1000,
+            nntp_bp_ms = nntp_tel.backpressure_active_us / 1000,
+            nntp_first_byte_rtt_us = nntp_tel.max_first_byte_rtt_ewma_us,
+            buf_pool_hits,
+            buf_pool_misses,
             "Download phase completed"
         );
 

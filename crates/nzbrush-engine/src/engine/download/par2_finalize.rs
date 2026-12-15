@@ -5,12 +5,13 @@ use super::super::checkpoint::{
 use super::super::*;
 use super::{
     check_rar_volume, DirectUnpackSession, DirectUnpackVolume, DiskFileOp, DiskFileOpResult,
-    DiskWriteCoordinator, DownloadPipelineTelemetry, TelemetryEvent,
+    DiskWriteCoordinator, DownloadDbWriter, DownloadPipelineTelemetry, OwnedDownloadDbFlush,
+    OwnedFileDbFlush, TelemetryEvent,
 };
-use nzbrush_core::storage::FileAssembler;
+use nzbrush_core::storage::{FileAssembler, FileFinalizeReport};
 
 impl NzbEngine {
-    fn is_par2_file_on_disk(
+    pub(super) fn is_par2_file_on_disk(
         declared_is_par2: bool,
         path: &Path,
         has_verified_prefix: bool,
@@ -23,7 +24,7 @@ impl NzbEngine {
             }
     }
 
-    fn assembler_has_flushed_verified_prefix(assembler: &FileAssembler) -> bool {
+    pub(super) fn assembler_has_flushed_verified_prefix(assembler: &FileAssembler) -> bool {
         assembler.contiguous_verified_prefix() >= 8
             && assembler
                 .resume_checkpoint()
@@ -31,7 +32,65 @@ impl NzbEngine {
                 .is_some_and(|(start, len)| start == 0 && len >= 8)
     }
 
-    fn assembler_rar_volume_hint(assembler: &FileAssembler, fpath: &Path) -> Option<bool> {
+    /// Pure in-memory check proving a file is NOT a PAR2 file without opening disk:
+    /// neither declared nor payload-detected as PAR2, no `.par2` extension, byte range `[0..>=8)`
+    /// verified and flushed to disk, and cached leading 8 bytes in RAM do not match `PAR2\0PKT`.
+    pub(super) fn verified_non_par2_in_memory(af: &ActiveFileState) -> bool {
+        !af.file.is_par2
+            && !af.detected_par2_payload
+            && !af.file.filename.to_ascii_lowercase().ends_with(".par2")
+            && NzbEngine::assembler_has_flushed_verified_prefix(&af.assembler)
+            && af
+                .assembler
+                .cached_verified_prefix(8)
+                .is_some_and(|hdr| hdr.len() >= 8 && &hdr[..8] != b"PAR2\0PKT")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_completed_file_accounting(
+        nzo_id: &str,
+        af_idx: usize,
+        af_name: &str,
+        af_is_par2: bool,
+        af_size: Option<u64>,
+        af_crc: Option<u32>,
+        af_verified: usize,
+        missing_before: usize,
+        missing_after: usize,
+        segments_missing: &mut u64,
+        file_missing_segs: &mut BTreeMap<usize, (String, u64, u64)>,
+        file_total_segs: &HashMap<usize, (String, u64)>,
+    ) {
+        let missing_delta = missing_after.saturating_sub(missing_before) as u64;
+        if missing_delta > 0 {
+            *segments_missing = segments_missing.saturating_add(missing_delta);
+            NzbEngine::record_file_missing(
+                file_missing_segs,
+                file_total_segs,
+                af_idx,
+                af_name,
+                missing_delta,
+            );
+        }
+        NzbEngine::log_file_completed(
+            nzo_id,
+            af_idx,
+            af_name,
+            af_is_par2,
+            af_size,
+            af_crc,
+            af_verified,
+            file_missing_segs
+                .get(&af_idx)
+                .map(|(_, m, _)| *m)
+                .unwrap_or(0),
+        );
+    }
+
+    pub(super) fn assembler_rar_volume_hint(
+        assembler: &FileAssembler,
+        fpath: &Path,
+    ) -> Option<bool> {
         assembler
             .cached_verified_prefix(8)
             .map(|hdr| check_rar_volume(fpath, Some(hdr)))
@@ -307,13 +366,14 @@ impl NzbEngine {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_par2_spec_to_active_file(
-        store: &StateStore,
         job: &mut JobRecord,
         cfg: &Config,
         af: &mut ActiveFileState,
         spec: &Arc<Par2FileSpec>,
+        other_unflushed_ram_bytes: u64,
         streaming_par2: &mut StreamingPar2Verifier,
         disk_coord: &mut DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
         telemetry: &mut DownloadPipelineTelemetry,
         missing_data_segments: &mut usize,
         metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
@@ -328,19 +388,8 @@ impl NzbEngine {
         // `DiskWriter` before updating SQLite or running off-thread PAR2 disk backfill reads.
         Self::truncate_active_file(disk_coord, af, None, telemetry, spec.length).await?;
 
-        NzbEngine::flush_segment_db_batches(
-            store,
-            &job.nzo_id,
-            af.file.file_index,
-            &mut af.pending_db_verified,
-            &mut af.pending_delta_bytes,
-            &mut af.pending_db_states,
-            &mut af.file_meta_dirty,
-            af.last_total_size,
-            af.last_declared_crc32,
-            af.last_has_unverified_part_crc,
-            af.last_declared_file_crc_conflicted,
-        )?;
+        let mut file_flush = DownloadDbWriter::harvest_single_file(af, false);
+        let mut job_progress = None;
 
         if !rep.evicted_segments.is_empty() {
             af.verified_segment_count = af
@@ -354,19 +403,25 @@ impl NzbEngine {
             // Mid-download evicted segments already passed yEnc CRC32 with an out-of-bounds `=ypart`,
             // so they are marked `Failed` here (whereas crash/restart disk reconciliation resets
             // truncated/invalid disk segments to `Pending` so incomplete disk flushes are re-fetched).
-            let bad_batch: Vec<(u32, SegmentState, u32)> = rep
-                .evicted_segments
-                .iter()
-                .map(|&seg_num| (seg_num, SegmentState::Failed, 1))
-                .collect();
-            store.mark_segments_state_batch(&job.nzo_id, af.file.file_index, &bad_batch)?;
-            for seg_num in &rep.evicted_segments {
+            for &seg_num in &rep.evicted_segments {
+                file_flush
+                    .segment_states
+                    .push((seg_num, SegmentState::Failed, 1));
                 job.warnings.push(format!(
-                "Segment {seg_num} of '{}' exceeded authoritative PAR2 file size ({}) and was invalidated",
-                af.file.filename, spec.length
-            ));
+                    "Segment {seg_num} of '{}' exceeded authoritative PAR2 file size ({}) and was invalidated",
+                    af.file.filename, spec.length
+                ));
             }
-            store.update_job_progress(job)?;
+            let total_unflushed =
+                other_unflushed_ram_bytes.saturating_add(af.accepted_unflushed_bytes);
+            let durable = job.bytes_downloaded.saturating_sub(total_unflushed);
+            let mut snap = job.clone();
+            snap.bytes_downloaded = if job.bytes_total > 0 {
+                durable.min(job.bytes_total)
+            } else {
+                durable
+            };
+            job_progress = Some(snap);
             streaming_par2.clear_file_state(&af.file.filename);
         }
 
@@ -374,15 +429,30 @@ impl NzbEngine {
         if af.last_total_size != Some(spec.length) || af.last_declared_crc32 != effective_crc {
             af.last_total_size = Some(spec.length);
             af.last_declared_crc32 = effective_crc;
-            store.update_job_file_meta(
-                &job.nzo_id,
-                af.file.file_index,
-                af.last_total_size,
-                af.last_declared_crc32,
-                false,
-            )?;
+            file_flush.update_meta = true;
+            file_flush.actual_total_size = af.last_total_size;
+            file_flush.declared_crc32 = af.last_declared_crc32;
+            file_flush.completed = false;
+            file_flush.has_unverified_part_crc |= af.last_has_unverified_part_crc;
+            file_flush.declared_file_crc_conflicted |= af.last_declared_file_crc_conflicted;
             af.file_meta_dirty = false;
         }
+
+        db_writer
+            .enqueue_flush(
+                OwnedDownloadDbFlush {
+                    nzo_id: job.nzo_id.clone(),
+                    files: if file_flush.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![file_flush]
+                    },
+                    job_progress,
+                    server_stats: Vec::new(),
+                },
+                telemetry,
+            )
+            .await?;
 
         if cfg.par2_streaming_verify && (!already_auth || !rep.evicted_segments.is_empty()) {
             NzbEngine::backfill_par2_for_assembler_async(
@@ -401,20 +471,26 @@ impl NzbEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn reconcile_newly_registered_par2(
-        store: &StateStore,
+    pub(super) async fn reconcile_newly_registered_par2(
         job: &mut JobRecord,
         cfg: &Config,
         active_files: &mut HashMap<usize, ActiveFileState>,
+        persisted_clean_files: &mut HashMap<usize, CleanRestartFileRecord>,
+        persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         streaming_par2: &mut StreamingPar2Verifier,
         du_session: &mut DirectUnpackSession,
         disk_coord: &mut DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
         telemetry: &mut DownloadPipelineTelemetry,
         missing_data_segments: &mut usize,
         metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
         has_par2_recovery: bool,
     ) -> Result<Option<DownloadPhaseOutcome>> {
+        let mut total_unflushed: u64 = active_files
+            .values()
+            .map(|af| af.accepted_unflushed_bytes)
+            .sum();
         for af in active_files.values_mut() {
             if af.file.is_par2 || af.detected_par2_payload || af.awaiting_finalize_op.is_some() {
                 continue;
@@ -436,19 +512,23 @@ impl NzbEngine {
                 &mut af.detected_par2_payload,
             ) {
                 if af.assembler.authoritative_size() != Some(spec.length) {
+                    let prev_af_unflushed = af.accepted_unflushed_bytes;
+                    let other_unflushed = total_unflushed.saturating_sub(prev_af_unflushed);
                     NzbEngine::apply_par2_spec_to_active_file(
-                        store,
                         job,
                         cfg,
                         af,
                         &spec,
+                        other_unflushed,
                         streaming_par2,
                         disk_coord,
+                        db_writer,
                         telemetry,
                         missing_data_segments,
                         metrics,
                     )
                     .await?;
+                    total_unflushed = other_unflushed.saturating_add(af.accepted_unflushed_bytes);
                 }
             }
         }
@@ -508,14 +588,38 @@ impl NzbEngine {
                     .iter()
                     .map(|&seg_num| (seg_num, SegmentState::Failed, 1))
                     .collect();
-                store.mark_segments_state_batch(&job.nzo_id, df.file.file_index, &bad_batch)?;
                 for seg_num in &rep.evicted_segments {
                     job.warnings.push(format!(
-                    "Segment {seg_num} of '{}' exceeded authoritative PAR2 file size ({}) and was invalidated",
-                    df.file.filename, spec.length
-                ));
+                        "Segment {seg_num} of '{}' exceeded authoritative PAR2 file size ({}) and was invalidated",
+                        df.file.filename, spec.length
+                    ));
                 }
-                store.update_job_progress(job)?;
+                let unflushed_now: u64 = active_files
+                    .values()
+                    .map(|af| af.accepted_unflushed_bytes)
+                    .sum();
+                let durable = job.bytes_downloaded.saturating_sub(unflushed_now);
+                let mut snap = job.clone();
+                snap.bytes_downloaded = if job.bytes_total > 0 {
+                    durable.min(job.bytes_total)
+                } else {
+                    durable
+                };
+                db_writer
+                    .enqueue_flush(
+                        OwnedDownloadDbFlush {
+                            nzo_id: job.nzo_id.clone(),
+                            files: vec![OwnedFileDbFlush {
+                                file_index: df.file.file_index,
+                                segment_states: bad_batch,
+                                ..Default::default()
+                            }],
+                            job_progress: Some(snap),
+                            server_stats: Vec::new(),
+                        },
+                        telemetry,
+                    )
+                    .await?;
                 streaming_par2.clear_file_state(&df.file.filename);
             }
             if cfg.par2_streaming_verify {
@@ -565,13 +669,18 @@ impl NzbEngine {
 
             match staged_fin {
                 Ok(_fin) => {
-                    store.update_job_file_meta(
-                        &job.nzo_id,
-                        df.file.file_index,
-                        df.assembler.total_size(),
-                        df.assembler.declared_file_crc32(),
-                        true,
-                    )?;
+                    persisted_clean_files.remove(&df.file.file_index);
+                    persisted_clean_crc_flags.remove(&df.file.file_index);
+                    db_writer
+                        .enqueue_file_completed(
+                            df.file.file_index,
+                            df.assembler.total_size(),
+                            df.assembler.declared_file_crc32(),
+                            df.assembler.has_unverified_part_crc(),
+                            df.assembler.declared_file_crc_conflicted(),
+                            telemetry,
+                        )
+                        .await?;
                     let known_len = df.assembler.total_size().or(df.last_total_size);
                     streaming_par2.record_file_disk_signature(&df.file.filename, &df.fpath);
                     let mut rar_hint =
@@ -619,13 +728,28 @@ impl NzbEngine {
                     if df.overlap_reject_count > 0 && !full_auth_verify {
                         *missing_data_segments += df.overlap_reject_count;
                     }
-                    store.update_job_file_meta(
-                        &job.nzo_id,
-                        df.file.file_index,
-                        Some(spec.length),
-                        df.assembler.declared_file_crc32(),
-                        false,
-                    )?;
+                    db_writer
+                        .enqueue_flush(
+                            OwnedDownloadDbFlush {
+                                nzo_id: job.nzo_id.clone(),
+                                files: vec![OwnedFileDbFlush {
+                                    file_index: df.file.file_index,
+                                    update_meta: true,
+                                    actual_total_size: Some(spec.length),
+                                    declared_crc32: df.assembler.declared_file_crc32(),
+                                    completed: false,
+                                    has_unverified_part_crc: df.assembler.has_unverified_part_crc(),
+                                    declared_file_crc_conflicted: df
+                                        .assembler
+                                        .declared_file_crc_conflicted(),
+                                    ..Default::default()
+                                }],
+                                job_progress: None,
+                                server_stats: Vec::new(),
+                            },
+                            telemetry,
+                        )
+                        .await?;
                     if df.fpath.exists() {
                         let _ = disk_coord
                             .run_file_op(
@@ -667,16 +791,19 @@ impl NzbEngine {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finalize_or_defer_active_file(
-        store: &StateStore,
         job: &mut JobRecord,
         cfg: &Config,
         mut af: ActiveFileState,
         flushed_file_len: Option<Option<u64>>,
+        extra_unflushed_ram_bytes: u64,
         active_files: &mut HashMap<usize, ActiveFileState>,
+        persisted_clean_files: &mut HashMap<usize, CleanRestartFileRecord>,
+        persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         streaming_par2: &mut StreamingPar2Verifier,
         du_session: &mut DirectUnpackSession,
         disk_coord: &mut DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
         telemetry: &mut DownloadPipelineTelemetry,
         missing_data_segments: &mut usize,
         metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
@@ -729,19 +856,9 @@ impl NzbEngine {
                         .bytes_downloaded
                         .saturating_sub(af.accepted_unflushed_bytes);
                     af.accepted_unflushed_bytes = 0;
-                    NzbEngine::flush_segment_db_batches(
-                        store,
-                        &job.nzo_id,
-                        af.file.file_index,
-                        &mut af.pending_db_verified,
-                        &mut af.pending_delta_bytes,
-                        &mut af.pending_db_states,
-                        &mut af.file_meta_dirty,
-                        af.last_total_size,
-                        af.last_declared_crc32,
-                        af.last_has_unverified_part_crc,
-                        af.last_declared_file_crc_conflicted,
-                    )?;
+                    db_writer
+                        .enqueue_single_file(&mut af, false, telemetry)
+                        .await?;
                     streaming_par2.clear_file_state(&fname);
                     let fidx = af.file.file_index;
                     let _ = disk_coord
@@ -760,52 +877,40 @@ impl NzbEngine {
         };
         let pre_flush_ok = pre_check_file_len.is_some() || af.verified_segment_count == 0;
 
-        NzbEngine::flush_segment_db_batches(
-            store,
-            &job.nzo_id,
-            af.file.file_index,
-            &mut af.pending_db_verified,
-            &mut af.pending_delta_bytes,
-            &mut af.pending_db_states,
-            &mut af.file_meta_dirty,
-            af.last_total_size,
-            af.last_declared_crc32,
-            af.last_has_unverified_part_crc,
-            af.last_declared_file_crc_conflicted,
-        )?;
+        db_writer
+            .enqueue_single_file(&mut af, false, telemetry)
+            .await?;
 
-        // Detect PAR2 files (including zero-prefixed obfuscated PAR2 files missing segment 0) and
-        // parse PAR2 metadata packets AT MOST ONCE off the async worker thread (skipping multi-MB
-        // `RecvSlic` bodies via `seek`), reusing `loaded_par2_sets` for both conflict resolution and
-        // registration, and simultaneously detecting whether this file contains PAR2 recovery slices
-        // (critical for obfuscated `<random>.par2` or extensionless PAR2 recovery volumes).
+        // Fast-skip redundant disk PAR2 probe whenever verified in-memory prefix `[0..>=8)`
+        // already proved this file does not begin with `PAR2\0PKT` and is not declared `.par2`.
         let known_par2 = af.detected_par2_payload || af.file.is_par2;
-        let (mut is_par2_on_disk, mut loaded_par2_sets, file_has_recovery_slices) =
-            if pre_check_file_len.is_some() {
-                let p = af.fpath.clone();
-                let has_verified_prefix =
-                    NzbEngine::assembler_has_flushed_verified_prefix(&af.assembler);
-                let deep_scan = known_par2 || !has_verified_prefix;
-                let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
-                tokio::task::spawn_blocking(move || {
-                    let _enter = span.enter();
-                    if !known_par2
-                        && !NzbEngine::is_par2_file_on_disk(false, &p, has_verified_prefix)
-                    {
-                        return (false, None, false);
-                    }
-                    let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
-                    let has_recovery = sets
-                        .as_ref()
-                        .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
-                        || file_has_par2_recovery_slices_with_scan(&p, true, deep_scan);
-                    (true, sets, has_recovery)
-                })
-                .await
-                .unwrap_or((known_par2, None, false))
-            } else {
-                (known_par2, None, false)
-            };
+        let (is_par2_on_disk, loaded_par2_sets, file_has_recovery_slices) = if pre_check_file_len
+            .is_none()
+        {
+            (known_par2, None, false)
+        } else if NzbEngine::verified_non_par2_in_memory(&af) {
+            (false, None, false)
+        } else {
+            let p = af.fpath.clone();
+            let has_verified_prefix =
+                NzbEngine::assembler_has_flushed_verified_prefix(&af.assembler);
+            let deep_scan = known_par2 || !has_verified_prefix;
+            let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
+            tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                if !known_par2 && !NzbEngine::is_par2_file_on_disk(false, &p, has_verified_prefix) {
+                    return (false, None, false);
+                }
+                let sets = load_par2_metadata_files(std::slice::from_ref(&p)).ok();
+                let has_recovery = sets
+                    .as_ref()
+                    .is_some_and(|s| s.values().any(|set| !set.recovery_slices.is_empty()))
+                    || file_has_par2_recovery_slices_with_scan(&p, true, deep_scan);
+                (true, sets, has_recovery)
+            })
+            .await
+            .unwrap_or((known_par2, None, false))
+        };
         let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
         if is_par2_on_disk && af.counted_missing_data_segs > 0 {
             *missing_data_segments =
@@ -816,7 +921,7 @@ impl NzbEngine {
             *has_confirmed_recovery = true;
         }
         uninspected_recovery_candidates.remove(&af.file.file_index);
-        let mut effective_has_recovery = par2_verify_enabled
+        let effective_has_recovery = par2_verify_enabled
             && (*has_confirmed_recovery || !uninspected_recovery_candidates.is_empty());
 
         if is_par2_on_disk
@@ -854,14 +959,20 @@ impl NzbEngine {
                 &mut af.last_bind_attempt_key,
                 &mut af.detected_par2_payload,
             ) {
+                let other_unflushed: u64 = active_files
+                    .values()
+                    .map(|a| a.accepted_unflushed_bytes)
+                    .sum::<u64>()
+                    .saturating_add(extra_unflushed_ram_bytes);
                 NzbEngine::apply_par2_spec_to_active_file(
-                    store,
                     job,
                     cfg,
                     &mut af,
                     &spec,
+                    other_unflushed,
                     streaming_par2,
                     disk_coord,
+                    db_writer,
                     telemetry,
                     missing_data_segments,
                     metrics,
@@ -911,47 +1022,6 @@ impl NzbEngine {
             return Ok(None);
         }
 
-        // Even if a `.par2` volume had a missing middle segment (gap) or tentative size conflict,
-        // register any valid MD5-authenticated metadata packets present on disk!
-        let register_loaded_par2 =
-            async |sets_opt: Option<&HashMap<[u8; 16], nzbrush_core::par2::Par2Set>>,
-                   effective_has_recovery: bool,
-                   streaming_par2: &mut StreamingPar2Verifier,
-                   job: &mut JobRecord,
-                   active_files: &mut HashMap<usize, ActiveFileState>,
-                   deferred_tentative: &mut Vec<DeferredTentativeFile>,
-                   du_session: &mut DirectUnpackSession,
-                   disk_coord: &mut DiskWriteCoordinator,
-                   telemetry: &mut DownloadPipelineTelemetry,
-                   missing_data_segments: &mut usize|
-                   -> Result<Option<DownloadPhaseOutcome>> {
-                if let Some(sets) = sets_opt {
-                    let mut registered_any = false;
-                    for set in sets.values() {
-                        streaming_par2.register_set(set);
-                        registered_any = true;
-                    }
-                    if registered_any {
-                        return NzbEngine::reconcile_newly_registered_par2(
-                            store,
-                            job,
-                            cfg,
-                            active_files,
-                            deferred_tentative,
-                            streaming_par2,
-                            du_session,
-                            disk_coord,
-                            telemetry,
-                            missing_data_segments,
-                            metrics,
-                            effective_has_recovery,
-                        )
-                        .await;
-                    }
-                }
-                Ok(None)
-            };
-
         let staged_fin = match af.assembler.prepare_staged_finalize() {
             Ok(plan) => {
                 let fidx = af.file.file_index;
@@ -989,15 +1059,115 @@ impl NzbEngine {
             Err(e) => Err(e),
         };
 
+        NzbEngine::finish_staged_active_file_finalize(
+            job,
+            cfg,
+            af,
+            staged_fin,
+            pre_check_file_len,
+            pre_flush_ok,
+            is_par2_on_disk,
+            loaded_par2_sets,
+            effective_has_recovery,
+            active_files,
+            persisted_clean_files,
+            persisted_clean_crc_flags,
+            deferred_tentative,
+            streaming_par2,
+            du_session,
+            disk_coord,
+            db_writer,
+            telemetry,
+            missing_data_segments,
+            metrics,
+            has_confirmed_recovery,
+            has_dedup_sibling,
+            is_ignorable_aux,
+        )
+        .await
+    }
+
+    /// Unified post-`staged_fin` completion handler shared by both fast non-blocking finalization
+    /// and inline fallback finalization so behavior can never diverge.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn finish_staged_active_file_finalize(
+        job: &mut JobRecord,
+        cfg: &Config,
+        mut af: ActiveFileState,
+        staged_fin: Result<FileFinalizeReport>,
+        pre_check_file_len: Option<u64>,
+        pre_flush_ok: bool,
+        mut is_par2_on_disk: bool,
+        mut loaded_par2_sets: Option<HashMap<[u8; 16], nzbrush_core::par2::Par2Set>>,
+        mut effective_has_recovery: bool,
+        active_files: &mut HashMap<usize, ActiveFileState>,
+        persisted_clean_files: &mut HashMap<usize, CleanRestartFileRecord>,
+        persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
+        deferred_tentative: &mut Vec<DeferredTentativeFile>,
+        streaming_par2: &mut StreamingPar2Verifier,
+        du_session: &mut DirectUnpackSession,
+        disk_coord: &mut DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
+        telemetry: &mut DownloadPipelineTelemetry,
+        missing_data_segments: &mut usize,
+        metrics: &Arc<nzbrush_core::storage::StorageMetrics>,
+        has_confirmed_recovery: &mut bool,
+        has_dedup_sibling: bool,
+        is_ignorable_aux: bool,
+    ) -> Result<Option<DownloadPhaseOutcome>> {
+        let par2_verify_enabled = job.pp_level.as_i32() >= PostProcessLevel::Repair.as_i32();
+        let register_loaded_par2 =
+            async |sets_opt: Option<&HashMap<[u8; 16], nzbrush_core::par2::Par2Set>>,
+                   effective_has_recovery: bool,
+                   streaming_par2: &mut StreamingPar2Verifier,
+                   job: &mut JobRecord,
+                   active_files: &mut HashMap<usize, ActiveFileState>,
+                   persisted_clean_files: &mut HashMap<usize, CleanRestartFileRecord>,
+                   persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
+                   deferred_tentative: &mut Vec<DeferredTentativeFile>,
+                   du_session: &mut DirectUnpackSession,
+                   disk_coord: &mut DiskWriteCoordinator,
+                   db_writer: &mut DownloadDbWriter,
+                   telemetry: &mut DownloadPipelineTelemetry,
+                   missing_data_segments: &mut usize|
+                   -> Result<Option<DownloadPhaseOutcome>> {
+                if let Some(sets) = sets_opt {
+                    let mut registered_any = false;
+                    for set in sets.values() {
+                        streaming_par2.register_set(set);
+                        registered_any = true;
+                    }
+                    if registered_any {
+                        db_writer.barrier(telemetry).await?;
+                        return NzbEngine::reconcile_newly_registered_par2(
+                            job,
+                            cfg,
+                            active_files,
+                            persisted_clean_files,
+                            persisted_clean_crc_flags,
+                            deferred_tentative,
+                            streaming_par2,
+                            du_session,
+                            disk_coord,
+                            db_writer,
+                            telemetry,
+                            missing_data_segments,
+                            metrics,
+                            effective_has_recovery,
+                        )
+                        .await;
+                    }
+                }
+                Ok(None)
+            };
+
         match staged_fin {
             Ok(_fin) => {
-                store.update_job_file_meta(
-                    &job.nzo_id,
-                    af.file.file_index,
-                    af.assembler.total_size(),
-                    af.assembler.declared_file_crc32(),
-                    true,
-                )?;
+                persisted_clean_files.remove(&af.file.file_index);
+                persisted_clean_crc_flags.remove(&af.file.file_index);
+                db_writer
+                    .enqueue_single_file(&mut af, true, telemetry)
+                    .await?;
                 if is_par2_on_disk {
                     if let Some(fail_out) = register_loaded_par2(
                         loaded_par2_sets.as_ref(),
@@ -1005,9 +1175,12 @@ impl NzbEngine {
                         streaming_par2,
                         job,
                         active_files,
+                        persisted_clean_files,
+                        persisted_clean_crc_flags,
                         deferred_tentative,
                         du_session,
                         disk_coord,
+                        db_writer,
                         telemetry,
                         missing_data_segments,
                     )
@@ -1042,7 +1215,14 @@ impl NzbEngine {
                 );
                 Ok(None)
             }
+            Err(NzbError::Cancelled) => {
+                af.assembler.close_open_file();
+                Ok(Some(DownloadPhaseOutcome::Cancelled))
+            }
             Err(NzbError::DiskFull(msg)) => {
+                let _ = db_writer
+                    .enqueue_single_file(&mut af, false, telemetry)
+                    .await;
                 streaming_par2.clear_file_state(&af.file.filename);
                 let fidx = af.file.file_index;
                 let _ = disk_coord
@@ -1057,6 +1237,9 @@ impl NzbEngine {
                 Ok(Some(DownloadPhaseOutcome::PausedByDiskFull(msg)))
             }
             Err(e @ NzbError::Io(_)) | Err(e @ NzbError::Storage(_)) => {
+                let _ = db_writer
+                    .enqueue_single_file(&mut af, false, telemetry)
+                    .await;
                 let fname = af.file.filename.clone();
                 streaming_par2.clear_file_state(&fname);
                 let fidx = af.file.file_index;
@@ -1074,6 +1257,9 @@ impl NzbEngine {
                 ))))
             }
             Err(e) => {
+                db_writer
+                    .enqueue_single_file(&mut af, false, telemetry)
+                    .await?;
                 let had_tentative_conflict = af.assembler.has_tentative_size_conflict();
                 let had_overlap_conflict = af.assembler.overlap_conflict().is_some();
                 let had_pending_before_err_flush = af.assembler.cached_bytes() > 0;
@@ -1141,6 +1327,7 @@ impl NzbEngine {
                     .map(|m| m.len());
                 if !is_par2_on_disk
                     && post_flush_file_len.is_some()
+                    && !NzbEngine::verified_non_par2_in_memory(&af)
                     && (!pre_flush_ok
                         || had_pending_before_err_flush
                         || post_flush_file_len != pre_check_file_len)
@@ -1201,9 +1388,12 @@ impl NzbEngine {
                         streaming_par2,
                         job,
                         active_files,
+                        persisted_clean_files,
+                        persisted_clean_crc_flags,
                         deferred_tentative,
                         du_session,
                         disk_coord,
+                        db_writer,
                         telemetry,
                         missing_data_segments,
                     )
@@ -1275,10 +1465,6 @@ impl NzbEngine {
                     DirectUnpackVolume::Failed { abort_reason },
                 );
 
-                // Per-file check: an unprotected file with conflicting yEnc sizes or conflicting
-                // overlapping segments fails immediately unless THIS file itself is missing its
-                // leading 16 KiB prefix (preventing `hash_16k` identification during download) AND
-                // PAR2 recovery blocks exist for Phase 2 rescue.
                 let file_missing_hash16k_prefix = af.assembler.contiguous_verified_prefix() < 16384
                     && af.verified_segment_count > 0;
                 let can_attempt_par2_rolling_rescue = file_missing_hash16k_prefix
@@ -1303,11 +1489,6 @@ impl NzbEngine {
                 {
                     Ok(None)
                 } else {
-                    // Cold-path check: if this incomplete file itself carries an embedded RAR4/RAR5
-                    // recovery record (`{RB}`, `RR5\0`, or `Protect+`), defer failure to PostProc so
-                    // `attempt_rar_recovery` can repair it even when no PAR2/`.rev` files exist —
-                    // only when PostProc repair is enabled (`pp >= Repair`), because `pp=Download`
-                    // skips Step 1 Repair and would otherwise publish a damaged archive.
                     let has_file_embedded_rr = if par2_verify_enabled && af.fpath.is_file() {
                         let p = af.fpath.clone();
                         let span = tracing::error_span!("checkpoint", nzo_id = %job.nzo_id);
@@ -1340,12 +1521,16 @@ impl NzbEngine {
         mut af: ActiveFileState,
         flushed_len: Option<u64>,
         has_more_pending_files: bool,
+        extra_unflushed_ram_bytes: u64,
         par2_pending_files: &mut usize,
         active_files: &mut HashMap<usize, ActiveFileState>,
+        persisted_clean_files: &mut HashMap<usize, CleanRestartFileRecord>,
+        persisted_clean_crc_flags: &mut HashMap<usize, (bool, bool)>,
         deferred_tentative: &mut Vec<DeferredTentativeFile>,
         streaming_par2: &mut StreamingPar2Verifier,
         du_session: &mut DirectUnpackSession,
         disk_coord: &mut DiskWriteCoordinator,
+        db_writer: &mut DownloadDbWriter,
         telemetry: &mut DownloadPipelineTelemetry,
         missing_data_segments: &mut usize,
         has_confirmed_recovery: &mut bool,
@@ -1358,22 +1543,10 @@ impl NzbEngine {
     ) -> Result<Option<DownloadPhaseOutcome>> {
         let file_idx = af.file.file_index;
         if af.deferred_segments > 0 {
-            let db_flush_started = Instant::now();
-            let db_flush_res = NzbEngine::flush_segment_db_batches(
-                &self.store,
-                &job.nzo_id,
-                file_idx,
-                &mut af.pending_db_verified,
-                &mut af.pending_delta_bytes,
-                &mut af.pending_db_states,
-                &mut af.file_meta_dirty,
-                af.last_total_size,
-                af.last_declared_crc32,
-                af.last_has_unverified_part_crc,
-                af.last_declared_file_crc_conflicted,
-            );
-            telemetry.record(TelemetryEvent::DbFlush(db_flush_started.elapsed()));
-            db_flush_res?;
+            db_writer
+                .enqueue_single_file(&mut af, false, telemetry)
+                .await?;
+            db_writer.barrier(telemetry).await?;
             let is_par2 = af.file.is_par2;
             self.save_clean_resume_state_for_file(
                 &job.nzo_id,
@@ -1404,16 +1577,19 @@ impl NzbEngine {
         let missing_before = *missing_data_segments;
         let finalize_started = Instant::now();
         let fin_res = NzbEngine::finalize_or_defer_active_file(
-            &self.store,
             job,
             cfg,
             af,
             Some(flushed_len),
+            extra_unflushed_ram_bytes,
             active_files,
+            persisted_clean_files,
+            persisted_clean_crc_flags,
             deferred_tentative,
             streaming_par2,
             du_session,
             disk_coord,
+            db_writer,
             telemetry,
             missing_data_segments,
             &self.limiter.metrics,
@@ -1426,18 +1602,7 @@ impl NzbEngine {
         .await;
         telemetry.record(TelemetryEvent::FileFinalize(finalize_started.elapsed()));
         let fin_res = fin_res?;
-        let missing_delta = missing_data_segments.saturating_sub(missing_before) as u64;
-        if missing_delta > 0 {
-            *segments_missing = segments_missing.saturating_add(missing_delta);
-            NzbEngine::record_file_missing(
-                file_missing_segs,
-                file_total_segs,
-                af_idx,
-                &af_name,
-                missing_delta,
-            );
-        }
-        NzbEngine::log_file_completed(
+        NzbEngine::record_completed_file_accounting(
             &job.nzo_id,
             af_idx,
             &af_name,
@@ -1445,10 +1610,11 @@ impl NzbEngine {
             af_size,
             af_crc,
             af_verified,
-            file_missing_segs
-                .get(&af_idx)
-                .map(|(_, m, _)| *m)
-                .unwrap_or(0),
+            missing_before,
+            *missing_data_segments,
+            segments_missing,
+            file_missing_segs,
+            file_total_segs,
         );
         Ok(fin_res)
     }

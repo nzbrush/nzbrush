@@ -1,0 +1,631 @@
+use super::*;
+use crate::engine::download::{take_job_db_writer_test_snapshot, take_job_disk_io_test_snapshot};
+use nzbrush_core::archive::create_rar4_volumes_real;
+use nzbrush_core::config::StorageIoProfile;
+use nzbrush_core::par2::create_par2_set;
+use nzbrush_core::storage::{register_path_write_delay, sha256_hex};
+
+fn strip_part_crc_from_yenc(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::with_capacity(raw.len());
+    if let Some(yend_pos) = raw.windows(6).rposition(|w| w == b"\r\n=yen") {
+        out.extend_from_slice(&raw[..yend_pos + 2]);
+        let trailer = String::from_utf8_lossy(&raw[yend_pos + 2..]);
+        let filtered: Vec<&str> = trailer
+            .trim_end_matches("\r\n")
+            .split_whitespace()
+            .filter(|tok| !tok.starts_with("pcrc32="))
+            .collect();
+        out.extend_from_slice(filtered.join(" ").as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    } else {
+        panic!("missing =yend trailer in yEnc body: {text}");
+    }
+}
+
+#[tokio::test]
+async fn adaptive_50_conn_wire_window_exceeds_old_190_cap_and_records_zero_false_budget_throttles()
+{
+    let multi_dispatch_anchor = tracing::Dispatch::new(CapturingTracingSubscriber::new());
+    let _anchor_guard = tracing::dispatcher::set_default(&multi_dispatch_anchor);
+
+    // 12 files x 25 segments = 300 segments, each declaring 768 KiB (`786_432` bytes) in the NZB
+    // (`300 * 768 KiB = 225 MiB` wire command budget against a `64 MiB` `inflight_byte_budget`!).
+    // Under the old coupled budget, 64 MiB / 768 KiB clamped wire concurrency to 85 segments (and
+    // even the old 128 MiB hard cap clamped at ~170 segments).
+    let num_files = 12usize;
+    let segs_per_file = 25usize;
+    let chunk_len = 1024usize;
+    let declared_wire_bytes = 786_432usize;
+
+    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut all_mids: Vec<String> = Vec::new();
+    let mut expected_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files_xml = String::new();
+
+    for fidx in 0..num_files {
+        let fname = format!("wide_{fidx:02}.bin");
+        let payload = deterministic_payload((500 + fidx) as u64, segs_per_file * chunk_len);
+        let full_crc = crc32fast::hash(&payload);
+        let mut segs_xml = String::new();
+        for sidx in 0..segs_per_file {
+            let seg_num = (sidx + 1) as u32;
+            let begin = (sidx * chunk_len + 1) as u64;
+            let end = ((sidx + 1) * chunk_len) as u64;
+            let chunk = &payload[sidx * chunk_len..(sidx + 1) * chunk_len];
+            let last_crc = (sidx + 1 == segs_per_file).then_some(full_crc);
+            let mid = format!("wide50_f{fidx}_s{seg_num}@engine.test");
+            let bracketed = format!("<{mid}>");
+            let yenc = encode_yenc(
+                chunk,
+                &fname,
+                128,
+                Some((
+                    seg_num,
+                    segs_per_file as u32,
+                    begin,
+                    end,
+                    payload.len() as u64,
+                    last_crc,
+                )),
+            );
+            bodies.insert(bracketed.clone(), yenc);
+            all_mids.push(bracketed);
+            segs_xml.push_str(&format!(
+                "      <segment bytes=\"{declared_wire_bytes}\" number=\"{seg_num}\">{mid}</segment>\n"
+            ));
+        }
+        files_xml.push_str(&format!(
+            "  <file poster=\"t@test\" date=\"1700000000\" subject=\"&quot;{fname}&quot; yEnc (1/{segs_per_file})\">\n\
+               <groups><group>alt.binaries.test</group></groups>\n\
+               <segments>\n{segs_xml}    </segments>\n\
+             </file>\n"
+        ));
+        expected_files.push((fname, payload));
+    }
+    let nzb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n{files_xml}</nzb>"
+    );
+
+    // Gate all 300 segments initially so all wire commands sit concurrently in-flight on the sockets.
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(all_mids.iter().cloned())
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 54)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.articles_per_request = 6;
+            cfg.max_inflight_articles = 256;
+            cfg.article_cache_limit_bytes = 64 * 1024 * 1024; // 64 MiB resident memory cap
+            cfg.servers[0].articles_per_request = Some(6);
+            cfg.servers[0].adaptive_pipeline = true;
+            cfg.servers[0].max_pipeline_depth = 0; // auto -> 12 (`work_cap = 54 * 12 = 648`)
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("wide50.nzb", &nzb_xml, AddJobOptions::default())
+        .await;
+
+    let sub = CapturingTracingSubscriber::new();
+    let sub_bg = sub.clone();
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let run_task = tokio::spawn(async move {
+        use tracing::instrument::WithSubscriber;
+        eng_bg.run_until_idle().with_subscriber(sub_bg).await
+    });
+
+    // Wait until all 50+ connections have received their first pipelined BODY command (note:
+    // `MockNntpTestServer` holds each TCP socket's reader loop at its first gated `BODY` while
+    // `stream_loop` pumps all 300 wire items into `work_tx` / `shared.queue` / pipelined sockets),
+    // then settle briefly so `stream_loop` finishes dispatching the full 300-segment wire window.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while srv.body_calls() < 50 {
+        assert!(
+            Instant::now() < deadline,
+            "expected >= 50 active connections receiving BODY commands, got {}",
+            srv.body_calls()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    srv.release_all();
+    {
+        let _sub_guard = sub.set_default();
+        tracing::callsite::rebuild_interest_cache();
+        run_task.await.unwrap().unwrap();
+    }
+
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, expected) in &expected_files {
+        assert_eq!(&std::fs::read(out_dir.join(fname)).unwrap(), expected);
+    }
+
+    let completed = sub
+        .events_matching("Download phase completed")
+        .into_iter()
+        .find(|e| e.get("nzo_id").map(String::as_str) == Some(nzo_id.as_str()))
+        .expect("missing Download phase completed telemetry event");
+    assert_eq!(completed.get("work_cap").map(String::as_str), Some("648"));
+    assert_eq!(completed.get("result_cap").map(String::as_str), Some("256"));
+    let peak_segs: usize = completed["peak_inflight_segs"].parse().unwrap();
+    assert!(
+        peak_segs >= 240,
+        "expected peak_inflight_segs >= 240 (well past old 190 ceiling), got {peak_segs}"
+    );
+    let peak_bytes: usize = completed["peak_inflight_bytes"].parse().unwrap();
+    assert!(
+        peak_bytes >= 240 * declared_wire_bytes,
+        "expected peak_inflight_bytes >= {}, got {peak_bytes}",
+        240 * declared_wire_bytes
+    );
+    assert_eq!(
+        completed.get("budget_throttle_hits").map(String::as_str),
+        Some("0"),
+        "healthy fast-disk stream must not record false budget_throttle_hits: {completed:?}"
+    );
+    assert_eq!(
+        completed.get("budget_blocked_ms").map(String::as_str),
+        Some("0")
+    );
+}
+
+#[tokio::test]
+async fn resident_decoded_memory_cap_throttles_when_disk_queue_fills_and_records_blocked_ms() {
+    let multi_dispatch_anchor = tracing::Dispatch::new(CapturingTracingSubscriber::new());
+    let _anchor_guard = tracing::dispatcher::set_default(&multi_dispatch_anchor);
+
+    // 100 MiB across 4 files (4 x 25 x 1 MiB segments = 100 segments) against a 32 MiB resident
+    // decoded memory budget with a slow disk writer (`90ms` per 4 MiB flush batch) and bounded
+    // wire window (`max_inflight_articles = 24`, fixed depth `2`) so dozens of segments remain in
+    // `ready_to_send` when `resident_payload_bytes` reaches 32 MiB.
+    let files_data: Vec<(String, Vec<u8>)> = (0..4)
+        .map(|i| {
+            (
+                format!("throttle_{i:02}.bin"),
+                deterministic_payload((700 + i) as u64, 25 * 1024 * 1024),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = files_data
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), 1024 * 1024))
+        .collect();
+    let (xml, bodies, _) = build_yenc_nzb("res_cap", &refs);
+
+    let srv = MockNntpTestServer::spawn(bodies).await;
+    let builder = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 4)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Ssd;
+            cfg.articles_per_request = 2;
+            cfg.max_inflight_articles = 24;
+            cfg.servers[0].adaptive_pipeline = false;
+            cfg.servers[0].articles_per_request = Some(2);
+            cfg.article_cache_limit_bytes = 4 * 1024 * 1024; // 32 MiB inflight_byte_budget
+        });
+    let _delay_guard = register_path_write_delay(
+        builder.config_ref().download_dir.clone(),
+        Duration::from_millis(90),
+    );
+    let engine = builder.build();
+    let nzo_id = engine
+        .add_nzb("res_cap.nzb", &xml, AddJobOptions::default())
+        .await;
+
+    let sub = CapturingTracingSubscriber::new();
+    {
+        use tracing::instrument::WithSubscriber;
+        engine
+            .run_until_idle()
+            .with_subscriber(sub.clone())
+            .await
+            .unwrap();
+    }
+
+    let snap = take_job_disk_io_test_snapshot(&nzo_id).expect("disk I/O snapshot");
+    assert!(
+        snap.peak_queued_bytes <= 36 * 1024 * 1024,
+        "resident memory budget must cap queued disk bytes near 32 MiB, got {}",
+        snap.peak_queued_bytes
+    );
+
+    let completed = sub
+        .events_matching("Download phase completed")
+        .into_iter()
+        .find(|e| e.get("nzo_id").map(String::as_str) == Some(nzo_id.as_str()))
+        .expect("missing Download phase completed event");
+    let throttle_hits: u64 = completed["budget_throttle_hits"].parse().unwrap();
+    assert!(
+        throttle_hits >= 1,
+        "filling 32 MiB disk queue must trigger resident-memory budget throttle, got 0 in {completed:?}"
+    );
+    let blocked_ms: u64 = completed["budget_blocked_ms"].parse().unwrap();
+    assert!(
+        blocked_ms >= 1,
+        "expected budget_blocked_ms >= 1 while stalled on full disk queue, got {blocked_ms}"
+    );
+}
+
+#[tokio::test]
+async fn download_db_writer_coalesces_multifile_updates_and_enforces_pause_and_shutdown_barriers() {
+    // 16 files x 36 segments = 576 segments (> DB_BATCH_SIZE = 512 so server stats flush too!).
+    let seg_len = 2048usize;
+    let num_files = 16usize;
+    let segs_per_file = 36usize;
+    let files_data: Vec<(String, Vec<u8>, String)> = (0..num_files)
+        .map(|i| {
+            let fname = format!("coal_{i:02}.bin");
+            let data = deterministic_payload((900 + i) as u64, segs_per_file * seg_len);
+            let sha = sha256_hex(&data);
+            (fname, data, sha)
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8], usize)> = files_data
+        .iter()
+        .map(|(n, d, _)| (n.as_str(), d.as_slice(), seg_len))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("db_coal", &refs);
+
+    // Gate file 15 so files 0..14 (15 x 36 = 540 >= 512 segments) complete first.
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(mids[15].iter().cloned())
+        .spawn()
+        .await;
+
+    let base_tmp = tempfile::tempdir().unwrap();
+    let data_dir = base_tmp.path().join("data");
+    let make_engine = |data: &Path, srv: &MockNntpTestServer| {
+        TestEngine::at(data)
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(srv, 16)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Ssd;
+            })
+            .build()
+    };
+
+    let engine = make_engine(&data_dir, &srv);
+    let nzo_id = engine
+        .add_nzb("db_coal.nzb", &xml, AddJobOptions::default())
+        .await;
+
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    // Wait until files 0..14 have been requested and file 15 hits its gate, plus give DiskWriter
+    // a brief moment to finalize files 0..14.
+    tokio::time::timeout(Duration::from_secs(10), srv.wait_for_hit(&mids[15][0]))
+        .await
+        .expect("timed out waiting for file 15 gate");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while srv.body_calls() < 15 * segs_per_file {
+        assert!(Instant::now() < deadline, "files 0..14 did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Pause mid-job and verify strict durability barrier + status preservation!
+    assert!(engine.pause_job(&nzo_id).unwrap());
+    srv.release_all();
+    dl_task.await.unwrap().unwrap();
+
+    let paused_job = engine.job(&nzo_id);
+    assert_eq!(paused_job.status, JobStatus::Paused);
+    assert!(paused_job.paused);
+
+    let db_snap =
+        take_job_db_writer_test_snapshot(&nzo_id).expect("expected DownloadDbWriter snapshot");
+    assert!(
+        db_snap.enqueued_flushes >= db_snap.committed_transactions,
+        "enqueued_flushes must be >= committed_transactions: {db_snap:?}"
+    );
+    assert_eq!(
+        db_snap.enqueued_flushes,
+        db_snap.committed_transactions + db_snap.coalesced_commands,
+        "accounting invariant on DownloadDbWriter snapshot: {db_snap:?}"
+    );
+    assert!(
+        db_snap.committed_transactions >= 1 && db_snap.committed_transactions <= 20,
+        "expected multi-file flushes to coalesce into <= 20 SQLite transactions for 540+ segments, got {db_snap:?}"
+    );
+    assert!(
+        db_snap.barrier_count >= 1,
+        "pause teardown must execute durability barrier: {db_snap:?}"
+    );
+
+    let db_files = engine.store.get_job_files(&nzo_id).unwrap();
+    let completed_count = db_files.iter().filter(|f| f.completed).count();
+    assert!(
+        completed_count >= 15,
+        "files 0..14 completed before pause must be durably committed as completed=true, got {completed_count}"
+    );
+    let srv_stats = engine.store.list_server_stats().unwrap();
+    assert!(
+        srv_stats.iter().any(|s| s.articles_success >= 512),
+        "coalesced server_stats must be persisted in SQLite: {srv_stats:?}"
+    );
+
+    // Re-gate the very last segment of file 15, resume, trigger clean shutdown, and verify
+    // cross-process restart recovers all completed & partial files with zero re-fetches!
+    srv.gate_mid(mids[15][segs_per_file - 1].clone());
+    engine.resume_job_async(&nzo_id).await.unwrap();
+    let eng_bg2 = Arc::<NzbEngine>::clone(&engine);
+    let dl_task2 = tokio::spawn(async move { eng_bg2.download_next_job().await });
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        srv.wait_for_hit(&mids[15][segs_per_file - 1]),
+    )
+    .await
+    .expect("timed out waiting for final segment gate");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    engine.request_shutdown();
+    srv.release_all();
+    dl_task2.await.unwrap().unwrap();
+    drop(engine);
+
+    // Record exact request counts before restart; completed files 0..14 must get 0 re-fetches!
+    let before_restart_reqs: Vec<usize> = mids[0..15]
+        .iter()
+        .flat_map(|fm| fm.iter().map(|m| srv.request_count_for(m)))
+        .collect();
+
+    let restarted = make_engine(&data_dir, &srv);
+    restarted.run_until_idle().await.unwrap();
+
+    let after_restart_reqs: Vec<usize> = mids[0..15]
+        .iter()
+        .flat_map(|fm| fm.iter().map(|m| srv.request_count_for(m)))
+        .collect();
+    assert_eq!(
+        before_restart_reqs, after_restart_reqs,
+        "durably finalized files 0..14 must never be re-fetched after clean shutdown + restart"
+    );
+
+    let hist = restarted.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, _, expected_sha) in &files_data {
+        let bytes = std::fs::read(out_dir.join(fname)).unwrap();
+        assert_eq!(&sha256_hex(&bytes), expected_sha, "SHA mismatch on {fname}");
+    }
+}
+
+#[tokio::test]
+async fn non_blocking_finalize_admits_and_downloads_next_files_during_disk_backlog_and_fallback_crc(
+) {
+    // 7 files under HDD profile (`max_active_files = 6`):
+    // - Initially files 0..5 fill all 6 active file slots; file 6 sits in `pending_files`.
+    // - File 0 has `pcrc32=` stripped on segment 1 (forcing `need_disk_crc32 = true` fallback
+    //   whole-file CRC32 verification on `DiskWriter`!).
+    // - File 1 has a 600ms per-batch write delay on `DiskWriter`!
+    // - Files 1..5 have their final segment gated so they remain in `active_files`.
+    // When File 0 finishes its `FlushBarrier` and enqueues non-blocking `FinalizeFile` behind
+    // File 1's 600ms `WriteBatch`, `stream_loop` MUST NOT block waiting for `FinalizeFile` —
+    // it must immediately free File 0's `active_files` slot, admit File 6, and download File 6
+    // within < 300ms (while File 1's 600ms write is still in progress!).
+    let seg_size = 256 * 1024;
+    let file_0_data = deterministic_payload(1001, 2 * seg_size); // 512 KiB (2 segs)
+    let file_1_data = deterministic_payload(1002, 4 * seg_size); // 1 MiB (4 segs -> 512 KiB batch 1 + gated seg 4)
+    let mut specs: Vec<(String, Vec<u8>)> = vec![
+        ("file_00.bin".into(), file_0_data),
+        ("file_01.bin".into(), file_1_data),
+    ];
+    for idx in 2..=6 {
+        specs.push((
+            format!("file_{idx:02}.bin"),
+            deterministic_payload((1001 + idx) as u64, 2 * seg_size),
+        ));
+    }
+    let refs: Vec<(&str, &[u8], usize)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), seg_size))
+        .collect();
+    let (xml, mut bodies, mids) = build_yenc_nzb("nb_fin", &refs);
+
+    // Strip `pcrc32=` from File 0's first segment so `try_combine_segment_crc32` returns `None`
+    // and `FinalizeFile` exercises `need_disk_crc32 = true` offloaded disk CRC32!
+    let f0_s1 = bodies.remove(&mids[0][0]).unwrap();
+    bodies.insert(mids[0][0].clone(), strip_part_crc_from_yenc(&f0_s1));
+
+    // Gate final segments of files 1..5 so they keep occupying 5 of the 6 HDD `active_files` slots,
+    // and gate File 0's 2nd segment briefly until File 1's 1st batch (512 KiB) is on the wire.
+    let mut gated = vec![mids[0][1].clone(), mids[1][3].clone()];
+    for f in &mids[2..=5] {
+        gated.push(f[1].clone());
+    }
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mids(gated)
+        .spawn()
+        .await;
+
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 8)
+        .configure(|cfg| {
+            cfg.storage_io_profile = StorageIoProfile::Hdd; // max_active_files = 6
+            cfg.max_open_file_handles = 16;
+            cfg.article_cache_limit_bytes = 512 * 1024; // 512 KiB flush batch
+        })
+        .build();
+
+    let nzo_id = engine
+        .add_nzb("nb_fin.nzb", &xml, AddJobOptions::default())
+        .await;
+    let work_dir = engine.job(&nzo_id).work_dir;
+
+    // Only File 1's disk writes sleep 600ms!
+    let delay_f1 =
+        register_path_write_delay(work_dir.join("file_01.bin"), Duration::from_millis(600));
+
+    let eng_bg = Arc::<NzbEngine>::clone(&engine);
+    let dl_task = tokio::spawn(async move { eng_bg.download_next_job().await });
+
+    // Wait until File 0 seg 2 and File 1 seg 4 hit their gates (meaning File 0 seg 1 is in RAM
+    // and File 1 segs 1..3 triggered File 1's 600ms WriteBatch!).
+    tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mids[0][1]))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), srv.wait_for_hit(&mids[1][3]))
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.request_count_for(&mids[6][0]),
+        0,
+        "file_06 must still be unadmitted while files 0..5 occupy all 6 HDD active slots"
+    );
+
+    // Wait until File 1's 600ms write has finished so File 0's FlushBarrier won't sit behind it,
+    // THEN arm a fresh 600ms write delay on File 2's batch? Even simpler: drop `delay_f1`, arm
+    // 600ms write delay on `file_06.bin`? Wait: we want `DiskWriter` busy right AFTER File 0's
+    // FlushBarrier completes! Once `delay_f1` finishes (or we release `mids[0][1]` right after
+    // `delay_f1` finishes), File 0 immediately hits `ReadyToFinalize`, enters `pending_finalizations`
+    // with `need_disk_crc32 = true`, and admits `file_06.bin`!
+    // Even stronger: release `mids[0][1]` RIGHT NOW while `DiskWriter` is inside File 1's 600ms
+    // write, and verify File 0's `FlushBarrier` + non-blocking `FinalizeFile(need_disk_crc32=true)`
+    // admits `file_06.bin` and completes `file_06.bin` while files 1..5 are still gated!
+    srv.release_mid(&mids[0][1]);
+    tokio::time::timeout(Duration::from_secs(3), srv.wait_for_hit(&mids[6][0]))
+        .await
+        .expect("file_06 must be admitted once file_00 moves out of active_files");
+    tokio::time::timeout(Duration::from_secs(3), srv.wait_for_hit(&mids[6][1]))
+        .await
+        .expect("file_06 seg 2 must download while files 1..5 remain open");
+
+    drop(delay_f1);
+    srv.release_all();
+    dl_task.await.unwrap().unwrap();
+
+    // Verify `has_unverified_part_crc` was persisted via `DownloadDbWriter` and fallback disk CRC32 passed!
+    let crc_flags = engine.store.get_job_file_crc_flags(&nzo_id).unwrap();
+    assert_eq!(crc_flags.get(&0).copied(), Some((true, false)));
+
+    engine.run_until_idle().await.unwrap();
+    let hist = engine.assert_history_completed(&nzo_id);
+    let out_dir = Path::new(&hist.storage);
+    for (fname, expected) in &specs {
+        assert_eq!(
+            &std::fs::read(out_dir.join(fname)).unwrap(),
+            expected,
+            "byte mismatch on {fname}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_blocking_finalize_preserves_obfuscated_par2_detection_direct_unpack_and_bad_disk_crc()
+{
+    // Part A: Encrypted 3-volume RAR4 set + `.par2` index + obfuscated extensionless PAR2 recovery
+    // file (`obf_recovery_blob` with `PAR2\0PKT` payload) -> DirectUnpack extracts cleanly while
+    // data volumes use non-blocking fast finalize and obfuscated PAR2 is still detected!
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner_payload = deterministic_payload(303, 384 * 1024);
+        let vol_names: Vec<String> = (1..=3).map(|i| format!("show.part{i}.rar")).collect();
+        let vol_paths = create_rar4_volumes_real(
+            &[("episode.mkv", &inner_payload)],
+            tmp.path(),
+            &vol_names,
+            true,
+            Some("nb-du-pw"),
+        )
+        .unwrap();
+        let par2_paths = create_par2_set(&vol_paths, tmp.path(), "show", 4096, &[(0, 8)]).unwrap();
+
+        let mut blobs: Vec<(String, Vec<u8>)> = vol_names
+            .iter()
+            .zip(vol_paths.iter())
+            .map(|(n, p)| (n.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        blobs.push(("show.par2".into(), std::fs::read(&par2_paths[0]).unwrap()));
+        // Disguise the PAR2 recovery volume under an obfuscated extensionless name so it isn't
+        // held back as `.vol0+8.par2` and must be detected as PAR2 during download finalization!
+        blobs.push((
+            "a9f3c2b1e0d4".into(),
+            std::fs::read(&par2_paths[1]).unwrap(),
+        ));
+
+        let refs: Vec<(&str, &[u8], usize)> = blobs
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice(), 32 * 1024))
+            .collect();
+        let (xml, bodies, _) = build_yenc_nzb("nb_du_par2", &refs);
+        let srv = MockNntpTestServer::spawn(bodies).await;
+
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(true)
+            .server(&srv, 8)
+            .build();
+        let nzo_id = engine
+            .add_and_run_idle(
+                "show{{nb-du-pw}}.nzb",
+                &xml,
+                AddJobOptions {
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let hist = engine.assert_history_completed(&nzo_id);
+        let extracted = read_published_single_file(&hist.storage, "mkv");
+        assert_eq!(extracted, inner_payload);
+        let perf = hist.perf_telemetry.expect("perf telemetry");
+        assert!(
+            perf.direct_unpack_ms >= 1 && perf.direct_unpack_queued_peak_vols >= 1,
+            "DirectUnpack must extract the RAR4 set during download: {perf:?}"
+        );
+        assert_eq!(perf.par2_reread_bytes, 0);
+    }
+
+    // Part B: Non-blocking fast finalize with fallback `need_disk_crc32 = true` and a BAD whole-file
+    // `crc32=` trailer MUST still catch the corruption and fail the unprotected download!
+    {
+        let payload = deterministic_payload(404, 128 * 1024);
+        let (xml, mut bodies, mids) = NzbFixtureBuilder::new("bad_disk_crc")
+            .add_file(
+                NzbFileSpec::new("corrupt_whole.bin", &payload, 64 * 1024)
+                    .last_part_file_crc(Some(0xDEAD_BEEF)),
+            )
+            .build()
+            .into_parts();
+        let s1 = bodies.remove(&mids[0][0]).unwrap();
+        bodies.insert(mids[0][0].clone(), strip_part_crc_from_yenc(&s1));
+
+        let srv = MockNntpTestServer::spawn(bodies).await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .build();
+        let nzo_id = engine
+            .add_and_run_idle("bad_disk_crc.nzb", &xml, AddJobOptions::default())
+            .await;
+        let failed = engine.assert_history_failed(&nzo_id);
+        assert!(
+            failed.fail_message.contains("CRC32") || failed.fail_message.contains("Not on your"),
+            "expected failure on whole-file disk CRC32 mismatch, got: {}",
+            failed.fail_message
+        );
+    }
+}
