@@ -432,7 +432,7 @@
     // Refresh & staleness tracking
     lastSyncAt: null,
     lastSyncError: "",
-    refreshInFlight: false,
+    refreshInFlight: 0,
     pollTimer: null,
     sseConnected: false,
     channelSeq: {},
@@ -593,6 +593,9 @@
 
     let data = null;
     const text = await resp.text();
+    if (idSeq !== state.identitySeq || isTokenStale(tok)) {
+      return { stale: true, ok: false, httpStatus: resp.status, error: tr("Stale response ignored") };
+    }
     try {
       data = text ? JSON.parse(text) : {};
     } catch (_) {
@@ -621,6 +624,9 @@
   function clearAllSensitiveState() {
     state.identitySeq += 1;
     stopEventStream();
+    lastStatusFetch.clear();
+    state.refreshInFlight = 0;
+    deferredRefreshPending = deferredRenderPending = false;
     for (const ctrl of Object.values(state.channelAbort)) {
       try {
         ctrl.abort();
@@ -1840,19 +1846,44 @@
     }
   }
 
-  async function refreshActiveView(force = false) {
+  // Background diagnostics have very different costs and update frequencies.
+  // Navigation, user actions and manual refresh always bypass these intervals.
+  const lastStatusFetch = new Map();
+  function statusDue(mode, intervalMs, force) {
+    const now = performance.now();
+    if (!force && now - (lastStatusFetch.get(mode) ?? -Infinity) < intervalMs) return false;
+    lastStatusFetch.set(mode, now);
+    return true;
+  }
+
+  async function refreshActiveView(force = false, changes = null) {
     if (state.authStatus !== "authenticated") {
       renderAll();
       return;
     }
     if (state.refreshInFlight && !force) return;
-    state.refreshInFlight = true;
+    if (!changes) sseChanges.clear();
+    const identity = state.identitySeq;
+    state.refreshInFlight += 1;
     try {
       const prefs = window.NZB_PREFS.get();
       const tab = state.route.tab;
       const tasks = [];
 
-      // Always fetch lightweight queue header or current queue page so topbar speed/ETA/disk/status stays fresh
+      const configChanged = !changes || changes.has("config");
+      const historyChanged = !changes || changes.has("history");
+      const refreshStatus = tab === "status" &&
+        statusDue("fullstatus", 5000, configChanged || historyChanged || changes.has("activity"));
+      const speedOnly = changes?.size === 1 && changes.has("speed");
+      // The stream supplies speed, but not per-job progress, ETA or disk space.
+      // Keep fetching queue rows on Queue and periodically reconcile the status header.
+      if (speedOnly && tab !== "queue" && state.queue && !refreshStatus) {
+        state.queue.bytespersec = sseLastSnapshot.speed_bps;
+        window.NZB_VIEWS_MAIN?.renderHeaderAndAuth();
+        return;
+      }
+
+      // Fetch the current queue page or a lightweight header.
       const qParams =
         tab === "queue"
           ? {
@@ -1879,7 +1910,7 @@
       );
 
       // Search needs to know whether any indexer exists before it offers a search box.
-      if (tab === "search") {
+      if (tab === "search" && configChanged) {
         tasks.push(
           apiRequest("get_config", {}, { channel: "config" }).then((r) => {
             if (!r.stale && r.ok && r.data && r.data.config) state.config = r.data.config;
@@ -1897,7 +1928,7 @@
         );
       }
 
-      if (tab === "history") {
+      if (tab === "history" && historyChanged) {
         const hParams = {
           start: state.historyPage * prefs.historyPageSize,
           limit: prefs.historyPageSize,
@@ -1921,7 +1952,7 @@
         );
       }
 
-      if (tab === "config" && (force || !hasActiveInlineEdit())) {
+      if (tab === "config" && configChanged && (force || !hasActiveInlineEdit())) {
         const sec = state.route.configSection;
         tasks.push(
           apiRequest("get_config", {}, { channel: "config" }).then((r) => {
@@ -1961,38 +1992,51 @@
       }
 
       if (tab === "status") {
-        tasks.push(
-          apiRequest("fullstatus", {}, { channel: "status" }).then((r) => {
-            if (!r.stale && r.ok && r.data && r.data.status) {
-              state.status = r.data.status;
-              state.lastSyncAt = Math.floor(Date.now() / 1000);
-              state.lastSyncError = "";
-            }
-          }),
-          apiRequest("server_stats", {}, { channel: "server_stats" }).then((r) => {
-            if (!r.stale && r.ok) state.serverStats = r.data;
-          }),
-          apiRequest("telemetry_history", {}, { channel: "telemetry" }).then((r) => {
-            if (!r.stale && r.ok) state.telemetryHistory = r.data;
-          }),
-          apiRequest("orphans", {}, { channel: "orphans" }).then((r) => {
-            if (!r.stale && r.ok) state.orphans = r.data.orphans || [];
-          }),
-          apiRequest("get_logs", { limit: 120 }, { channel: "logs" }).then((r) => {
-            if (!r.stale && r.ok) state.logs = r.data;
-          })
-        );
+        // A configuration change may alter providers and the incomplete directory.
+        const invalidate = force || changes?.has("config");
+        if (refreshStatus) {
+          tasks.push(
+            apiRequest("fullstatus", {}, { channel: "status" }).then((r) => {
+              if (!r.stale && r.ok && r.data && r.data.status) {
+                state.status = r.data.status;
+                state.lastSyncAt = Math.floor(Date.now() / 1000);
+                state.lastSyncError = "";
+              }
+            })
+          );
+        }
+        const diagnostics = [
+          ["server_stats", "serverStats", 3000, "server_stats"],
+          ["telemetry_history", "telemetryHistory", 5000, "telemetry"],
+          ["orphans", "orphans", 60000, "orphans"],
+          ["get_logs", "logs", 5000, "logs"],
+        ];
+        for (const [mode, field, interval, channel] of diagnostics) {
+          if (!statusDue(mode, interval, invalidate)) continue;
+          const params = mode === "get_logs" ? { limit: 120 } : {};
+          tasks.push(apiRequest(mode, params, { channel }).then((r) => {
+            if (!r.stale && r.ok) state[field] = mode === "orphans" ? r.data.orphans || [] : r.data;
+          }));
+        }
       }
 
       await Promise.all(tasks);
-      if (!force && (isPointerDown || hasActiveSelectionInActivePanel())) {
+      if (identity !== state.identitySeq) return;
+      if (!force && shouldDeferBackgroundUpdate()) {
         deferredRenderPending = true;
       } else {
         deferredRenderPending = false;
-        renderAll();
+        if (changes && tasks.length === 1 && tab !== "queue" && tab !== "search") {
+          window.NZB_VIEWS_MAIN?.renderHeaderAndAuth();
+        } else {
+          renderAll();
+        }
       }
     } finally {
-      state.refreshInFlight = false;
+      if (identity === state.identitySeq) {
+        state.refreshInFlight -= 1;
+        if (!state.refreshInFlight && sseChanges.size) scheduleSseRefresh();
+      }
     }
   }
 
@@ -2006,6 +2050,8 @@
   let sseLastRefreshAt = 0;
   let sseBackoffIndex = 0;
   let sseLastSnapshot = null;
+  // Merge revisions across bursts and while a previous request is still running.
+  const sseChanges = new Set();
 
   function sseStreamingSupported() {
     return (
@@ -2051,8 +2097,11 @@
         deferredRefreshPending = true;
         return;
       }
+      if (state.refreshInFlight || !sseChanges.size) return;
       sseLastRefreshAt = Date.now();
-      refreshActiveView(false);
+      const changes = new Set(sseChanges);
+      sseChanges.clear();
+      refreshActiveView(false, changes);
     }, waitMs);
   }
 
@@ -2067,25 +2116,25 @@
     const prev = sseLastSnapshot;
     sseLastSnapshot = snap;
     if (!prev) return;
-    const keyChanged =
-      snap.paused !== prev.paused ||
-      snap.quota_paused !== prev.quota_paused ||
-      snap.pp_paused !== prev.pp_paused ||
-      snap.active_downloads !== prev.active_downloads ||
-      snap.pp_running !== prev.pp_running ||
-      snap.history_seq !== prev.history_seq ||
-      snap.config_revision !== prev.config_revision ||
-      snap.pending_restart !== prev.pending_restart ||
-      snap.state_seq !== prev.state_seq;
-    const speedChanged =
-      snap.speed_bps !== prev.speed_bps &&
-      (state.route.tab === "queue" || state.route.tab === "status");
-    if (keyChanged || speedChanged) {
-      scheduleSseRefresh();
+    if (snap.config_revision !== prev.config_revision || snap.pending_restart !== prev.pending_restart) {
+      sseChanges.add("config");
     }
+    if (snap.history_seq !== prev.history_seq || snap.pp_running !== prev.pp_running ||
+        (snap.pp_running && snap.state_seq !== prev.state_seq)) {
+      sseChanges.add("history");
+    }
+    if (snap.paused !== prev.paused || snap.quota_paused !== prev.quota_paused ||
+        snap.pp_paused !== prev.pp_paused || snap.active_downloads !== prev.active_downloads ||
+        snap.pp_running !== prev.pp_running) {
+      sseChanges.add("activity");
+    }
+    if (snap.state_seq !== prev.state_seq) sseChanges.add("queue");
+    if (snap.speed_bps !== prev.speed_bps && Number.isFinite(snap.speed_bps)) sseChanges.add("speed");
+    if (sseChanges.size) scheduleSseRefresh();
   }
 
   function stopEventStream(rearmPoll = false) {
+    sseChanges.clear();
     sseGen += 1;
     if (sseReconnectTimer) {
       if (typeof clearTimeout === "function") clearTimeout(sseReconnectTimer);

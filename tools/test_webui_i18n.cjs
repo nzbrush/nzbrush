@@ -144,7 +144,7 @@ test("switches validate retention and save all fields in one request", async () 
   assert.deepEqual(JSON.parse(params.value), fields);
 });
 
-function createWebUiHarness() {
+function createWebUiHarness(options = {}) {
   class MockFormData {
     constructor() {
       this.entries = [];
@@ -274,6 +274,7 @@ function createWebUiHarness() {
     AbortController,
     setTimeout,
     clearTimeout,
+    ...options,
     localStorage: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => store.set(k, String(v)),
@@ -888,4 +889,98 @@ test("wizard migration locks file input and options during apply while keeping p
   assert.equal(metadataReloads, 1);
   assert.equal(toasts.length, 1);
   assert.match(getEl("panel-wizard").innerHTML, /Setup wizard \(step 3 of 3\)/);
+});
+
+test("SSE bursts refresh only affected views and throttle expensive status requests", async () => {
+  let now = 0;
+  let stream;
+  let poll;
+  let held;
+  const timers = new Set();
+  const modes = [];
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const { window, document } = createWebUiHarness({
+    performance: { now: () => now },
+    TextDecoder,
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+    setInterval(fn, delay) { poll = { fn, delay }; return fn; },
+    clearInterval() { poll = null; },
+    async fetch(url) {
+      if (url.endsWith("/ui/events")) {
+        return { ok: true, body: new ReadableStream({ start(controller) { stream = controller; } }) };
+      }
+      const mode = new URL(url, "http://localhost").searchParams.get("mode");
+      modes.push(mode);
+      if (held) await held;
+      const body = { queue: { slots: [] }, history: { slots: [] }, status: {} };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    },
+  });
+  const app = window.NZB_APP;
+  window.NZB_VIEWS_MAIN = { renderHeaderAndAuth() {}, renderHistory() {}, renderQueue() {} };
+  app.state.authStatus = "authenticated";
+  app.state.route.tab = "status";
+  await app.refreshActiveView(true);
+  const all = ["queue", "fullstatus", "server_stats", "telemetry_history", "orphans", "get_logs"];
+  assert.deepEqual(modes.splice(0), all);
+  app.startPolling();
+  await tick();
+  const snapshot = { speed_bps: 0, history_seq: 0, state_seq: 0 };
+  const send = (patch) => {
+    Object.assign(snapshot, patch);
+    stream.enqueue(Buffer.from("event: state\ndata: " + JSON.stringify(snapshot) + "\n\n"));
+  };
+  async function flush() {
+    await tick();
+    for (const fn of [...timers]) {
+      timers.delete(fn);
+      fn();
+    }
+    await tick();
+    return modes.splice(0);
+  }
+  send({});
+  send({ speed_bps: 1024 });
+  assert.deepEqual(await flush(), []);
+  assert.equal(app.state.queue.bytespersec, 1024);
+  now = 5000;
+  send({ speed_bps: 2048 });
+  assert.deepEqual(await flush(), all.filter((m) => m !== "orphans"));
+  now = 60000;
+  send({ speed_bps: 4096 });
+  assert.deepEqual(await flush(), all);
+  await app.refreshActiveView(true);
+  assert.deepEqual(modes.splice(0), all);
+  app.state.route.tab = "history";
+  send({ state_seq: 1 });
+  assert.deepEqual(await flush(), ["queue"]);
+  send({ history_seq: 1 });
+  send({ speed_bps: 8192 });
+  assert.deepEqual(await flush(), ["queue", "history"]);
+  // A revision arriving after a request began must be handled once it completes.
+  let release;
+  held = new Promise((resolve) => { release = resolve; });
+  send({ state_seq: 2 });
+  assert.deepEqual(await flush(), ["queue"]);
+  send({ history_seq: 2 });
+  assert.deepEqual(await flush(), []);
+  release();
+  held = null;
+  assert.deepEqual(await flush(), ["queue", "history"]);
+  document.activeElement = { tagName: "INPUT", closest: () => true };
+  send({ history_seq: 3 });
+  assert.deepEqual(await flush(), []);
+  document.activeElement = null;
+  app.state.route.tab = "queue";
+  send({ speed_bps: 16384 });
+  assert.deepEqual(await flush(), ["queue"]);
+  stream.close();
+  await tick();
+  assert.equal(app.state.sseConnected, false);
+  assert.equal(poll.delay, window.NZB_PREFS.get().refreshSecs * 1000);
+  poll.fn();
+  await tick();
+  assert.deepEqual(modes, ["queue"]);
+  app.stopPolling();
 });
