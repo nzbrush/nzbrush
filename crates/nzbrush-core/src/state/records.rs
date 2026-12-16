@@ -1368,6 +1368,51 @@ fn compute_quota_retry_after_secs(
         .unwrap_or(window_secs as u64)
 }
 
+fn query_indexer_quota_window(
+    conn: &rusqlite::Connection,
+    indexer_id: &str,
+    limit: Option<u32>,
+    window_secs: i64,
+    now_secs: i64,
+) -> Result<(u32, Option<u64>)> {
+    let window_cutoff = now_secs.saturating_sub(window_secs);
+    let used_i64: i64 = conn
+        .query_row(
+            "SELECT COUNT(*)
+             FROM indexer_api_calls
+             WHERE indexer_id = ?1 AND called_at > ?2",
+            params![indexer_id, window_cutoff],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let used = u32::try_from(used_i64.max(0)).unwrap_or(u32::MAX);
+
+    let retry_after_secs = if let Some(max) = limit.filter(|&max| used >= max) {
+        let offset = i64::from(used.saturating_sub(max));
+        let nth_oldest: Option<i64> = conn
+            .query_row(
+                "SELECT called_at
+                 FROM indexer_api_calls
+                 WHERE indexer_id = ?1 AND called_at > ?2
+                 ORDER BY called_at ASC
+                 LIMIT 1 OFFSET ?3",
+                params![indexer_id, window_cutoff, offset],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Some(compute_quota_retry_after_secs(
+            nth_oldest,
+            window_secs,
+            now_secs,
+        ))
+    } else {
+        None
+    };
+
+    Ok((used, retry_after_secs))
+}
+
 impl StateStore {
     /// Atomically prune expired retention rows, check the indexer's rolling-window call count,
     /// and insert a new call record if within `limit`.
@@ -1381,7 +1426,6 @@ impl StateStore {
     ) -> Result<IndexerApiQuotaReservation> {
         let (effective_hours, window_secs) = effective_quota_window_secs(window_hours);
         let retention_cutoff = now_secs.saturating_sub(INDEXER_QUOTA_MAX_RETENTION_SECS);
-        let window_cutoff = now_secs.saturating_sub(window_secs);
 
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1394,29 +1438,17 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
-        let (used_i64, oldest): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT COUNT(*), MIN(called_at)
-                 FROM indexer_api_calls
-                 WHERE indexer_id = ?1 AND called_at > ?2",
-                params![indexer_id, window_cutoff],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(db_err)?;
-        let used = u32::try_from(used_i64.max(0)).unwrap_or(u32::MAX);
+        let (used, retry_after_secs) =
+            query_indexer_quota_window(&tx, indexer_id, limit, window_secs, now_secs)?;
 
-        if let Some(max) = limit {
-            if used >= max {
-                let retry_after_secs =
-                    compute_quota_retry_after_secs(oldest, window_secs, now_secs);
-                tx.commit().map_err(db_err)?;
-                return Ok(IndexerApiQuotaReservation::Exceeded {
-                    used,
-                    limit: max,
-                    window_hours: effective_hours,
-                    retry_after_secs,
-                });
-            }
+        if let (Some(max), Some(retry_after_secs)) = (limit, retry_after_secs) {
+            tx.commit().map_err(db_err)?;
+            return Ok(IndexerApiQuotaReservation::Exceeded {
+                used,
+                limit: max,
+                window_hours: effective_hours,
+                retry_after_secs,
+            });
         }
 
         tx.execute(
@@ -1456,30 +1488,11 @@ impl StateStore {
         now_secs: i64,
     ) -> Result<IndexerApiQuotaStatus> {
         let (effective_hours, window_secs) = effective_quota_window_secs(window_hours);
-        let window_cutoff = now_secs.saturating_sub(window_secs);
-
         let conn = self.read_conn();
-        let (used_i64, oldest): (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT COUNT(*), MIN(called_at)
-                 FROM indexer_api_calls
-                 WHERE indexer_id = ?1 AND called_at > ?2",
-                params![indexer_id, window_cutoff],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(db_err)?;
-        let used = u32::try_from(used_i64.max(0)).unwrap_or(u32::MAX);
+        let (used, retry_after_secs) =
+            query_indexer_quota_window(&conn, indexer_id, limit, window_secs, now_secs)?;
         let remaining = limit.map(|l| l.saturating_sub(used));
-        let exceeded = limit.is_some_and(|l| used >= l);
-        let retry_after_secs = if exceeded {
-            Some(compute_quota_retry_after_secs(
-                oldest,
-                window_secs,
-                now_secs,
-            ))
-        } else {
-            None
-        };
+        let exceeded = retry_after_secs.is_some();
 
         Ok(IndexerApiQuotaStatus {
             used,
@@ -1793,5 +1806,68 @@ mod indexer_quota_tests {
                 .used,
             1
         );
+    }
+
+    #[test]
+    fn lowered_limit_reports_exact_retry_after_when_used_exceeds_limit() {
+        let store = StateStore::open("").unwrap();
+
+        for ts in [1_000i64, 1_600, 2_000] {
+            assert!(matches!(
+                store
+                    .try_reserve_indexer_api_call("idx-lower", Some(3), 1, "search", ts)
+                    .unwrap(),
+                IndexerApiQuotaReservation::Allowed { .. }
+            ));
+        }
+
+        // At t=2400 with limit lowered from 3 to 2: expiring t=1000 at t=4600 still leaves 2 >= 2.
+        // A slot only opens when the 2nd oldest call (t=1600) expires at t=5200 (retry_after = 2800s).
+        let st = store
+            .indexer_api_quota_status("idx-lower", Some(2), 1, 2_400)
+            .unwrap();
+        assert_eq!(st.used, 3);
+        assert_eq!(st.limit, Some(2));
+        assert_eq!(st.remaining, Some(0));
+        assert!(st.exceeded);
+        assert_eq!(st.retry_after_secs, Some(2_800));
+
+        assert!(matches!(
+            store
+                .try_reserve_indexer_api_call("idx-lower", Some(2), 1, "search", 2_400)
+                .unwrap(),
+            IndexerApiQuotaReservation::Exceeded {
+                used: 3,
+                limit: 2,
+                window_hours: 1,
+                retry_after_secs: 2_800,
+            }
+        ));
+
+        // At t=4600 (after 1st call expires): 2 calls remain >= 2; retry_after = 600s until t=5200.
+        assert!(matches!(
+            store
+                .try_reserve_indexer_api_call("idx-lower", Some(2), 1, "search", 4_600)
+                .unwrap(),
+            IndexerApiQuotaReservation::Exceeded {
+                used: 2,
+                limit: 2,
+                window_hours: 1,
+                retry_after_secs: 600,
+            }
+        ));
+
+        // At t=5200 (exact retry_after from t=2400): slot opens immediately.
+        assert!(matches!(
+            store
+                .try_reserve_indexer_api_call("idx-lower", Some(2), 1, "search", 5_200)
+                .unwrap(),
+            IndexerApiQuotaReservation::Allowed {
+                used: 2,
+                limit: Some(2),
+                window_hours: 1,
+                ..
+            }
+        ));
     }
 }
