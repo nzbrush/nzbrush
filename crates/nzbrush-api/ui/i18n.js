@@ -271,6 +271,19 @@
       }
       return `${this.formatBytes(n)}/s`;
     },
+    scriptOptions(scripts) {
+      return (scripts || ["None"]).map((name) => [name, name === "None" ? this.t("None (Disabled)") : name]);
+    },
+    formatQuotaWait(secs) {
+      const seconds = Math.max(0, Math.ceil(Number(secs) || 0));
+      const unit = (n, unit) => new Intl.NumberFormat(this.locale(), { style: "unit", unit, unitDisplay: "short" }).format(n);
+      if (seconds < 60) return unit(seconds, "second");
+      // Round up so the displayed wait never suggests retrying before a slot is available.
+      const minutes = Math.ceil(seconds / 60);
+      if (minutes < 60) return unit(minutes, "minute");
+      const hours = unit(Math.floor(minutes / 60), "hour");
+      return minutes % 60 ? `${hours} ${unit(minutes % 60, "minute")}` : hours;
+    },
     formatDuration(secs) {
       const s = Math.max(0, Math.floor(Number(secs || 0)));
       const h = Math.floor(s / 3600);

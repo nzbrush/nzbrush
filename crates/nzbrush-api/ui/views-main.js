@@ -684,7 +684,7 @@
         ${uiSelect({ id: "edit-job-cat", label: I18N.t("Category"), options: st.cats, selected: slot.cat })}
         ${uiSelect({ id: "edit-job-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: slot.priority, withCode: false, matchLabel: true }) })}
         ${uiSelect({ id: "edit-job-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: Number(slot.pp) }) })}
-        ${uiSelect({ id: "edit-job-script", label: I18N.t("Script"), options: st.scripts, selected: slot.script || "None" })}
+        ${uiSelect({ id: "edit-job-script", label: I18N.t("Script"), options: I18N.scriptOptions(st.scripts), selected: slot.script || "None" })}
       </div>
     `;
     APP.openModal({
@@ -814,7 +814,7 @@
           <summary><span>${esc(I18N.t("Job options"))}</span> <span class="muted" id="add-options-summary"></span></summary>
           <div class="grid-3">
             <label class="field"><span>${esc(I18N.t("Job name"))}</span><input id="add-name" type="text" placeholder="${esc(I18N.t("From the file name"))}" /></label>
-            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="text" placeholder="None" autocomplete="off" /></label>
+            <label class="field"><span>${esc(I18N.t("Archive password"))}</span><input id="add-pw" type="text" placeholder="${esc(I18N.t("Optional"))}" autocomplete="off" /></label>
             <label class="field"><span>${esc(I18N.t("Category"))}</span><select id="add-cat"></select></label>
             ${uiSelect({ id: "add-prio", label: I18N.t("Priority"), optionsHtml: APP.priorityOptions({ selected: 0, prefix: [-100, I18N.t("Default")] }) })}
             ${uiSelect({ id: "add-pp", label: I18N.t("statusPostProcessing"), optionsHtml: APP.ppOptions({ selected: -1, prefix: [-1, I18N.t("Default (inherit)")] }) })}
@@ -1064,7 +1064,7 @@
     const scSel = document.getElementById("add-script");
     if (scSel) {
       const prev = scSel.value;
-      const nextHtml = `<option value="Default">${esc(I18N.t("Default (inherit)"))}</option>` + uiOptions(st.scripts);
+      const nextHtml = `<option value="Default">${esc(I18N.t("Default (inherit)"))}</option>` + uiOptions(I18N.scriptOptions(st.scripts));
       if (scSel.dataset.optSig !== nextHtml) {
         scSel.dataset.optSig = nextHtml;
         scSel.innerHTML = nextHtml;
@@ -1292,7 +1292,7 @@
               document.getElementById("retry-err").textContent = res.error || I18N.t("Retry failed");
               return true;
             }
-            APP.showToast(`Retrying "${item.name}" as ${(res.data && res.data.nzo_id) || item.nzo_id}.`, "ok");
+            APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id }), "ok");
             await APP.refreshActiveView(true);
           },
         },
@@ -1343,19 +1343,6 @@
   }
 
   /* ==================== INDEXER SEARCH ==================== */
-  function formatDurationShort(secs) {
-    const s = Math.max(0, Math.floor(Number(secs || 0)));
-    if (s >= 3600) {
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      return m === 0 ? `${h}h` : `${h}h ${m}m`;
-    }
-    if (s >= 60) {
-      return `${Math.floor(s / 60)}m`;
-    }
-    return "<1m";
-  }
-
   let lastSearchRender = null;
 
   function renderSearch() {
@@ -1446,22 +1433,22 @@
         // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
       } else if (!items.length) {
         banners.push(
-          `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: queriedCount }))}</span></div>`
+          `<div class="banner info"><span>${esc(I18N.t("No results. Indexers queried: {n}.", { n: queriedCount }))}</span></div>`
         );
       } else {
         banners.push(
-          `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: queriedCount }))}</span></div>`
+          `<div class="banner ok"><span>${esc(I18N.t("Results: {count}. Indexers queried: {n}.", { count: items.length, n: queriedCount }))}</span></div>`
         );
       }
       if (quotaSkipped.length > 0) {
         const skippedList = quotaSkipped
           .map((s) =>
-            I18N.t("{name} ({used}/{limit} in {hours}h, resets in {wait})", {
+            I18N.t("{name} ({used}/{limit} in {hours}h, next request in {wait})", {
               name: s.indexer,
               used: s.used,
               limit: s.limit,
               hours: s.window_hours,
-              wait: formatDurationShort(s.retry_after_secs),
+              wait: I18N.formatQuotaWait(s.retry_after_secs),
             })
           )
           .join(" | ");
@@ -1776,7 +1763,7 @@
     } else if (act === "retry") {
       const r = await APP.apiRequest("retry", { value: id }, { method: "POST" });
       if (!r.ok) APP.showToast(r.error, "danger", true);
-      else APP.showToast(`Retrying "${item ? item.name : id}" as ${(r.data && r.data.nzo_id) || id}`, "ok");
+      else APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item ? item.name : id, id: (r.data && r.data.nzo_id) || id }), "ok");
       await APP.refreshActiveView(true);
     } else if (act === "cancel-pp") {
       await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
@@ -2147,7 +2134,7 @@
       } else {
         const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
         btn.textContent = `${I18N.stageLabel("Queued")} (${id.slice(-6)})`;
-        APP.showToast(`Enqueued "${title}" as ${id}`, "ok");
+        APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: title, id }), "ok");
       }
     });
   }

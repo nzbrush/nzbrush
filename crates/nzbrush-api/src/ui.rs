@@ -300,6 +300,31 @@ mod tests {
             let catalog: Catalog = serde_json::from_str(json).unwrap();
             assert!(LOCALES.contains(json), "missing bundle for {lang}");
             assert!(reference.keys().eq(catalog.keys()), "key mismatch: {lang}");
+            // Examples must still work when typed into the UI. Some locales
+            // use a narrow non-breaking space before the percent sign.
+            let speed: String = catalog["Speed limit (5M, 50%)"]
+                .split_whitespace()
+                .collect();
+            assert!(
+                speed.contains("5M") && speed.contains("50%"),
+                "{lang}: {speed}"
+            );
+            assert!(
+                catalog["Encrypted Archive Policy (pause_on_pwrar)"].contains("pause_on_pwrar"),
+                "{lang}: translated config key"
+            );
+            for source in [
+                "Next request in {wait}",
+                "{name} ({used}/{limit} in {hours}h, next request in {wait})",
+                "No results. Indexers queried: {n}.",
+                "Results: {count}. Indexers queried: {n}.",
+            ] {
+                assert!(catalog.contains_key(source), "{lang}: missing {source}");
+                assert!(
+                    MAIN_JS.contains(source) || CONFIG_JS.contains(source),
+                    "unused UI message: {source}"
+                );
+            }
             for (key, value) in &catalog {
                 assert!(!value.trim().is_empty(), "{lang}: {key}");
                 assert_eq!(fields(key), fields(value), "{lang}: {key}");

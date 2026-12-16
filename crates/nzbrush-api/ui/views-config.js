@@ -349,7 +349,7 @@
         selector: "#btn-revoke-all-sessions",
         onClick: async () => {
           const r = await APP.apiRequest("revoke_session", { id: "all" }, { method: "POST" });
-          if (r.ok) APP.showToast(`Revoked ${r.data.revoked} session(s).`, "ok");
+          if (r.ok) APP.showToast(I18N.t("Sessions revoked: {n}", { n: r.data.revoked }), "ok");
           await APP.refreshActiveView(true);
         },
       },
@@ -628,7 +628,7 @@
         selector: "[data-srv-toggle]",
         mode: "set_server",
         params: (btn) => ({ name: btn.dataset.srvToggle, enabled: btn.dataset.enabled === "1" ? "0" : "1" }),
-        okMsg: (_r, btn) => `Provider "${btn.dataset.srvToggle}" ${btn.dataset.enabled === "1" ? "disabled" : "enabled"}.`,
+        okMsg: (_r, btn) => `${btn.dataset.srvToggle} · ${I18N.t(btn.dataset.enabled === "1" ? "Disabled" : "Enabled")}`,
       },
       {
         selector: "[data-srv-test]",
@@ -636,7 +636,7 @@
           btn.disabled = true;
           const r = await APP.apiRequest("test_server", { name: btn.dataset.srvTest }, { method: "POST" });
           const tr = (r.data && r.data.result) || { ok: false, category: "error", message: r.error };
-          APP.showToast(`Test ${btn.dataset.srvTest} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
+          APP.showToast(`${I18N.t("Test")} ${btn.dataset.srvTest} [${tr.category}]: ${tr.message}`, tr.ok ? "ok" : "danger", !tr.ok);
           btn.disabled = false;
         },
       },
@@ -850,8 +850,8 @@
             <h2>${esc(I18N.t("Post-Processing, Naming & Archives"))}</h2>
             ${ppChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
-              ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: scripts, selected: m.pre_script || "None" })}
-              ${uiSelect({ id: "sw-endscript", param: "end_queue_script", label: I18N.t("End-of-Queue Script"), options: scripts, selected: m.end_queue_script || "None" })}
+              ${uiSelect({ id: "sw-prescript", param: "pre_script", label: I18N.t("Pre-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.pre_script || "None" })}
+              ${uiSelect({ id: "sw-endscript", param: "end_queue_script", label: I18N.t("End-of-Queue Script"), options: I18N.scriptOptions(scripts), selected: m.end_queue_script || "None" })}
             </div>
           </div>
         </div>
@@ -1075,7 +1075,7 @@
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${c.enabled ? "ok" : "warn"}">${c.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
               <td data-label="${esc(I18N.t("Actions"))}">
                 <div class="action-group">
-                  <button type="button" class="secondary sm" data-n-test="${esc(c.name)}">${esc(I18N.t("Test Saved"))}</button>
+                  <button type="button" class="secondary sm" data-n-test="${esc(c.name)}">${esc(I18N.t("Test saved channel"))}</button>
                   <button type="button" class="secondary danger sm" data-n-del="${esc(c.name)}">${esc(I18N.t("delete"))}</button>
                 </div>
               </td>
@@ -1147,7 +1147,7 @@
           : k === "apprise"
           ? uiField({ id: "n-apprise-urls", param: "urls", type: "textarea", label: I18N.t("Apprise URLs (one per line)"), placeholder: "json://127.0.0.1:9999/apprise", style: "grid-column:1/-1;" })
           : k === "script"
-          ? uiSelect({ id: "n-script-name", param: "script_name", label: I18N.t("Script"), options: APP.state.scripts || ["None"] })
+          ? uiSelect({ id: "n-script-name", param: "script_name", label: I18N.t("Script"), options: I18N.scriptOptions(APP.state.scripts) })
           : k === "desktop"
           ? `<div class="muted">${esc(I18N.t("Uses native OS desktop notification mechanism when available on the daemon host."))}</div>`
           : uiField({ id: "n-url", param: "url", type: "url", label: I18N.t("Webhook URL"), placeholder: "http://127.0.0.1:9999/hook", style: "grid-column:1/-1;" });
@@ -1199,8 +1199,8 @@
         selector: "[data-n-test]",
         mode: "test_notification",
         params: (b) => ({ name: b.dataset.nTest, use_saved: "1" }),
-        okMsg: (_r, b) => `Test (saved) succeeded for "${b.dataset.nTest}"`,
-        errMsg: (r) => `Test (saved) failed: ${(r.data && r.data.record && r.data.record.error) || r.error}`,
+        okMsg: (_r, b) => I18N.t("Test notification sent to “{name}”", { name: b.dataset.nTest }),
+        errMsg: (r) => `${I18N.t("Test failed")}: ${(r.data && r.data.record && r.data.record.error) || r.error}`,
       },
       delBinding("[data-n-del]", "nDel", I18N.t("notification channel"), "del_notification"),
     ]);
@@ -1338,7 +1338,7 @@
                   <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
                   <button type="button" class="secondary sm" data-rss-read="${fn}">${esc(I18N.t("Read Now"))}</button>
                   <button type="button" class="ok sm" data-rss-force="${fn}">${esc(I18N.t("Force Download"))}</button>
-                  <button type="button" class="secondary sm" data-rss-clear="${fn}">${esc(I18N.t("Clear Downloaded"))}</button>
+                  <button type="button" class="secondary sm" data-rss-clear="${fn}">${esc(I18N.t("Clear RSS item history"))}</button>
                   <button type="button" class="secondary danger sm" data-rss-del="${fn}">${esc(I18N.t("delete"))}</button>
                 </div>
               </td>
@@ -1485,9 +1485,9 @@
         },
       },
       { selector: "[data-rss-preview]", onClick: (b) => runRssPreview({ name: b.dataset.rssPreview }) },
-      { selector: "[data-rss-read]", mode: "rss_read", params: (b) => ({ name: b.dataset.rssRead }), refresh: false, okMsg: (r, b) => `Read "${b.dataset.rssRead}": ${(r.data.report.items_enqueued || []).length} enqueued, ${r.data.report.items_seen} seen.` },
-      { selector: "[data-rss-force]", mode: "rss_force_download", params: (b) => ({ name: b.dataset.rssForce }), refresh: false, okMsg: (r, b) => `Force-downloaded ${(r.data.report.items_enqueued || []).length} matched item(s) from "${b.dataset.rssForce}".` },
-      { selector: "[data-rss-clear]", mode: "rss_clear_downloaded", params: (b) => ({ name: b.dataset.rssClear }), refresh: false, okMsg: (r, b) => `Cleared ${r.data.cleared} stored RSS item marker(s) for "${b.dataset.rssClear}".` },
+      { selector: "[data-rss-read]", mode: "rss_read", params: (b) => ({ name: b.dataset.rssRead }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS items seen: {seen}, queued: {queued}", { name: b.dataset.rssRead, seen: r.data.report.items_seen, queued: (r.data.report.items_enqueued || []).length }) },
+      { selector: "[data-rss-force]", mode: "rss_force_download", params: (b) => ({ name: b.dataset.rssForce }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — matching items queued: {n}", { name: b.dataset.rssForce, n: (r.data.report.items_enqueued || []).length }) },
+      { selector: "[data-rss-clear]", mode: "rss_clear_downloaded", params: (b) => ({ name: b.dataset.rssClear }), refresh: false, okMsg: (r, b) => I18N.t("“{name}” — RSS history entries cleared: {n}", { name: b.dataset.rssClear, n: r.data.cleared }) },
       delBinding("[data-rss-del]", "rssDel", I18N.t("RSS feed"), "del_rss", {
         onDeleted: (name) => { if (editingRssName === name) editingRssName = null; },
       }),
@@ -1513,19 +1513,6 @@
   }
 
   /* ==================== 10. INDEXERS ==================== */
-  function formatDurationShort(secs) {
-    const s = Math.max(0, Math.floor(Number(secs || 0)));
-    if (s >= 3600) {
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      return m === 0 ? `${h}h` : `${h}h ${m}m`;
-    }
-    if (s >= 60) {
-      return `${Math.floor(s / 60)}m`;
-    }
-    return "<1m";
-  }
-
   function clearIndexerSecretInput() {
     const el = document.getElementById("idx-key");
     if (el) {
@@ -1534,6 +1521,13 @@
     }
     const chk = document.getElementById("idx-clear-key");
     if (chk) chk.checked = false;
+  }
+
+  function indexerTestSummary(data) {
+    return I18N.t("Indexer reachable. Sample results: {count} ({ms} ms)", {
+      count: data.items_found,
+      ms: data.latency_ms,
+    });
   }
 
   function renderIndexers(host, cfg, lockBanner) {
@@ -1596,7 +1590,7 @@
                       : "ok";
                     const retryHint =
                       i.api_limit_exceeded && i.api_limit_retry_after_secs != null
-                        ? I18N.t("Resets in {wait}", { wait: formatDurationShort(i.api_limit_retry_after_secs) })
+                        ? I18N.t("Next request in {wait}", { wait: I18N.formatQuotaWait(i.api_limit_retry_after_secs) })
                         : "";
                     return `<span class="pill ${cls}"${retryHint ? ` title="${esc(retryHint)}"` : ""}>${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
                   })()
@@ -1894,7 +1888,7 @@
             await APP.refreshActiveView(true);
           } else {
             out.innerHTML = r.ok
-              ? `<div class="banner ok" role="status"><span>${esc(r.data.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
+              ? `<div class="banner ok" role="status"><span>${esc(indexerTestSummary(r.data))} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
               : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
           }
           btn.disabled = false;
@@ -1905,7 +1899,7 @@
         mode: "test_indexer",
         params: (b) => ({ name: b.dataset.idxTest }),
         refresh: false,
-        okMsg: (r) => r.data.message,
+        okMsg: (r, b) => `${b.dataset.idxTest} · ${indexerTestSummary(r.data)}`,
         errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}`,
       },
       {
@@ -2003,12 +1997,12 @@
           const key = btn.dataset.specSave;
           const input = host.querySelector(`[data-spec-input="${CSS.escape(key)}"]`);
           if ((await saveMiscPair(key, input ? input.value : "")).ok) {
-            APP.showToast(`Saved ${key}.`, "ok");
+            APP.showToast(`${key} · ${I18N.t("Saved")}`, "ok");
             await APP.refreshActiveView(true);
           }
         },
       },
-      { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (_r, btn) => `Reset ${btn.dataset.specReset} to default.` },
+      { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (_r, btn) => I18N.t("Restored default for {key}", { key: btn.dataset.specReset }) },
     ]);
   }
 

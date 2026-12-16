@@ -347,7 +347,7 @@
       headers: [I18N.t("Server"), I18N.t("State"), I18N.t("Active / Max"), I18N.t("networkSpeed"), I18N.t("Error")],
       emptyText: I18N.t("No servers configured."),
       rows: servers.map(
-        (sv) => `<tr><td>${esc(sv.servername)}</td><td><span class="pill ${sv.serveractive ? "ok" : "warn"}">${sv.serveractive ? "Enabled" : I18N.t("Disabled")}</span></td><td>${sv.serveractiveconn} / ${sv.servertotalconn}</td><td>${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td class="field-error">${esc(sv.servererror || "")}</td></tr>`
+        (sv) => `<tr><td>${esc(sv.servername)}</td><td><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td>${sv.serveractiveconn} / ${sv.servertotalconn}</td><td>${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td class="field-error">${esc(sv.servererror || "")}</td></tr>`
       ),
     });
     const serversHost = document.getElementById("st-servers-host");
