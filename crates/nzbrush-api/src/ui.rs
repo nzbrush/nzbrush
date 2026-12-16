@@ -189,7 +189,7 @@ pub async fn ui_index_handler(State(engine): State<Arc<NzbEngine>>) -> Response 
         .replace("/*__STATUS_JS__*/", STATUS_JS);
 
     let csp = format!(
-        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
     );
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&csp) {
@@ -348,6 +348,61 @@ mod tests {
         assert!(
             !MAIN_JS.contains(r#"if (cat && cat !== "*") p.cat = cat;"#),
             "collectSharedAddParams must not drop explicit Default (*) selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_index_csp_allows_external_thumbnails_while_keeping_other_directives_strict() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let cfg = nzbrush_core::config::Config::with_base_dir(tmp.path().join("data"));
+        cfg.save_toml(&cfg_path).unwrap();
+        let engine = NzbEngine::with_config_path(cfg, cfg_path).unwrap();
+
+        let resp = ui_index_handler(State(engine)).await;
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .expect("ui_index_handler must emit Content-Security-Policy header");
+
+        let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+        assert!(
+            directives.contains(&"img-src 'self' data: https: http:"),
+            "img-src must allow self, data:, https:, and http: thumbnails: {csp}"
+        );
+        assert!(
+            directives.contains(&"default-src 'self'"),
+            "default-src must stay strictly 'self': {csp}"
+        );
+        assert!(
+            directives.iter().any(|d| {
+                d.starts_with("script-src 'nonce-")
+                    && !d.contains("unsafe-inline")
+                    && !d.contains("https:")
+                    && !d.contains("http:")
+            }),
+            "script-src must remain nonce-only: {csp}"
+        );
+        assert!(
+            directives.contains(&"style-src 'self' 'unsafe-inline'"),
+            "style-src must remain unchanged: {csp}"
+        );
+        assert!(
+            directives.contains(&"connect-src 'self'"),
+            "connect-src must stay strictly 'self': {csp}"
+        );
+        assert!(
+            directives.contains(&"frame-ancestors 'self'"),
+            "frame-ancestors must stay strictly 'self': {csp}"
+        );
+        assert!(
+            directives.contains(&"base-uri 'self'"),
+            "base-uri must stay strictly 'self': {csp}"
+        );
+        assert!(
+            directives.contains(&"form-action 'self'"),
+            "form-action must stay strictly 'self': {csp}"
         );
     }
 }

@@ -1354,13 +1354,15 @@
     const items = d.items || [];
     const errors = d.errors || [];
     const quotaSkipped = Array.isArray(d.quota_skipped) ? d.quota_skipped : [];
+    const enabledCount = Number(d.enabled_indexers || 0);
+    const queriedCount = Math.max(0, enabledCount - quotaSkipped.length);
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
     const banners = [];
     if (d.enabled === false) {
       banners.push(
         `<div class="banner warn"><span>${esc(I18N.t("Global indexer search is disabled (enable under Config → Indexers)."))}</span></div>`
       );
-    } else if (d.enabled_indexers === 0) {
+    } else if (enabledCount === 0) {
       banners.push(
         `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
       );
@@ -1373,15 +1375,15 @@
         banners.push(
           `<div class="banner warn"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span></div>`
         );
-      } else if (!items.length && quotaSkipped.length >= d.enabled_indexers) {
+      } else if (queriedCount === 0 && quotaSkipped.length > 0 && !items.length) {
         // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
       } else if (!items.length) {
         banners.push(
-          `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: d.enabled_indexers }))}</span></div>`
+          `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: queriedCount }))}</span></div>`
         );
       } else {
         banners.push(
-          `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: d.enabled_indexers }))}</span></div>`
+          `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: queriedCount }))}</span></div>`
         );
       }
       if (quotaSkipped.length > 0) {
@@ -1404,11 +1406,13 @@
     statusBox.innerHTML =
       banners.length > 1 ? `<div class="search-status-stack">${banners.join("")}</div>` : banners.join("");
 
+    const isHttpsPage = !!(window.location && window.location.protocol === "https:");
+    const thumbSchemeRe = isHttpsPage ? /^https:\/\//i : /^https?:\/\//i;
     tbody.innerHTML = items.length
       ? items
           .map((it) => {
             const thumb =
-              typeof it.thumbnail_url === "string" && /^https?:\/\//i.test(it.thumbnail_url)
+              typeof it.thumbnail_url === "string" && thumbSchemeRe.test(it.thumbnail_url)
                 ? it.thumbnail_url
                 : "";
             const titleCell = thumb
