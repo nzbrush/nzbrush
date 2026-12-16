@@ -7,6 +7,7 @@
   const CFG_MODES = { setServer: "mode=set_server", setCat: "mode=set_category" };
   void CFG_MODES;
 
+  let creatingSection = null;
   let editingServerName = null;
   let editingCatName = null;
   let editingRssName = null;
@@ -15,6 +16,13 @@
   let rssPreviewData = null;
   let lastRenderedSection = null;
   let lastConfigHash = null;
+
+  function focusSoon(id) {
+    setTimeout(() => {
+      const el = document.getElementById(id);
+      if (el && typeof el.focus === "function") el.focus();
+    }, 0);
+  }
 
   const exposureOptions = () => [
     [0, I18N.t("0 - Local network only")],
@@ -468,6 +476,7 @@
     const sStats = (APP.state.serverStats && APP.state.serverStats.servers) || {};
     const liveByName = Object.fromEntries(((APP.state.status && APP.state.status.servers) || []).map((ls) => [ls.servername, ls]));
     const editing = editingServerName ? servers.find((s) => s.name === editingServerName) || null : null;
+    const showServerForm = creatingSection === "server" || Boolean(editing);
 
     host.innerHTML = `
       ${lockBanner}
@@ -475,7 +484,7 @@
         <div class="row-between">
           <h2>${esc(I18N.t("NNTP Providers"))} (${servers.length})</h2>
           <div class="row">
-            <button type="button" class="secondary sm" id="btn-srv-new">${esc(I18N.t("New Provider"))}</button>
+            <button type="button" class="secondary sm" id="btn-srv-new">${esc(I18N.t("Add Provider"))}</button>
             <button type="button" class="secondary sm" id="btn-srv-reset-all">${esc(I18N.t("Reset All Stats"))}</button>
           </div>
         </div>
@@ -525,10 +534,12 @@
         })}
       </div>
 
-      <div class="card">
+      ${
+        showServerForm
+          ? `<div class="card">
         <div class="row-between">
-          <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: editing.name })) : I18N.t("Add News Server Provider")}</h2>
-          ${editing ? `<button type="button" class="secondary sm" id="btn-srv-cancel-edit">${esc(I18N.t("Cancel Edit"))}</button>` : ""}
+          <h2>${editing ? esc(I18N.t("Edit provider: {name}", { name: editing.name })) : esc(I18N.t("Add Provider"))}</h2>
+          <button type="button" class="secondary sm" id="btn-srv-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
         </div>
         <p class="muted">${
           editing
@@ -569,7 +580,9 @@
             <button type="button" class="secondary" id="btn-srv-test-form">${esc(I18N.t("Test Connection (No Save)"))}</button>
           </div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
     `;
 
     const srvForm = document.getElementById("cfg-server-form");
@@ -585,9 +598,32 @@
     };
 
     APP.bindActionButtons(host, [
-      { selector: "#btn-srv-new, #btn-srv-cancel-edit", onClick: () => { editingServerName = null; invalidateAndRender(); } },
+      {
+        selector: "#btn-srv-new",
+        onClick: () => {
+          editingServerName = null;
+          creatingSection = "server";
+          invalidateAndRender();
+          focusSoon("srv-name");
+        },
+      },
+      {
+        selector: "#btn-srv-cancel-edit",
+        onClick: () => {
+          editingServerName = null;
+          creatingSection = null;
+          invalidateAndRender();
+        },
+      },
       { selector: "#btn-srv-reset-all", mode: "reset_server_stats", params: { server: "all", scope: "all" }, okMsg: I18N.t("Reset all server statistics.") },
-      { selector: "[data-srv-edit]", onClick: (btn) => { editingServerName = btn.dataset.srvEdit; invalidateAndRender(); } },
+      {
+        selector: "[data-srv-edit]",
+        onClick: (btn) => {
+          creatingSection = null;
+          editingServerName = btn.dataset.srvEdit;
+          invalidateAndRender();
+        },
+      },
       {
         selector: "[data-srv-toggle]",
         mode: "set_server",
@@ -627,16 +663,19 @@
       },
     ]);
 
-    bindPostForm(srvForm, "set_server", {
-      params: buildServerParams,
-      errMsg: (r) => r.error || I18N.t("Failed to save provider"),
-      refreshOnError: false,
-      onSuccess: (_r, p) => {
-        editingServerName = p.name;
-        lastConfigHash = null;
-      },
-      okMsg: (_r, p) => I18N.t("Saved provider “{name}”.", { name: p.name }),
-    });
+    if (srvForm) {
+      bindPostForm(srvForm, "set_server", {
+        params: buildServerParams,
+        errMsg: (r) => r.error || I18N.t("Failed to save provider"),
+        refreshOnError: false,
+        onSuccess: () => {
+          creatingSection = null;
+          editingServerName = null;
+          lastConfigHash = null;
+        },
+        okMsg: (_r, p) => I18N.t("Saved provider “{name}”.", { name: p.name }),
+      });
+    }
   }
 
   /* ==================== 4. CATEGORIES ==================== */
@@ -657,11 +696,15 @@
     }
 
     const scriptOpts = [["inherit", I18N.t("Inherit global default")], ...scripts.map((s) => [s, s === "None" ? I18N.t("None (explicitly disable script)") : s])];
+    const showCatForm = creatingSection === "categories" || Boolean(editCat);
 
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
-        <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
+        <div class="row-between">
+          <h2>${esc(I18N.t("Categories"))} (${cats.length})</h2>
+          <button type="button" class="secondary sm" id="btn-cat-new">${esc(I18N.t("Add Category"))}</button>
+        </div>
         <p class="muted">${esc(I18N.t("End the category path with * to extract directly into that folder without creating a job subfolder."))}
           ${esc(I18N.t("Script environment variable prefixes"))}: <code>${esc(prefixes)}</code></p>
         ${uiTable({
@@ -686,8 +729,13 @@
         })}
       </div>
 
-      <div class="card">
-        <h2>${editCat ? esc(I18N.t("Edit category: {name}", { name: editCat.name })) : I18N.t("Add / Update Category")}</h2>
+      ${
+        showCatForm
+          ? `<div class="card">
+        <div class="row-between">
+          <h2>${editCat ? esc(I18N.t("Edit category: {name}", { name: editCat.name })) : esc(I18N.t("Add Category"))}</h2>
+          <button type="button" class="secondary sm" id="c-cancel-edit">${esc(editCat ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+        </div>
         <form id="cfg-cat-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "c-name", param: "name", trim: true, label: I18N.t("Category Name"), value: editCat ? editCat.name : "", required: true })}
@@ -701,18 +749,42 @@
           <div class="muted">${esc(I18N.t("Effective path preview:"))} <code class="mono" id="c-dir-preview">${esc(effectiveDirPreview(editCat ? editCat.dir : ""))}</code></div>
           <div class="row">
             <button type="submit">${esc(I18N.t("Save Category"))}</button>
-            ${editCat ? `<button type="button" class="secondary" id="c-cancel-edit">${esc(I18N.t("cancel"))}</button>` : ""}
           </div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
     `;
 
-    document.getElementById("c-dir").addEventListener("input", (ev) => {
+    document.getElementById("c-dir")?.addEventListener("input", (ev) => {
       document.getElementById("c-dir-preview").textContent = effectiveDirPreview(ev.target.value);
     });
     APP.bindActionButtons(host, [
-      { selector: "#c-cancel-edit", onClick: () => { editingCatName = null; invalidateAndRender(); } },
-      { selector: "[data-cat-edit]", onClick: (b) => { editingCatName = b.dataset.catEdit; invalidateAndRender(); } },
+      {
+        selector: "#btn-cat-new",
+        onClick: () => {
+          editingCatName = null;
+          creatingSection = "categories";
+          invalidateAndRender();
+          focusSoon("c-name");
+        },
+      },
+      {
+        selector: "#c-cancel-edit",
+        onClick: () => {
+          creatingSection = null;
+          editingCatName = null;
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "[data-cat-edit]",
+        onClick: (b) => {
+          creatingSection = null;
+          editingCatName = b.dataset.catEdit;
+          invalidateAndRender();
+        },
+      },
       delBinding("[data-cat-del]", "catDel", I18N.t("category"), "del_category", {
         onDeleted: async (name) => {
           if (editingCatName === name) editingCatName = null;
@@ -721,14 +793,17 @@
       }),
     ]);
 
-    bindPostForm("cfg-cat-form", "set_category", {
-      refreshOnError: false,
-      onSuccess: async () => {
-        editingCatName = null;
-        await APP.loadSharedMetadata();
-      },
-      okMsg: (_r, p) => I18N.t("Saved category “{name}”.", { name: p.name }),
-    });
+    if (document.getElementById("cfg-cat-form")) {
+      bindPostForm("cfg-cat-form", "set_category", {
+        refreshOnError: false,
+        onSuccess: async () => {
+          creatingSection = null;
+          editingCatName = null;
+          await APP.loadSharedMetadata();
+        },
+        okMsg: (_r, p) => I18N.t("Saved category “{name}”.", { name: p.name }),
+      });
+    }
   }
 
   /* ==================== 5. SWITCHES ==================== */
@@ -837,7 +912,10 @@
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
-        <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
+        <div class="row-between">
+          <h2>${esc(I18N.t("Sorting & Renaming Rules"))} (${rules.length})</h2>
+          <button type="button" class="secondary sm" id="btn-sort-new">${esc(I18N.t("Add Sorting Rule"))}</button>
+        </div>
         <p class="muted">${esc(I18N.t("The first enabled rule matching the category and media type is used."))}
           <code>%sn</code> (${esc(I18N.t("Show name"))}), <code>%s/%0s</code> (${esc(I18N.t("Season"))}),
           <code>%e/%0e</code> (${esc(I18N.t("Episode"))}), <code>%en</code> (${esc(I18N.t("Episode title"))}),
@@ -866,43 +944,63 @@
         })}
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h2>${esc(I18N.t("Add / Update Sorting Rule"))}</h2>
-          <form id="cfg-sort-form" class="stack">
-            <div class="grid-2">
-              ${uiField({ id: "so-name", param: "name", trim: true, label: I18N.t("Rule Name"), placeholder: I18N.t("e.g. TV Standard"), required: true })}
-              ${uiSelect({ id: "so-type", param: "sort_type", label: I18N.t("Media Type"), options: [["tv", "TV"], ["movie", I18N.t("Movie")], ["date", I18N.t("Date")], ["generic", I18N.t("Generic")]] })}
-            </div>
-            ${uiField({ id: "so-tpl", param: "template", trim: true, label: I18N.t("Template"), value: "%sn/Season %0s/%sn - S%0sE%0e.%ext", required: true })}
-            <div class="row">
-              <button type="button" class="secondary sm" data-preset="%sn/Season %0s/%sn - S%0sE%0e.%ext" data-ptype="tv">${esc(I18N.t("Preset: TV"))}</button>
-              <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
-              <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%m-%d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
-            </div>
-            ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (CSV, empty = all)"), placeholder: "tv, anime" })}
-            ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
-            <div class="row"><button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button></div>
-          </form>
+      ${
+        creatingSection === "sorting"
+          ? `<div class="card">
+        <div class="row-between">
+          <h2>${esc(I18N.t("Add Sorting Rule"))}</h2>
+          <button type="button" class="secondary sm" id="btn-sort-cancel">${esc(I18N.t("cancel"))}</button>
         </div>
+        <form id="cfg-sort-form" class="stack">
+          <div class="grid-2">
+            ${uiField({ id: "so-name", param: "name", trim: true, label: I18N.t("Rule Name"), placeholder: I18N.t("e.g. TV Standard"), required: true })}
+            ${uiSelect({ id: "so-type", param: "sort_type", label: I18N.t("Media Type"), options: [["tv", "TV"], ["movie", I18N.t("Movie")], ["date", I18N.t("Date")], ["generic", I18N.t("Generic")]] })}
+          </div>
+          ${uiField({ id: "so-tpl", param: "template", trim: true, label: I18N.t("Template"), value: "%sn/Season %0s/%sn - S%0sE%0e.%ext", required: true })}
+          <div class="row">
+            <button type="button" class="secondary sm" data-preset="%sn/Season %0s/%sn - S%0sE%0e.%ext" data-ptype="tv">${esc(I18N.t("Preset: TV"))}</button>
+            <button type="button" class="secondary sm" data-preset="%title (%y)/%title (%y).%ext" data-ptype="movie">${esc(I18N.t("Preset: Movie"))}</button>
+            <button type="button" class="secondary sm" data-preset="%sn/%y/%sn - %y-%m-%d.%ext" data-ptype="date">${esc(I18N.t("Preset: Date"))}</button>
+          </div>
+          ${uiField({ id: "so-cats", param: "categories", trim: true, label: I18N.t("Categories (CSV, empty = all)"), placeholder: "tv, anime" })}
+          ${uiCheck({ id: "so-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
+          <div class="row"><button type="submit">${esc(I18N.t("Save Sorting Rule"))}</button></div>
+        </form>
+      </div>`
+          : ""
+      }
 
-        <div class="card">
-          <h2>${esc(I18N.t("Live Sorting Preview"))}</h2>
-          <p class="muted">${esc(I18N.t("Evaluates the current ordered saved rules against a sample release name."))}</p>
-          <form id="cfg-sort-preview-form" class="stack">
-            ${uiField({ id: "sp-sample", param: "sample", trim: true, label: I18N.t("Sample Release Name"), value: "Example.Show.S02E05.Pilot.1080p", required: true })}
-            <div class="grid-2">
-              ${uiField({ id: "sp-cat", param: "category", trim: true, label: I18N.t("Category"), value: "tv" })}
-              ${uiField({ id: "sp-ext", param: "ext", trim: true, label: I18N.t("Extension"), value: "mkv" })}
-            </div>
-            <div class="row"><button type="submit" class="secondary">${esc(I18N.t("Run Preview"))}</button></div>
-          </form>
-          <div id="sp-result" style="margin-top:0.75rem;" aria-live="polite"></div>
-        </div>
+      <div class="card">
+        <h2>${esc(I18N.t("Live Sorting Preview"))}</h2>
+        <p class="muted">${esc(I18N.t("Evaluates the current ordered saved rules against a sample release name."))}</p>
+        <form id="cfg-sort-preview-form" class="stack">
+          ${uiField({ id: "sp-sample", param: "sample", trim: true, label: I18N.t("Sample Release Name"), value: "Example.Show.S02E05.Pilot.1080p", required: true })}
+          <div class="grid-2">
+            ${uiField({ id: "sp-cat", param: "category", trim: true, label: I18N.t("Category"), value: "tv" })}
+            ${uiField({ id: "sp-ext", param: "ext", trim: true, label: I18N.t("Extension"), value: "mkv" })}
+          </div>
+          <div class="row"><button type="submit" class="secondary">${esc(I18N.t("Run Preview"))}</button></div>
+        </form>
+        <div id="sp-result" style="margin-top:0.75rem;" aria-live="polite"></div>
       </div>
     `;
 
     APP.bindActionButtons(host, [
+      {
+        selector: "#btn-sort-new",
+        onClick: () => {
+          creatingSection = "sorting";
+          invalidateAndRender();
+          focusSoon("so-name");
+        },
+      },
+      {
+        selector: "#btn-sort-cancel",
+        onClick: () => {
+          creatingSection = null;
+          invalidateAndRender();
+        },
+      },
       {
         selector: "[data-preset]",
         onClick: (b) => {
@@ -921,7 +1019,12 @@
       delBinding("[data-sort-del]", "sortDel", I18N.t("sorting rule"), "del_sorting"),
     ]);
 
-    bindPostForm("cfg-sort-form", "set_sorting", { okMsg: I18N.t("Sorting rule saved.") });
+    if (document.getElementById("cfg-sort-form")) {
+      bindPostForm("cfg-sort-form", "set_sorting", {
+        onSuccess: () => { creatingSection = null; },
+        okMsg: I18N.t("Sorting rule saved."),
+      });
+    }
 
     document.getElementById("cfg-sort-preview-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -954,7 +1057,10 @@
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
-        <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
+        <div class="row-between">
+          <h2>${esc(I18N.t("Notification Channels"))} (${channels.length})</h2>
+          <button type="button" class="secondary sm" id="btn-notify-new">${esc(I18N.t("Add Notification Channel"))}</button>
+        </div>
         <p class="muted">${esc(I18N.t("Supports Webhook, SMTP Email, Apprise, Notification Script, and OS Desktop notifications (OS permissions apply for local Desktop alerts)."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), I18N.t("Type"), I18N.t("Events"), I18N.t("Categories"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -978,8 +1084,13 @@
         })}
       </div>
 
-      <div class="card">
-        <h2>${esc(I18N.t("Add / Update Notification Channel"))}</h2>
+      ${
+        creatingSection === "notify"
+          ? `<div class="card">
+        <div class="row-between">
+          <h2>${esc(I18N.t("Add Notification Channel"))}</h2>
+          <button type="button" class="secondary sm" id="btn-notify-cancel">${esc(I18N.t("cancel"))}</button>
+        </div>
         <form id="cfg-notify-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "n-name", param: "name", trim: true, label: I18N.t("Channel Name"), placeholder: I18N.t("e.g. local-webhook"), required: true })}
@@ -1000,7 +1111,9 @@
             <button type="button" class="secondary" id="btn-n-test-draft">${esc(I18N.t("Test Draft (Unsaved)"))}</button>
           </div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
 
       <div class="card">
         <h2>${esc(I18N.t("Recent Notification Deliveries"))} (${recs.length})</h2>
@@ -1018,7 +1131,7 @@
       </div>
     `;
 
-    document.getElementById("n-kind").addEventListener("change", (ev) => {
+    document.getElementById("n-kind")?.addEventListener("change", (ev) => {
       const k = ev.target.value;
       const box = document.getElementById("n-kind-fields");
       box.innerHTML =
@@ -1046,9 +1159,30 @@
         events: Array.from(host.querySelectorAll(".n-ev-chk:checked")).map((c) => c.value).join(","),
       });
 
-    bindPostForm(notifyForm, "set_notification", { params: collectNotifyParams, okMsg: I18N.t("Notification channel saved.") });
+    if (notifyForm) {
+      bindPostForm(notifyForm, "set_notification", {
+        params: collectNotifyParams,
+        onSuccess: () => { creatingSection = null; },
+        okMsg: I18N.t("Notification channel saved."),
+      });
+    }
 
     APP.bindActionButtons(host, [
+      {
+        selector: "#btn-notify-new",
+        onClick: () => {
+          creatingSection = "notify";
+          invalidateAndRender();
+          focusSoon("n-name");
+        },
+      },
+      {
+        selector: "#btn-notify-cancel",
+        onClick: () => {
+          creatingSection = null;
+          invalidateAndRender();
+        },
+      },
       {
         selector: "#btn-n-test-draft",
         onClick: async () => {
@@ -1083,7 +1217,10 @@
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
-        <h2>${esc(I18N.t("Schedules"))} (${list.length})</h2>
+        <div class="row-between">
+          <h2>${esc(I18N.t("Schedules"))} (${list.length})</h2>
+          <button type="button" class="secondary sm" id="btn-sch-new">${esc(I18N.t("Add Schedule"))}</button>
+        </div>
         <p class="muted">${esc(I18N.t("Schedules run in the server time zone ({zone}) at the specified minute.", { zone: tz }))}</p>
         ${uiTable({
           headers: [I18N.t("Time"), I18N.t("Days"), I18N.t("Action"), I18N.t("metricStatus"), I18N.t("Actions")],
@@ -1109,8 +1246,13 @@
         })}
       </div>
 
-      <div class="card">
-        <h2>${esc(I18N.t("Add Schedule"))}</h2>
+      ${
+        creatingSection === "scheduling"
+          ? `<div class="card">
+        <div class="row-between">
+          <h2>${esc(I18N.t("Add Schedule"))}</h2>
+          <button type="button" class="secondary sm" id="btn-sch-cancel">${esc(I18N.t("cancel"))}</button>
+        </div>
         <form id="cfg-sch-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "sch-h", param: "hour", type: "number", min: 0, max: 23, label: I18N.t("Hour (0-23)"), value: 2, required: true })}
@@ -1123,17 +1265,39 @@
           ${uiCheck({ id: "sch-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
           <div class="row"><button type="submit">${esc(I18N.t("Save Schedule"))}</button></div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
     `;
 
-    APP.bindActionButtons(host, [delBinding("[data-sch-del]", "schDel", I18N.t("schedule"), "del_schedule", { paramKey: "id" })]);
-    bindPostForm("cfg-sch-form", "set_schedule", {
-      params: (form) =>
-        Object.assign(APP.collectFormParams(form), {
-          days: Array.from(host.querySelectorAll(".sch-day:checked")).map((c) => c.value).join(","),
-        }),
-      okMsg: I18N.t("Schedule saved (will run at scheduled daemon time)."),
-    });
+    APP.bindActionButtons(host, [
+      {
+        selector: "#btn-sch-new",
+        onClick: () => {
+          creatingSection = "scheduling";
+          invalidateAndRender();
+          focusSoon("sch-h");
+        },
+      },
+      {
+        selector: "#btn-sch-cancel",
+        onClick: () => {
+          creatingSection = null;
+          invalidateAndRender();
+        },
+      },
+      delBinding("[data-sch-del]", "schDel", I18N.t("schedule"), "del_schedule", { paramKey: "id" }),
+    ]);
+    if (document.getElementById("cfg-sch-form")) {
+      bindPostForm("cfg-sch-form", "set_schedule", {
+        params: (form) =>
+          Object.assign(APP.collectFormParams(form), {
+            days: Array.from(host.querySelectorAll(".sch-day:checked")).map((c) => c.value).join(","),
+          }),
+        onSuccess: () => { creatingSection = null; },
+        okMsg: I18N.t("Schedule saved (will run at scheduled daemon time)."),
+      });
+    }
   }
 
   /* ==================== 9. RSS ==================== */
@@ -1142,6 +1306,7 @@
     const m = cfg.misc || {};
     const hasReadRssSchedule = (cfg.scheduling || []).some((s) => s.enabled && s.action && s.action.action === "read_rss");
     const editFeed = editingRssName ? feeds.find((f) => f.name === editingRssName) || null : null;
+    const showRssForm = creatingSection === "rss" || Boolean(editFeed);
 
     host.innerHTML = `
       ${lockBanner}
@@ -1150,7 +1315,7 @@
           <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
           <div class="row">
             <span class="pill">${hasReadRssSchedule ? I18N.t("Controlled by ReadRss Schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
-            <button type="button" class="secondary sm" id="btn-rss-new">${esc(I18N.t("New Feed"))}</button>
+            <button type="button" class="secondary sm" id="btn-rss-new">${esc(I18N.t("Add RSS Feed"))}</button>
           </div>
         </div>
         ${uiTable({
@@ -1182,8 +1347,13 @@
         })}
       </div>
 
-      <div class="card">
-        <h2>${editFeed ? esc(I18N.t("Edit feed and rules: {name}", { name: editFeed.name })) : I18N.t("Add RSS Feed")}</h2>
+      ${
+        showRssForm
+          ? `<div class="card">
+        <div class="row-between">
+          <h2>${editFeed ? esc(I18N.t("Edit feed and rules: {name}", { name: editFeed.name })) : esc(I18N.t("Add RSS Feed"))}</h2>
+          <button type="button" class="secondary sm" id="btn-rss-cancel-edit">${esc(editFeed ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
+        </div>
         <form id="cfg-rss-form" class="stack">
           <div class="grid-3">
             ${uiField({ id: "rss-name", param: "name", trim: true, label: I18N.t("Feed Name"), value: editFeed ? editFeed.name : "", required: true })}
@@ -1211,7 +1381,9 @@
             <button type="button" class="secondary" id="btn-rss-preview-draft">${esc(I18N.t("Preview Current Rules (No Enqueue)"))}</button>
           </div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
 
       <div id="rss-preview-host">${renderRssPreviewHtml(rssPreviewData)}</div>
     `;
@@ -1241,7 +1413,7 @@
         { selector: "[data-rf-del]", onClick: (b) => { editingRssFilters.splice(Number(b.dataset.rfDel), 1); renderRssRulesList(); } },
       ]);
     }
-    renderRssRulesList();
+    if (showRssForm) renderRssRulesList();
 
     const rssForm = document.getElementById("cfg-rss-form");
     const collectRssParams = () => Object.assign(APP.collectFormParams(rssForm), { filters_json: JSON.stringify(editingRssFilters) });
@@ -1256,15 +1428,40 @@
       }
     };
 
-    bindPostForm(rssForm, "set_rss", {
-      params: collectRssParams,
-      refreshOnError: false,
-      onSuccess: (_r, p) => { editingRssName = p.name; },
-      okMsg: (_r, p) => I18N.t("Saved RSS feed “{name}”.", { name: p.name }),
-    });
+    if (rssForm) {
+      bindPostForm(rssForm, "set_rss", {
+        params: collectRssParams,
+        refreshOnError: false,
+        onSuccess: () => {
+          creatingSection = null;
+          editingRssName = null;
+          editingRssFilters = [];
+        },
+        okMsg: (_r, p) => I18N.t("Saved RSS feed “{name}”.", { name: p.name }),
+      });
+    }
 
     APP.bindActionButtons(host, [
-      { selector: "#btn-rss-new", onClick: () => { editingRssName = null; editingRssFilters = []; rssPreviewData = null; invalidateAndRender(); } },
+      {
+        selector: "#btn-rss-new",
+        onClick: () => {
+          editingRssName = null;
+          editingRssFilters = [];
+          rssPreviewData = null;
+          creatingSection = "rss";
+          invalidateAndRender();
+          focusSoon("rss-name");
+        },
+      },
+      {
+        selector: "#btn-rss-cancel-edit",
+        onClick: () => {
+          creatingSection = null;
+          editingRssName = null;
+          editingRssFilters = [];
+          invalidateAndRender();
+        },
+      },
       {
         selector: "#btn-rf-add",
         onClick: () => {
@@ -1281,6 +1478,7 @@
         selector: "[data-rss-edit]",
         onClick: (b) => {
           const f = feeds.find((x) => x.name === b.dataset.rssEdit);
+          creatingSection = null;
           editingRssName = b.dataset.rssEdit;
           editingRssFilters = f ? JSON.parse(JSON.stringify(f.filters || [])) : [];
           invalidateAndRender();
@@ -1355,6 +1553,7 @@
     }
     const editing = editingRecord;
     const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
+    const showIndexerForm = creatingSection === "nzbsearch" || Boolean(editing);
     const WINDOW_PRESETS = ["1", "6", "12", "24", "168"];
     const useProxyChecked = editing ? editing.use_proxy !== false : true;
     const limitEnabled = Boolean(editing && editing.api_limit_count != null);
@@ -1371,7 +1570,7 @@
         <div class="row-between">
           <h2>${esc(I18N.t("Newznab Indexers"))} (${idxs.length})</h2>
           <div class="row">
-            <button type="button" class="secondary sm" id="btn-idx-new">${esc(I18N.t("New Indexer"))}</button>
+            <button type="button" class="secondary sm" id="btn-idx-new">${esc(I18N.t("Add Indexer"))}</button>
             ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
           </div>
         </div>
@@ -1427,7 +1626,9 @@
         })}
       </div>
 
-      <div class="card">
+      ${
+        showIndexerForm
+          ? `<div class="card">
         <div class="row-between">
           <div class="row">
             <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
@@ -1437,7 +1638,7 @@
                 : ""
             }
           </div>
-          ${editing ? `<button type="button" class="secondary sm" id="btn-idx-cancel-edit">${esc(I18N.t("Cancel Edit"))}</button>` : ""}
+          <button type="button" class="secondary sm" id="btn-idx-cancel-edit">${esc(editing ? I18N.t("Cancel Edit") : I18N.t("cancel"))}</button>
         </div>
         <p class="muted">${esc(
           editing
@@ -1490,7 +1691,9 @@
             <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
           </div>
         </form>
-      </div>
+      </div>`
+          : ""
+      }
     `;
 
     const idxForm = document.getElementById("cfg-idx-form");
@@ -1621,6 +1824,7 @@
           return;
         }
         clearIndexerSecretInput();
+        creatingSection = null;
         editingIndexer = null;
         lastConfigHash = null;
         APP.showToast(r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved."), "ok");
@@ -1630,9 +1834,20 @@
 
     APP.bindActionButtons(host, [
       {
-        selector: "#btn-idx-new, #btn-idx-cancel-edit",
+        selector: "#btn-idx-new",
         onClick: () => {
           clearIndexerSecretInput();
+          editingIndexer = null;
+          creatingSection = "nzbsearch";
+          invalidateAndRender();
+          focusSoon("idx-name");
+        },
+      },
+      {
+        selector: "#btn-idx-cancel-edit",
+        onClick: () => {
+          clearIndexerSecretInput();
+          creatingSection = null;
           editingIndexer = null;
           invalidateAndRender();
         },
@@ -1654,6 +1869,7 @@
           const rec = idxs.find((i) => i.name === b.dataset.idxEdit);
           if (!rec) return;
           clearIndexerSecretInput();
+          creatingSection = null;
           editingIndexer = {
             name: rec.name,
             originalUrl: String(rec.url || "").trim(),
@@ -1956,26 +2172,30 @@
         ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> <code>config_lock</code> ${esc(I18N.t("is enabled. Write operations will return HTTP 403 until unlocked in config."))}</span></div>`
         : "";
 
-    if (lastRenderedSection === "nzbsearch" && sec !== "nzbsearch") {
-      editingIndexer = null;
+    if (lastRenderedSection && lastRenderedSection !== sec) {
+      creatingSection = null;
+      if (lastRenderedSection === "nzbsearch") editingIndexer = null;
     }
 
     const editingIdxSig = editingIndexer
       ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
       : "";
+    const creatingFlag = creatingSection === sec ? "1" : "0";
     const secExtra =
       sec === "server"
-        ? `${editingServerName}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}`
+        ? `${creatingFlag}|${editingServerName}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}`
         : sec === "categories"
-        ? `${editingCatName}`
+        ? `${creatingFlag}|${editingCatName}`
+        : sec === "sorting" || sec === "scheduling"
+        ? creatingFlag
         : sec === "rss"
-        ? `${editingRssName}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}`
+        ? `${creatingFlag}|${editingRssName}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}`
         : sec === "nzbsearch"
-        ? editingIdxSig
+        ? `${creatingFlag}|${editingIdxSig}`
         : sec === "special"
         ? JSON.stringify(st.specialMeta || [])
         : sec === "notify"
-        ? String((st.notificationsLog || []).length)
+        ? `${creatingFlag}|${String((st.notificationsLog || []).length)}`
         : sec === "general"
         ? String((st.sessions || []).length)
         : "";
