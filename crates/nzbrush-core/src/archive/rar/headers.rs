@@ -103,12 +103,17 @@ impl RarMemberSpec {
 
     /// Merge authoritative checksum, MAC flag, and final unpacked size from a multi-volume
     /// continuation chunk. Returns `true` when `unpacked_size` increased.
-    pub(in crate::archive) fn merge_continuation(&mut self, cont: &Self, split_after: bool) -> bool {
+    pub(in crate::archive) fn merge_continuation(
+        &mut self,
+        cont: &Self,
+        split_after: bool,
+    ) -> bool {
         if cont.has_crc32 || cont.blake2sp.is_some() || !split_after {
             self.file_crc32 = cont.file_crc32;
             self.has_crc32 = cont.has_crc32;
             self.blake2sp = cont.blake2sp;
-            if let (Some(ref mut dst_ci), Some(ref src_ci)) = (&mut self.rar5_crypt, &cont.rar5_crypt)
+            if let (Some(ref mut dst_ci), Some(ref src_ci)) =
+                (&mut self.rar5_crypt, &cont.rar5_crypt)
             {
                 dst_ci.use_hash_key = src_ci.use_hash_key;
             }
@@ -668,7 +673,13 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
             let mut probe = 4usize;
             let head_size = match read_vint(&first_pt, &mut probe) {
                 Ok(v) if v <= MAX_RAR5_HEADER_BYTES as u64 => v as usize,
-                _ => return Ok(locked_result(is_multivolume, is_first_volume, volume_number)),
+                _ => {
+                    return Ok(locked_result(
+                        is_multivolume,
+                        is_first_volume,
+                        volume_number,
+                    ))
+                }
             };
             let raw_hdr_len = probe + head_size;
             let enc_hdr_len = raw_hdr_len.div_ceil(16) * 16;
@@ -677,12 +688,17 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
                 .and_then(|p| p.checked_add(enc_hdr_len as u64))
                 .filter(|&e| e <= total_len)
             else {
-                return Ok(locked_result(is_multivolume, is_first_volume, volume_number));
+                return Ok(locked_result(
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number,
+                ));
             };
             let mut pt = if enc_hdr_len == 16 {
                 first_pt
             } else {
-                let enc_slice = src.read_slice_at(pos + 16, enc_hdr_len, "Truncated RAR5 header")?;
+                let enc_slice =
+                    src.read_slice_at(pos + 16, enc_hdr_len, "Truncated RAR5 header")?;
                 aes_cbc_decrypt(key, &iv, enc_slice)
             };
             pt.truncate(raw_hdr_len);
@@ -724,7 +740,11 @@ fn parse_rar5_from_source<S: RarHeaderSource>(
         let hdr_slice = &hdr_slice[..head_end];
         if actual_crc != head_crc {
             if hdr_aes_key.is_some() {
-                return Ok(locked_result(is_multivolume, is_first_volume, volume_number));
+                return Ok(locked_result(
+                    is_multivolume,
+                    is_first_volume,
+                    volume_number,
+                ));
             }
             return Err(NzbError::Archive(format!(
                 "RAR5 header CRC32 mismatch at offset {pos}: expected {head_crc:08x}, got {actual_crc:08x}"
@@ -1012,21 +1032,20 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
     let mut confirmed_rar350_mode: Option<bool> = None;
     let mut chunks = Vec::new();
 
-    let locked_result = |is_multivolume: bool,
-                         is_first_volume: bool|
-     -> ParsedRarHeaders<S::ChunkOut> {
-        ParsedRarHeaders {
-            is_rar5: false,
-            is_multivolume,
-            is_first_volume,
-            has_next_volume: false,
-            volume_number: None,
-            header_encrypted: true,
-            header_decrypted_ok: false,
-            confirmed_rar350_mode: None,
-            chunks: Vec::new(),
-        }
-    };
+    let locked_result =
+        |is_multivolume: bool, is_first_volume: bool| -> ParsedRarHeaders<S::ChunkOut> {
+            ParsedRarHeaders {
+                is_rar5: false,
+                is_multivolume,
+                is_first_volume,
+                has_next_volume: false,
+                volume_number: None,
+                header_encrypted: true,
+                header_decrypted_ok: false,
+                confirmed_rar350_mode: None,
+                chunks: Vec::new(),
+            }
+        };
 
     while pos.checked_add(7).is_some_and(|end| end <= total_len) {
         if is_cancelled(cancel) {
@@ -1089,8 +1108,7 @@ fn parse_rar4_from_source<S: RarHeaderSource>(
                 let mut full_pt = if enc_len == 16 {
                     first16
                 } else {
-                    let enc_slice =
-                        src.read_slice_at(pos + 8, enc_len, "Truncated RAR4 header")?;
+                    let enc_slice = src.read_slice_at(pos + 8, enc_len, "Truncated RAR4 header")?;
                     aes_cbc_decrypt(&aes_key, &iv, enc_slice)
                 };
                 full_pt.truncate(head_size);
@@ -1335,7 +1353,8 @@ pub fn parse_rar5_volume_with_password(
         return Err(NzbError::Archive("Not a valid RAR5 volume".into()));
     }
     let mut src = SliceHeaderSource { data };
-    parse_rar5_from_source(&mut src, password, None, None).map(ParsedRarHeaders::into_unified_volume)
+    parse_rar5_from_source(&mut src, password, None, None)
+        .map(ParsedRarHeaders::into_unified_volume)
 }
 
 /// Auto-detect and parse either RAR4 or RAR5 volume into `UnifiedRarVolume`.
@@ -1369,7 +1388,8 @@ pub fn parse_rar4_unified_with_password(
         return Err(NzbError::Archive("Not a valid RAR4 volume".into()));
     }
     let mut src = SliceHeaderSource { data };
-    parse_rar4_from_source(&mut src, password, None, None).map(ParsedRarHeaders::into_unified_volume)
+    parse_rar4_from_source(&mut src, password, None, None)
+        .map(ParsedRarHeaders::into_unified_volume)
 }
 
 /// Minimum RAR slice size before advising `POSIX_FADV_DONTNEED` after a volume slice is consumed.
@@ -1479,11 +1499,8 @@ impl Read for MultiVolumeChunkReader {
                 let sl = &self.slices[self.cur_idx];
                 if sl.pack_size >= RAR_VOLUME_EVICT_MIN_BYTES {
                     if let Some(ref f) = self.cur_file {
-                        let _ = crate::storage::advise_dontneed_safe(
-                            f,
-                            sl.data_offset,
-                            sl.pack_size,
-                        );
+                        let _ =
+                            crate::storage::advise_dontneed_safe(f, sl.data_offset, sl.pack_size);
                     }
                 }
             }

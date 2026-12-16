@@ -1745,10 +1745,12 @@ impl NzbEngine {
 
         // 1. Download, 2. Standard Post-Processing, and 3. Fast-Lane Post-Processing worker loops
         handles.push(tokio::spawn(
-            self.clone().run_queue_worker_loop(QueueWorkerKind::Download),
+            self.clone()
+                .run_queue_worker_loop(QueueWorkerKind::Download),
         ));
         handles.push(tokio::spawn(
-            self.clone().run_queue_worker_loop(QueueWorkerKind::PostProc),
+            self.clone()
+                .run_queue_worker_loop(QueueWorkerKind::PostProc),
         ));
         handles.push(tokio::spawn(
             self.clone()

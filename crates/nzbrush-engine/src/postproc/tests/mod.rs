@@ -441,7 +441,13 @@ impl PostProcTestHarness {
                 }],
             })
             .collect();
-        Self::with_custom_nzb(base, name, PostProcessLevel::Delete, NzbMeta::default(), files)
+        Self::with_custom_nzb(
+            base,
+            name,
+            PostProcessLevel::Delete,
+            NzbMeta::default(),
+            files,
+        )
     }
 
     pub fn with_file_segments(
@@ -616,7 +622,11 @@ impl PostProcTestHarness {
 
     pub fn mark_segment_missing(&self, fidx: usize, seg_num: u32) {
         self.store
-            .mark_segments_state_batch(&self.job.nzo_id, fidx, &[(seg_num, SegmentState::Missing, 1)])
+            .mark_segments_state_batch(
+                &self.job.nzo_id,
+                fidx,
+                &[(seg_num, SegmentState::Missing, 1)],
+            )
             .unwrap();
     }
 
@@ -677,7 +687,10 @@ impl PostProcTestHarness {
     ) -> (PathBuf, ExtractReport) {
         use nzbrush_core::archive::DirectUnpacker;
 
-        let unpack_staging = self.job.work_dir.join(format!("_UNPACK_{}", self.job.nzo_id));
+        let unpack_staging = self
+            .job
+            .work_dir
+            .join(format!("_UNPACK_{}", self.job.nzo_id));
         let mut du = DirectUnpacker::new(unpack_staging.clone(), false);
         for v in vols {
             assert!(du.feed_volume(v).unwrap());
@@ -778,7 +791,10 @@ pub(super) fn e2e_article_mid(tag: &str, fidx: usize, part_no: u32) -> String {
     format!("<{tag}-f{fidx}-p{part_no}@postproc-e2e.test>")
 }
 
-pub(super) fn e2e_sim_server_cfg(port: u16, connections: usize) -> nzbrush_core::config::ServerConfig {
+pub(super) fn e2e_sim_server_cfg(
+    port: u16,
+    connections: usize,
+) -> nzbrush_core::config::ServerConfig {
     nzbrush_core::config::ServerConfig {
         name: "sim".into(),
         display_name: "sim".into(),

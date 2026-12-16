@@ -75,7 +75,10 @@ fn test_rar4_hp_multivolume_streaming_direct_unpack_and_extract() {
     );
 
     // 1 & 2. DirectUnpacker without password or with wrong password aborts cleanly on `-hp` vol 1
-    for (tag, pws) in [("nopw", Vec::new()), ("bad", pw_cands(&[("manual", "wrong-pw")]))] {
+    for (tag, pws) in [
+        ("nopw", Vec::new()),
+        ("bad", pw_cands(&[("manual", "wrong-pw")])),
+    ] {
         assert_direct_unpack_aborts_cleanly(
             &vols[..1],
             &dir.path().join(format!("_UNPACK_{tag}")),
@@ -197,7 +200,10 @@ fn test_extract_rar_cancellable() {
         ("r5", true, ArchiveFormat::Rar5, "Rar5CancelPass"),
     ] {
         let vdir = dir.path().join(tag);
-        let vnames = vec![format!("set_{tag}.part1.rar"), format!("set_{tag}.part2.rar")];
+        let vnames = vec![
+            format!("set_{tag}.part1.rar"),
+            format!("set_{tag}.part2.rar"),
+        ];
         let vols = if is_rar5 {
             create_rar5_volumes(&[("item.bin", &payload)], &vdir, &vnames, true, Some(pw)).unwrap()
         } else {
@@ -659,45 +665,46 @@ fn test_extract_tar_write_side_error_propagates_err_even_with_keep_broken() {
         builder.finish().unwrap();
     }
 
-    let run_write_err_case =
-        |out_name: &str, limit_bytes: usize, err_kind: std::io::ErrorKind, err_msg: &'static str| {
-            let out_dir = dir.path().join(out_name);
-            std::fs::create_dir_all(&out_dir).unwrap();
-            let res = extract_tar_with_creator(
-                File::open(&tar_path).unwrap(),
-                &tar_path,
-                &out_dir,
-                ExtractOptions {
-                    flat: false,
-                    keep_broken: true,
-                },
-                ArchiveFormat::Tar,
-                None,
-                |target| {
-                    let (actual, f) = create_unique_extract_file(target)?;
-                    let limit =
-                        if actual.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
-                            limit_bytes
-                        } else {
-                            usize::MAX
-                        };
-                    Ok((
-                        actual,
-                        FailAfterBytesWriter {
-                            inner: f,
-                            remaining_ok: limit,
-                            err_kind,
-                            err_msg,
-                        },
-                    ))
-                },
-            );
-            assert!(
-                !out_dir.join("second.txt").exists(),
-                "{out_name}: half-written target must be removed on write-side error"
-            );
-            res
-        };
+    let run_write_err_case = |out_name: &str,
+                              limit_bytes: usize,
+                              err_kind: std::io::ErrorKind,
+                              err_msg: &'static str| {
+        let out_dir = dir.path().join(out_name);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let res = extract_tar_with_creator(
+            File::open(&tar_path).unwrap(),
+            &tar_path,
+            &out_dir,
+            ExtractOptions {
+                flat: false,
+                keep_broken: true,
+            },
+            ArchiveFormat::Tar,
+            None,
+            |target| {
+                let (actual, f) = create_unique_extract_file(target)?;
+                let limit = if actual.file_name().and_then(|s| s.to_str()) == Some("second.txt") {
+                    limit_bytes
+                } else {
+                    usize::MAX
+                };
+                Ok((
+                    actual,
+                    FailAfterBytesWriter {
+                        inner: f,
+                        remaining_ok: limit,
+                        err_kind,
+                        err_msg,
+                    },
+                ))
+            },
+        );
+        assert!(
+            !out_dir.join("second.txt").exists(),
+            "{out_name}: half-written target must be removed on write-side error"
+        );
+        res
+    };
 
     // 1. Simulated destination StorageFull (ENOSPC) mid-write on second.txt with keep_broken=true
     let res_full = run_write_err_case(

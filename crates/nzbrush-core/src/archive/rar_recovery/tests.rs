@@ -649,7 +649,10 @@ fn test_malformed_and_oob_rev_headers_rejected_safely() {
     ] {
         let p = tmp.path().join(fname);
         fs::write(&p, bytes).unwrap();
-        assert!(parse_rar4_rev_volume(&p, None).is_err(), "{fname} must fail");
+        assert!(
+            parse_rar4_rev_volume(&p, None).is_err(),
+            "{fname} must fail"
+        );
     }
 
     // Case 4 & 5: RAR5 `.rev` with flipped payload byte & CVE-2026-14191 crafted OOB `rec_num`
@@ -681,7 +684,10 @@ fn test_malformed_and_oob_rev_headers_rejected_safely() {
 
     for (path, bytes) in [
         (r5_revs[0].clone(), r5_bytes.as_slice()),
-        (tmp.path().join("crafted5.part01.rev"), crafted_r5.as_slice()),
+        (
+            tmp.path().join("crafted5.part01.rev"),
+            crafted_r5.as_slice(),
+        ),
     ] {
         fs::write(&path, bytes).unwrap();
         assert!(parse_rar5_rev_volume(&path, None).is_err());
@@ -1318,7 +1324,10 @@ fn test_rar5_rb_real_rar_cli_interop() {
             .arg(arc_path)
             .status()
             .unwrap();
-        assert!(status.success(), "unrar t {extra_args:?} failed on {arc_path:?}");
+        assert!(
+            status.success(),
+            "unrar t {extra_args:?} failed on {arc_path:?}"
+        );
     };
     let assert_extracts_file = |vols: &[std::path::PathBuf],
                                 out_name: &str,
@@ -1359,7 +1368,10 @@ fn test_rar5_rb_real_rar_cli_interop() {
         fs::write(&arc_path, &damaged).unwrap();
 
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
-        assert!(repaired >= 4, "expected >= 4 repaired sectors, got {repaired}");
+        assert!(
+            repaired >= 4,
+            "expected >= 4 repaired sectors, got {repaired}"
+        );
         assert_eq!(fs::read(&arc_path).unwrap(), orig);
         assert_unrar_test(&[], &arc_path);
         assert_extracts_file(
@@ -1408,7 +1420,10 @@ fn test_rar5_rb_real_rar_cli_interop() {
         fs::write(&arc_path, &damaged).unwrap();
 
         let repaired = repair_rar5_recovery_record(&arc_path, None).unwrap();
-        assert!(repaired >= 4, "expected repairs across both stripes, got {repaired}");
+        assert!(
+            repaired >= 4,
+            "expected repairs across both stripes, got {repaired}"
+        );
         assert_eq!(fs::read(&arc_path).unwrap(), orig);
         assert_unrar_test(&[], &arc_path);
     }

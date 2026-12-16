@@ -1947,21 +1947,44 @@ mod tests {
         wire.extend_from_slice(&dot_stuff_body(&pre_yenc));
         wire.extend_from_slice(b"222 0 <pre_term@test>\r\n\r\nJust preamble\r\n.\r\n");
         wire.extend_from_slice(&second_resp);
-        for (chunk_size, buf_cap) in [(1usize, 64usize), (19usize, 64usize), (4096usize, 4096usize)] {
-            let mut r = ChunkedReader { data: &wire, pos: 0, chunk_size };
+        for (chunk_size, buf_cap) in [
+            (1usize, 64usize),
+            (19usize, 64usize),
+            (4096usize, 4096usize),
+        ] {
+            let mut r = ChunkedReader {
+                data: &wire,
+                pos: 0,
+                chunk_size,
+            };
             let mut sr = NntpStreamReader::with_capacity(buf_cap);
             assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
             let c0 = sr.bytes_consumed();
-            assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), Some(p1.len()));
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(),
+                Some(p1.len())
+            );
             assert_eq!(sr.bytes_consumed(), c0);
-            let (_, f1) = sr.read_multiline_yenc_with_hint(&mut r, p1.len()).await.unwrap();
+            let (_, f1) = sr
+                .read_multiline_yenc_with_hint(&mut r, p1.len())
+                .await
+                .unwrap();
             assert_eq!(f1.unwrap().data, p1);
             assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
             assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), None);
-            assert_eq!(sr.read_multiline_body(&mut r).await.unwrap(), b"\r\nJust preamble\r\n");
+            assert_eq!(
+                sr.read_multiline_body(&mut r).await.unwrap(),
+                b"\r\nJust preamble\r\n"
+            );
             assert_eq!(sr.read_status_code(&mut r).await.unwrap(), 222);
-            assert_eq!(sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(), Some(second_payload.len()));
-            let (_, f2) = sr.read_multiline_yenc_with_hint(&mut r, second_payload.len()).await.unwrap();
+            assert_eq!(
+                sr.peek_yenc_payload_len_hint(&mut r).await.unwrap(),
+                Some(second_payload.len())
+            );
+            let (_, f2) = sr
+                .read_multiline_yenc_with_hint(&mut r, second_payload.len())
+                .await
+                .unwrap();
             assert_eq!(f2.unwrap().data, second_payload);
         }
     }

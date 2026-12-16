@@ -260,13 +260,8 @@ fn maybe_truncate_oversized_canonical_file(
         f.set_len(desc.length)?;
         f.sync_data()?;
     } else {
-        let (_, mut dst) = create_staging_temp_file(
-            &target_path,
-            work_dir,
-            Some(desc.length),
-            temp_guard,
-            None,
-        )?;
+        let (_, mut dst) =
+            create_staging_temp_file(&target_path, work_dir, Some(desc.length), temp_guard, None)?;
         let mut src = File::open(&target_path)?;
         advise_sequential_read(&src);
         let mut left = desc.length;
@@ -833,619 +828,622 @@ pub fn repair_par2_set_cancellable(
 
         let mut stripe_off = 0usize;
         while stripe_off < slice_size {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(NzbError::Cancelled);
-        }
-        stripes += 1;
-        let stripe_len = (slice_size - stripe_off).min(stripe_size);
-        let half_len = stripe_len / 2;
-        let tile_words = half_len.clamp(1, TILE_WORDS);
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NzbError::Cancelled);
+            }
+            stripes += 1;
+            let stripe_len = (slice_size - stripe_off).min(stripe_size);
+            let half_len = stripe_len / 2;
+            let tile_words = half_len.clamp(1, TILE_WORDS);
 
-        let stripe_gf_work_bytes = valid_slice_indices
-            .len()
-            .saturating_add(m)
-            .max(1)
-            .saturating_mul(m.max(1))
-            .saturating_mul(stripe_len);
-        let work_capped_threads = stripe_gf_work_bytes.div_ceil(8 * 1024 * 1024).max(1);
-        let active_workers = if half_len < 64 {
-            1
-        } else {
-            threads
-                .min(work_capped_threads)
-                .min(half_len.div_ceil(64))
+            let stripe_gf_work_bytes = valid_slice_indices
+                .len()
+                .saturating_add(m)
                 .max(1)
-        };
+                .saturating_mul(m.max(1))
+                .saturating_mul(stripe_len);
+            let work_capped_threads = stripe_gf_work_bytes.div_ceil(8 * 1024 * 1024).max(1);
+            let active_workers = if half_len < 64 {
+                1
+            } else {
+                threads
+                    .min(work_capped_threads)
+                    .min(half_len.div_ceil(64))
+                    .max(1)
+            };
 
-        // Partition `[0, half_len)` into fine-grained 16-word-aligned work-stealing chunks so
-        // fast P-cores and slower E-cores dynamically balance every batch without barrier stalls.
-        let target_chunks = if half_len < TILE_WORDS {
-            active_workers
-        } else {
-            (active_workers * 6)
-                .min(half_len / TILE_WORDS)
-                .max(active_workers)
-        };
-        let chunk_step = ((half_len.div_ceil(target_chunks) + 15) & !15usize).max(16);
-        let mut chunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(target_chunks);
-        let mut w_cur = 0usize;
-        while w_cur < half_len {
-            let w_end = (w_cur + chunk_step).min(half_len);
-            chunk_ranges.push((w_cur, w_end));
-            w_cur = w_end;
-        }
-        let num_chunks = chunk_ranges.len();
+            // Partition `[0, half_len)` into fine-grained 16-word-aligned work-stealing chunks so
+            // fast P-cores and slower E-cores dynamically balance every batch without barrier stalls.
+            let target_chunks = if half_len < TILE_WORDS {
+                active_workers
+            } else {
+                (active_workers * 6)
+                    .min(half_len / TILE_WORDS)
+                    .max(active_workers)
+            };
+            let chunk_step = ((half_len.div_ceil(target_chunks) + 15) & !15usize).max(16);
+            let mut chunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(target_chunks);
+            let mut w_cur = 0usize;
+            while w_cur < half_len {
+                let w_end = (w_cur + chunk_step).min(half_len);
+                chunk_ranges.push((w_cur, w_end));
+                w_cur = w_end;
+            }
+            let num_chunks = chunk_ranges.len();
 
-        struct RepairChunk {
-            w_start: usize,
-            w_end: usize,
-            rhs_lo: Vec<Vec<u8>>,
-            rhs_hi: Vec<Vec<u8>>,
-            out_interleaved: Vec<Vec<u8>>,
-        }
-        let alloc_inline = active_workers <= 1 || m.saturating_mul(stripe_len) <= 4 * 1024 * 1024;
-        let chunks: Vec<Mutex<RepairChunk>> = chunk_ranges
-            .iter()
-            .map(|&(w_start, w_end)| {
-                let my_words = w_end - w_start;
-                let (rhs_lo, rhs_hi) = if alloc_inline {
-                    (
-                        (0..m).map(|_| vec![0u8; my_words]).collect(),
-                        (0..m).map(|_| vec![0u8; my_words]).collect(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                Mutex::new(RepairChunk {
-                    w_start,
-                    w_end,
-                    rhs_lo,
-                    rhs_hi,
-                    out_interleaved: Vec::new(),
+            struct RepairChunk {
+                w_start: usize,
+                w_end: usize,
+                rhs_lo: Vec<Vec<u8>>,
+                rhs_hi: Vec<Vec<u8>>,
+                out_interleaved: Vec<Vec<u8>>,
+            }
+            let alloc_inline =
+                active_workers <= 1 || m.saturating_mul(stripe_len) <= 4 * 1024 * 1024;
+            let chunks: Vec<Mutex<RepairChunk>> = chunk_ranges
+                .iter()
+                .map(|&(w_start, w_end)| {
+                    let my_words = w_end - w_start;
+                    let (rhs_lo, rhs_hi) = if alloc_inline {
+                        (
+                            (0..m).map(|_| vec![0u8; my_words]).collect(),
+                            (0..m).map(|_| vec![0u8; my_words]).collect(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    Mutex::new(RepairChunk {
+                        w_start,
+                        w_end,
+                        rhs_lo,
+                        rhs_hi,
+                        out_interleaved: Vec::new(),
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        // Phase 0a: Allocate chunk `(rhs_lo, rhs_hi)` planes in parallel when total plane size > 4 MiB.
-        if !alloc_inline {
-            let next_alloc_chunk = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let chunks_ref = chunks.as_slice();
-                let next_ref = &next_alloc_chunk;
-                for _ in 0..active_workers {
-                    s.spawn(move || loop {
-                        let cid = next_ref.fetch_add(1, Ordering::AcqRel);
-                        if cid >= num_chunks {
-                            break;
-                        }
-                        let mut ch = chunks_ref[cid].lock().unwrap();
-                        let my_words = ch.w_end - ch.w_start;
-                        ch.rhs_lo = (0..m).map(|_| vec![0u8; my_words]).collect();
-                        ch.rhs_hi = (0..m).map(|_| vec![0u8; my_words]).collect();
-                    });
-                }
-            });
-        }
-
-        // Phase 0b: Read ONLY `[stripe_off..stripe_off + stripe_len]` of each chosen recovery
-        // slice into bounded per-worker stripe buffers and deinterleave directly into chunks,
-        // dropping all temporary recovery read buffers immediately before Phase 1.
-        let t_p0 = Instant::now();
-        let p0_workers = (mem_budget / 16 / stripe_len.max(1))
-            .clamp(1, active_workers)
-            .min(m.max(1));
-        let next_rec = std::sync::atomic::AtomicUsize::new(0);
-        let p0_err: Mutex<Option<NzbError>> = Mutex::new(None);
-        let run_p0_worker = |worker_id: usize| {
-            let chunks_ref = chunks.as_slice();
-            let rec_ref = &chosen_recovery;
-            #[cfg(unix)]
-            let rec_files_ref = &rec_files;
-            let next_rec_ref = &next_rec;
-            let p0_err_ref = &p0_err;
-            let mut stripe_buf: Vec<u8> = Vec::new();
-            #[cfg(not(unix))]
-            let mut local_files: HashMap<&Path, File> = HashMap::new();
-
-            loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    let mut e = p0_err_ref.lock().unwrap();
-                    if e.is_none() {
-                        *e = Some(NzbError::Cancelled);
-                    }
-                    break;
-                }
-                if p0_err_ref.lock().unwrap().is_some() {
-                    break;
-                }
-                let r = next_rec_ref.fetch_add(1, Ordering::AcqRel);
-                if r >= m {
-                    break;
-                }
-                let slice_src: Option<&[u8]> = match rec_ref[r].1 {
-                    Par2RecoverySliceData::Inline(data) => {
-                        if stripe_off >= data.len() {
-                            None
-                        } else {
-                            let avail = (data.len() - stripe_off).min(stripe_len);
-                            if avail == stripe_len {
-                                Some(&data[stripe_off..stripe_off + stripe_len])
-                            } else {
-                                stripe_buf.resize(stripe_len, 0);
-                                stripe_buf[..avail]
-                                    .copy_from_slice(&data[stripe_off..stripe_off + avail]);
-                                stripe_buf[avail..].fill(0);
-                                Some(stripe_buf.as_slice())
+            // Phase 0a: Allocate chunk `(rhs_lo, rhs_hi)` planes in parallel when total plane size > 4 MiB.
+            if !alloc_inline {
+                let next_alloc_chunk = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    let chunks_ref = chunks.as_slice();
+                    let next_ref = &next_alloc_chunk;
+                    for _ in 0..active_workers {
+                        s.spawn(move || loop {
+                            let cid = next_ref.fetch_add(1, Ordering::AcqRel);
+                            if cid >= num_chunks {
+                                break;
                             }
-                        }
+                            let mut ch = chunks_ref[cid].lock().unwrap();
+                            let my_words = ch.w_end - ch.w_start;
+                            ch.rhs_lo = (0..m).map(|_| vec![0u8; my_words]).collect();
+                            ch.rhs_hi = (0..m).map(|_| vec![0u8; my_words]).collect();
+                        });
                     }
-                    Par2RecoverySliceData::File { path, offset, len } => {
-                        if stripe_off >= *len {
-                            None
-                        } else {
-                            let avail = (*len - stripe_off).min(stripe_len);
-                            stripe_buf.resize(stripe_len, 0);
-                            let file_off = *offset + stripe_off as u64;
-                            let read_res = {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::FileExt;
-                                    let f = rec_files_ref.get(path.as_path()).unwrap();
-                                    f.read_exact_at(&mut stripe_buf[..avail], file_off)
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    match local_files.entry(path.as_path()) {
-                                        std::collections::hash_map::Entry::Occupied(mut o) => o
-                                            .get_mut()
-                                            .seek(SeekFrom::Start(file_off))
-                                            .and_then(|_| {
-                                                o.get_mut().read_exact(&mut stripe_buf[..avail])
-                                            }),
-                                        std::collections::hash_map::Entry::Vacant(v) => {
-                                            File::open(path).and_then(|mut f| {
-                                                f.seek(SeekFrom::Start(file_off))?;
-                                                f.read_exact(&mut stripe_buf[..avail])?;
-                                                v.insert(f);
-                                                Ok(())
-                                            })
-                                        }
-                                    }
-                                }
-                            };
-                            match read_res {
-                                Ok(()) => {
-                                    if avail < stripe_len {
-                                        stripe_buf[avail..].fill(0);
-                                    }
+                });
+            }
+
+            // Phase 0b: Read ONLY `[stripe_off..stripe_off + stripe_len]` of each chosen recovery
+            // slice into bounded per-worker stripe buffers and deinterleave directly into chunks,
+            // dropping all temporary recovery read buffers immediately before Phase 1.
+            let t_p0 = Instant::now();
+            let p0_workers = (mem_budget / 16 / stripe_len.max(1))
+                .clamp(1, active_workers)
+                .min(m.max(1));
+            let next_rec = std::sync::atomic::AtomicUsize::new(0);
+            let p0_err: Mutex<Option<NzbError>> = Mutex::new(None);
+            let run_p0_worker = |worker_id: usize| {
+                let chunks_ref = chunks.as_slice();
+                let rec_ref = &chosen_recovery;
+                #[cfg(unix)]
+                let rec_files_ref = &rec_files;
+                let next_rec_ref = &next_rec;
+                let p0_err_ref = &p0_err;
+                let mut stripe_buf: Vec<u8> = Vec::new();
+                #[cfg(not(unix))]
+                let mut local_files: HashMap<&Path, File> = HashMap::new();
+
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        let mut e = p0_err_ref.lock().unwrap();
+                        if e.is_none() {
+                            *e = Some(NzbError::Cancelled);
+                        }
+                        break;
+                    }
+                    if p0_err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let r = next_rec_ref.fetch_add(1, Ordering::AcqRel);
+                    if r >= m {
+                        break;
+                    }
+                    let slice_src: Option<&[u8]> = match rec_ref[r].1 {
+                        Par2RecoverySliceData::Inline(data) => {
+                            if stripe_off >= data.len() {
+                                None
+                            } else {
+                                let avail = (data.len() - stripe_off).min(stripe_len);
+                                if avail == stripe_len {
+                                    Some(&data[stripe_off..stripe_off + stripe_len])
+                                } else {
+                                    stripe_buf.resize(stripe_len, 0);
+                                    stripe_buf[..avail]
+                                        .copy_from_slice(&data[stripe_off..stripe_off + avail]);
+                                    stripe_buf[avail..].fill(0);
                                     Some(stripe_buf.as_slice())
                                 }
-                                Err(err) => {
-                                    let mut e = p0_err_ref.lock().unwrap();
-                                    if e.is_none() {
-                                        *e = Some(err.into());
+                            }
+                        }
+                        Par2RecoverySliceData::File { path, offset, len } => {
+                            if stripe_off >= *len {
+                                None
+                            } else {
+                                let avail = (*len - stripe_off).min(stripe_len);
+                                stripe_buf.resize(stripe_len, 0);
+                                let file_off = *offset + stripe_off as u64;
+                                let read_res = {
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::FileExt;
+                                        let f = rec_files_ref.get(path.as_path()).unwrap();
+                                        f.read_exact_at(&mut stripe_buf[..avail], file_off)
                                     }
-                                    break;
+                                    #[cfg(not(unix))]
+                                    {
+                                        match local_files.entry(path.as_path()) {
+                                            std::collections::hash_map::Entry::Occupied(mut o) => o
+                                                .get_mut()
+                                                .seek(SeekFrom::Start(file_off))
+                                                .and_then(|_| {
+                                                    o.get_mut().read_exact(&mut stripe_buf[..avail])
+                                                }),
+                                            std::collections::hash_map::Entry::Vacant(v) => {
+                                                File::open(path).and_then(|mut f| {
+                                                    f.seek(SeekFrom::Start(file_off))?;
+                                                    f.read_exact(&mut stripe_buf[..avail])?;
+                                                    v.insert(f);
+                                                    Ok(())
+                                                })
+                                            }
+                                        }
+                                    }
+                                };
+                                match read_res {
+                                    Ok(()) => {
+                                        if avail < stripe_len {
+                                            stripe_buf[avail..].fill(0);
+                                        }
+                                        Some(stripe_buf.as_slice())
+                                    }
+                                    Err(err) => {
+                                        let mut e = p0_err_ref.lock().unwrap();
+                                        if e.is_none() {
+                                            *e = Some(err.into());
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                };
+                    };
 
-                if let Some(src) = slice_src {
-                    for step in 0..num_chunks {
-                        let cid = (step + worker_id) % num_chunks;
-                        let mut ch = chunks_ref[cid].lock().unwrap();
-                        let b0 = ch.w_start * 2;
-                        let b1 = ch.w_end * 2;
-                        let RepairChunk {
-                            ref mut rhs_lo,
-                            ref mut rhs_hi,
-                            ..
-                        } = *ch;
-                        deinterleave_slice(&src[b0..b1], &mut rhs_lo[r], &mut rhs_hi[r]);
+                    if let Some(src) = slice_src {
+                        for step in 0..num_chunks {
+                            let cid = (step + worker_id) % num_chunks;
+                            let mut ch = chunks_ref[cid].lock().unwrap();
+                            let b0 = ch.w_start * 2;
+                            let b1 = ch.w_end * 2;
+                            let RepairChunk {
+                                ref mut rhs_lo,
+                                ref mut rhs_hi,
+                                ..
+                            } = *ch;
+                            deinterleave_slice(&src[b0..b1], &mut rhs_lo[r], &mut rhs_hi[r]);
+                        }
                     }
                 }
+            };
+            if p0_workers <= 1 {
+                run_p0_worker(0);
+            } else {
+                std::thread::scope(|s| {
+                    for worker_id in 0..p0_workers {
+                        s.spawn(move || run_p0_worker(worker_id));
+                    }
+                });
             }
-        };
-        if p0_workers <= 1 {
-            run_p0_worker(0);
-        } else {
-            std::thread::scope(|s| {
-                for worker_id in 0..p0_workers {
-                    s.spawn(move || run_p0_worker(worker_id));
-                }
+            read_dur += t_p0.elapsed();
+            if let Some(err) = p0_err.into_inner().unwrap() {
+                return Err(err);
+            }
+
+            #[derive(Default)]
+            struct BatchSync {
+                gen: usize,
+                active_slot: usize,
+                done_workers: usize,
+                finished: bool,
+                cancelled: bool,
+            }
+            let sync_mu = Mutex::new(BatchSync {
+                gen: 0,
+                active_slot: 0,
+                done_workers: active_workers,
+                finished: false,
+                cancelled: false,
             });
-        }
-        read_dur += t_p0.elapsed();
-        if let Some(err) = p0_err.into_inner().unwrap() {
-            return Err(err);
-        }
+            let sync_cv = Condvar::new();
+            let next_batch_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let next_final_chunk = std::sync::atomic::AtomicUsize::new(0);
 
-        #[derive(Default)]
-        struct BatchSync {
-            gen: usize,
-            active_slot: usize,
-            done_workers: usize,
-            finished: bool,
-            cancelled: bool,
-        }
-        let sync_mu = Mutex::new(BatchSync {
-            gen: 0,
-            active_slot: 0,
-            done_workers: active_workers,
-            finished: false,
-            cancelled: false,
-        });
-        let sync_cv = Condvar::new();
-        let next_batch_chunk = std::sync::atomic::AtomicUsize::new(0);
-        let next_final_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let rec_ref = &chosen_recovery;
+            let inv_ref = inv_matrix;
+            let slot_pair_ref = &slot_pair;
+            let sync_mu_ref = &sync_mu;
+            let sync_cv_ref = &sync_cv;
+            let chunks_ref = chunks.as_slice();
+            let next_batch_ref = &next_batch_chunk;
+            let next_final_ref = &next_final_chunk;
 
-        let rec_ref = &chosen_recovery;
-        let inv_ref = inv_matrix;
-        let slot_pair_ref = &slot_pair;
-        let sync_mu_ref = &sync_mu;
-        let sync_cv_ref = &sync_cv;
-        let chunks_ref = chunks.as_slice();
-        let next_batch_ref = &next_batch_chunk;
-        let next_final_ref = &next_final_chunk;
+            let mut io_error: Option<NzbError> = None;
 
-        let mut io_error: Option<NzbError> = None;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(active_workers);
+                for _ in 0..active_workers {
+                    handles.push(s.spawn(move || {
+                        let simd_caps = crate::simd::caps();
+                        let use_gfni_bytes = simd_caps.gfni();
+                        let use_4out = use_gfni_bytes && simd_caps.avx512();
+                        let mut batch_scratch =
+                            BatchScratch::new(batch_cap, tile_words, use_gfni_bytes);
 
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(active_workers);
-            for _ in 0..active_workers {
-                handles.push(s.spawn(move || {
-                    let simd_caps = crate::simd::caps();
-                    let use_gfni_bytes = simd_caps.gfni();
-                    let use_4out = use_gfni_bytes && simd_caps.avx512();
-                    let mut batch_scratch =
-                        BatchScratch::new(batch_cap, tile_words, use_gfni_bytes);
+                        let mut seen_gen = 0usize;
+                        let mut aborted = false;
 
-                    let mut seen_gen = 0usize;
-                    let mut aborted = false;
-
-                    loop {
-                        let slot_idx = {
-                            let mut st = sync_mu_ref.lock().unwrap();
-                            while st.gen == seen_gen && !st.finished {
-                                st = sync_cv_ref.wait(st).unwrap();
-                            }
-                            if st.cancelled {
-                                aborted = true;
-                                break;
-                            }
-                            if st.gen == seen_gen && st.finished {
-                                break;
-                            }
-                            seen_gen = st.gen;
-                            st.active_slot
-                        };
-
-                        {
-                            let guard = slot_pair_ref[slot_idx].read().unwrap();
-                            let n_in = guard.n_in_batch;
-                            let tables = &guard.tables;
-                            let coeffs = &guard.coeffs;
-
-                            loop {
-                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        loop {
+                            let slot_idx = {
+                                let mut st = sync_mu_ref.lock().unwrap();
+                                while st.gen == seen_gen && !st.finished {
+                                    st = sync_cv_ref.wait(st).unwrap();
+                                }
+                                if st.cancelled {
                                     aborted = true;
                                     break;
                                 }
-                                let cid = next_batch_ref.fetch_add(1, Ordering::AcqRel);
-                                if cid >= num_chunks {
+                                if st.gen == seen_gen && st.finished {
                                     break;
                                 }
-                                let mut ch = chunks_ref[cid].lock().unwrap();
-                                let w_start = ch.w_start;
-                                let my_words = ch.w_end - w_start;
-                                let RepairChunk {
-                                    ref mut rhs_lo,
-                                    ref mut rhs_hi,
-                                    ..
-                                } = *ch;
+                                seen_gen = st.gen;
+                                st.active_slot
+                            };
 
-                                aborted = batch_scratch.accumulate_chunk(
-                                    rhs_lo,
-                                    rhs_hi,
-                                    w_start,
-                                    my_words,
-                                    tile_words,
-                                    &guard.bufs,
-                                    n_in,
-                                    tables,
-                                    coeffs,
-                                    use_gfni_bytes,
-                                    use_4out,
-                                    cancel,
-                                );
+                            {
+                                let guard = slot_pair_ref[slot_idx].read().unwrap();
+                                let n_in = guard.n_in_batch;
+                                let tables = &guard.tables;
+                                let coeffs = &guard.coeffs;
+
+                                loop {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    let cid = next_batch_ref.fetch_add(1, Ordering::AcqRel);
+                                    if cid >= num_chunks {
+                                        break;
+                                    }
+                                    let mut ch = chunks_ref[cid].lock().unwrap();
+                                    let w_start = ch.w_start;
+                                    let my_words = ch.w_end - w_start;
+                                    let RepairChunk {
+                                        ref mut rhs_lo,
+                                        ref mut rhs_hi,
+                                        ..
+                                    } = *ch;
+
+                                    aborted = batch_scratch.accumulate_chunk(
+                                        rhs_lo,
+                                        rhs_hi,
+                                        w_start,
+                                        my_words,
+                                        tile_words,
+                                        &guard.bufs,
+                                        n_in,
+                                        tables,
+                                        coeffs,
+                                        use_gfni_bytes,
+                                        use_4out,
+                                        cancel,
+                                    );
+                                    if aborted {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            {
+                                let mut st = sync_mu_ref.lock().unwrap();
+                                st.done_workers += 1;
                                 if aborted {
-                                    break;
+                                    st.cancelled = true;
+                                }
+                                if st.done_workers == active_workers {
+                                    sync_cv_ref.notify_all();
                                 }
                             }
-                        }
-
-                        {
-                            let mut st = sync_mu_ref.lock().unwrap();
-                            st.done_workers += 1;
                             if aborted {
-                                st.cancelled = true;
-                            }
-                            if st.done_workers == active_workers {
-                                sync_cv_ref.notify_all();
+                                break;
                             }
                         }
-                        if aborted {
-                            break;
-                        }
-                    }
 
-                    if aborted || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return;
-                    }
-
-                    // Final m x m multiply `recovered = mat_inv * rhs` dynamically stolen per chunk.
-                    let mut inv_scratch = InverseScratch::new(m, tile_words, use_gfni_bytes);
-
-                    loop {
-                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        if aborted || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return;
                         }
-                        let cid = next_final_ref.fetch_add(1, Ordering::AcqRel);
-                        if cid >= num_chunks {
-                            break;
+
+                        // Final m x m multiply `recovered = mat_inv * rhs` dynamically stolen per chunk.
+                        let mut inv_scratch = InverseScratch::new(m, tile_words, use_gfni_bytes);
+
+                        loop {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return;
+                            }
+                            let cid = next_final_ref.fetch_add(1, Ordering::AcqRel);
+                            if cid >= num_chunks {
+                                break;
+                            }
+                            let mut ch = chunks_ref[cid].lock().unwrap();
+                            let my_words = ch.w_end - ch.w_start;
+                            let Some(out_interleaved) = inv_ref.multiply_chunk(
+                                &ch.rhs_lo,
+                                &ch.rhs_hi,
+                                my_words,
+                                tile_words,
+                                &mut inv_scratch,
+                                use_gfni_bytes,
+                                use_4out,
+                                cancel,
+                            ) else {
+                                return;
+                            };
+
+                            ch.out_interleaved = out_interleaved;
+                            ch.rhs_lo = Vec::new();
+                            ch.rhs_hi = Vec::new();
                         }
-                        let mut ch = chunks_ref[cid].lock().unwrap();
-                        let my_words = ch.w_end - ch.w_start;
-                        let Some(out_interleaved) = inv_ref.multiply_chunk(
-                            &ch.rhs_lo,
-                            &ch.rhs_hi,
-                            my_words,
-                            tile_words,
-                            &mut inv_scratch,
-                            use_gfni_bytes,
-                            use_4out,
-                            cancel,
-                        ) else {
-                            return;
-                        };
-
-                        ch.out_interleaved = out_interleaved;
-                        ch.rhs_lo = Vec::new();
-                        ch.rhs_hi = Vec::new();
-                    }
-                }));
-            }
-
-            // Producer loop on current thread: read next batch into inactive slot concurrently
-            // while workers crunch the active slot.
-            let mut next_write_slot = 0usize;
-            for batch_indices in valid_slice_indices.chunks(batch_cap) {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    let mut st = sync_mu_ref.lock().unwrap();
-                    st.cancelled = true;
-                    st.finished = true;
-                    sync_cv_ref.notify_all();
-                    break;
+                    }));
                 }
 
-                // Fill `next_write_slot` while workers are busy on `1 - next_write_slot`.
-                let mut fill_err: Option<NzbError> = None;
-                {
-                    let mut guard = slot_pair_ref[next_write_slot].write().unwrap();
-                    guard.n_in_batch = 0;
-                    guard.tables.clear();
-                    guard.coeffs.clear();
-                    let t_batch_read = Instant::now();
-                    for (slot, &gidx) in batch_indices.iter().enumerate() {
-                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            fill_err = Some(NzbError::Cancelled);
-                            break;
-                        }
-                        let gs = &global_slices[gidx];
-                        let (file, cur_pos) = match open_ro_files.get_mut(&gs.source_path) {
-                            Some(entry) => entry,
-                            None => match File::open(&gs.source_path) {
-                                Ok(f) => {
-                                    if stripe_size == slice_size {
-                                        advise_sequential_read(&f);
+                // Producer loop on current thread: read next batch into inactive slot concurrently
+                // while workers crunch the active slot.
+                let mut next_write_slot = 0usize;
+                for batch_indices in valid_slice_indices.chunks(batch_cap) {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        let mut st = sync_mu_ref.lock().unwrap();
+                        st.cancelled = true;
+                        st.finished = true;
+                        sync_cv_ref.notify_all();
+                        break;
+                    }
+
+                    // Fill `next_write_slot` while workers are busy on `1 - next_write_slot`.
+                    let mut fill_err: Option<NzbError> = None;
+                    {
+                        let mut guard = slot_pair_ref[next_write_slot].write().unwrap();
+                        guard.n_in_batch = 0;
+                        guard.tables.clear();
+                        guard.coeffs.clear();
+                        let t_batch_read = Instant::now();
+                        for (slot, &gidx) in batch_indices.iter().enumerate() {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                fill_err = Some(NzbError::Cancelled);
+                                break;
+                            }
+                            let gs = &global_slices[gidx];
+                            let (file, cur_pos) = match open_ro_files.get_mut(&gs.source_path) {
+                                Some(entry) => entry,
+                                None => match File::open(&gs.source_path) {
+                                    Ok(f) => {
+                                        if stripe_size == slice_size {
+                                            advise_sequential_read(&f);
+                                        }
+                                        open_ro_files.insert(gs.source_path.clone(), (f, 0));
+                                        open_ro_files.get_mut(&gs.source_path).unwrap()
                                     }
-                                    open_ro_files.insert(gs.source_path.clone(), (f, 0));
-                                    open_ro_files.get_mut(&gs.source_path).unwrap()
-                                }
-                                Err(e) => {
+                                    Err(e) => {
+                                        fill_err = Some(e.into());
+                                        break;
+                                    }
+                                },
+                            };
+                            let canonical_slice_start = (gs.local_idx as u64) * set.slice_size;
+                            let slice_data_len =
+                                gs.file_len
+                                    .saturating_sub(canonical_slice_start)
+                                    .min(set.slice_size) as usize;
+                            let buf = &mut guard.bufs[slot][..stripe_len];
+                            if stripe_off < slice_data_len {
+                                let read_len = (slice_data_len - stripe_off).min(stripe_len);
+                                let read_off = gs.source_offset + (stripe_off as u64);
+                                let read_res = if *cur_pos != read_off {
+                                    file.seek(SeekFrom::Start(read_off))
+                                        .and_then(|_| file.read_exact(&mut buf[..read_len]))
+                                } else {
+                                    file.read_exact(&mut buf[..read_len])
+                                };
+                                if let Err(e) = read_res {
+                                    *cur_pos = u64::MAX;
                                     fill_err = Some(e.into());
                                     break;
                                 }
-                            },
-                        };
-                        let canonical_slice_start = (gs.local_idx as u64) * set.slice_size;
-                        let slice_data_len =
-                            gs.file_len
-                                .saturating_sub(canonical_slice_start)
-                                .min(set.slice_size) as usize;
-                        let buf = &mut guard.bufs[slot][..stripe_len];
-                        if stripe_off < slice_data_len {
-                            let read_len = (slice_data_len - stripe_off).min(stripe_len);
-                            let read_off = gs.source_offset + (stripe_off as u64);
-                            let read_res = if *cur_pos != read_off {
-                                file.seek(SeekFrom::Start(read_off))
-                                    .and_then(|_| file.read_exact(&mut buf[..read_len]))
+                                *cur_pos = read_off + read_len as u64;
+                                disk_read_bytes += read_len as u64;
+                                if read_len < stripe_len {
+                                    buf[read_len..].fill(0);
+                                }
                             } else {
-                                file.read_exact(&mut buf[..read_len])
-                            };
-                            if let Err(e) = read_res {
-                                *cur_pos = u64::MAX;
-                                fill_err = Some(e.into());
-                                break;
+                                buf.fill(0);
                             }
-                            *cur_pos = read_off + read_len as u64;
-                            disk_read_bytes += read_len as u64;
-                            if read_len < stripe_len {
-                                buf[read_len..].fill(0);
-                            }
-                        } else {
-                            buf.fill(0);
+                            guard.n_in_batch += 1;
                         }
-                        guard.n_in_batch += 1;
-                    }
-                    read_dur += t_batch_read.elapsed();
-                    if fill_err.is_none() {
-                        let t_coeff = Instant::now();
-                        for &gidx in batch_indices.iter().take(guard.n_in_batch) {
-                            let base = constants[gidx];
-                            for &(exp, _) in rec_ref {
-                                if exp == 0 {
-                                    guard.coeffs.push(1);
-                                    guard.tables.push(unit_table);
-                                } else {
-                                    let coeff = gf_pow(base, exp);
-                                    guard.coeffs.push(coeff);
-                                    guard.tables.push(build_nibble_table(coeff));
+                        read_dur += t_batch_read.elapsed();
+                        if fill_err.is_none() {
+                            let t_coeff = Instant::now();
+                            for &gidx in batch_indices.iter().take(guard.n_in_batch) {
+                                let base = constants[gidx];
+                                for &(exp, _) in rec_ref {
+                                    if exp == 0 {
+                                        guard.coeffs.push(1);
+                                        guard.tables.push(unit_table);
+                                    } else {
+                                        let coeff = gf_pow(base, exp);
+                                        guard.coeffs.push(coeff);
+                                        guard.tables.push(build_nibble_table(coeff));
+                                    }
                                 }
                             }
+                            gf_dur += t_coeff.elapsed();
                         }
-                        gf_dur += t_coeff.elapsed();
                     }
+
+                    if let Some(err) = fill_err {
+                        io_error = Some(err);
+                        let mut st = sync_mu_ref.lock().unwrap();
+                        st.cancelled = true;
+                        st.finished = true;
+                        sync_cv_ref.notify_all();
+                        break;
+                    }
+
+                    // Wait for workers to finish the previous batch before publishing.
+                    {
+                        let t_wait = Instant::now();
+                        let mut st = sync_mu_ref.lock().unwrap();
+                        while st.done_workers < active_workers && !st.cancelled {
+                            st = sync_cv_ref.wait(st).unwrap();
+                        }
+                        if st.cancelled {
+                            st.finished = true;
+                            sync_cv_ref.notify_all();
+                            gf_dur += t_wait.elapsed();
+                            break;
+                        }
+                        next_batch_ref.store(0, Ordering::Release);
+                        st.active_slot = next_write_slot;
+                        st.done_workers = 0;
+                        st.gen += 1;
+                        sync_cv_ref.notify_all();
+                        gf_dur += t_wait.elapsed();
+                    }
+                    next_write_slot ^= 1;
                 }
 
-                if let Some(err) = fill_err {
-                    io_error = Some(err);
-                    let mut st = sync_mu_ref.lock().unwrap();
-                    st.cancelled = true;
-                    st.finished = true;
-                    sync_cv_ref.notify_all();
-                    break;
-                }
-
-                // Wait for workers to finish the previous batch before publishing.
+                // Signal completion once final batch finishes, and wait for workers' final m x m multiply.
+                let t_final = Instant::now();
                 {
-                    let t_wait = Instant::now();
                     let mut st = sync_mu_ref.lock().unwrap();
                     while st.done_workers < active_workers && !st.cancelled {
                         st = sync_cv_ref.wait(st).unwrap();
                     }
-                    if st.cancelled {
-                        st.finished = true;
-                        sync_cv_ref.notify_all();
-                        gf_dur += t_wait.elapsed();
-                        break;
-                    }
-                    next_batch_ref.store(0, Ordering::Release);
-                    st.active_slot = next_write_slot;
-                    st.done_workers = 0;
-                    st.gen += 1;
+                    st.finished = true;
                     sync_cv_ref.notify_all();
-                    gf_dur += t_wait.elapsed();
                 }
-                next_write_slot ^= 1;
-            }
 
-            // Signal completion once final batch finishes, and wait for workers' final m x m multiply.
-            let t_final = Instant::now();
+                for h in handles {
+                    h.join().expect("PAR2 repair worker panicked");
+                }
+                gf_dur += t_final.elapsed();
+            });
+
+            if let Some(err) = io_error {
+                return Err(err);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || sync_mu.lock().unwrap().cancelled
             {
-                let mut st = sync_mu_ref.lock().unwrap();
-                while st.done_workers < active_workers && !st.cancelled {
-                    st = sync_cv_ref.wait(st).unwrap();
-                }
-                st.finished = true;
-                sync_cv_ref.notify_all();
+                return Err(NzbError::Cancelled);
             }
 
-            for h in handles {
-                h.join().expect("PAR2 repair worker panicked");
-            }
-            gf_dur += t_final.elapsed();
-        });
+            // Hash chunk outputs directly in ascending order without allocating a duplicate
+            // `m * stripe_len` gather matrix, keeping live memory bounded to `<= 2 * m * stripe_len`.
+            let t_hash = Instant::now();
+            let chunks_done: Vec<RepairChunk> = chunks
+                .into_iter()
+                .map(|ch| ch.into_inner().unwrap())
+                .collect();
+            let chunk_outs: Vec<&[Vec<u8>]> = chunks_done
+                .iter()
+                .map(|ch| ch.out_interleaved.as_slice())
+                .collect();
+            hash_stripe_chunks(
+                &chunk_outs,
+                m,
+                active_workers,
+                md5_group,
+                &mut crc_hashers,
+                &mut md5_groups,
+            );
+            gf_dur += t_hash.elapsed();
 
-        if let Some(err) = io_error {
-            return Err(err);
-        }
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || sync_mu.lock().unwrap().cancelled {
-            return Err(NzbError::Cancelled);
-        }
+            // Assemble each recovered slice into a single reusable `1 * stripe_len` buffer and write it.
+            let t_write = Instant::now();
+            let mut write_buf = vec![0u8; stripe_len];
+            for (c, &gidx) in missing_indices.iter().enumerate() {
+                let gs = &global_slices[gidx];
 
-        // Hash chunk outputs directly in ascending order without allocating a duplicate
-        // `m * stripe_len` gather matrix, keeping live memory bounded to `<= 2 * m * stripe_len`.
-        let t_hash = Instant::now();
-        let chunks_done: Vec<RepairChunk> = chunks
-            .into_iter()
-            .map(|ch| ch.into_inner().unwrap())
-            .collect();
-        let chunk_outs: Vec<&[Vec<u8>]> = chunks_done
-            .iter()
-            .map(|ch| ch.out_interleaved.as_slice())
-            .collect();
-        hash_stripe_chunks(
-            &chunk_outs,
-            m,
-            active_workers,
-            md5_group,
-            &mut crc_hashers,
-            &mut md5_groups,
-        );
-        gf_dur += t_hash.elapsed();
-
-        // Assemble each recovered slice into a single reusable `1 * stripe_len` buffer and write it.
-        let t_write = Instant::now();
-        let mut write_buf = vec![0u8; stripe_len];
-        for (c, &gidx) in missing_indices.iter().enumerate() {
-            let gs = &global_slices[gidx];
-
-            let file = match rw_files.get_mut(&gs.filename) {
-                Some(f) => f,
-                None => {
-                    let fpath = safe_par2_target_path(work_dir, &gs.filename)?;
-                    let f = if reconstruct_files.contains(&gs.filename) {
-                        create_staging_temp_file(
-                            &fpath,
-                            work_dir,
-                            Some(gs.file_len),
-                            &mut temp_guard,
-                            None,
-                        )?
-                        .1
-                    } else {
-                        if let Some(parent) = fpath.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        if in_place && fpath.exists() {
-                            OpenOptions::new().read(true).write(true).open(&fpath)?
+                let file = match rw_files.get_mut(&gs.filename) {
+                    Some(f) => f,
+                    None => {
+                        let fpath = safe_par2_target_path(work_dir, &gs.filename)?;
+                        let f = if reconstruct_files.contains(&gs.filename) {
+                            create_staging_temp_file(
+                                &fpath,
+                                work_dir,
+                                Some(gs.file_len),
+                                &mut temp_guard,
+                                None,
+                            )?
+                            .1
                         } else {
-                            OpenOptions::new()
-                                .create(true)
-                                .truncate(false)
-                                .read(true)
-                                .write(true)
-                                .open(&fpath)?
-                        }
-                    };
-                    rw_files.insert(gs.filename.clone(), f);
-                    rw_files.get_mut(&gs.filename).unwrap()
-                }
-            };
-            let abs_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
-            if abs_off < gs.file_len {
-                let write_len = ((gs.file_len - abs_off).min(stripe_len as u64)) as usize;
-                for ch in &chunks_done {
-                    let dst_start = ch.w_start * 2;
-                    if dst_start >= write_len {
-                        break;
+                            if let Some(parent) = fpath.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            if in_place && fpath.exists() {
+                                OpenOptions::new().read(true).write(true).open(&fpath)?
+                            } else {
+                                OpenOptions::new()
+                                    .create(true)
+                                    .truncate(false)
+                                    .read(true)
+                                    .write(true)
+                                    .open(&fpath)?
+                            }
+                        };
+                        rw_files.insert(gs.filename.clone(), f);
+                        rw_files.get_mut(&gs.filename).unwrap()
                     }
-                    let dst_end = (ch.w_end * 2).min(write_len);
-                    write_buf[dst_start..dst_end]
-                        .copy_from_slice(&ch.out_interleaved[c][..dst_end - dst_start]);
+                };
+                let abs_off = (gs.local_idx as u64) * set.slice_size + (stripe_off as u64);
+                if abs_off < gs.file_len {
+                    let write_len = ((gs.file_len - abs_off).min(stripe_len as u64)) as usize;
+                    for ch in &chunks_done {
+                        let dst_start = ch.w_start * 2;
+                        if dst_start >= write_len {
+                            break;
+                        }
+                        let dst_end = (ch.w_end * 2).min(write_len);
+                        write_buf[dst_start..dst_end]
+                            .copy_from_slice(&ch.out_interleaved[c][..dst_end - dst_start]);
+                    }
+                    file.seek(SeekFrom::Start(abs_off))?;
+                    file.write_all(&write_buf[..write_len])?;
+                    repaired_files_set.insert(gs.filename.clone());
                 }
-                file.seek(SeekFrom::Start(abs_off))?;
-                file.write_all(&write_buf[..write_len])?;
-                repaired_files_set.insert(gs.filename.clone());
             }
-        }
-        write_dur += t_write.elapsed();
-        drop(chunks_done);
+            write_dur += t_write.elapsed();
+            drop(chunks_done);
 
-        stripe_off += stripe_len;
+            stripe_off += stripe_len;
         }
         drop(slot_pair);
     }

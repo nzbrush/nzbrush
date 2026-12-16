@@ -1221,7 +1221,9 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         &self,
         discovered_set_ids: &HashSet<[u8; 16]>,
     ) -> Result<bool> {
-        let (_, uncovered_groups) = self.collect_missing_index_groups(discovered_set_ids).await?;
+        let (_, uncovered_groups) = self
+            .collect_missing_index_groups(discovered_set_ids)
+            .await?;
         Ok(!uncovered_groups.is_empty())
     }
 
@@ -1229,8 +1231,9 @@ impl Par2VolumeFetcher for EnginePar2Fetcher {
         &self,
         discovered_set_ids: &HashSet<[u8; 16]>,
     ) -> Result<Par2RecoveryFetchReport> {
-        let (files, mut uncovered_groups) =
-            self.collect_missing_index_groups(discovered_set_ids).await?;
+        let (files, mut uncovered_groups) = self
+            .collect_missing_index_groups(discovered_set_ids)
+            .await?;
         if uncovered_groups.is_empty() {
             return Ok(Par2RecoveryFetchReport::default());
         }

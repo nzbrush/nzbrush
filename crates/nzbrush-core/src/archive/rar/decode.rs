@@ -246,9 +246,7 @@ fn has_archive_stem_ext(base: &str, ext_with_dot: &[u8]) -> bool {
 
 fn is_z_split_token(token: &str) -> bool {
     let bytes = token.as_bytes();
-    bytes.len() >= 3
-        && matches!(bytes[0], b'z' | b'Z')
-        && is_ascii_digits_min(&token[1..], 2)
+    bytes.len() >= 3 && matches!(bytes[0], b'z' | b'Z') && is_ascii_digits_min(&token[1..], 2)
 }
 
 /// Returns `true` if `path` looks like a nested archive, split volume (`.7z.001`/`.7z.002+`,
@@ -898,8 +896,7 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
             );
             let disk_fault_msg = disk_fault.lock().unwrap_or_else(|e| e.into_inner()).take();
             let had_disk_fault = disk_fault_msg.is_some();
-            let allow_kb =
-                keep_broken && rar4_pw_verified && (is_last_mode || had_disk_fault);
+            let allow_kb = keep_broken && rar4_pw_verified && (is_last_mode || had_disk_fault);
 
             match finalize_decode_attempt(
                 writer,
@@ -958,8 +955,7 @@ pub(in crate::archive) fn decode_rar_file_to_file_observed(
         MultiVolumeChunkReader::with_evict_read_pages(slices.to_vec(), !treat_err_as_wrong_pw);
     let disk_fault = chunk_reader.disk_fault_handle();
     let decode_res = if let Some((ref key, ref iv)) = rar5_aes_key_iv {
-        let reader =
-            AesCbcStreamReader::new(CancellableReader::new(chunk_reader, cancel), key, iv);
+        let reader = AesCbcStreamReader::new(CancellableReader::new(chunk_reader, cancel), key, iv);
         decode_reader_into_writer(
             reader,
             spec,

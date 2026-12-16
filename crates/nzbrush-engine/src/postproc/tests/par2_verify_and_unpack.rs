@@ -353,8 +353,7 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
         ("fail_case", "nested_trunc_fail", false),
         ("partial_case", "nested_trunc_partial", true),
     ] {
-        let mut h =
-            PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &["outer.7z"]);
+        let mut h = PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &["outer.7z"]);
         h.cfg.keep_broken_archives = keep_broken;
         create_7z_volumes(&truncated_entries, h.work_dir(), "outer", 0, None, false).unwrap();
 
@@ -391,8 +390,14 @@ async fn recursive_unpack_propagates_truncated_inner_multivolume_7z_errors() {
                 }
                 other => panic!("expected Failed for truncated inner 7z, got {other:?}"),
             }
-            assert!(!h.work_dir().join(format!("_UNPACK_{}", h.nzo_id())).exists());
-            assert!(std::fs::read_dir(&h.cfg.complete_dir).unwrap().next().is_none());
+            assert!(!h
+                .work_dir()
+                .join(format!("_UNPACK_{}", h.nzo_id()))
+                .exists());
+            assert!(std::fs::read_dir(&h.cfg.complete_dir)
+                .unwrap()
+                .next()
+                .is_none());
         }
     }
 }
@@ -449,8 +454,14 @@ async fn recursive_unpack_propagates_wrong_password_inner_multivolume_7z() {
         let res = h.bytes_tried(10_000).run_ok().await;
         let reason = match (policy, res) {
             (EncryptedArchivePolicy::Pause, PostProcResult::Paused { reason, .. }) => {
-                assert!(!h.work_dir().join(format!("_UNPACK_{}", h.nzo_id())).exists());
-                assert!(std::fs::read_dir(&h.cfg.complete_dir).unwrap().next().is_none());
+                assert!(!h
+                    .work_dir()
+                    .join(format!("_UNPACK_{}", h.nzo_id()))
+                    .exists());
+                assert!(std::fs::read_dir(&h.cfg.complete_dir)
+                    .unwrap()
+                    .next()
+                    .is_none());
                 reason
             }
             (
@@ -534,21 +545,31 @@ async fn quick_check_ext_ignore_skips_missing_nfo_and_extracts_without_fetching_
             calls: AtomicUsize::new(0),
         };
         let res = h.bytes_tried(4096).run_with_fetcher_ok(&fetcher).await;
-        assert_eq!(fetcher.calls.load(Ordering::SeqCst), usize::from(clear_ignore));
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            usize::from(clear_ignore)
+        );
 
         if clear_ignore {
             match res {
                 PostProcResult::Failed { reason, .. } => {
-                    assert!(reason.contains("need 1 blocks, only 0 available"), "{reason}");
+                    assert!(
+                        reason.contains("need 1 blocks, only 0 available"),
+                        "{reason}"
+                    );
                 }
-                other => panic!("expected Failed when quick_check_ext_ignore is empty, got {other:?}"),
+                other => {
+                    panic!("expected Failed when quick_check_ext_ignore is empty, got {other:?}")
+                }
             }
         } else {
             match res {
                 PostProcResult::Completed { final_dir, .. } => {
                     assert_eq!(std::fs::read(final_dir.join("video.mp4")).unwrap(), payload);
                     let slog = serde_json::to_string(&h.job.stage_log).unwrap();
-                    assert!(slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo"));
+                    assert!(
+                        slog.contains("quick_check_ext_ignore") && slog.contains("release.nfo")
+                    );
                 }
                 other => panic!("expected Completed, got {other:?}"),
             }
@@ -1182,10 +1203,14 @@ async fn parallel_multi_archive_flat_unpack_avoids_compounded_collision_suffixes
         h.no_deobfuscate();
         h.cfg.flat_unpack = true;
 
-        let zip1 =
-            build_test_stored_zip_archive(&[("CD1/01.flac", b"a1-cd1"), ("CD2/01.flac", b"a1-cd2")]);
-        let zip2 =
-            build_test_stored_zip_archive(&[("CD1/01.flac", b"a2-cd1"), ("CD2/01.flac", b"a2-cd2")]);
+        let zip1 = build_test_stored_zip_archive(&[
+            ("CD1/01.flac", b"a1-cd1"),
+            ("CD2/01.flac", b"a1-cd2"),
+        ]);
+        let zip2 = build_test_stored_zip_archive(&[
+            ("CD1/01.flac", b"a2-cd1"),
+            ("CD2/01.flac", b"a2-cd2"),
+        ]);
         h.write_work_file("album1.zip", &zip1);
         h.write_work_file("album2.zip", &zip2);
         h.mark_all_completed(&nzb_files);

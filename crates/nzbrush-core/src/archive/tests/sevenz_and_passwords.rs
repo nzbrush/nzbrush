@@ -217,8 +217,7 @@ fn test_encrypted_multivolume_7z_success_wrong_password_and_structural_errors() 
         (
             "out_mf",
             &vols[1..],
-            (|msg: &str| assert!(msg.contains("missing first volume"), "{msg}"))
-                as fn(&str),
+            (|msg: &str| assert!(msg.contains("missing first volume"), "{msg}")) as fn(&str),
         ),
         ("out_mm", &missing_mid[..], |msg: &str| {
             assert!(msg.contains("missing volume") && msg.contains('2'), "{msg}");

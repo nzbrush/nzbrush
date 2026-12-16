@@ -1271,7 +1271,15 @@ fn test_rar4_compressed_corrupt_middle_volume_and_solid_deferral_cleanup() {
     }
 
     for (tag, inner_name, stream_ref, file_crc, is_solid, min_ok_vols, reason_sub) in [
-        ("bad_v2", "broken.mkv", &bad_stream, crc, false, 1usize, None),
+        (
+            "bad_v2",
+            "broken.mkv",
+            &bad_stream,
+            crc,
+            false,
+            1usize,
+            None,
+        ),
         (
             "bad_crc",
             "bad_crc.mkv",
@@ -1308,10 +1316,16 @@ fn test_rar4_compressed_corrupt_middle_volume_and_solid_deferral_cleanup() {
         let unpack_dir = dir.path().join(format!("_UNPACK_{tag}"));
         let mut du = DirectUnpacker::new(unpack_dir.clone(), false);
         for vol in &vols[..min_ok_vols] {
-            assert!(du.feed_volume(vol).unwrap(), "{tag}: prefix volume should feed ok");
+            assert!(
+                du.feed_volume(vol).unwrap(),
+                "{tag}: prefix volume should feed ok"
+            );
         }
         if min_ok_vols > 0 {
-            assert!(unpack_dir.exists(), "{tag}: staging dir must exist before abort");
+            assert!(
+                unpack_dir.exists(),
+                "{tag}: staging dir must exist before abort"
+            );
         }
         let mut saw_abort = false;
         for vol in &vols[min_ok_vols..] {
@@ -1328,7 +1342,10 @@ fn test_rar4_compressed_corrupt_middle_volume_and_solid_deferral_cleanup() {
                 du.abort_reason()
             );
         }
-        assert!(!unpack_dir.exists(), "{tag}: staging dir must be removed on abort");
+        assert!(
+            !unpack_dir.exists(),
+            "{tag}: staging dir must be removed on abort"
+        );
         assert!(du.finish().is_none());
     }
 }

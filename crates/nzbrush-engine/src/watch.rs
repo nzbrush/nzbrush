@@ -259,17 +259,11 @@ impl WatchScanner {
         (Some(cur), None)
     }
 
-    fn is_mountpoint_with(
-        mount_root: &Path,
-        mut dev_of: impl FnMut(&Path) -> Option<u64>,
-    ) -> bool {
+    fn is_mountpoint_with(mount_root: &Path, mut dev_of: impl FnMut(&Path) -> Option<u64>) -> bool {
         let Some(mr_dev) = dev_of(mount_root) else {
             return false;
         };
-        let Some(parent) = mount_root
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-        else {
+        let Some(parent) = mount_root.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return false;
         };
         let Some(parent_dev) = dev_of(parent) else {
@@ -462,7 +456,9 @@ impl WatchScanner {
         meta_sig: Option<WatchFileSig>,
     ) -> Option<WatchFileStateRecord> {
         let dispatched = self.dispatched_meta.lock().remove(path);
-        let sig = meta_sig.or(dispatched).or_else(|| Self::file_meta_sig(path));
+        let sig = meta_sig
+            .or(dispatched)
+            .or_else(|| Self::file_meta_sig(path));
         let is_ingested = status == "ingested";
         let record = sig.and_then(|sig| {
             if is_ingested {
@@ -622,7 +618,11 @@ impl WatchScanner {
                     progress.completed_indices.extend(completed_indices);
                     progress.had_enqueued |= had_enqueued;
                     (
-                        progress.completed_indices.iter().copied().collect::<Vec<_>>(),
+                        progress
+                            .completed_indices
+                            .iter()
+                            .copied()
+                            .collect::<Vec<_>>(),
                         progress.had_enqueued,
                     )
                 }
@@ -706,10 +706,8 @@ impl WatchScanner {
                 .map(|prev| (prev.dev, prev.mount_root.clone()))
                 .unwrap_or((None, None))
         };
-        let mount_boundary_unmounted = self.is_mount_boundary_unmounted(
-            baseline_mount_root.as_deref(),
-            cur_mount_root.as_deref(),
-        );
+        let mount_boundary_unmounted = self
+            .is_mount_boundary_unmounted(baseline_mount_root.as_deref(), cur_mount_root.as_deref());
         let mut raw_files: Vec<(PathBuf, Option<String>)> = Vec::new();
         for entry_res in std::fs::read_dir(watch_dir)? {
             let entry = match entry_res {

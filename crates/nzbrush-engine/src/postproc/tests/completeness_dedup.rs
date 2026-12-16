@@ -212,27 +212,52 @@ fn absent_multivolume_archive_dedup_sibling_exempts_only_safe_multivolume_cases(
     // 1..5: Table of multi-volume vs single-volume RAR dedup sibling exemption cases.
     for (extracted, extra, checks) in [
         (
-            &["nr.part1.rar", "nr.part2.1.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &[
+                "nr.part1.rar",
+                "nr.part2.1.rar",
+                "nr.part3.rar",
+                "nr.part4.rar",
+            ][..],
             &[][..],
             &[("nr.part2.rar", true)][..],
         ),
         (
-            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.1.rar"][..],
+            &[
+                "nr.part1.rar",
+                "nr.part2.rar",
+                "nr.part3.rar",
+                "nr.part4.1.rar",
+            ][..],
             &[][..],
             &[("nr.part4.rar", true)][..],
         ),
         (
-            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &[
+                "nr.part1.rar",
+                "nr.part2.rar",
+                "nr.part3.rar",
+                "nr.part4.rar",
+            ][..],
             &["readme.1.txt"][..],
             &[("nr.part4.1.rar", true)][..],
         ),
         (
-            &["nr.part1.rar", "nr.part2.rar", "nr.part3.rar", "nr.part4.rar"][..],
+            &[
+                "nr.part1.rar",
+                "nr.part2.rar",
+                "nr.part3.rar",
+                "nr.part4.rar",
+            ][..],
             &["nr.part1.1.rar"][..],
             &[("nr.part4.1.rar", false)][..],
         ),
         (
-            &["nr.part1.1.rar", "nr.part2.1.rar", "nr.part3.1.rar", "nr.part4.1.rar"][..],
+            &[
+                "nr.part1.1.rar",
+                "nr.part2.1.rar",
+                "nr.part3.1.rar",
+                "nr.part4.1.rar",
+            ][..],
             &["nr.part1.rar"][..],
             &[("nr.part4.rar", false)][..],
         ),
@@ -267,7 +292,12 @@ fn absent_multivolume_archive_dedup_sibling_exempts_only_safe_multivolume_cases(
     let tmp = tempfile::tempdir().unwrap();
     let sources = seed_set(
         tmp.path(),
-        &["nr.part1.rar", "nr.part2.1.rar", "nr.part3.rar", "nr.part4.rar"],
+        &[
+            "nr.part1.rar",
+            "nr.part2.1.rar",
+            "nr.part3.rar",
+            "nr.part4.rar",
+        ],
         &["nr.part2.rar"],
     );
     assert!(!is_absent_multivolume_archive_dedup_sibling(
@@ -703,9 +733,19 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
 
     // 1 (`d2@Unpack` Case B head hole), 1b (`d2@Unpack` Case B mid hole), 2 (`d2@Unpack` Case A).
     for (tag, primary_damaged, mid_hole, expected_repair_action) in [
-        ("d2_unpack_case_b", true, false, Some("Replaced damaged 'nr.part2.rar'")),
+        (
+            "d2_unpack_case_b",
+            true,
+            false,
+            Some("Replaced damaged 'nr.part2.rar'"),
+        ),
         ("d2_unpack_case_b_mid_hole", true, true, None),
-        ("d2_unpack_case_a", false, false, Some("Removed damaged duplicate 'nr.part2.1.rar'")),
+        (
+            "d2_unpack_case_a",
+            false,
+            false,
+            Some("Removed damaged duplicate 'nr.part2.1.rar'"),
+        ),
     ] {
         let dmg_segs: &[u32] = if mid_hole { &[1, 2, 3] } else { &[1, 2] };
         let (p_segs, d_segs): (&[u32], &[u32]) = if primary_damaged {
@@ -727,10 +767,28 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
         );
         h.no_deobfuscate();
 
-        let dmg_bytes = if mid_hole { &damaged_mid_v2 } else { &damaged_v2 };
+        let dmg_bytes = if mid_hole {
+            &damaged_mid_v2
+        } else {
+            &damaged_v2
+        };
         h.write_work_file("nr.part1.rar", &v_bytes[0]);
-        h.write_work_file("nr.part2.rar", if primary_damaged { dmg_bytes } else { &v_bytes[1] });
-        h.write_work_file("nr.part2.1.rar", if primary_damaged { &v_bytes[1] } else { dmg_bytes });
+        h.write_work_file(
+            "nr.part2.rar",
+            if primary_damaged {
+                dmg_bytes
+            } else {
+                &v_bytes[1]
+            },
+        );
+        h.write_work_file(
+            "nr.part2.1.rar",
+            if primary_damaged {
+                &v_bytes[1]
+            } else {
+                dmg_bytes
+            },
+        );
         h.write_work_file("nr.part3.rar", &v_bytes[2]);
         h.write_work_file("nr.part4.rar", &v_bytes[3]);
 
@@ -752,7 +810,10 @@ async fn completeness_gate_d2_unpack_cleans_damaged_duplicate_archive_volumes() 
 
         match h.bytes_tried(payload.len() as u64).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
                 for (i, name) in vol_names.iter().enumerate() {
                     assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), v_bytes[i]);
                 }

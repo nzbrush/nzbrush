@@ -733,10 +733,7 @@ impl SingleSetDirectUnpacker {
             let entry_key = if ch.split_before {
                 let matched_active = if self.open_splits.iter().any(|(k, _)| k == &ch.filename) {
                     if let Some(active) = self.active_files.get(&ch.filename) {
-                        if !active
-                            .spec
-                            .is_compatible_exact_split_continuation(&ch.spec)
-                        {
+                        if !active.spec.is_compatible_exact_split_continuation(&ch.spec) {
                             let written = active.sink.written;
                             let expected = active.spec.unpacked_size;
                             self.abort_with_context(
@@ -1017,9 +1014,8 @@ impl SingleSetDirectUnpacker {
                     self.inline_root_mode,
                     (!ch.unp_unknown).then_some(ch.unpacked_size),
                 );
-                let blake2sp_hasher =
-                    (ch.is_rar5 && (ch.blake2sp.is_some() || !ch.has_crc32))
-                        .then(Blake2spHasher::new);
+                let blake2sp_hasher = (ch.is_rar5 && (ch.blake2sp.is_some() || !ch.has_crc32))
+                    .then(Blake2spHasher::new);
                 self.active_files.insert(
                     entry_key.clone(),
                     DirectUnpackActiveFile {
@@ -1139,8 +1135,8 @@ impl SingleSetDirectUnpacker {
                             dec.feed(chunk_slice);
                             let mut io_err: Option<io::Error> = None;
                             let dec_res = dec.decode_available_with(None, |plain_chunk| {
-                                if let Err(e) = sink
-                                    .write_plain_chunk(plain_chunk, &crypto.nested_par2_cache)
+                                if let Err(e) =
+                                    sink.write_plain_chunk(plain_chunk, &crypto.nested_par2_cache)
                                 {
                                     io_err = Some(e);
                                     return Err(NzbError::Archive(
@@ -1329,9 +1325,7 @@ impl SingleSetDirectUnpacker {
                             if let Err(e) = sink.write_tail_if_open(tail, &crypto.nested_par2_cache)
                             {
                                 io_err = Some(e);
-                                return Err(NzbError::Archive(
-                                    "Direct Unpack write failed".into(),
-                                ));
+                                return Err(NzbError::Archive("Direct Unpack write failed".into()));
                             }
                             Ok(())
                         })
@@ -1340,10 +1334,8 @@ impl SingleSetDirectUnpacker {
                         return Err(e.into());
                     }
                     if let Err(e) = fin_res {
-                        let msg = format!(
-                            "Direct Unpack RAR5 finish failed on '{}': {e}",
-                            ch.filename
-                        );
+                        let msg =
+                            format!("Direct Unpack RAR5 finish failed on '{}': {e}", ch.filename);
                         self.abort_with_context(
                             vol_index,
                             &vol_name,
@@ -1383,9 +1375,7 @@ impl SingleSetDirectUnpacker {
                             if let Err(e) = sink.write_tail_if_open(tail, &crypto.nested_par2_cache)
                             {
                                 io_err = Some(e);
-                                return Err(NzbError::Archive(
-                                    "Direct Unpack write failed".into(),
-                                ));
+                                return Err(NzbError::Archive("Direct Unpack write failed".into()));
                             }
                             Ok(())
                         })
@@ -1415,8 +1405,7 @@ impl SingleSetDirectUnpacker {
                             let raw_crc = fin.sink.hasher.clone().finalize();
                             let size_mismatch =
                                 !fin.spec.unp_unknown && fin.sink.written != fin.spec.unpacked_size;
-                            let crc_mismatch =
-                                fin.spec.has_crc32 && raw_crc != fin.spec.file_crc32;
+                            let crc_mismatch = fin.spec.has_crc32 && raw_crc != fin.spec.file_crc32;
                             if size_mismatch || crc_mismatch {
                                 if rar4_ambiguous_key_mode {
                                     fin.rar4_stream = None;

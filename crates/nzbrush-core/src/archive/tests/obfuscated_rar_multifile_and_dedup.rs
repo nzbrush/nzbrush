@@ -574,24 +574,30 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
     //    with 2 pure middles in the same archive is still CRC-reordered.
     // 4. Edge case: compressed file1 (-m3, method 0x33) with 2 middles is skipped cleanly while
     //    stored file2 (-m0, method 0x30) with 2 reverse-named middles in the same archive is resolved.
-    let assert_tail_span_reordered = |work_name: &str,
-                                      files: &[(&str, &[u8], u8)],
-                                      names: &[&str],
-                                      plan: &[&[(usize, Option<usize>)]],
-                                      tail_range: std::ops::Range<usize>| {
-        let work = dir.path().join(work_name);
-        let vols =
-            build_multifile_legacy_rar4_volumes(files, names, plan, &work, LegacyMultiMode::Plain);
-        let mut shuffled = vols.clone();
-        shuffled.sort();
-        let discovered =
-            discover_rar_volumes_with_passwords(&vols[0], &shuffled, &[], None).unwrap();
-        assert_eq!(
-            &discovered[tail_range.clone()],
-            &vols[tail_range],
-            "{work_name}: trailing stored span must still be CRC-reordered"
-        );
-    };
+    let assert_tail_span_reordered =
+        |work_name: &str,
+         files: &[(&str, &[u8], u8)],
+         names: &[&str],
+         plan: &[&[(usize, Option<usize>)]],
+         tail_range: std::ops::Range<usize>| {
+            let work = dir.path().join(work_name);
+            let vols = build_multifile_legacy_rar4_volumes(
+                files,
+                names,
+                plan,
+                &work,
+                LegacyMultiMode::Plain,
+            );
+            let mut shuffled = vols.clone();
+            shuffled.sort();
+            let discovered =
+                discover_rar_volumes_with_passwords(&vols[0], &shuffled, &[], None).unwrap();
+            assert_eq!(
+                &discovered[tail_range.clone()],
+                &vols[tail_range],
+                "{work_name}: trailing stored span must still be CRC-reordered"
+            );
+        };
 
     let file_gt6: Vec<u8> = (0..25_000usize)
         .map(|i| ((i.wrapping_mul(83) ^ (i >> 4) ^ 0x66) & 0xFF) as u8)
@@ -612,7 +618,10 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
     ];
     assert_tail_span_reordered(
         "work_gt6_then_mid2",
-        &[("over_cap.bin", &file_gt6, 0x30), ("resolvable.bin", &file_b, 0x30)],
+        &[
+            ("over_cap.bin", &file_gt6, 0x30),
+            ("resolvable.bin", &file_b, 0x30),
+        ],
         &[
             "mmm_v01", "v_m7", "v_m6", "v_m5", "v_m4", "v_m3", "v_m2", "v_m1", "kkk_v09",
             "yyy_v10", "ccc_v11", "aaa_v12",
@@ -635,7 +644,10 @@ fn test_obfuscated_rar4_legacy_multifile_crc_reorder_spans() {
     ];
     assert_tail_span_reordered(
         "work_mixed_comp_then_stored",
-        &[("compressed.bin", &file_comp, 0x33), ("stored.bin", &file_b, 0x30)],
+        &[
+            ("compressed.bin", &file_comp, 0x33),
+            ("stored.bin", &file_b, 0x30),
+        ],
         &[
             "mmm_v1", "zzz_v2", "bbb_v3", "kkk_v4", "yyy_v5", "ccc_v6", "aaa_v7",
         ],
@@ -744,7 +756,11 @@ fn assert_single_ep_extract_and_sources(
     must_contain_srcs: &[&Path],
 ) -> ExtractReport {
     let eps = select_rar_entrypoints_with_passwords(ep_candidates, pws, None).unwrap();
-    assert_eq!(eps, vec![expected_ep.to_path_buf()], "{label}: entrypoint mismatch");
+    assert_eq!(
+        eps,
+        vec![expected_ep.to_path_buf()],
+        "{label}: entrypoint mismatch"
+    );
     match extract_archive_set_with_options(
         expected_ep,
         all,
@@ -967,7 +983,11 @@ fn test_duplicate_rar_d2_damaged_primary_falls_back_to_intact_duplicate() {
         } else {
             all.clone()
         };
-        let expected_ep = if c.ep_is_first_dup { &dups[0] } else { &vols[0] };
+        let expected_ep = if c.ep_is_first_dup {
+            &dups[0]
+        } else {
+            &vols[0]
+        };
         let mut required_srcs: Vec<&Path> = dups.iter().map(PathBuf::as_path).collect();
         for &(slot, _) in c.damages {
             required_srcs.push(&vols[slot]);

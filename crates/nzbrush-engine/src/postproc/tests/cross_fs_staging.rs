@@ -126,7 +126,12 @@ async fn opt4_cross_fs_direct_unpack_and_publish_positive_e2e() {
         h.write_work_file("ep.nfo", nfo_bytes);
         h.mark_all_completed(&nzb_files);
 
-        preseed_stale_target_staging(&target_base, h.nzo_id(), Some("stale.txt"), Some("stale_pub.txt"));
+        preseed_stale_target_staging(
+            &target_base,
+            h.nzo_id(),
+            Some("stale.txt"),
+            Some("stale_pub.txt"),
+        );
 
         h.faults
             .simulate_different_target_fs
@@ -362,11 +367,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
             _ => unreachable!(),
         }
 
-        let err = h
-            .bytes_tried(payload.len() as u64)
-            .run()
-            .await
-            .unwrap_err();
+        let err = h.bytes_tried(payload.len() as u64).run().await.unwrap_err();
 
         match fault_kind {
             "disk_full" => {
@@ -485,11 +486,7 @@ async fn opt4_cross_fs_direct_unpack_and_publish_negative_e2e() {
             .simulate_different_target_fs
             .store(true, Ordering::SeqCst);
 
-        let err = h
-            .bytes_tried(payload.len() as u64)
-            .run()
-            .await
-            .unwrap_err();
+        let err = h.bytes_tried(payload.len() as u64).run().await.unwrap_err();
 
         assert!(
             matches!(err, NzbError::SecurityBoundary(_)),
@@ -810,10 +807,8 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
                 (format!("{member_prefix}_{idx:03}.bin"), data)
             })
             .collect();
-        let entry_refs: Vec<(&str, &[u8])> = entries_data
-            .iter()
-            .map(|(n, d)| (n.as_str(), *d))
-            .collect();
+        let entry_refs: Vec<(&str, &[u8])> =
+            entries_data.iter().map(|(n, d)| (n.as_str(), *d)).collect();
         create_rar5_volumes(
             &entry_refs,
             h.work_dir(),
@@ -835,7 +830,10 @@ async fn vanished_extracted_or_staging_dir_aborts_instead_of_silent_data_loss() 
         let tag = "vanished_mid_unpack_no_silent_loss";
         let mut h = setup_160_rar_job(tag, "ep");
         let safe_id = nzbrush_core::nzb::sanitize_filename(h.nzo_id());
-        let watch_target = h.cfg.complete_dir.join(format!(".nzbrush_unpack_{safe_id}"));
+        let watch_target = h
+            .cfg
+            .complete_dir
+            .join(format!(".nzbrush_unpack_{safe_id}"));
         let target_publish = h
             .cfg
             .complete_dir

@@ -1,6 +1,6 @@
+mod archive_payloads;
 #[path = "../common/mod.rs"]
 mod common;
-mod archive_payloads;
 
 use crate::common::{ApiTestServer, EngineTestHarness};
 use nzbrush_core::archive::create_rar4_volumes;
@@ -195,10 +195,7 @@ async fn streaming_par2_verify_on_demand_fetch_inplace_repair_multiset_and_unico
         "PAR2 repair should succeed: {:?}",
         hist2.fail_message
     );
-    for (rel, expected) in [
-        ("set1_alpha.bin", &data_a),
-        ("set2_gamma.bin", &data_c),
-    ] {
+    for (rel, expected) in [("set1_alpha.bin", &data_a), ("set2_gamma.bin", &data_c)] {
         assert_eq!(
             sha256_hex(
                 &std::fs::read(dir.path().join("repair/complete/par2-repaired").join(rel)).unwrap()
@@ -544,7 +541,10 @@ async fn category_conflict_matrix_queue_control_and_sorting() {
     h.engine.pause_global(Some("Test pause".into())).await;
 
     let mut ids = Vec::new();
-    for (fname, prio) in [("norm.nzb", Priority::Normal), ("force.nzb", Priority::Force)] {
+    for (fname, prio) in [
+        ("norm.nzb", Priority::Normal),
+        ("force.nzb", Priority::Force),
+    ] {
         let out = h
             .add_nzb_with_opts(
                 fname,
@@ -885,14 +885,8 @@ async fn cancel_pp_during_par2_fetch_fails_the_attempt_and_keeps_it_retryable() 
 #[tokio::test]
 async fn par2_fetch_is_projected_into_the_queue_as_fetching() {
     let dir = tempdir().unwrap();
-    let fx = build_gated_par2_fetch_fixture(
-        "fetch-proj",
-        "beta.bin",
-        "beta",
-        17,
-        3,
-        &[(0, 2), (2, 4)],
-    );
+    let fx =
+        build_gated_par2_fetch_fixture("fetch-proj", "beta.bin", "beta", 17, 3, &[(0, 2), (2, 4)]);
 
     let base = dir.path().join("fetch_proj");
     let h = EngineTestHarness::builder()
@@ -1061,9 +1055,14 @@ async fn par2_quick_check_ext_ignore_and_partial_recovery_volume_reporting_e2e()
         std::fs::write(&zip_src, &zip_bytes).unwrap();
         std::fs::write(&nfo_src, vec![b'I'; 479]).unwrap();
 
-        let par2_paths =
-            create_par2_set(&[zip_src.clone(), nfo_src], &src_dir, "release", 1024, &[(0, 1)])
-                .unwrap();
+        let par2_paths = create_par2_set(
+            &[zip_src.clone(), nfo_src],
+            &src_dir,
+            "release",
+            1024,
+            &[(0, 1)],
+        )
+        .unwrap();
 
         let (nzb_xml, articles) = build_nzb_from_paths(
             "missing-nfo-e2e",

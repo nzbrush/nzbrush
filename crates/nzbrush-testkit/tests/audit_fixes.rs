@@ -717,7 +717,10 @@ async fn test_queue_switch_by_id_move_nzf_bulk_get_files_and_rolling_stats() {
     let flist = gf_json["files"].as_array().unwrap();
     assert_eq!(flist.len(), 3);
     for f in flist {
-        assert!(f.get("age").and_then(|v| v.as_str()).is_some(), "missing age: {f}");
+        assert!(
+            f.get("age").and_then(|v| v.as_str()).is_some(),
+            "missing age: {f}"
+        );
         assert!(
             f.get("mbleft").and_then(|v| v.as_str()).is_some(),
             "missing mbleft: {f}"
@@ -802,8 +805,11 @@ async fn test_backup_corrupt_body_non_inline_decode_does_not_deadlock_saturated_
     // Part B: Corrupt yEnc on the VERY LAST segment with `articles_per_request = 1`.
     let payload = deterministic_bytes(4 * 2048, 0xAAAA_BBBB_CCCC_DDDD);
     let expected_sha = sha256_hex(&payload);
-    let (nzb_xml, articles) =
-        build_nzb_simple("LastSegFailoverNonInline", &[("last_seg.bin", &payload)], 2048);
+    let (nzb_xml, articles) = build_nzb_simple(
+        "LastSegFailoverNonInline",
+        &[("last_seg.bin", &payload)],
+        2048,
+    );
     let mids = file_segment_message_ids(&nzb_xml, "last_seg.bin");
     assert_eq!(mids.len(), 4);
     let last_mid = mids.last().unwrap().clone();

@@ -606,7 +606,16 @@ async fn test_par2_consecutive_dots_and_subdirs_complete_cleanly_end_to_end() {
     let tmp = tempdir().unwrap();
 
     for (tag, rel_target, par2_base, len, mul, add, flip_off, flip_mask) in [
-        ("dd_dmg", "Show..S01E01.bin", "show", 12_288, 17, 3, 500, 0xFFu8),
+        (
+            "dd_dmg",
+            "Show..S01E01.bin",
+            "show",
+            12_288,
+            17,
+            3,
+            500,
+            0xFFu8,
+        ),
         ("subdir", "sub/C.bin", "sub_set", 10_240, 23, 9, 200, 0xAAu8),
     ] {
         let mut env = PostProcEnv::new(&tmp.path().join(tag), tag, false);

@@ -163,7 +163,10 @@ impl NzbEngine {
 
     /// Pick the next job awaiting post-processing (`JobStatus::Verifying`) when PP is not paused.
     /// When `fast_lane_only` is `true`, only selects jobs that satisfy strict fast-lane criteria.
-    pub(super) fn select_next_postproc_job(&self, fast_lane_only: bool) -> Result<Option<JobRecord>> {
+    pub(super) fn select_next_postproc_job(
+        &self,
+        fast_lane_only: bool,
+    ) -> Result<Option<JobRecord>> {
         let cfg = self.config_snapshot();
         self.select_next_postproc_job_unlocked(fast_lane_only, &cfg)
     }

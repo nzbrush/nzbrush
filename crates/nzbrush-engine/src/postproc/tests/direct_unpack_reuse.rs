@@ -147,8 +147,20 @@ fn direct_unpack_reuse_guard_unit_invariants() {
     for (du, rreps, rar_repaired, broken_cnt, expected_reason) in [
         (&base_du, vec![], true, 0i32, "rar_repair_occurred"),
         (&base_du, vec![], false, 1, "par2_or_partial_failure"),
-        (&base_du, vec![bad_rrep], false, 0, "par2_byte_repair_occurred"),
-        (&empty_src_du, vec![], false, 0, "direct_unpack_sources_empty"),
+        (
+            &base_du,
+            vec![bad_rrep],
+            false,
+            0,
+            "par2_byte_repair_occurred",
+        ),
+        (
+            &empty_src_du,
+            vec![],
+            false,
+            0,
+            "direct_unpack_sources_empty",
+        ),
         (
             &base_du,
             vec![make_zc_report(vec![(
@@ -161,14 +173,20 @@ fn direct_unpack_reuse_guard_unit_invariants() {
         ),
         (
             &base_du,
-            vec![make_zc_report(vec![(work_dir.join("other_obf"), src1.clone())])],
+            vec![make_zc_report(vec![(
+                work_dir.join("other_obf"),
+                src1.clone(),
+            )])],
             false,
             0,
             "direct_unpack_source_overwritten",
         ),
         (
             &base_du,
-            vec![make_zc_report(vec![(src1.clone(), work_dir.join("nonexistent.rar"))])],
+            vec![make_zc_report(vec![(
+                src1.clone(),
+                work_dir.join("nonexistent.rar"),
+            )])],
             false,
             0,
             "direct_unpack_source_missing",
@@ -183,10 +201,19 @@ fn direct_unpack_reuse_guard_unit_invariants() {
             0,
             "direct_unpack_source_overwritten",
         ),
-        (&hardlink_du, vec![], false, 0, "direct_unpack_source_collision"),
+        (
+            &hardlink_du,
+            vec![],
+            false,
+            0,
+            "direct_unpack_source_collision",
+        ),
         (
             &base_du,
-            vec![make_zc_report(vec![(work_dir.join("obf_split"), split_target)])],
+            vec![make_zc_report(vec![(
+                work_dir.join("obf_split"),
+                split_target,
+            )])],
             false,
             0,
             "renamed_archive_not_in_direct_unpack",
@@ -280,14 +307,20 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
                 assert_eq!(par2_repair[0].disk_read_bytes, 0);
                 assert_eq!(par2_repair[0].zero_copy_renames.len(), 3);
                 assert!(final_dir.join("du_sentinel.txt").is_file(), "{tag}");
-                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
                 let slog = serde_json::to_string(&h.job.stage_log).unwrap();
                 assert!(slog.contains("zero-copy PAR2 rename"), "{tag}: {slog}");
                 for (i, name) in vol_names.iter().enumerate() {
                     if pp_level == PostProcessLevel::Delete {
                         assert!(!final_dir.join(name).exists(), "{tag}: {name}");
                     } else {
-                        assert_eq!(std::fs::read(final_dir.join(name)).unwrap(), orig_vol_bytes[i]);
+                        assert_eq!(
+                            std::fs::read(final_dir.join(name)).unwrap(),
+                            orig_vol_bytes[i]
+                        );
                     }
                 }
                 for obf in obf_names {
@@ -329,8 +362,10 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
         if let Some((canon_p, obf_p)) = extra_pair {
             std::fs::rename(&canon_p, &obf_p).unwrap();
         }
-        let (unpack_staging, du_rep) =
-            h.seed_direct_unpack(&[obf_v1, obf_v2.clone()], Some(("du_sentinel.txt", b"stale")));
+        let (unpack_staging, du_rep) = h.seed_direct_unpack(
+            &[obf_v1, obf_v2.clone()],
+            Some(("du_sentinel.txt", b"stale")),
+        );
         (h, obf_v2, unpack_staging, du_rep)
     };
 
@@ -338,15 +373,34 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
     {
         let nfo_bytes = b"Movie.2026.1080p - Release NFO\r\n";
         let nzb = ["obf_v1", "obf_v2", "obf_nfo", "release.par2"];
-        let (mut h, _, _, du_rep) =
-            setup_2vol_case("pos3_companion_nfo", &nzb, &[], Some(("movie.nfo", nfo_bytes, "obf_nfo")));
+        let (mut h, _, _, du_rep) = setup_2vol_case(
+            "pos3_companion_nfo",
+            &nzb,
+            &[],
+            Some(("movie.nfo", nfo_bytes, "obf_nfo")),
+        );
         h.mark_all_completed(&nzb);
-        match h.bytes_tried(payload.len() as u64).direct_unpack_report(du_rep).run_ok().await {
-            PostProcResult::Completed { final_dir, used_direct_unpack, .. } => {
+        match h
+            .bytes_tried(payload.len() as u64)
+            .direct_unpack_report(du_rep)
+            .run_ok()
+            .await
+        {
+            PostProcResult::Completed {
+                final_dir,
+                used_direct_unpack,
+                ..
+            } => {
                 assert!(used_direct_unpack);
                 assert!(final_dir.join("du_sentinel.txt").is_file());
-                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
-                assert_eq!(std::fs::read(final_dir.join("movie.nfo")).unwrap(), nfo_bytes);
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("movie.nfo")).unwrap(),
+                    nfo_bytes
+                );
                 assert!(!final_dir.join("movie.part1.rar").exists());
                 assert!(!final_dir.join("movie.part2.rar").exists());
             }
@@ -415,9 +469,15 @@ async fn direct_unpack_reuse_after_zero_copy_par2_rename_positive_and_negative_e
                 used_direct_unpack,
                 ..
             } => {
-                assert!(!used_direct_unpack, "{tag}: must fall back from Direct Unpack");
+                assert!(
+                    !used_direct_unpack,
+                    "{tag}: must fall back from Direct Unpack"
+                );
                 assert!(!final_dir.join("du_sentinel.txt").exists(), "{tag}");
-                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
                 match mode {
                     "rs_repair" => {
                         assert_eq!(par2_repair.len(), 1);

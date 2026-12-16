@@ -24,7 +24,8 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     let mut sfv_hole = vec![0u8; 64];
     sfv_hole.extend_from_slice(b"corrupt_tail_no_hex_here\n");
     let sfv_trunc = b"x.bin deadbeef_trunc_badhex".to_vec();
-    let mut sfv_cp437 = b"\xEF\xBB\xBF; Scene \xB0\xB1\xB2\xDB caf\xE9\r\nmissing.rev BADHEX_EXEMPTED\r\n".to_vec();
+    let mut sfv_cp437 =
+        b"\xEF\xBB\xBF; Scene \xB0\xB1\xB2\xDB caf\xE9\r\nmissing.rev BADHEX_EXEMPTED\r\n".to_vec();
     sfv_cp437.extend_from_slice(format!("x.bin {x_bin_crc:08X}\r\n").as_bytes());
     let sfv_both_crlf = format!("x.bin {x_bin_crc:08x}\r\nx.nfo {x_nfo_crc:08x}\r\n").into_bytes();
     let sfv_both_lf = format!("x.bin {x_bin_crc:08x}\nx.nfo {x_nfo_crc:08x}\n").into_bytes();
@@ -38,7 +39,11 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     }
 
     for (tag, kind, expected_verify_action) in [
-        ("sfv_s1_damaged_nfo", PosCase::DamagedNfo, Some("SFV verified 1 file(s)")),
+        (
+            "sfv_s1_damaged_nfo",
+            PosCase::DamagedNfo,
+            Some("SFV verified 1 file(s)"),
+        ),
         ("sfv_s1_missing_nfo", PosCase::MissingNfo, None),
         (
             "sfv_s3a_nul_hole",
@@ -187,7 +192,10 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
     for (tag, files, write_escape, expected_err) in [
         (
             "sfv_neg1_solo_nfo",
-            vec![("only.nfo", bad_solo_nfo.as_slice()), ("only.sfv", sfv_solo.as_slice())],
+            vec![
+                ("only.nfo", bad_solo_nfo.as_slice()),
+                ("only.sfv", sfv_solo.as_slice()),
+            ],
             false,
             "SFV CRC mismatch for 'only.nfo'",
         ),
@@ -203,7 +211,10 @@ async fn sfv_fallback_exempts_ignored_aux_skips_incomplete_sfv_and_keeps_strict_
         ),
         (
             "sfv_neg3_traversal",
-            vec![("x.bin", x_bin.as_slice()), ("x.sfv", sfv_escape.as_slice())],
+            vec![
+                ("x.bin", x_bin.as_slice()),
+                ("x.sfv", sfv_escape.as_slice()),
+            ],
             true,
             "Invalid SFV target path",
         ),
@@ -453,8 +464,14 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
         match h.bytes_tried(payload.len() as u64).run_ok().await {
             PostProcResult::Completed { final_dir, .. } => {
-                assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
-                assert_eq!(std::fs::read(final_dir.join("nr.part2.rar")).unwrap(), v_bytes[1]);
+                assert_eq!(
+                    std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    std::fs::read(final_dir.join("nr.part2.rar")).unwrap(),
+                    v_bytes[1]
+                );
                 assert!(!final_dir.join("nr.part2.1.rar").exists());
                 assert!(!final_dir.join("nr.part2.2.rar").exists());
                 h.assert_stage_action("Verify", "SFV verified 4 file(s)", tag);
@@ -527,7 +544,10 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
 
         match h.bytes_tried(x_bin.len() as u64).run_ok().await {
             PostProcResult::Failed { reason, .. } => {
-                assert!(reason.contains("SFV CRC mismatch for 'x.bin'"), "{tag}: {reason}");
+                assert!(
+                    reason.contains("SFV CRC mismatch for 'x.bin'"),
+                    "{tag}: {reason}"
+                );
             }
             other => panic!("{tag}: expected Failed, got {other:?}"),
         }
@@ -540,15 +560,23 @@ async fn sfv_fallback_p3_dedup_siblings_encodings_resolution_and_cr_lines() {
     lat1_sfv.extend_from_slice(format!("{y_bin_crc:08x}\r\n").as_bytes());
     let sub_sfv = format!("sub\\x.bin {x_bin_crc:08x}\r\n").into_bytes();
     let obf_sfv = format!("release.part01.bin {x_bin_crc:08x}\r\n").into_bytes();
-    let cr_sfv = format!("; CR-only SFV\rx.bin {x_bin_crc:08x}\ry.bin {y_bin_crc:08x}\r").into_bytes();
+    let cr_sfv =
+        format!("; CR-only SFV\rx.bin {x_bin_crc:08x}\ry.bin {y_bin_crc:08x}\r").into_bytes();
 
     for (tag, data_files, sfv_bytes) in [
         (
             "sfv_o_lat1",
-            vec![("caf\u{00e9}.bin", x_bin.as_slice()), ("price_\u{20ac}.bin", y_bin.as_slice())],
+            vec![
+                ("caf\u{00e9}.bin", x_bin.as_slice()),
+                ("price_\u{20ac}.bin", y_bin.as_slice()),
+            ],
             lat1_sfv.as_slice(),
         ),
-        ("sfv_o_sub", vec![("x.bin", x_bin.as_slice())], sub_sfv.as_slice()),
+        (
+            "sfv_o_sub",
+            vec![("x.bin", x_bin.as_slice())],
+            sub_sfv.as_slice(),
+        ),
         (
             "sfv_obfuscated_crc_fallback",
             vec![("a8f3c910d4e2", x_bin.as_slice())],

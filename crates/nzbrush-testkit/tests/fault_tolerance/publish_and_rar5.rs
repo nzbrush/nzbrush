@@ -23,10 +23,8 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
     ];
 
     // (a) Multi-season ZIP & (b) Multi-season RAR4 with default `flat_unpack = false`
-    for (dir_tag, job_name, use_rar) in [
-        ("tree_zip", "tree", false),
-        ("tree_rar", "treerar", true),
-    ] {
+    for (dir_tag, job_name, use_rar) in [("tree_zip", "tree", false), ("tree_rar", "treerar", true)]
+    {
         let mut env = PostProcEnv::new(&tmp.path().join(dir_tag), job_name, false);
         if use_rar {
             create_rar4_volumes_real(
@@ -79,10 +77,8 @@ async fn test_publish_preserves_nested_directory_tree_and_bdmv_disc_structure() 
     {
         let mut env = PostProcEnv::new(&tmp.path().join("tree_flat"), "treeflat", false);
         env.cfg.flat_unpack = true;
-        let zbytes = stored_zip_entries(&[
-            ("Season 1/ep1.bin", &s1_ep),
-            ("Season 2/ep2.bin", &s2_ep),
-        ]);
+        let zbytes =
+            stored_zip_entries(&[("Season 1/ep1.bin", &s1_ep), ("Season 2/ep2.bin", &s2_ep)]);
         std::fs::write(env.work_dir().join("treeflat.zip"), &zbytes).unwrap();
         env.bytes_tried = zbytes.len() as u64;
 
@@ -162,10 +158,8 @@ async fn test_archive_extraction_collision_preserves_all_files_end_to_end() {
         };
         let mut env = PostProcEnv::new(&tmp.path().join(tag), tag, false);
         env.cfg.flat_unpack = true;
-        let members: &[(&str, &[u8])] = &[
-            ("Season 1/ep.bin", &info_a),
-            ("Season 2/ep.bin", &info_b),
-        ];
+        let members: &[(&str, &[u8])] =
+            &[("Season 1/ep.bin", &info_a), ("Season 2/ep.bin", &info_b)];
         if use_rar {
             create_rar4_volumes_real(
                 members,
@@ -324,10 +318,7 @@ async fn test_deobfuscation_rules_across_subdirs_and_multi_file_jobs() {
             create_rar4_volumes_real(
                 &[("info.bin", data.as_slice())],
                 env.work_dir(),
-                &[
-                    format!("{prefix}.part1.rar"),
-                    format!("{prefix}.part2.rar"),
-                ],
+                &[format!("{prefix}.part1.rar"), format!("{prefix}.part2.rar")],
                 false,
                 None,
             )

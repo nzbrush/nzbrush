@@ -1277,8 +1277,7 @@ async fn pause_global_aborts_slow_group_command_after_grace_and_resumes_cleanly(
             let group_release = Arc::clone(&group_release);
             let group_held = Arc::clone(&group_held);
             move |ctx| {
-                if ctx.cmd_upper().starts_with("GROUP ")
-                    && group_held.swap(false, Ordering::SeqCst)
+                if ctx.cmd_upper().starts_with("GROUP ") && group_held.swap(false, Ordering::SeqCst)
                 {
                     return MockNntpHookOutcome::Hold {
                         arrived: Arc::clone(&group_arrived),
@@ -1404,7 +1403,9 @@ async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdow
         .await
         .expect("second BODY command must arrive");
 
-    engine.pause_global(Some("pause before shutdown".into())).await;
+    engine
+        .pause_global(Some("pause before shutdown".into()))
+        .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     engine.request_shutdown();
 

@@ -118,7 +118,10 @@ async fn test_natural_wave_recovery_wakes_all_deferred_jobs_without_manual_resum
 
     for wave in 1..=3usize {
         h.run_until_idle().await;
-        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: must not pause globally"
+        );
         for id in &ids {
             assert_eq!(h.job(id).status, JobStatus::Queued);
             assert!(engine.is_job_provider_deferred(id));

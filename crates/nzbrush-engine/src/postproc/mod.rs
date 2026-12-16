@@ -31,18 +31,20 @@ use archive_ops::{
 };
 #[cfg(test)]
 use archive_ops::{find_archive_entrypoints_for_job, NestedPar2Mutations};
+use completeness::run_completeness_gate;
 #[cfg(test)]
 use completeness::{
     consume_matching_reconstructed_spec, file_has_incomplete_assembly,
     is_absent_multivolume_archive_dedup_sibling, is_content_verified_duplicate_of_base,
 };
-use completeness::run_completeness_gate;
 #[cfg(test)]
 use du_reuse::{
     apply_nested_par2_mutations, dir_is_case_insensitive, evaluate_direct_unpack_reuse,
     logical_path_eq, swap_first_ascii_case, DirectUnpackReuseDecision, WorkDirPathNormalizer,
 };
-use fs_ops::{find_par2_files_with_intact, find_sfv_files, path_matches_path_set, verify_sfv_files};
+use fs_ops::{
+    find_par2_files_with_intact, find_sfv_files, path_matches_path_set, verify_sfv_files,
+};
 #[cfg(test)]
 use fs_ops::{paths_refer_to_same_file, publish_directory};
 use par2_helpers::{
@@ -181,7 +183,10 @@ impl Par2RecoveryFetchReport {
     fn format_volume_summary(&self) -> String {
         let mut parts = vec![format!("{} complete volume(s)", self.complete_volumes)];
         if self.partial_volumes > 0 {
-            parts.push(format!("{} partial volume(s) on disk", self.partial_volumes));
+            parts.push(format!(
+                "{} partial volume(s) on disk",
+                self.partial_volumes
+            ));
         }
         if self.failed_volumes > 0 {
             parts.push(format!("{} failed volume(s)", self.failed_volumes));
@@ -202,7 +207,10 @@ pub(crate) fn format_par2_recovery_fetch_action(
 }
 
 fn format_par2_bootstrap_action(report: &Par2RecoveryFetchReport) -> String {
-    format!("PAR2 missing-index bootstrap: {}", report.format_volume_summary())
+    format!(
+        "PAR2 missing-index bootstrap: {}",
+        report.format_volume_summary()
+    )
 }
 
 /// Callback interface allowing post-processing to request extra PAR2 recovery volumes on demand.
@@ -1144,7 +1152,8 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                         set = next_set;
                         if let Some(out) = rar_shortfall {
                             file_snapshot.invalidate();
-                            pp_db_commit_us = pp_db_commit_us.saturating_add(dur_us(out.db_elapsed));
+                            pp_db_commit_us =
+                                pp_db_commit_us.saturating_add(dur_us(out.db_elapsed));
                             let rar_us = dur_us(out.rar_elapsed);
                             par2_repair_us = par2_repair_us.saturating_add(rar_us);
                             sfv_rar_verify_us = sfv_rar_verify_us.saturating_add(rar_us);
@@ -1156,8 +1165,10 @@ async fn run_post_processing_inner<F: Par2VolumeFetcher>(
                                     &mut rar_repaired_paths,
                                 );
                                 if (has_heuristic_files || !claimed_protected_paths.is_empty())
-                                    && prune_stale_recovery_slices(&mut set, &claimed_protected_paths)
-                                        > 0
+                                    && prune_stale_recovery_slices(
+                                        &mut set,
+                                        &claimed_protected_paths,
+                                    ) > 0
                                 {
                                     update_report_recovery_slices(&set, &mut vrep);
                                 }

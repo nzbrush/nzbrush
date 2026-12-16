@@ -242,12 +242,7 @@ pub fn local_server_cfg(port: u16) -> ServerConfig {
 }
 
 /// Build a localhost `ServerConfig` with custom `name`, `connections`, and `priority`.
-pub fn named_server_cfg(
-    name: &str,
-    port: u16,
-    connections: usize,
-    priority: u8,
-) -> ServerConfig {
+pub fn named_server_cfg(name: &str, port: u16, connections: usize, priority: u8) -> ServerConfig {
     ServerConfig {
         name: name.into(),
         display_name: name.into(),

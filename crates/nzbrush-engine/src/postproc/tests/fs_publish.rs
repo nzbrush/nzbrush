@@ -494,8 +494,18 @@ fn split_leading_category_prefix_and_password_utf8_no_panic() {
             Some("口令"),
         ),
         ("{{电影}}测试.nzb", Some("电影"), "测试.nzb", None),
-        ("{{OnlyPass}}.nzb", None, "{{OnlyPass}}.nzb", Some("OnlyPass")),
-        ("{{movies}}.nzb.gz", None, "{{movies}}.nzb.gz", Some("movies")),
+        (
+            "{{OnlyPass}}.nzb",
+            None,
+            "{{OnlyPass}}.nzb",
+            Some("OnlyPass"),
+        ),
+        (
+            "{{movies}}.nzb.gz",
+            None,
+            "{{movies}}.nzb.gz",
+            Some("movies"),
+        ),
         ("{{秘密}}.NZB.GZ", None, "{{秘密}}.NZB.GZ", Some("秘密")),
     ] {
         assert_eq!(
@@ -650,10 +660,7 @@ async fn multi_file_direct_work_dir_fast_publish_preserves_inodes_and_cleans_sta
             assert!(!final_dir.join("Sample").exists());
             assert!(!final_dir.join("__nzbrush_job.nzb").exists());
             assert!(!final_dir.join("._nzbrush_meta").exists());
-            assert!(
-                !h.work_dir().exists(),
-                "work_dir must be gone after rename"
-            );
+            assert!(!h.work_dir().exists(), "work_dir must be gone after rename");
             assert!(
                 !stash_dir.exists(),
                 "pubstash dir must be removed after commit"
@@ -772,7 +779,10 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
         #[cfg(unix)]
         let mut src_inos = Vec::new();
         for i in 0..24 {
-            let p = h.write_work_file(&format!("img_{i:02}.png"), format!("png-payload-{i}").as_bytes());
+            let p = h.write_work_file(
+                &format!("img_{i:02}.png"),
+                format!("png-payload-{i}").as_bytes(),
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -782,7 +792,9 @@ async fn multi_file_direct_work_dir_fallbacks_and_unwanted_ext_keep_work_dir_int
         h.write_work_file("readme.nfo", b"nfo");
         h.write_work_file("__nzbrush_job.nzb", b"<nzb/>");
         h.mark_all_completed(&nzb_refs);
-        h.faults.force_cross_device_copy.store(true, Ordering::SeqCst);
+        h.faults
+            .force_cross_device_copy
+            .store(true, Ordering::SeqCst);
 
         let res = h.bytes_tried(24 * 1024).run_ok().await;
 

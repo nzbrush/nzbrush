@@ -74,7 +74,11 @@ impl DualJobFixtures {
         }
     }
 
-    pub(crate) async fn enqueue_both(&self, h: &EngineTestHarness, label: &str) -> (String, String) {
+    pub(crate) async fn enqueue_both(
+        &self,
+        h: &EngineTestHarness,
+        label: &str,
+    ) -> (String, String) {
         let id_a = h
             .add_named_nzb(
                 "job_a.nzb",
@@ -183,7 +187,11 @@ async fn test_default_backup_481_and_502_defer_job_a_complete_job_b_and_recover_
         assert_published_bin_sha(&h.job(&id_b), "beta.bin", &fx.job_b_sha);
 
         let ja = h.job(&id_a);
-        assert_eq!(ja.status, JobStatus::Queued, "{label}: Job A must stay Queued");
+        assert_eq!(
+            ja.status,
+            JobStatus::Queued,
+            "{label}: Job A must stay Queued"
+        );
         assert!(engine.is_job_provider_deferred(&id_a));
         assert!(
             ja.fail_message.contains("Waiting for provider 'backup'"),
@@ -702,7 +710,10 @@ async fn test_multiple_jobs_sharing_degraded_backup_preserve_budget_and_wake_tog
 
     for wave in 1..=6usize {
         h.run_until_idle().await;
-        assert!(!engine.is_global_paused(), "wave {wave}: must not pause globally");
+        assert!(
+            !engine.is_global_paused(),
+            "wave {wave}: must not pause globally"
+        );
         if wave == 1 {
             assert_published_bin_sha(&h.job(&id_b), "beta.bin", &late_fx.job_b_sha);
         }

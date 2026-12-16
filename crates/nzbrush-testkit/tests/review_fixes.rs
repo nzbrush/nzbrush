@@ -13,8 +13,7 @@ use nzbrush_core::schedule::local_timezone;
 use nzbrush_core::state::{JobStatus, StateStore};
 use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
 use nzbrush_testkit::fixtures::{
-    build_nzb_from_paths, build_nzb_simple, build_three_part_fixture, sha256_hex,
-    THREE_PART_SHA256,
+    build_nzb_from_paths, build_nzb_simple, build_three_part_fixture, sha256_hex, THREE_PART_SHA256,
 };
 use nzbrush_testkit::mock_http::{MockHttpReply, MockHttpServer, MockHttpState};
 use std::sync::atomic::Ordering;
@@ -165,7 +164,9 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
     let api = ApiTestServer::spawn(engine.clone(), "k_p1").await;
 
     let get_names = || async {
-        let res = api.get_json(&format!("mode=get_files&value={nzo_id}")).await;
+        let res = api
+            .get_json(&format!("mode=get_files&value={nzo_id}"))
+            .await;
         res["files"]
             .as_array()
             .unwrap()
@@ -180,9 +181,21 @@ async fn test_api_move_nzf_bulk_directions_speedlimit_percent_and_restart() {
     );
 
     for (dir_params, target_idx, expected) in [
-        ("name=up&size=2", 3usize, ["f0.bin", "f3.bin", "f1.bin", "f2.bin"]),
-        ("name=down&size=1", 0usize, ["f3.bin", "f0.bin", "f1.bin", "f2.bin"]),
-        ("name=bottom", 3usize, ["f0.bin", "f1.bin", "f2.bin", "f3.bin"]),
+        (
+            "name=up&size=2",
+            3usize,
+            ["f0.bin", "f3.bin", "f1.bin", "f2.bin"],
+        ),
+        (
+            "name=down&size=1",
+            0usize,
+            ["f3.bin", "f0.bin", "f1.bin", "f2.bin"],
+        ),
+        (
+            "name=bottom",
+            3usize,
+            ["f0.bin", "f1.bin", "f2.bin", "f3.bin"],
+        ),
         ("name=top", 2usize, ["f2.bin", "f0.bin", "f1.bin", "f3.bin"]),
     ] {
         let fid = format!("{nzo_id}_{target_idx}");
@@ -293,8 +306,7 @@ async fn test_configurable_script_env_prefixes() {
 async fn test_rss_schedule_gating_apprise_and_queue_partial_migration() {
     let tmp = TempDir::new().unwrap();
     let http_state = Arc::new(MockHttpState::default());
-    let rss_xml =
-        r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>F</title></channel></rss>"#;
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>F</title></channel></rss>"#;
     http_state.set_sticky(
         "/rss/gated",
         MockHttpReply::ok("application/rss+xml", rss_xml.as_bytes().to_vec()),

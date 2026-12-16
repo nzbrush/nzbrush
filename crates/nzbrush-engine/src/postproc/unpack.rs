@@ -272,7 +272,11 @@ fn compute_extract_report_metrics(
     rep: &ExtractReport,
     passwords: &[PasswordCandidate],
 ) -> (u64, usize) {
-    let extracted_bytes: u64 = rep.extracted_files.iter().map(|p| file_len_or_zero(p)).sum();
+    let extracted_bytes: u64 = rep
+        .extracted_files
+        .iter()
+        .map(|p| file_len_or_zero(p))
+        .sum();
     let nested_archives =
         find_archive_entrypoints_with_passwords(&rep.extracted_files, passwords).len();
     (extracted_bytes, nested_archives)
@@ -479,7 +483,10 @@ async fn apply_extract_outcome(
                 "Archive extracted"
             );
             let action = match nested_depth {
-                Some(d) => format!("Recursive unpack depth {d}: {} file(s)", rep.extracted_files.len()),
+                Some(d) => format!(
+                    "Recursive unpack depth {d}: {} file(s)",
+                    rep.extracted_files.len()
+                ),
                 None => format!(
                     "Unpacked {:?}: {} file(s) (pw_source={:?})",
                     rep.format,
@@ -871,11 +878,7 @@ async fn extract_archive_with_rar_retry(
                     ExtractRetryScope::Outer {
                         pending_reusable_sets,
                     } => {
-                        record_rar_repaired_paths(
-                            &ctx.job.work_dir,
-                            &rrep,
-                            ctx.rar_repaired_paths,
-                        );
+                        record_rar_repaired_paths(&ctx.job.work_dir, &rrep, ctx.rar_repaired_paths);
                         if let Some((reusable, cache)) = pending_reusable_sets.as_mut() {
                             invalidate_rar_repaired_reusable_sets(
                                 reusable,

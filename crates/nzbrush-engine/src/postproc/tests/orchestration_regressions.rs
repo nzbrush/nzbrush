@@ -482,13 +482,15 @@ async fn preserved_packages_split_dedup_entrypoints_appledouble_and_publish_boun
                 Some("Quarterly.Report.2025.docx.bin"),
             ),
         ] {
-            let mut h =
-                PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &[obf_name]);
+            let mut h = PostProcTestHarness::new(&tmp.path().join(dir_tag), job_name, &[obf_name]);
             h.write_work_file(obf_name, pkg_bytes);
             h.mark_all_completed(&[obf_name]);
             match h.bytes_tried(pkg_bytes.len() as u64).run_ok().await {
                 PostProcResult::Completed { final_dir, .. } => {
-                    assert_eq!(std::fs::read(final_dir.join(expected_name)).unwrap(), *pkg_bytes);
+                    assert_eq!(
+                        std::fs::read(final_dir.join(expected_name)).unwrap(),
+                        *pkg_bytes
+                    );
                     if let Some(forbidden) = forbidden_name {
                         assert!(!final_dir.join(forbidden).exists());
                     }

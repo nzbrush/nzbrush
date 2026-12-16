@@ -1,4 +1,3 @@
-use super::xor_fast::xor_bytes_in_place;
 use super::super::gf16::{
     build_nibble_table, deinterleave_slice, gf_div, gf_mul, gf_mul_add_bytes_1out,
     gf_mul_add_bytes_2out, gf_mul_add_bytes_4out, gf_mul_add_planar_1out, gf_mul_add_planar_2out,
@@ -7,6 +6,7 @@ use super::super::gf16::{
 };
 use super::super::md5_lanes;
 use super::super::streaming::RepairMd5;
+use super::xor_fast::xor_bytes_in_place;
 use crate::error::{NzbError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 

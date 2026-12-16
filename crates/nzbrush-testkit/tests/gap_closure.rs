@@ -30,9 +30,7 @@ async fn test_rar5_compressed_crypto_and_direct_unpack() {
     std::fs::create_dir_all(&stage).unwrap();
 
     let payload_a: Vec<u8> = (0..400u32)
-        .flat_map(|i| {
-            format!("RAR5-LZ77-HUFFMAN-CRYPTO-RECORD-{i:04}-PATTERN-DATA\n").into_bytes()
-        })
+        .flat_map(|i| format!("RAR5-LZ77-HUFFMAN-CRYPTO-RECORD-{i:04}-PATTERN-DATA\n").into_bytes())
         .collect();
     let payload_b = deterministic_bytes(8192, 77);
     let expected_a_sha = sha256_hex(&payload_a);
@@ -357,7 +355,11 @@ async fn test_api_delete_nzf_move_bulk_sort_speedlimit_and_live_metrics() {
     h.engine.process_next_job().await.unwrap();
 
     let q_live = api.get_json("mode=queue").await;
-    let kbps: f64 = q_live["queue"]["kbpersec"].as_str().unwrap().parse().unwrap();
+    let kbps: f64 = q_live["queue"]["kbpersec"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(kbps > 0.0, "got {kbps}");
     assert_ne!(q_live["queue"]["timeleft"].as_str().unwrap(), "0:00:00");
 
@@ -491,8 +493,7 @@ async fn test_concurrency_zero_reread_expiry_and_tls_levels() {
     tls_srv.shutdown();
 
     let good_certs = generate_test_tls_certs(&["127.0.0.1", "localhost"]);
-    let tls_srv2 =
-        MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
+    let tls_srv2 = MockNntpServer::start_tls(Arc::new(MockNntpState::default()), &good_certs).await;
 
     for (ciphers, expect_ok) in [
         ("TLS_AES_256_GCM_SHA384", true),
@@ -601,7 +602,10 @@ async fn test_smtp_tls_apprise_and_desktop_notifications() {
         )
         .await;
 
-    for (chan, st) in [("smtp_starttls", &st_starttls), ("smtp_implicit", &st_implicit)] {
+    for (chan, st) in [
+        ("smtp_starttls", &st_starttls),
+        ("smtp_implicit", &st_implicit),
+    ] {
         assert_eq!(st.tls_handshakes.load(Ordering::SeqCst), 1);
         assert!(st.emails.lock()[0].used_tls);
         assert!(recs.iter().any(|r| r.channel == chan && r.success));
@@ -648,10 +652,8 @@ async fn test_webui_live_management_and_full_migration() {
         true
     );
     assert_eq!(
-        api.get_json(
-            "mode=set_category&name=anime&dir=AnimeDir&pp=3&groups=alt.binaries.anime"
-        )
-        .await["status"],
+        api.get_json("mode=set_category&name=anime&dir=AnimeDir&pp=3&groups=alt.binaries.anime")
+            .await["status"],
         true
     );
 

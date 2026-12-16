@@ -913,7 +913,8 @@ pub fn repair_rar_rev_volumes(
         let mut existing_by_idx: HashMap<usize, PathBuf> = HashMap::new();
         let mut detected_scheme: Option<VolumeNamingScheme> = None;
         if let Some(rars) = rar_by_stem.get(&norm_stem) {
-            let mut ordered_rars: Vec<&(PathBuf, VolumeNamingScheme, usize)> = rars.iter().collect();
+            let mut ordered_rars: Vec<&(PathBuf, VolumeNamingScheme, usize)> =
+                rars.iter().collect();
             ordered_rars.sort_by(|a, b| {
                 is_dedup_rar_filename(&a.0)
                     .cmp(&is_dedup_rar_filename(&b.0))

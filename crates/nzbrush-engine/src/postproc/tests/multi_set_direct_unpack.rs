@@ -579,11 +579,9 @@ async fn pause_and_resume_mid_season_pack_full_reuse_e2e() {
     // completed and Set B unpacked volume 1 of 3!
     let (nzb, bodies) =
         build_e2e_nzb_and_yenc_articles("pause_pack", &entries, 512 * 1024, &HashSet::new());
-    let (port, srv) = spawn_mock_e2e_nntp_server(
-        Arc::new(bodies),
-        Some((gated_mid, Arc::clone(&gate_open))),
-    )
-    .await;
+    let (port, srv) =
+        spawn_mock_e2e_nntp_server(Arc::new(bodies), Some((gated_mid, Arc::clone(&gate_open))))
+            .await;
 
     let mut cfg = Config::with_base_dir(tmp.path().join("data_pause"));
     cfg.direct_unpack = true;

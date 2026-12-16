@@ -455,13 +455,19 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mid_off = 3 * slice_size + 4096;
         {
-            let mut f = std::fs::OpenOptions::new().write(true).open(&target_path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target_path)
+                .unwrap();
             f.seek(SeekFrom::Start(mid_off)).unwrap();
             f.write_all(&[payload[mid_off as usize] ^ 0xFF]).unwrap();
             let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
             let _ = f.set_modified(bumped);
         }
-        assert_eq!(std::fs::metadata(&target_path).unwrap().len(), payload_len as u64);
+        assert_eq!(
+            std::fs::metadata(&target_path).unwrap().len(),
+            payload_len as u64
+        );
         assert_guard_invalidated_and_damaged(&cache, &stage, &target_path, true, 3);
     }
 
@@ -473,7 +479,10 @@ fn nested_par2_cache_invalidates_on_middle_byte_mtime_change_prefix_mutation_and
         let target_path = stage.join("payload.bin");
         let orig_modified = std::fs::metadata(&target_path).unwrap().modified().unwrap();
         {
-            let mut f = std::fs::OpenOptions::new().write(true).open(&target_path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target_path)
+                .unwrap();
             f.seek(SeekFrom::Start(512)).unwrap();
             f.write_all(&[payload[512] ^ 0x01]).unwrap();
             f.set_modified(orig_modified).unwrap();

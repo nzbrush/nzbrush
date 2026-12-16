@@ -109,7 +109,13 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     let renamed_title = "Ocean Documentary 2026 (Custom)";
     assert!(h
         .engine
-        .change_job_options(&old_nzo_id, Some(renamed_title.to_string()), None, None, None)
+        .change_job_options(
+            &old_nzo_id,
+            Some(renamed_title.to_string()),
+            None,
+            None,
+            None
+        )
         .unwrap());
 
     h.run_until_idle().await;
@@ -121,12 +127,23 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     // 2. Retryable Failed job directory is NOT an orphan.
     assert!(h.engine.list_orphans().unwrap().is_empty());
     for action in ["add", "delete"] {
-        assert!(!h.engine.handle_orphan(&old_nzo_id, action).await.unwrap().ok);
+        assert!(
+            !h.engine
+                .handle_orphan(&old_nzo_id, action)
+                .await
+                .unwrap()
+                .ok
+        );
     }
     assert!(failed_job.work_dir.join("__nzbrush_job.nzb").exists());
 
     for _ in 0..2 {
-        assert!(h.engine.queue_repair().unwrap().recovered_orphans.is_empty());
+        assert!(h
+            .engine
+            .queue_repair()
+            .unwrap()
+            .recovered_orphans
+            .is_empty());
     }
     assert!(h.engine.list_active_jobs().unwrap().is_empty());
 
@@ -148,7 +165,12 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
             manual_job.source.original_filename.as_deref(),
             Some("Ocean.Documentary.2026.2160p.WEB-DL.nzb")
         );
-        assert!(h.engine.queue_repair().unwrap().recovered_orphans.is_empty());
+        assert!(h
+            .engine
+            .queue_repair()
+            .unwrap()
+            .recovered_orphans
+            .is_empty());
         assert!(h.engine.delete_job(&manual_id, true).unwrap());
     }
 
@@ -181,7 +203,11 @@ async fn test_orphan_recovery_from_failed_job_restores_renamed_title_and_publish
     let done = h.assert_completed_file_sha(&recovered_id, mp4_name, &mp4_sha);
     assert_eq!(done.name, renamed_title);
     assert_eq!(
-        done.final_dir.as_ref().unwrap().file_name().and_then(|s| s.to_str()),
+        done.final_dir
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .and_then(|s| s.to_str()),
         Some(renamed_title)
     );
 
@@ -227,7 +253,10 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     let release_name = "Alpine.Voyage.2026.1080p.WEB-DL";
     let nzb_xml = rewrite_subjects_with_bracketed_release(&raw_nzb, release_name, true);
 
-    let h = EngineTestHarness::builder().no_primary_server().build().await;
+    let h = EngineTestHarness::builder()
+        .no_primary_server()
+        .build()
+        .await;
 
     let unrelated_id = h
         .add_nzb_with_opts(
@@ -247,7 +276,11 @@ async fn test_orphan_recovery_without_prior_record_uses_consistent_subjects_not_
     h.engine.update_job_record(&uj).unwrap();
 
     let orphan_id = "NZBrush_nzo_0000000000000000accc16e2";
-    seed_orphan_nzb(&h.engine.config_snapshot().download_dir, orphan_id, &nzb_xml);
+    seed_orphan_nzb(
+        &h.engine.config_snapshot().download_dir,
+        orphan_id,
+        &nzb_xml,
+    );
 
     // Entrypoint 1: UI manual handle_orphan("add")
     let manual = h.engine.handle_orphan(orphan_id, "add").await.unwrap();
@@ -345,13 +378,19 @@ async fn test_orphan_recovery_rejects_id_hash_mismatch_title_conflicts_and_path_
     h.state.insert_articles(esc_articles);
 
     let esc_orphan_id = "NZBrush_nzo_0000000000000000eecc9988";
-    seed_orphan_nzb(&h.engine.config_snapshot().download_dir, esc_orphan_id, &esc_nzb);
+    seed_orphan_nzb(
+        &h.engine.config_snapshot().download_dir,
+        esc_orphan_id,
+        &esc_nzb,
+    );
 
     let rep_b = h.engine.queue_repair().unwrap();
     assert_eq!(rep_b.recovered_orphans.len(), 1);
     let esc_job_id = rep_b.recovered_orphans[0].clone();
     let esc_job = h.job(&esc_job_id);
-    assert!(!esc_job.name.contains("..") && !esc_job.name.contains('/') && !esc_job.name.contains('\\'));
+    assert!(
+        !esc_job.name.contains("..") && !esc_job.name.contains('/') && !esc_job.name.contains('\\')
+    );
     assert_eq!(esc_job.name, esc_orphan_id);
 
     assert!(h.engine.resume_job(&esc_job_id).unwrap());
@@ -414,15 +453,26 @@ async fn test_orphan_ui_add_succeeds_after_compressed_nzb_uploads() {
     let nzb_xml = rewrite_subjects_with_bracketed_release(&raw_nzb, "Compressed.Show.2026", true);
 
     for (label, filename, container_bytes) in [
-        ("gz", "Compressed.Show.2026.nzb.gz", gzip_bytes(nzb_xml.as_bytes())),
-        ("bz2", "Compressed.Show.2026.nzb.bz2", bzip2_bytes(nzb_xml.as_bytes())),
+        (
+            "gz",
+            "Compressed.Show.2026.nzb.gz",
+            gzip_bytes(nzb_xml.as_bytes()),
+        ),
+        (
+            "bz2",
+            "Compressed.Show.2026.nzb.bz2",
+            bzip2_bytes(nzb_xml.as_bytes()),
+        ),
         (
             "zip",
             "Compressed.Show.2026.zip",
             zip_entries(&[("Compressed.Show.2026.nzb", nzb_xml.as_bytes())]),
         ),
     ] {
-        let h = EngineTestHarness::builder().server_name("sim").build().await;
+        let h = EngineTestHarness::builder()
+            .server_name("sim")
+            .build()
+            .await;
         let local_path = h.dir.path().join(format!("upload_{label}_{filename}"));
         std::fs::write(&local_path, &container_bytes).unwrap();
 
@@ -786,7 +836,10 @@ async fn test_duplicate_orphan_recovery_pruning_shared_delete_guard_and_same_nam
             .nzo_ids
             .remove(0);
         assert_ne!(sibling_id, orig_id);
-        assert_ne!(eng.get_job(&sibling_id).unwrap().unwrap().work_dir, orig_work_dir);
+        assert_ne!(
+            eng.get_job(&sibling_id).unwrap().unwrap().work_dir,
+            orig_work_dir
+        );
 
         let retry_id = eng
             .retry_job(&orig_id, None, None)

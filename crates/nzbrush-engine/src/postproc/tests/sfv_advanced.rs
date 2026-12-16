@@ -200,7 +200,10 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
             PostProcResult::Completed { final_dir, .. } => {
                 assert!(!final_dir.join("nr.part2.1.rar").exists());
                 if pp_level != PostProcessLevel::Repair {
-                    assert_eq!(std::fs::read(final_dir.join("payload.bin")).unwrap(), payload);
+                    assert_eq!(
+                        std::fs::read(final_dir.join("payload.bin")).unwrap(),
+                        payload
+                    );
                 }
                 for (i, name) in vol_names.iter().enumerate() {
                     if pp_level == PostProcessLevel::Delete {
@@ -318,7 +321,10 @@ async fn sfv_round18_f1_f2_f2b_f3_dedup_absent_zero_and_flattened_cd() {
         if expect_ok {
             match res {
                 PostProcResult::Completed { final_dir, .. } => {
-                    assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), sibling_disk);
+                    assert_eq!(
+                        std::fs::read(final_dir.join("x.bin")).unwrap(),
+                        sibling_disk
+                    );
                     assert!(!final_dir.join("x.1.bin").exists());
                 }
                 other => panic!("{tag}: expected Completed, got {other:?}"),

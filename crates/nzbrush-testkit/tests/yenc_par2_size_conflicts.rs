@@ -171,7 +171,12 @@ fn build_vol_data_file(
             }
         })
         .collect();
-    make_nzb_file("poster@test.invalid", data_filename, "alt.binaries.test", segs)
+    make_nzb_file(
+        "poster@test.invalid",
+        data_filename,
+        "alt.binaries.test",
+        segs,
+    )
 }
 
 fn single_seg_test_file(filename: &str, mid: &str, wire_bytes: usize) -> NzbFile {
@@ -1095,7 +1100,12 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
         arts.insert("vol-seg-7@test.invalid".into(), oob_raw);
         arts.insert("vol-rec-par2@test.invalid".into(), rec_raw.clone());
 
-        let job2_raw = encode_yenc(&deterministic_bytes(100_000, 0x7777), "probe.bin", 128, None);
+        let job2_raw = encode_yenc(
+            &deterministic_bytes(100_000, 0x7777),
+            "probe.bin",
+            128,
+            None,
+        );
         arts.insert("job2-seg-1@test.invalid".into(), job2_raw.clone());
 
         let job1_xml = nzb_doc_xml(

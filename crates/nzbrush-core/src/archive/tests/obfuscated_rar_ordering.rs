@@ -1,6 +1,10 @@
 use super::*;
 
-fn rename_and_reverse_vols(work: &Path, named: &[PathBuf], obf_names: &[&str]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn rename_and_reverse_vols(
+    work: &Path,
+    named: &[PathBuf],
+    obf_names: &[&str],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     assert_eq!(named.len(), obf_names.len());
     let mut expected = Vec::with_capacity(named.len());
     for (src, &name) in named.iter().zip(obf_names.iter()) {

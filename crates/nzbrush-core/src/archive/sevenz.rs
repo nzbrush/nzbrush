@@ -751,16 +751,7 @@ pub(super) fn extract_7z_volumes(
         cancel,
         |outcome| matches!(outcome, ExtractOutcome::Corrupt(_)),
         || Ok(build_alternate_volume_plans(&slots, MAX_ALT_VOLUME_RETRIES)),
-        |vols, opts| {
-            extract_7z_plan(
-                vols,
-                &all_source_volumes,
-                dest_dir,
-                opts,
-                passwords,
-                cancel,
-            )
-        },
+        |vols, opts| extract_7z_plan(vols, &all_source_volumes, dest_dir, opts, passwords, cancel),
         |_, _| {},
     )
 }

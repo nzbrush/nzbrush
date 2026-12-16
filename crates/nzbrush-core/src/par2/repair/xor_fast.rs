@@ -218,10 +218,7 @@ pub(super) fn repair_single_slice_xor(
         }
         *read_dur += t_p0.elapsed();
 
-        let work_bytes = valid_slice_indices
-            .len()
-            .max(1)
-            .saturating_mul(stripe_len);
+        let work_bytes = valid_slice_indices.len().max(1).saturating_mul(stripe_len);
         let active_workers = if stripe_len < 4096 {
             1
         } else {
@@ -238,7 +235,10 @@ pub(super) fn repair_single_slice_xor(
             .map(|(idx, ch)| (idx * chunk_len, ch))
             .collect();
         let actual_workers = out_chunks.len();
-        let chunk_slots: Vec<_> = out_chunks.into_iter().map(|ch| Mutex::new(Some(ch))).collect();
+        let chunk_slots: Vec<_> = out_chunks
+            .into_iter()
+            .map(|ch| Mutex::new(Some(ch)))
+            .collect();
         let sync_mu = Mutex::new(XorBatchSync::default());
         let sync_cv = Condvar::new();
         let slot_pair_ref = &slot_pair;
@@ -371,10 +371,10 @@ pub(super) fn repair_single_slice_xor(
                             },
                         };
                         let canonical_slice_start = (gs.local_idx as u64) * set.slice_size;
-                        let slice_data_len = gs
-                            .file_len
-                            .saturating_sub(canonical_slice_start)
-                            .min(set.slice_size) as usize;
+                        let slice_data_len =
+                            gs.file_len
+                                .saturating_sub(canonical_slice_start)
+                                .min(set.slice_size) as usize;
                         let buf = &mut guard.bufs[slot][..stripe_len];
                         if stripe_off < slice_data_len {
                             let read_len = (slice_data_len - stripe_off).min(stripe_len);
@@ -635,16 +635,9 @@ mod tests {
         }
         let vrep_c = verify_par2_set(set_exp0, dir.path(), None).unwrap();
         let cancel = AtomicBool::new(true);
-        let err = repair_par2_set_cancellable(
-            set_exp0,
-            dir.path(),
-            &vrep_c,
-            true,
-            4,
-            256,
-            Some(&cancel),
-        )
-        .unwrap_err();
+        let err =
+            repair_par2_set_cancellable(set_exp0, dir.path(), &vrep_c, true, 4, 256, Some(&cancel))
+                .unwrap_err();
         assert!(matches!(err, NzbError::Cancelled));
         cancel.store(false, Ordering::Relaxed);
     }

@@ -1,6 +1,6 @@
+mod auth_and_backup_limits;
 #[path = "../common/mod.rs"]
 mod common;
-mod auth_and_backup_limits;
 mod par2_alias_prefix_safety;
 
 use common::{assert_job_completed_file_sha, EngineTestHarness};

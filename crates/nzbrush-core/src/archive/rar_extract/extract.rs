@@ -38,17 +38,13 @@ pub fn read_rar_stored_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                 "Encrypted RAR container not supported for NZB auto-import".into(),
             ));
         }
-        let plain =
-            decode_rar_file_payload_spec(&ch.spec, &ch.data, None, &mut dec_state).map_err(|e| {
-                match e {
-                    RarDecodeFailure::WrongPassword => {
-                        NzbError::Archive("Encrypted RAR entry".into())
-                    }
-                    RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
-                        NzbError::Archive(m)
-                    }
-                    RarDecodeFailure::Cancelled => NzbError::Cancelled,
+        let plain = decode_rar_file_payload_spec(&ch.spec, &ch.data, None, &mut dec_state)
+            .map_err(|e| match e {
+                RarDecodeFailure::WrongPassword => NzbError::Archive("Encrypted RAR entry".into()),
+                RarDecodeFailure::Corrupt(m) | RarDecodeFailure::PartialCorrupt(m) => {
+                    NzbError::Archive(m)
                 }
+                RarDecodeFailure::Cancelled => NzbError::Cancelled,
             })?;
         out.push((ch.filename, plain));
     }
@@ -463,10 +459,7 @@ fn extract_rar_volumes(
             let entry_key = if ch.split_before {
                 let matched_active = if open_splits.iter().any(|(k, _)| k == &ch.filename) {
                     if let Some(active) = file_entries.get(&ch.filename) {
-                        if !active
-                            .spec
-                            .is_compatible_exact_split_continuation(&ch.spec)
-                        {
+                        if !active.spec.is_compatible_exact_split_continuation(&ch.spec) {
                             open_splits.retain(|(k, _)| k != &ch.filename);
                             let written_bytes: u64 =
                                 active.slices.iter().map(|s| s.pack_size).sum();

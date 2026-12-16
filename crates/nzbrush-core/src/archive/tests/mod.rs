@@ -334,7 +334,10 @@ fn assert_keep_broken_clean_corrupt_then_partial(
         other => panic!("{label}: expected Corrupt when keep_broken=false, got {other:?}"),
     }
     for rel in absent_when_false {
-        assert!(!out_false.join(rel).exists(), "{label}: {rel} must be cleaned");
+        assert!(
+            !out_false.join(rel).exists(),
+            "{label}: {rel} must be cleaned"
+        );
     }
 
     let out_true = base_dir.join(format!("{label}_true"));
@@ -355,8 +358,10 @@ fn assert_keep_broken_clean_corrupt_then_partial(
             assert_eq!(report.format, expected_format);
             assert!(!reason.is_empty());
             assert_eq!(report.extracted_files.len(), expected_extracted_count);
-            let expected_corrupt: Vec<PathBuf> =
-                expected_corrupt_rel.iter().map(|r| out_true.join(r)).collect();
+            let expected_corrupt: Vec<PathBuf> = expected_corrupt_rel
+                .iter()
+                .map(|r| out_true.join(r))
+                .collect();
             assert_eq!(report.corrupt_files, expected_corrupt);
             for rel in absent_when_false {
                 if !expected_corrupt_rel.contains(rel) {

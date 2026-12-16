@@ -53,7 +53,11 @@ fn test_rar_legacy_volume_rollover_383_volumes_and_edge_cases() {
         (".rar", usize::MAX),
         (".r00", usize::MAX),
     ] {
-        assert_eq!(rar_volume_order(fname), expected, "order mismatch for {fname}");
+        assert_eq!(
+            rar_volume_order(fname),
+            expected,
+            "order mismatch for {fname}"
+        );
     }
 
     // 1. Field volume naming reproduction: 6,128 deterministic bytes split across 383 volumes

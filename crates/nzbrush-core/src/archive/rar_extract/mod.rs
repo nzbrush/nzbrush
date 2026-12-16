@@ -21,8 +21,8 @@ pub use discovery::{
 };
 pub(super) use extract::extract_rar_set_volumes;
 pub use extract::{create_rar4_volumes, read_rar_stored_entries};
-pub(super) use naming::{unlock_rar_volume_set_headers, UnlockRarVolumeSetOutcome};
 pub use naming::{
     is_first_rar_volume, parse_rar_volume_name, rar_volume_order, sort_rar_volumes_within_sets,
     strip_dedup_numeric_suffix, ParsedRarVolume, RarVolumeScheme,
 };
+pub(super) use naming::{unlock_rar_volume_set_headers, UnlockRarVolumeSetOutcome};

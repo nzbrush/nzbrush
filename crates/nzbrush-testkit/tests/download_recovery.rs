@@ -330,7 +330,11 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
 
     let trailing = format!("{}\nEXTRA GARBAGE", fixture.nzb_xml);
     assert!(parse_nzb(trailing.as_bytes(), false).is_err());
-    assert!(parse_nzb(trailing.as_bytes(), true).unwrap().recovered_incomplete);
+    assert!(
+        parse_nzb(trailing.as_bytes(), true)
+            .unwrap()
+            .recovered_incomplete
+    );
 
     let empty_nzb = b"<nzb></nzb>";
     assert!(parse_nzb(empty_nzb, false).is_err());
@@ -388,7 +392,13 @@ async fn nzb_tolerance_containers_watch_url_failure_and_missing_only_retry() {
         std::fs::write(watch_dir.join(fname), data).unwrap();
     }
 
-    assert!(h.engine.scan_watch_dir(true).await.unwrap().enqueued_jobs.is_empty());
+    assert!(h
+        .engine
+        .scan_watch_dir(true)
+        .await
+        .unwrap()
+        .enqueued_jobs
+        .is_empty());
     let scan2 = h.engine.scan_watch_dir(true).await.unwrap();
     assert_eq!(scan2.enqueued_jobs.len(), 6);
     assert!(!watch_dir.join("a.nzb.gz").exists());
@@ -533,7 +543,10 @@ async fn crash_recovery_disk_full_and_cross_fs_publish() {
         engine2.get_job(&nzo_id).unwrap().unwrap().status,
         JobStatus::Paused
     );
-    assert!(!dir.path().join("complete/three-part-v1/payload.bin").exists());
+    assert!(!dir
+        .path()
+        .join("complete/three-part-v1/payload.bin")
+        .exists());
 
     engine2
         .faults
@@ -594,7 +607,9 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         .enqueue_add_url_async(url, AddJobOptions::default())
         .unwrap();
     assert_eq!(
-        h.await_history(&first, Duration::from_secs(10)).await.status,
+        h.await_history(&first, Duration::from_secs(10))
+            .await
+            .status,
         "Failed"
     );
     assert_eq!(url_hits(), 1);
@@ -608,9 +623,16 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
         .expect("URL failure is retryable")
         .to_owned();
     assert_ne!(second, first);
-    assert!(h.engine.retry_job(&first, None, None).unwrap().started().is_none());
+    assert!(h
+        .engine
+        .retry_job(&first, None, None)
+        .unwrap()
+        .started()
+        .is_none());
     assert_eq!(
-        h.await_history(&second, Duration::from_secs(10)).await.status,
+        h.await_history(&second, Duration::from_secs(10))
+            .await
+            .status,
         "Failed"
     );
     assert_eq!(url_hits(), 2);
@@ -642,7 +664,9 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     }
     h.run_until_idle().await;
     assert_eq!(
-        h.await_history(&third, Duration::from_secs(10)).await.status,
+        h.await_history(&third, Duration::from_secs(10))
+            .await
+            .status,
         "Failed"
     );
     assert_eq!(url_hits(), 3);
@@ -652,7 +676,10 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     assert_eq!(failed.status, JobStatus::Failed);
     assert!(h.engine.history_retry_available(&third));
 
-    st_nntp.insert_articles(HashMap::from([("part2@nzbrush.invalid".to_string(), part2)]));
+    st_nntp.insert_articles(HashMap::from([(
+        "part2@nzbrush.invalid".to_string(),
+        part2,
+    )]));
     let retried = h.engine.retry_all_failed().unwrap();
     assert_eq!(retried.len(), 1);
     let fourth = retried[0].clone();
@@ -661,7 +688,9 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     assert_eq!(h.job(&fourth).work_dir, failed.work_dir);
     h.run_until_idle().await;
     assert_eq!(
-        h.await_history(&fourth, Duration::from_secs(10)).await.status,
+        h.await_history(&fourth, Duration::from_secs(10))
+            .await
+            .status,
         "Completed"
     );
     assert_eq!(st_nntp.requests_for("part1@nzbrush.invalid"), 1);
@@ -669,7 +698,12 @@ async fn retry_follows_new_attempt_ids_and_replays_url_requests() {
     assert_eq!(st_nntp.requests_for("part3@nzbrush.invalid"), 1);
     assert_eq!(url_hits(), 3);
     assert!(!h.engine.history_retry_available(&fourth));
-    assert!(h.engine.retry_job(&fourth, None, None).unwrap().started().is_none());
+    assert!(h
+        .engine
+        .retry_job(&fourth, None, None)
+        .unwrap()
+        .started()
+        .is_none());
     assert!(h.engine.retry_all_failed().unwrap().is_empty());
 }
 
@@ -701,8 +735,7 @@ async fn exhausted_proxy_setup_reports_transport_instead_of_missing_articles() {
     let h = EngineTestHarness::builder()
         .no_primary_server()
         .configure(|cfg| {
-            cfg.proxy.nntp_over_http_connect =
-                nzbrush_core::config::NntpHttpConnectMode::Enabled;
+            cfg.proxy.nntp_over_http_connect = nzbrush_core::config::NntpHttpConnectMode::Enabled;
             cfg.proxy.https_proxy = Some("https://127.0.0.1:12345".into());
             cfg.proxy.no_proxy.clear();
             cfg.servers.push(named_server_cfg("local", 119, 1, 0));
@@ -742,8 +775,7 @@ async fn proxy_auth_challenge_keeps_articles_retryable_until_settings_change() {
         .articles(fixture.articles.clone())
         .connections(1)
         .configure(move |cfg| {
-            cfg.proxy.nntp_over_http_connect =
-                nzbrush_core::config::NntpHttpConnectMode::Enabled;
+            cfg.proxy.nntp_over_http_connect = nzbrush_core::config::NntpHttpConnectMode::Enabled;
             cfg.proxy.http_proxy = Some(proxy_url);
             cfg.proxy.no_proxy.clear();
         })

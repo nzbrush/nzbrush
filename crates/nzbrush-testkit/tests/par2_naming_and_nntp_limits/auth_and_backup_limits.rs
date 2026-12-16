@@ -360,7 +360,8 @@ async fn test_multi_connection_backup_concurrent_auth_glitch_recovers_on_next_jo
 #[tokio::test]
 async fn test_retention_promoted_backup_transient_auth_recovers_automatically() {
     let fix = build_three_part_fixture();
-    let h = build_retention_promoted_harness(&fix, Some("502 Authentication failed"), None, 15).await;
+    let h =
+        build_retention_promoted_harness(&fix, Some("502 Authentication failed"), None, 15).await;
 
     let nzo_id = h
         .add_named_nzb(
@@ -394,7 +395,8 @@ async fn test_retention_promoted_backup_transient_auth_recovers_automatically() 
 #[tokio::test]
 async fn test_retention_promoted_backup_persistent_auth_transitions_to_manual_pause() {
     let fix = build_three_part_fixture();
-    let h = build_retention_promoted_harness(&fix, None, Some("502 Authentication failed"), 15).await;
+    let h =
+        build_retention_promoted_harness(&fix, None, Some("502 Authentication failed"), 15).await;
     let engine = &h.engine;
 
     let nzo_id = h

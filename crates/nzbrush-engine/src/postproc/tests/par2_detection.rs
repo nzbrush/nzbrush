@@ -1,11 +1,6 @@
 use super::*;
 
-fn make_test_par2_pkt(
-    pkt_len: usize,
-    md5_fill: u8,
-    set_fill: u8,
-    pkt_type: &[u8; 16],
-) -> Vec<u8> {
+fn make_test_par2_pkt(pkt_len: usize, md5_fill: u8, set_fill: u8, pkt_type: &[u8; 16]) -> Vec<u8> {
     let actual_len = pkt_len.max(64);
     let mut pkt = vec![0u8; actual_len];
     pkt[0..8].copy_from_slice(b"PAR2\0PKT");
@@ -766,8 +761,14 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         let start = Instant::now();
         let detected = is_par2_file_path(&p);
         let elapsed = start.elapsed();
-        assert!(!detected, "{name}: disc image with embedded PAR2 must NOT be PAR2");
-        assert!(elapsed < Duration::from_millis(200), "{name}: took {elapsed:?}");
+        assert!(
+            !detected,
+            "{name}: disc image with embedded PAR2 must NOT be PAR2"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "{name}: took {elapsed:?}"
+        );
     }
 
     // (2) Intact extensionless ISO 9660 image with a multi-MiB (4 MiB) non-PAR2 gap between two
@@ -787,7 +788,8 @@ fn par2_detection_rejects_intact_extensionless_iso_and_udf_with_embedded_par2() 
         let aligned = (cur + 2047) & !2047;
         f.seek(SeekFrom::Start(aligned)).unwrap();
         f.write_all(&par2_bytes).unwrap();
-        f.set_len(aligned + par2_bytes.len() as u64 + 65536).unwrap();
+        f.set_len(aligned + par2_bytes.len() as u64 + 65536)
+            .unwrap();
     }
     let start = Instant::now();
     assert!(!is_par2_file_path(&p_iso_gap));
@@ -1317,7 +1319,11 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
             vec![&zero_4k[..], &pkt_a1, &pkt_a2, &pkt_b1, &pkt_b2],
             false,
         ),
-        ("set_id_consistent_mid_chain", vec![&zero_4k[..], &pkt_a1, &pkt_a2], true),
+        (
+            "set_id_consistent_mid_chain",
+            vec![&zero_4k[..], &pkt_a1, &pkt_a2],
+            true,
+        ),
         (
             "set_id_switch_hole_pure_zero",
             vec![&zero_4k[..], &pkt_a1, &zero_4k, &pkt_b1],
@@ -1338,8 +1344,16 @@ fn par2_detection_enforces_consistent_recovery_set_id_and_caps_unaligned_flood()
             vec![&zero_4k[..], &pkt_a1, &zero_4k, &nz_4k, &pkt_a2],
             true,
         ),
-        ("set_id_switch_masked", vec![&zero_4k[..], &pkt_a1, &pkt_b_masked], false),
-        ("set_id_switch_trunc_hdr", vec![&zero_4k[..], &pkt_a1, &pkt_b1[..52]], false),
+        (
+            "set_id_switch_masked",
+            vec![&zero_4k[..], &pkt_a1, &pkt_b_masked],
+            false,
+        ),
+        (
+            "set_id_switch_trunc_hdr",
+            vec![&zero_4k[..], &pkt_a1, &pkt_b1[..52]],
+            false,
+        ),
         (
             "set_id_switch_split_hdr",
             vec![&zero_4k[..], &pkt_a1, &split_b, &zero_4k, &pkt_b2],

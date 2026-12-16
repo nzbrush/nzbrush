@@ -522,10 +522,16 @@ async fn send_apprise_url(
         "pbul" => {
             // pbul://access_token
             let token = parsed.host_str().ok_or("pbul URL missing access token")?;
-            send_http_post(cfg, "https://api.pushbullet.com/v2/pushes", "Pushbullet", |req| {
-                req.header("Access-Token", token)
-                    .json(&serde_json::json!({ "type": "note", "title": title, "body": message }))
-            })
+            send_http_post(
+                cfg,
+                "https://api.pushbullet.com/v2/pushes",
+                "Pushbullet",
+                |req| {
+                    req.header("Access-Token", token).json(
+                        &serde_json::json!({ "type": "note", "title": title, "body": message }),
+                    )
+                },
+            )
             .await
         }
         "ntfy" | "ntfys" => {

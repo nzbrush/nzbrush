@@ -111,14 +111,33 @@ async fn file_has_incomplete_assembly_and_step1b_rar5_rr_unit_coverage() {
 
     // Truth table for `file_has_incomplete_assembly`.
     for (completed, seg_specs, expected) in [
-        (false, vec![(1, SegmentState::Verified), (3, SegmentState::Verified)], true),
-        (true, vec![(1, SegmentState::Verified), (2, SegmentState::Verified)], false),
+        (
+            false,
+            vec![(1, SegmentState::Verified), (3, SegmentState::Verified)],
+            true,
+        ),
+        (
+            true,
+            vec![(1, SegmentState::Verified), (2, SegmentState::Verified)],
+            false,
+        ),
         (false, vec![], false),
-        (false, vec![(1, SegmentState::Pending), (2, SegmentState::Pending)], false),
-        (false, vec![(1, SegmentState::Verified), (2, SegmentState::Missing)], false),
+        (
+            false,
+            vec![(1, SegmentState::Pending), (2, SegmentState::Pending)],
+            false,
+        ),
+        (
+            false,
+            vec![(1, SegmentState::Verified), (2, SegmentState::Missing)],
+            false,
+        ),
     ] {
         let segs: Vec<_> = seg_specs.into_iter().map(|(n, s)| make_seg(n, s)).collect();
-        assert_eq!(file_has_incomplete_assembly(&make_file(completed), &segs), expected);
+        assert_eq!(
+            file_has_incomplete_assembly(&make_file(completed), &segs),
+            expected
+        );
     }
 
     // Step 1b RAR5 RR triggers at `pp=Repair` when every listed segment is `Verified`
@@ -190,8 +209,18 @@ async fn completeness_gate_blocks_incomplete_files_at_pp_download() {
     let mut damaged = orig.clone();
     damaged[4096..8192].fill(0);
     for (tag, x_segs, missing_segs, expected_detail) in [
-        ("pp_dl_missing_seg", &[1u32, 2, 3][..], &[2u32][..], "1/3 segments missing"),
-        ("pp_dl_incomplete_asm", &[1u32, 3][..], &[][..], "incomplete assembly"),
+        (
+            "pp_dl_missing_seg",
+            &[1u32, 2, 3][..],
+            &[2u32][..],
+            "1/3 segments missing",
+        ),
+        (
+            "pp_dl_incomplete_asm",
+            &[1u32, 3][..],
+            &[][..],
+            "incomplete assembly",
+        ),
     ] {
         let mut h = make_env(
             tag,
@@ -452,7 +481,10 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
             }
         }
 
-        let res = h.bytes_tried(orig.len() as u64 + c.total_len).run_ok().await;
+        let res = h
+            .bytes_tried(orig.len() as u64 + c.total_len)
+            .run_ok()
+            .await;
         match (c.expected_err, res) {
             (None, PostProcResult::Completed { final_dir, .. }) => {
                 assert_eq!(std::fs::read(final_dir.join("x.bin")).unwrap(), orig);
@@ -485,7 +517,11 @@ async fn completeness_gate_pp_download_obfuscated_par2_and_guards() {
         let nfo_path = h.write_work_file("only.nfo", &[b'A'; 4096]);
         h.mark_verified_segments_completed(
             0,
-            &[(1, 0, 4096, 0), (2, 4096, 4096, 0), (3, 8192, rec_tail_len, 0)],
+            &[
+                (1, 0, 4096, 0),
+                (2, 4096, 4096, 0),
+                (3, 8192, rec_tail_len, 0),
+            ],
             rec_len,
         );
         h.mark_partial_file(1, &[(1, 0, 4096, 0)], &[2], 8192);

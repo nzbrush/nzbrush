@@ -1490,7 +1490,9 @@ pub(crate) async fn route_api_mode(
                         .thumbnail_candidates
                         .iter()
                         .find_map(|c| sanitize_thumbnail_url(Some(c.as_str()), &item_secrets))
-                        .or_else(|| sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets));
+                        .or_else(|| {
+                            sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets)
+                        });
                     safe_items.push(json!({
                         "indexer": sanitize_upstream_field(&it.indexer, &item_secrets),
                         "guid": sanitize_search_guid(&it.guid, &item_secrets),

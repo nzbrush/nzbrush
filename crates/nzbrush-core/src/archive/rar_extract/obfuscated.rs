@@ -52,7 +52,10 @@ fn is_split_continuation_pair(prev: &RarVolumeHeaderInfo, next: &RarVolumeHeader
     if !last.split_after || !first.split_before {
         return false;
     }
-    last.filename == first.filename || last.spec.is_compatible_renamed_split_continuation(&first.spec)
+    last.filename == first.filename
+        || last
+            .spec
+            .is_compatible_renamed_split_continuation(&first.spec)
 }
 
 struct DisjointSet {
@@ -145,10 +148,9 @@ fn group_obfuscated_multivolume_indices(entries: &[&ObfuscatedRarVolume]) -> Vec
             let mut merged_any = false;
             let mut orphan_candidates: Vec<(u64, usize, usize)> = Vec::new();
             for (cidx, comp) in comps.iter().enumerate() {
-                if !comp
-                    .iter()
-                    .all(|&i| entries[i].info.is_multivolume && entries[i].info.volume_number.is_some())
-                {
+                if !comp.iter().all(|&i| {
+                    entries[i].info.is_multivolume && entries[i].info.volume_number.is_some()
+                }) {
                     continue;
                 }
                 let has_first = comp.iter().any(|&i| {

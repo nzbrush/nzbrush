@@ -315,9 +315,7 @@ impl SplitZipReader {
 
         let search_len = total_len.min(65536 + 22 + 20 + 128) as usize;
         let search_start = total_len - search_len as u64;
-        inner
-            .seek(SeekFrom::Start(search_start))
-            .map_err(&map_io)?;
+        inner.seek(SeekFrom::Start(search_start)).map_err(&map_io)?;
         let mut tail_buf = vec![0u8; search_len];
         inner.read_exact(&mut tail_buf).map_err(&map_io)?;
 

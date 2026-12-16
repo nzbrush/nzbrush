@@ -141,14 +141,7 @@ pub(super) fn parse_rar_volume_with_candidates(
         source: String::new(),
         value: pw.to_string(),
     });
-    match probe_rar_volume_header(
-        path,
-        passwords,
-        pref_cand.as_ref(),
-        true,
-        cancel,
-        key_cache,
-    )? {
+    match probe_rar_volume_header(path, passwords, pref_cand.as_ref(), true, cancel, key_cache)? {
         SingleVolumeHeaderProbe::Unencrypted(info) | SingleVolumeHeaderProbe::Locked(info) => {
             Ok((info, None))
         }
@@ -221,11 +214,9 @@ pub(in crate::archive) fn unlock_rar_volume_set_headers(
                         if !require_nonempty_chunks && allow_partial_continuation {
                             break;
                         }
-                        return Ok(
-                            UnlockRarVolumeSetOutcome::UnexpectedEncryptedContinuation {
-                                vol_index,
-                            },
-                        );
+                        return Ok(UnlockRarVolumeSetOutcome::UnexpectedEncryptedContinuation {
+                            vol_index,
+                        });
                     }
                     if info.chunks.iter().any(|c| c.encrypted) {
                         any_encrypted = true;
@@ -300,8 +291,7 @@ pub(in crate::archive) fn unlock_rar_volume_set_headers(
                     break;
                 }
                 Err(e) => {
-                    corrupt_after_hp_unlock
-                        .get_or_insert_with(|| (vol_index, e.to_string()));
+                    corrupt_after_hp_unlock.get_or_insert_with(|| (vol_index, e.to_string()));
                     ok = false;
                     break;
                 }
@@ -316,7 +306,8 @@ pub(in crate::archive) fn unlock_rar_volume_set_headers(
             }
         }
 
-        let has_chunks = !require_nonempty_chunks || attempt_vols.iter().any(|v| !v.chunks.is_empty());
+        let has_chunks =
+            !require_nonempty_chunks || attempt_vols.iter().any(|v| !v.chunks.is_empty());
         if ok && has_chunks {
             if cand_error.is_none() {
                 return Ok(UnlockRarVolumeSetOutcome::Unlocked(UnlockedRarVolumeSet {

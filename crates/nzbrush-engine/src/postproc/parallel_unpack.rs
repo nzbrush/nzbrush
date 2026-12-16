@@ -524,7 +524,8 @@ mod tests {
         for profile in [StorageIoProfile::Hdd, StorageIoProfile::Ssd] {
             let tmp = tempfile::tempdir().unwrap();
             let arch_names = ["set_0.zip", "set_1.zip", "set_2.zip", "set_3.zip"];
-            let mut h = PostProcTestHarness::new(&tmp.path().join("data"), "multi_zip_job", &arch_names);
+            let mut h =
+                PostProcTestHarness::new(&tmp.path().join("data"), "multi_zip_job", &arch_names);
             h.cfg.storage_io_profile = profile;
             h.job.status = JobStatus::Unpacking;
             h.job.category = "*".into();

@@ -261,7 +261,12 @@ pub(super) fn extract_zip(
         options,
         cancel,
         |outcome| matches!(outcome, ExtractOutcome::Corrupt(_)),
-        || Ok(build_alternate_volume_plans(plan.slots(), MAX_ALT_VOLUME_RETRIES)),
+        || {
+            Ok(build_alternate_volume_plans(
+                plan.slots(),
+                MAX_ALT_VOLUME_RETRIES,
+            ))
+        },
         |vols, opts| {
             extract_zip_plan(
                 vols,
