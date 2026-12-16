@@ -96,6 +96,14 @@ fn scrub_warnings_json(raw_json: &str, extra_secrets: &[String]) -> String {
     serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".into())
 }
 
+fn scrub_nzb_xml(nzb_xml: &str, extra_secrets: &[String]) -> String {
+    let mut cleaned = crate::nzb::strip_nzb_meta_passwords(nzb_xml);
+    if !extra_secrets.is_empty() && !cleaned.is_empty() {
+        cleaned = scrub_secrets_in_text(&cleaned, extra_secrets);
+    }
+    cleaned
+}
+
 fn scrub_source_json(raw_json: &str, extra_secrets: &[String]) -> String {
     let Ok(mut src) = serde_json::from_str::<JobSource>(raw_json) else {
         return scrub_text(raw_json, extra_secrets);
@@ -203,25 +211,36 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
         }
     }
 
-    // Scrub `jobs`: clear failure_url/password/indexer_password and redact text/JSON columns.
+    // Scrub `jobs`: clear failure_url/password/indexer_password, strip inline nzb_xml passwords,
+    // and redact text/JSON columns.
     {
-        let rows: Vec<(String, String, String, String, String, String)> = {
+        struct JobScrubRow {
+            nzo_id: String,
+            name: String,
+            source_json: String,
+            fail_msg: String,
+            warnings_json: String,
+            stage_log_json: String,
+            nzb_xml: Option<String>,
+        }
+        let rows: Vec<JobScrubRow> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT nzo_id, name, source_json, fail_message, warnings_json, stage_log_json
+                    "SELECT nzo_id, name, source_json, fail_message, warnings_json, stage_log_json, nzb_xml
                      FROM jobs",
                 )
                 .map_err(db_err)?;
             let iter = stmt
                 .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
+                    Ok(JobScrubRow {
+                        nzo_id: r.get(0)?,
+                        name: r.get(1)?,
+                        source_json: r.get(2)?,
+                        fail_msg: r.get(3)?,
+                        warnings_json: r.get(4)?,
+                        stage_log_json: r.get(5)?,
+                        nzb_xml: r.get(6)?,
+                    })
                 })
                 .map_err(db_err)?;
             let mut out = Vec::new();
@@ -238,22 +257,51 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
                      fail_message = ?3,
                      warnings_json = ?4,
                      stage_log_json = ?5,
+                     nzb_xml = ?6,
                      failure_url = NULL,
                      password = NULL,
                      indexer_password = NULL
-                 WHERE nzo_id = ?6",
+                 WHERE nzo_id = ?7",
             )
             .map_err(db_err)?;
-        for (nzo_id, name, source_json, fail_msg, warnings_json, stage_log_json) in rows {
+        for row in rows {
+            let safe_xml = row.nzb_xml.map(|xml| scrub_nzb_xml(&xml, extra_secrets));
             upd.execute(params![
-                scrub_text(&name, extra_secrets),
-                scrub_source_json(&source_json, extra_secrets),
-                scrub_text(&fail_msg, extra_secrets),
-                scrub_warnings_json(&warnings_json, extra_secrets),
-                scrub_stage_log_json(&stage_log_json, extra_secrets),
-                nzo_id,
+                scrub_text(&row.name, extra_secrets),
+                scrub_source_json(&row.source_json, extra_secrets),
+                scrub_text(&row.fail_msg, extra_secrets),
+                scrub_warnings_json(&row.warnings_json, extra_secrets),
+                scrub_stage_log_json(&row.stage_log_json, extra_secrets),
+                safe_xml,
+                row.nzo_id,
             ])
             .map_err(db_err)?;
+        }
+    }
+
+    // Scrub `job_payloads.nzb_xml`: remove password-bearing `<meta>` tags while preserving valid XML.
+    {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT nzo_id, nzb_xml FROM job_payloads")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in iter {
+                out.push(row.map_err(db_err)?);
+            }
+            out
+        };
+        let mut upd = tx
+            .prepare("UPDATE job_payloads SET nzb_xml = ?1 WHERE nzo_id = ?2")
+            .map_err(db_err)?;
+        for (nzo_id, nzb_xml) in rows {
+            let safe_xml = scrub_nzb_xml(&nzb_xml, extra_secrets);
+            if safe_xml != nzb_xml {
+                upd.execute(params![safe_xml, nzo_id]).map_err(db_err)?;
+            }
         }
     }
 

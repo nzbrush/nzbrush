@@ -4,6 +4,7 @@ mod jobs;
 mod perf;
 mod records;
 mod retry_merge;
+mod secret_lifecycle;
 mod segments;
 mod sql;
 
@@ -468,7 +469,7 @@ impl StateStore {
         )
         .map_err(|e| NzbError::Database(e.to_string()))?;
 
-        Self::init_schema_on_conn(&conn)?;
+        Self::init_schema_on_conn(&conn, secret_store.as_deref())?;
         Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
         let read_pool = if in_memory {
             None
@@ -490,6 +491,14 @@ impl StateStore {
 
     pub(super) fn resolve_password_from_db(&self, stored: Option<String>) -> Option<String> {
         resolve_password_opt(self.secret_store.as_deref(), stored)
+    }
+
+    pub(super) fn protect_nzb_xml_for_db(&self, nzb_xml: &str) -> Result<String> {
+        secret_lifecycle::protect_nzb_xml(self.secret_store.as_deref(), nzb_xml)
+    }
+
+    pub(super) fn resolve_nzb_xml_from_db(&self, stored_xml: &str) -> String {
+        secret_lifecycle::resolve_nzb_xml(self.secret_store.as_deref(), stored_xml)
     }
 
     pub(super) fn resolve_job(&self, mut job: JobRecord) -> JobRecord {
@@ -536,7 +545,10 @@ impl StateStore {
         &self.db_path
     }
 
-    pub(super) fn init_schema_on_conn(conn: &Connection) -> Result<()> {
+    pub(super) fn init_schema_on_conn(
+        conn: &Connection,
+        secret_store: Option<&SecretStore>,
+    ) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS jobs (
@@ -840,13 +852,39 @@ impl StateStore {
             .map_err(db_err)?;
         if has_inline_xml {
             let tx = conn.unchecked_transaction().map_err(db_err)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml)
-                 SELECT nzo_id, nzb_xml FROM jobs
-                 WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
-                [],
-            )
-            .map_err(db_err)?;
+            if secret_store.is_some() {
+                let rows: Vec<(String, String)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT nzo_id, nzb_xml FROM jobs
+                             WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
+                        )
+                        .map_err(db_err)?;
+                    let iter = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(db_err)?;
+                    let mut out = Vec::new();
+                    for row in iter {
+                        out.push(row.map_err(db_err)?);
+                    }
+                    out
+                };
+                let mut ins = tx
+                    .prepare("INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml) VALUES (?1, ?2)")
+                    .map_err(db_err)?;
+                for (nzo_id, xml) in rows {
+                    let protected = secret_lifecycle::protect_nzb_xml(secret_store, &xml)?;
+                    ins.execute(params![nzo_id, protected]).map_err(db_err)?;
+                }
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO job_payloads (nzo_id, nzb_xml)
+                     SELECT nzo_id, nzb_xml FROM jobs
+                     WHERE nzb_xml IS NOT NULL AND nzb_xml != ''",
+                    [],
+                )
+                .map_err(db_err)?;
+            }
             tx.execute(
                 "UPDATE jobs SET nzb_xml = NULL WHERE nzb_xml IS NOT NULL",
                 [],

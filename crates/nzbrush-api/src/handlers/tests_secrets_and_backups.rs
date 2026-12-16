@@ -1807,3 +1807,115 @@ async fn test_p1_02_mixed_apikey_and_signature_download_url_protected_in_db_wal_
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn test_p2_01_nzb_xml_meta_password_protected_in_db_wal_and_backup() {
+    use nzbrush_core::state::StateStore;
+
+    const META_PW: &str = "SENTINEL_NZB_META_PW_88412!+Secret";
+    let sentinels = [META_PW];
+    let nzb_with_meta_pw = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="title">MetaPwRelease</meta>
+    <meta type="password">{META_PW}</meta>
+  </head>
+  <file poster="poster@example.com" date="1700000000" subject="MetaPwRelease &quot;payload.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="1024" number="1">meta-pw-seg-1@example.com</segment>
+    </segments>
+  </file>
+</nzb>"#
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let (nzo_id, db_backup_path, state_db_path) = {
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let api =
+            TestApiHarness::from_state(TempDir::new().unwrap(), ApiState::new(Arc::clone(&engine)))
+                .await;
+
+        let part = reqwest::multipart::Part::bytes(nzb_with_meta_pw.into_bytes())
+            .file_name("meta_pw_release.nzb")
+            .mime_str("application/x-nzb")
+            .unwrap();
+        let form = reqwest::multipart::Form::new().part("nzbfile", part);
+        let resp: serde_json::Value = api
+            .client
+            .post(api.url("mode=addfile"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["status"], true);
+        let nzo_id = resp["nzo_ids"][0].as_str().unwrap().to_string();
+
+        let admin_dir = engine.config_snapshot().admin_dir;
+        let db_backup = admin_dir.join("p2_01_meta_pw_backup.db");
+        let bk_resp = api
+            .post_form_json("mode=backup", &[("value", "p2_01_meta_pw_backup.db")])
+            .await;
+        assert_eq!(bk_resp["status"], true);
+        assert_eq!(bk_resp["redacted"], true);
+
+        let db_path = engine.state_db_path().to_path_buf();
+        assert_no_sentinel_in_db_and_wal("p2-01 meta live sqlite", &db_path, &sentinels);
+        assert_no_sentinel_in_file("p2-01 meta sqlite backup", &db_backup, &sentinels);
+
+        engine.request_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (nzo_id, db_backup, db_path)
+    };
+
+    // Reopen NzbEngine + StateStore: verify get_job and get_job_nzb_xml recover exact META_PW.
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    let engine2 = NzbEngine::with_config_path(reloaded, cfg_path).unwrap();
+    assert_eq!(
+        engine2
+            .get_job(&nzo_id)
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(META_PW)
+    );
+    let reopened_store = StateStore::open_with_secret_store(
+        engine2.state_db_path(),
+        Arc::clone(engine2.secret_store()),
+    )
+    .unwrap();
+    let resolved_xml = reopened_store.get_job_nzb_xml(&nzo_id).unwrap().unwrap();
+    assert_eq!(
+        nzbrush_core::nzb::extract_nzb_meta_password(&resolved_xml).as_deref(),
+        Some(META_PW)
+    );
+
+    // Exported backup AND unattached raw DB must NEVER return "sec:..." as a password.
+    let backup_store = StateStore::open(&db_backup_path).unwrap();
+    let backup_xml = backup_store.get_job_nzb_xml(&nzo_id).unwrap().unwrap();
+    assert!(nzbrush_core::nzb::extract_nzb_meta_passwords(&backup_xml).is_empty());
+    assert!(!backup_xml.contains("sec:"));
+    assert_eq!(
+        nzbrush_core::nzb::parse_nzb(backup_xml.as_bytes(), false)
+            .unwrap()
+            .document
+            .files
+            .len(),
+        1
+    );
+
+    let raw_store = StateStore::open(&state_db_path).unwrap();
+    let raw_xml = raw_store.get_job_nzb_xml(&nzo_id).unwrap().unwrap();
+    assert!(nzbrush_core::nzb::extract_nzb_meta_passwords(&raw_xml).is_empty());
+    assert!(!raw_xml.contains("sec:"));
+}

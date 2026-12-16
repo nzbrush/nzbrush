@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
-        let nzb_xml = nzb.to_xml();
+        let nzb_xml = self.protect_nzb_xml_for_db(&nzb.to_xml())?;
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
         let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
@@ -92,7 +92,7 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
-        let nzb_xml = nzb.to_xml();
+        let nzb_xml = self.protect_nzb_xml_for_db(&nzb.to_xml())?;
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
         let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
@@ -520,7 +520,10 @@ impl StateStore {
             )
             .optional()
             .map_err(db_err)?;
-        Ok(val.flatten().filter(|s| !s.is_empty()))
+        let raw = val.flatten().filter(|s| !s.is_empty());
+        Ok(raw
+            .map(|xml| self.resolve_nzb_xml_from_db(&xml))
+            .filter(|s| !s.is_empty()))
     }
 
     pub fn get_job_files(&self, nzo_id: &str) -> Result<Vec<JobFileRecord>> {

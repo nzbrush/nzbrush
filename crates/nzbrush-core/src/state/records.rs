@@ -861,7 +861,7 @@ impl StateStore {
                 g.flush_prepared_statement_cache();
             }
         }
-        Self::init_schema_on_conn(&conn)?;
+        Self::init_schema_on_conn(&conn, self.secret_store.as_deref())?;
         Self::reconcile_par2_recovery_flags_on_conn(&conn, None)?;
         Ok(())
     }

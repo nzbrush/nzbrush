@@ -1,3 +1,4 @@
+use super::secret_lifecycle::{protect_nzb_xml, resolve_nzb_xml};
 use super::sql::{
     db_err, leaf_has_ext_in, normalize_message_id, normalized_filename_key, query_rows,
     row_to_job_file, trimmed_filename_leaf, upsert_job_payload, ExistingSegmentInfo,
@@ -982,6 +983,9 @@ pub(super) fn load_pre_retry_job_meta(
     };
     let old_password = resolve_password_opt(secret_store, old_password);
     let old_indexer_password = resolve_password_opt(secret_store, old_indexer_password);
+    let old_nzb_xml = old_nzb_xml
+        .map(|xml| resolve_nzb_xml(secret_store, &xml))
+        .filter(|s| !s.is_empty());
     let old_original_filename = serde_json::from_str::<JobSource>(&source_json)
         .ok()
         .and_then(|s| s.original_filename);
@@ -1305,7 +1309,7 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
         });
 
     if plan.all_active_existing_replaced {
-        let xml = new_nzb.to_xml();
+        let xml = protect_nzb_xml(secret_store, &new_nzb.to_xml())?;
         upsert_job_payload(tx, nzo_id, &xml)?;
         tx.execute(
             "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",
@@ -1322,7 +1326,8 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             new_auto_pw.as_deref(),
             plan.all_archive_groups_replaced,
         )?;
-        upsert_job_payload(tx, nzo_id, &rebuilt_xml)?;
+        let protected_xml = protect_nzb_xml(secret_store, &rebuilt_xml)?;
+        upsert_job_payload(tx, nzo_id, &protected_xml)?;
         tx.execute(
             "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",
             params![nzo_id],

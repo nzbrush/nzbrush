@@ -806,6 +806,194 @@ pub fn is_retry_password_meta_key(key: &str) -> bool {
     retry_password_meta_index(key).is_some()
 }
 
+/// Returns `true` for any password-bearing `<meta type="...">` key
+/// (`"password"`, `"retry_password"`, or `"retry_password_<digits>"`, case-insensitive).
+pub fn is_password_meta_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("password") || is_retry_password_meta_key(key)
+}
+
+/// Action taken for each password-bearing `<meta>` element visited by [`rewrite_nzb_meta_passwords`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NzbMetaRewriteAction {
+    /// Preserve the original `<meta>` element bytes verbatim.
+    Keep,
+    /// Replace the `<meta>` element's text content with this value (XML-escaped on write).
+    Replace(String),
+    /// Remove the entire `<meta>` element from the XML.
+    Remove,
+}
+
+fn trim_removed_meta_line(out: &mut String, nzb_xml: &str, elem_end: usize) -> usize {
+    let line_start = out.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let only_indent_before = out[line_start..].bytes().all(|b| b == b' ' || b == b'\t');
+    if !only_indent_before {
+        return elem_end;
+    }
+    let rest = &nzb_xml[elem_end..];
+    if rest.starts_with("\r\n") {
+        out.truncate(line_start);
+        elem_end + 2
+    } else if rest.starts_with('\n') {
+        out.truncate(line_start);
+        elem_end + 1
+    } else {
+        elem_end
+    }
+}
+
+/// Rewrite password-bearing `<meta>` elements (`password`, `retry_password`, `retry_password_<digits>`,
+/// case-insensitive) appearing before `<file>` in an NZB XML document, leaving all `<file>` and
+/// `<segment>` bytes untouched.
+pub fn rewrite_nzb_meta_passwords<F>(nzb_xml: &str, mut transform: F) -> Result<String>
+where
+    F: FnMut(&str, Option<&str>) -> Result<NzbMetaRewriteAction>,
+{
+    if nzb_xml.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut reader = Reader::from_str(nzb_xml);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+
+    struct ActiveMeta {
+        meta_type: String,
+        elem_start: usize,
+        content_start: usize,
+        text_buf: String,
+    }
+
+    let mut active: Option<ActiveMeta> = None;
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event();
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"file") {
+                    break;
+                }
+                if local.as_ref().eq_ignore_ascii_case(b"meta") {
+                    active = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
+                            let val = decode_attr_value_tolerant(&attr);
+                            if is_password_meta_key(&val) {
+                                active = Some(ActiveMeta {
+                                    meta_type: val,
+                                    elem_start: ev_start,
+                                    content_start: ev_end,
+                                    text_buf: String::new(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"file") {
+                    break;
+                }
+                if local.as_ref().eq_ignore_ascii_case(b"meta") {
+                    let mut matched_type = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"type") {
+                            let val = decode_attr_value_tolerant(&attr);
+                            if is_password_meta_key(&val) {
+                                matched_type = Some(val);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(meta_type) = matched_type {
+                        match transform(&meta_type, None)? {
+                            NzbMetaRewriteAction::Keep => {}
+                            NzbMetaRewriteAction::Remove => {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(nzb_xml.len()));
+                                buf.push_str(&nzb_xml[last_copied..ev_start]);
+                                last_copied = trim_removed_meta_line(buf, nzb_xml, ev_end);
+                            }
+                            NzbMetaRewriteAction::Replace(replacement) => {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(nzb_xml.len()));
+                                buf.push_str(&nzb_xml[last_copied..ev_start]);
+                                buf.push_str(&format!(
+                                    "<meta type=\"{}\">{}</meta>",
+                                    xml_escape(&meta_type),
+                                    xml_escape(&replacement)
+                                ));
+                                last_copied = ev_end;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let Some(ref mut cur) = active {
+                    let s = e.unescape().map(|v| v.into_owned()).unwrap_or_else(|_| {
+                        unescape_xml_entities_tolerant(&String::from_utf8_lossy(e.as_ref()))
+                    });
+                    cur.text_buf.push_str(&s);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if let Some(ref mut cur) = active {
+                    cur.text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = e.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"meta") {
+                    if let Some(cur) = active.take() {
+                        let decoded = normalize_meta_password(&cur.text_buf);
+                        match transform(&cur.meta_type, decoded.as_deref())? {
+                            NzbMetaRewriteAction::Keep => {}
+                            NzbMetaRewriteAction::Replace(replacement) => {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(nzb_xml.len()));
+                                buf.push_str(&nzb_xml[last_copied..cur.content_start]);
+                                buf.push_str(&xml_escape(&replacement));
+                                buf.push_str(&nzb_xml[ev_start..ev_end]);
+                                last_copied = ev_end;
+                            }
+                            NzbMetaRewriteAction::Remove => {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(nzb_xml.len()));
+                                buf.push_str(&nzb_xml[last_copied..cur.elem_start]);
+                                last_copied = trim_removed_meta_line(buf, nzb_xml, ev_end);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&nzb_xml[last_copied..]);
+            Ok(buf)
+        }
+        None => Ok(nzb_xml.to_string()),
+    }
+}
+
+/// Strip all password-bearing `<meta>` elements (`password`, `retry_password`, `retry_password_*`,
+/// case-insensitive) from an NZB XML document while preserving valid XML and all files/segments.
+pub fn strip_nzb_meta_passwords(nzb_xml: &str) -> String {
+    rewrite_nzb_meta_passwords(nzb_xml, |_, _| Ok(NzbMetaRewriteAction::Remove))
+        .unwrap_or_else(|_| nzb_xml.to_string())
+}
+
 fn extra_meta_sort_key(k: &str) -> (&str, Option<usize>, &str) {
     if let Some(idx) = retry_password_meta_index(k) {
         ("retry_password", Some(idx), k)
