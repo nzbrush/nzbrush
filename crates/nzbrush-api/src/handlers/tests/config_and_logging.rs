@@ -1162,3 +1162,81 @@ async fn pending_restart_tracks_listener_and_open_handle_changes_and_clears_on_r
     assert_eq!(st_body["status"]["pending_restart"], false);
     assert_eq!(st_body["status"]["pending_restart_fields"], json!([]));
 }
+
+#[tokio::test]
+async fn cli_listener_overrides_exclude_pinned_fields_from_pending_restart_and_expose_metadata() {
+    let api = TestApiHarness::new(false).await;
+    let initial = api.engine.config_snapshot();
+    let alt_host = if initial.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    };
+    let alt_port = if initial.port == 18082 { 18083 } else { 18082 };
+
+    // 1. Default engine has no CLI overrides.
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(
+        cfg_body["config"]["misc"]["cli_overridden_fields"],
+        json!([])
+    );
+
+    // 2. Pin host only (as in Docker default `--host 0.0.0.0` without `--port`).
+    api.engine.set_listener_overrides(true, false);
+    let cfg_body = api.get_json("mode=get_config&section=misc").await;
+    assert_eq!(
+        cfg_body["config"]["misc"]["cli_overridden_fields"],
+        json!(["host"])
+    );
+
+    // Changing only the CLI-pinned host must NOT claim pending_restart.
+    let host_change = api
+        .post_json(&format!(
+            "mode=set_config&section=misc&keyword=host&value={alt_host}"
+        ))
+        .await;
+    assert_eq!(host_change["status"], true);
+    assert_ne!(host_change["restart_required"], json!(true));
+    assert_eq!(api.engine.pending_restart_fields(), Vec::<&str>::new());
+
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["pending_restart"], false);
+    assert_eq!(cfg_body["pending_restart_fields"], json!([]));
+    assert_eq!(
+        cfg_body["config"]["misc"]["cli_overridden_fields"],
+        json!(["host"])
+    );
+
+    // Changing non-pinned port + url_base still reports pending_restart for those fields only.
+    let batch_form = json!([["port", alt_port.to_string()], ["url_base", "/nzb"],]).to_string();
+    let batch = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", &batch_form)],
+        )
+        .await;
+    assert_eq!(batch["status"], true);
+    assert_eq!(batch["restart_required"], true);
+    assert_eq!(
+        api.engine.pending_restart_fields(),
+        vec!["port", "url_base"]
+    );
+
+    // 3. Pinning both host and port excludes both from pending_restart_fields.
+    api.engine.set_listener_overrides(true, true);
+    assert_eq!(api.engine.pending_restart_fields(), vec!["url_base"]);
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["pending_restart"], true);
+    assert_eq!(cfg_body["pending_restart_fields"], json!(["url_base"]));
+    assert_eq!(
+        cfg_body["config"]["misc"]["cli_overridden_fields"],
+        json!(["host", "port"])
+    );
+
+    // 4. Clearing overrides restores tracking for all modified listener fields.
+    api.engine.set_listener_overrides(false, false);
+    assert_eq!(
+        api.engine.pending_restart_fields(),
+        vec!["host", "port", "url_base"]
+    );
+}

@@ -1,9 +1,95 @@
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
+const DEFAULT_HEALTHCHECK_PORT: u16 = 8080;
+
+fn normalize_url_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+pub fn resolve_healthcheck_url(
+    explicit_url: Option<&str>,
+    config_path: Option<&Path>,
+    data_dir: &Path,
+) -> Result<String> {
+    resolve_healthcheck_url_with_env(explicit_url, config_path, data_dir, |key| {
+        std::env::var(key).ok()
+    })
+}
+
+pub(crate) fn resolve_healthcheck_url_with_env<F>(
+    explicit_url: Option<&str>,
+    config_path: Option<&Path>,
+    data_dir: &Path,
+    mut get_env: F,
+) -> Result<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(url) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(url.to_string());
+    }
+    if let Some(env_url) = get_env("NZBRUSH_HEALTHCHECK_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(env_url);
+    }
+
+    let env_port = match get_env("NZBRUSH_PORT")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let port: u16 = raw
+                .parse()
+                .with_context(|| format!("invalid NZBRUSH_PORT value: {raw:?}"))?;
+            if port == 0 {
+                bail!("NZBRUSH_PORT must be between 1 and 65535");
+            }
+            Some(port)
+        }
+        None => None,
+    };
+
+    let env_url_base = get_env("NZBRUSH_URL_BASE")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let loaded_cfg = if env_port.is_none() || env_url_base.is_none() {
+        let candidate_path = config_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.join("nzbrush.toml"));
+        if candidate_path.is_file() {
+            nzbrush_core::config::Config::load_toml(&candidate_path).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let port = env_port
+        .or_else(|| loaded_cfg.as_ref().map(|cfg| cfg.port))
+        .unwrap_or(DEFAULT_HEALTHCHECK_PORT);
+    let raw_url_base = env_url_base
+        .or_else(|| loaded_cfg.as_ref().map(|cfg| cfg.url_base.clone()))
+        .unwrap_or_default();
+    let url_base = normalize_url_base(&raw_url_base);
+
+    Ok(format!("http://127.0.0.1:{port}{url_base}/healthz"))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedHttpUrl {
@@ -326,5 +412,111 @@ mod tests {
         let raw = b"11\r\n{\"status\":\"ok\",\"s\r\n12\r\nervice\":\"nzbrush\"}\r\n0\r\n\r\n";
         let decoded = decode_chunked(raw).unwrap();
         assert_eq!(decoded, br#"{"status":"ok","service":"nzbrush"}"#);
+    }
+
+    #[test]
+    fn resolve_healthcheck_url_honors_explicit_env_and_config_precedence() {
+        use nzbrush_core::config::Config;
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_path = data_dir.join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.port = 9191;
+        cfg.url_base = "/nzbrush/".into();
+        cfg.save_toml(&cfg_path).unwrap();
+
+        let empty_env = |_k: &str| None;
+
+        // 1. Explicit --url wins over everything.
+        let mut env_all = HashMap::from([
+            (
+                "NZBRUSH_HEALTHCHECK_URL",
+                "http://127.0.0.1:7777/custom/healthz".to_string(),
+            ),
+            ("NZBRUSH_PORT", "6666".to_string()),
+            ("NZBRUSH_URL_BASE", "/env".to_string()),
+        ]);
+        let url = resolve_healthcheck_url_with_env(
+            Some("http://127.0.0.1:9999/explicit/healthz"),
+            Some(&cfg_path),
+            &data_dir,
+            |k| env_all.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:9999/explicit/healthz");
+
+        // 2. NZBRUSH_HEALTHCHECK_URL wins when --url is omitted.
+        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
+            env_all.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:7777/custom/healthz");
+
+        // 3. NZBRUSH_PORT + NZBRUSH_URL_BASE win when NZBRUSH_HEALTHCHECK_URL is empty/unset.
+        env_all.insert("NZBRUSH_HEALTHCHECK_URL", "   ".into());
+        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
+            env_all.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:6666/env/healthz");
+
+        // Leading/trailing slash normalization for NZBRUSH_URL_BASE.
+        env_all.insert("NZBRUSH_URL_BASE", "sub/path/".into());
+        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
+            env_all.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:6666/sub/path/healthz");
+
+        env_all.insert("NZBRUSH_URL_BASE", "/".into());
+        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
+            env_all.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:6666/healthz");
+
+        // 4. NZBRUSH_PORT overrides config port while still honoring config url_base.
+        env_all.remove("NZBRUSH_URL_BASE");
+        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
+            env_all.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:6666/nzbrush/healthz");
+
+        // 5. Reads port + url_base from --data-dir/nzbrush.toml when env vars are unset.
+        let url = resolve_healthcheck_url_with_env(None, None, &data_dir, empty_env).unwrap();
+        assert_eq!(url, "http://127.0.0.1:9191/nzbrush/healthz");
+
+        // Also reads from explicit --config path outside data_dir.
+        let alt_cfg_path = tmp.path().join("custom.toml");
+        let mut alt_cfg = Config::with_base_dir(&data_dir);
+        alt_cfg.port = 9292;
+        alt_cfg.url_base = String::new();
+        alt_cfg.save_toml(&alt_cfg_path).unwrap();
+        let url =
+            resolve_healthcheck_url_with_env(None, Some(&alt_cfg_path), tmp.path(), empty_env)
+                .unwrap();
+        assert_eq!(url, "http://127.0.0.1:9292/healthz");
+
+        // 6. Falls back to default 8080 with empty url_base when no config exists.
+        let missing_dir = tmp.path().join("missing");
+        let url = resolve_healthcheck_url_with_env(None, None, &missing_dir, empty_env).unwrap();
+        assert_eq!(url, "http://127.0.0.1:8080/healthz");
+
+        // 7. Rejects invalid or zero NZBRUSH_PORT.
+        assert!(
+            resolve_healthcheck_url_with_env(None, None, &missing_dir, |k| {
+                (k == "NZBRUSH_PORT").then(|| "not-a-port".to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            resolve_healthcheck_url_with_env(None, None, &missing_dir, |k| {
+                (k == "NZBRUSH_PORT").then(|| "0".to_string())
+            })
+            .is_err()
+        );
     }
 }

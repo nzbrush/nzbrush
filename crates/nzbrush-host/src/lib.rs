@@ -79,6 +79,7 @@ pub async fn serve(
         let log_level_label =
             nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
         let engine = NzbEngine::with_config_path(cfg, opts.config_path.clone())?;
+        engine.set_listener_overrides(opts.host.is_some(), opts.port.is_some());
         engine.attach_logging_runtime(logging_rt.clone());
         tracing::info!(
             component = "host",

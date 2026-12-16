@@ -28,11 +28,12 @@ LABEL org.opencontainers.image.title="NZBrush" \
       org.opencontainers.image.licenses="MIT"
 
 ENV RUST_LOG=info
+ENV NZBRUSH_DATA_DIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/nzbrush", "healthcheck", "--url", "http://127.0.0.1:8080/healthz"]
+    CMD ["/usr/local/bin/nzbrush", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/nzbrush-entrypoint"]
-CMD ["--data-dir", "/data", "serve", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["--data-dir", "/data", "serve", "--host", "0.0.0.0"]

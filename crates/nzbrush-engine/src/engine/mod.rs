@@ -511,6 +511,10 @@ pub struct NzbEngine {
     startup_host: String,
     startup_port: u16,
     startup_url_base: String,
+    /// Whether `host` / `port` are pinned by external CLI flags or environment overrides so
+    /// restarting with the same launch args will not apply config changes to those fields.
+    cli_host_override: AtomicBool,
+    cli_port_override: AtomicBool,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
     /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
@@ -1071,15 +1075,39 @@ impl NzbEngine {
         self.open_handles_capacity.load(Ordering::Acquire)
     }
 
+    /// Record whether `host` and/or `port` are pinned by external CLI flags or environment
+    /// overrides.
+    pub fn set_listener_overrides(&self, host_overridden: bool, port_overridden: bool) {
+        self.cli_host_override
+            .store(host_overridden, Ordering::Release);
+        self.cli_port_override
+            .store(port_overridden, Ordering::Release);
+    }
+
+    /// Return listener config field names currently pinned by external CLI/environment overrides,
+    /// in deterministic order.
+    pub fn cli_overridden_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.cli_host_override.load(Ordering::Acquire) {
+            fields.push("host");
+        }
+        if self.cli_port_override.load(Ordering::Acquire) {
+            fields.push("port");
+        }
+        fields
+    }
+
     /// Return config field names whose current values differ from the active startup/live
     /// runtime state and therefore require a daemon restart to take effect, in deterministic order.
+    /// Fields pinned by external CLI/environment overrides are excluded because restarting with the
+    /// same launch arguments keeps the external override active.
     pub fn pending_restart_fields(&self) -> Vec<&'static str> {
         let cfg = self.config.lock();
         let mut fields = Vec::new();
-        if cfg.host.trim() != self.startup_host {
+        if !self.cli_host_override.load(Ordering::Acquire) && cfg.host.trim() != self.startup_host {
             fields.push("host");
         }
-        if cfg.port != self.startup_port {
+        if !self.cli_port_override.load(Ordering::Acquire) && cfg.port != self.startup_port {
             fields.push("port");
         }
         if normalize_url_base_str(&cfg.url_base) != self.startup_url_base {

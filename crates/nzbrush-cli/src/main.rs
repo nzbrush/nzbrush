@@ -1,6 +1,6 @@
 mod healthcheck;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nzbrush_core::config::{Config, LoggingConfig};
 use nzbrush_core::logging::{init_global_logging, ConsoleSink};
@@ -36,9 +36,9 @@ struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
-    /// Base data directory (used when --config is omitted)
-    #[arg(short, long, global = true, default_value = "./nzbrush_data")]
-    data_dir: PathBuf,
+    /// Base data directory (used when --config is omitted; defaults to NZBRUSH_DATA_DIR or ./nzbrush_data)
+    #[arg(short, long, global = true)]
+    data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -80,9 +80,9 @@ enum Commands {
     Diagnose,
     /// Probe the HTTP /healthz endpoint (for container HEALTHCHECK and monitors)
     Healthcheck {
-        /// Health endpoint URL to probe
-        #[arg(long, default_value = "http://127.0.0.1:8080/healthz")]
-        url: String,
+        /// Health endpoint URL to probe (defaults to NZBRUSH_HEALTHCHECK_URL or derived from NZBRUSH_PORT/NZBRUSH_URL_BASE/config)
+        #[arg(long)]
+        url: Option<String>,
         /// Request timeout in seconds
         #[arg(long, default_value_t = 5)]
         timeout_secs: u64,
@@ -91,9 +91,32 @@ enum Commands {
     Version,
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_env_port(name: &str) -> Result<Option<u16>> {
+    match non_empty_env(name) {
+        Some(raw) => {
+            let port = raw
+                .parse::<u16>()
+                .with_context(|| format!("invalid {name} value: {raw:?}"))?;
+            Ok(Some(port))
+        }
+        None => Ok(None),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let data_dir = cli
+        .data_dir
+        .or_else(|| non_empty_env("NZBRUSH_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./nzbrush_data"));
 
     match cli.command.unwrap_or(Commands::Serve {
         host: None,
@@ -104,7 +127,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Init { output } => {
-            let cfg = Config::with_base_dir(&cli.data_dir);
+            let cfg = Config::with_base_dir(&data_dir);
             cfg.ensure_dirs()?;
             cfg.save_toml(&output)?;
             println!("Initialized NZBrush configuration at {}", output.display());
@@ -123,14 +146,14 @@ async fn main() -> Result<()> {
             };
             let _ = init_global_logging(
                 &cli_log_cfg,
-                cli.data_dir.join("admin").join("logs"),
+                data_dir.join("admin").join("logs"),
                 ConsoleSink::Stderr,
                 None,
             );
             let raw = std::fs::read_to_string(&ini)?;
             let (cfg, report) = import_legacy_ini_with_context(
                 &raw,
-                cli.data_dir,
+                data_dir,
                 Some(&ini),
                 legacy_download_dir.as_deref(),
             )?;
@@ -180,11 +203,11 @@ async fn main() -> Result<()> {
             };
             let _ = init_global_logging(
                 &cli_log_cfg,
-                cli.data_dir.join("admin").join("logs"),
+                data_dir.join("admin").join("logs"),
                 ConsoleSink::Stderr,
                 None,
             );
-            let cfg = load_or_default_config(cli.config.as_deref(), &cli.data_dir)?;
+            let cfg = load_or_default_config(cli.config.as_deref(), &data_dir)?;
             let engine = NzbEngine::new(cfg.clone())?;
             let diag = engine.diagnostics();
             let active = engine.list_active_jobs()?;
@@ -203,15 +226,25 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Healthcheck { url, timeout_secs } => {
-            healthcheck::run_healthcheck(&url, timeout_secs).await
+            let resolved_url = healthcheck::resolve_healthcheck_url(
+                url.as_deref(),
+                cli.config.as_deref(),
+                &data_dir,
+            )?;
+            healthcheck::run_healthcheck(&resolved_url, timeout_secs).await
         }
         Commands::Serve { host, port } => {
+            let host = host.or_else(|| non_empty_env("NZBRUSH_HOST"));
+            let port = match port {
+                Some(p) => Some(p),
+                None => parse_env_port("NZBRUSH_PORT")?,
+            };
             let opts = ServeOptions {
                 config_path: cli
                     .config
                     .clone()
-                    .unwrap_or_else(|| cli.data_dir.join("nzbrush.toml")),
-                data_dir: cli.data_dir.clone(),
+                    .unwrap_or_else(|| data_dir.join("nzbrush.toml")),
+                data_dir,
                 host,
                 port,
                 http: true,

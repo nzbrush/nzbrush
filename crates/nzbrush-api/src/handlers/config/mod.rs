@@ -262,13 +262,13 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
                 reply["restart_required"] = json!(true);
             }
         }
-        if original_listener
-            != (
-                candidate.host.clone(),
-                candidate.port,
-                candidate.url_base.clone(),
-            )
-        {
+        let cli_overridden = engine.cli_overridden_fields();
+        let host_changed =
+            !cli_overridden.contains(&"host") && original_listener.0 != candidate.host;
+        let port_changed =
+            !cli_overridden.contains(&"port") && original_listener.1 != candidate.port;
+        let url_base_changed = original_listener.2 != candidate.url_base;
+        if host_changed || port_changed || url_base_changed {
             reply["restart_required"] = json!(true);
         }
         Ok(reply)

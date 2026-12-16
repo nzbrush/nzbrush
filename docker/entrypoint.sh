@@ -9,7 +9,7 @@ is_uint() {
 }
 
 resolve_data_dir() {
-    data_dir="/data"
+    data_dir="${NZBRUSH_DATA_DIR:-/data}"
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --)
@@ -87,10 +87,9 @@ if [ "$(id -u)" = "0" ] && { [ -n "$PUID_VAL" ] || [ -n "$PGID_VAL" ]; }; then
     fi
 
     # Adjust ownership on the data root and top-level metadata/default directories only
-    # when owned by root, avoiding blind recursive chown across large or read-only mounts.
-    if [ -w "$DATA_DIR" ]; then
-        chown "$TARGET_UID:$TARGET_GID" "$DATA_DIR" 2>/dev/null || true
-    fi
+    # when owned by root, avoiding blind recursive chown across large or read-only mounts
+    # and preserving existing non-root host bind mount ownership.
+    chown_if_root_owned "$DATA_DIR" "$TARGET_UID" "$TARGET_GID"
     chown_if_root_owned "$DATA_DIR/nzbrush.toml" "$TARGET_UID" "$TARGET_GID"
     if [ -d "$DATA_DIR/admin" ] && [ -w "$DATA_DIR/admin" ]; then
         find "$DATA_DIR/admin" -user 0 -exec chown "$TARGET_UID:$TARGET_GID" {} + 2>/dev/null || true
@@ -100,6 +99,11 @@ if [ "$(id -u)" = "0" ] && { [ -n "$PUID_VAL" ] || [ -n "$PGID_VAL" ]; }; then
     done
 
     if [ "$TARGET_UID" != "0" ] || [ "$TARGET_GID" != "0" ]; then
+        if ! setpriv --reuid="$TARGET_UID" --regid="$TARGET_GID" --clear-groups \
+            sh -c 'test -r "$1" && test -w "$1"' _ "$DATA_DIR"; then
+            echo "nzbrush-entrypoint: data directory '$DATA_DIR' is not readable/writable by PUID=$TARGET_UID PGID=$TARGET_GID (existing non-root ownership was preserved; adjust PUID/PGID or host mount permissions)" >&2
+            exit 1
+        fi
         exec setpriv --reuid="$TARGET_UID" --regid="$TARGET_GID" --clear-groups /usr/local/bin/nzbrush "$@"
     fi
 fi

@@ -195,3 +195,117 @@ async fn healthcheck_subcommand_tracks_healthy_shutting_down_and_unreachable() {
         "expected concise stderr error on unreachable port"
     );
 }
+
+#[tokio::test]
+async fn healthcheck_subcommand_honors_runtime_env_and_config_port() {
+    use nzbrush_api::spawn_http_server;
+    use nzbrush_engine::engine::NzbEngine;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "health-env-test-key".into();
+    cfg.url_base = "/nzb".into();
+    let engine = NzbEngine::new(cfg.clone()).unwrap();
+    let (addr, server_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    assert_ne!(addr.port(), 8080, "test expects an ephemeral non-8080 port");
+
+    // 1. Succeeds via NZBRUSH_HEALTHCHECK_URL without --url.
+    let by_env_url = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args(["healthcheck", "--timeout-secs", "5"])
+        .env_remove("NZBRUSH_PORT")
+        .env_remove("NZBRUSH_URL_BASE")
+        .env_remove("NZBRUSH_DATA_DIR")
+        .env(
+            "NZBRUSH_HEALTHCHECK_URL",
+            format!("http://{addr}/nzb/healthz"),
+        )
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        by_env_url.status.success(),
+        "expected healthcheck via NZBRUSH_HEALTHCHECK_URL to exit 0, stderr={}",
+        String::from_utf8_lossy(&by_env_url.stderr)
+    );
+
+    // 2. Succeeds via NZBRUSH_PORT (and NZBRUSH_URL_BASE) without --url.
+    let by_env_port = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args(["healthcheck", "--timeout-secs", "5"])
+        .env_remove("NZBRUSH_HEALTHCHECK_URL")
+        .env_remove("NZBRUSH_DATA_DIR")
+        .env("NZBRUSH_PORT", addr.port().to_string())
+        .env("NZBRUSH_URL_BASE", "/nzb/")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        by_env_port.status.success(),
+        "expected healthcheck via NZBRUSH_PORT to exit 0, stderr={}",
+        String::from_utf8_lossy(&by_env_port.stderr)
+    );
+
+    // 3. Succeeds via NZBRUSH_DATA_DIR + nzbrush.toml custom port & url_base without env port/url.
+    cfg.port = addr.port();
+    cfg.save_toml(&tmp.path().join("nzbrush.toml")).unwrap();
+    let by_config = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args(["healthcheck", "--timeout-secs", "5"])
+        .env_remove("NZBRUSH_HEALTHCHECK_URL")
+        .env_remove("NZBRUSH_PORT")
+        .env_remove("NZBRUSH_URL_BASE")
+        .env("NZBRUSH_DATA_DIR", tmp.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        by_config.status.success(),
+        "expected healthcheck via nzbrush.toml port to exit 0, stderr={}",
+        String::from_utf8_lossy(&by_config.stderr)
+    );
+
+    engine.request_shutdown();
+    let _ = timeout(Duration::from_secs(5), server_handle).await;
+}
+
+#[test]
+fn docker_entrypoint_and_dockerfile_preserve_mount_ownership_and_runtime_settings() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let entrypoint_path = repo_root.join("docker").join("entrypoint.sh");
+    let entrypoint = std::fs::read_to_string(&entrypoint_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&entrypoint_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "sh -n docker/entrypoint.sh failed");
+    }
+
+    assert!(
+        entrypoint.contains(r#"chown_if_root_owned "$DATA_DIR" "$TARGET_UID" "$TARGET_GID""#),
+        "entrypoint.sh must guard $DATA_DIR ownership with chown_if_root_owned"
+    );
+    assert!(
+        !entrypoint.contains(r#"chown "$TARGET_UID:$TARGET_GID" "$DATA_DIR""#),
+        "entrypoint.sh must not unconditionally chown $DATA_DIR"
+    );
+    assert!(
+        entrypoint.contains(r#"test -r "$1" && test -w "$1""#),
+        "entrypoint.sh must verify target UID/GID read/write access on $DATA_DIR"
+    );
+
+    let dockerfile = std::fs::read_to_string(repo_root.join("Dockerfile")).unwrap();
+    assert!(
+        dockerfile.contains(r#"CMD ["/usr/local/bin/nzbrush", "healthcheck"]"#),
+        "Dockerfile HEALTHCHECK must invoke nzbrush healthcheck without hardcoded :8080"
+    );
+    assert!(
+        !dockerfile.contains("--port\", \"8080\""),
+        "Dockerfile CMD must not hardcode --port 8080"
+    );
+}

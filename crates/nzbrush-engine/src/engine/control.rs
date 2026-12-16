@@ -1480,6 +1480,8 @@ impl NzbEngine {
             startup_host,
             startup_port,
             startup_url_base,
+            cli_host_override: AtomicBool::new(false),
+            cli_port_override: AtomicBool::new(false),
             pending_postproc: Mutex::new(HashMap::new()),
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),

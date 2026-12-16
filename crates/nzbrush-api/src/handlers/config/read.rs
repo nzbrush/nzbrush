@@ -77,6 +77,7 @@ fn opt_redacted_url(u: &Option<String>) -> String {
 fn build_misc_config_map(
     cfg: &Config,
     pending_restart_fields: &[&'static str],
+    cli_overridden_fields: &[&'static str],
 ) -> Map<String, Value> {
     json_map! {
         "download_dir": cfg.download_dir.to_string_lossy(),
@@ -168,6 +169,7 @@ fn build_misc_config_map(
         "api_logging": cfg.logging.api_logging,
         "pending_restart": !pending_restart_fields.is_empty(),
         "pending_restart_fields": pending_restart_fields,
+        "cli_overridden_fields": cli_overridden_fields,
     }
 }
 
@@ -382,6 +384,7 @@ pub(in super::super) fn handle_get_config(
 
     let matches_kw = |name: &str| keyword.is_none_or(|kw| name.eq_ignore_ascii_case(kw));
     let pending_restart_fields = engine.pending_restart_fields();
+    let cli_overridden_fields = engine.cli_overridden_fields();
 
     let mut root = Map::new();
     match section.as_deref() {
@@ -389,7 +392,11 @@ pub(in super::super) fn handle_get_config(
             root.insert(
                 "misc".into(),
                 filter_object_keyword(
-                    Value::Object(build_misc_config_map(cfg, &pending_restart_fields)),
+                    Value::Object(build_misc_config_map(
+                        cfg,
+                        &pending_restart_fields,
+                        &cli_overridden_fields,
+                    )),
                     keyword,
                 ),
             );
@@ -481,7 +488,11 @@ pub(in super::super) fn handle_get_config(
         None => {
             root.insert(
                 "misc".into(),
-                Value::Object(build_misc_config_map(cfg, &pending_restart_fields)),
+                Value::Object(build_misc_config_map(
+                    cfg,
+                    &pending_restart_fields,
+                    &cli_overridden_fields,
+                )),
             );
             root.insert(
                 "categories".into(),
