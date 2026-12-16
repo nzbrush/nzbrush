@@ -76,7 +76,7 @@
 
   async function saveMiscPair(keyword, value) {
     const res = await APP.apiRequest("set_config", { section: "misc", keyword, value }, { method: "POST" });
-    if (!res.ok) APP.showToast(I18N.t("Failed to save {key}: {error}", { key: keyword, error: res.error }), "danger", true);
+    if (!res.ok) APP.showToast(I18N.t("Failed to save {key}: {error}", { key: res.data?.keyword || keyword, error: res.error }), "danger", true);
     return res;
   }
 
@@ -85,13 +85,11 @@
     if (!form) return;
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      let restartNeeded = false;
-      for (const [k, v] of APP.collectFormEntries(form)) {
-        const r = await saveMiscPair(k, v);
-        if (!r.ok) return;
-        onSaved?.(k, v);
-        if (r.data && r.data.restart_required) restartNeeded = true;
-      }
+      const entries = APP.collectFormEntries(form);
+      const res = await saveMiscPair("batch", JSON.stringify(entries));
+      if (!res.ok) return;
+      const restartNeeded = !!res.data?.restart_required;
+      for (const [k, v] of entries) onSaved?.(k, v);
       if (reloadMeta) await APP.loadSharedMetadata();
       APP.showToast(I18N.t(restartNeeded && restartMsg ? restartMsg : okMsg), "ok");
       await APP.refreshActiveView(true);

@@ -839,3 +839,58 @@ async fn test_set_config_validates_xff_trusted_hosts_cidr() {
     assert_eq!(clear_body["config"]["misc"]["xff_trusted_hosts"], json!([]));
     assert!(engine.config_snapshot().xff_trusted_hosts.is_empty());
 }
+
+#[tokio::test]
+async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("settings.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.direct_write = false;
+    let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+    let query = "mode=set_config&section=misc&keyword=batch";
+    let good = r#"[["direct_write","1"],["par2_threads","7"],["port","9123"]]"#;
+    let reply = api.post_form_json(query, &[("value", good)]).await;
+    assert_eq!(reply["restart_required"], true);
+    let saved = Config::load_toml(&path).unwrap();
+    assert!(saved.direct_write);
+    assert_eq!(saved.par2_threads, 7);
+    assert_eq!(saved.port, 9123);
+    let bytes = std::fs::read(&path).unwrap();
+    for invalid in ["par2_threads", "rss_rate_secs", "flat_unpack", "unknown"] {
+        let patch = json!([["direct_write", "0"], [invalid, "invalid"]]).to_string();
+        let response = api.post_form_resp(query, &[("value", &patch)]).await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.json::<Value>().await.unwrap()["keyword"], invalid);
+        assert!(api.engine.config_snapshot().direct_write);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn misc_batch_special_save_and_reset_keep_live_config_on_disk_error() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("directory-not-toml");
+    std::fs::create_dir(&path).unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.direct_write = false;
+    cfg.par2_threads = 7;
+    let engine = NzbEngine::with_config_path(cfg, path).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+    for (query, value) in [
+        (
+            "mode=set_config&section=misc&keyword=batch",
+            r#"[["direct_write","1"],["par2_threads","9"]]"#,
+        ),
+        ("mode=set_config&section=misc&keyword=par2_threads", "9"),
+        ("mode=reset_special&key=par2_threads", ""),
+    ] {
+        let response = api.post_form_resp(query, &[("value", value)]).await;
+        assert_eq!(response.status(), 500, "{query}");
+        let live = api.engine.config_snapshot();
+        assert!(!live.direct_write);
+        assert_eq!(live.par2_threads, 7);
+    }
+}

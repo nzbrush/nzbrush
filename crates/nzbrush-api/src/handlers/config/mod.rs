@@ -84,13 +84,208 @@ pub(super) fn handle_set_config(
         return handle_set_config_logging(engine, "logging", &keyword, value);
     }
 
+    match keyword.as_str() {
+        "speedlimit" => {
+            let cfg_snap = engine.config_snapshot();
+            if let Some((bps, pct)) =
+                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, true)
+            {
+                engine.set_speed_limit_spec(bps, pct);
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "status": true,
+                        "speedlimit": bps,
+                        "speedlimit_abs": bps,
+                        "speedlimit_percent": pct,
+                    }),
+                );
+            }
+        }
+        "bandwidth_perc" => {
+            if let Ok(pct_raw) = value.trim().parse::<u8>() {
+                let pct = pct_raw.min(100);
+                let cfg_snap = engine.config_snapshot();
+                let eff = if pct == 0 || cfg_snap.bandwidth_max_bps == 0 {
+                    0
+                } else {
+                    ((cfg_snap.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+                };
+                engine.set_speed_limit_spec(eff, Some(pct));
+                return misc_ok("bandwidth_perc", pct);
+            }
+        }
+        "bandwidth_limit_bps" => {
+            let cfg_snap = engine.config_snapshot();
+            if let Some((bps, pct)) =
+                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, false)
+            {
+                engine.set_speed_limit_spec(bps, pct);
+                return (StatusCode::OK, json!({ "status": true, "speedlimit": bps }));
+            }
+        }
+        "socks5_proxy_url" => {
+            let v = value.trim();
+            let current = engine.config_snapshot().proxy.socks5_url;
+            let resolved = if v.is_empty() {
+                Ok(None)
+            } else if v.contains(SECRET_MASK) {
+                web_api::rehydrate_masked_url(v, current.as_deref(), false).map(Some)
+            } else {
+                Ok(Some(v.to_string()))
+            }
+            .and_then(|opt| {
+                if let Some(ref s) = opt {
+                    web_api::validate_socks5_proxy_url(s)?;
+                }
+                Ok(opt)
+            });
+            match resolved {
+                Ok(next) => engine.update_config(|c| c.proxy.socks5_url = next),
+                Err(msg) => return bad_request(msg),
+            }
+            let effective = engine
+                .config_snapshot()
+                .proxy
+                .socks5_url
+                .as_deref()
+                .map(redact_url_secrets)
+                .unwrap_or_default();
+            return misc_ok("socks5_proxy_url", effective);
+        }
+        "nscript_parameters" => {
+            let v = value.to_string();
+            engine.update_config(|c| c.nscript_parameters = v.clone());
+            let sec_key = match section.as_str() {
+                "ncenter" => "ncenter",
+                "misc" => "misc",
+                _ => "nscript",
+            };
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "config": { sec_key: { "nscript_parameters": v } } }),
+            );
+        }
+        "web_username" => {
+            let u = value.trim().to_string();
+            let changed = engine.config_snapshot().web_username != u;
+            engine.update_config(|c| c.web_username = u.clone());
+            if changed {
+                state.sessions.lock().clear();
+            }
+            return misc_ok("web_username", u);
+        }
+        "web_password" => {
+            if value != SECRET_MASK {
+                let pw = value.to_string();
+                let changed = engine.config_snapshot().web_password != pw;
+                engine.update_config(|c| c.web_password = pw);
+                if changed {
+                    state.sessions.lock().clear();
+                }
+            }
+            let snap = engine.config_snapshot();
+            return (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "config": {
+                        "misc": {
+                            "web_password": mask_secret(&snap.web_password),
+                            "has_web_login": !snap.web_username.trim().is_empty() && !snap.web_password.is_empty(),
+                        }
+                    }
+                }),
+            );
+        }
+        "rotate_api_key" => {
+            let new_key = Uuid::new_v4().simple().to_string();
+            engine.update_config(|c| c.api_key = new_key.clone());
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "api_key": new_key }),
+            );
+        }
+        "rotate_nzb_key" => {
+            let new_key = Uuid::new_v4().simple().to_string();
+            engine.update_config(|c| c.nzb_key = new_key.clone());
+            return (
+                StatusCode::OK,
+                json!({ "status": true, "nzb_key": new_key }),
+            );
+        }
+        _ => return save_misc(engine, &keyword, value),
+    }
+    bad_request("Invalid config value")
+}
+
+struct SaveError(StatusCode, Value);
+
+impl From<nzbrush_core::error::NzbError> for SaveError {
+    fn from(_: nzbrush_core::error::NzbError) -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "status": false, "error": "Failed to persist configuration"
+            }),
+        )
+    }
+}
+
+// Both single settings and form submissions validate against a private snapshot
+// under the same writer lock. A rejected entry must abort the entire save.
+fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Value) {
+    let batch = keyword == "batch";
+    let settings = if batch {
+        match serde_json::from_str::<Vec<(String, String)>>(value) {
+            Ok(entries) if !entries.is_empty() && entries.len() <= 128 => entries,
+            _ => return bad_request("Invalid configuration batch"),
+        }
+    } else {
+        vec![(keyword.to_owned(), value.to_owned())]
+    };
+    let result = engine.try_update_config_with(|candidate| {
+        let mut reply = json!({"status": true});
+        for (key, raw) in &settings {
+            let (status, mut body) = apply_misc_setting(candidate, key, raw);
+            if !status.is_success() {
+                body["keyword"] = json!(key);
+                return Err(SaveError(status, body));
+            }
+            if !batch {
+                return Ok(body);
+            }
+            if body["restart_required"] == true {
+                reply["restart_required"] = json!(true);
+            }
+        }
+        Ok(reply)
+    });
+    match result {
+        Ok(body) => {
+            if settings.iter().any(|(key, _)| key == "api_logging") {
+                engine.apply_logging_config();
+            }
+            (StatusCode::OK, body)
+        }
+        Err(SaveError(status, body)) => (status, body),
+    }
+}
+
+fn apply_misc_setting(
+    c: &mut nzbrush_core::config::Config,
+    keyword: &str,
+    value: &str,
+) -> (StatusCode, Value) {
     macro_rules! misc_bool {
-        ($field:ident, $default:expr) => {
-            misc_bool!($field, stringify!($field), $default)
+        ($field:ident) => {
+            misc_bool!($field, stringify!($field))
         };
-        ($field:ident, $key:expr, $default:expr) => {{
-            let b = parse_bool_param(Some(value), $default);
-            engine.update_config(|c| c.$field = b);
+        ($field:ident, $key:expr) => {{
+            let Some(b) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid boolean value");
+            };
+            c.$field = b;
             return misc_ok($key, b);
         }};
     }
@@ -105,14 +300,14 @@ pub(super) fn handle_set_config(
         ($ty:ty, $field:ident, $key:expr, $map:expr) => {{
             if let Ok(raw) = value.trim().parse::<$ty>() {
                 let v = ($map)(raw);
-                engine.update_config(|c| c.$field = v);
+                c.$field = v;
                 return misc_ok($key, v);
             }
         }};
         (restart $ty:ty, $field:ident, $map:expr) => {{
             if let Ok(raw) = value.trim().parse::<$ty>() {
                 let v = ($map)(raw);
-                engine.update_config(|c| c.$field = v);
+                c.$field = v;
                 return misc_restart_ok(stringify!($field), v);
             }
         }};
@@ -122,7 +317,7 @@ pub(super) fn handle_set_config(
         ($field:ident, $map:expr) => {{
             if let Ok(raw) = value.trim().parse::<u8>() {
                 let v = ($map)(raw);
-                engine.update_config(|c| c.$field = v);
+                c.$field = v;
                 return misc_ok(stringify!($field), v as u8);
             }
         }};
@@ -135,7 +330,7 @@ pub(super) fn handle_set_config(
         ($field:ident, $key:expr) => {{
             let v = value.trim();
             let opt = (!v.is_empty()).then(|| PathBuf::from(v));
-            engine.update_config(|c| c.$field = opt);
+            c.$field = opt;
             return misc_ok($key, v);
         }};
     }
@@ -144,7 +339,7 @@ pub(super) fn handle_set_config(
         ($field:ident) => {{
             let v = value.trim();
             if !v.is_empty() {
-                engine.update_config(|c| c.$field = PathBuf::from(v));
+                c.$field = PathBuf::from(v);
                 return misc_ok(stringify!($field), v);
             }
         }};
@@ -155,7 +350,7 @@ pub(super) fn handle_set_config(
             let v = value.trim();
             let opt = (!v.is_empty() && !v.eq_ignore_ascii_case("none")).then(|| v.to_string());
             let resp = opt.as_deref().unwrap_or("None").to_string();
-            engine.update_config(|c| c.$field = opt);
+            c.$field = opt;
             return misc_ok(stringify!($field), resp);
         }};
     }
@@ -171,7 +366,7 @@ pub(super) fn handle_set_config(
                 .filter(|s| !s.is_empty())
                 .collect();
             let resp = json!(list);
-            engine.update_config(|c| c.$field = list);
+            c.$field = list;
             return misc_ok(stringify!($field), resp);
         }};
     }
@@ -184,39 +379,39 @@ pub(super) fn handle_set_config(
             } else {
                 trimmed.to_string()
             };
-            engine.update_config(|c| c.$field = next.clone());
+            c.$field = next.clone();
             return misc_ok(stringify!($field), next);
         }};
     }
 
-    match keyword.as_str() {
+    match keyword {
         // --- Boolean settings ---
-        "allow_incomplete_nzb" => misc_bool!(allow_incomplete_nzb, false),
-        "direct_unpack" => misc_bool!(direct_unpack, false),
-        "direct_write" => misc_bool!(direct_write, false),
-        "deobfuscate_final_filenames" => misc_bool!(deobfuscate_final_filenames, false),
-        "top_only" => misc_bool!(top_only, false),
-        "sfv_check" => misc_bool!(sfv_check, false),
-        "flat_unpack" => misc_bool!(flat_unpack, false),
+        "allow_incomplete_nzb" => misc_bool!(allow_incomplete_nzb),
+        "direct_unpack" => misc_bool!(direct_unpack),
+        "direct_write" => misc_bool!(direct_write),
+        "deobfuscate_final_filenames" => misc_bool!(deobfuscate_final_filenames),
+        "top_only" => misc_bool!(top_only),
+        "sfv_check" => misc_bool!(sfv_check),
+        "flat_unpack" => misc_bool!(flat_unpack),
         "enable_recursive" | "recursive_unpack" => {
-            misc_bool!(recursive_unpack, "enable_recursive", false)
+            misc_bool!(recursive_unpack, "enable_recursive")
         }
-        "keep_broken_archives" => misc_bool!(keep_broken_archives, false),
-        "fail_hopeless_jobs" => misc_bool!(fail_hopeless_jobs, false),
-        "pre_check" => misc_bool!(pre_check, false),
-        "script_can_fail" => misc_bool!(script_can_fail, false),
-        "replace_spaces" => misc_bool!(replace_spaces, false),
-        "replace_dots" => misc_bool!(replace_dots, false),
-        "quota_resume" => misc_bool!(quota_resume, false),
-        "config_lock" => misc_bool!(config_lock, false),
-        "search_enabled" => misc_bool!(search_enabled, true),
-        "new_nzb_on_failure" => misc_bool!(new_nzb_on_failure, false),
-        "par2_streaming_verify" => misc_bool!(par2_streaming_verify, true),
-        "par2_full_md5_verify" => misc_bool!(par2_full_md5_verify, false),
-        "par2_inplace" => misc_bool!(par2_inplace, true),
-        "only_process_verified" => misc_bool!(only_process_verified, false),
-        "replace_illegal" => misc_bool!(replace_illegal, true),
-        "disconnect_on_empty_queue" => misc_bool!(disconnect_on_empty_queue, true),
+        "keep_broken_archives" => misc_bool!(keep_broken_archives),
+        "fail_hopeless_jobs" => misc_bool!(fail_hopeless_jobs),
+        "pre_check" => misc_bool!(pre_check),
+        "script_can_fail" => misc_bool!(script_can_fail),
+        "replace_spaces" => misc_bool!(replace_spaces),
+        "replace_dots" => misc_bool!(replace_dots),
+        "quota_resume" => misc_bool!(quota_resume),
+        "config_lock" => misc_bool!(config_lock),
+        "search_enabled" => misc_bool!(search_enabled),
+        "new_nzb_on_failure" => misc_bool!(new_nzb_on_failure),
+        "par2_streaming_verify" => misc_bool!(par2_streaming_verify),
+        "par2_full_md5_verify" => misc_bool!(par2_full_md5_verify),
+        "par2_inplace" => misc_bool!(par2_inplace),
+        "only_process_verified" => misc_bool!(only_process_verified),
+        "replace_illegal" => misc_bool!(replace_illegal),
+        "disconnect_on_empty_queue" => misc_bool!(disconnect_on_empty_queue),
 
         // --- Numeric & clamped settings ---
         "max_art_tries" => misc_num!(u32, max_art_tries, |n: u32| n.max(1)),
@@ -226,7 +421,7 @@ pub(super) fn handle_set_config(
         "rss_rate" | "rss_rate_mins" => {
             if let Ok(raw) = value.trim().parse::<u64>() {
                 let clamped = raw.max(1);
-                engine.update_config(|c| c.rss_rate_mins = clamped);
+                c.rss_rate_mins = clamped;
                 let (status, mut body) = misc_ok("rss_rate", clamped);
                 if clamped < nzbrush_core::MIN_RECOMMENDED_RSS_RATE_MINS {
                     body["warning"] = json!(format!(
@@ -284,12 +479,12 @@ pub(super) fn handle_set_config(
                     4 => DupAction::Tag,
                     _ => DupAction::Off,
                 };
-                engine.update_config(|c| match keyword.as_str() {
+                match keyword {
                     "no_dupes" => c.no_dupes = a,
                     "no_series_dupes" => c.no_series_dupes = a,
                     _ => c.no_smart_dupes = a,
-                });
-                return misc_ok(&keyword, a as u8);
+                }
+                return misc_ok(keyword, a as u8);
             }
         }
         "default_pp" => {
@@ -299,7 +494,7 @@ pub(super) fn handle_set_config(
                 .ok()
                 .and_then(PostProcessLevel::from_i32)
             {
-                engine.update_config(|c| c.default_pp = pp);
+                c.default_pp = pp;
                 return misc_ok("default_pp", pp.as_i32());
             }
         }
@@ -310,7 +505,7 @@ pub(super) fn handle_set_config(
                 "month" => QuotaPeriod::Month,
                 _ => QuotaPeriod::None,
             };
-            engine.update_config(|c| c.quota_period = p);
+            c.quota_period = p;
             return misc_ok("quota_period", p);
         }
         "ui_theme" => {
@@ -328,7 +523,7 @@ pub(super) fn handle_set_config(
                     }),
                 );
             }
-            engine.update_config(|c| c.ui_theme = id.clone());
+            c.ui_theme = id.clone();
             return misc_ok("ui_theme", id);
         }
         "ui_color_scheme" => {
@@ -337,7 +532,7 @@ pub(super) fn handle_set_config(
                 "light" => "light",
                 _ => "auto",
             };
-            engine.update_config(|c| c.ui_color_scheme = scheme.into());
+            c.ui_color_scheme = scheme.into();
             return misc_ok("ui_color_scheme", scheme);
         }
 
@@ -369,7 +564,7 @@ pub(super) fn handle_set_config(
                 .map(PathBuf::from)
                 .collect();
             let resp = json!(dirs);
-            engine.update_config(|c| c.allowed_root_dirs = dirs);
+            c.allowed_root_dirs = dirs;
             return misc_ok("allowed_root_dirs", resp);
         }
         "url_base" => misc_str_default!(url_base, ""),
@@ -377,48 +572,9 @@ pub(super) fn handle_set_config(
         "history_retention" => misc_str_default!(history_retention, "all"),
 
         // --- Bandwidth, cache, quota & timers ---
-        "speedlimit" => {
-            let cfg_snap = engine.config_snapshot();
-            if let Some((bps, pct)) =
-                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, true)
-            {
-                engine.set_speed_limit_spec(bps, pct);
-                return (
-                    StatusCode::OK,
-                    json!({
-                        "status": true,
-                        "speedlimit": bps,
-                        "speedlimit_abs": bps,
-                        "speedlimit_percent": pct,
-                    }),
-                );
-            }
-        }
-        "bandwidth_perc" => {
-            if let Ok(pct_raw) = value.trim().parse::<u8>() {
-                let pct = pct_raw.min(100);
-                let cfg_snap = engine.config_snapshot();
-                let eff = if pct == 0 || cfg_snap.bandwidth_max_bps == 0 {
-                    0
-                } else {
-                    ((cfg_snap.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
-                };
-                engine.set_speed_limit_spec(eff, Some(pct));
-                return misc_ok("bandwidth_perc", pct);
-            }
-        }
-        "bandwidth_limit_bps" => {
-            let cfg_snap = engine.config_snapshot();
-            if let Some((bps, pct)) =
-                parse_speed_limit_spec(value, cfg_snap.bandwidth_max_bps, false)
-            {
-                engine.set_speed_limit_spec(bps, pct);
-                return (StatusCode::OK, json!({ "status": true, "speedlimit": bps }));
-            }
-        }
         "bandwidth_max" | "bandwidth_max_bps" => {
             if value.trim().is_empty() {
-                engine.set_bandwidth_max(0);
+                c.bandwidth_max_bps = 0;
                 return (
                     StatusCode::OK,
                     json!({
@@ -429,7 +585,7 @@ pub(super) fn handle_set_config(
                 );
             }
             if let Some((max_bps, _)) = parse_speed_limit_spec(value, 0, false) {
-                engine.set_bandwidth_max(max_bps);
+                c.bandwidth_max_bps = max_bps;
                 return (
                     StatusCode::OK,
                     json!({
@@ -442,7 +598,7 @@ pub(super) fn handle_set_config(
         }
         "cache_limit" => {
             if let Some((bytes, _)) = parse_speed_limit_spec(value, 0, false) {
-                engine.update_config(|c| c.article_cache_limit_bytes = bytes as usize);
+                c.article_cache_limit_bytes = bytes as usize;
                 return misc_ok("cache_limit", format_bandwidth_max(bytes));
             }
         }
@@ -455,7 +611,7 @@ pub(super) fn handle_set_config(
                     None => return bad_request("Invalid quota_size value"),
                 }
             };
-            engine.update_config(|c| c.quota_size_bytes = bytes);
+            c.quota_size_bytes = bytes;
             return misc_ok("quota_size", format_bandwidth_max(bytes));
         }
         "min_free_space_bytes" => {
@@ -467,7 +623,7 @@ pub(super) fn handle_set_config(
             } else {
                 return bad_request("Invalid min_free_space_bytes");
             };
-            engine.update_config(|c| c.min_free_space_bytes = bytes);
+            c.min_free_space_bytes = bytes;
             return misc_ok("min_free_space_bytes", bytes);
         }
         "rss_rate_secs" => {
@@ -475,67 +631,27 @@ pub(super) fn handle_set_config(
             let parsed = if v.is_empty() || v == "0" {
                 None
             } else {
-                v.parse::<u64>().ok()
+                match v.parse::<u64>() {
+                    Ok(seconds) => Some(seconds),
+                    Err(_) => return bad_request("Invalid rss_rate_secs value"),
+                }
             };
-            engine.update_config(|c| c.rss_rate_secs = parsed);
+            c.rss_rate_secs = parsed;
             return misc_ok("rss_rate_secs", parsed);
         }
 
-        // --- Network, proxy, auth & cross-section settings ---
-        "socks5_proxy_url" => {
-            let v = value.trim();
-            let current = engine.config_snapshot().proxy.socks5_url;
-            let resolved = if v.is_empty() {
-                Ok(None)
-            } else if v.contains(SECRET_MASK) {
-                web_api::rehydrate_masked_url(v, current.as_deref(), false).map(Some)
-            } else {
-                Ok(Some(v.to_string()))
-            }
-            .and_then(|opt| {
-                if let Some(ref s) = opt {
-                    web_api::validate_socks5_proxy_url(s)?;
-                }
-                Ok(opt)
-            });
-            match resolved {
-                Ok(next) => engine.update_config(|c| c.proxy.socks5_url = next),
-                Err(msg) => return bad_request(msg),
-            }
-            let effective = engine
-                .config_snapshot()
-                .proxy
-                .socks5_url
-                .as_deref()
-                .map(redact_url_secrets)
-                .unwrap_or_default();
-            return misc_ok("socks5_proxy_url", effective);
-        }
-        "nscript_parameters" => {
-            let v = value.to_string();
-            engine.update_config(|c| c.nscript_parameters = v.clone());
-            let sec_key = match section.as_str() {
-                "ncenter" => "ncenter",
-                "misc" => "misc",
-                _ => "nscript",
-            };
-            return (
-                StatusCode::OK,
-                json!({ "status": true, "config": { sec_key: { "nscript_parameters": v } } }),
-            );
-        }
         "host" => {
             let h = value.trim().to_string();
             if h.is_empty() {
                 return bad_request("Listen host cannot be empty");
             }
-            engine.update_config(|c| c.host = h.clone());
+            c.host = h.clone();
             return misc_restart_ok("host", h);
         }
         "port" => {
             if let Ok(p) = value.trim().parse::<u16>() {
                 if p > 0 {
-                    engine.update_config(|c| c.port = p);
+                    c.port = p;
                     return misc_restart_ok("port", p);
                 }
             }
@@ -551,59 +667,15 @@ pub(super) fn handle_set_config(
                     return bad_request(err);
                 }
             }
-            engine.update_config(|c| c.xff_trusted_hosts = hosts.clone());
+            c.xff_trusted_hosts = hosts.clone();
             return misc_ok("xff_trusted_hosts", hosts);
         }
-        "web_username" => {
-            let u = value.trim().to_string();
-            let changed = engine.config_snapshot().web_username != u;
-            engine.update_config(|c| c.web_username = u.clone());
-            if changed {
-                state.sessions.lock().clear();
-            }
-            return misc_ok("web_username", u);
-        }
-        "web_password" => {
-            if value != SECRET_MASK {
-                let pw = value.to_string();
-                let changed = engine.config_snapshot().web_password != pw;
-                engine.update_config(|c| c.web_password = pw);
-                if changed {
-                    state.sessions.lock().clear();
-                }
-            }
-            let snap = engine.config_snapshot();
-            return (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "config": {
-                        "misc": {
-                            "web_password": mask_secret(&snap.web_password),
-                            "has_web_login": !snap.web_username.trim().is_empty() && !snap.web_password.is_empty(),
-                        }
-                    }
-                }),
-            );
-        }
-        "rotate_api_key" => {
-            let new_key = Uuid::new_v4().simple().to_string();
-            engine.update_config(|c| c.api_key = new_key.clone());
-            return (
-                StatusCode::OK,
-                json!({ "status": true, "api_key": new_key }),
-            );
-        }
-        "rotate_nzb_key" => {
-            let new_key = Uuid::new_v4().simple().to_string();
-            engine.update_config(|c| c.nzb_key = new_key.clone());
-            return (
-                StatusCode::OK,
-                json!({ "status": true, "nzb_key": new_key }),
-            );
-        }
         "api_logging" => {
-            return handle_set_config_logging(engine, "misc", &keyword, value);
+            let Some(b) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid api_logging value");
+            };
+            c.logging.api_logging = b;
+            return misc_ok(keyword, b);
         }
         _ => return bad_request(format!("Unknown config keyword '{keyword}'")),
     }

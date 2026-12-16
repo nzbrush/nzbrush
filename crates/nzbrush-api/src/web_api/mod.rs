@@ -827,9 +827,18 @@ fn handle_reset_special(
             json!({ "status": false, "error": format!("Unknown special key '{key}'") }),
         );
     };
-    let admin_dir = engine.config_snapshot().admin_dir;
-    let def = Config::with_base_dir(&admin_dir);
-    engine.update_config(|cfg| (spec.reset)(cfg, &def));
+    if engine
+        .try_update_config_with(|cfg| {
+            (spec.reset)(cfg, &Config::with_base_dir(&cfg.admin_dir));
+            Ok::<_, nzbrush_core::error::NzbError>(())
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status": false, "error": "Failed to persist configuration"}),
+        );
+    }
     if spec.key == "api_logging" {
         engine.apply_logging_config();
     }
