@@ -43,15 +43,23 @@ pub(super) async fn handle_queue(
                 }
                 let total = ids.len();
                 let mut updated = 0usize;
+                let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
                     if engine.pause_job(id).unwrap_or(false) {
                         updated += 1;
+                    } else {
+                        failed_ids.push(id);
                     }
                 }
                 let ok = updated == total;
                 return (
                     StatusCode::OK,
-                    json!({ "status": ok, "updated": updated, "total": total }),
+                    json!({
+                        "status": ok,
+                        "updated": updated,
+                        "total": total,
+                        "failed_ids": failed_ids,
+                    }),
                 );
             }
             "resume" => {
@@ -64,15 +72,23 @@ pub(super) async fn handle_queue(
                 }
                 let total = ids.len();
                 let mut updated = 0usize;
+                let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
                     if engine.resume_job_async(id).await.unwrap_or(false) {
                         updated += 1;
+                    } else {
+                        failed_ids.push(id);
                     }
                 }
                 let ok = updated == total;
                 return (
                     StatusCode::OK,
-                    json!({ "status": ok, "updated": updated, "total": total }),
+                    json!({
+                        "status": ok,
+                        "updated": updated,
+                        "total": total,
+                        "failed_ids": failed_ids,
+                    }),
                 );
             }
             "delete" => {
@@ -124,15 +140,23 @@ pub(super) async fn handle_queue(
                 }
                 let total = ids.len();
                 let mut updated = 0usize;
+                let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
                     if engine.change_job_category(id, value2).unwrap_or(false) {
                         updated += 1;
+                    } else {
+                        failed_ids.push(id);
                     }
                 }
                 let ok = updated == total;
                 return (
                     StatusCode::OK,
-                    json!({ "status": ok, "updated": updated, "total": total }),
+                    json!({
+                        "status": ok,
+                        "updated": updated,
+                        "total": total,
+                        "failed_ids": failed_ids,
+                    }),
                 );
             }
             "priority" => {
@@ -155,15 +179,23 @@ pub(super) async fn handle_queue(
                 }
                 let total = ids.len();
                 let mut updated = 0usize;
+                let mut failed_ids: Vec<&str> = Vec::new();
                 for id in ids {
                     if engine.change_job_priority(id, prio).unwrap_or(false) {
                         updated += 1;
+                    } else {
+                        failed_ids.push(id);
                     }
                 }
                 let ok = updated == total;
                 return (
                     StatusCode::OK,
-                    json!({ "status": ok, "updated": updated, "total": total }),
+                    json!({
+                        "status": ok,
+                        "updated": updated,
+                        "total": total,
+                        "failed_ids": failed_ids,
+                    }),
                 );
             }
             "change_opts" => {

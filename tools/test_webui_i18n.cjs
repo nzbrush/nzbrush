@@ -1300,3 +1300,138 @@ test("postproc-only retry menu action and modal checkbox disable NZB upload and 
   optsNoRePP.onSelect(triggerNoRePP);
   assert.doesNotMatch(openedModalOpts.bodyEl.innerHTML, /id="retry-postproc-only"/);
 });
+
+test("failed indexer search clears stale results, pager, toolbar, and selections and disables actions while loading", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const addCalls = [];
+  let deferredSearchResolve = null;
+  app.showToast = () => {};
+  app.apiRequest = (mode, params) => {
+    if (mode === "indexer_caps") {
+      return Promise.resolve({
+        ok: true,
+        data: { caps: { enabled: true, enabled_indexers: 1, categories: [], modes: { search: true, tvsearch: true, movie: true } } },
+      });
+    }
+    if (mode === "search_indexers") {
+      return new Promise((resolve) => {
+        deferredSearchResolve = resolve;
+      });
+    }
+    if (mode === "addurl") {
+      addCalls.push(params.download_token);
+      return Promise.resolve({ ok: true, data: { nzo_ids: ["nzo_x"] } });
+    }
+    return Promise.resolve({ ok: true, data: {} });
+  };
+
+  getEl("panel-search").hidden = false;
+  app.state.authStatus = "authenticated";
+  app.state.searchCapsLoaded = true;
+  app.state.searchData = {
+    enabled: true,
+    enabled_indexers: 1,
+    cached: false,
+    items: [
+      { download_token: "tok-movie-a", title: "Movie A", indexer: "idx1", size_bytes: 1024, category: "Movies", pub_date: 100 },
+    ],
+    errors: [],
+    quota_skipped: [],
+  };
+  views.renderSearch();
+  assert.match(getEl("search-body").innerHTML, /Movie A/);
+  assert.equal(getEl("search-toolbar").hidden, false);
+
+  // Select Movie A, then submit an invalid structured Movie search.
+  getEl("search-select-all").checked = true;
+  getEl("search-select-all").dispatch("change");
+  assert.equal(getEl("btn-search-add-selected").disabled, false);
+
+  getEl("search-type").value = "movie";
+  getEl("search-type").dispatch("change");
+  getEl("search-q").value = "";
+  getEl("search-imdbid").value = "not-an-imdb-id";
+  getEl("search-form").dispatch("submit");
+
+  // While loading, actions are disabled and stale clicks are ignored.
+  assert.equal(app.state.searchLoading, true);
+  assert.equal(getEl("btn-search-add-selected").disabled, true);
+  assert.equal(getEl("search-select-all").disabled, true);
+  getEl("btn-search-add-selected").dispatch("click");
+  assert.deepEqual(addCalls, []);
+
+  // Resolve with HTTP 400 validation error -> stale Movie A DOM, pager, toolbar, and selections must be cleared.
+  deferredSearchResolve({ ok: false, httpStatus: 400, error: "Invalid imdbid" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.match(getEl("search-status-box").innerHTML, /Invalid imdbid/);
+  assert.equal(getEl("search-body").innerHTML, "");
+  assert.equal(getEl("search-pager").innerHTML, "");
+  assert.equal(getEl("search-toolbar").hidden, true);
+  assert.equal(getEl("search-select-all").disabled, true);
+  assert.equal(getEl("search-select-all").checked, false);
+  assert.equal(getEl("btn-search-add-selected").disabled, true);
+});
+
+test("queue batch mutations report partial success counts instead of generic failure", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const toasts = [];
+  let refreshes = 0;
+  app.showToast = (...args) => toasts.push(args);
+  app.refreshActiveView = async () => {
+    refreshes += 1;
+  };
+  app.state.authStatus = "authenticated";
+  app.state.cats = ["*", "tv"];
+  app.state.queue = {
+    slots: [
+      { nzo_id: "q-dl", filename: "Downloading.nzb", status: "Downloading", cat: "*", priority: "Normal", mb: "10", mbleft: "5", percentage: "50" },
+      { nzo_id: "q-pp", filename: "Unpacking.nzb", status: "Extracting", cat: "*", priority: "Normal", mb: "10", mbleft: "0", percentage: "100" },
+    ],
+  };
+  app.state.selectedQueueIds.add("q-dl");
+  app.state.selectedQueueIds.add("q-pp");
+  views.renderQueue();
+
+  // Simulate HTTP 200 partial update (status: false, updated: 1, total: 2, failed_ids: ["q-pp"]).
+  app.apiRequest = async () => ({
+    ok: false,
+    httpStatus: 200,
+    error: "Request failed",
+    data: { status: false, updated: 1, total: 2, failed_ids: ["q-pp"] },
+  });
+  getEl("q-batch-prio").value = "-2";
+  getEl("btn-q-batch-prio").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0][1], "warn");
+  assert.match(toasts[0][0], /Updated 1 of 2 job\(s\); 1 could not be updated\./);
+  assert.equal(refreshes, 1);
+
+  // Simulate HTTP 200 0/2 updated -> danger toast with explicit count.
+  app.apiRequest = async () => ({
+    ok: false,
+    httpStatus: 200,
+    error: "",
+    data: { status: false, updated: 0, total: 2, failed_ids: ["q-dl", "q-pp"] },
+  });
+  getEl("btn-q-batch-pause").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(toasts.length, 2);
+  assert.equal(toasts[1][1], "danger");
+  assert.match(toasts[1][0], /None of the 2 selected job\(s\) could be updated\./);
+  assert.equal(refreshes, 2);
+});

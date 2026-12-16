@@ -1205,5 +1205,9 @@
   "Search mode": "搜尋模式",
   "TMDb ID": "TMDb ID",
   "TV": "影集",
-  "TVDb ID": "TVDb ID"
+  "TVDb ID": "TVDb ID",
+  "Paused {n} job(s).": "已暫停 {n} 個任務。",
+  "Resumed {n} job(s).": "已恢復 {n} 個任務。",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "已更新 {updated}/{total} 個任務；{failed} 個未能更新。",
+  "None of the {total} selected job(s) could be updated.": "選取的 {total} 個任務皆未能更新。"
 }

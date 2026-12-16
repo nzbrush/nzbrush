@@ -1205,5 +1205,9 @@
   "Search mode": "Zoekmodus",
   "TMDb ID": "TMDb-ID",
   "TV": "TV",
-  "TVDb ID": "TVDb-ID"
+  "TVDb ID": "TVDb-ID",
+  "Paused {n} job(s).": "{n} taak/taken gepauzeerd.",
+  "Resumed {n} job(s).": "{n} taak/taken hervat.",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "{updated} van {total} taak/taken bijgewerkt; {failed} konden niet worden bijgewerkt.",
+  "None of the {total} selected job(s) could be updated.": "Geen van de {total} geselecteerde taak/taken kon worden bijgewerkt."
 }

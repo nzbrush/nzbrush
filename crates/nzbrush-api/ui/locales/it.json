@@ -1205,5 +1205,9 @@
   "Search mode": "Modalità di ricerca",
   "TMDb ID": "ID TMDb",
   "TV": "TV",
-  "TVDb ID": "ID TVDb"
+  "TVDb ID": "ID TVDb",
+  "Paused {n} job(s).": "{n} attività messe in pausa.",
+  "Resumed {n} job(s).": "{n} attività riprese.",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "Aggiornate {updated} di {total} attività; {failed} non aggiornabili.",
+  "None of the {total} selected job(s) could be updated.": "Nessuna delle {total} attività selezionate può essere aggiornata."
 }

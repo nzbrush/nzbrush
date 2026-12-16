@@ -1205,5 +1205,9 @@
   "Search mode": "검색 모드",
   "TMDb ID": "TMDb ID",
   "TV": "TV",
-  "TVDb ID": "TVDb ID"
+  "TVDb ID": "TVDb ID",
+  "Paused {n} job(s).": "{n}개 작업을 일시 중지했습니다.",
+  "Resumed {n} job(s).": "{n}개 작업을 재개했습니다.",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "{total}개 중 {updated}개 작업이 업데이트되었습니다 ({failed}개 실패).",
+  "None of the {total} selected job(s) could be updated.": "선택한 {total}개 작업 중 업데이트할 수 있는 항목이 없습니다."
 }

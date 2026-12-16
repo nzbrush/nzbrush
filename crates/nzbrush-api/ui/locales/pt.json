@@ -1205,5 +1205,9 @@
   "Search mode": "Modo de pesquisa",
   "TMDb ID": "ID TMDb",
   "TV": "TV",
-  "TVDb ID": "ID TVDb"
+  "TVDb ID": "ID TVDb",
+  "Paused {n} job(s).": "{n} tarefa(s) em pausa.",
+  "Resumed {n} job(s).": "{n} tarefa(s) retomada(s).",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "Atualizadas {updated} de {total} tarefa(s); {failed} não puderam ser atualizadas.",
+  "None of the {total} selected job(s) could be updated.": "Nenhuma das {total} tarefa(s) selecionada(s) pôde ser atualizada."
 }

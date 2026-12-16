@@ -1205,5 +1205,9 @@
   "Search mode": "検索モード",
   "TMDb ID": "TMDb ID",
   "TV": "TV",
-  "TVDb ID": "TVDb ID"
+  "TVDb ID": "TVDb ID",
+  "Paused {n} job(s).": "{n} 件のジョブを一時停止しました。",
+  "Resumed {n} job(s).": "{n} 件のジョブを再開しました。",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "{total} 件中 {updated} 件を更新しました（{failed} 件は更新できませんでした）。",
+  "None of the {total} selected job(s) could be updated.": "選択した {total} 件のジョブはいずれも更新できませんでした。"
 }

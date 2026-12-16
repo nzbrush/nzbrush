@@ -1705,23 +1705,67 @@
       limitEl.value = String(st.searchLimit);
     }
 
+    const batchAddBtn = document.getElementById("btn-search-add-selected");
+    const filterCountEl = document.getElementById("search-filter-count");
+
     if (st.searchLoading) {
-      statusBox.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
+      statusBox.innerHTML = `<div class="banner info" role="status"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
+      if (selectAllEl) selectAllEl.disabled = true;
+      if (batchAddBtn) batchAddBtn.disabled = true;
+      tbody.querySelectorAll("button, input.search-sel").forEach((el) => {
+        el.disabled = true;
+      });
+      if (pager) {
+        pager.querySelectorAll("button").forEach((el) => {
+          el.disabled = true;
+        });
+      }
       return;
     }
     if (st.searchError) {
-      statusBox.innerHTML = `<div class="banner danger" role="alert"><span>${esc(st.searchError)}</span></div>`;
-      return;
-    }
-    if (!st.searchData) {
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      lastSearchDataRef = null;
       if (toolbar) toolbar.hidden = true;
       if (selectAllEl) {
         selectAllEl.checked = false;
         selectAllEl.indeterminate = false;
         selectAllEl.disabled = true;
       }
+      if (batchAddBtn) {
+        batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: 0 });
+        batchAddBtn.disabled = true;
+      }
+      if (filterCountEl) {
+        filterCountEl.hidden = true;
+        filterCountEl.textContent = "";
+      }
+      statusBox.innerHTML = `<div class="banner danger" role="alert"><span>${esc(st.searchError)}</span></div>`;
+      tbody.innerHTML = "";
+      if (pager) pager.innerHTML = "";
+      return;
+    }
+    if (!st.searchData) {
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      lastSearchDataRef = null;
+      if (toolbar) toolbar.hidden = true;
+      if (selectAllEl) {
+        selectAllEl.checked = false;
+        selectAllEl.indeterminate = false;
+        selectAllEl.disabled = true;
+      }
+      if (batchAddBtn) {
+        batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: 0 });
+        batchAddBtn.disabled = true;
+      }
+      if (filterCountEl) {
+        filterCountEl.hidden = true;
+        filterCountEl.textContent = "";
+      }
       statusBox.innerHTML = `<div class="muted">${esc(I18N.t("Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser."))}</div>`;
       tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
+      if (pager) pager.innerHTML = "";
       return;
     }
 
@@ -1804,7 +1848,6 @@
     }
 
     const visibleItems = filterAndSortSearchItems(items);
-    const filterCountEl = document.getElementById("search-filter-count");
     if (filterCountEl) {
       const isFiltered = Boolean(searchIndexerFilter || searchMinSize > 0);
       filterCountEl.hidden = !isFiltered;
@@ -1823,7 +1866,6 @@
       selectAllEl.checked = selectableVisible.length > 0 && selectedVisibleCount === selectableVisible.length;
       selectAllEl.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length;
     }
-    const batchAddBtn = document.getElementById("btn-search-add-selected");
     if (batchAddBtn) {
       batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: selectedVisibleCount });
       batchAddBtn.disabled = selectedVisibleCount === 0 || searchBatchAdding;
@@ -1894,6 +1936,8 @@
     const st = APP.state;
     const q = String(st.searchQuery || "").trim();
     if (!hasRunnableSearch(st)) {
+      st.searchLoading = false;
+      st.searchData = null;
       st.searchError = I18N.t("Enter a search query or structured ID.");
       renderSearch();
       return;
@@ -1933,7 +1977,7 @@
   }
 
   async function addSelectedSearchItems() {
-    if (searchBatchAdding) return;
+    if (searchBatchAdding || APP.state.searchLoading || APP.state.searchError) return;
     const st = APP.state;
     const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
     const visible = filterAndSortSearchItems(rawItems);
@@ -2886,22 +2930,53 @@
       const reqIdentitySeq = APP.getIdentitySeq();
       const r = await APP.apiRequest("queue", { ...params, value: ids.join(",") }, { method: "POST" });
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
-      if (!r.ok) {
-        if (r.httpStatus === 401 || r.status === 401) return;
+      if (r.httpStatus === 401 || r.status === 401) return;
+      const d = r.data && typeof r.data === "object" ? r.data : null;
+      const hasCounts =
+        d &&
+        typeof d.updated === "number" &&
+        typeof d.total === "number" &&
+        (r.ok || r.httpStatus === 200 || (r.httpStatus == null && d.status === false));
+      if (hasCounts) {
+        const updated = d.updated;
+        const total = d.total;
+        const failed = Math.max(0, total - updated);
+        if (updated === total && total > 0) {
+          if (okToastFn) APP.showToast(okToastFn(updated, total), "ok");
+        } else if (updated > 0) {
+          APP.showToast(
+            I18N.t("Updated {updated} of {total} job(s); {failed} could not be updated.", {
+              updated,
+              total,
+              failed,
+            }),
+            "warn",
+            true
+          );
+        } else {
+          APP.showToast(
+            r.error || I18N.t("None of the {total} selected job(s) could be updated.", { total }),
+            "danger",
+            true
+          );
+        }
+      } else if (!r.ok) {
         APP.showToast(r.error, "danger", true);
       } else if (okToastFn) {
-        const updated = Number(r.data && r.data.updated != null ? r.data.updated : ids.length);
-        const total = Number(r.data && r.data.total != null ? r.data.total : ids.length);
-        APP.showToast(okToastFn(updated, total), "ok");
+        APP.showToast(okToastFn(ids.length, ids.length), "ok");
       }
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
     }
     document.getElementById("btn-q-batch-pause").addEventListener("click", () =>
-      runQueueBatchMutation({ name: "pause" })
+      runQueueBatchMutation({ name: "pause" }, (updated) =>
+        I18N.t("Paused {n} job(s).", { n: updated })
+      )
     );
     document.getElementById("btn-q-batch-resume").addEventListener("click", () =>
-      runQueueBatchMutation({ name: "resume" })
+      runQueueBatchMutation({ name: "resume" }, (updated) =>
+        I18N.t("Resumed {n} job(s).", { n: updated })
+      )
     );
     const btnQBatchCat = document.getElementById("btn-q-batch-cat");
     if (btnQBatchCat) {
@@ -3225,6 +3300,7 @@
       addSelectedSearchItems();
     });
     document.getElementById("search-body").addEventListener("change", (ev) => {
+      if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
       const chk = ev.target.closest("input[data-search-sel]");
       if (!chk) return;
       const tok = chk.dataset.searchSel;
@@ -3234,6 +3310,7 @@
       renderSearch();
     });
     document.getElementById("search-body").addEventListener("click", async (ev) => {
+      if (APP.state.searchLoading || APP.state.searchError || !APP.state.searchData) return;
       const btn = ev.target.closest("button[data-search-add]");
       if (!btn || btn.disabled) return;
       btn.disabled = true;

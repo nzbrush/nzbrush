@@ -1205,5 +1205,9 @@
   "Search mode": "Режим поиска",
   "TMDb ID": "TMDb ID",
   "TV": "Сериалы",
-  "TVDb ID": "TVDb ID"
+  "TVDb ID": "TVDb ID",
+  "Paused {n} job(s).": "Приостановлено задач: {n}.",
+  "Resumed {n} job(s).": "Возобновлено задач: {n}.",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "Обновлено {updated} из {total} задач(и); не удалось обновить: {failed}.",
+  "None of the {total} selected job(s) could be updated.": "Ни одну из {total} выбранных задач не удалось обновить."
 }

@@ -1205,5 +1205,9 @@
   "Search mode": "Modo de búsqueda",
   "TMDb ID": "ID de TMDb",
   "TV": "Series",
-  "TVDb ID": "ID de TVDb"
+  "TVDb ID": "ID de TVDb",
+  "Paused {n} job(s).": "Se pausaron {n} tarea(s).",
+  "Resumed {n} job(s).": "Se reanudaron {n} tarea(s).",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "Se actualizaron {updated} de {total} tarea(s); {failed} no se pudieron actualizar.",
+  "None of the {total} selected job(s) could be updated.": "No se pudo actualizar ninguna de las {total} tarea(s) seleccionada(s)."
 }

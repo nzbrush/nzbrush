@@ -1205,5 +1205,9 @@
   "Search mode": "โหมดการค้นหา",
   "TMDb ID": "รหัส TMDb",
   "TV": "ทีวี",
-  "TVDb ID": "รหัส TVDb"
+  "TVDb ID": "รหัส TVDb",
+  "Paused {n} job(s).": "หยุดชั่วคราว {n} งานแล้ว",
+  "Resumed {n} job(s).": "ดำเนินต่อ {n} งานแล้ว",
+  "Updated {updated} of {total} job(s); {failed} could not be updated.": "อัปเดตแล้ว {updated} จาก {total} งาน; ไม่สามารถอัปเดตได้ {failed} งาน",
+  "None of the {total} selected job(s) could be updated.": "ไม่สามารถอัปเดตงานที่เลือกทั้ง {total} งานได้"
 }
