@@ -5,6 +5,7 @@ use crate::indexer::{
     IndexerSearchQuotaDecision,
 };
 use crate::origin_rate_limit::OriginKey;
+use crate::rss::{fetch_rss_feed_detailed_scheduled_tracked, ParsedRssEntry};
 use crate::watch::{WatchActiveClaimGuard, WatchClaimedRetry};
 use nzbrush_core::config::DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS;
 use nzbrush_core::state::IndexerApiQuotaReservation;
@@ -719,6 +720,147 @@ impl NzbEngine {
             .await
     }
 
+    pub(in crate::engine) async fn fetch_rss_feed_with_quota(
+        &self,
+        cfg: &Config,
+        feed: &RssFeedConfig,
+        fail_fast_on_cooldown: bool,
+        use_saved_auth_scope: bool,
+    ) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
+        struct RssQuotaAbortGuard {
+            store: Arc<StateStore>,
+            row_ids: Vec<i64>,
+            dispatched: Arc<AtomicBool>,
+        }
+
+        impl Drop for RssQuotaAbortGuard {
+            fn drop(&mut self) {
+                if !self.dispatched.load(Ordering::SeqCst) {
+                    for &row_id in &self.row_ids {
+                        let _ = self.store.release_indexer_api_call(row_id);
+                    }
+                }
+            }
+        }
+
+        let uris = feed.effective_uris();
+        if uris.is_empty() {
+            return fetch_rss_feed_detailed_scheduled(
+                cfg,
+                feed,
+                Some(self.http_scheduler.as_ref()),
+                Some(&self.shutdown_notify),
+                fail_fast_on_cooldown,
+                use_saved_auth_scope,
+            )
+            .await;
+        }
+
+        let mut combined_entries = Vec::new();
+        let mut combined_errors = Vec::new();
+        let mut seen_keys = HashSet::new();
+
+        for uri in uris {
+            let matching_indexers: Vec<&IndexerConfig> = OriginKey::from_url_str(&uri)
+                .map(|uri_origin| {
+                    cfg.indexers
+                        .iter()
+                        .filter(|idx| {
+                            !idx.id.is_empty()
+                                && idx.api_limit_count.is_some()
+                                && OriginKey::from_url_str(&idx.url).as_ref() == Some(&uri_origin)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut reserved_row_ids = Vec::with_capacity(matching_indexers.len());
+            let mut quota_exceeded_msg: Option<String> = None;
+            let now_secs = Timestamp::now().as_second();
+
+            for idx in matching_indexers {
+                let window_hours = idx
+                    .api_limit_window_hours
+                    .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS);
+                match self.store.try_reserve_indexer_api_call(
+                    &idx.id,
+                    idx.api_limit_count,
+                    window_hours,
+                    "rss",
+                    now_secs,
+                ) {
+                    Ok(IndexerApiQuotaReservation::Exceeded {
+                        used,
+                        limit,
+                        window_hours,
+                        retry_after_secs,
+                    }) => {
+                        for row_id in reserved_row_ids.drain(..) {
+                            let _ = self.store.release_indexer_api_call(row_id);
+                        }
+                        quota_exceeded_msg = Some(format!(
+                            "Skipped RSS fetch: indexer '{}' API limit reached ({used}/{limit} in {window_hours}h; retry after {retry_after_secs}s)",
+                            idx.name
+                        ));
+                        break;
+                    }
+                    Ok(IndexerApiQuotaReservation::Allowed { row_id, .. }) => {
+                        reserved_row_ids.push(row_id);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            component = "rss",
+                            feed = %feed.name,
+                            indexer = %idx.name,
+                            error = %e,
+                            "Failed to reserve indexer API quota for RSS fetch; proceeding without quota guard"
+                        );
+                    }
+                }
+            }
+
+            if let Some(msg) = quota_exceeded_msg {
+                combined_errors.push((redact_url_secrets(&uri), msg));
+                continue;
+            }
+
+            let dispatched = Arc::new(AtomicBool::new(false));
+            let _quota_guard = (!reserved_row_ids.is_empty()).then(|| RssQuotaAbortGuard {
+                store: Arc::clone(&self.store),
+                row_ids: reserved_row_ids,
+                dispatched: Arc::clone(&dispatched),
+            });
+
+            let mut single_feed = feed.clone();
+            single_feed.uri = uri;
+            single_feed.uris.clear();
+            let (uri_entries, uri_errors) = fetch_rss_feed_detailed_scheduled_tracked(
+                cfg,
+                &single_feed,
+                Some(self.http_scheduler.as_ref()),
+                Some(&self.shutdown_notify),
+                fail_fast_on_cooldown,
+                use_saved_auth_scope,
+                _quota_guard.as_ref().map(|_| Arc::clone(&dispatched)),
+            )
+            .await;
+
+            for entry in uri_entries {
+                let key = if !entry.guid.is_empty() {
+                    entry.guid.clone()
+                } else {
+                    entry.url.clone()
+                };
+                if seen_keys.insert(key) {
+                    combined_entries.push(entry);
+                }
+            }
+            combined_errors.extend(uri_errors);
+        }
+
+        (combined_entries, combined_errors)
+    }
+
     pub(in crate::engine) async fn poll_rss_feeds_list(
         &self,
         cfg: &Config,
@@ -738,119 +880,7 @@ impl NzbEngine {
             secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
             secrets.dedup();
 
-            let uris = feed.effective_uris();
-            let (entries, url_errors) = if uris.is_empty() {
-                fetch_rss_feed_detailed_scheduled(
-                    cfg,
-                    feed,
-                    Some(self.http_scheduler.as_ref()),
-                    Some(&self.shutdown_notify),
-                    true,
-                    true,
-                )
-                .await
-            } else {
-                let mut combined_entries = Vec::new();
-                let mut combined_errors = Vec::new();
-                let mut seen_keys = HashSet::new();
-                for uri in uris {
-                    let matched_indexer = OriginKey::from_url_str(&uri).and_then(|uri_origin| {
-                        cfg.indexers.iter().find(|idx| {
-                            idx.enabled
-                                && !idx.id.is_empty()
-                                && idx.api_limit_count.is_some()
-                                && OriginKey::from_url_str(&idx.url).as_ref() == Some(&uri_origin)
-                        })
-                    });
-
-                    let mut reserved_row_id: Option<i64> = None;
-                    if let Some(idx) = matched_indexer {
-                        let window_hours = idx
-                            .api_limit_window_hours
-                            .unwrap_or(DEFAULT_INDEXER_API_LIMIT_WINDOW_HOURS);
-                        match self.store.try_reserve_indexer_api_call(
-                            &idx.id,
-                            idx.api_limit_count,
-                            window_hours,
-                            "rss",
-                            Timestamp::now().as_second(),
-                        ) {
-                            Ok(IndexerApiQuotaReservation::Exceeded {
-                                used,
-                                limit,
-                                window_hours,
-                                retry_after_secs,
-                            }) => {
-                                combined_errors.push((
-                                    redact_url_secrets(&uri),
-                                    format!(
-                                        "Skipped RSS poll: indexer '{}' API limit reached ({used}/{limit} in {window_hours}h; retry after {retry_after_secs}s)",
-                                        idx.name
-                                    ),
-                                ));
-                                continue;
-                            }
-                            Ok(IndexerApiQuotaReservation::Allowed { row_id, .. }) => {
-                                reserved_row_id = Some(row_id);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    component = "rss",
-                                    feed = %feed.name,
-                                    indexer = %idx.name,
-                                    error = %e,
-                                    "Failed to reserve indexer API quota for RSS poll; proceeding without quota guard"
-                                );
-                            }
-                        }
-                    }
-
-                    let mut single_feed = feed.clone();
-                    single_feed.uri = uri;
-                    single_feed.uris.clear();
-                    let (uri_entries, uri_errors) = fetch_rss_feed_detailed_scheduled(
-                        cfg,
-                        &single_feed,
-                        Some(self.http_scheduler.as_ref()),
-                        Some(&self.shutdown_notify),
-                        true,
-                        true,
-                    )
-                    .await;
-
-                    if uri_entries.is_empty() && !uri_errors.is_empty() {
-                        if let Some(row_id) = reserved_row_id {
-                            if uri_errors.iter().all(|(_, msg)| {
-                                msg.contains("has invalid URL:")
-                                    || (msg.contains("Security boundary violation:")
-                                        && !msg.contains("Redirect")
-                                        && !msg.contains("redirect"))
-                                    || msg.contains("Authentication blocked")
-                                    || msg.contains("Rate limited; retry after")
-                                    || msg.contains("Request queue full for")
-                                    || msg.contains("Timed out waiting for request slot")
-                                    || msg == "Cancelled"
-                                    || msg.contains("cancelled")
-                            }) {
-                                let _ = self.store.release_indexer_api_call(row_id);
-                            }
-                        }
-                    }
-
-                    for entry in uri_entries {
-                        let key = if !entry.guid.is_empty() {
-                            entry.guid.clone()
-                        } else {
-                            entry.url.clone()
-                        };
-                        if seen_keys.insert(key) {
-                            combined_entries.push(entry);
-                        }
-                    }
-                    combined_errors.extend(uri_errors);
-                }
-                (combined_entries, combined_errors)
-            };
+            let (entries, url_errors) = self.fetch_rss_feed_with_quota(cfg, feed, true, true).await;
             let mut scrubbed_errors: Vec<(String, String)> = Vec::with_capacity(url_errors.len());
             for (bad_url, err_msg) in &url_errors {
                 let safe_bad_url = scrub_secrets_in_text(&redact_url_secrets(bad_url), &secrets);

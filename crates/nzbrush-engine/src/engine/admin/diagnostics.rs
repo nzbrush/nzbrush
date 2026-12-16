@@ -487,15 +487,9 @@ impl NzbEngine {
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
 
-        let (entries, raw_url_errors) = fetch_rss_feed_detailed_scheduled(
-            &cfg,
-            feed,
-            Some(self.http_scheduler.as_ref()),
-            Some(&self.shutdown_notify),
-            true,
-            false,
-        )
-        .await;
+        let (entries, raw_url_errors) = self
+            .fetch_rss_feed_with_quota(&cfg, feed, true, false)
+            .await;
         let url_errors: Vec<(String, String)> = raw_url_errors
             .into_iter()
             .map(|(u, e)| {

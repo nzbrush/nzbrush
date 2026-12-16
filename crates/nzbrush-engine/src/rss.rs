@@ -21,6 +21,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Notify;
 
@@ -92,9 +93,17 @@ fn normalize_http_thumbnail_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let has_http_scheme = (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
-    has_http_scheme.then(|| trimmed.to_string())
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url_has_credentials_or_signature(&parsed)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn extract_img_src_from_description(desc: &str) -> Option<String> {
@@ -147,8 +156,11 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
     let mut category = String::new();
     let mut pub_date: i64 = 0;
     let mut size_bytes: u64 = 0;
-    let mut primary_thumb: Option<String> = None;
-    let mut secondary_thumb: Option<String> = None;
+    let mut attr_primary_thumb: Option<String> = None;
+    let mut attr_primary_is_cover = false;
+    let mut attr_backdrop_thumb: Option<String> = None;
+    let mut media_thumb: Option<String> = None;
+    let mut enclosure_thumb: Option<String> = None;
     let mut desc_thumb: Option<String> = None;
     let mut text_buf = String::new();
 
@@ -199,9 +211,11 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     } else {
                         final_url.clone()
                     };
-                    let final_thumb = primary_thumb
+                    let final_thumb = attr_primary_thumb
                         .take()
-                        .or_else(|| secondary_thumb.take())
+                        .or_else(|| attr_backdrop_thumb.take())
+                        .or_else(|| media_thumb.take())
+                        .or_else(|| enclosure_thumb.take())
                         .or_else(|| desc_thumb.take());
                     if !final_url.is_empty() && !title.is_empty() {
                         entries.push(ParsedRssEntry {
@@ -256,8 +270,10 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             }
                         }
                         "description"
-                            if primary_thumb.is_none()
-                                && secondary_thumb.is_none()
+                            if attr_primary_thumb.is_none()
+                                && attr_backdrop_thumb.is_none()
+                                && media_thumb.is_none()
+                                && enclosure_thumb.is_none()
                                 && desc_thumb.is_none() =>
                         {
                             desc_thumb = extract_img_src_from_description(&v);
@@ -331,8 +347,11 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 category.clear();
                 pub_date = 0;
                 size_bytes = 0;
-                primary_thumb = None;
-                secondary_thumb = None;
+                attr_primary_thumb = None;
+                attr_primary_is_cover = false;
+                attr_backdrop_thumb = None;
+                media_thumb = None;
+                enclosure_thumb = None;
                 desc_thumb = None;
             }
         } else if in_item {
@@ -359,8 +378,8 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     _ => {}
                 });
                 if enc_type.starts_with("image/") {
-                    if primary_thumb.is_none() {
-                        primary_thumb = normalize_http_thumbnail_url(&enc_url);
+                    if enclosure_thumb.is_none() {
+                        enclosure_thumb = normalize_http_thumbnail_url(&enc_url);
                     }
                 } else {
                     if !enc_url.is_empty() {
@@ -422,26 +441,30 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     }
                 } else if aname == "category" && category.is_empty() {
                     category = aval;
-                } else if matches!(
-                    aname.as_str(),
-                    "coverurl" | "poster" | "thumb" | "thumbnail" | "image"
-                ) {
-                    if primary_thumb.is_none() {
-                        primary_thumb = normalize_http_thumbnail_url(&aval);
+                } else if aname == "coverurl" {
+                    if attr_primary_thumb.is_none() || !attr_primary_is_cover {
+                        if let Some(url) = normalize_http_thumbnail_url(&aval) {
+                            attr_primary_thumb = Some(url);
+                            attr_primary_is_cover = true;
+                        }
                     }
-                } else if aname == "backdropcoverurl" && secondary_thumb.is_none() {
-                    secondary_thumb = normalize_http_thumbnail_url(&aval);
+                } else if matches!(aname.as_str(), "poster" | "thumb" | "thumbnail" | "image") {
+                    if attr_primary_thumb.is_none() {
+                        attr_primary_thumb = normalize_http_thumbnail_url(&aval);
+                    }
+                } else if aname == "backdropcoverurl" && attr_backdrop_thumb.is_none() {
+                    attr_backdrop_thumb = normalize_http_thumbnail_url(&aval);
                 }
             } else if local == "thumbnail" {
-                if primary_thumb.is_none() {
+                if media_thumb.is_none() {
                     for_each_xml_attr(&e, |k, v| {
-                        if k == "url" && primary_thumb.is_none() {
-                            primary_thumb = normalize_http_thumbnail_url(&v);
+                        if k == "url" && media_thumb.is_none() {
+                            media_thumb = normalize_http_thumbnail_url(&v);
                         }
                     });
                 }
             } else if local == "content" {
-                if primary_thumb.is_none() {
+                if media_thumb.is_none() {
                     let mut media_url = String::new();
                     let mut medium = String::new();
                     let mut media_type = String::new();
@@ -452,7 +475,7 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                         _ => {}
                     });
                     if medium == "image" || media_type.starts_with("image/") {
-                        primary_thumb = normalize_http_thumbnail_url(&media_url);
+                        media_thumb = normalize_http_thumbnail_url(&media_url);
                     }
                 }
             } else if !is_empty_event {
@@ -705,6 +728,29 @@ pub async fn fetch_rss_feed_detailed_scheduled(
     fail_fast_on_cooldown: bool,
     track_auth_failures: bool,
 ) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
+    fetch_rss_feed_detailed_scheduled_tracked(
+        cfg,
+        feed,
+        scheduler,
+        cancel,
+        fail_fast_on_cooldown,
+        track_auth_failures,
+        None,
+    )
+    .await
+}
+
+/// Same as [`fetch_rss_feed_detailed_scheduled`], additionally setting `dispatched_flag`
+/// immediately before sending an HTTP request on the wire (after permit acquisition).
+pub async fn fetch_rss_feed_detailed_scheduled_tracked(
+    cfg: &Config,
+    feed: &RssFeedConfig,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    fail_fast_on_cooldown: bool,
+    track_auth_failures: bool,
+    dispatched_flag: Option<Arc<AtomicBool>>,
+) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
     let urls = feed.effective_uris();
     if urls.is_empty() {
         return (
@@ -727,6 +773,7 @@ pub async fn fetch_rss_feed_detailed_scheduled(
             cancel,
             fail_fast_on_cooldown,
             auth_scope,
+            dispatched_flag.clone(),
         )
         .await
         {
@@ -750,6 +797,7 @@ pub async fn fetch_rss_feed_detailed_scheduled(
     (all_entries, errors)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_single_rss_url_scheduled(
     cfg: &Config,
     feed_name: &str,
@@ -758,6 +806,7 @@ async fn fetch_single_rss_url_scheduled(
     cancel: Option<&Arc<Notify>>,
     fail_fast_on_cooldown: bool,
     auth_scope: Option<AuthScopeKey>,
+    dispatched_flag: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<ParsedRssEntry>> {
     let url = url.trim();
     let safe_url = nzbrush_core::config::redact_url_secrets(url);
@@ -770,6 +819,16 @@ async fn fetch_single_rss_url_scheduled(
     validate_credentialed_http_scheme(&parsed_url, url_has_credentials_or_signature(&parsed_url))?;
     let mut redirect_cfg = RedirectRequestConfig::cross_origin_guarded(20, true);
     redirect_cfg.auth_scope = auth_scope.clone();
+    if let Some(flag) = dispatched_flag {
+        let existing_check = redirect_cfg.pre_send_check.take();
+        redirect_cfg.pre_send_check = Some(Arc::new(move || {
+            if let Some(ref check) = existing_check {
+                check()?;
+            }
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+    }
     let mut guarded = send_http_get_scheduled(
         &cfg.proxy,
         url,
@@ -1244,6 +1303,104 @@ mod tests {
         assert_eq!(
             entries[1].thumbnail_url.as_deref(),
             Some("https://cdn.example/safe.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_thumbnail_precedence_is_order_independent() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Media.Before.CoverUrl</title>
+      <guid>prec-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <media:thumbnail url="https://cdn.example/low-res-media.jpg" />
+      <newznab:attr name="coverurl" value="https://cdn.example/hi-res-cover.jpg" />
+    </item>
+    <item>
+      <title>Enclosure.Before.Backdrop</title>
+      <guid>prec-2</guid>
+      <enclosure url="https://cdn.example/enc-image.jpg" length="999" type="image/jpeg" />
+      <enclosure url="https://idx.example/get?id=2" length="4096" type="application/x-nzb" />
+      <newznab:attr name="backdropcoverurl" value="https://cdn.example/backdrop.jpg" />
+    </item>
+    <item>
+      <title>Full.Five.Tier.Reverse.Order</title>
+      <guid>prec-3</guid>
+      <enclosure url="https://idx.example/get?id=3" length="2048" type="application/x-nzb" />
+      <description><![CDATA[<img src="https://cdn.example/tier5-desc.jpg"/>]]></description>
+      <enclosure url="https://cdn.example/tier4-enc.jpg" length="111" type="image/jpeg" />
+      <media:thumbnail url="https://cdn.example/tier3-media.jpg" />
+      <newznab:attr name="backdropcoverurl" value="https://cdn.example/tier2-backdrop.jpg" />
+      <newznab:attr name="thumb" value="https://cdn.example/tier1-thumb.jpg" />
+      <newznab:attr name="coverurl" value="https://cdn.example/tier1-cover.jpg" />
+    </item>
+    <item>
+      <title>Tier3.Beats.Tier4.And.Tier5</title>
+      <guid>prec-4</guid>
+      <enclosure url="https://idx.example/get?id=4" length="2048" type="application/x-nzb" />
+      <description><![CDATA[<img src="https://cdn.example/tier5-desc.jpg"/>]]></description>
+      <enclosure url="https://cdn.example/tier4-enc.jpg" length="111" type="image/jpeg" />
+      <media:thumbnail url="https://cdn.example/tier3-media.jpg" />
+    </item>
+    <item>
+      <title>Tier4.Beats.Tier5</title>
+      <guid>prec-5</guid>
+      <enclosure url="https://idx.example/get?id=5" length="2048" type="application/x-nzb" />
+      <description><![CDATA[<img src="https://cdn.example/tier5-desc.jpg"/>]]></description>
+      <enclosure url="https://cdn.example/tier4-enc.jpg" length="111" type="image/jpeg" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/hi-res-cover.jpg")
+        );
+        assert_eq!(
+            entries[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/backdrop.jpg")
+        );
+        assert_eq!(entries[1].url, "https://idx.example/get?id=2");
+        assert_eq!(entries[1].size_bytes, 4096);
+        assert_eq!(
+            entries[2].thumbnail_url.as_deref(),
+            Some("https://cdn.example/tier1-cover.jpg")
+        );
+        assert_eq!(
+            entries[3].thumbnail_url.as_deref(),
+            Some("https://cdn.example/tier3-media.jpg")
+        );
+        assert_eq!(
+            entries[4].thumbnail_url.as_deref(),
+            Some("https://cdn.example/tier4-enc.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_skips_credentialed_coverurl_and_falls_back_to_clean_media_thumbnail() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Credentialed.Cover.Falls.Back</title>
+      <guid>cred-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <newznab:attr name="coverurl" value="https://cdn.example/cover.jpg?apikey=secret" />
+      <newznab:attr name="backdropcoverurl" value="https://user:pass@cdn.example/backdrop.jpg" />
+      <media:thumbnail url="https://cdn.example/clean-media.jpg" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/clean-media.jpg")
         );
     }
 }

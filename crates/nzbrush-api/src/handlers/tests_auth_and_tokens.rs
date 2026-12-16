@@ -1396,6 +1396,85 @@ async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thu
         "expected quota skip in rss_report: {rss_report:?}"
     );
 
+    // Previewing the saved RSS feed while at quota must also make 0 outbound hits and report the quota error.
+    let preview_saved = api
+        .post_form_json("mode=rss_preview", &[("name", "quota-rss-a")])
+        .await;
+    assert_eq!(
+        preview_saved["status"], true,
+        "preview_saved={preview_saved}"
+    );
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "rss_preview targeting over-quota indexer origin must make 0 outbound HTTP hits"
+    );
+    let preview_errs = preview_saved["preview"]["url_errors"].as_array().unwrap();
+    assert!(
+        preview_errs
+            .iter()
+            .any(|pair| pair[1].as_str().unwrap_or("").contains("API limit reached")),
+        "expected quota error in rss_preview: {preview_saved}"
+    );
+
+    // Disabling Indexer A for Search must NOT disable its shared API quota for RSS poll or RSS preview!
+    let disable_a = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-quota-a"),
+                ("url", &format!("{base_a}/api")),
+                ("enabled", "0"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "1"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(disable_a["status"], true, "disable_a={disable_a}");
+
+    let rss_report_disabled = engine.poll_rss(false).await.unwrap();
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "RSS poll must still enforce shared quota after indexer is disabled for search"
+    );
+    assert!(
+        rss_report_disabled
+            .feeds_failed
+            .iter()
+            .any(|(name, msg)| name == "quota-rss-a" && msg.contains("API limit reached")),
+        "expected quota skip after disabling indexer: {rss_report_disabled:?}"
+    );
+
+    let preview_draft_disabled = api
+        .post_form_json(
+            "mode=rss_preview",
+            &[
+                ("name", "draft-quota-a"),
+                ("uri", &format!("{base_a}/rss?t=2000&apikey={KEY_A}")),
+            ],
+        )
+        .await;
+    assert_eq!(
+        preview_draft_disabled["status"], true,
+        "preview_draft_disabled={preview_draft_disabled}"
+    );
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        1,
+        "draft rss_preview must still enforce shared quota after indexer is disabled for search"
+    );
+    let draft_errs = preview_draft_disabled["preview"]["url_errors"]
+        .as_array()
+        .unwrap();
+    assert!(
+        draft_errs
+            .iter()
+            .any(|pair| pair[1].as_str().unwrap_or("").contains("API limit reached")),
+        "expected quota error in draft rss_preview: {preview_draft_disabled}"
+    );
+
     handle_a.abort();
     handle_b.abort();
 }
