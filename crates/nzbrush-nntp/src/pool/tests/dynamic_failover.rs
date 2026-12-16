@@ -885,3 +885,94 @@ async fn body_480_requests_auth_instead_of_failing_the_article() {
     assert_eq!(summary.cancelled_items.len(), 1);
     assert!(results.is_empty());
 }
+
+#[tokio::test]
+async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
+    let warm = "<warm@test>";
+    let missing = "<missing@test>";
+    let primary = MockServerState::raw(HashMap::from([(
+        warm.into(),
+        encode_test_yenc(b"warm", "a.bin"),
+    )]))
+    .into_arc();
+    let backup = MockServerState::raw(HashMap::from([(
+        missing.into(),
+        encode_test_yenc(b"paid", "b.bin"),
+    )]))
+    .into_arc();
+    let (port0, _srv0) = spawn_mock_nntp(primary.clone()).await;
+    let (port1, _srv1) = spawn_mock_nntp(backup.clone()).await;
+    let mut main = make_server_cfg("main", port0, 0, 1, 2);
+    main.retention_days = 10;
+    main.send_group = true;
+    let pool = Arc::new(ProviderPool::new(
+        vec![main, make_server_cfg("paid", port1, 10, 1, 2)],
+        ProxyConfig::default(),
+        2,
+        2,
+        0,
+        &[],
+    ));
+    let (tx, rx) = mpsc::channel(8);
+    let (out, mut results) = mpsc::channel(8);
+    let control = StreamControl::new();
+    let stream = control.clone().with_tail_stop(Arc::default());
+    let task = tokio::spawn(async move {
+        pool.fetch_stream_ordered(
+            rx,
+            FetchStreamOptions {
+                decode_yenc: true,
+                ..Default::default()
+            },
+            out,
+            stream,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let item = |id, mid| {
+            let mut w = make_dyn_item(id, mid);
+            w.group = Some("alt.test".into());
+            w
+        };
+        assert!(!control.try_dispatch_hedge(item(1, warm), None));
+        tx.send((item(0, warm), None, None)).await.unwrap();
+        assert!(results.recv().await.unwrap().outcome.is_ok());
+        while control.idle_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut excluded = item(1, missing);
+        excluded.excluded_servers.push("main".into());
+        assert!(!control.try_dispatch_hedge(excluded, None));
+        assert!(!control.try_dispatch_hedge(item(1, missing), Some(1)));
+        assert!(!control.try_dispatch_hedge(make_dyn_item(1, missing), None));
+        assert!(control.try_dispatch_hedge(item(1, missing), None));
+        let copy = results.recv().await.unwrap();
+        assert_eq!(copy.id, 1);
+        assert_eq!(copy.provider_id, "main");
+        assert!(matches!(copy.outcome, Err(NntpError::ArticleNotFound)));
+        assert!(backup.requests_per_id.lock().is_empty());
+        while control.idle_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(control.try_dispatch_hedge(item(2, warm), None));
+        let success = results.recv().await.unwrap();
+        assert_eq!(success.id, 2);
+        assert_eq!(success.decoded.unwrap().unwrap().data, b"warm");
+        assert_eq!(primary.connections_accepted.load(Ordering::Relaxed), 1);
+        // Ordinary work still gets normal failover, even with a high-bit ID.
+        tx.send((item(usize::MAX, missing), None, None))
+            .await
+            .unwrap();
+        let normal = results.recv().await.unwrap();
+        assert_eq!(normal.id, usize::MAX);
+        assert_eq!(normal.provider_id, "paid");
+        assert!(normal.outcome.is_ok());
+        drop(tx);
+        let summary = task.await.unwrap();
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(control.idle_connections(), 0);
+    })
+    .await
+    .unwrap();
+}

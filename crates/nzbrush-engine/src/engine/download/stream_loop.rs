@@ -752,11 +752,7 @@ impl NzbEngine {
                         segments_total,
                         wire_max_inflight.saturating_sub(in_flight_segments),
                         wire_byte_ceiling.saturating_sub(in_flight_budget_bytes),
-                        |work, date| {
-                            work_tx
-                                .as_ref()
-                                .is_some_and(|tx| tx.try_send((work, date, None)).is_ok())
-                        },
+                        |work, date| control.try_dispatch_hedge(work, date),
                         &mut telemetry,
                     );
                     if !stopped_reasons.is_empty() {

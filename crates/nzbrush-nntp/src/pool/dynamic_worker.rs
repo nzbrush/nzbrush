@@ -238,6 +238,11 @@ impl ProviderPool {
             (&control, &internal_stop),
         );
         let send_group = env.send_group();
+        let hedge_eligible = g_idx == 0
+            && !high_priority
+            && decode_yenc_inline
+            && control.tail_stop.is_some()
+            && !self.is_backup_priority_provider(&provider);
         let initial_depth = provider.target_pipeline_depth().max(1);
 
         let mut permit = WorkerPermit::new(&provider);
@@ -314,6 +319,7 @@ impl ProviderPool {
             }
 
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
+            let mut hedge = None;
             let mut hp_preempted = false;
             let mut shrink_triggered = false;
             if !is_dynamic_stop_sending(&control, &internal_stop) {
@@ -372,6 +378,13 @@ impl ProviderPool {
                                     &internal_stop,
                                     &feeder_done,
                                 ) => res,
+                                // Last in the biased select: only advertise after
+                                // ordinary work, preemption and shrink all park.
+                                h = control.wait_hedge(&provider, &active_group, &result_tx),
+                                    if has_open_conn && hedge_eligible => {
+                                    hedge = Some(h);
+                                    None
+                                }
                             }
                         } else if holds_permit {
                             tokio::select! {
@@ -465,7 +478,31 @@ impl ProviderPool {
                 env.cancel_unsent(&mut to_send);
             }
 
-            if local_in_flight.is_empty() && to_send.is_empty() {
+            if let Some(h) = &hedge {
+                if is_dynamic_stop_sending(&control, &internal_stop)
+                    || provider.has_high_priority_waiters()
+                    || provider.has_shrink_debt()
+                    || self.is_backup_priority_provider(&provider)
+                    || !provider.is_available(h.date)
+                {
+                    continue;
+                }
+                let c = conn.as_mut().expect("hedges only use warm connections");
+                c.clear_queued_commands();
+                c.queue_body_command(&h.work.item.message_id);
+                let sent = tokio::select! {
+                    biased;
+                    _ = wait_dynamic_abort_reads(&control, &internal_stop) => false,
+                    result = c.flush_commands() => result.is_ok(),
+                };
+                if !sent {
+                    conn = None;
+                    active_group = None;
+                    prev_reply_done_at = None;
+                    provider.record_conn_closed();
+                    continue;
+                }
+            } else if local_in_flight.is_empty() && to_send.is_empty() {
                 if shrink_triggered && !is_dynamic_stop_sending(&control, &internal_stop) {
                     continue;
                 }
@@ -772,14 +809,17 @@ impl ProviderPool {
                 }
             }
 
-            if local_in_flight.is_empty() {
+            if hedge.is_none() && local_in_flight.is_empty() {
                 continue;
             }
 
             // Step 3: Read ONE reply from the head of `local_in_flight`.
             // Note: races ONLY against `abort_reads` (NOT `stop_sending`), so commands already
             // written to the socket drain cleanly on pause without losing or re-requesting articles!
-            let expected_bytes = local_in_flight.front().unwrap().item.expected_bytes;
+            let expected_bytes = hedge.as_ref().map_or_else(
+                || local_in_flight.front().unwrap().item.expected_bytes,
+                |h| h.work.item.expected_bytes,
+            );
             let c = conn
                 .as_mut()
                 .expect("connection must be active while commands are in flight");
@@ -870,6 +910,55 @@ impl ProviderPool {
                 provider.record_conn_closed();
                 break;
             };
+
+            // Reuse the bounded decoder but settle the speculative request
+            // locally. A copy cannot initiate retries or change stream policy.
+            if let Some(mut h) = hedge {
+                if !healthy {
+                    conn = None;
+                    active_group = None;
+                    provider.record_conn_closed();
+                }
+                prev_reply_done_at = None;
+                provider.on_article_tried();
+                let (outcome, decoded) = match outcome {
+                    Ok((bytes, body, decoded)) => {
+                        if let Some(p) = body_permit.as_mut() {
+                            p.adjust_to(
+                                decoded
+                                    .as_ref()
+                                    .and_then(|d| d.as_ref().ok())
+                                    .map_or(0, |f| f.data.len()),
+                            );
+                        }
+                        if decoded.as_ref().is_some_and(Result::is_ok) {
+                            provider.on_article_success(bytes, Timestamp::now());
+                        } else {
+                            provider.on_article_failed();
+                            provider.record_bytes_at(bytes, Timestamp::now());
+                        }
+                        self.record_downloaded_bytes(bytes, &control, &internal_stop)
+                            .await;
+                        (Ok(body), decoded)
+                    }
+                    Err(err) => {
+                        provider.on_article_failed();
+                        (Err(err), None)
+                    }
+                };
+                let result = FetchWorkResult {
+                    id: h.work.item.id,
+                    message_id: std::mem::take(&mut h.work.item.message_id),
+                    provider_id: env.srv_name().to_owned(),
+                    outcome,
+                    decoded,
+                    wire_bytes,
+                    tried_providers: vec![env.srv_name().to_owned()],
+                    memory_permit: body_permit,
+                };
+                h.finish(result);
+                continue;
+            }
 
             let status_received_at = conn.as_ref().and_then(|c| c.last_status_received_at());
             let reply_done_at = Instant::now();

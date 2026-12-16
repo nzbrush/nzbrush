@@ -95,7 +95,7 @@ impl TailHedges {
                 excluded_servers: meta.excluded_servers.clone(),
             };
             if !send(work, meta.post_date) {
-                break;
+                continue;
             }
             slab.tail_started = true;
             self.pairs.insert(

@@ -4,6 +4,7 @@ mod dynamic_error;
 mod dynamic_stream;
 mod dynamic_worker;
 mod health;
+mod hedge;
 mod runtime;
 mod slots;
 mod stats;
@@ -114,6 +115,7 @@ pub struct StreamControl {
     pub notify: Arc<Notify>,
     starvation_tracker: Arc<StarvationWaitTracker>,
     retrying_tracker: Arc<RetryingWorkTracker>,
+    idle_primary: Arc<hedge::IdlePrimary>,
     tail_stop: Option<Arc<AtomicBool>>,
 }
 
@@ -131,13 +133,9 @@ impl StreamControl {
             notify: Arc::new(Notify::new()),
             starvation_tracker: Arc::new(StarvationWaitTracker::new()),
             retrying_tracker: Arc::new(RetryingWorkTracker::new()),
+            idle_primary: Arc::default(),
             tail_stop: None,
         }
-    }
-
-    #[inline]
-    pub fn idle_connections(&self) -> usize {
-        self.starvation_tracker.idle_connections()
     }
 
     /// Private to one ordered stream. Stop redundant socket reads without

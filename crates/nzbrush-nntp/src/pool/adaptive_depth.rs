@@ -105,10 +105,6 @@ impl Default for StarvationWaitTracker {
 }
 
 impl StarvationWaitTracker {
-    pub(super) fn idle_connections(&self) -> usize {
-        self.state.lock().active_waiters
-    }
-
     pub(super) fn new() -> Self {
         Self {
             current_phase: AtomicU8::new(StarvationPhase::Runnable as u8),
