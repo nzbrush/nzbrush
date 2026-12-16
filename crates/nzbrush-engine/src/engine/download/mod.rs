@@ -7,6 +7,7 @@ mod par2_finalize;
 mod prepare;
 mod stream_loop;
 mod summary;
+mod tail_hedges;
 
 use async_finalize::PendingFinalizingFile;
 #[cfg(test)]
@@ -256,6 +257,9 @@ struct DownloadPipelineTelemetry {
     extra_admissions: u64,
     du_lookahead_admissions: usize,
     du_promoted_retries: usize,
+    hedges_sent: usize,
+    hedges_won: usize,
+    hedge_estimated_bytes: usize,
     work_chan_full_hits: u64,
     decoded_inline_segs: u64,
     decoded_blocking_segs: u64,
@@ -839,6 +843,9 @@ impl NzbEngine {
             extra_admissions = telemetry.extra_admissions,
             du_lookahead_admissions = telemetry.du_lookahead_admissions,
             du_promoted_retries = telemetry.du_promoted_retries,
+            hedges_sent = telemetry.hedges_sent,
+            hedges_won = telemetry.hedges_won,
+            hedge_estimated_bytes = telemetry.hedge_estimated_bytes,
             work_chan_full_hits = telemetry.work_chan_full_hits,
             decoded_inline_segs = telemetry.decoded_inline_segs,
             decoded_blocking_segs = telemetry.decoded_blocking_segs,
@@ -1137,6 +1144,8 @@ struct SegmentDispatchMeta {
 struct SegmentDispatchSlab {
     slots: Vec<Option<SegmentDispatchMeta>>,
     free_ids: Vec<usize>,
+    // Do not recycle IDs while losing wire responses may still arrive.
+    tail_started: bool,
     live_len: usize,
 }
 
@@ -1187,7 +1196,9 @@ impl SegmentDispatchSlab {
             .take()
             .expect("valid live dispatch_meta slot");
         self.live_len -= 1;
-        self.free_ids.push(id);
+        if !self.tail_started {
+            self.free_ids.push(id);
+        }
         meta
     }
 
@@ -1337,7 +1348,7 @@ mod tests {
         );
     }
 
-    fn make_test_dispatch_meta(
+    pub(super) fn make_test_dispatch_meta(
         file_index: usize,
         seg_number: u32,
         group: Option<&Arc<str>>,

@@ -316,7 +316,7 @@ impl ProviderPool {
         );
 
         let max_tries = self.max_art_tries.load(Ordering::Relaxed).max(1);
-        let internal_stop = Arc::new(AtomicBool::new(false));
+        let internal_stop = control.tail_stop.clone().unwrap_or_default();
         let feeder_done = Arc::new(AtomicBool::new(false));
         let num_groups = prio_groups.len();
         let group_sizes: Vec<usize> = prio_groups.iter().map(|g| g.len()).collect();

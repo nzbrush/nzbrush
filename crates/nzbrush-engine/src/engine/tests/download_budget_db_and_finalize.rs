@@ -1779,3 +1779,92 @@ async fn large_segments_missing_size_hints_and_noninline_strictly_respect_decode
         assert_eq!(snap.decode_budget.used_bytes(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedged_tail_completes_without_waiting_for_stalled_original() {
+    let data = deterministic_payload(418, 128 * 16384);
+    let (xml, bodies, mids) = build_yenc_nzb("hedge", &[("hedge.bin", &data, 16384)]);
+    let last = mids[0].last().unwrap();
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid_once(last.clone())
+        .delay(Duration::from_millis(4))
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 4)
+        .configure(|cfg| {
+            cfg.max_inflight_articles = 4;
+            cfg.articles_per_request = 2;
+            cfg.servers[0].articles_per_request = Some(2);
+        })
+        .build();
+    let run = tokio::time::timeout(
+        Duration::from_secs(8),
+        engine.add_and_run_idle("hedge.nzb", &xml, AddJobOptions::default()),
+    )
+    .await;
+    srv.release_all();
+    let id = run.expect("losing socket blocked stream completion");
+    let hist = engine.assert_history_completed(&id);
+    assert_eq!(std::fs::read(&hist.storage).unwrap(), data);
+    assert_eq!(srv.body_calls(), 129);
+    assert_eq!(srv.request_count_for(last), 2);
+    assert!(srv.peak_concurrent_bodies() <= 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedged_tail_pause_while_both_requests_are_stalled() {
+    let data = deterministic_payload(419, 128 * 16384);
+    let (xml, bodies, mids) = build_yenc_nzb("pausehedge", &[("hedge.bin", &data, 16384)]);
+    let last = mids[0].last().unwrap();
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid(last.clone())
+        .delay(Duration::from_millis(4))
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_write(true)
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 4)
+        .configure(|cfg| {
+            cfg.max_inflight_articles = 4;
+            cfg.articles_per_request = 2;
+            cfg.servers[0].articles_per_request = Some(2);
+        })
+        .build();
+    engine.set_pause_drain_grace(Some(Duration::from_millis(120)));
+    let id = engine
+        .add_nzb_simple(
+            "pausehedge.nzb",
+            xml.as_bytes(),
+            "PauseHedge",
+            PostProcessLevel::Download,
+        )
+        .await;
+    let eng = Arc::clone(&engine);
+    let dl = tokio::spawn(async move { eng.download_next_job().await });
+    tokio::time::timeout(
+        Duration::from_secs(7),
+        srv.wait_for_body_calls_at_least(129),
+    )
+    .await
+    .unwrap();
+    assert_eq!(srv.request_count_for(last), 2);
+    engine.pause_global(Some("slow tail".into())).await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), dl)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap());
+    assert_eq!(engine.diagnostics().active_connections, 0);
+    srv.release_all();
+    engine.resume_global().await;
+    engine.run_until_idle().await.unwrap();
+    let hist = engine.assert_history_completed(&id);
+    assert_eq!(std::fs::read(&hist.storage).unwrap(), data);
+    assert_eq!(srv.request_count_for(last), 3);
+}

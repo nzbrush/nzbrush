@@ -114,6 +114,7 @@ pub struct StreamControl {
     pub notify: Arc<Notify>,
     starvation_tracker: Arc<StarvationWaitTracker>,
     retrying_tracker: Arc<RetryingWorkTracker>,
+    tail_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Default for StreamControl {
@@ -130,7 +131,20 @@ impl StreamControl {
             notify: Arc::new(Notify::new()),
             starvation_tracker: Arc::new(StarvationWaitTracker::new()),
             retrying_tracker: Arc::new(RetryingWorkTracker::new()),
+            tail_stop: None,
         }
+    }
+
+    #[inline]
+    pub fn idle_connections(&self) -> usize {
+        self.starvation_tracker.idle_connections()
+    }
+
+    /// Private to one ordered stream. Stop redundant socket reads without
+    /// signalling a job pause to disk, DB or the postprocessing phase.
+    pub fn with_tail_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.tail_stop = Some(stop);
+        self
     }
 
     #[inline]

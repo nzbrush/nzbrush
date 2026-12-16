@@ -288,7 +288,9 @@ impl NzbEngine {
             max_inflight_hint: Some(wire_max_inflight),
         };
         let pool_clone = self.pool.clone();
-        let control_for_stream = control.clone();
+        let tail_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let control_for_stream = control.clone().with_tail_stop(tail_stop.clone());
+        let mut hedges = super::tail_hedges::TailHedges::default();
         let stream_handle = tokio::spawn(async move {
             pool_clone
                 .fetch_stream_ordered(work_rx, stream_opts, res_tx, control_for_stream)
@@ -671,9 +673,9 @@ impl NzbEngine {
                         let resident_payload_bytes = decode_budget.used_bytes();
                         let reasons = BudgetBlockReasons::from_conditions(
                             disk_budget_ok,
-                            in_flight_segments,
+                            in_flight_segments + hedges.extra,
                             wire_max_inflight,
-                            in_flight_budget_bytes,
+                            in_flight_budget_bytes + hedges.extra_bytes,
                             next_budget,
                             wire_byte_ceiling,
                             resident_payload_bytes,
@@ -734,6 +736,27 @@ impl NzbEngine {
                             }
                         }
                     }
+                    hedges.dispatch(
+                        &mut dispatch_meta,
+                        &control,
+                        effective_depth >= 2
+                            && pending_files.is_empty()
+                            && ready_to_send.is_empty()
+                            && decode_tasks.is_empty()
+                            && disk_budget_ok
+                            && !control.is_stop_sending()
+                            && decode_budget.used_bytes() < pipeline_limits.inflight_byte_budget,
+                        in_flight_segments,
+                        segments_total,
+                        wire_max_inflight.saturating_sub(in_flight_segments),
+                        wire_byte_ceiling.saturating_sub(in_flight_budget_bytes),
+                        |work, date| {
+                            work_tx
+                                .as_ref()
+                                .is_some_and(|tx| tx.try_send((work, date, None)).is_ok())
+                        },
+                        &mut telemetry,
+                    );
                     if !stopped_reasons.is_empty() {
                         if dispatched_this_step == 0 {
                             telemetry.record(TelemetryEvent::BudgetThrottleHit);
@@ -764,6 +787,10 @@ impl NzbEngine {
                     && in_flight_segments == 0
                     && decode_tasks.is_empty()
                 {
+                    if hedges.extra > 0 {
+                        tail_stop.store(true, Ordering::SeqCst);
+                        control.notify.notify_waiters();
+                    }
                     work_tx.take();
                 }
             }
@@ -828,9 +855,9 @@ impl NzbEngine {
 
             let resident_for_wait = decode_budget.used_bytes();
             let has_dispatch_budget_headroom = disk_ok_for_wait
-                && (in_flight_segments == 0
-                    || (in_flight_segments < wire_max_inflight
-                        && in_flight_budget_bytes < wire_byte_ceiling
+                && (in_flight_segments + hedges.extra == 0
+                    || (in_flight_segments + hedges.extra < wire_max_inflight
+                        && in_flight_budget_bytes + hedges.extra_bytes < wire_byte_ceiling
                         && resident_for_wait < pipeline_limits.inflight_byte_budget));
             let handle_permits_available = (active_files.is_empty()
                 && pending_finalizations.is_empty())
@@ -865,12 +892,13 @@ impl NzbEngine {
                 && work_tx.is_some()
                 && disk_ok_for_wait
                 && ready_to_send.front().is_some_and(|&(_, b)| {
-                    in_flight_segments == 0
-                        || (in_flight_budget_bytes.saturating_add(b) <= wire_byte_ceiling
-                            && in_flight_segments < wire_max_inflight)
+                    in_flight_segments + hedges.extra == 0
+                        || (in_flight_budget_bytes.saturating_add(b) + hedges.extra_bytes
+                            <= wire_byte_ceiling
+                            && in_flight_segments + hedges.extra < wire_max_inflight)
                 });
             let can_feed_wait = can_feed_wire
-                && (in_flight_segments == 0
+                && (in_flight_segments + hedges.extra == 0
                     || resident_for_wait < pipeline_limits.inflight_byte_budget);
             let wait_decode_budget = can_feed_wire
                 && in_flight_segments > 0
@@ -1070,7 +1098,16 @@ impl NzbEngine {
                 StepEvent::Received(None) => {
                     rx_closed = true;
                 }
-                StepEvent::Received(Some(work_res)) => {
+                StepEvent::Received(Some(mut work_res)) => {
+                    if !hedges.accept(
+                        &mut work_res,
+                        &dispatch_meta,
+                        &streaming_par2,
+                        &active_files,
+                        &mut telemetry,
+                    ) {
+                        continue;
+                    }
                     let received_at = Instant::now();
                     last_progress_at = received_at;
                     last_stall_warn_at = None;
@@ -1958,9 +1995,18 @@ impl NzbEngine {
 
         // Clean shutdown of stream & decode tasks
         work_tx.take();
+        if hedges.extra > 0 {
+            // The consumer is exiting early (for example a provider pause).
+            // A peer still waiting for a BODY must not delay teardown.
+            tail_stop.store(true, Ordering::SeqCst);
+            control.notify.notify_waiters();
+        }
         drop(rx);
         drop(decode_tasks);
-        let summary = stream_handle.await.unwrap_or_default();
+        let mut summary = stream_handle.await.unwrap_or_default();
+        summary
+            .cancelled_items
+            .retain(|item| !hedges.redundant(item.id));
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
         telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
