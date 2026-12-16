@@ -561,6 +561,8 @@ impl NzbEngine {
                                 Instant::now(),
                                 Reading {
                                     signal: Signal::Handles,
+                                    disk_p95_ms: (telemetry.disk_write_hist.total_ops > 0)
+                                        .then(|| telemetry.disk_write_hist.p95_ms()),
                                     request_limit: wire_max_inflight,
                                     decode_bytes: decode_budget.used_bytes(),
                                     decode_limit: decode_budget.budget().capacity_bytes(),
@@ -994,9 +996,13 @@ impl NzbEngine {
                         decode_limit: decode_budget.budget().capacity_bytes(),
                         disk_p95_ms: (telemetry.disk_write_hist.total_ops > 0)
                             .then(|| telemetry.disk_write_hist.p95_ms()),
-                        response_gap_ms: telemetry.last_primary_request_at.map(|at| {
-                            select_started.saturating_duration_since(at).as_millis() as u64
-                        }),
+                        response_gap_ms: if in_flight_segments > decode_tasks.len() {
+                            Some(gap.as_millis() as u64)
+                        } else {
+                            telemetry.last_primary_request_at.map(|at| {
+                                select_started.saturating_duration_since(at).as_millis() as u64
+                            })
+                        },
                     },
                 );
             }

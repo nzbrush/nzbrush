@@ -50,7 +50,7 @@ pub struct DownloadPressure {
 
 struct Window {
     id: String,
-    reading: Reading,
+    current: Option<(Instant, Reading)>,
     history: VecDeque<(Instant, Signal)>,
 }
 
@@ -73,7 +73,7 @@ impl Registry {
             key,
             Window {
                 id: id.to_owned(),
-                reading: Reading::default(),
+                current: None,
                 history: VecDeque::with_capacity(61),
             },
         );
@@ -89,7 +89,8 @@ impl Registry {
             .lock()
             .values()
             .filter_map(|w| {
-                let (at, signal) = *w.history.back()?;
+                let (at, reading) = w.current?;
+                let signal = reading.signal;
                 let age = now.saturating_duration_since(at);
                 // A handle acquisition is an explicit interruptible await. Otherwise
                 // stale observations (e.g. a stalled event loop) are not evidence.
@@ -105,7 +106,7 @@ impl Registry {
                 let matching_samples = history.by_ref().filter(|(_, s)| *s == signal).count();
                 Some(DownloadPressure {
                     nzo_id: w.id.clone(),
-                    reading: w.reading,
+                    reading,
                     samples,
                     matching_samples,
                     observation_ms: at.saturating_duration_since(first).as_millis() as u64,
@@ -135,7 +136,7 @@ impl Probe<'_> {
             w.history.pop_front();
         }
         w.history.push_back((now, reading.signal));
-        w.reading = reading;
+        w.current = Some((now, reading));
     }
 
     pub fn clear_handle_wait(&mut self) {
@@ -145,8 +146,7 @@ impl Probe<'_> {
             .lock()
             .get_mut(&self.key)
             .expect("registered stream")
-            .history
-            .clear();
+            .current = None;
     }
 }
 
@@ -207,6 +207,19 @@ mod tests {
         assert_eq!((rows[0].samples, rows[0].matching_samples), (60, 30));
         assert_eq!(rows[1].samples, 1);
         assert_eq!(registry.snapshot(now + WINDOW).len(), 1);
+        a.record(
+            now + PERIOD,
+            Reading {
+                signal: Signal::Handles,
+                ..Default::default()
+            },
+        );
+        a.clear_handle_wait();
+        assert_eq!(registry.snapshot(now + PERIOD).len(), 1);
+        a.record(now + PERIOD * 2, Reading::default());
+        let resumed = &registry.snapshot(now + PERIOD * 2)[0];
+        assert_eq!(resumed.samples, 60);
+        assert_eq!(resumed.reading.signal, Signal::Unknown);
         b.clear_handle_wait();
         assert!(registry.snapshot(now + WINDOW).is_empty());
         drop(a);

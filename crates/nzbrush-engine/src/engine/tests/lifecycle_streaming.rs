@@ -1506,7 +1506,12 @@ async fn hedged_tail_steady_progress_does_not_duplicate_articles() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_pressure_reports_gated_tail_then_clears_on_exit() {
-    let data = deterministic_payload(409, 2 * 16384);
+    check_gated_response(1).await;
+    check_gated_response(2).await;
+}
+
+async fn check_gated_response(articles: usize) {
+    let data = deterministic_payload(409, articles * 16384);
     let (xml, bodies, mids) = build_yenc_nzb("pressure", &[("pressure.bin", &data, 16384)]);
     let srv = MockNntpTestServer::builder(bodies)
         .gate_mid(mids[0].last().unwrap().clone())
@@ -1531,7 +1536,7 @@ async fn live_pressure_reports_gated_tail_then_clears_on_exit() {
     let eng = Arc::clone(&engine);
     let task = tokio::spawn(async move { eng.download_next_job().await });
     tokio::time::timeout(Duration::from_secs(10), async {
-        srv.wait_for_body_calls_at_least(2).await;
+        srv.wait_for_body_calls_at_least(articles).await;
         loop {
             if let Some(row) = engine.download_pressure().first() {
                 let row = serde_json::to_value(row).unwrap();
