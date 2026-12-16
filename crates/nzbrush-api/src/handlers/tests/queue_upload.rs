@@ -260,6 +260,7 @@ async fn test_history_status_and_server_stats_schema() {
 
     let st_resp = api.get_json("mode=fullstatus").await;
     let st = &st_resp["status"];
+    assert_eq!(st["commit_id"], json!(option_env!("NZBRUSH_GIT_COMMIT")));
     assert_eq!(st["confighelpuri"], "");
     assert!(st["new_release"].is_null());
     assert!(st["new_rel_url"].is_null());

@@ -68,6 +68,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
 
     obj.extend(json_map! {
         "uptime": process_uptime(),
+        "commit_id": option_env!("NZBRUSH_GIT_COMMIT"),
         "color_scheme": cfg.ui_color_scheme,
         "ui_theme": cfg.ui_theme,
         "confighelpuri": "",

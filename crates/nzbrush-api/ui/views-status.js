@@ -313,8 +313,9 @@
       }
     }
 
+    const commit = s.commit_id ? ` <span title="${esc(s.commit_id)}">(${esc(s.commit_id.slice(0, 7))})</span>` : "";
     const diagHtml = `
-      <tr><th>${esc(I18N.t("Version / PID"))}</th><td class="mono">v${esc(s.version)} · PID ${esc(s.pid)} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
+      <tr><th>${esc(I18N.t("Version / PID"))}</th><td class="mono">v${esc(s.version)}${commit} · PID ${esc(s.pid)} · ${esc(I18N.t("Uptime"))} ${esc(s.uptime)}</td></tr>
       <tr><th>${esc(I18N.t("Timezone"))}</th><td class="mono">${esc(s.timezone || "Local")}</td></tr>
       <tr><th>${esc(I18N.t("Active Config File"))}</th><td class="mono">${esc(s.configfn)} ${s.configfn_explicit ? `<span class="pill ok">${esc(I18N.t("CLI / explicit"))}</span>` : `<span class="pill">${esc(I18N.t("default admin_dir"))}</span>`}</td></tr>
       <tr><th>${esc(I18N.t("Temp Folder Free"))}</th><td>${esc(s.diskspace1_norm || s.diskspace1 + " GB")} / ${esc(s.diskspacetotal1)} GB <div class="muted mono">${esc(s.downloaddir)}</div></td></tr>

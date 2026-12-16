@@ -7,6 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
 
+ARG NZBRUSH_BUILD_COMMIT
 RUN cargo build --release --locked -p nzbrush-cli --bin nzbrush \
     && strip /src/target/release/nzbrush
 
