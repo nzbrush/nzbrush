@@ -5,7 +5,7 @@ impl NzbEngine {
     // Queue & Control Operations
     // =========================================================================
 
-    pub(super) fn stop_active_streams_global(&self) {
+    fn stop_active_streams_global(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
             if !entry.is_force {
@@ -103,7 +103,7 @@ impl NzbEngine {
         }
     }
 
-    fn stop_all_active_streams(&self) {
+    pub(super) fn stop_all_active_streams(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
             entry.control.request_stop_sending();
@@ -1145,7 +1145,7 @@ impl NzbEngine {
     }
 
     pub(super) fn should_pause_download(&self, job: &JobRecord) -> bool {
-        if self.paused_jobs.contains(&job.nzo_id) {
+        if self.is_quota_paused() || self.paused_jobs.contains(&job.nzo_id) {
             return true;
         }
         let global_paused = self.is_global_paused();
@@ -1748,6 +1748,36 @@ mod tests {
         };
         engine.store.insert_job(&job, &nzb).expect("insert job");
         job
+    }
+
+    #[tokio::test]
+    async fn global_quota_stops_force_streams_and_notifies_once_per_hold() {
+        let (dir, engine) = build_test_engine();
+        engine.update_config(|cfg| {
+            cfg.quota_period = nzbrush_core::config::QuotaPeriod::Day;
+            cfg.quota_size_bytes = 100;
+            cfg.quota_resume = true;
+        });
+        let job = insert_test_job(&engine, dir.path(), "forced", "Movies", Priority::Force);
+        let control = StreamControl::new();
+        engine.active_streams.lock().push(ActiveStreamEntry {
+            id: 1,
+            nzo_id: job.nzo_id.clone(),
+            category_lower: "movies".into(),
+            is_force: true,
+            control: control.clone(),
+        });
+        assert!(engine.update_quota(Timestamp::now, 100, false, false));
+        assert!(control.is_stop_sending());
+        assert!(engine.should_pause_download(&job));
+        assert!(engine.select_next_downloadable_job().unwrap().is_none());
+        assert!(engine.claim_quota_notification());
+        assert!(engine.update_quota(Timestamp::now, 10, false, false));
+        assert!(!engine.claim_quota_notification());
+        engine.reset_quota();
+        assert!(!engine.should_pause_download(&job));
+        assert!(engine.update_quota(Timestamp::now, 100, false, false));
+        assert!(engine.claim_quota_notification());
     }
 
     #[tokio::test]

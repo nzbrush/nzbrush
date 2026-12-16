@@ -20,6 +20,7 @@ pub(super) struct Usage {
     key: i64,
     used: u64,
     exhausted: bool,
+    notify_pending: bool,
     saved: (i64, u64, bool),
     saved_at: i64,
 }
@@ -31,6 +32,7 @@ impl Usage {
             key,
             used,
             exhausted,
+            notify_pending: false,
             saved: (key, used, exhausted),
             saved_at: 0,
         })
@@ -50,6 +52,10 @@ impl Drop for Checkpoint<'_> {
 }
 
 impl NzbEngine {
+    pub(super) fn claim_quota_notification(&self) -> bool {
+        std::mem::take(&mut self.download_quota.lock().notify_pending)
+    }
+
     // Serialize counter changes with SQLite checkpoints, including concurrent resets.
     // Batch ordinary writes to one per second but persist holds and rollover immediately.
     pub(super) fn update_quota(
@@ -93,6 +99,9 @@ impl NzbEngine {
         let exhausted = limit > 0 && q.used >= limit;
         let was_held = self.quota_paused.load(Ordering::SeqCst);
         q.exhausted = exhausted;
+        if !exhausted || !was_held {
+            q.notify_pending = exhausted && bytes > 0;
+        }
         // A change in policy starts a fresh bucket, not an automatic calendar reset.
         if previous_exhausted
             && !exhausted
@@ -115,6 +124,9 @@ impl NzbEngine {
             }
         }
         drop(q);
+        if !was_held && exhausted {
+            self.stop_all_active_streams();
+        }
         if was_held && !exhausted {
             let mut reason = self.last_pause_reason.lock();
             if !self.is_global_paused() && !self.provider_auth_paused.load(Ordering::SeqCst) {

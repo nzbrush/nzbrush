@@ -327,7 +327,7 @@ impl NzbEngine {
     /// Pick the next downloadable job respecting global pause, category pause, item pause,
     /// `Force` priority bypass, propagation delay, `top_only`, and jobs already in PP/active download.
     pub(super) fn select_next_downloadable_job(&self) -> Result<Option<JobRecord>> {
-        if self.is_shutdown_requested() {
+        if self.is_quota_paused() || self.is_shutdown_requested() {
             return Ok(None);
         }
         if self.provider_auth_paused.load(Ordering::SeqCst) {
@@ -923,10 +923,11 @@ impl NzbEngine {
                 );
                 job.status = JobStatus::Queued;
                 self.store.update_job_progress(&job)?;
-                if !self.update_quota(Timestamp::now, 0, false, true) {
+                if !self.update_quota(Timestamp::now, 0, false, true)
+                    || !self.claim_quota_notification()
+                {
                     return Ok(true);
                 }
-                self.stop_active_streams_global();
                 self.notifier
                     .dispatch(
                         &cfg,
