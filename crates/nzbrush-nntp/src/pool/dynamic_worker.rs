@@ -979,7 +979,12 @@ impl ProviderPool {
                         (Ok(body), decoded)
                     }
                     Err(err) => {
-                        provider.on_article_failed();
+                        // Match ordinary BODY accounting without retrying a copy.
+                        match &err {
+                            NntpError::ArticleNotFound => provider.on_article_not_found(),
+                            e if e.is_temporary_provider_backoff() => {}
+                            _ => provider.on_article_failed(),
+                        }
                         (Err(err), None)
                     }
                 };

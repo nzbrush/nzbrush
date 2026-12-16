@@ -894,6 +894,13 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         warm.into(),
         encode_test_yenc(b"warm", "a.bin"),
     )]))
+    .with_action(
+        "<limited@test>",
+        MockAction::StatusAlways {
+            code: 502,
+            msg: "Too many connections".into(),
+        },
+    )
     .into_arc();
     let backup = MockServerState::raw(HashMap::from([(
         missing.into(),
@@ -913,6 +920,13 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         0,
         &[],
     ));
+    let runtime = pool
+        .providers
+        .lock()
+        .iter()
+        .find(|p| p.name() == "main")
+        .unwrap()
+        .clone();
     let (tx, rx) = mpsc::channel(8);
     let (out, mut results) = mpsc::channel(8);
     let control = StreamControl::new();
@@ -946,11 +960,14 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         assert!(!control.try_dispatch_hedge(excluded, None));
         assert!(!control.try_dispatch_hedge(item(1, missing), Some(1)));
         assert!(!control.try_dispatch_hedge(make_dyn_item(1, missing), None));
+        let epoch = runtime.success_epoch();
         assert!(control.try_dispatch_hedge(item(1, missing), None));
         let copy = results.recv().await.unwrap();
         assert_eq!(copy.id, 1);
         assert_eq!(copy.provider_id, "main");
         assert!(matches!(copy.outcome, Err(NntpError::ArticleNotFound)));
+        assert_eq!(runtime.success_epoch(), epoch + 1);
+        assert_eq!(runtime.snapshot_stats().articles_failed, 1);
         assert!(backup.requests_per_id.lock().is_empty());
         while control.idle_connections() == 0 {
             tokio::task::yield_now().await;
@@ -960,6 +977,18 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         assert_eq!(success.id, 2);
         assert_eq!(success.decoded.unwrap().unwrap().data, b"warm");
         assert_eq!(primary.connections_accepted.load(Ordering::Relaxed), 1);
+        while control.idle_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let epoch = runtime.success_epoch();
+        assert!(control.try_dispatch_hedge(item(3, "<limited@test>"), None));
+        let limited = results.recv().await.unwrap();
+        assert!(matches!(
+            limited.outcome,
+            Err(NntpError::ConnectionLimit(_))
+        ));
+        assert_eq!(runtime.snapshot_stats().articles_failed, 1);
+        assert_eq!(runtime.success_epoch(), epoch);
         // Ordinary work still gets normal failover, even with a high-bit ID.
         tx.send((item(usize::MAX, missing), None, None))
             .await
@@ -972,7 +1001,7 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
         let summary = task.await.unwrap();
         assert_eq!(
             summary.pipeline_telemetry.hedge_extra_wire_bytes,
-            copy.wire_bytes + success.wire_bytes
+            copy.wire_bytes + success.wire_bytes + limited.wire_bytes
         );
         assert!(summary.cancelled_items.is_empty());
         assert_eq!(control.idle_connections(), 0);
