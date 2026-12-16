@@ -1,15 +1,16 @@
-use super::helpers::{
-    parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list, url_target_identity,
-};
+use super::helpers::{parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list};
 use axum::http::StatusCode;
 use nzbrush_core::config::{
-    mask_secret, redact_url_secrets, redact_urls_in_text, IndexerConfig, NotificationChannel,
+    mask_secret, redact_url_secrets, redact_urls_in_text, NotificationChannel,
     NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority, RssFeedConfig,
     RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, SmtpTlsMode, SortType,
     SortingRule, SECRET_MASK,
 };
+use nzbrush_core::indexer_policy::{
+    parse_indexer_key_intent, resolve_indexer_test_draft, IndexerFormInput, IndexerPolicyError,
+};
 use nzbrush_core::sorting::{parse_media_name, plan_file_sort, ParsedMedia};
-use nzbrush_engine::engine::NzbEngine;
+use nzbrush_engine::engine::{IndexerMutationError, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1039,31 +1040,144 @@ fn parse_rss_filter_value(v: &Value) -> std::result::Result<RssFilterRule, Strin
     })
 }
 
+fn parse_optional_bool_strict(
+    params: &HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<bool>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => parse_bool_opt(Some(raw))
+            .map(Some)
+            .ok_or_else(|| format!("Invalid boolean value for '{key}'")),
+    }
+}
+
+fn parse_expected_version_param(
+    params: &HashMap<String, String>,
+) -> std::result::Result<Option<u64>, String> {
+    let parse_one = |key: &str| -> std::result::Result<Option<u64>, String> {
+        match params.get(key) {
+            None => Ok(None),
+            Some(raw) if raw.trim().is_empty() => Ok(None),
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("Invalid integer value for '{key}'")),
+        }
+    };
+    let ev = parse_one("expected_version")?;
+    let cv = parse_one("credential_version")?;
+    match (ev, cv) {
+        (Some(a), Some(b)) if a != b => Err(
+            "Conflicting version parameters: 'expected_version' and 'credential_version' differ"
+                .into(),
+        ),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_indexer_form_input(
+    params: &HashMap<String, String>,
+) -> std::result::Result<IndexerFormInput, String> {
+    let name = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing indexer 'name'".to_string())?
+        .to_string();
+    let url = params.get("url").cloned();
+    let clear_api_key = parse_optional_bool_strict(params, "clear_api_key")?;
+    let (key_intent, submitted_masked_key) = parse_indexer_key_intent(
+        params.get("api_key").map(String::as_str),
+        params.get("key").map(String::as_str),
+        clear_api_key,
+    )?;
+    let enabled = parse_optional_bool_strict(params, "enabled")?;
+    let categories = params.get("categories").map(|s| {
+        s.split(',')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    });
+    let expected_version = parse_expected_version_param(params)?;
+
+    Ok(IndexerFormInput {
+        name,
+        url,
+        key_intent,
+        enabled,
+        categories,
+        expected_version,
+        submitted_masked_key,
+    })
+}
+
+fn indexer_mutation_error_response(err: IndexerMutationError) -> (StatusCode, Value) {
+    match err {
+        IndexerMutationError::Validation(msg) => (
+            StatusCode::BAD_REQUEST,
+            json!({ "status": false, "error": msg }),
+        ),
+        IndexerMutationError::Conflict(msg) => (
+            StatusCode::CONFLICT,
+            json!({ "status": false, "error": msg }),
+        ),
+        IndexerMutationError::Persistence(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "status": false, "error": redact_urls_in_text(&msg) }),
+        ),
+    }
+}
+
 pub(super) fn handle_set_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    match parse_indexer_from_params(engine, params, false) {
-        Ok(idx) => {
-            engine.upsert_indexer(idx.clone());
-            (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "indexer": {
-                        "name": idx.name,
-                        "url": redact_url_secrets(&idx.url),
-                        "api_key": mask_secret(&idx.api_key),
-                        "enabled": idx.enabled,
-                        "categories": idx.categories,
-                    }
-                }),
-            )
+    let input = match parse_indexer_form_input(params) {
+        Ok(i) => i,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
         }
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": msg }),
-        ),
+    };
+    match engine.save_indexer_atomic(input) {
+        Ok(outcome) => {
+            let idx = &outcome.indexer;
+            let notice = if outcome.key_cleared && outcome.url_changed {
+                Some(
+                    "Indexer URL changed; previously stored API key was cleared. Re-enter an API key if required.",
+                )
+            } else if outcome.key_cleared {
+                Some("Stored indexer API key was cleared.")
+            } else {
+                None
+            };
+            let mut body = json!({
+                "status": true,
+                "key_cleared": outcome.key_cleared,
+                "indexer": {
+                    "id": idx.id,
+                    "credential_version": idx.credential_version,
+                    "name": idx.name,
+                    "url": redact_url_secrets(&idx.url),
+                    "api_key": mask_secret(&idx.api_key),
+                    "api_key_configured": !idx.api_key.is_empty(),
+                    "enabled": idx.enabled,
+                    "categories": idx.categories,
+                }
+            });
+            if let Some(msg) = notice {
+                body["notice"] = json!(msg);
+            }
+            (StatusCode::OK, body)
+        }
+        Err(err) => indexer_mutation_error_response(err),
     }
 }
 
@@ -1076,19 +1190,50 @@ pub(super) fn handle_del_indexer(
         .or_else(|| params.get("value"))
         .map(|s| s.trim())
         .unwrap_or("");
-    let ok = engine.remove_indexer(name);
-    (StatusCode::OK, json!({ "status": ok }))
+    let expected_version = match parse_expected_version_param(params) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
+        }
+    };
+    match engine.remove_indexer_atomic(name, expected_version) {
+        Ok(ok) => (StatusCode::OK, json!({ "status": ok })),
+        Err(err) => indexer_mutation_error_response(err),
+    }
 }
 
 pub(super) async fn handle_test_indexer(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    let idx = match parse_indexer_from_params(engine, params, true) {
+    let input = match parse_indexer_form_input(params) {
         Ok(i) => i,
         Err(msg) => {
             return (
                 StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
+        }
+    };
+    let cfg_snap = engine.config_snapshot();
+    let existing = cfg_snap
+        .indexers
+        .iter()
+        .find(|i| i.name.eq_ignore_ascii_case(input.name.trim()));
+    let idx = match resolve_indexer_test_draft(existing, &input) {
+        Ok(i) => i,
+        Err(IndexerPolicyError::Validation(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
+        }
+        Err(IndexerPolicyError::Conflict(msg)) => {
+            return (
+                StatusCode::CONFLICT,
                 json!({ "status": false, "error": msg }),
             );
         }
@@ -1111,77 +1256,4 @@ pub(super) async fn handle_test_indexer(
             }),
         ),
     }
-}
-
-fn parse_indexer_from_params(
-    engine: &NzbEngine,
-    params: &HashMap<String, String>,
-    for_test: bool,
-) -> std::result::Result<IndexerConfig, String> {
-    let name = params
-        .get("name")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing indexer 'name'".to_string())?;
-    let cfg_snap = engine.config_snapshot();
-    let existing = cfg_snap
-        .indexers
-        .iter()
-        .find(|i| i.name.eq_ignore_ascii_case(name));
-    let raw_url = params.get("url").map(|s| s.trim()).unwrap_or("");
-    let url = if raw_url.is_empty() {
-        existing.map(|i| i.url.clone()).unwrap_or_default()
-    } else if raw_url.contains(SECRET_MASK) {
-        rehydrate_masked_url(raw_url, existing.map(|i| i.url.as_str()), for_test)?
-    } else {
-        raw_url.to_string()
-    };
-    if url.is_empty() {
-        return Err("Indexer URL is required".into());
-    }
-
-    let url_target_changed = for_test
-        && existing.is_some_and(|ex| url_target_identity(&url) != url_target_identity(&ex.url));
-
-    let api_key = if parse_bool_opt(params.get("clear_api_key")).unwrap_or(false) {
-        String::new()
-    } else if url_target_changed {
-        match params.get("api_key").or_else(|| params.get("key")) {
-            Some(k) if k == SECRET_MASK => {
-                return Err(
-                    "Cannot reuse stored indexer API key when testing a different URL; provide explicit api_key"
-                        .into(),
-                );
-            }
-            Some(k) => k.trim().to_string(),
-            None => String::new(),
-        }
-    } else {
-        match params.get("api_key").or_else(|| params.get("key")) {
-            Some(k) if k == SECRET_MASK || (k.is_empty() && existing.is_some()) => {
-                existing.map(|i| i.api_key.clone()).unwrap_or_default()
-            }
-            Some(k) => k.trim().to_string(),
-            None => existing.map(|i| i.api_key.clone()).unwrap_or_default(),
-        }
-    };
-    let enabled = parse_bool_opt(params.get("enabled"))
-        .unwrap_or_else(|| existing.map(|i| i.enabled).unwrap_or(true));
-    let categories: Vec<String> = params
-        .get("categories")
-        .map(|s| {
-            s.split(',')
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .collect()
-        })
-        .unwrap_or_else(|| existing.map(|i| i.categories.clone()).unwrap_or_default());
-
-    Ok(IndexerConfig {
-        name: name.to_string(),
-        url,
-        api_key,
-        enabled,
-        categories,
-    })
 }

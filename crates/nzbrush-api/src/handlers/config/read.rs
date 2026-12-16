@@ -272,9 +272,12 @@ fn notification_channel_to_config_json(ch: &NotificationChannel) -> Value {
 
 fn indexer_to_config_json(idx: &IndexerConfig) -> Value {
     json!({
+        "id": idx.id,
+        "credential_version": idx.credential_version,
         "name": idx.name,
         "url": redact_url_secrets(&idx.url),
         "api_key": mask_secret(&idx.api_key),
+        "api_key_configured": !idx.api_key.is_empty(),
         "enabled": idx.enabled,
         "categories": idx.categories,
     })

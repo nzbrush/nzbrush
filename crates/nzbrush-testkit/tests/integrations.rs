@@ -408,7 +408,11 @@ exit 0
         .remove(0);
     let j_ok = h.job(&nzo_ok);
     assert_eq!(
-        (j_ok.name.as_str(), j_ok.category.as_str(), j_ok.script.as_str()),
+        (
+            j_ok.name.as_str(),
+            j_ok.category.as_str(),
+            j_ok.script.as_str()
+        ),
         ("PreRenamedJob", "special", "post.sh")
     );
 
@@ -566,6 +570,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             api_key: "k1".into(),
             enabled: true,
             categories: vec![],
+            ..Default::default()
         },
         IndexerConfig {
             name: "idx_bad".into(),
@@ -573,6 +578,7 @@ async fn rss_multi_feed_rules_dedup_cart_and_builtin_indexers() {
             api_key: "k2".into(),
             enabled: true,
             categories: vec![],
+            ..Default::default()
         },
     ];
 

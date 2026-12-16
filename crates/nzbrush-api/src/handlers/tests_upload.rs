@@ -665,6 +665,7 @@ async fn test_server_and_indexer_test_never_exfiltrates_stored_credentials() {
             api_key: "IDX-SECRET-999".into(),
             enabled: true,
             categories: vec![],
+            ..Default::default()
         });
     });
 
@@ -1010,6 +1011,7 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
             api_key: "IDXSECRET999".into(),
             enabled: true,
             categories: vec![],
+            ..Default::default()
         });
         c.rss_feeds.push(RssFeedConfig {
             name: "feed1".into(),
@@ -1435,12 +1437,10 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
         .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
         .await;
     assert_eq!(explained_https["proxy"]["routes"]["nntp"]["mode"], "direct");
-    assert!(
-        explained_https["proxy"]["routes"]["nntp"]["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unsupported scheme")
-    );
+    assert!(explained_https["proxy"]["routes"]["nntp"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("unsupported scheme"));
 
     // 5. Enabled mode + SOCKS5 + https:// proxy rejects `clear_socks5=1` with 400 and preserves SOCKS5.
     api.post_form_json(
@@ -1479,7 +1479,9 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
         ("http_proxy", "http://127.0.0.1:0"),
         ("http_proxy", "socks4://127.0.0.1:1080"),
     ] {
-        let res = api.post_form_resp("mode=set_proxy", &[(field, bad_val)]).await;
+        let res = api
+            .post_form_resp("mode=set_proxy", &[(field, bad_val)])
+            .await;
         assert_eq!(
             res.status(),
             reqwest::StatusCode::BAD_REQUEST,
@@ -1548,13 +1550,14 @@ async fn set_proxy_tri_state_defaults_preserves_disabled_and_validates_clear() {
     let explained_socks_p0 = api
         .get_json("mode=proxy_explain&target_url=https://indexer.example/api&nntp_host=news.example&nntp_port=563")
         .await;
-    assert_eq!(explained_socks_p0["proxy"]["routes"]["nntp"]["mode"], "error");
-    assert!(
-        explained_socks_p0["proxy"]["routes"]["nntp"]["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("invalid port")
+    assert_eq!(
+        explained_socks_p0["proxy"]["routes"]["nntp"]["mode"],
+        "error"
     );
+    assert!(explained_socks_p0["proxy"]["routes"]["nntp"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("invalid port"));
 
     api.engine.update_config(|c| {
         c.proxy.socks5_url = Some("http://127.0.0.1:8080".into());

@@ -16,4 +16,11 @@ pub mod yenc;
 pub use archive::rar;
 pub use archive::rar::lz as rar4_lz;
 pub use archive::rar_recovery;
+pub use config::indexer_policy;
+pub use config::indexer_policy::{
+    normalize_indexer_list, parse_indexer_key_intent, resolve_indexer_save,
+    resolve_indexer_test_draft, validate_indexer_url, IndexerFormInput, IndexerKeyIntent,
+    IndexerPolicyError, IndexerSaveResolution,
+};
+pub use config::normalize_loaded_indexers;
 pub use policy::{category, dedup, sorting};

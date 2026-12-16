@@ -4,6 +4,50 @@ mod retry;
 use super::ingest::sanitize_log_filename;
 use super::*;
 
+/// Result of an atomic indexer create/update operation.
+#[derive(Debug, Clone)]
+pub struct IndexerSaveOutcome {
+    pub indexer: IndexerConfig,
+    pub url_changed: bool,
+    pub key_changed: bool,
+    pub key_cleared: bool,
+    pub created: bool,
+}
+
+/// Error returned by atomic indexer mutations.
+#[derive(Debug)]
+pub enum IndexerMutationError {
+    Validation(String),
+    Conflict(String),
+    Persistence(String),
+}
+
+impl std::fmt::Display for IndexerMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(msg) | Self::Conflict(msg) => f.write_str(msg),
+            Self::Persistence(msg) => write!(f, "Failed to persist configuration: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for IndexerMutationError {}
+
+impl From<IndexerPolicyError> for IndexerMutationError {
+    fn from(err: IndexerPolicyError) -> Self {
+        match err {
+            IndexerPolicyError::Validation(msg) => Self::Validation(msg),
+            IndexerPolicyError::Conflict(msg) => Self::Conflict(msg),
+        }
+    }
+}
+
+impl From<NzbError> for IndexerMutationError {
+    fn from(err: NzbError) -> Self {
+        Self::Persistence(err.to_string())
+    }
+}
+
 impl NzbEngine {
     /// Dispatch warning notifications for any expired or soon-expiring NNTP servers
     /// that have not already been alerted on the current UTC day.
@@ -707,28 +751,145 @@ impl NzbEngine {
         removed
     }
 
-    pub fn upsert_indexer(&self, idx: IndexerConfig) {
-        self.update_config(|cfg| {
-            if let Some(existing) = cfg
+    /// Atomically validate, merge, version, persist to disk, and publish an indexer save.
+    pub fn save_indexer_atomic(
+        &self,
+        input: IndexerFormInput,
+    ) -> std::result::Result<IndexerSaveOutcome, IndexerMutationError> {
+        self.try_update_config_with(|cfg| {
+            normalize_loaded_indexers(cfg);
+            let name = input.name.trim();
+            let existing_pos = cfg
                 .indexers
-                .iter_mut()
-                .find(|i| i.name.eq_ignore_ascii_case(&idx.name))
-            {
-                *existing = idx;
+                .iter()
+                .position(|i| i.name.eq_ignore_ascii_case(name));
+            let existing_snapshot = existing_pos.map(|pos| cfg.indexers[pos].clone());
+            let resolution = resolve_indexer_save(existing_snapshot.as_ref(), &input, || {
+                cfg.next_indexer_credential_version()
+            })?;
+            if let Some(pos) = existing_pos {
+                cfg.indexers[pos] = resolution.indexer.clone();
             } else {
-                cfg.indexers.push(idx);
+                cfg.indexers.push(resolution.indexer.clone());
             }
-        });
+            Ok(IndexerSaveOutcome {
+                indexer: resolution.indexer,
+                url_changed: resolution.url_changed,
+                key_changed: resolution.key_changed,
+                key_cleared: resolution.key_cleared,
+                created: resolution.created,
+            })
+        })
+    }
+
+    /// Atomically remove an indexer by name (case-insensitive), verifying `expected_version`
+    /// if supplied, bumping `indexer_version_counter`, persisting to disk first, then publishing.
+    pub fn remove_indexer_atomic(
+        &self,
+        name: &str,
+        expected_version: Option<u64>,
+    ) -> std::result::Result<bool, IndexerMutationError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(IndexerMutationError::Validation(
+                "Missing indexer 'name'".into(),
+            ));
+        }
+        self.try_update_config_with(|cfg| {
+            normalize_loaded_indexers(cfg);
+            let Some(pos) = cfg
+                .indexers
+                .iter()
+                .position(|i| i.name.eq_ignore_ascii_case(trimmed))
+            else {
+                if let Some(expected) = expected_version {
+                    return Err(IndexerMutationError::Conflict(format!(
+                        "Indexer '{trimmed}' no longer exists (expected credential_version {expected})"
+                    )));
+                }
+                return Ok(false);
+            };
+            if let Some(expected) = expected_version {
+                let actual = cfg.indexers[pos].credential_version;
+                if actual != expected {
+                    return Err(IndexerMutationError::Conflict(format!(
+                        "Indexer '{trimmed}' was modified concurrently (expected credential_version {expected}, current {actual})"
+                    )));
+                }
+            }
+            cfg.indexers.remove(pos);
+            let _ = cfg.next_indexer_credential_version();
+            Ok(true)
+        })
+    }
+
+    /// Atomically restore a loaded configuration, normalizing and validating all indexers,
+    /// assigning fresh IDs and strictly higher credential versions above the current counter,
+    /// persisting to disk first, and publishing only on persistence success.
+    pub fn restore_config_atomic(&self, mut loaded: Config) -> Result<()> {
+        self.try_update_config_with(|cfg| {
+            let floor = cfg
+                .indexer_version_counter
+                .max(
+                    cfg.indexers
+                        .iter()
+                        .map(|i| i.credential_version)
+                        .max()
+                        .unwrap_or(0),
+                )
+                .max(loaded.indexer_version_counter)
+                .max(
+                    loaded
+                        .indexers
+                        .iter()
+                        .map(|i| i.credential_version)
+                        .max()
+                        .unwrap_or(0),
+                );
+
+            normalize_loaded_indexers(&mut loaded);
+            loaded.indexer_version_counter = floor;
+            for i in 0..loaded.indexers.len() {
+                let valid_url =
+                    validate_indexer_url(&loaded.indexers[i].url).map_err(NzbError::Config)?;
+                let next_ver = loaded.next_indexer_credential_version();
+                loaded.indexers[i].url = valid_url;
+                loaded.indexers[i].id = uuid::Uuid::new_v4().to_string();
+                loaded.indexers[i].credential_version = next_ver;
+            }
+            if loaded.indexers.is_empty() {
+                let _ = loaded.next_indexer_credential_version();
+            }
+
+            *cfg = loaded;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_indexer(&self, idx: IndexerConfig) {
+        let trimmed_key = idx.api_key.trim();
+        let submitted_masked_key = trimmed_key == SECRET_MASK;
+        let key_intent = if trimmed_key.is_empty() {
+            IndexerKeyIntent::Clear
+        } else if submitted_masked_key {
+            IndexerKeyIntent::Keep
+        } else {
+            IndexerKeyIntent::Replace(trimmed_key.to_string())
+        };
+        let input = IndexerFormInput {
+            name: idx.name,
+            url: Some(idx.url),
+            key_intent,
+            enabled: Some(idx.enabled),
+            categories: Some(idx.categories),
+            expected_version: None,
+            submitted_masked_key,
+        };
+        let _ = self.save_indexer_atomic(input);
     }
 
     pub fn remove_indexer(&self, name: &str) -> bool {
-        let mut removed = false;
-        self.update_config(|cfg| {
-            let before = cfg.indexers.len();
-            cfg.indexers.retain(|i| !i.name.eq_ignore_ascii_case(name));
-            removed = cfg.indexers.len() != before;
-        });
-        removed
+        self.remove_indexer_atomic(name, None).unwrap_or(false)
     }
 
     pub fn delete_job_file(&self, nzo_id: &str, file_index: usize) -> Result<bool> {

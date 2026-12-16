@@ -1,3 +1,6 @@
+pub mod indexer_policy;
+
+pub use indexer_policy::{IndexerConfig, SECRET_MASK};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -380,22 +383,6 @@ impl RssFeedConfig {
         out
     }
 }
-
-/// Built-in indexer configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexerConfig {
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub categories: Vec<String>,
-}
-
-/// Mask placeholder returned by API endpoints instead of plaintext secrets.
-pub const SECRET_MASK: &str = "**********";
 
 /// Return `SECRET_MASK` when a secret is non-empty, or `""` when unset.
 pub fn mask_secret(val: &str) -> &'static str {
@@ -1064,10 +1051,18 @@ pub struct ProxyConfig {
 }
 
 impl<'de> Deserialize<'de> for ProxyConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let raw = ProxyConfigWire::deserialize(deserializer)?;
-        let norm = |opt: Option<String>| opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
-        let (socks5_url, http_proxy, https_proxy) = (norm(raw.socks5_url), norm(raw.http_proxy), norm(raw.https_proxy));
+        let norm = |opt: Option<String>| {
+            opt.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
+        };
+        let (socks5_url, http_proxy, https_proxy) = (
+            norm(raw.socks5_url),
+            norm(raw.http_proxy),
+            norm(raw.https_proxy),
+        );
         let has_http = http_proxy.is_some() || https_proxy.is_some();
         let mode = match raw.nntp_over_http_connect {
             None => NntpHttpConnectMode::Auto,
@@ -1080,7 +1075,13 @@ impl<'de> Deserialize<'de> for ProxyConfig {
                 if has_http { NntpHttpConnectMode::Disabled } else { NntpHttpConnectMode::Auto }
             }
         };
-        Ok(Self { socks5_url, http_proxy, https_proxy, no_proxy: raw.no_proxy, nntp_over_http_connect: mode })
+        Ok(Self {
+            socks5_url,
+            http_proxy,
+            https_proxy,
+            no_proxy: raw.no_proxy,
+            nntp_over_http_connect: mode,
+        })
     }
 }
 
@@ -1099,16 +1100,23 @@ pub fn validate_socks5_proxy_url(raw: &str) -> std::result::Result<url::Url, Str
     };
     let scheme = raw_scheme.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "socks5" | "socks5h") {
-        return Err(format!("Unsupported SOCKS proxy scheme '{scheme}' for NNTP (expected socks5:// or socks5h://)"));
+        return Err(format!(
+            "Unsupported SOCKS proxy scheme '{scheme}' for NNTP (expected socks5:// or socks5h://)"
+        ));
     }
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
         return Err("Invalid SOCKS5 proxy URL: missing host".into());
     }
     if authority.bytes().filter(|&b| b == b'@').count() > 1 {
-        return Err("Invalid SOCKS5 proxy URL: unencoded '@' in credentials (percent-encode as %40)".into());
+        return Err(
+            "Invalid SOCKS5 proxy URL: unencoded '@' in credentials (percent-encode as %40)".into(),
+        );
     }
-    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
     if host_port.is_empty() || host_port.starts_with(':') {
         return Err("Invalid SOCKS5 proxy URL: missing host".into());
     }
@@ -1139,7 +1147,10 @@ pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, Strin
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| e.to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("Unsupported proxy scheme '{}' (expected http:// or https://)", parsed.scheme()));
+        return Err(format!(
+            "Unsupported proxy scheme '{}' (expected http:// or https://)",
+            parsed.scheme()
+        ));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err("missing host".into());
@@ -1151,7 +1162,9 @@ pub fn validate_http_proxy_url(raw: &str) -> std::result::Result<url::Url, Strin
 }
 
 /// Validate an NNTP HTTP CONNECT proxy URL (must be plaintext `http://`) and resolve `(Url, host, port)`.
-pub fn validate_nntp_http_connect_proxy_url(raw: &str) -> std::result::Result<(url::Url, String, u16), String> {
+pub fn validate_nntp_http_connect_proxy_url(
+    raw: &str,
+) -> std::result::Result<(url::Url, String, u16), String> {
     let parsed = validate_http_proxy_url(raw)?;
     if parsed.scheme() != "http" {
         return Err(format!(
@@ -1159,7 +1172,11 @@ pub fn validate_nntp_http_connect_proxy_url(raw: &str) -> std::result::Result<(u
             parsed.scheme()
         ));
     }
-    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| "missing host".to_string())?.to_string();
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "missing host".to_string())?
+        .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     if port == 0 {
         return Err("port cannot be 0".into());
@@ -1211,7 +1228,8 @@ impl ProxyConfig {
     pub fn nntp_http_connect_proxy(&self) -> Option<&str> {
         match self.resolve_nntp_http_connect() {
             NntpHttpConnectResolution::UseProxy(u) => Some(u),
-            NntpHttpConnectResolution::Direct | NntpHttpConnectResolution::UnsupportedAutoDirect(_) => None,
+            NntpHttpConnectResolution::Direct
+            | NntpHttpConnectResolution::UnsupportedAutoDirect(_) => None,
         }
     }
 }
@@ -1462,6 +1480,8 @@ pub struct Config {
     pub no_smart_dupes: DupAction,
     pub rss_feeds: Vec<RssFeedConfig>,
     pub indexers: Vec<IndexerConfig>,
+    #[serde(default)]
+    pub indexer_version_counter: u64,
     pub notifications: Vec<NotificationChannel>,
     /// Extra parameters passed to notification scripts via `<PREFIX>NOTIFICATION_PARAMETERS`.
     pub nscript_parameters: String,
@@ -1563,6 +1583,7 @@ impl Default for Config {
             no_smart_dupes: DupAction::Off,
             rss_feeds: Vec::new(),
             indexers: Vec::new(),
+            indexer_version_counter: 0,
             notifications: Vec::new(),
             nscript_parameters: String::new(),
             schedules: Vec::new(),
@@ -1586,9 +1607,14 @@ impl Config {
         }
     }
 
+    /// Allocate the next monotonic indexer credential version (never reused even across deletes).
+    pub fn next_indexer_credential_version(&mut self) -> u64 {
+        indexer_policy::next_credential_version(&self.indexers, &mut self.indexer_version_counter)
+    }
+
     pub fn load_toml(path: &Path) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let cfg: Self =
+        let mut cfg: Self =
             toml::from_str(&content).map_err(|e| crate::error::NzbError::Config(e.to_string()))?;
         for (name, dir) in [
             ("download_dir", &cfg.download_dir),
@@ -1601,6 +1627,7 @@ impl Config {
                 )));
             }
         }
+        normalize_loaded_indexers(&mut cfg);
         Ok(cfg)
     }
 
@@ -1714,6 +1741,11 @@ fn default_timeout_secs() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+
+/// Normalize all indexers on a loaded `Config` (IDs, versions, mask cleanup, legacy URL migration).
+pub fn normalize_loaded_indexers(cfg: &mut Config) -> bool {
+    indexer_policy::normalize_indexer_list(&mut cfg.indexers, &mut cfg.indexer_version_counter)
 }
 
 #[cfg(test)]

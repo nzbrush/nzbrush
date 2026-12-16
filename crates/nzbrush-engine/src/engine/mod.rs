@@ -33,6 +33,7 @@ use crate::rss::{
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
+pub use admin::{IndexerMutationError, IndexerSaveOutcome};
 use checkpoint::CleanFileResumeState;
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::tz::Offset;
@@ -41,13 +42,18 @@ use nzbrush_core::archive::{
     is_first_rar_volume, resolve_password_candidates, DirectUnpacker, ExtractReport,
 };
 use nzbrush_core::category::{resolve_category, CategoryInputs};
+use nzbrush_core::config::normalize_loaded_indexers;
 use nzbrush_core::config::{
     redact_url_secrets, redact_urls_in_text, CategoryConfig, Config, DupAction, IndexerConfig,
-    NotificationChannel, NotifyEvent, PostProcessLevel, Priority, RssFeedConfig, ScheduleAction,
-    ScheduleItem, ServerConfig, SortingRule,
+    NotificationChannel, NotifyEvent, PostProcessLevel, Priority, ProxyConfig, RssFeedConfig,
+    ScheduleAction, ScheduleItem, ServerConfig, SortingRule, SECRET_MASK,
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
+use nzbrush_core::indexer_policy::{
+    resolve_indexer_save, validate_indexer_url, IndexerFormInput, IndexerKeyIntent,
+    IndexerPolicyError,
+};
 pub use nzbrush_core::logging::{log_level_name, LogQuery, LoggingRuntime, RuntimeLogEntry};
 use nzbrush_core::nzb::{
     extract_braced_password, extract_nzbs_from_container, extract_nzbs_from_container_owned,
@@ -425,6 +431,8 @@ pub(in crate::engine) type PostProcBeforeRunHook =
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
     pub config: Mutex<Config>,
+    /// Serializes all config mutations and disk persistence; never held across `.await`.
+    config_write_lock: Mutex<()>,
     config_path: Option<PathBuf>,
     store: Arc<StateStore>,
     pool: Arc<ProviderPool>,
@@ -577,17 +585,23 @@ impl NzbEngine {
         *self.pause_drain_grace.lock() = grace;
     }
 
+    fn persist_config_snapshot(&self, cfg: &Config) -> Result<()> {
+        let Some(ref path) = self.config_path else {
+            return Ok(());
+        };
+        let mut persisted = cfg.clone();
+        persisted.speedlimit_percent = None;
+        persisted.bandwidth_limit_bps = 0;
+        persisted.save_toml(path)
+    }
+
     /// Persist the current in-memory configuration to `config_path` if configured.
     /// Runtime-only speedlimit percentage and active limit are excluded so they reset on restart,
     /// while `bandwidth_max_bps` persists in TOML.
     pub fn persist_config(&self) -> Result<()> {
-        let Some(ref path) = self.config_path else {
-            return Ok(());
-        };
-        let mut cfg = self.config.lock().clone();
-        cfg.speedlimit_percent = None;
-        cfg.bandwidth_limit_bps = 0;
-        cfg.save_toml(path)
+        let _write_guard = self.config_write_lock.lock();
+        let cfg = self.config.lock().clone();
+        self.persist_config_snapshot(&cfg)
     }
 
     // ── Queue, history, warnings, RSS & state DB facade ────────────────────────
@@ -853,51 +867,98 @@ impl NzbEngine {
         self.config.lock().clone()
     }
 
-    pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
+    fn apply_config_side_effects_locked(
+        &self,
+        prev_max: u64,
+        prev_proxy: &ProxyConfig,
+        cfg: &mut Config,
+    ) -> bool {
+        if cfg.bandwidth_max_bps != prev_max {
+            if let Some(pct) = cfg.speedlimit_percent {
+                cfg.bandwidth_limit_bps = if pct == 0 || cfg.bandwidth_max_bps == 0 {
+                    0
+                } else {
+                    ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
+                };
+            } else {
+                cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
+            }
+        }
+        let desired_handles = cfg.max_open_file_handles.max(4);
+        let prev_handles = self.open_handles_capacity.load(Ordering::Acquire);
+        if desired_handles > prev_handles {
+            let delta = desired_handles - prev_handles;
+            self.open_handles_capacity
+                .store(desired_handles, Ordering::Release);
+            self.open_handles_sem.add_permits(delta);
+        }
+        self.pool
+            .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
+        cfg.proxy.socks5_url != prev_proxy.socks5_url
+            || cfg.proxy.http_proxy != prev_proxy.http_proxy
+            || cfg.proxy.https_proxy != prev_proxy.https_proxy
+            || cfg.proxy.no_proxy != prev_proxy.no_proxy
+            || cfg.proxy.nntp_over_http_connect != prev_proxy.nntp_over_http_connect
+    }
+
+    fn reset_provider_state_after_proxy_change(&self) {
+        self.provider_auth_paused.store(false, Ordering::SeqCst);
+        *self.provider_limit_backoff_until.lock() = None;
+        *self.last_provider_pause_key.lock() = None;
+        self.recorded_provider_warnings.lock().clear();
+        self.pp_provider_paused_jobs.lock().clear();
+        self.deferred_jobs.lock().clear();
+        self.deferred_job_rounds.lock().clear();
+        self.pool.reset_provider_failures_on_manual_resume();
+    }
+
+    /// Atomically serialize a fallible config update, persist the candidate config to disk FIRST,
+    /// and publish it into live memory only after disk persistence succeeds.
+    ///
+    /// Synchronous by design so `config_write_lock` is never held across `.await`.
+    pub fn try_update_config_with<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+    where
+        F: FnOnce(&mut Config) -> std::result::Result<R, E>,
+        E: From<NzbError>,
+    {
+        let _write_guard = self.config_write_lock.lock();
+        let mut candidate = self.config.lock().clone();
+        let prev_max = candidate.bandwidth_max_bps;
+        let prev_proxy = candidate.proxy.clone();
+
+        let result = f(&mut candidate)?;
+        self.persist_config_snapshot(&candidate).map_err(E::from)?;
+
         let proxy_changed = {
+            let mut live = self.config.lock();
+            *live = candidate;
+            self.apply_config_side_effects_locked(prev_max, &prev_proxy, &mut live)
+        };
+        drop(_write_guard);
+
+        if proxy_changed {
+            self.reset_provider_state_after_proxy_change();
+        }
+        self.notify_queue();
+        Ok(result)
+    }
+
+    pub fn update_config<F: FnOnce(&mut Config)>(&self, f: F) {
+        let _write_guard = self.config_write_lock.lock();
+        let (proxy_changed, snapshot) = {
             let mut cfg = self.config.lock();
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
             f(&mut cfg);
-            if cfg.bandwidth_max_bps != prev_max {
-                if let Some(pct) = cfg.speedlimit_percent {
-                    cfg.bandwidth_limit_bps = if pct == 0 || cfg.bandwidth_max_bps == 0 {
-                        0
-                    } else {
-                        ((cfg.bandwidth_max_bps as u128 * pct as u128) / 100) as u64
-                    };
-                } else {
-                    cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
-                }
-            }
-            let desired_handles = cfg.max_open_file_handles.max(4);
-            let prev_handles = self.open_handles_capacity.load(Ordering::Acquire);
-            if desired_handles > prev_handles {
-                let delta = desired_handles - prev_handles;
-                self.open_handles_capacity
-                    .store(desired_handles, Ordering::Release);
-                self.open_handles_sem.add_permits(delta);
-            }
-            self.pool
-                .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
-            cfg.proxy.socks5_url != prev_proxy.socks5_url
-                || cfg.proxy.http_proxy != prev_proxy.http_proxy
-                || cfg.proxy.https_proxy != prev_proxy.https_proxy
-                || cfg.proxy.no_proxy != prev_proxy.no_proxy
-                || cfg.proxy.nntp_over_http_connect != prev_proxy.nntp_over_http_connect
+            let changed = self.apply_config_side_effects_locked(prev_max, &prev_proxy, &mut cfg);
+            (changed, cfg.clone())
         };
+        let _ = self.persist_config_snapshot(&snapshot);
+        drop(_write_guard);
         if proxy_changed {
-            self.provider_auth_paused.store(false, Ordering::SeqCst);
-            *self.provider_limit_backoff_until.lock() = None;
-            *self.last_provider_pause_key.lock() = None;
-            self.recorded_provider_warnings.lock().clear();
-            self.pp_provider_paused_jobs.lock().clear();
-            self.deferred_jobs.lock().clear();
-            self.deferred_job_rounds.lock().clear();
-            self.pool.reset_provider_failures_on_manual_resume();
+            self.reset_provider_state_after_proxy_change();
         }
         self.notify_queue();
-        let _ = self.persist_config();
     }
 
     fn notify_queue(&self) {

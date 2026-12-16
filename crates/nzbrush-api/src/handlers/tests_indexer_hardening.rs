@@ -1,0 +1,847 @@
+use super::tests::TestApiHarness;
+use crate::ApiState;
+use axum::{extract::State, http::Uri, routing::any, Router};
+use nzbrush_core::config::{Config, IndexerConfig, SECRET_MASK};
+use nzbrush_engine::engine::NzbEngine;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const FAKE_KEY_A: &str = "SENTINEL-FAKE-KEY-ALPHA-991";
+const FAKE_KEY_B: &str = "SENTINEL-FAKE-KEY-BETA-882";
+
+#[derive(Clone, Default)]
+struct MockIndexerState {
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+struct MockIndexerServer {
+    base_url: String,
+    port: u16,
+    state: MockIndexerState,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockIndexerServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl MockIndexerServer {
+    async fn spawn(label: &'static str) -> Self {
+        let state = MockIndexerState::default();
+        let router = Router::new()
+            .fallback(any(
+                move |State(st): State<MockIndexerState>, uri: Uri| async move {
+                    st.requests.lock().push(uri.to_string());
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <title>Mock {label}</title>
+    <item>
+      <title>Sample.Release.{label}</title>
+      <guid isPermaLink="false">guid-{label}-1</guid>
+      <enclosure url="http://127.0.0.1:9/nzb/{label}.nzb" length="12345" type="application/x-nzb"/>
+      <category>Movies</category>
+    </item>
+  </channel>
+</rss>"#
+                    );
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        xml,
+                    )
+                },
+            ))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            port,
+            state,
+            handle,
+        }
+    }
+
+    fn url(&self, path_and_query: &str) -> String {
+        format!("{}{path_and_query}", self.base_url)
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.state.requests.lock().clone()
+    }
+
+    fn clear_recorded(&self) {
+        self.state.requests.lock().clear();
+    }
+}
+
+#[tokio::test]
+async fn test_indexer_five_row_save_and_test_matrix_with_two_listeners() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let srv_b = MockIndexerServer::spawn("B").await;
+    let api = TestApiHarness::new(false).await;
+
+    let url_a = srv_a.url("/api?z=1&a=2");
+    let url_b = srv_b.url("/api?z=1&a=2");
+
+    // Create indexer on listener A with fake sentinel key A.
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(created["status"], true);
+    assert_eq!(created["key_cleared"], false);
+    assert_eq!(created["indexer"]["api_key"], SECRET_MASK);
+    assert_eq!(created["indexer"]["api_key_configured"], true);
+    assert_eq!(created["indexer"]["url"], url_a);
+    let id_initial = created["indexer"]["id"].as_str().unwrap().to_string();
+    let v1 = created["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(!id_initial.is_empty());
+    assert!(v1 >= 1);
+
+    // Row 1: Same URL + omitted / empty / mask keeps key & version, and test uses bound key.
+    for key_params in [
+        vec![("name", "idx-main"), ("enabled", "0")],
+        vec![
+            ("name", "idx-main"),
+            ("url", url_a.as_str()),
+            ("api_key", ""),
+        ],
+        vec![
+            ("name", "idx-main"),
+            ("url", url_a.as_str()),
+            ("api_key", SECRET_MASK),
+            ("enabled", "1"),
+        ],
+    ] {
+        srv_a.clear_recorded();
+        let test_res = api.post_form_json("mode=test_indexer", &key_params).await;
+        assert_eq!(test_res["status"], true);
+        let reqs_a = srv_a.recorded();
+        assert_eq!(reqs_a.len(), 1);
+        assert!(
+            reqs_a[0].contains(FAKE_KEY_A),
+            "same-URL test must send bound key A: {reqs_a:?}"
+        );
+
+        let save_res = api.post_form_json("mode=set_indexer", &key_params).await;
+        assert_eq!(save_res["status"], true);
+        assert_eq!(save_res["key_cleared"], false);
+        assert_eq!(save_res["indexer"]["id"], id_initial);
+        assert_eq!(save_res["indexer"]["credential_version"], v1);
+        assert_eq!(save_res["indexer"]["api_key_configured"], true);
+        assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_A);
+    }
+
+    // Row 2: URL changed to B + omitted / empty:
+    //   - Draft test hits B WITHOUT key A and leaves saved config untouched.
+    //   - Save clears stored key, saves B, sets key_cleared=true, bumps version.
+    for empty_variant in [
+        vec![("name", "idx-main"), ("url", url_b.as_str())],
+        vec![
+            ("name", "idx-main"),
+            ("url", url_b.as_str()),
+            ("api_key", ""),
+        ],
+    ] {
+        srv_b.clear_recorded();
+        let draft_res = api
+            .post_form_json("mode=test_indexer", &empty_variant)
+            .await;
+        assert_eq!(draft_res["status"], true);
+        let reqs_b = srv_b.recorded();
+        assert_eq!(reqs_b.len(), 1);
+        assert!(
+            !reqs_b[0].contains(FAKE_KEY_A) && !reqs_b[0].contains("apikey="),
+            "Row 2 draft test leaked key to B: {reqs_b:?}"
+        );
+        // Saved config untouched after draft test
+        assert_eq!(api.engine.config_snapshot().indexers[0].url, url_a);
+        assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_A);
+    }
+
+    // Row 3: URL changed to B + SECRET_MASK:
+    //   - Draft test returns HTTP 400 with ZERO outbound requests to B!
+    srv_b.clear_recorded();
+    let masked_draft = api
+        .post_form_resp(
+            "mode=test_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_b),
+                ("api_key", SECRET_MASK),
+            ],
+        )
+        .await;
+    assert_eq!(masked_draft.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        srv_b.recorded().is_empty(),
+        "Row 3 masked draft test must make zero outbound requests"
+    );
+
+    //   - Save with changed URL + SECRET_MASK clears old key, saves B, bumps version.
+    let save_r3 = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_b),
+                ("api_key", SECRET_MASK),
+            ],
+        )
+        .await;
+    assert_eq!(save_r3["status"], true);
+    assert_eq!(save_r3["key_cleared"], true);
+    assert!(save_r3["notice"].as_str().is_some());
+    assert_eq!(save_r3["indexer"]["api_key"], "");
+    assert_eq!(save_r3["indexer"]["api_key_configured"], false);
+    assert_eq!(save_r3["indexer"]["url"], url_b);
+    let v2 = save_r3["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(v2 > v1);
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, "");
+
+    // Restore A + FAKE_KEY_A to test Row 2 save, Row 4, and Row 5 cleanly.
+    let back_to_a = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+    let v3 = back_to_a["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(v3 > v2);
+
+    // Row 2 Save (URL changed + omitted key) clears key and bumps version.
+    let save_r2 = api
+        .post_form_json("mode=set_indexer", &[("name", "idx-main"), ("url", &url_b)])
+        .await;
+    assert_eq!(save_r2["status"], true);
+    assert_eq!(save_r2["key_cleared"], true);
+    assert_eq!(save_r2["indexer"]["api_key"], "");
+    assert_eq!(save_r2["indexer"]["api_key_configured"], false);
+    let v4 = save_r2["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(v4 > v3);
+
+    // Rebind A + FAKE_KEY_A for Row 4.
+    let back_to_a2 = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+    let v5 = back_to_a2["indexer"]["credential_version"]
+        .as_u64()
+        .unwrap();
+
+    // Row 4: URL changed to B + explicit FAKE_KEY_B:
+    //   - Draft test sends ONLY FAKE_KEY_B to B without mutating saved config.
+    srv_b.clear_recorded();
+    let draft_r4 = api
+        .post_form_json(
+            "mode=test_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_b),
+                ("api_key", FAKE_KEY_B),
+            ],
+        )
+        .await;
+    assert_eq!(draft_r4["status"], true);
+    let reqs_b = srv_b.recorded();
+    assert_eq!(reqs_b.len(), 1);
+    assert!(reqs_b[0].contains(FAKE_KEY_B));
+    assert!(!reqs_b[0].contains(FAKE_KEY_A));
+    assert_eq!(api.engine.config_snapshot().indexers[0].url, url_a);
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_A);
+
+    //   - Save binds ONLY FAKE_KEY_B and bumps version.
+    let save_r4 = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-main"),
+                ("url", &url_b),
+                ("api_key", FAKE_KEY_B),
+            ],
+        )
+        .await;
+    assert_eq!(save_r4["status"], true);
+    assert_eq!(save_r4["key_cleared"], false);
+    assert_eq!(save_r4["indexer"]["api_key"], SECRET_MASK);
+    assert_eq!(save_r4["indexer"]["api_key_configured"], true);
+    let v6 = save_r4["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(v6 > v5);
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_B);
+
+    // Row 5: Explicit clear_api_key=1 on same URL:
+    //   - Draft test hits B with NO key and leaves FAKE_KEY_B stored.
+    srv_b.clear_recorded();
+    let draft_r5 = api
+        .post_form_json(
+            "mode=test_indexer",
+            &[("name", "idx-main"), ("clear_api_key", "1")],
+        )
+        .await;
+    assert_eq!(draft_r5["status"], true);
+    let reqs_b = srv_b.recorded();
+    assert_eq!(reqs_b.len(), 1);
+    assert!(!reqs_b[0].contains(FAKE_KEY_B) && !reqs_b[0].contains("apikey="));
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_B);
+
+    //   - Save clears key on same URL and bumps version.
+    let save_r5 = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[("name", "idx-main"), ("clear_api_key", "1")],
+        )
+        .await;
+    assert_eq!(save_r5["status"], true);
+    assert_eq!(save_r5["key_cleared"], true);
+    assert_eq!(save_r5["indexer"]["api_key"], "");
+    assert_eq!(save_r5["indexer"]["api_key_configured"], false);
+    let v7 = save_r5["indexer"]["credential_version"].as_u64().unwrap();
+    assert!(v7 > v6);
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, "");
+}
+
+#[tokio::test]
+async fn test_indexer_same_domain_path_slash_query_scheme_port_rebind_and_validation() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let srv_b = MockIndexerServer::spawn("B").await;
+    let api = TestApiHarness::new(false).await;
+
+    let base_url = srv_a.url("/api?z=1&a=2");
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-var"),
+                ("url", &base_url),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+    assert_eq!(created["status"], true);
+    assert_eq!(created["indexer"]["url"], base_url);
+
+    // Every single textual URL variation on the same host (path, trailing slash, query order,
+    // scheme, port) must trigger re-binding: masked draft test -> 400 (zero outbound),
+    // save with omitted key -> clears old key.
+    let variants = [
+        srv_a.url("/api/?z=1&a=2"),
+        srv_a.url("/api?a=2&z=1"),
+        srv_a.url("/api/v2?z=1&a=2"),
+        format!("https://127.0.0.1:{}/api?z=1&a=2", srv_a.port),
+        srv_b.url("/api?z=1&a=2"),
+    ];
+    for variant in &variants {
+        // Re-bind to base_url + FAKE_KEY_A before each variant check.
+        api.post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "idx-var"),
+                ("url", &base_url),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+        srv_a.clear_recorded();
+        srv_b.clear_recorded();
+
+        // Masked draft test -> 400 + zero outbound
+        let bad_draft = api
+            .post_form_resp(
+                "mode=test_indexer",
+                &[
+                    ("name", "idx-var"),
+                    ("url", variant),
+                    ("api_key", SECRET_MASK),
+                ],
+            )
+            .await;
+        assert_eq!(
+            bad_draft.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "variant {variant} masked draft test must return 400"
+        );
+        assert!(srv_a.recorded().is_empty());
+        assert!(srv_b.recorded().is_empty());
+
+        // Save with omitted key clears old key and preserves exact variant URL text.
+        let saved = api
+            .post_form_json("mode=set_indexer", &[("name", "idx-var"), ("url", variant)])
+            .await;
+        assert_eq!(saved["status"], true);
+        assert_eq!(saved["key_cleared"], true);
+        assert_eq!(saved["indexer"]["url"], *variant);
+        assert_eq!(saved["indexer"]["api_key_configured"], false);
+        assert_eq!(api.engine.config_snapshot().indexers[0].api_key, "");
+    }
+
+    // Validation rejections: explicit empty URL, masked URL, userinfo, fragment, port 0,
+    // embedded credential query params, conflicting key fields, mask on new record.
+    let invalid_urls = [
+        "",
+        "   ",
+        "ftp://127.0.0.1:9000/api",
+        &format!("http://127.0.0.1:{}/api?foo={SECRET_MASK}", srv_a.port),
+        &format!("http://user:pass@127.0.0.1:{}/api", srv_a.port),
+        &format!("http://127.0.0.1:{}/api#section", srv_a.port),
+        "http://127.0.0.1:0/api",
+        &format!("http://127.0.0.1:{}/api?apikey=NOPE", srv_a.port),
+        &format!("http://127.0.0.1:{}/api?token=NOPE", srv_a.port),
+        &format!("http://127.0.0.1:{}/api?auth=NOPE", srv_a.port),
+        &format!("http://127.0.0.1:{}/api?api=NOPE", srv_a.port),
+        &format!("http://127.0.0.1:{}/api?secret=NOPE", srv_a.port),
+        &format!("http://127.0.0.1:{}/api?password=NOPE", srv_a.port),
+    ];
+    for bad_url in invalid_urls {
+        let resp = api
+            .post_form_resp("mode=set_indexer", &[("name", "idx-var"), ("url", bad_url)])
+            .await;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for invalid URL {bad_url:?}"
+        );
+    }
+
+    // Conflicting key fields
+    for conflict in [
+        vec![
+            ("name", "idx-var"),
+            ("clear_api_key", "1"),
+            ("api_key", "k1"),
+        ],
+        vec![
+            ("name", "idx-var"),
+            ("clear_api_key", "1"),
+            ("api_key", SECRET_MASK),
+        ],
+        vec![("name", "idx-var"), ("api_key", "k1"), ("key", "k2")],
+    ] {
+        let resp = api.post_form_resp("mode=set_indexer", &conflict).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // Mask on brand-new record rejected (both save and test)
+    let new_masked_save = api
+        .post_form_resp(
+            "mode=set_indexer",
+            &[
+                ("name", "brand-new"),
+                ("url", &base_url),
+                ("api_key", SECRET_MASK),
+            ],
+        )
+        .await;
+    assert_eq!(new_masked_save.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let new_masked_test = api
+        .post_form_resp(
+            "mode=test_indexer",
+            &[
+                ("name", "brand-new"),
+                ("url", &base_url),
+                ("api_key", SECRET_MASK),
+            ],
+        )
+        .await;
+    assert_eq!(new_masked_test.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_indexer_concurrency_stale_version_delete_recreate_and_restore() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let srv_b = MockIndexerServer::spawn("B").await;
+    let api = TestApiHarness::new(false).await;
+
+    let url_a = srv_a.url("/api");
+
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "race-idx"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+    let id1 = created["indexer"]["id"].as_str().unwrap().to_string();
+    let v1 = created["indexer"]["credential_version"].as_u64().unwrap();
+
+    // Launch 8 concurrent updates that all assert expected_version = v1 and change the URL/key.
+    // Exactly ONE must win with 200 OK; every other must fail with 409 Conflict.
+    let mut join_set = tokio::task::JoinSet::new();
+    for i in 0..8usize {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let endpoint = format!(
+            "http://{}/api?mode=set_indexer&apikey=test-api-key",
+            api.addr
+        );
+        let target_url = srv_b.url(&format!("/api/{i}"));
+        let new_key = format!("CONCURRENT-KEY-{i}");
+        let v1_str = v1.to_string();
+        join_set.spawn(async move {
+            client
+                .post(endpoint)
+                .form(&[
+                    ("name", "race-idx"),
+                    ("url", target_url.as_str()),
+                    ("api_key", new_key.as_str()),
+                    ("expected_version", v1_str.as_str()),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+    }
+    let mut ok_count = 0usize;
+    let mut conflict_count = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        match res.unwrap() {
+            reqwest::StatusCode::OK => ok_count += 1,
+            reqwest::StatusCode::CONFLICT => conflict_count += 1,
+            other => panic!("unexpected status in concurrent update: {other}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one concurrent writer must win");
+    assert_eq!(
+        conflict_count, 7,
+        "all other concurrent writers must get 409"
+    );
+
+    // Stale expected_version on del_indexer returns 409; current version succeeds.
+    let cur_ver = api.engine.config_snapshot().indexers[0].credential_version;
+    assert!(cur_ver > v1);
+    let stale_del = api
+        .post_form_resp(
+            "mode=del_indexer",
+            &[("name", "race-idx"), ("expected_version", &v1.to_string())],
+        )
+        .await;
+    assert_eq!(stale_del.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(api.engine.config_snapshot().indexers.len(), 1);
+
+    let ok_del = api
+        .post_form_json(
+            "mode=del_indexer",
+            &[
+                ("name", "race-idx"),
+                ("expected_version", &cur_ver.to_string()),
+            ],
+        )
+        .await;
+    assert_eq!(ok_del["status"], true);
+    assert!(api.engine.config_snapshot().indexers.is_empty());
+
+    // Recreate with the exact same name -> fresh UUID id AND strictly higher version (never reused).
+    let recreated = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "race-idx"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+            ],
+        )
+        .await;
+    let id2 = recreated["indexer"]["id"].as_str().unwrap().to_string();
+    let v_recreated = recreated["indexer"]["credential_version"].as_u64().unwrap();
+    assert_ne!(id2, id1, "recreated indexer must have a fresh UUID id");
+    assert!(
+        v_recreated > cur_ver + 1,
+        "delete bumped counter so recreated version {v_recreated} must exceed deleted+1 ({})",
+        cur_ver + 1
+    );
+
+    // Config restore: write a backup TOML containing a legacy embedded-key URL and older version,
+    // restore it via mode=restore_config, verify migration + fresh ID + strictly higher version.
+    let admin_dir = api.engine.config_snapshot().admin_dir;
+    let backup_path = admin_dir.join("legacy_restore_test.toml");
+    let mut legacy_cfg = api.engine.config_snapshot();
+    legacy_cfg.indexer_version_counter = 1;
+    legacy_cfg.indexers = vec![IndexerConfig {
+        id: id1.clone(),
+        credential_version: 1,
+        name: "race-idx".into(),
+        url: format!(
+            "{}?foo=1&apikey=RESTORED-LEGACY-KEY&bar=2",
+            srv_a.url("/api")
+        ),
+        api_key: String::new(),
+        enabled: true,
+        categories: vec![],
+    }];
+    legacy_cfg.save_toml(&backup_path).unwrap();
+
+    let restore_resp = api
+        .post_form_json(
+            "mode=restore_config",
+            &[
+                ("value", "legacy_restore_test.toml"),
+                ("preserve_keys", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(restore_resp["status"], true);
+    let restored_snap = api.engine.config_snapshot();
+    let restored_idx = &restored_snap.indexers[0];
+    assert_eq!(
+        restored_idx.url,
+        format!("{}?foo=1&bar=2", srv_a.url("/api"))
+    );
+    assert_eq!(restored_idx.api_key, "RESTORED-LEGACY-KEY");
+    assert_ne!(restored_idx.id, id1);
+    assert_ne!(restored_idx.id, id2);
+    assert!(
+        restored_idx.credential_version > v_recreated,
+        "restored version {} must be strictly above pre-restore version {}",
+        restored_idx.credential_version,
+        v_recreated
+    );
+}
+
+#[tokio::test]
+async fn test_indexer_persistence_failure_returns_500_and_preserves_original_binding() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let srv_b = MockIndexerServer::spawn("B").await;
+    let url_a = srv_a.url("/api");
+    let url_b = srv_b.url("/api");
+
+    // Case 1: `config_path` points to a directory -> `save_toml` rename fails deterministically
+    // across macOS/Linux (even under root) and must return 500 without mutating memory.
+    let tmp = TempDir::new().unwrap();
+    let dir_as_config_path = tmp.path().join("blocked_config_dir");
+    std::fs::create_dir_all(&dir_as_config_path).unwrap();
+
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.indexers.push(IndexerConfig {
+        name: "persist-idx".into(),
+        url: url_a.clone(),
+        api_key: FAKE_KEY_A.into(),
+        enabled: true,
+        categories: vec![],
+        ..Default::default()
+    });
+    let engine = NzbEngine::with_config_path(cfg, dir_as_config_path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    let before = api.engine.config_snapshot().indexers[0].clone();
+    assert_eq!(before.url, url_a);
+    assert_eq!(before.api_key, FAKE_KEY_A);
+
+    // Attempt URL change A -> B: disk write fails -> HTTP 500, memory stays A + FAKE_KEY_A!
+    let fail_resp = api
+        .post_form_resp(
+            "mode=set_indexer",
+            &[("name", "persist-idx"), ("url", &url_b)],
+        )
+        .await;
+    assert_eq!(
+        fail_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    let after = api.engine.config_snapshot().indexers[0].clone();
+    assert_eq!(after.url, before.url, "failed save must keep original URL");
+    assert_eq!(
+        after.api_key, before.api_key,
+        "failed save must keep original API key"
+    );
+    assert_eq!(
+        after.credential_version, before.credential_version,
+        "failed save must keep original credential_version"
+    );
+
+    // Attempt delete when disk is unwritable -> HTTP 500, indexer still intact in memory.
+    let fail_del = api
+        .post_form_resp("mode=del_indexer", &[("name", "persist-idx")])
+        .await;
+    assert_eq!(
+        fail_del.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(api.engine.config_snapshot().indexers.len(), 1);
+
+    // Attempt restore_config when disk is unwritable -> HTTP 500, memory untouched.
+    let backup_path = api
+        .engine
+        .config_snapshot()
+        .admin_dir
+        .join("restore_fail_test.toml");
+    let mut alt_cfg = api.engine.config_snapshot();
+    alt_cfg.indexers.clear();
+    alt_cfg.save_toml(&backup_path).unwrap();
+    let fail_restore = api
+        .post_form_resp(
+            "mode=restore_config",
+            &[("value", "restore_fail_test.toml")],
+        )
+        .await;
+    assert_eq!(
+        fail_restore.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(api.engine.config_snapshot().indexers.len(), 1);
+    assert_eq!(api.engine.config_snapshot().indexers[0].url, url_a);
+    assert_eq!(api.engine.config_snapshot().indexers[0].api_key, FAKE_KEY_A);
+
+    // Case 2: Valid TOML file in a directory that becomes read-only (non-root Unix) ->
+    // verify BOTH live memory AND on-disk TOML stay A + FAKE_KEY_A.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp2 = TempDir::new().unwrap();
+        let cfg_dir = tmp2.path().join("cfg_dir");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("nzbrush.toml");
+
+        let mut cfg2 = Config::with_base_dir(tmp2.path().join("data"));
+        cfg2.api_key = "test-api-key".into();
+        cfg2.indexers.push(IndexerConfig {
+            name: "ro-idx".into(),
+            url: url_a.clone(),
+            api_key: FAKE_KEY_A.into(),
+            enabled: true,
+            categories: vec![],
+            ..Default::default()
+        });
+        cfg2.save_toml(&cfg_path).unwrap();
+        let engine2 = NzbEngine::with_config_path(cfg2, cfg_path.clone()).unwrap();
+        let api2 = TestApiHarness::from_state(tmp2, ApiState::new(engine2)).await;
+
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_resp = api2
+            .post_form_resp("mode=set_indexer", &[("name", "ro-idx"), ("url", &url_b)])
+            .await;
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Only assert 500 when the OS actually enforced 0o500 (non-root user).
+        if ro_resp.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+            assert_eq!(api2.engine.config_snapshot().indexers[0].url, url_a);
+            assert_eq!(
+                api2.engine.config_snapshot().indexers[0].api_key,
+                FAKE_KEY_A
+            );
+            let on_disk = Config::load_toml(&cfg_path).unwrap();
+            assert_eq!(on_disk.indexers[0].url, url_a);
+            assert_eq!(on_disk.indexers[0].api_key, FAKE_KEY_A);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_indexer_end_to_end_rebind_search_test_restart_never_leaks_a_key_to_b() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let srv_b = MockIndexerServer::spawn("B").await;
+    let url_a = srv_a.url("/api");
+    let url_b = srv_b.url("/api");
+
+    for (label, update_extra_params) in [
+        ("omit-key", vec![]),
+        ("empty-key", vec![("api_key", "")]),
+        ("masked-key", vec![("api_key", SECRET_MASK)]),
+    ] {
+        srv_a.clear_recorded();
+        srv_b.clear_recorded();
+
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.save_toml(&cfg_path).unwrap();
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+        // 1. Save indexer pointing to A with sentinel FAKE_KEY_A.
+        let saved_a = api
+            .post_form_json(
+                "mode=set_indexer",
+                &[
+                    ("name", "e2e-idx"),
+                    ("url", &url_a),
+                    ("api_key", FAKE_KEY_A),
+                ],
+            )
+            .await;
+        assert_eq!(saved_a["status"], true);
+
+        // 2. Search hits A with FAKE_KEY_A.
+        let search_a = api.get_json("mode=search_indexers&q=sample").await;
+        assert_eq!(search_a["status"], true);
+        assert_eq!(search_a["search"]["items"].as_array().unwrap().len(), 1);
+        assert!(
+            srv_a.recorded().iter().any(|u| u.contains(FAKE_KEY_A)),
+            "[{label}] listener A should have received FAKE_KEY_A"
+        );
+
+        // 3. Change URL to B using omit / empty / mask and save.
+        let mut form = vec![("name", "e2e-idx"), ("url", url_b.as_str())];
+        form.extend_from_slice(&update_extra_params);
+        let saved_b = api.post_form_json("mode=set_indexer", &form).await;
+        assert_eq!(saved_b["status"], true);
+        assert_eq!(saved_b["key_cleared"], true);
+        assert_eq!(saved_b["indexer"]["api_key_configured"], false);
+
+        // 4. Search & Test on live engine hit B without FAKE_KEY_A.
+        let search_b = api.get_json("mode=search_indexers&q=sample").await;
+        assert_eq!(search_b["status"], true);
+        assert_eq!(search_b["search"]["items"].as_array().unwrap().len(), 1);
+
+        let test_b = api
+            .post_form_json("mode=test_indexer", &[("name", "e2e-idx")])
+            .await;
+        assert_eq!(test_b["status"], true);
+
+        // 5. Restart engine completely from persisted disk TOML and search again.
+        let disk_cfg = Config::load_toml(&cfg_path).unwrap();
+        assert_eq!(disk_cfg.indexers.len(), 1);
+        assert_eq!(disk_cfg.indexers[0].url, url_b);
+        assert_eq!(disk_cfg.indexers[0].api_key, "");
+        let restarted_engine = NzbEngine::with_config_path(disk_cfg, cfg_path.clone()).unwrap();
+        let search_after_restart = restarted_engine
+            .search_indexers("sample", None, 0, 10)
+            .await;
+        assert_eq!(search_after_restart.items.len(), 1);
+
+        // 6. Assert listener B received requests AND NEVER saw FAKE_KEY_A across the entire lifecycle.
+        let reqs_b = srv_b.recorded();
+        assert!(
+            reqs_b.len() >= 3,
+            "[{label}] expected search + test + post-restart search on B, got {reqs_b:?}"
+        );
+        for req in &reqs_b {
+            assert!(
+                !req.contains(FAKE_KEY_A) && !req.contains("apikey="),
+                "[{label}] listener B received leaked key from A: {req}"
+            );
+        }
+    }
+}

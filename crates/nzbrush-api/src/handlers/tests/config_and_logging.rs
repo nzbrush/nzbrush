@@ -84,6 +84,7 @@ async fn test_get_config_masks_all_secrets_and_preserves_password_on_masked_writ
             api_key: "IndexerSecret444".into(),
             enabled: true,
             categories: vec![],
+            ..Default::default()
         });
         let mut wh_headers = HashMap::new();
         wh_headers.insert("Authorization".into(), "Bearer HeaderSecret999".into());

@@ -13,6 +13,8 @@ mod status;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod tests_indexer_hardening;
+#[cfg(test)]
 mod tests_retry;
 #[cfg(test)]
 mod tests_sabconnect;

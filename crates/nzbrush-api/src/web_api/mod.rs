@@ -1171,21 +1171,32 @@ fn handle_restore_config(
             let restart_needed = loaded.host != cfg.host
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
-            engine.update_config(|c| *c = loaded);
-            engine.apply_logging_config();
-            if web_creds_changed {
-                state.sessions.lock().clear();
+            match engine.restore_config_atomic(loaded) {
+                Ok(()) => {
+                    engine.apply_logging_config();
+                    if web_creds_changed {
+                        state.sessions.lock().clear();
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "status": true,
+                            "scope": "config_toml",
+                            "path": src.to_string_lossy(),
+                            "preserved_credentials": preserve_keys,
+                            "restart_required": restart_needed,
+                        }),
+                    )
+                }
+                Err(nzbrush_core::error::NzbError::Config(msg)) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": false, "error": redact_urls_in_text(&msg) }),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+                ),
             }
-            (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "scope": "config_toml",
-                    "path": src.to_string_lossy(),
-                    "preserved_credentials": preserve_keys,
-                    "restart_required": restart_needed,
-                }),
-            )
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,

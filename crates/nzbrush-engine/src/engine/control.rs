@@ -1375,6 +1375,7 @@ impl NzbEngine {
     }
 
     fn new_inner(mut cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+        normalize_loaded_indexers(&mut cfg);
         cfg.ensure_dirs()?;
         // Clean up any leftover upload temp files from an abrupt previous shutdown.
         let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
@@ -1404,6 +1405,7 @@ impl NzbEngine {
 
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
+            config_write_lock: Mutex::new(()),
             config_path,
             store,
             pool,
