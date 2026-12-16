@@ -318,6 +318,7 @@ pub fn is_config_write_mode(mode: &str) -> bool {
             | "shutdown"
             | "backup"
             | "backup_config"
+            | "run_auto_backup"
             | "restore"
             | "restore_config"
             | "migrate_preview"
@@ -352,6 +353,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "preview_sorting"
         | "rss_items"
         | "notification_records"
+        | "auto_backup_status"
         | "browse_dir" => true,
         "queue" | "history" => params
             .get("name")

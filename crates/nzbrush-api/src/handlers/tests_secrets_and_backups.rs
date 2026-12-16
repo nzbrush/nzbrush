@@ -1923,3 +1923,197 @@ async fn test_p2_01_nzb_xml_meta_password_protected_in_db_wal_and_backup() {
     assert!(nzbrush_core::nzb::extract_nzb_meta_passwords(&raw_xml).is_empty());
     assert!(!raw_xml.contains("sec:"));
 }
+
+#[tokio::test]
+async fn auto_backup_config_validation_status_and_manual_run_api() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+
+    // 1. Default get_config exposes all 5 auto_backup_* misc keys.
+    let cfg_resp = api.get_json("mode=get_config&section=misc").await;
+    let misc = &cfg_resp["config"]["misc"];
+    assert_eq!(misc["auto_backup_enabled"], false);
+    assert_eq!(misc["auto_backup_interval"], "daily");
+    assert_eq!(misc["auto_backup_retention"], 7);
+    assert_eq!(misc["auto_backup_include_config"], true);
+    assert_eq!(misc["auto_backup_include_state_db"], true);
+
+    // 2. Strict validation rejects invalid interval & out-of-range retention with HTTP 400
+    //    and rolls back batch updates atomically.
+    for (kw, bad_val) in [
+        ("auto_backup_retention", "0"),
+        ("auto_backup_retention", "366"),
+        ("auto_backup_retention", "999"),
+        ("auto_backup_retention", "not-a-number"),
+        ("auto_backup_interval", "hourly"),
+        ("auto_backup_interval", ""),
+    ] {
+        let resp = api
+            .post_form_resp(
+                "mode=set_config",
+                &[("section", "misc"), ("keyword", kw), ("value", bad_val)],
+            )
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {kw}={bad_val}"
+        );
+    }
+
+    // Batch with a valid change followed by an invalid retention MUST roll back completely.
+    let bad_batch = serde_json::json!([
+        ["auto_backup_enabled", "1"],
+        ["auto_backup_interval", "weekly"],
+        ["auto_backup_retention", "0"]
+    ])
+    .to_string();
+    let batch_err = api
+        .post_form_resp(
+            "mode=set_config",
+            &[
+                ("section", "misc"),
+                ("keyword", "batch"),
+                ("value", &bad_batch),
+            ],
+        )
+        .await;
+    assert_eq!(batch_err.status(), StatusCode::BAD_REQUEST);
+    let after_rollback = api.get_json("mode=get_config&section=misc").await;
+    assert_eq!(
+        after_rollback["config"]["misc"]["auto_backup_enabled"],
+        false
+    );
+    assert_eq!(
+        after_rollback["config"]["misc"]["auto_backup_interval"],
+        "daily"
+    );
+    assert_eq!(after_rollback["config"]["misc"]["auto_backup_retention"], 7);
+
+    // 3. Valid batch save updates all 5 keys atomically.
+    let good_batch = serde_json::json!([
+        ["auto_backup_enabled", "1"],
+        ["auto_backup_interval", "weekly"],
+        ["auto_backup_retention", "2"],
+        ["auto_backup_include_config", "1"],
+        ["auto_backup_include_state_db", "1"]
+    ])
+    .to_string();
+    let batch_ok = api
+        .post_form_json(
+            "mode=set_config",
+            &[
+                ("section", "misc"),
+                ("keyword", "batch"),
+                ("value", &good_batch),
+            ],
+        )
+        .await;
+    assert_eq!(batch_ok["status"], true);
+
+    // 4. Auth checks for auto_backup_status (GET/POST, admin only, NZB-only -> 403).
+    assert_eq!(
+        api.raw_get("mode=auto_backup_status")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.raw_get("mode=auto_backup_status&apikey=test-nzb-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let status_get = api.get_json("mode=auto_backup_status").await;
+    assert_eq!(status_get["status"], true);
+    assert_eq!(status_get["auto_backup"]["enabled"], true);
+    assert_eq!(status_get["auto_backup"]["interval"], "weekly");
+    assert_eq!(status_get["auto_backup"]["retention_count"], 2);
+    assert!(status_get["auto_backup"]["last_run_at"].is_null());
+    assert!(status_get["auto_backup"]["next_due_at"].is_i64());
+    assert_eq!(
+        status_get["auto_backup"]["files"].as_array().unwrap().len(),
+        0
+    );
+    let status_post = api.post_form_json("mode=auto_backup_status", &[]).await;
+    assert_eq!(status_post["status"], true);
+
+    // 5. Auth & method checks for run_auto_backup (POST-only -> 405 on GET, NZB-only -> 403, anonymous -> 401).
+    assert_eq!(
+        api.raw_post("mode=run_auto_backup")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.raw_post("mode=run_auto_backup&apikey=test-nzb-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.raw_get("mode=run_auto_backup&apikey=test-api-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // 6. POST run_auto_backup succeeds, writes redacted config + scrubbed DB, and updates status.
+    let run1 = api.post_form_json("mode=run_auto_backup", &[]).await;
+    assert_eq!(run1["status"], true);
+    assert!(run1["report"]["config_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .starts_with("auto_config_"));
+    assert!(run1["report"]["state_db_backup"]["filename"]
+        .as_str()
+        .unwrap()
+        .starts_with("auto_state_"));
+    assert!(run1["auto_backup"]["last_run_at"].is_i64());
+    assert_eq!(run1["auto_backup"]["files"].as_array().unwrap().len(), 2);
+
+    // Verify backup files are redacted (no API key / NZB key).
+    let bdir = Path::new(run1["report"]["backup_dir"].as_str().unwrap());
+    let cfg_bk = bdir.join(
+        run1["report"]["config_backup"]["filename"]
+            .as_str()
+            .unwrap(),
+    );
+    let cfg_bk_text = std::fs::read_to_string(&cfg_bk).unwrap();
+    assert!(!cfg_bk_text.contains("test-api-key"));
+    assert!(!cfg_bk_text.contains("test-nzb-key"));
+
+    // 7. When both targets are disabled, run_auto_backup returns 400 Bad Request.
+    let disable_targets = serde_json::json!([
+        ["auto_backup_include_config", "0"],
+        ["auto_backup_include_state_db", "0"]
+    ])
+    .to_string();
+    api.post_form_json(
+        "mode=set_config",
+        &[
+            ("section", "misc"),
+            ("keyword", "batch"),
+            ("value", &disable_targets),
+        ],
+    )
+    .await;
+    let none_resp = api.post_form_resp("mode=run_auto_backup", &[]).await;
+    assert_eq!(none_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 8. When config_lock is enabled, run_auto_backup returns 403 while auto_backup_status still works.
+    api.engine.update_config(|c| c.config_lock = true);
+    let locked_run = api.post_form_resp("mode=run_auto_backup", &[]).await;
+    assert_eq!(locked_run.status(), StatusCode::FORBIDDEN);
+    let locked_status = api.get_json("mode=auto_backup_status").await;
+    assert_eq!(locked_status["status"], true);
+}

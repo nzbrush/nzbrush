@@ -1104,6 +1104,21 @@ async fn dispatch_api(
         );
     }
 
+    if !is_post && mode == "run_auto_backup" {
+        emit_api_audit_log(
+            api_logging,
+            &mode,
+            StatusCode::METHOD_NOT_ALLOWED,
+            req_start,
+        );
+        return auth_error_response(
+            &params,
+            &client,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "run_auto_backup requires HTTP POST",
+        );
+    }
+
     let caller = ApiCaller {
         scope,
         auth_via,

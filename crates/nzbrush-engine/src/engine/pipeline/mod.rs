@@ -1842,9 +1842,12 @@ impl NzbEngine {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_retention_key = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
+            let mut last_auto_backup_check_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_telemetry_sample: Option<Instant> = None;
             let expiry_dispatch_in_flight = Arc::new(AtomicBool::new(false));
+            let auto_backup_dispatch_in_flight = Arc::new(AtomicBool::new(false));
             let mut expiry_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+            let mut auto_backup_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
                 if sch_eng.is_shutdown_requested() {
                     break;
@@ -1889,6 +1892,38 @@ impl NzbEngine {
                     }
                 }
                 while expiry_tasks.try_join_next().is_some() {}
+                while auto_backup_tasks.try_join_next().is_some() {}
+                if last_auto_backup_check_key != Some(key) {
+                    let should_check = {
+                        let c = sch_eng.config.lock();
+                        c.auto_backup.enabled
+                            && (c.auto_backup.include_config || c.auto_backup.include_state_db)
+                    };
+                    if should_check
+                        && !sch_eng.is_shutdown_requested()
+                        && auto_backup_dispatch_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        last_auto_backup_check_key = Some(key);
+                        let backup_eng = sch_eng.clone();
+                        let guard =
+                            ExpiryDispatchGuard(Arc::clone(&auto_backup_dispatch_in_flight));
+                        auto_backup_tasks.spawn(async move {
+                            let _guard = guard;
+                            let res = tokio::task::spawn_blocking(move || {
+                                backup_eng.run_auto_backup_if_due_sync(now)
+                            })
+                            .await;
+                            if let Err(e) = res {
+                                tracing::warn!(
+                                    component = "auto_backup",
+                                    "Auto-backup background worker panicked: {e}"
+                                );
+                            }
+                        });
+                    }
+                }
                 if last_expiry_check_key != Some(key)
                     && !sch_eng.is_shutdown_requested()
                     && expiry_dispatch_in_flight

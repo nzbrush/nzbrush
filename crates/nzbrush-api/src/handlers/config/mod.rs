@@ -417,6 +417,51 @@ fn apply_misc_setting(
         "only_process_verified" => misc_bool!(only_process_verified),
         "replace_illegal" => misc_bool!(replace_illegal),
         "disconnect_on_empty_queue" => misc_bool!(disconnect_on_empty_queue),
+        "auto_backup_enabled" => {
+            let Some(b) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid boolean value");
+            };
+            c.auto_backup.enabled = b;
+            return misc_ok("auto_backup_enabled", b);
+        }
+        "auto_backup_include_config" => {
+            let Some(b) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid boolean value");
+            };
+            c.auto_backup.include_config = b;
+            return misc_ok("auto_backup_include_config", b);
+        }
+        "auto_backup_include_state_db" => {
+            let Some(b) = web_api::parse_bool_opt(Some(value)) else {
+                return bad_request("Invalid boolean value");
+            };
+            c.auto_backup.include_state_db = b;
+            return misc_ok("auto_backup_include_state_db", b);
+        }
+        "auto_backup_interval" => {
+            let Some(interval) = nzbrush_core::config::AutoBackupInterval::parse(value) else {
+                return bad_request("Invalid auto_backup_interval; expected 'daily' or 'weekly'");
+            };
+            c.auto_backup.interval = interval;
+            return misc_ok("auto_backup_interval", interval);
+        }
+        "auto_backup_retention" => {
+            let Ok(count) = value.trim().parse::<usize>() else {
+                return bad_request(
+                    "Invalid auto_backup_retention; expected integer between 1 and 365",
+                );
+            };
+            if !(nzbrush_core::config::MIN_AUTO_BACKUP_RETENTION
+                ..=nzbrush_core::config::MAX_AUTO_BACKUP_RETENTION)
+                .contains(&count)
+            {
+                return bad_request(
+                    "Invalid auto_backup_retention; expected integer between 1 and 365",
+                );
+            }
+            c.auto_backup.retention_count = count;
+            return misc_ok("auto_backup_retention", count);
+        }
 
         // --- Numeric & clamped settings ---
         "max_art_tries" => misc_num!(u32, max_art_tries, |n: u32| n.max(1)),

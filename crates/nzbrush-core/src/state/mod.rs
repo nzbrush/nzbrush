@@ -924,7 +924,43 @@ impl StateStore {
         secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
         Ok(())
     }
+
+    /// Read an integer metadata value from `state_meta`.
+    pub fn get_state_meta_i64(&self, key: &str) -> Result<Option<i64>> {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Persist an integer metadata value into `state_meta`.
+    pub fn set_state_meta_i64(&self, key: &str, value: i64) -> Result<()> {
+        self.conn
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Return the Unix timestamp (seconds) of the last successful automatic backup, if any.
+    pub fn get_auto_backup_last_run(&self) -> Result<Option<i64>> {
+        self.get_state_meta_i64(AUTO_BACKUP_LAST_RUN_META_KEY)
+    }
+
+    /// Persist the Unix timestamp (seconds) of the last successful automatic backup in `state_meta`.
+    pub fn set_auto_backup_last_run(&self, ts: i64) -> Result<()> {
+        self.set_state_meta_i64(AUTO_BACKUP_LAST_RUN_META_KEY, ts)
+    }
 }
+
+const AUTO_BACKUP_LAST_RUN_META_KEY: &str = "auto_backup_last_run";
 
 pub struct ResolvedOrphanMetadata {
     pub name: String,

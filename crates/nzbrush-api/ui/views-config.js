@@ -290,6 +290,46 @@
             </div>
           </div>
         </div>
+        <div class="detail-box stack">
+          <h3>${esc(I18N.t("Automatic Scheduled Backups"))}</h3>
+          <p class="muted">${esc(I18N.t("Automatically creates credential-redacted TOML config and scrubbed SQLite state backups in admin_dir/backups and rotates older automatic backups."))}</p>
+          <form id="cfg-autobackup-form" class="stack">
+            ${uiCheck({ id: "ab-enabled", param: "auto_backup_enabled", checked: !!m.auto_backup_enabled, label: I18N.t("Enable automatic backups") })}
+            <div class="grid-2">
+              ${uiSelect({
+                id: "ab-interval",
+                param: "auto_backup_interval",
+                label: I18N.t("Schedule"),
+                options: [
+                  ["daily", I18N.t("Daily")],
+                  ["weekly", I18N.t("Weekly")],
+                ],
+                selected: m.auto_backup_interval === "weekly" ? "weekly" : "daily",
+              })}
+              ${uiField({
+                id: "ab-retention",
+                param: "auto_backup_retention",
+                type: "number",
+                min: 1,
+                max: 365,
+                trim: true,
+                label: I18N.t("Keep last N backups"),
+                value: m.auto_backup_retention ?? 7,
+              })}
+            </div>
+            <div class="row">
+              ${uiCheck({ id: "ab-inc-cfg", param: "auto_backup_include_config", checked: m.auto_backup_include_config !== false, label: I18N.t("Include Config TOML (redacted)") })}
+              ${uiCheck({ id: "ab-inc-db", param: "auto_backup_include_state_db", checked: m.auto_backup_include_state_db !== false, label: I18N.t("Include State Database (SQLite)") })}
+            </div>
+            <div class="row">
+              <button type="submit">${esc(I18N.t("Save Auto-Backup Settings"))}</button>
+              <button type="button" class="secondary" id="btn-run-autobackup">${esc(I18N.t("Run Auto-Backup Now"))}</button>
+            </div>
+          </form>
+          <div id="autobackup-status" class="stack" aria-live="polite">
+            <div class="muted">${esc(I18N.t("Loading..."))}</div>
+          </div>
+        </div>
         <div id="bk-result" aria-live="polite"></div>
       </div>
     `;
@@ -380,6 +420,62 @@
         if (r.ok && refreshOnOk) await APP.refreshActiveView(true);
       });
     }
+
+    const abStatusEl = document.getElementById("autobackup-status");
+    const renderAutoBackupStatus = (ab) => {
+      if (!abStatusEl || !ab) return;
+      const lastRun = ab.last_run_at ? I18N.formatTimestamp(ab.last_run_at) : I18N.t("Never");
+      const nextRun = ab.next_due_at ? I18N.formatTimestamp(ab.next_due_at) : I18N.t("Disabled");
+      const files = Array.isArray(ab.files) ? ab.files : [];
+      const rows = files.map((f) => {
+        const kindLabel = f.kind === "config" ? I18N.t("Config") : I18N.t("State DB");
+        return `<tr><td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(kindLabel)}</span></td><td class="col-job mono" data-label="${esc(I18N.t("Filename"))}">${esc(f.filename)}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.size_bytes || 0))}</td><td data-label="${esc(I18N.t("Modified"))}">${esc(I18N.formatTimestamp(f.modified_at))}</td></tr>`;
+      });
+      abStatusEl.innerHTML = `
+        <div class="row muted">
+          <span><strong>${esc(I18N.t("Last Run"))}:</strong> ${esc(lastRun)}</span>
+          <span><strong>${esc(I18N.t("Next Run"))}:</strong> ${esc(nextRun)}</span>
+          ${ab.backup_dir ? `<span><strong>${esc(I18N.t("Folder"))}:</strong> <code class="mono">${esc(ab.backup_dir)}</code></span>` : ""}
+        </div>
+        ${uiTable({
+          headers: [I18N.t("Type"), I18N.t("Filename"), I18N.t("Size"), I18N.t("Modified")],
+          emptyText: I18N.t("No automatic backups yet."),
+          rows,
+        })}
+      `;
+    };
+    const loadAutoBackupStatus = async () => {
+      if (!abStatusEl) return;
+      const startIdentity = APP.getIdentitySeq();
+      const r = await APP.apiRequest("auto_backup_status", {}, { allowErrorStatus: true });
+      if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity || !abStatusEl.isConnected) return;
+      if (!r.ok || !r.data?.auto_backup) {
+        abStatusEl.innerHTML = `<div class="muted">${esc(r.error || I18N.t("Failed to load auto-backup status."))}</div>`;
+        return;
+      }
+      renderAutoBackupStatus(r.data.auto_backup);
+    };
+
+    bindMiscForm("cfg-autobackup-form", {
+      okMsg: "Auto-backup settings saved.",
+    });
+
+    document.getElementById("btn-run-autobackup")?.addEventListener("click", async () => {
+      const startIdentity = APP.getIdentitySeq();
+      const r = await APP.apiRequest("run_auto_backup", {}, { method: "POST" });
+      if (r.stale || r.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity || !bkOut.isConnected) return;
+      if (r.ok) {
+        const rep = r.data.report || {};
+        const created = [rep.config_backup?.filename, rep.state_db_backup?.filename].filter(Boolean);
+        bkOut.innerHTML = `<div class="banner ok"><span>${esc(I18N.t("Automatic backup completed:"))} <code>${esc(created.join(", "))}</code></span></div>`;
+        if (r.data.auto_backup) renderAutoBackupStatus(r.data.auto_backup);
+        else loadAutoBackupStatus();
+      } else {
+        bkOut.innerHTML = `<div class="banner danger"><span>${esc(I18N.t("Auto-backup failed"))}: ${esc(r.error)}</span></div>`;
+      }
+    });
+
+    loadAutoBackupStatus();
   }
 
   /* ==================== 2. FOLDERS ==================== */

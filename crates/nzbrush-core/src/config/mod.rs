@@ -1401,6 +1401,77 @@ fn deserialize_history_retention<'de, D: serde::Deserializer<'de>>(
         .to_string())
 }
 
+/// Default number of automatic backups retained per backup kind (config TOML and state DB).
+pub const DEFAULT_AUTO_BACKUP_RETENTION: usize = 7;
+/// Minimum valid retention count for automatic backups.
+pub const MIN_AUTO_BACKUP_RETENTION: usize = 1;
+/// Maximum valid retention count for automatic backups.
+pub const MAX_AUTO_BACKUP_RETENTION: usize = 365;
+
+/// Automatic scheduled backup interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoBackupInterval {
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl AutoBackupInterval {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    pub const fn interval_secs(self) -> i64 {
+        match self {
+            Self::Daily => 86_400,
+            Self::Weekly => 604_800,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "daily" => Some(Self::Daily),
+            "weekly" => Some(Self::Weekly),
+            _ => None,
+        }
+    }
+}
+
+/// Automatic scheduled backup and retention policy for redacted TOML config and SQLite state DB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoBackupConfig {
+    pub enabled: bool,
+    pub interval: AutoBackupInterval,
+    pub retention_count: usize,
+    pub include_config: bool,
+    pub include_state_db: bool,
+}
+
+impl Default for AutoBackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: AutoBackupInterval::Daily,
+            retention_count: DEFAULT_AUTO_BACKUP_RETENTION,
+            include_config: true,
+            include_state_db: true,
+        }
+    }
+}
+
+impl AutoBackupConfig {
+    /// Retention count clamped to the valid range `1..=365`.
+    pub fn effective_retention_count(&self) -> usize {
+        self.retention_count
+            .clamp(MIN_AUTO_BACKUP_RETENTION, MAX_AUTO_BACKUP_RETENTION)
+    }
+}
+
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1449,6 +1520,10 @@ pub struct Config {
 
     // Logging
     pub logging: LoggingConfig,
+
+    // Automatic scheduled backups
+    #[serde(default)]
+    pub auto_backup: AutoBackupConfig,
 
     // NNTP servers
     pub servers: Vec<ServerConfig>,
@@ -1581,6 +1656,7 @@ impl Default for Config {
             xff_trusted_hosts: Vec::new(),
             proxy: ProxyConfig::default(),
             logging: LoggingConfig::default(),
+            auto_backup: AutoBackupConfig::default(),
             servers: Vec::new(),
             allow_incomplete_nzb: false,
             new_nzb_on_failure: false,
@@ -2027,5 +2103,64 @@ mod tests {
             Some("http://127.0.0.1:2081")
         );
         assert_eq!(blank_socks.proxy.https_proxy, None);
+    }
+
+    #[test]
+    fn auto_backup_config_defaults_and_backward_compat() {
+        // Legacy TOML without [auto_backup] loads cleanly with defaults.
+        let legacy: Config = toml::from_str(
+            r#"
+            download_dir = "/tmp/dl"
+            complete_dir = "/tmp/done"
+            admin_dir = "/tmp/admin"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(legacy.auto_backup, AutoBackupConfig::default());
+        assert!(!legacy.auto_backup.enabled);
+        assert_eq!(legacy.auto_backup.interval, AutoBackupInterval::Daily);
+        assert_eq!(legacy.auto_backup.retention_count, 7);
+        assert!(legacy.auto_backup.include_config);
+        assert!(legacy.auto_backup.include_state_db);
+
+        // Partial [auto_backup] fills missing fields from defaults.
+        let partial: Config = toml::from_str(
+            r#"
+            [auto_backup]
+            enabled = true
+            interval = "weekly"
+            "#,
+        )
+        .unwrap();
+        assert!(partial.auto_backup.enabled);
+        assert_eq!(partial.auto_backup.interval, AutoBackupInterval::Weekly);
+        assert_eq!(partial.auto_backup.retention_count, 7);
+        assert!(partial.auto_backup.include_config);
+        assert!(partial.auto_backup.include_state_db);
+
+        // Effective retention clamps out-of-range handwritten TOML values.
+        let low = AutoBackupConfig {
+            retention_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(low.effective_retention_count(), 1);
+        let high = AutoBackupConfig {
+            retention_count: 9999,
+            ..Default::default()
+        };
+        assert_eq!(high.effective_retention_count(), 365);
+
+        // Parse & round-trip interval.
+        assert_eq!(
+            AutoBackupInterval::parse("DAILY"),
+            Some(AutoBackupInterval::Daily)
+        );
+        assert_eq!(
+            AutoBackupInterval::parse(" weekly "),
+            Some(AutoBackupInterval::Weekly)
+        );
+        assert_eq!(AutoBackupInterval::parse("hourly"), None);
+        assert_eq!(AutoBackupInterval::Daily.interval_secs(), 86_400);
+        assert_eq!(AutoBackupInterval::Weekly.interval_secs(), 604_800);
     }
 }

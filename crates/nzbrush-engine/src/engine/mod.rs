@@ -46,7 +46,10 @@ use crate::rss::{
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
-pub use admin::{IndexerMutationError, IndexerSaveOutcome, RestoreConfigReport};
+pub use admin::{
+    auto_backup_dir, AutoBackupFileInfo, AutoBackupKind, AutoBackupRunReport, AutoBackupStatus,
+    IndexerMutationError, IndexerSaveOutcome, RestoreConfigReport,
+};
 use checkpoint::CleanFileResumeState;
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::tz::Offset;
@@ -598,6 +601,9 @@ pub struct NzbEngine {
     /// Serializes watch-folder scans across periodic ticks and manual `watched_now` calls
     /// so concurrent scanners never race on claim/clear_candidate/partial-container progress.
     watch_scan_lock: tokio::sync::Mutex<()>,
+    /// Serializes automatic backup runs (scheduled ticks and manual `run_auto_backup_now`)
+    /// so backups and retention rotations never overlap or race.
+    auto_backup_lock: Mutex<()>,
     /// Per-job cached distinct non-deleted file `post_date` values keyed by
     /// `(retry_count, bytes_total)` so propagation-delay scheduling avoids N+1 `job_files` queries.
     propagation_post_date_cache: Mutex<PropagationPostDateCache>,

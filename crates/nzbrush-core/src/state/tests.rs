@@ -1673,3 +1673,29 @@ fn history_page_scale_100k() {
         assert_eq!(page.totals.day_bytes, totals.day_bytes);
     }
 }
+
+#[test]
+fn auto_backup_last_run_persists_in_state_meta_across_reopen() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("state.db");
+    {
+        let store = StateStore::open(&db_path).unwrap();
+        assert_eq!(store.get_auto_backup_last_run().unwrap(), None);
+        store.set_auto_backup_last_run(1_775_000_123).unwrap();
+        assert_eq!(
+            store.get_auto_backup_last_run().unwrap(),
+            Some(1_775_000_123)
+        );
+        // Updating overwrites cleanly via INSERT OR REPLACE.
+        store.set_auto_backup_last_run(1_775_086_523).unwrap();
+        assert_eq!(
+            store.get_auto_backup_last_run().unwrap(),
+            Some(1_775_086_523)
+        );
+    }
+    let reopened = StateStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.get_auto_backup_last_run().unwrap(),
+        Some(1_775_086_523)
+    );
+}

@@ -1,5 +1,10 @@
+mod auto_backup;
 mod diagnostics;
 mod retry;
+
+pub use auto_backup::{
+    auto_backup_dir, AutoBackupFileInfo, AutoBackupKind, AutoBackupRunReport, AutoBackupStatus,
+};
 
 use super::ingest::sanitize_log_filename;
 use super::*;
