@@ -11,9 +11,14 @@ use crate::rss::{
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config, IndexerConfig};
 use nzbrush_core::error::NzbError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
 use url::Url;
+
+/// Default wall-clock budget for multi-indexer searches before returning partial fast results.
+pub const DEFAULT_SEARCH_BUDGET: Duration = Duration::from_secs(12);
 
 /// Single normalized search hit from a built-in Newznab indexer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +52,8 @@ pub async fn search_indexers(
 /// Query all enabled configured indexers concurrently through the shared per-origin scheduler.
 ///
 /// Uses `fail_fast_on_cooldown = true` so a cooled-down/rate-limited origin immediately returns
-/// its remaining retry seconds without delaying other origins' completed search results.
+/// its remaining retry seconds without delaying other origins' completed search results, and
+/// caps total wait at [`DEFAULT_SEARCH_BUDGET`] so slow indexers return partial fast results.
 pub async fn search_indexers_scheduled(
     cfg: &Config,
     query: &str,
@@ -56,6 +62,34 @@ pub async fn search_indexers_scheduled(
     limit: usize,
     scheduler: Option<&Arc<OriginHttpScheduler>>,
     cancel: Option<&Arc<Notify>>,
+) -> IndexerSearchResponse {
+    search_indexers_scheduled_with_budget(
+        cfg,
+        query,
+        category,
+        offset,
+        limit,
+        scheduler,
+        cancel,
+        DEFAULT_SEARCH_BUDGET,
+    )
+    .await
+}
+
+/// Query all enabled configured indexers concurrently through the shared per-origin scheduler
+/// within `search_budget`. If the budget expires while some indexers are still in flight, those
+/// slow tasks are aborted cleanly (releasing any held origin permits/waiters) and partial results
+/// from completed faster indexers are returned immediately.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_indexers_scheduled_with_budget(
+    cfg: &Config,
+    query: &str,
+    category: Option<&str>,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&Arc<OriginHttpScheduler>>,
+    cancel: Option<&Arc<Notify>>,
+    search_budget: Duration,
 ) -> IndexerSearchResponse {
     let mut resp = IndexerSearchResponse::default();
     if !cfg.search_enabled {
@@ -67,8 +101,10 @@ pub async fn search_indexers_scheduled(
         return resp;
     }
 
+    let mut pending: BTreeMap<usize, String> = BTreeMap::new();
     let mut join_set = tokio::task::JoinSet::new();
     for (order_idx, idx) in enabled.into_iter().enumerate() {
+        pending.insert(order_idx, idx.name.clone());
         let cfg_clone = cfg.clone();
         let q = query.to_string();
         let cat = category.map(|s| s.to_string());
@@ -93,10 +129,28 @@ pub async fn search_indexers_scheduled(
         });
     }
 
-    let mut outcomes = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok(outcome) = joined {
-            outcomes.push(outcome);
+    let deadline = tokio::time::Instant::now() + search_budget;
+    let mut outcomes = Vec::with_capacity(pending.len());
+    while !join_set.is_empty() {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok(outcome))) => {
+                pending.remove(&outcome.0);
+                outcomes.push(outcome);
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_elapsed) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                let budget_secs = duration_ceil_secs(search_budget).max(1);
+                let timeout_msg = format!(
+                    "Search timed out after {budget_secs}s; partial results returned from faster indexers"
+                );
+                for (order_idx, name) in pending {
+                    outcomes.push((order_idx, name, Err(timeout_msg.clone())));
+                }
+                break;
+            }
         }
     }
     outcomes.sort_by_key(|(order_idx, _, _)| *order_idx);
@@ -273,4 +327,133 @@ async fn query_single_indexer_scheduled(
             pub_date: e.pub_date,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin_rate_limit::{OriginKey, OriginSchedulerConfig};
+    use nzbrush_core::config::ProxyConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_delayed_mock(
+        delay: Duration,
+        body: String,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let resp_body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn search_budget_returns_partial_fast_results_and_releases_slow_permits() {
+        let fast_xml = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><item><title>Fast.Indexer.Release</title><guid>fast-1</guid><enclosure url="http://127.0.0.1:9/fast.nzb" length="2048" type="application/x-nzb"/></item></channel></rss>"#.to_string();
+        let slow_xml = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><item><title>Slow.Indexer.Release</title><guid>slow-1</guid><enclosure url="http://127.0.0.1:9/slow.nzb" length="2048" type="application/x-nzb"/></item></channel></rss>"#.to_string();
+
+        let (fast_port, fast_handle) =
+            spawn_delayed_mock(Duration::from_millis(10), fast_xml).await;
+        let (slow_port, slow_handle) = spawn_delayed_mock(Duration::from_secs(10), slow_xml).await;
+
+        let scheduler = Arc::new(OriginHttpScheduler::new(OriginSchedulerConfig {
+            min_start_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+
+        let slow_url = format!("http://127.0.0.1:{slow_port}/api");
+        let origin_b = OriginKey::from_url_str(&slow_url).unwrap();
+
+        let cfg = Config {
+            search_enabled: true,
+            proxy: ProxyConfig {
+                no_proxy: vec!["127.0.0.1".into(), "localhost".into()],
+                ..Default::default()
+            },
+            indexers: vec![
+                IndexerConfig {
+                    id: "fast-id".into(),
+                    credential_version: 1,
+                    name: "fast_idx".into(),
+                    url: format!("http://127.0.0.1:{fast_port}/api"),
+                    api_key: "FastKey1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                IndexerConfig {
+                    id: "slow-id".into(),
+                    credential_version: 1,
+                    name: "slow_idx".into(),
+                    url: slow_url,
+                    api_key: "SlowKey1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let resp = search_indexers_scheduled_with_budget(
+            &cfg,
+            "sample",
+            None,
+            0,
+            10,
+            Some(&scheduler),
+            None,
+            Duration::from_millis(250),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        fast_handle.abort();
+        slow_handle.abort();
+
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "expected budgeted search to return < 600ms, took {elapsed:?}"
+        );
+        assert_eq!(resp.items.len(), 1, "items={:?}", resp.items);
+        assert_eq!(resp.items[0].indexer, "fast_idx");
+        assert_eq!(resp.items[0].title, "Fast.Indexer.Release");
+
+        assert_eq!(resp.errors.len(), 1, "errors={:?}", resp.errors);
+        assert_eq!(resp.errors[0].0, "slow_idx");
+        assert!(
+            resp.errors[0].1.contains(
+                "Search timed out after 1s; partial results returned from faster indexers"
+            ),
+            "unexpected timeout error: {}",
+            resp.errors[0].1
+        );
+
+        // Aborted slow task MUST have dropped its OriginPermitGuard cleanly (ZERO leaked permits).
+        assert_eq!(scheduler.active_permits_for(&origin_b), 0);
+        assert_eq!(scheduler.waiter_count_for(&origin_b), 0);
+        let permit_after = scheduler
+            .acquire(&origin_b, None, Duration::from_secs(1), None, false)
+            .await
+            .expect("origin B must accept new permits immediately after aborted slow search");
+        permit_after.finish_success();
+        assert_eq!(scheduler.active_permits_for(&origin_b), 0);
+    }
 }
