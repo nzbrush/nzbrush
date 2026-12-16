@@ -1216,13 +1216,13 @@ impl StateStore {
                             .to_string(),
                     ));
                 }
-                let mut moving_excluding_anchor = valid_set.clone();
-                moving_excluding_anchor.remove(anchor_id);
-                if !moving_excluding_anchor.is_empty() {
-                    let mut extracted = Vec::with_capacity(moving_excluding_anchor.len());
+                // An anchor inside the selected moving set is a no-op so multi-select drops
+                // onto any member of the selection never flip their relative queue order.
+                if !valid_set.contains(anchor_id) && !valid_set.is_empty() {
+                    let mut extracted = Vec::with_capacity(valid_set.len());
                     let mut remaining = Vec::with_capacity(movable.len());
                     for row in movable {
-                        if moving_excluding_anchor.contains(row.nzo_id.as_str()) {
+                        if valid_set.contains(row.nzo_id.as_str()) {
                             extracted.push(row);
                         } else {
                             remaining.push(row);
@@ -2537,5 +2537,37 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(pp_err.contains("post-processing"));
+
+        // Dropping a contiguous or non-contiguous multi-selection onto any anchor inside
+        // the selection itself (Before or After) is a no-op and preserves relative order.
+        for (sel, tgt) in [
+            (&["n1", "n2"][..], QueueMoveTarget::Before("n1")),
+            (&["n1", "n2"][..], QueueMoveTarget::After("n1")),
+            (&["n1", "n2"][..], QueueMoveTarget::Before("n2")),
+            (&["n1", "n2"][..], QueueMoveTarget::After("n2")),
+            (&["n1", "n3"][..], QueueMoveTarget::Before("n1")),
+            (&["n1", "n3"][..], QueueMoveTarget::After("n1")),
+            (&["n1", "n3"][..], QueueMoveTarget::Before("n3")),
+            (&["n1", "n3"][..], QueueMoveTarget::After("n3")),
+        ] {
+            let rep = store.move_movable_jobs_tx(sel, tgt).unwrap().unwrap();
+            assert_eq!(rep.moved, 0);
+            assert_eq!(rep.updated, 2);
+            assert_eq!(movable_ids(&store), vec!["h2", "h1", "n1", "n2", "n3"]);
+        }
+
+        // Non-contiguous multi-selection dropped Before/After an unselected job preserves relative order.
+        let rep_after_n2 = store
+            .move_movable_jobs_tx(&["n3", "n1"], QueueMoveTarget::After("n2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_after_n2.moved, 1);
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n2", "n1", "n3"]);
+        let rep_before_n2 = store
+            .move_movable_jobs_tx(&["n3", "n2"], QueueMoveTarget::Before("n1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_before_n2.moved, 1);
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n2", "n3", "n1"]);
     }
 }

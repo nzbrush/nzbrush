@@ -1416,6 +1416,26 @@ async fn test_queue_switch_and_batch_move_across_tiers_postproc_and_filters() {
         vec![n1.clone(), n4.clone(), n3.clone(), n2.clone()]
     );
 
+    // Dropping a contiguous (`n1,n4`) or non-contiguous (`n1,n2`) multi-select onto any
+    // anchor belonging to the selection itself is a no-op (`moved == 0`) and never flips order.
+    for (val, spec) in [
+        (format!("{n1},{n4}"), format!("before:{n1}")),
+        (format!("{n1},{n4}"), format!("after:{n4}")),
+        (format!("{n1},{n2}"), format!("before:{n1}")),
+        (format!("{n1},{n2}"), format!("after:{n2}")),
+    ] {
+        let noop = api
+            .post_json(&format!("mode=queue&name=move&value={val}&value2={spec}"))
+            .await;
+        assert_eq!(noop["status"], true);
+        assert_eq!(noop["updated"], 2);
+        assert_eq!(noop["moved"], 0);
+        assert_eq!(
+            normal_movable_order(),
+            vec![n1.clone(), n4.clone(), n3.clone(), n2.clone()]
+        );
+    }
+
     // 7. Cross-priority `before:<id>` / `after:<id>` returns a clear error without mutating
     //    any job's priority or queue_order.
     let cross_before = api
