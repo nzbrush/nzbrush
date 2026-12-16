@@ -36,6 +36,8 @@ pub struct IndexerSearchItem {
     pub pub_date: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thumbnail_candidates: Vec<String>,
 }
 
 /// Record of an enabled indexer that was intentionally not queried because its
@@ -518,6 +520,7 @@ async fn query_single_indexer_scheduled(
             size_bytes: e.size_bytes,
             pub_date: e.pub_date,
             thumbnail_url: e.thumbnail_url,
+            thumbnail_candidates: e.thumbnail_candidates,
         })
         .collect())
 }

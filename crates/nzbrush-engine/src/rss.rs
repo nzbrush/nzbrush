@@ -12,8 +12,8 @@ use crate::origin_rate_limit::{duration_ceil_secs, AuthScopeKey, OriginHttpSched
 use globset::Glob;
 use jiff::Timestamp;
 use nzbrush_core::config::{
-    redact_urls_in_text, Config, PostProcessLevel, Priority, RssFeedConfig, RssFilterAction,
-    RssFilterRule,
+    is_sensitive_or_signed_query_key, redact_urls_in_text, Config, PostProcessLevel, Priority,
+    RssFeedConfig, RssFilterAction, RssFilterRule,
 };
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_core::state::{RssItemRecord, StateStore};
@@ -36,6 +36,8 @@ pub struct ParsedRssEntry {
     pub category: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thumbnail_candidates: Vec<String>,
 }
 
 /// Evaluation outcome of ordered RSS filter rules.
@@ -93,17 +95,20 @@ fn normalize_http_thumbnail_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let parsed = url::Url::parse(trimmed).ok()?;
+    let mut parsed = url::Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
     if !parsed.username().is_empty()
         || parsed.password().is_some()
-        || url_has_credentials_or_signature(&parsed)
+        || parsed
+            .query_pairs()
+            .any(|(k, v)| !v.is_empty() && is_sensitive_or_signed_query_key(&k))
     {
         return None;
     }
-    Some(trimmed.to_string())
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
 }
 
 fn extract_img_src_from_description(desc: &str) -> Option<String> {
@@ -211,12 +216,22 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                     } else {
                         final_url.clone()
                     };
-                    let final_thumb = attr_primary_thumb
-                        .take()
-                        .or_else(|| attr_backdrop_thumb.take())
-                        .or_else(|| media_thumb.take())
-                        .or_else(|| enclosure_thumb.take())
-                        .or_else(|| desc_thumb.take());
+                    let mut thumbnail_candidates = Vec::new();
+                    for cand in [
+                        attr_primary_thumb.take(),
+                        attr_backdrop_thumb.take(),
+                        media_thumb.take(),
+                        enclosure_thumb.take(),
+                        desc_thumb.take(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !thumbnail_candidates.contains(&cand) {
+                            thumbnail_candidates.push(cand);
+                        }
+                    }
+                    let final_thumb = thumbnail_candidates.first().cloned();
                     if !final_url.is_empty() && !title.is_empty() {
                         entries.push(ParsedRssEntry {
                             guid: final_guid,
@@ -226,6 +241,7 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                             size_bytes,
                             category: category.clone(),
                             thumbnail_url: final_thumb,
+                            thumbnail_candidates,
                         });
                     }
                 } else if in_item && depth == item_depth && local == cur_tag {
@@ -969,6 +985,7 @@ pub fn reevaluate_stored_feed_items(
             size_bytes: item.size_bytes,
             category: item.category.clone(),
             thumbnail_url: None,
+            thumbnail_candidates: Vec::new(),
         };
         let eval = evaluate_rss_rules(&entry, &feed.filters, now);
         item.status = if eval.accepted {
@@ -1401,6 +1418,37 @@ mod tests {
         assert_eq!(
             entries[0].thumbnail_url.as_deref(),
             Some("https://cdn.example/clean-media.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_rss_xml_unifies_signed_thumbnail_filtering_and_preserves_candidates() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Signed.Param.Falls.Back</title>
+      <guid>sign-1</guid>
+      <enclosure url="https://idx.example/get?id=1" length="1024" type="application/x-nzb" />
+      <newznab:attr name="coverurl" value="https://cdn.example/signed.jpg?sign=abcdef123456" />
+      <newznab:attr name="backdropcoverurl" value="https://cdn.example/clean.jpg" />
+      <media:thumbnail url="https://cdn.example/media-backup.jpg" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = parse_rss_xml(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/clean.jpg")
+        );
+        assert_eq!(
+            entries[0].thumbnail_candidates,
+            vec![
+                "https://cdn.example/clean.jpg".to_string(),
+                "https://cdn.example/media-backup.jpg".to_string(),
+            ]
         );
     }
 }

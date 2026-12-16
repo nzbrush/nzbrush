@@ -1486,7 +1486,11 @@ pub(crate) async fn route_api_mode(
                     item_secrets.extend(collect_url_secret_values(&it.download_url));
                     let safe_url =
                         sanitize_search_display_url(&it.indexer, &it.download_url, &item_secrets);
-                    let thumb = sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets);
+                    let thumb = it
+                        .thumbnail_candidates
+                        .iter()
+                        .find_map(|c| sanitize_thumbnail_url(Some(c.as_str()), &item_secrets))
+                        .or_else(|| sanitize_thumbnail_url(it.thumbnail_url.as_deref(), &item_secrets));
                     safe_items.push(json!({
                         "indexer": sanitize_upstream_field(&it.indexer, &item_secrets),
                         "guid": sanitize_search_guid(&it.guid, &item_secrets),
