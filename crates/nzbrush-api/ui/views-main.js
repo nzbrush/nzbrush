@@ -2954,8 +2954,9 @@
             true
           );
         } else {
+          const explicitErr = typeof d.error === "string" && d.error.trim() ? d.error.trim() : "";
           APP.showToast(
-            r.error || I18N.t("None of the {total} selected job(s) could be updated.", { total }),
+            explicitErr || I18N.t("None of the {total} selected job(s) could be updated.", { total }),
             "danger",
             true
           );

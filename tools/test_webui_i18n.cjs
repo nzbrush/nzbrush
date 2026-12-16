@@ -1419,11 +1419,11 @@ test("queue batch mutations report partial success counts instead of generic fai
   assert.match(toasts[0][0], /Updated 1 of 2 job\(s\); 1 could not be updated\./);
   assert.equal(refreshes, 1);
 
-  // Simulate HTTP 200 0/2 updated -> danger toast with explicit count.
+  // Simulate HTTP 200 0/2 updated with realistic apiRequest() fallback error -> localized count toast still wins.
   app.apiRequest = async () => ({
     ok: false,
     httpStatus: 200,
-    error: "",
+    error: "API error (status=false)",
     data: { status: false, updated: 0, total: 2, failed_ids: ["q-dl", "q-pp"] },
   });
   getEl("btn-q-batch-pause").dispatch("click");
