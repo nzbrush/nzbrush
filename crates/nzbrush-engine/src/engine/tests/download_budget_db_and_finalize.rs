@@ -1868,3 +1868,91 @@ async fn hedged_tail_pause_while_both_requests_are_stalled() {
     assert_eq!(std::fs::read(&hist.storage).unwrap(), data);
     assert_eq!(srv.request_count_for(last), 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedged_tail_winner_during_pause_or_shutdown_stops_loser_promptly() {
+    use tokio::sync::Notify;
+
+    for shutdown in [false, true] {
+        let data = deterministic_payload(420, 128 * 16384);
+        let (xml, bodies, mids) = build_yenc_nzb("drainhedge", &[("drain.bin", &data, 16384)]);
+        let last = mids[0].last().unwrap().clone();
+        let second = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let srv = MockNntpTestServer::builder(bodies)
+            .gate_mid_once(last.clone())
+            .on_command({
+                let seen = AtomicBool::new(false);
+                let second = Arc::clone(&second);
+                let release = Arc::clone(&release);
+                let command = format!("BODY {last}").to_ascii_uppercase();
+                move |ctx| {
+                    if ctx.cmd_upper() == command && seen.swap(true, Ordering::SeqCst) {
+                        second.notify_one();
+                        return MockNntpHookOutcome::Hold {
+                            arrived: Arc::new(Notify::new()),
+                            release: Arc::clone(&release),
+                        };
+                    }
+                    MockNntpHookOutcome::Continue
+                }
+            })
+            .delay(Duration::from_millis(4))
+            .spawn()
+            .await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(false)
+            .default_pp(PostProcessLevel::Download)
+            .server(&srv, 4)
+            .configure(|cfg| {
+                cfg.max_inflight_articles = 4;
+                cfg.articles_per_request = 2;
+                cfg.servers[0].articles_per_request = Some(2);
+            })
+            .build();
+        engine.set_pause_drain_grace(Some(Duration::from_secs(10)));
+        let id = engine
+            .add_nzb_simple(
+                "drainhedge.nzb",
+                xml.as_bytes(),
+                "DrainHedge",
+                PostProcessLevel::Download,
+            )
+            .await;
+        let eng = Arc::clone(&engine);
+        let mut dl = tokio::spawn(async move { eng.download_next_job().await });
+        tokio::time::timeout(Duration::from_secs(8), second.notified())
+            .await
+            .unwrap();
+        if shutdown {
+            engine.request_shutdown();
+        } else {
+            engine.pause_global(Some("drain tail".into())).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut dl)
+            .await
+            .is_err());
+        release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), dl).await;
+        srv.release_all();
+        assert!(outcome
+            .expect("redundant BODY delayed drain")
+            .unwrap()
+            .unwrap());
+        assert_eq!(srv.request_count_for(&last), 2);
+        assert_eq!(
+            engine
+                .store
+                .get_verified_segments_for_file(&id, 0)
+                .unwrap()
+                .len(),
+            128
+        );
+        if shutdown {
+            // Close cached idle sockets to isolate any worker still holding a connection.
+            engine.disconnect_idle_connections().await;
+        }
+        assert_eq!(engine.diagnostics().active_connections, 0);
+    }
+}

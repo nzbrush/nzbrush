@@ -783,18 +783,20 @@ impl NzbEngine {
                         ));
                     }
                 }
+            }
 
-                if pending_files.is_empty()
-                    && ready_to_send.is_empty()
-                    && in_flight_segments == 0
-                    && decode_tasks.is_empty()
-                {
-                    if hedges.extra > 0 {
-                        tail_stop.store(true, Ordering::SeqCst);
-                        control.notify.notify_waiters();
-                    }
-                    work_tx.take();
+            // A pause or shutdown can start before the winning BODY arrives.
+            // Continue draining useful work, then stop only the redundant reads
+            // before waiting for the result channel to close.
+            if in_flight_segments == 0
+                && decode_tasks.is_empty()
+                && (control.is_stop_sending()
+                    || (pending_files.is_empty() && ready_to_send.is_empty()))
+            {
+                if hedges.extra > 0 && !tail_stop.swap(true, Ordering::SeqCst) {
+                    control.notify.notify_waiters();
                 }
+                work_tx.take();
             }
 
             if !control.is_abort_reads() {
@@ -2007,9 +2009,9 @@ impl NzbEngine {
         drop(rx);
         drop(decode_tasks);
         let mut summary = stream_handle.await.unwrap_or_default();
-        summary
-            .cancelled_items
-            .retain(|item| !hedges.redundant(item.id));
+        if telemetry.hedges_sent > 0 {
+            normalize_hedge_cancellations(&mut summary.cancelled_items, |id| hedges.redundant(id));
+        }
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
         telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
@@ -2063,4 +2065,31 @@ impl NzbEngine {
         )
         .await
     }
+}
+
+// A cancelled pair represents one pending segment, even if only the
+// complemented (speculative) ID survived the socket teardown.
+fn normalize_hedge_cancellations(items: &mut Vec<FetchWorkItem>, settled: impl Fn(usize) -> bool) {
+    let mut pending = HashSet::new();
+    items.retain_mut(|item| {
+        item.id = item.id.min(!item.id);
+        !settled(item.id) && pending.insert(item.id)
+    });
+}
+
+#[test]
+fn hedged_tail_cancellations_keep_only_unique_unsettled_logical_ids() {
+    let mut items: Vec<_> = [!1, 1, 2, !2, !3, 4, 5, !5]
+        .into_iter()
+        .map(|id: usize| FetchWorkItem {
+            id,
+            message_id: String::new(),
+            expected_bytes: 1,
+        })
+        .collect();
+    normalize_hedge_cancellations(&mut items, |id| id == 2);
+    assert_eq!(
+        items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [1, 3, 4, 5]
+    );
 }
