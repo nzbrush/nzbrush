@@ -601,7 +601,7 @@
       return { stale: true, ok: false, httpStatus: resp.status, error: tr("Stale response ignored") };
     }
 
-    if (opts.nzb && resp.ok && resp.headers.get("content-type")?.split(";")[0] === "application/x-nzb") {
+    if (opts.nzb && resp.ok && resp.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/x-nzb") {
       try {
         const blob = await resp.blob();
         if (idSeq !== state.identitySeq || isTokenStale(tok)) return { stale: true, ok: false };

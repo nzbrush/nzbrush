@@ -477,7 +477,11 @@ pub(super) fn handle_scriptlog(
     )
 }
 
-pub(super) async fn export_nzb(engine: Arc<NzbEngine>, id: String) -> axum::response::Response {
+pub(super) async fn export_nzb(
+    engine: Arc<NzbEngine>,
+    id: String,
+    output_fmt: &str,
+) -> axum::response::Response {
     use axum::{http::header, response::IntoResponse};
     match tokio::task::spawn_blocking(move || engine.export_history_nzb(&id)).await {
         Ok(Ok(Some(xml))) => (
@@ -495,12 +499,12 @@ pub(super) async fn export_nzb(engine: Arc<NzbEngine>, id: String) -> axum::resp
             .into_response(),
         Ok(Ok(None)) => super::format_api_response(
             StatusCode::NOT_FOUND,
-            "json",
+            output_fmt,
             json!({"status":false,"error":"No saved NZB"}),
         ),
         _ => super::format_api_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "json",
+            output_fmt,
             json!({"status":false,"error":"Cannot export NZB"}),
         ),
     }

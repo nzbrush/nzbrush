@@ -1491,3 +1491,17 @@ test("history menu confirms reruns, exports a named NZB and disables missing pay
   open();
   assert.ok(!find("Run again") && !find("Export NZB"));
 });
+
+test("history export recognizes NZB media types with mixed case and parameters", async () => {
+  const blob = {};
+  const { window } = createWebUiHarness({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "Application/X-NZB  ; charset=utf-8" },
+      blob: async () => blob,
+    }),
+  });
+  const response = await window.NZB_APP.apiRequest("history_export_nzb", { value: "old" }, { method: "POST", nzb: true });
+  assert.equal(response.blob, blob);
+});

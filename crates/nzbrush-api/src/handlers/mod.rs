@@ -1141,8 +1141,12 @@ async fn dispatch_api(
             );
         }
         if mode == "history_export_nzb" {
-            let response =
-                history::export_nzb(engine, params.get("value").cloned().unwrap_or_default()).await;
+            let response = history::export_nzb(
+                engine,
+                params.get("value").cloned().unwrap_or_default(),
+                &output_fmt,
+            )
+            .await;
             emit_api_audit_log(api_logging, &mode, response.status(), req_start);
             return response;
         }

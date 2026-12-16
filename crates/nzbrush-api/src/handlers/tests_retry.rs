@@ -456,6 +456,17 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
         assert_eq!(api.get_resp(query).await.status(), 405);
         assert_eq!(api.post_resp(query).await.status(), 404);
     }
+    let unavailable = api.post_resp(&format!("{export}&output=xml")).await;
+    assert_eq!(unavailable.status(), 404);
+    assert_eq!(
+        unavailable.headers()["content-type"],
+        "application/xml; charset=utf-8"
+    );
+    assert!(unavailable
+        .text()
+        .await
+        .unwrap()
+        .contains("<error>No saved NZB</error>"));
     let mut job = engine.get_job(&id).unwrap().unwrap();
     job.status = JobStatus::Completed;
     job.published = true;
