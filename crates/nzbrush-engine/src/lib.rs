@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod fault;
 pub mod http_client;
+pub mod http_redirect;
 pub mod indexer;
 pub mod notify;
 pub mod postproc;

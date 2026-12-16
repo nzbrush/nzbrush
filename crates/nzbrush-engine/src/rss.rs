@@ -1,4 +1,7 @@
-use crate::http_client::build_http_client;
+use crate::http_client::send_http_get_with_redirects;
+use crate::http_redirect::{
+    url_has_credentials, validate_credentialed_http_scheme, RedirectRequestConfig,
+};
 use globset::Glob;
 use jiff::Timestamp;
 use nzbrush_core::config::{
@@ -60,10 +63,7 @@ pub struct RssPollReport {
     pub warnings: Vec<String>,
 }
 
-fn for_each_xml_attr(
-    e: &quick_xml::events::BytesStart<'_>,
-    mut visit: impl FnMut(&str, String),
-) {
+fn for_each_xml_attr(e: &quick_xml::events::BytesStart<'_>, mut visit: impl FnMut(&str, String)) {
     for attr in e.attributes().flatten() {
         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
         let v = attr
@@ -106,12 +106,9 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
             Ok(Event::Empty(e)) => (e, true),
             Ok(Event::Text(e)) => {
                 if in_item && !cur_tag.is_empty() {
-                    let s = e
-                        .unescape()
-                        .map(|t| t.into_owned())
-                        .unwrap_or_else(|_| {
-                            unescape_xml_lenient(&String::from_utf8_lossy(e.as_ref()))
-                        });
+                    let s = e.unescape().map(|t| t.into_owned()).unwrap_or_else(|_| {
+                        unescape_xml_lenient(&String::from_utf8_lossy(e.as_ref()))
+                    });
                     text_buf.push_str(&s);
                 }
                 continue;
@@ -133,8 +130,8 @@ pub fn parse_rss_xml(xml: &str) -> Result<Vec<ParsedRssEntry>> {
                 if depth == 0 && root_tag.is_some() {
                     root_closed = true;
                 }
-                let is_entry_tag = local == "item"
-                    || (root_tag.as_deref() == Some("feed") && local == "entry");
+                let is_entry_tag =
+                    local == "item" || (root_tag.as_deref() == Some("feed") && local == "entry");
                 if is_entry_tag && in_item && depth + 1 == item_depth {
                     in_item = false;
                     item_depth = 0;
@@ -375,7 +372,10 @@ fn unescape_xml_lenient(raw: &str) -> String {
         let after = &rest[amp_idx + 1..];
         if let Some(semi) = after.find(';') {
             let entity = &after[..semi];
-            if !entity.is_empty() && entity.len() <= 16 && !entity.contains(['&', ' ', '\t', '\r', '\n']) {
+            if !entity.is_empty()
+                && entity.len() <= 16
+                && !entity.contains(['&', ' ', '\t', '\r', '\n'])
+            {
                 let decoded = match entity {
                     "amp" => Some('&'),
                     "lt" => Some('<'),
@@ -387,10 +387,9 @@ fn unescape_xml_lenient(raw: &str) -> String {
                             .ok()
                             .and_then(char::from_u32)
                     }
-                    _ if entity.starts_with('#') => entity[1..]
-                        .parse::<u32>()
-                        .ok()
-                        .and_then(char::from_u32),
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
                     _ => None,
                 };
                 if let Some(ch) = decoded {
@@ -615,13 +614,24 @@ async fn fetch_single_rss_url(
     url: &str,
 ) -> Result<Vec<ParsedRssEntry>> {
     let url = url.trim();
-    let client = build_http_client(&cfg.proxy, url, 20)?;
-    let resp = client.get(url).send().await.map_err(|e| {
-        NzbError::Storage(format!(
-            "RSS fetch '{feed_name}' failed: {}",
-            nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())
+    let parsed_url = url::Url::parse(url).map_err(|e| {
+        NzbError::Config(format!(
+            "RSS feed '{feed_name}' has invalid URL: {}",
+            nzbrush_core::config::redact_urls_in_text(&e.to_string())
         ))
     })?;
+    validate_credentialed_http_scheme(&parsed_url, url_has_credentials(&parsed_url))?;
+    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(20, true);
+    let resp = send_http_get_with_redirects(&cfg.proxy, url, &redirect_cfg)
+        .await
+        .map_err(|e| match e {
+            NzbError::Storage(msg) => NzbError::Storage(format!(
+                "RSS fetch '{feed_name}' failed: {}",
+                nzbrush_core::config::redact_urls_in_text(&msg)
+            )),
+            other => other,
+        })?
+        .response;
     if !resp.status().is_success() {
         return Err(NzbError::Storage(format!(
             "RSS feed '{feed_name}' returned HTTP {}",
@@ -750,7 +760,9 @@ mod tests {
         assert!(parse_rss_xml(valid_empty).unwrap().is_empty());
 
         let valid_self_closing_channel = r#"<rss version="2.0"><channel/></rss>"#;
-        assert!(parse_rss_xml(valid_self_closing_channel).unwrap().is_empty());
+        assert!(parse_rss_xml(valid_self_closing_channel)
+            .unwrap()
+            .is_empty());
 
         let valid_empty_atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"></feed>"#;
         assert!(parse_rss_xml(valid_empty_atom).unwrap().is_empty());
@@ -781,10 +793,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "Example.Show.S01E02.1080p");
         assert_eq!(entries[0].guid, "urn:uuid:atom-entry-42");
-        assert_eq!(
-            entries[0].url,
-            "https://idx.example/get?id=42&apikey=tok"
-        );
+        assert_eq!(entries[0].url, "https://idx.example/get?id=42&apikey=tok");
         assert_eq!(entries[0].size_bytes, 4_194_304);
         assert_eq!(entries[0].category, "TV/HD");
         assert_eq!(

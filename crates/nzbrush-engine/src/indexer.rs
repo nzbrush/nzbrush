@@ -1,6 +1,10 @@
-use crate::http_client::build_http_client;
+use crate::http_client::send_http_get_with_redirects;
+use crate::http_redirect::{
+    url_has_credentials, validate_credentialed_http_scheme, RedirectRequestConfig,
+};
 use crate::rss::parse_rss_xml;
 use nzbrush_core::config::{Config, IndexerConfig};
+use nzbrush_core::error::NzbError;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -96,6 +100,9 @@ async fn query_single_indexer(
     limit: usize,
 ) -> Result<Vec<IndexerSearchItem>, String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
+    let has_credentials = !idx.api_key.is_empty() || url_has_credentials(&url);
+    validate_credentialed_http_scheme(&url, has_credentials)
+        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("t", "search");
@@ -112,14 +119,26 @@ async fn query_single_indexer(
         pairs.append_pair("limit", &limit.to_string());
     }
     let url_str = url.to_string();
-    let client = build_http_client(&cfg.proxy, &url_str, 20)
-        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
-    let http_resp = client.get(&url_str).send().await.map_err(|e| {
-        format!(
-            "Request failed: {}",
-            nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string())
-        )
-    })?;
+    let mut redirect_cfg = if has_credentials {
+        RedirectRequestConfig::same_origin_strict(20)
+    } else {
+        RedirectRequestConfig::cross_origin_guarded(20, true)
+    };
+    if !idx.api_key.is_empty() {
+        redirect_cfg.extra_secrets.push(idx.api_key.clone());
+    }
+    let http_resp = send_http_get_with_redirects(&cfg.proxy, &url_str, &redirect_cfg)
+        .await
+        .map_err(|e| match e {
+            NzbError::Storage(msg) => {
+                format!(
+                    "Request failed: {}",
+                    nzbrush_core::config::redact_urls_in_text(&msg)
+                )
+            }
+            other => nzbrush_core::config::redact_urls_in_text(&other.to_string()),
+        })?
+        .response;
     if !http_resp.status().is_success() {
         return Err(format!("HTTP {}", http_resp.status()));
     }

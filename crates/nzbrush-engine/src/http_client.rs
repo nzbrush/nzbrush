@@ -1,8 +1,16 @@
+use crate::http_redirect::{
+    decode_percent_hex_pair, execute_guarded_get_with_redirects, percent_decode_bytes,
+    sanitize_reqwest_error, GuardedHttpResponse, RedirectRequestConfig,
+};
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, ProxyConfig};
 use nzbrush_core::error::{NzbError, Result};
 use nzbrush_nntp::proxy::is_no_proxy;
 use std::time::Duration;
 use url::Url;
+
+/// Fixed client identity sent on every outbound HTTP request.
+/// Cannot be overridden by configuration, request parameters, or custom headers.
+pub const FIXED_USER_AGENT: &str = concat!("NZBrush/", env!("CARGO_PKG_VERSION"));
 
 /// Metadata extracted from HTTP headers when fetching an NZB URL.
 #[derive(Debug, Clone)]
@@ -64,7 +72,8 @@ fn is_https_url(url: &str) -> bool {
 
 fn is_http_or_https_url(url: &str) -> bool {
     let t = url.trim();
-    t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    t.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         || t.get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
@@ -170,7 +179,11 @@ fn select_effective_http_proxy_route(
         };
         if let Some(pu) = selected {
             return SelectedHttpProxyRoute {
-                mode: if is_https { "https_proxy" } else { "http_proxy" },
+                mode: if is_https {
+                    "https_proxy"
+                } else {
+                    "http_proxy"
+                },
                 proxy_url: Some(normalize_socks5_url(pu)),
                 bypassed: false,
                 reason: "Explicit configured HTTP/HTTPS proxy",
@@ -221,13 +234,14 @@ fn validate_proxy_url_for_reqwest(raw_or_normalized: &str, label: &str) -> Resul
 }
 
 fn parse_proxy_url_for_reqwest_ok(normalized: &str) -> Option<reqwest::Url> {
-    let mut url = match reqwest::Url::parse(normalized).ok().filter(|u| u.has_host()) {
+    let mut url = match reqwest::Url::parse(normalized)
+        .ok()
+        .filter(|u| u.has_host())
+    {
         Some(u) => u,
         None => reqwest::Url::parse(&format!("http://{normalized}")).ok()?,
     };
-    if url.port().is_none()
-        && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h")
-    {
+    if url.port().is_none() && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h") {
         let _ = url.set_port(Some(1080));
     }
     Some(url)
@@ -243,8 +257,12 @@ pub fn explain_http_proxy_route(proxy: &ProxyConfig, target_url: &str) -> ProxyR
         .and_then(|u| u.host_str().map(String::from))
         .unwrap_or_default();
     let env = HttpProxyEnvSnapshot::from_env(has_explicit_http_proxy_config(proxy));
-    let decision =
-        select_effective_http_proxy_route(parsed_target.as_ref(), is_https_url(target_url), proxy, &env);
+    let decision = select_effective_http_proxy_route(
+        parsed_target.as_ref(),
+        is_https_url(target_url),
+        proxy,
+        &env,
+    );
     ProxyRouteExplanation {
         target_url: redact_url_secrets(target_url),
         target_host,
@@ -261,14 +279,61 @@ pub use nzbrush_nntp::client::ensure_rustls_crypto_provider;
 /// with NO silent direct fallback when an explicit proxy is configured.
 /// When no explicit proxy is set in `ProxyConfig`, falls back to standard environment variables
 /// (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and `NO_PROXY`, case-insensitive).
+/// Always pins `User-Agent` to [`FIXED_USER_AGENT`] and disables automatic `Referer` headers.
 pub fn build_http_client(
     proxy: &ProxyConfig,
     target_url: &str,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
+    build_http_client_with_redirect_policy(
+        proxy,
+        target_url,
+        timeout_secs,
+        reqwest::redirect::Policy::default(),
+    )
+}
+
+/// Execute an HTTP GET request with manual hop-by-hop redirect validation, pinned
+/// [`FIXED_USER_AGENT`], disabled `Referer`, per-hop proxy routing, loop/hop-limit
+/// enforcement, and zero cross-origin credential leakage.
+pub async fn send_http_get_with_redirects(
+    proxy: &ProxyConfig,
+    initial_url: &str,
+    config: &RedirectRequestConfig,
+) -> Result<GuardedHttpResponse> {
+    execute_guarded_get_with_redirects(initial_url, config, FIXED_USER_AGENT, |hop_url, timeout| {
+        build_http_client_no_redirect(proxy, hop_url, timeout)
+    })
+    .await
+}
+
+/// Build a `reqwest::Client` with automatic redirects disabled (`Policy::none()`),
+/// pinned [`FIXED_USER_AGENT`], disabled `Referer`, and full proxy routing support.
+pub fn build_http_client_no_redirect(
+    proxy: &ProxyConfig,
+    target_url: &str,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    build_http_client_with_redirect_policy(
+        proxy,
+        target_url,
+        timeout_secs,
+        reqwest::redirect::Policy::none(),
+    )
+}
+
+fn build_http_client_with_redirect_policy(
+    proxy: &ProxyConfig,
+    target_url: &str,
+    timeout_secs: u64,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
     ensure_rustls_crypto_provider();
     let _ = target_url.trim();
     let mut builder = reqwest::Client::builder()
+        .user_agent(FIXED_USER_AGENT)
+        .referer(false)
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .gzip(true)
         // Disable built-in OS/env discovery; `Proxy::custom` below evaluates every hop uniformly.
@@ -390,10 +455,14 @@ fn ascii_wildcard_match(pattern: &str, text: &str) -> bool {
 fn ip_matches_cidr(target: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
     match (target, net) {
         (std::net::IpAddr::V4(t), std::net::IpAddr::V4(n)) if prefix <= 32 => {
-            prefix == 0 || (u32::from(t) & (u32::MAX << (32 - prefix))) == (u32::from(n) & (u32::MAX << (32 - prefix)))
+            prefix == 0
+                || (u32::from(t) & (u32::MAX << (32 - prefix)))
+                    == (u32::from(n) & (u32::MAX << (32 - prefix)))
         }
         (std::net::IpAddr::V6(t), std::net::IpAddr::V6(n)) if prefix <= 128 => {
-            prefix == 0 || (u128::from(t) & (u128::MAX << (128 - prefix))) == (u128::from(n) & (u128::MAX << (128 - prefix)))
+            prefix == 0
+                || (u128::from(t) & (u128::MAX << (128 - prefix)))
+                    == (u128::from(n) & (u128::MAX << (128 - prefix)))
         }
         _ => false,
     }
@@ -436,12 +505,15 @@ fn is_http_no_proxy(target_host: &str, target_port: Option<u16>, entries: &[Stri
             return true;
         }
         let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
-            let Some((h, after)) = rest.split_once(']') else { continue };
+            let Some((h, after)) = rest.split_once(']') else {
+                continue;
+            };
             if after.is_empty() {
                 (h, None)
             } else if let Some(Ok(p)) = after.strip_prefix(':').map(str::parse::<u16>) {
                 (h, Some(p))
-            } else if after.starts_with('/') && str_matches_cidr(target_ip, &format!("{h}{after}")) {
+            } else if after.starts_with('/') && str_matches_cidr(target_ip, &format!("{h}{after}"))
+            {
                 return true;
             } else {
                 continue;
@@ -527,9 +599,11 @@ async fn fetch_nzb_url_with_limit(
         )));
     }
     let route = explain_http_proxy_route(proxy, url);
-    let client = build_http_client(proxy, url, 30).inspect_err(|e| {
+    // Validate proxy configuration upfront so invalid proxy URLs fail fast without retrying.
+    let _ = build_http_client_no_redirect(proxy, url, 30).inspect_err(|e| {
         tracing::warn!(component = "http", url = %safe_url, proxy_mode = %route.mode, error = %e, "Failed creating HTTP client for NZB URL fetch");
     })?;
+    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(30, false);
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
     let size_limit_err = || {
@@ -539,8 +613,10 @@ async fn fetch_nzb_url_with_limit(
     };
 
     for attempt in 1..=max_attempts {
-        match client.get(url).send().await {
-            Ok(mut resp) => 'response: {
+        match send_http_get_with_redirects(proxy, url, &redirect_cfg).await {
+            Ok(guarded) => 'response: {
+                let mut resp = guarded.response;
+                let final_url = &guarded.final_url;
                 let status = resp.status();
                 let code = status.as_u16();
                 let headers = resp.headers().clone();
@@ -562,7 +638,7 @@ async fn fetch_nzb_url_with_limit(
                     let dnzb_failure_url = header_str(&headers, "x-dnzb-failure");
                     let dnzb_password = header_str(&headers, "x-dnzb-password");
                     let filename = extract_content_disposition_filename(&headers)
-                        .or_else(|| derive_url_filename(url, resp.url()));
+                        .or_else(|| derive_url_filename(url, final_url));
                     if is_dnzb_error_header(dnzb_rcode.as_deref(), dnzb_rtext.as_deref()) {
                         tracing::warn!(component = "http", url = %safe_url, status = code, attempt, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "URL fetch response included indexer X-DNZB error header");
                     }
@@ -623,8 +699,16 @@ async fn fetch_nzb_url_with_limit(
                     )));
                 }
             }
+            Err(e @ (NzbError::Config(_) | NzbError::SecurityBoundary(_))) => {
+                tracing::warn!(component = "http", url = %safe_url, attempt, proxy_mode = %route.mode, error = %e, "Non-retryable policy/config error fetching NZB URL");
+                return Err(e);
+            }
+            Err(NzbError::Storage(clean)) => {
+                tracing::warn!(component = "http", url = %safe_url, attempt, max_attempts, proxy_mode = %route.mode, error = %clean, "HTTP request error fetching NZB URL");
+                last_err = format!("HTTP request failed for {safe_url}: {clean}");
+            }
             Err(e) => {
-                let clean = sanitize_reqwest_error(e, url, &safe_url);
+                let clean = redact_urls_in_text(&e.to_string());
                 tracing::warn!(component = "http", url = %safe_url, attempt, max_attempts, proxy_mode = %route.mode, error = %clean, "HTTP request error fetching NZB URL");
                 last_err = format!("HTTP request failed for {safe_url}: {clean}");
             }
@@ -641,20 +725,6 @@ async fn fetch_nzb_url_with_limit(
     Err(NzbError::Storage(format!(
         "URL fetch failed after {max_attempts} attempts: {last_err}"
     )))
-}
-
-fn sanitize_reqwest_error(e: reqwest::Error, raw_url: &str, safe_url: &str) -> String {
-    let mut msg = e.without_url().to_string();
-    if !raw_url.is_empty() {
-        msg = msg.replace(raw_url, safe_url);
-        if let Ok(parsed) = Url::parse(raw_url) {
-            let norm = parsed.as_str();
-            if norm != raw_url {
-                msg = msg.replace(norm, safe_url);
-            }
-        }
-    }
-    msg
 }
 
 fn is_dnzb_error_header(dnzb_rcode: Option<&str>, dnzb_rtext: Option<&str>) -> bool {
@@ -799,33 +869,6 @@ fn decode_rfc5987_value(val: &str) -> Option<String> {
     }
 }
 
-fn decode_percent_hex_pair(bytes: &[u8], idx: usize) -> Option<u8> {
-    if idx + 2 < bytes.len() {
-        if let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2])) {
-            return Some((hi << 4) | lo);
-        }
-    }
-    None
-}
-
-fn percent_decode_bytes(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(decoded) = decode_percent_hex_pair(bytes, i) {
-                out.push(decoded);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
 pub(crate) fn percent_decode_utf8_strict(input: &str) -> std::result::Result<String, ()> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -840,15 +883,6 @@ pub(crate) fn percent_decode_utf8_strict(input: &str) -> std::result::Result<Str
         }
     }
     String::from_utf8(out).map_err(|_| ())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn url_last_path_filename(u: &Url) -> Option<String> {
@@ -872,16 +906,10 @@ fn derive_url_filename(initial_url: &str, final_url: &Url) -> Option<String> {
         .ok()
         .as_ref()
         .and_then(url_last_path_filename);
-    if final_seg
-        .as_deref()
-        .is_some_and(has_nzb_or_container_ext)
-    {
+    if final_seg.as_deref().is_some_and(has_nzb_or_container_ext) {
         return final_seg;
     }
-    if init_seg
-        .as_deref()
-        .is_some_and(has_nzb_or_container_ext)
-    {
+    if init_seg.as_deref().is_some_and(has_nzb_or_container_ext) {
         return init_seg;
     }
     final_seg.or(init_seg)
@@ -1153,11 +1181,7 @@ mod tests {
             msg.contains("apikey=**********"),
             "secret should be redacted: {msg}"
         );
-        assert_eq!(
-            srv.hit_count(),
-            1,
-            "oversized response must not be retried"
-        );
+        assert_eq!(srv.hit_count(), 1, "oversized response must not be retried");
         assert!(
             elapsed < Duration::from_secs(1),
             "oversized Content-Length must abort immediately without waiting for body; elapsed={elapsed:?}"
@@ -1535,7 +1559,10 @@ mod tests {
             no_proxy: vec!["127.0.0.1".into()],
             ..Default::default()
         };
-        let url = format!("  HTTP://127.0.0.1:{}/1/dl?apikey=LocalKey  ", local_srv.port);
+        let url = format!(
+            "  HTTP://127.0.0.1:{}/1/dl?apikey=LocalKey  ",
+            local_srv.port
+        );
         let fetched = fetch_nzb_url(&url, &proxy, 1, 10).await.unwrap();
         assert_eq!(local_srv.hit_count(), 1);
         assert_eq!(proxy_srv.hit_count(), 1);
