@@ -279,7 +279,8 @@ impl NzbEngine {
         let Some((job, xml)) = self.history_source(id)? else {
             return Ok(None);
         };
-        let filename = format!("{}.nzb", job.name);
+        // Keep the display name out of filename-based password recovery on later retries.
+        let filename = format!("{id}.nzb");
         let opts = AddJobOptions {
             name: Some(job.name),
             category: Some(job.category),
@@ -330,35 +331,49 @@ impl NzbEngine {
             .or_else(|| nzb.meta.title.clone())
             .unwrap_or_else(|| strip_nzb_ext(entry_name).to_string());
 
-        let (entry_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
-        let orig_prefix_cat = opts
-            .original_filename
-            .as_deref()
-            .and_then(|f| split_leading_category_prefix(f.trim()).0);
-        let filename_for_cat = if entry_prefix_cat.is_some() {
-            Some(entry_name.trim())
-        } else if orig_prefix_cat.is_some() {
-            opts.original_filename.as_deref().map(str::trim)
+        // A saved display name may have been edited after ingest. Treat braces
+        // literally and retain the saved category and password.
+        let (pref_stripped_name, filename_pw, filename_for_cat, filename_prefix_cat) = if rerun_from
+            .is_some()
+        {
+            (raw_base_name, None, None, None)
         } else {
-            None
-        };
-        let filename_prefix_cat = entry_prefix_cat.or(orig_prefix_cat);
-        let (pref_stripped_name, filename_pw) = {
-            let (_, name_without_cat_prefix) = split_leading_category_prefix(&raw_base_name);
-            let pw = extract_braced_password(&name_without_cat_prefix)
-                .or_else(|| extract_braced_password(&entry_without_cat))
-                .or_else(|| {
-                    opts.original_filename
-                        .as_deref()
-                        .and_then(extract_braced_password_after_cat_prefix)
-                })
-                .or_else(|| {
-                    nzb.meta
-                        .title
-                        .as_deref()
-                        .and_then(extract_braced_password_after_cat_prefix)
-                });
-            (strip_braced_password(&name_without_cat_prefix), pw)
+            let (entry_prefix_cat, entry_without_cat) = split_leading_category_prefix(entry_name);
+            let orig_prefix_cat = opts
+                .original_filename
+                .as_deref()
+                .and_then(|f| split_leading_category_prefix(f.trim()).0);
+            let filename_for_cat = if entry_prefix_cat.is_some() {
+                Some(entry_name.trim())
+            } else if orig_prefix_cat.is_some() {
+                opts.original_filename.as_deref().map(str::trim)
+            } else {
+                None
+            };
+            let filename_prefix_cat = entry_prefix_cat.or(orig_prefix_cat);
+            let (pref_stripped_name, filename_pw) = {
+                let (_, name_without_cat_prefix) = split_leading_category_prefix(&raw_base_name);
+                let pw = extract_braced_password(&name_without_cat_prefix)
+                    .or_else(|| extract_braced_password(&entry_without_cat))
+                    .or_else(|| {
+                        opts.original_filename
+                            .as_deref()
+                            .and_then(extract_braced_password_after_cat_prefix)
+                    })
+                    .or_else(|| {
+                        nzb.meta
+                            .title
+                            .as_deref()
+                            .and_then(extract_braced_password_after_cat_prefix)
+                    });
+                (strip_braced_password(&name_without_cat_prefix), pw)
+            };
+            (
+                pref_stripped_name,
+                filename_pw,
+                filename_for_cat,
+                filename_prefix_cat,
+            )
         };
 
         let mut job_name = if pref_stripped_name.is_empty() {

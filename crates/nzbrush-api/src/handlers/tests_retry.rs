@@ -559,3 +559,48 @@ async fn history_rerun_reports_pre_queue_decisions() {
         );
     }
 }
+
+#[tokio::test]
+async fn history_rerun_preserves_literal_braces_after_rename() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    let id = engine
+        .add_nzb_bytes(
+            "demo.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let title = "{{Series}} Movie {{Directors Cut}}";
+    assert!(engine
+        .change_job_options(&id, Some(title.into()), None, None, None)
+        .unwrap());
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    job.status = JobStatus::Completed;
+    engine.update_job_record(&job).unwrap();
+    engine
+        .upsert_history_record(&test_history_record(
+            &id,
+            title,
+            "Completed",
+            jiff::Timestamp::now().as_second(),
+        ))
+        .unwrap();
+    let response = api
+        .post_resp(&format!("mode=history_rerun&value={id}"))
+        .await;
+    assert_eq!(response.status(), 200);
+    let data = response.json::<Value>().await.unwrap();
+    let new = engine
+        .get_job(data["nzo_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(new.name, title);
+    assert_eq!(new.category, job.category);
+    assert_eq!(new.password, None);
+    assert!(!new.source.original_filename.unwrap().contains("{{"));
+}
