@@ -96,3 +96,50 @@ test("the shell is translated before display and can resume following the server
   app.setServerUiDefaults({ language: "zh" });
   assert.equal(nav.textContent, "队列");
 });
+
+test("switches validate retention and save all fields in one request", async () => {
+  const fields = [];
+  const calls = [];
+  const input = { value: "all", setCustomValidity(msg) { this.error = msg; }, addEventListener(_, fn) { this.update = fn; } };
+  const form = { addEventListener(_, fn) { this.submit = fn; } };
+  const preview = {};
+  const elements = { "panel-config": {}, "config-content": {}, "sw-hret": input,
+    "sw-hret-preview": preview, "cfg-switches-form": form };
+  const field = ({ param, value, selected, checked }) => {
+    fields.push([param, String(value ?? selected ?? Number(!!checked))]);
+    return "";
+  };
+  const app = {
+    state: { config: {}, route: { configSection: "switches" } },
+    uiField: field, uiSelect: field, uiCheck: field, esc: String, ppOptions: () => "",
+    collectFormEntries: () => fields,
+    apiRequest: async (...args) => { calls.push(args); return { ok: true }; },
+    showToast() {}, refreshActiveView() {},
+  };
+  const scope = {
+    window: { NZB_APP: app, NZB_I18N: i18n },
+    document: { getElementById: (id) => elements[id], querySelectorAll: () => [] },
+  };
+  vm.runInNewContext(read("views-config.js"), scope);
+  scope.window.NZB_VIEWS_CONFIG.renderConfig();
+  for (const value of ["keep:0", "days:4294967296", "days:-1", "other"]) {
+    input.value = value;
+    input.update();
+    assert.ok(input.error);
+    assert.equal(preview.textContent, input.error);
+  }
+  for (const value of ["all", "archive", " KEEP:001 ", "days:4294967295"]) {
+    input.value = value;
+    input.update();
+    assert.equal(input.error, "");
+    assert.doesNotMatch(preview.textContent, /undefined|\{count\}/);
+  }
+  await form.submit({ preventDefault() {} });
+  assert.equal(calls.length, 1);
+  const [mode, params, options] = calls[0];
+  assert.equal(mode, "set_config");
+  assert.equal(options.method, "POST");
+  assert.equal(params.keyword, "batch");
+  assert.ok(fields.some(([key]) => key === "history_retention"));
+  assert.deepEqual(JSON.parse(params.value), fields);
+});
