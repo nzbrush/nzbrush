@@ -674,9 +674,28 @@ impl StateStore {
             }
             let is_owned = owned_dirs.contains(&path)
                 || owned_dirs.contains(&sql::normalize_work_dir_path(&path));
-            if !is_owned {
-                orphans.push(path);
+            if is_owned {
+                continue;
             }
+            // A crash after publication but before scratch cleanup leaves an
+            // intact __nzbrush_job.nzb. queue_repair may already have moved
+            // that job to Completed. Match both its ID and its directory,
+            // without loading terminal payloads or deleting any files.
+            let published_dir = self
+                .read_conn()
+                .query_row(
+                    "SELECT work_dir FROM jobs WHERE nzo_id=?1 AND published=1 AND status='Completed'",
+                    params![fname],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if published_dir.is_some_and(|dir| {
+                sql::normalize_work_dir_path(Path::new(&dir)) == sql::normalize_work_dir_path(&path)
+            }) {
+                continue;
+            }
+            orphans.push(path);
         }
         orphans.sort();
         Ok(orphans)

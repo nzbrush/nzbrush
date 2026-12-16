@@ -1700,3 +1700,31 @@ fn auto_backup_last_run_persists_in_state_meta_across_reopen() {
         Some(1_775_086_523)
     );
 }
+
+#[test]
+fn orphan_scan_skips_only_matching_published_scratch_after_recovery() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let downloads = dir.path().join("downloads");
+    for (id, published, work) in [
+        ("published", true, "published"),
+        ("different", true, "somewhere-else"),
+        ("unpublished", false, "unpublished"),
+    ] {
+        let job = JobRecord {
+            status: JobStatus::Completed,
+            published,
+            ..JobRecord::test_new(id, downloads.join(work))
+        };
+        store.insert_job(&job, &empty_nzb()).unwrap();
+        std::fs::create_dir_all(downloads.join(id)).unwrap();
+    }
+    let sentinel = downloads.join("published/keep.me");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let orphans = store.find_orphan_dirs(&downloads).unwrap();
+    assert_eq!(
+        orphans,
+        vec![downloads.join("different"), downloads.join("unpublished")]
+    );
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+}
