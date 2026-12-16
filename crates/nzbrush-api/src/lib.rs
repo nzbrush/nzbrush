@@ -3,6 +3,7 @@ pub mod format;
 pub mod handlers;
 pub mod host;
 pub mod search_tokens;
+pub mod sse;
 pub mod ui;
 pub(crate) mod web_api;
 
@@ -11,6 +12,7 @@ use crate::handlers::{
     MAX_CONCURRENT_UPLOAD_STREAMS, UPLOAD_CHUNK_IDLE_TIMEOUT, UPLOAD_MIN_RATE_BYTES,
     UPLOAD_MIN_RATE_WINDOW, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
 };
+use crate::sse::{ui_events_handler, MAX_CONCURRENT_SSE_SUBSCRIBERS};
 use crate::ui::{normalize_url_base, ui_index_handler, ui_locales_handler, ui_stylesheet_handler};
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::{header, StatusCode};
@@ -21,6 +23,7 @@ use nzbrush_engine::engine::NzbEngine;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -59,6 +62,10 @@ pub struct ApiState {
     pub search_tokens: Arc<Mutex<crate::search_tokens::SearchTokenStore>>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
     pub login_failures: Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>,
+    /// Current count of active `/ui/events` SSE subscribers.
+    pub sse_subscribers: Arc<AtomicUsize>,
+    /// Maximum concurrent `/ui/events` SSE subscribers permitted before returning HTTP 429.
+    pub max_sse_subscribers: usize,
 }
 
 impl ApiState {
@@ -79,6 +86,8 @@ impl ApiState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
+            sse_subscribers: Arc::new(AtomicUsize::new(0)),
+            max_sse_subscribers: MAX_CONCURRENT_SSE_SUBSCRIBERS,
         }
     }
 }
@@ -169,7 +178,8 @@ pub fn build_router_with_state(state: ApiState) -> Router {
 
     ui_routes = ui_routes
         .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
-        .route(&p("/ui/locales.js"), get(ui_locales_handler));
+        .route(&p("/ui/locales.js"), get(ui_locales_handler))
+        .route(&p("/ui/events"), get(ui_events_handler));
 
     let mut health_routes = Router::new().route("/healthz", get(healthz_handler));
     if !url_base.is_empty() {

@@ -47,9 +47,10 @@ use upload::{
 
 use crate::auth::{
     auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload,
-    evaluate_key, extract_provided_key, extract_session_id, has_usable_credentials,
-    is_config_pause, is_session_readonly_mode, resolve_client_access, validate_early_request_auth,
-    verify_session_csrf, ClientAccess, KeyScope, NO_CREDENTIALS_CONFIGURED_MSG,
+    evaluate_key, extract_provided_key, has_usable_credentials, is_config_pause,
+    is_session_readonly_mode, resolve_client_access, resolve_session_scope,
+    validate_early_request_auth, verify_session_csrf, ClientAccess, KeyScope,
+    NO_CREDENTIALS_CONFIGURED_MSG,
 };
 use crate::format::format_api_response;
 use crate::search_tokens::{
@@ -786,28 +787,6 @@ async fn read_field_chunks_timed(
             Ok(Err(e)) => return Err(FieldReadError::Multipart(e.to_string())),
         }
     }
-}
-
-fn resolve_session_scope(
-    state: &ApiState,
-    cfg: &Config,
-    headers: &HeaderMap,
-) -> Option<(String, String)> {
-    if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
-        return None;
-    }
-    let sid = extract_session_id(headers)?;
-    let now = jiff::Timestamp::now().as_second();
-    let mut guard = state.sessions.lock();
-    if let Some(sess) = guard.get(sid) {
-        if now >= sess.expires_at {
-            guard.remove(sid);
-            return None;
-        }
-    }
-    let sess = guard.get_mut(sid)?;
-    sess.last_seen = now;
-    Some((sess.username.clone(), sess.csrf_token.clone()))
 }
 
 async fn dispatch_api(

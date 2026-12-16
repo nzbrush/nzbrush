@@ -1,6 +1,7 @@
 mod auth_and_requests;
 mod config_and_logging;
 mod queue_upload;
+mod sse;
 
 use crate::{spawn_http_server_with_state, ui::normalize_url_base, ApiState};
 use nzbrush_core::config::{Config, ServerConfig};

@@ -194,6 +194,88 @@ pub fn extract_session_id(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
+/// Resolve an active web session from `Cookie: nzbrush_session=...`, returning
+/// `(session_id, username, csrf_token)` and refreshing `last_seen`.
+pub fn resolve_session_id_and_scope(
+    state: &crate::ApiState,
+    cfg: &Config,
+    headers: &HeaderMap,
+) -> Option<(String, String, String)> {
+    if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
+        return None;
+    }
+    let sid = extract_session_id(headers)?;
+    let now = jiff::Timestamp::now().as_second();
+    let mut guard = state.sessions.lock();
+    if let Some(sess) = guard.get(sid) {
+        if now >= sess.expires_at {
+            guard.remove(sid);
+            return None;
+        }
+    }
+    let sess = guard.get_mut(sid)?;
+    sess.last_seen = now;
+    Some((
+        sid.to_string(),
+        sess.username.clone(),
+        sess.csrf_token.clone(),
+    ))
+}
+
+/// Resolve an active web session from `Cookie: nzbrush_session=...`, returning `(username, csrf_token)`.
+pub fn resolve_session_scope(
+    state: &crate::ApiState,
+    cfg: &Config,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
+    resolve_session_id_and_scope(state, cfg, headers).map(|(_, user, csrf)| (user, csrf))
+}
+
+/// Return true if `session_id` still refers to a non-expired active session and web login is enabled.
+pub fn is_session_active(state: &crate::ApiState, cfg: &Config, session_id: &str) -> bool {
+    if cfg.web_username.trim().is_empty() || cfg.web_password.is_empty() {
+        return false;
+    }
+    let now = jiff::Timestamp::now().as_second();
+    let mut guard = state.sessions.lock();
+    if let Some(sess) = guard.get(session_id) {
+        if now >= sess.expires_at {
+            guard.remove(session_id);
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Extract an API key strictly from HTTP headers (`X-Api-Key` or `Authorization: Bearer <token>`).
+///
+/// Unlike [`extract_provided_key`], this never reads URL query parameters so secrets are not
+/// encouraged in query strings for long-lived browser streams such as `/ui/events`.
+pub fn extract_header_api_key(headers: &HeaderMap) -> Option<&str> {
+    if let Some(k) = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(k);
+    }
+    if let Some(auth_val) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth_val.trim();
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
 /// Returns true if the mode modifies daemon configuration, touches sensitive filesystem/backup
 /// paths, or triggers outbound diagnostic probes using stored configuration.
 /// Note: `revoke_session` is intentionally excluded from `config_lock` so an administrator can

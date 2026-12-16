@@ -442,6 +442,21 @@ pub(in crate::engine) type DirectUnpackVolumeHook = Arc<dyn Fn(&str, usize) + Se
 pub(in crate::engine) type PostProcBeforeRunHook =
     Arc<dyn Fn(&str) -> Option<Arc<tokio::sync::Notify>> + Send + Sync>;
 
+/// Compact, non-sensitive state summary emitted over Web UI SSE (`/ui/events`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiEventSnapshot {
+    pub paused: bool,
+    pub quota_paused: bool,
+    pub pp_paused: bool,
+    pub active_downloads: usize,
+    pub pp_running: usize,
+    pub speed_bps: u64,
+    pub history_seq: i64,
+    pub config_revision: u64,
+    pub pending_restart: bool,
+    pub state_seq: u64,
+}
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -482,8 +497,12 @@ pub struct NzbEngine {
     /// download preserves extracted progress in `_UNPACK_` and resumes from the next volume
     /// without re-reading or rewriting already-unpacked volumes.
     paused_direct_unpack_cache: Mutex<HashMap<String, PausedDirectUnpackState>>,
-    /// Event-driven wakeup for idle background worker loops.
+    /// Event-driven wakeup for idle background worker loops and real-time UI subscribers.
     queue_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic counter bumped on config mutations and speed-limit updates.
+    config_revision: AtomicU64,
+    /// Monotonic counter bumped on queue/control state transitions via `notify_queue`.
+    ui_state_seq: AtomicU64,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
     active_download_ids: Mutex<HashSet<String>>,
     /// Resumed jobs currently feeding a local RAR volume, before starting their NNTP stream.
@@ -1000,6 +1019,7 @@ impl NzbEngine {
             *live = candidate;
             self.apply_config_side_effects_locked(prev_max, &prev_proxy, &mut live)
         };
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
         drop(_write_guard);
 
         if proxy_changed {
@@ -1020,6 +1040,7 @@ impl NzbEngine {
             (changed, cfg.clone())
         };
         let _ = self.persist_config_snapshot(&snapshot);
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
         drop(_write_guard);
         if proxy_changed {
             self.reset_provider_state_after_proxy_change();
@@ -1028,7 +1049,35 @@ impl NzbEngine {
     }
 
     fn notify_queue(&self) {
+        self.ui_state_seq.fetch_add(1, Ordering::SeqCst);
         self.queue_notify.notify_waiters();
+    }
+
+    /// Return a shared handle to the engine's queue/state notification channel.
+    pub fn queue_notify_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.queue_notify)
+    }
+
+    /// Wait for the next queue, pause/resume, job, or config notification.
+    pub fn wait_queue_notify(&self) -> tokio::sync::futures::Notified<'_> {
+        self.queue_notify.notified()
+    }
+
+    /// Read-only compact fingerprint of engine state for real-time Web UI SSE updates.
+    pub fn ui_event_fingerprint(&self) -> UiEventSnapshot {
+        self.check_timed_pause_expiry();
+        UiEventSnapshot {
+            paused: self.is_global_paused(),
+            quota_paused: self.is_quota_paused(),
+            pp_paused: self.is_pp_paused(),
+            active_downloads: self.active_download_ids.lock().len(),
+            pp_running: self.active_postproc_ids.lock().len(),
+            speed_bps: self.pool.current_bytes_per_sec().max(0.0).round() as u64,
+            history_seq: self.history_update_seq(),
+            config_revision: self.config_revision.load(Ordering::SeqCst),
+            pending_restart: self.restart_requested() || !self.pending_restart_fields().is_empty(),
+            state_seq: self.ui_state_seq.load(Ordering::SeqCst),
+        }
     }
 
     pub fn current_bytes_per_sec(&self) -> f64 {

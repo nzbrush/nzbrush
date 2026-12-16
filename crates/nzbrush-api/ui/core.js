@@ -433,6 +433,7 @@
     lastSyncError: "",
     refreshInFlight: false,
     pollTimer: null,
+    sseConnected: false,
     channelSeq: {},
     channelAbort: {},
     dirtyForms: new Set(),
@@ -618,6 +619,7 @@
 
   function clearAllSensitiveState() {
     state.identitySeq += 1;
+    stopEventStream();
     for (const ctrl of Object.values(state.channelAbort)) {
       try {
         ctrl.abort();
@@ -1980,10 +1982,36 @@
     }
   }
 
-  function startPolling() {
-    stopPolling();
+  const SSE_BACKOFF_MS = [2000, 5000, 15000, 30000];
+  const SSE_RECONCILE_MIN_SECS = 15;
+  const SSE_REFRESH_MIN_GAP_MS = 400;
+  let sseAbort = null;
+  let sseGen = 0;
+  let sseReconnectTimer = null;
+  let sseRefreshTimer = null;
+  let sseLastRefreshAt = 0;
+  let sseBackoffIndex = 0;
+  let sseLastSnapshot = null;
+
+  function sseStreamingSupported() {
+    return (
+      typeof fetch === "function" &&
+      typeof AbortController === "function" &&
+      typeof TextDecoder === "function"
+    );
+  }
+
+  function schedulePollTimer() {
+    if (state.pollTimer) {
+      if (typeof clearInterval === "function") clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
     const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
     if (secs <= 0 || state.authStatus !== "authenticated") return;
+    if (typeof setInterval !== "function") return;
+    const effectiveSecs = state.sseConnected
+      ? Math.max(SSE_RECONCILE_MIN_SECS, secs)
+      : Math.max(1, secs);
     state.pollTimer = setInterval(() => {
       if (document.hidden || activeModal) return;
       if (shouldDeferBackgroundUpdate()) {
@@ -1991,19 +2019,263 @@
         return;
       }
       refreshActiveView(false);
-    }, Math.max(1, secs) * 1000);
+    }, effectiveSecs * 1000);
+  }
+
+  function scheduleSseRefresh() {
+    if (document.hidden || activeModal || state.authStatus !== "authenticated") return;
+    if (shouldDeferBackgroundUpdate()) {
+      deferredRefreshPending = true;
+      return;
+    }
+    if (sseRefreshTimer || typeof setTimeout !== "function") return;
+    const waitMs = Math.max(0, SSE_REFRESH_MIN_GAP_MS - (Date.now() - sseLastRefreshAt));
+    sseRefreshTimer = setTimeout(() => {
+      sseRefreshTimer = null;
+      if (document.hidden || activeModal || state.authStatus !== "authenticated") return;
+      if (shouldDeferBackgroundUpdate()) {
+        deferredRefreshPending = true;
+        return;
+      }
+      sseLastRefreshAt = Date.now();
+      refreshActiveView(false);
+    }, waitMs);
+  }
+
+  function handleSseEvent(eventName, rawData) {
+    if (eventName !== "state" || !rawData) return;
+    let snap;
+    try {
+      snap = JSON.parse(rawData);
+    } catch (_) {
+      return;
+    }
+    const prev = sseLastSnapshot;
+    sseLastSnapshot = snap;
+    if (!prev) return;
+    const keyChanged =
+      snap.paused !== prev.paused ||
+      snap.quota_paused !== prev.quota_paused ||
+      snap.pp_paused !== prev.pp_paused ||
+      snap.active_downloads !== prev.active_downloads ||
+      snap.pp_running !== prev.pp_running ||
+      snap.history_seq !== prev.history_seq ||
+      snap.config_revision !== prev.config_revision ||
+      snap.pending_restart !== prev.pending_restart ||
+      snap.state_seq !== prev.state_seq;
+    const speedChanged =
+      snap.speed_bps !== prev.speed_bps &&
+      (state.route.tab === "queue" || state.route.tab === "status");
+    if (keyChanged || speedChanged) {
+      scheduleSseRefresh();
+    }
+  }
+
+  function stopEventStream(rearmPoll = false) {
+    sseGen += 1;
+    if (sseReconnectTimer) {
+      if (typeof clearTimeout === "function") clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sseRefreshTimer) {
+      if (typeof clearTimeout === "function") clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = null;
+    }
+    if (sseAbort) {
+      try {
+        sseAbort.abort();
+      } catch (_) {}
+      sseAbort = null;
+    }
+    sseLastSnapshot = null;
+    const wasConnected = state.sseConnected;
+    state.sseConnected = false;
+    if (wasConnected && rearmPoll) {
+      schedulePollTimer();
+    }
+  }
+
+  function scheduleSseReconnect(gen, idSeq) {
+    if (gen !== sseGen || idSeq !== state.identitySeq) return;
+    const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+    if (secs <= 0 || state.authStatus !== "authenticated" || document.hidden) return;
+    if (typeof setTimeout !== "function") return;
+    const delay = SSE_BACKOFF_MS[Math.min(sseBackoffIndex, SSE_BACKOFF_MS.length - 1)];
+    sseBackoffIndex = Math.min(sseBackoffIndex + 1, SSE_BACKOFF_MS.length - 1);
+    if (sseReconnectTimer) {
+      if (typeof clearTimeout === "function") clearTimeout(sseReconnectTimer);
+    }
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      if (gen !== sseGen || idSeq !== state.identitySeq) return;
+      connectEventStream(gen, idSeq);
+    }, delay);
+  }
+
+  async function connectEventStream(gen, idSeq) {
+    if (gen !== sseGen || idSeq !== state.identitySeq) return;
+    const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+    if (secs <= 0 || state.authStatus !== "authenticated" || document.hidden) return;
+    if (!sseStreamingSupported()) return;
+
+    const ctrl = new AbortController();
+    sseAbort = ctrl;
+    const headers = { Accept: "text/event-stream" };
+    if (state.apiKey) {
+      headers["X-Api-Key"] = state.apiKey;
+    }
+
+    let resp;
+    try {
+      resp = await fetch(`${BASE}/ui/events`, {
+        method: "GET",
+        headers,
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+    } catch (_) {
+      if (gen !== sseGen || idSeq !== state.identitySeq) return;
+      sseAbort = null;
+      if (state.sseConnected) {
+        state.sseConnected = false;
+        schedulePollTimer();
+      }
+      scheduleSseReconnect(gen, idSeq);
+      return;
+    }
+
+    if (gen !== sseGen || idSeq !== state.identitySeq) {
+      try {
+        ctrl.abort();
+      } catch (_) {}
+      return;
+    }
+
+    if (resp.status === 401) {
+      stopEventStream(false);
+      handleUnauthorized(tr("Authentication required (HTTP 401)"));
+      return;
+    }
+    if (resp.status === 403) {
+      stopEventStream(true);
+      return;
+    }
+    if (!resp.ok) {
+      sseAbort = null;
+      if (state.sseConnected) {
+        state.sseConnected = false;
+        schedulePollTimer();
+      }
+      scheduleSseReconnect(gen, idSeq);
+      return;
+    }
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      // Runtime lacks ReadableStream support; keep standard polling fallback active without looping.
+      stopEventStream(true);
+      return;
+    }
+
+    sseBackoffIndex = 0;
+    state.sseConnected = true;
+    schedulePollTimer();
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let eventName = "message";
+    let dataLines = [];
+
+    const processLine = (line) => {
+      if (line === "") {
+        if (dataLines.length > 0) {
+          handleSseEvent(eventName, dataLines.join("\n"));
+          dataLines = [];
+        }
+        eventName = "message";
+        return;
+      }
+      if (line.startsWith(":")) return;
+      const colonIdx = line.indexOf(":");
+      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+      let val = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+      if (val.startsWith(" ")) val = val.slice(1);
+      if (field === "event") {
+        eventName = val || "message";
+      } else if (field === "data") {
+        dataLines.push(val);
+      }
+    };
+
+    try {
+      while (gen === sseGen && idSeq === state.identitySeq) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (gen !== sseGen || idSeq !== state.identitySeq) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.search(/\r\n|\r|\n/)) !== -1) {
+          const line = buffer.slice(0, idx);
+          const sepLen = buffer[idx] === "\r" && buffer[idx + 1] === "\n" ? 2 : 1;
+          buffer = buffer.slice(idx + sepLen);
+          processLine(line);
+        }
+      }
+    } catch (_) {
+      // Network interruption or abort handled below.
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+
+    if (gen !== sseGen || idSeq !== state.identitySeq) return;
+    sseAbort = null;
+    if (state.sseConnected) {
+      state.sseConnected = false;
+      schedulePollTimer();
+    }
+    scheduleSseReconnect(gen, idSeq);
+  }
+
+  function startEventStream() {
+    const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+    if (secs <= 0 || state.authStatus !== "authenticated" || document.hidden || !sseStreamingSupported()) {
+      stopEventStream(true);
+      return;
+    }
+    if (sseAbort || sseReconnectTimer) return;
+    sseGen += 1;
+    sseBackoffIndex = 0;
+    connectEventStream(sseGen, state.identitySeq);
+  }
+
+  function startPolling() {
+    const secs = Number(window.NZB_PREFS.get().refreshSecs || 0);
+    if (secs <= 0 || state.authStatus !== "authenticated") {
+      stopPolling();
+      return;
+    }
+    schedulePollTimer();
+    if (!document.hidden) {
+      startEventStream();
+    }
   }
 
   function stopPolling() {
+    stopEventStream(false);
     if (state.pollTimer) {
-      clearInterval(state.pollTimer);
+      if (typeof clearInterval === "function") clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.authStatus === "authenticated") {
+    if (document.hidden) {
+      stopEventStream(false);
+    } else if (state.authStatus === "authenticated") {
       refreshActiveView(false);
+      startPolling();
     }
   });
 
@@ -2126,6 +2398,8 @@
     renderAll,
     startPolling,
     stopPolling,
+    startEventStream,
+    stopEventStream,
     uiThemes: UI_THEMES,
     findUiTheme,
     serverUiTheme,

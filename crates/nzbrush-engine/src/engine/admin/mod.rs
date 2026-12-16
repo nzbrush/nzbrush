@@ -525,6 +525,9 @@ impl NzbEngine {
             );
         }
 
+        if existed {
+            self.notify_queue();
+        }
         Ok(DeleteItemReport {
             nzo_id: nzo_id.to_string(),
             name: job.name,
@@ -595,6 +598,9 @@ impl NzbEngine {
             );
         }
 
+        if removed {
+            self.notify_queue();
+        }
         Ok(DeleteItemReport {
             nzo_id: nzo_id.to_string(),
             name: rec.name,

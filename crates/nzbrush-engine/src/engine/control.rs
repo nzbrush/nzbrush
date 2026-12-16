@@ -137,6 +137,7 @@ impl NzbEngine {
             self.global_paused.store(true, Ordering::SeqCst);
             *self.last_pause_reason.lock() = reason.clone();
         }
+        self.notify_queue();
         self.stop_active_streams_global();
         if emit_log {
             let eff_reason = reason.as_deref().unwrap_or("Global download queue paused");
@@ -210,6 +211,7 @@ impl NzbEngine {
             }
             preserve
         };
+        self.notify_queue();
         self.stop_active_streams_global();
         if emit_log {
             emit_dual_log!(
@@ -936,6 +938,7 @@ impl NzbEngine {
             scope = "postproc",
             "Post-processing queue paused"
         );
+        self.notify_queue();
     }
 
     pub fn resume_pp(&self) {
@@ -963,6 +966,7 @@ impl NzbEngine {
             category = %cat,
             "Paused category downloads"
         );
+        self.notify_queue();
     }
 
     pub fn resume_category(&self, cat: &str) {
@@ -984,6 +988,9 @@ impl NzbEngine {
         cfg.bandwidth_limit_bps = bps;
         cfg.speedlimit_percent = None;
         self.pool.set_speed_limit(bps);
+        drop(cfg);
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
+        self.notify_queue();
     }
 
     /// Update runtime speed limit with optional percentage metadata (runtime-only; resets on restart).
@@ -999,6 +1006,9 @@ impl NzbEngine {
         cfg.bandwidth_limit_bps = effective;
         cfg.speedlimit_percent = percent;
         self.pool.set_speed_limit(effective);
+        drop(cfg);
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
+        self.notify_queue();
     }
 
     /// Update configured max line bandwidth and recompute active limit immediately
@@ -1021,6 +1031,8 @@ impl NzbEngine {
             self.pool.set_speed_limit(eff);
         }
         let _ = self.persist_config();
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
+        self.notify_queue();
     }
 
     pub fn reset_quota(&self) {
@@ -1073,6 +1085,7 @@ impl NzbEngine {
             new_status = %job.status.as_str(),
             "Paused job"
         );
+        self.notify_queue();
         Ok(true)
     }
 
@@ -1240,6 +1253,7 @@ impl NzbEngine {
         }
         self.stop_all_active_streams();
         self.persist_in_memory_clean_caches();
+        self.notify_queue();
         self.shutdown_notify.notify_waiters();
     }
 
@@ -1472,6 +1486,8 @@ impl NzbEngine {
             clean_par2_cache: Mutex::new(HashMap::new()),
             paused_direct_unpack_cache: Mutex::new(HashMap::new()),
             queue_notify: Arc::new(tokio::sync::Notify::new()),
+            config_revision: AtomicU64::new(0),
+            ui_state_seq: AtomicU64::new(0),
             active_download_ids: Mutex::new(HashSet::new()),
             local_unpack_ids: Mutex::new(HashSet::new()),
             direct_unpack_progress: Mutex::new(HashMap::new()),
