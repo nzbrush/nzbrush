@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "Profondeur cible : {n}",
   "First byte (EWMA): {ms} ms": "Premier octet (EWMA) : {ms} ms",
   "Authentication blocked": "Authentification bloquée",
-  "Retry in {secs} s": "Nouvel essai dans {secs} s"
+  "Retry in {secs} s": "Nouvel essai dans {secs} s",
+  "Average speed (last session)": "Vitesse moyenne (dernière session)",
+  "Publish method": "Mode de publication",
+  "Directory rename": "Renommage du dossier",
+  "Cross-filesystem copy": "Copie entre systèmes de fichiers",
+  "Hard link": "Lien physique"
 }

@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "Doeldiepte: {n}",
   "First byte (EWMA): {ms} ms": "Eerste byte (EWMA): {ms} ms",
   "Authentication blocked": "Authenticatie geblokkeerd",
-  "Retry in {secs} s": "Nieuwe poging over {secs} s"
+  "Retry in {secs} s": "Nieuwe poging over {secs} s",
+  "Average speed (last session)": "Gemiddelde snelheid (laatste sessie)",
+  "Publish method": "Publicatiemethode",
+  "Directory rename": "Map hernoemen",
+  "Cross-filesystem copy": "Kopie tussen bestandssystemen",
+  "Hard link": "Harde koppeling"
 }

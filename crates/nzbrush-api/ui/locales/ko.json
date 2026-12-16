@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "목표 파이프라인 깊이 {n}",
   "First byte (EWMA): {ms} ms": "첫 바이트 지연(EWMA) {ms}ms",
   "Authentication blocked": "인증 차단됨",
-  "Retry in {secs} s": "{secs}초 후 재시도"
+  "Retry in {secs} s": "{secs}초 후 재시도",
+  "Average speed (last session)": "평균 속도(마지막 세션)",
+  "Publish method": "게시 방식",
+  "Directory rename": "디렉터리 이름 변경",
+  "Cross-filesystem copy": "파일 시스템 간 복사",
+  "Hard link": "하드 링크"
 }

@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "目標パイプライン深度 {n}",
   "First byte (EWMA): {ms} ms": "最初のバイト（EWMA）{ms} ミリ秒",
   "Authentication blocked": "認証がブロックされました",
-  "Retry in {secs} s": "{secs} 秒後に再試行"
+  "Retry in {secs} s": "{secs} 秒後に再試行",
+  "Average speed (last session)": "平均速度（最終セッション）",
+  "Publish method": "配置方法",
+  "Directory rename": "ディレクトリ名変更",
+  "Cross-filesystem copy": "ファイルシステム間コピー",
+  "Hard link": "ハードリンク"
 }

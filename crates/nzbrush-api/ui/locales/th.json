@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "ความลึกเป้าหมาย: {n}",
   "First byte (EWMA): {ms} ms": "ไบต์แรก (EWMA): {ms} มิลลิวินาที",
   "Authentication blocked": "การยืนยันตัวตนถูกระงับ",
-  "Retry in {secs} s": "ลองอีกครั้งใน {secs} วินาที"
+  "Retry in {secs} s": "ลองอีกครั้งใน {secs} วินาที",
+  "Average speed (last session)": "ความเร็วเฉลี่ย (เซสชันล่าสุด)",
+  "Publish method": "วิธีเผยแพร่",
+  "Directory rename": "เปลี่ยนชื่อไดเรกทอรี",
+  "Cross-filesystem copy": "คัดลอกข้ามระบบไฟล์",
+  "Hard link": "ฮาร์ดลิงก์"
 }

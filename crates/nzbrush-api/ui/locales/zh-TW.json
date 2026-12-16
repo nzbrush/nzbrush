@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "目標管線深度 {n}",
   "First byte (EWMA): {ms} ms": "首位元組延遲（EWMA）{ms} 毫秒",
   "Authentication blocked": "驗證受阻",
-  "Retry in {secs} s": "{secs} 秒後重試"
+  "Retry in {secs} s": "{secs} 秒後重試",
+  "Average speed (last session)": "平均速度（最後一次下載工作階段）",
+  "Publish method": "發布方式",
+  "Directory rename": "目錄重新命名",
+  "Cross-filesystem copy": "跨檔案系統複製",
+  "Hard link": "硬連結"
 }

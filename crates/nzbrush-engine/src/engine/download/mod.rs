@@ -495,6 +495,8 @@ impl DownloadPipelineTelemetry {
 
         DownloadPerfSnapshot {
             tail: nzbrush_core::state::DownloadTailTelemetry {
+                session_bytes: None,
+                session_ms: None,
                 last_1pct_ms: self.tail.last_1pct_ms,
                 last_16_articles_ms: self.tail.last_16_articles_ms,
                 article_latency_samples: self.tail.samples,

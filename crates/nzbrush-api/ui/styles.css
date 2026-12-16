@@ -3371,6 +3371,14 @@ button.select-trigger:disabled {
 }
 .history-perf summary { cursor: pointer; font-weight: 600; }
 .history-perf dl { margin: 0; }
+.history-perf .perf-bar {
+  display: block;
+  width: 100%;
+  height: 3px;
+  margin-top: .25rem;
+  color: var(--accent);
+  background: var(--border);
+}
 .history-perf dl > div {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);

@@ -1579,7 +1579,7 @@ test("history performance shows optional tail metrics and compares two selection
   const report = getEl("history-comparison");
   getEl("panel-history").hidden = false;
   st.history = { slots: [{ nzo_id: "a", name: "A <img>", status: "Completed", bytes: 500, completed: 100,
-    perf_telemetry: { tail: { last_1pct_ms: 987, article_latency_samples: 0, hedges_sent: 3, hedges_won: 2 } } }] };
+    perf_telemetry: { publish_method: "cross_fs_copy", tail: { session_ms: 500, session_bytes: 1024, last_1pct_ms: 987, article_latency_samples: 0, hedges_sent: 3, hedges_won: 2 } } }] };
   st.expandedHistoryIds.add("a");
   st.selectedHistoryIds.add("a");
   render();
@@ -1593,6 +1593,9 @@ test("history performance shows optional tail metrics and compares two selection
   assert.match(report.innerHTML, /A &lt;img&gt;/);
   assert.match(report.innerHTML, /<dd>987 ms<\/dd><dd>—<\/dd>/);
   assert.match(report.innerHTML, /2 \/ 3/);
+  assert.match(report.innerHTML, /Cross-filesystem copy/);
+  assert.ok(report.innerHTML.includes(window.NZB_I18N.formatSpeed(2048)));
+  assert.match(report.innerHTML, /width="83.33"/);
   st.selectedHistoryIds.delete("a");
   render();
   assert.equal(report.innerHTML, "");

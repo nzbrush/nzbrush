@@ -1102,7 +1102,15 @@ impl NzbEngine {
         let db_t = Instant::now();
         self.store.update_job_progress(job)?;
         telemetry.record(TelemetryEvent::DbFlush(db_t.elapsed()));
-        let dl_perf = telemetry.build_perf_snapshot(dl_start, Instant::now(), &du_final);
+        let dl_done = Instant::now();
+        let mut dl_perf = telemetry.build_perf_snapshot(dl_start, dl_done, &du_final);
+        if telemetry.tail.samples > 0 {
+            dl_perf.tail.session_ms = Some(us_to_ms_ceil_nonzero(duration_to_us(
+                dl_done.saturating_duration_since(dl_start),
+            )));
+            dl_perf.tail.session_bytes =
+                job.bytes_downloaded.checked_sub(bytes_downloaded_at_start);
+        }
 
         Ok(DownloadPhaseOutcome::ReadyForPostProc {
             streaming_par2: Box::new(streaming_par2),

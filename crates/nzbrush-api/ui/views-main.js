@@ -1128,13 +1128,21 @@
         return read(perf, perf.tail || {}, item);
       });
       if (values.every(v => v == null)) return;
-      const cells = values.map(v => `<dd>${v == null ? "—" : esc(format(v))}</dd>`).join("");
+      // Compare like units only within this row. Overlapping stages cannot be summed.
+      const scale = compare && values.every(Number.isFinite) ? Math.max(...values) : 0;
+      const cells = values.map(v => {
+        const bar = scale > 0 ? `<svg class="perf-bar" aria-hidden="true" viewBox="0 0 100 3" preserveAspectRatio="none"><rect width="${(100 * v / scale).toFixed(2)}" height="3" fill="currentColor"/></svg>` : "";
+        return `<dd>${v == null ? "—" : esc(format(v))}${bar}</dd>`;
+      }).join("");
       rows.push(`<div><dt>${esc(label)}</dt>${cells}</div>`);
     }
     if (compare) {
       metric(I18N.t("Size"), (_, __, item) => item.bytes, n => I18N.formatBytes(n));
       metric(I18N.t("Download"), (_, __, item) => item.download_time, n => I18N.formatDuration(n));
     }
+    metric(I18N.t("Average speed (last session)"), (_, t) =>
+      t.session_ms > 0 && t.session_bytes != null ? t.session_bytes * 1000 / t.session_ms : null,
+      n => I18N.formatSpeed(n));
     metric(I18N.t("perfWall"), p => p.last_article_received_ms != null ? p.time_to_complete_wall_ms : null);
     metric(I18N.t("postProcessing"), p => p.postproc_total_ms);
     metric(I18N.t("perfPercent"), (_, t) => t.last_1pct_ms);
@@ -1156,6 +1164,16 @@
     metric("PAR2 · " + I18N.t("Repair"), p => p.par2_repair_ms);
     metric(I18N.t("Unpack"), p => p.unpack_ms);
     metric(I18N.t("Publish"), p => p.publish_ms);
+    metric(I18N.t("Publish method"), p => p.publish_method, method => {
+      switch (method) {
+        case "direct_work_dir_rename":
+        case "direct_unpack_dir_rename":
+        case "staging_rename": return I18N.t("Directory rename");
+        case "cross_fs_copy": return I18N.t("Cross-filesystem copy");
+        case "hardlink": return I18N.t("Hard link");
+        default: return String(method);
+      }
+    });
     metric(I18N.t("Script"), p => p.script_ms);
     if (!rows.length) return "";
     const head = compare ? `<div><dt>${esc(I18N.t("Completed"))}</dt>${items.map(item =>

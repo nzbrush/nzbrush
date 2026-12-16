@@ -1251,5 +1251,10 @@
   "Target depth: {n}": "Целевая глубина: {n}",
   "First byte (EWMA): {ms} ms": "Первый байт (EWMA): {ms} мс",
   "Authentication blocked": "Аутентификация заблокирована",
-  "Retry in {secs} s": "Повтор через {secs} с"
+  "Retry in {secs} s": "Повтор через {secs} с",
+  "Average speed (last session)": "Средняя скорость за последний сеанс",
+  "Publish method": "Способ публикации",
+  "Directory rename": "Переименование каталога",
+  "Cross-filesystem copy": "Копирование между файловыми системами",
+  "Hard link": "Жёсткая ссылка"
 }
