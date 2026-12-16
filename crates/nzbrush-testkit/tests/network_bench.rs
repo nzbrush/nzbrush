@@ -407,7 +407,16 @@ async fn network_matrix() {
         assert_eq!(v["full"], full);
         v
     });
-    for case in cases.split(',') {
+    let mut selected = cases
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    assert!(
+        selected.peek().is_some(),
+        "NZB_BENCH_CASES has no case names"
+    );
+    for case in selected {
         assert!(CASES.contains(&case), "unknown case {case}");
         let mut runs = Vec::new();
         for _ in 0..rounds {
