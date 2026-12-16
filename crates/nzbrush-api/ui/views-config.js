@@ -816,7 +816,7 @@
       ["sw-precheck", "pre_check", I18N.t("Pre-Check articles before downloading")],
       ["sw-failhopeless", "fail_hopeless_jobs", I18N.t("Abort hopeless jobs when missing blocks exceed recovery")],
       ["sw-allowinc", "allow_incomplete_nzb", I18N.t("Allow incomplete / truncated NZB XML recovery")],
-      ["sw-toponly", "top_only", I18N.t("Download top-only job at a time")],
+      ["sw-toponly", "top_only", I18N.t("Wait for the first job if its category is paused or propagation is pending")],
       ["sw-disconn", "disconnect_on_empty_queue", I18N.t("Disconnect idle NNTP sockets on empty queue")],
     ];
     const ppChecks = [
@@ -824,7 +824,7 @@
       ["sw-rec", "enable_recursive", I18N.t("Recursive Unpack (extract nested archives & inner PAR2)")],
       ["sw-keepbroken", "keep_broken_archives", I18N.t("Keep Broken Archives (retain intact/partial files with .broken marker)")],
       ["sw-sfv", "sfv_check", I18N.t("SFV Verification")],
-      ["sw-onlyver", "only_process_verified", I18N.t("Only post-process verified jobs")],
+      ["sw-onlyver", "only_process_verified", I18N.t("Only unpack verified jobs during post-processing")],
       ["sw-deobf", "deobfuscate_final_filenames", I18N.t("Deobfuscate final filenames")],
       ["sw-repsp", "replace_spaces", I18N.t("Replace spaces with underscores")],
       ["sw-repdot", "replace_dots", I18N.t("Replace dots with spaces")],
