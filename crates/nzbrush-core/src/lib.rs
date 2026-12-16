@@ -22,5 +22,7 @@ pub use config::indexer_policy::{
     resolve_indexer_test_draft, validate_indexer_url, IndexerFormInput, IndexerKeyIntent,
     IndexerPolicyError, IndexerSaveResolution,
 };
+pub use config::secret_store;
+pub use config::secret_store::{is_secret_ref, SecretStore, SECRET_REF_PREFIX};
 pub use config::{normalize_loaded_indexers, DEFAULT_RSS_RATE_MINS, MIN_RECOMMENDED_RSS_RATE_MINS};
 pub use policy::{category, dedup, sorting};

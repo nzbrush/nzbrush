@@ -21,6 +21,8 @@ mod tests_retry;
 #[cfg(test)]
 mod tests_sabconnect;
 #[cfg(test)]
+mod tests_secrets_and_backups;
+#[cfg(test)]
 mod tests_upload;
 mod upload;
 
@@ -38,9 +40,9 @@ use history::{handle_cancel_pp, handle_history, handle_retry, handle_scriptlog, 
 use queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch};
 use status::{handle_server_stats, handle_status};
 use upload::{
-    acquire_upload_permit, handle_addfile, handle_addlocalfile, handle_addurl,
-    multipart_error_response, too_many_uploads_response, upload_timeout_response, StreamedUpload,
-    UploadMemoryReliefGuard, UploadRateTracker,
+    acquire_upload_permit, handle_add_managed_indexer_url, handle_addfile, handle_addlocalfile,
+    handle_addurl, multipart_error_response, too_many_uploads_response, upload_timeout_response,
+    StreamedUpload, UploadMemoryReliefGuard, UploadRateTracker,
 };
 
 use crate::auth::{
@@ -51,8 +53,8 @@ use crate::auth::{
 };
 use crate::format::format_api_response;
 use crate::search_tokens::{
-    collect_indexer_secrets, is_token_still_valid_in_config, resolve_token_against_config,
-    sanitize_search_display_url, sanitize_upstream_field, scrub_secrets_in_text,
+    collect_indexer_secrets, find_valid_indexer_for_entry, is_token_still_valid_in_config,
+    sanitize_search_display_url, sanitize_upstream_field, scrub_secrets_in_text, TokenResourceRef,
     SEARCH_TOKEN_INVALID_MSG,
 };
 use crate::web_api;
@@ -1089,7 +1091,7 @@ pub(crate) async fn route_api_mode(
                     );
                 };
                 let live_cfg = engine.config_snapshot();
-                let Some(real_url) = resolve_token_against_config(&entry, &live_cfg) else {
+                let Some(live_idx) = find_valid_indexer_for_entry(&entry, &live_cfg) else {
                     return (
                         StatusCode::BAD_REQUEST,
                         json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
@@ -1103,10 +1105,38 @@ pub(crate) async fn route_api_mode(
                         json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
                     );
                 }
-                params.insert("name".into(), real_url);
-                let (status, mut body) = handle_addurl(&engine, &params);
+                let secrets = collect_indexer_secrets(&verify_cfg.indexers);
+                let (status, mut body) = match &entry.resource {
+                    TokenResourceRef::KeylessIndexerResource {
+                        base_url_without_key,
+                        key_param,
+                    } => {
+                        if key_param.is_some() && live_idx.api_key.is_empty() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
+                            );
+                        }
+                        let display_url = sanitize_search_display_url(
+                            &live_idx.name,
+                            base_url_without_key,
+                            &secrets,
+                        );
+                        let fetch = nzbrush_engine::engine::ManagedIndexerFetch {
+                            indexer_id: entry.indexer_id.clone(),
+                            credential_version: entry.credential_version,
+                            resource_url_without_key: base_url_without_key.clone(),
+                            key_param: key_param.clone(),
+                            display_url,
+                        };
+                        handle_add_managed_indexer_url(&engine, &params, fetch)
+                    }
+                    TokenResourceRef::ExternalUrl(raw_url) => {
+                        params.insert("name".into(), raw_url.clone());
+                        handle_addurl(&engine, &params)
+                    }
+                };
                 if let Some(err_str) = body.get("error").and_then(|v| v.as_str()) {
-                    let secrets = collect_indexer_secrets(&verify_cfg.indexers);
                     body["error"] = json!(scrub_secrets_in_text(err_str, &secrets));
                 }
                 return (status, body);

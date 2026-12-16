@@ -1,7 +1,8 @@
 use super::{format_mb, format_short_bytes, run_batch_delete, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
-use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
+use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
+use nzbrush_core::is_secret_ref;
 use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
 use nzbrush_engine::engine::{ActiveHistoryRow, NzbEngine, RetryOutcome};
 use serde_json::{json, Value};
@@ -20,12 +21,13 @@ pub(super) fn handle_warnings(
         let _ = engine.clear_warnings();
         return (StatusCode::OK, json!({ "status": true }));
     }
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     let warnings: Vec<_> = engine
         .list_warnings()
         .unwrap_or_default()
         .into_iter()
         .map(|mut w| {
-            w.text = redact_urls_in_text(&w.text);
+            w.text = scrub_secrets_in_text(&w.text, &secrets);
             w
         })
         .collect();
@@ -277,6 +279,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
     let time_added = h
         .completed
         .saturating_sub((h.download_time.saturating_add(h.postproc_time)) as i64);
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     let safe_stage_log: Vec<StageLogEntry> = h
         .stage_log
         .iter()
@@ -285,22 +288,27 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
             actions: entry
                 .actions
                 .iter()
-                .map(|a| redact_urls_in_text(a))
+                .map(|a| scrub_secrets_in_text(a, &secrets))
                 .collect(),
         })
         .collect();
+    let safe_url = h
+        .failure_url
+        .as_deref()
+        .filter(|u| !is_secret_ref(u))
+        .map(|u| scrub_secrets_in_text(&redact_url_secrets(u), &secrets));
     let mut slot = json!({
         "nzo_id": h.nzo_id,
-        "name": h.name,
+        "name": scrub_secrets_in_text(&h.name, &secrets),
         "nzb_name": h.nzb_name,
         "category": h.category,
         "pp": h.pp,
         "script": h.script,
         "report": "",
-        "url": h.failure_url.as_deref().map(redact_url_secrets),
+        "url": safe_url,
         "url_info": "",
         "status": h.status,
-        "fail_message": redact_urls_in_text(&h.fail_message),
+        "fail_message": scrub_secrets_in_text(&h.fail_message, &secrets),
         "bytes": h.bytes,
         "downloaded": h.bytes,
         "size": format_mb(h.bytes),

@@ -646,16 +646,32 @@ impl NzbEngine {
             JobStatus::Queued
         };
 
+        let secrets = collect_config_secrets(&cfg);
+        let safe_source_origin = if opts.source_origin.contains("://") {
+            scrub_secrets_in_text(&redact_url_secrets(&opts.source_origin), &secrets)
+        } else {
+            scrub_secrets_in_text(&opts.source_origin, &secrets)
+        };
+        let safe_fail_immediately = fail_immediately
+            .as_deref()
+            .map(|m| scrub_secrets_in_text(m, &secrets));
+        let safe_warnings: Vec<String> = report
+            .warnings
+            .iter()
+            .map(|w| scrub_secrets_in_text(w, &secrets))
+            .collect();
+        let protected_failure_url = self.protect_job_failure_url(opts.failure_url.as_deref())?;
+
         let mut job = JobRecord {
             nzo_id: nzo_id.clone(),
-            name: job_name.clone(),
+            name: scrub_secrets_in_text(&job_name, &secrets),
             source: JobSource {
                 kind: if opts.source_kind.is_empty() {
                     "upload".into()
                 } else {
                     opts.source_kind
                 },
-                origin: opts.source_origin,
+                origin: safe_source_origin,
                 original_filename: opts
                     .original_filename
                     .or_else(|| Some(entry_name.to_string())),
@@ -667,13 +683,13 @@ impl NzbEngine {
             password: effective_pw,
             status: initial_status,
             paused,
-            fail_message: fail_immediately.clone().unwrap_or_default(),
+            fail_message: safe_fail_immediately.unwrap_or_default(),
             recovered_incomplete: report.recovered_incomplete,
             recovered_files: report.recovered_files,
             recovered_segments: report.recovered_segments,
-            warnings: report.warnings.clone(),
+            warnings: safe_warnings,
             content_hash: nzb.content_hash.clone(),
-            failure_url: opts.failure_url,
+            failure_url: protected_failure_url,
             work_dir: work_dir.clone(),
             final_dir: None,
             queue_order: order,

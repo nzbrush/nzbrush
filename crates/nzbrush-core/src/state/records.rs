@@ -343,8 +343,8 @@ impl StateStore {
         conn.execute(
             r#"
             INSERT OR REPLACE INTO rss_items (
-                feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
             params![
                 item.feed_name,
@@ -356,6 +356,7 @@ impl StateStore {
                 item.category,
                 item.status,
                 item.nzo_id,
+                item.url_secret_ref,
             ],
         )
         .map_err(db_err)?;
@@ -366,7 +367,7 @@ impl StateStore {
         let conn = self.read_conn();
         query_rows(
             &conn,
-            "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id
+            "SELECT feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
              FROM rss_items WHERE feed_name = ?1 ORDER BY pub_date DESC",
             params![feed_name],
             row_to_rss_item,
@@ -802,18 +803,32 @@ impl StateStore {
         Ok(report)
     }
 
-    /// Create a consistent SQLite backup file atomically with owner-only (`0600`) permissions.
-    /// Refuses overwriting the active database or its WAL/SHM sidecar files.
+    /// Create a consistent, credential-redacted SQLite backup file atomically with owner-only
+    /// (`0600`) permissions. Never mutates the live online database; scrubs the temporary backup
+    /// copy and runs `PRAGMA secure_delete = ON; VACUUM;` before atomic rename.
     pub fn backup_to(&self, dest_path: &Path) -> Result<()> {
+        self.backup_to_with_secrets(dest_path, &[])
+    }
+
+    /// Like [`Self::backup_to`], also scrubbing any raw or percent-encoded occurrences of
+    /// `extra_secrets` (e.g. configured indexer keys and RSS feed secrets) from the backup copy.
+    pub fn backup_to_with_secrets(&self, dest_path: &Path, extra_secrets: &[String]) -> Result<()> {
         let (resolved_dest, tmp_path) = resolve_safe_backup_dest(&self.db_path, dest_path)?;
 
         let backup_res = (|| -> Result<()> {
-            let conn = self.conn.lock();
             let mut dst = Connection::open(&tmp_path).map_err(db_err)?;
-            run_sqlite_backup(&conn, &mut dst)
+            {
+                let conn = self.conn.lock();
+                run_sqlite_backup(&conn, &mut dst)?;
+            }
+            super::backup_scrub::scrub_backup_database(&mut dst, extra_secrets)?;
+            drop(dst);
+            Ok(())
         })();
         if let Err(e) = backup_res {
             let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(tmp_path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(tmp_path.with_extension("db-shm"));
             return Err(e);
         }
         if let Err(e) = std::fs::rename(&tmp_path, &resolved_dest) {

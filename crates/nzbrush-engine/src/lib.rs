@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod fault;
+pub(crate) mod fetch_source;
 pub mod http_client;
 pub mod http_redirect;
 pub mod indexer;

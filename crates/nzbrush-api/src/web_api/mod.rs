@@ -965,6 +965,15 @@ fn resolve_backup_or_restore_path(
             json!({ "status": false, "error": format!("{reject_label}: {e}") }),
         )
     })?;
+    if is_path_inside_secret_store(&resolved, cfg) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "status": false,
+                "error": "Refusing to read or overwrite protected local secret store",
+            }),
+        ));
+    }
     if !must_exist {
         validate_backup_destination(&resolved, engine, cfg).map_err(|e| {
             (
@@ -974,6 +983,26 @@ fn resolve_backup_or_restore_path(
         })?;
     }
     Ok(resolved)
+}
+
+fn normalize_guard_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+        if let Ok(cp) = std::fs::canonicalize(parent) {
+            return cp.join(fname);
+        }
+    }
+    p.to_path_buf()
+}
+
+fn is_path_inside_secret_store(resolved: &Path, cfg: &Config) -> bool {
+    let secrets_dir = normalize_guard_path(&cfg.admin_dir.join("secrets"));
+    let secrets_file =
+        normalize_guard_path(&cfg.admin_dir.join("secrets").join("credentials.json"));
+    let target = normalize_guard_path(resolved);
+    target == secrets_dir || target == secrets_file || target.starts_with(&secrets_dir)
 }
 
 fn handle_backup_state_db(
@@ -999,9 +1028,10 @@ fn handle_backup_state_db(
             json!({
                 "status": true,
                 "scope": "state_database",
+                "redacted": true,
                 "path": dest.to_string_lossy(),
                 "timestamp": Timestamp::now().as_second(),
-                "note": "Contains SQLite queue, history, server stats, RSS seen items, and warnings. Configuration TOML is backed up separately via mode=backup_config.",
+                "note": "Contains credential-redacted SQLite queue, history, server stats, RSS seen items, and warnings (secrets, signed URLs, and passwords are stripped and VACUUMed out; live DB is untouched). Configuration TOML is backed up separately via mode=backup_config.",
             }),
         ),
         Err(e) => (
@@ -1045,7 +1075,7 @@ fn handle_restore_state_db(
     }
 }
 
-/// Backup TOML configuration file strictly inside `admin_dir` with `0600` permissions on Unix.
+/// Backup redacted TOML configuration strictly inside `admin_dir` with `0600` permissions on Unix.
 fn handle_backup_config(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
@@ -1063,15 +1093,16 @@ fn handle_backup_config(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    match cfg.save_toml(&dest) {
+    match cfg.redacted_for_backup().save_toml(&dest) {
         Ok(()) => (
             StatusCode::OK,
             json!({
                 "status": true,
                 "scope": "config_toml",
+                "redacted": true,
                 "path": dest.to_string_lossy(),
                 "timestamp": Timestamp::now().as_second(),
-                "note": "Contains NZBrush TOML configuration (servers, categories, sorting, RSS, schedules, notifications, indexers, proxy, keys). Queue and history records are backed up separately via mode=backup (SQLite state database).",
+                "note": "Contains credential-redacted NZBrush TOML configuration (API keys, web/server/SMTP passwords, proxy userinfo, indexer keys, secret-bearing RSS/webhook/Apprise URLs, and local sec: refs are stripped by default). Re-enter credentials after restoring on a new instance; older pre-redaction backups and historical WAL files should be rotated or cleaned up manually. Queue and history records are backed up separately via mode=backup.",
             }),
         ),
         Err(e) => (
@@ -1081,24 +1112,17 @@ fn handle_backup_config(
     }
 }
 
-/// Reject backup destinations that would overwrite live daemon state/config files or any
+/// Reject backup destinations that would overwrite live daemon state/config/secret files or any
 /// preexisting file outside `admin_dir`.
 fn validate_backup_destination(
     resolved_dest: &Path,
     engine: &NzbEngine,
     cfg: &Config,
 ) -> std::result::Result<(), String> {
-    let norm = |p: &Path| -> PathBuf {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return c;
-        }
-        if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
-            if let Ok(cp) = std::fs::canonicalize(parent) {
-                return cp.join(fname);
-            }
-        }
-        p.to_path_buf()
-    };
+    if is_path_inside_secret_store(resolved_dest, cfg) {
+        return Err("Refusing to overwrite protected local secret store".into());
+    }
+    let norm = normalize_guard_path;
 
     let live_db = norm(engine.state_db_path());
     let live_db_name = live_db
@@ -1113,6 +1137,8 @@ fn validate_backup_destination(
         norm(&cfg.admin_dir.join("ui_prefs.json")),
         norm(&cfg.admin_dir.join("nzbrush.log")),
         norm(&cfg.log_file_path()),
+        norm(&cfg.admin_dir.join("secrets")),
+        norm(&cfg.admin_dir.join("secrets").join("credentials.json")),
     ];
     if let Some(cfg_path) = engine.config_path() {
         protected.push(norm(&cfg_path));
@@ -1120,7 +1146,8 @@ fn validate_backup_destination(
 
     if protected.iter().any(|p| p == resolved_dest) {
         return Err(
-            "Refusing to overwrite live daemon state database, configuration, or log file".into(),
+            "Refusing to overwrite live daemon state database, configuration, secret store, or log file"
+                .into(),
         );
     }
 
@@ -1138,7 +1165,9 @@ fn validate_backup_destination(
     Ok(())
 }
 
-/// Restore TOML configuration file strictly from `admin_dir`, optionally preserving current credentials.
+/// Restore TOML configuration file strictly from `admin_dir`, optionally preserving instance
+/// admin keys (`api_key`, `nzb_key`, `web_username`, `web_password`). Never accepts `SECRET_MASK`
+/// or `sec:` placeholders as real credentials and never auto-reuses local indexer/RSS/server keys.
 fn handle_restore_config(
     state: &ApiState,
     params: &HashMap<String, String>,
@@ -1171,8 +1200,8 @@ fn handle_restore_config(
             let restart_needed = loaded.host != cfg.host
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
-            match engine.restore_config_atomic(loaded) {
-                Ok(()) => {
+            match engine.restore_config_atomic_with_report(loaded, preserve_keys) {
+                Ok(missing_credentials) => {
                     engine.apply_logging_config();
                     if web_creds_changed {
                         state.sessions.lock().clear();
@@ -1184,6 +1213,7 @@ fn handle_restore_config(
                             "scope": "config_toml",
                             "path": src.to_string_lossy(),
                             "preserved_credentials": preserve_keys,
+                            "missing_credentials": missing_credentials,
                             "restart_required": restart_needed,
                         }),
                     )

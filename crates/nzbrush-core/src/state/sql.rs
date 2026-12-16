@@ -320,6 +320,7 @@ pub(super) fn row_to_rss_item(r: &Row<'_>) -> rusqlite::Result<RssItemRecord> {
         category: r.get(6)?,
         status: r.get(7)?,
         nzo_id: r.get(8)?,
+        url_secret_ref: r.get(9)?,
     })
 }
 
@@ -1077,6 +1078,14 @@ pub(super) fn resolve_safe_backup_dest(
         return Err(NzbError::Storage(
             "Backup destination cannot overwrite the active state database".into(),
         ));
+    }
+    if let Some(db_parent) = canon_db.parent() {
+        let secrets_dir = db_parent.join("secrets");
+        if resolved_dest == secrets_dir || resolved_dest.starts_with(&secrets_dir) {
+            return Err(NzbError::Storage(
+                "Backup destination cannot overwrite the local secret store".into(),
+            ));
+        }
     }
 
     let unique = std::time::SystemTime::now()

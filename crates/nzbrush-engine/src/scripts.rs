@@ -415,7 +415,14 @@ pub async fn run_post_proc_script(
         ("ENCRYPTED", encrypted_flag.to_string()),
         ("DUPLICATE", duplicate_flag.to_string()),
         ("DUPLICATE_KEY", duplicate_key),
-        ("FAILURE_URL", job.failure_url.clone().unwrap_or_default()),
+        (
+            "FAILURE_URL",
+            job.failure_url
+                .as_deref()
+                .filter(|u| !nzbrush_core::is_secret_ref(u))
+                .map(nzbrush_core::config::redact_url_secrets)
+                .unwrap_or_default(),
+        ),
         ("ORIG_NZB_GZ", resolve_orig_nzb_backup(cfg, job)),
         ("OVERSIZED", "0".to_string()),
         ("UNWANTED_EXT", unwanted_ext_flag.to_string()),
@@ -466,8 +473,14 @@ pub async fn run_notification_script(
         ("API_KEY", cfg.api_key.clone()),
         ("API_URL", format_api_url(cfg)),
         ("PROGRAM_DIR", program_dir_string()),
-        ("RAR_COMMAND", configured_tool_command(cfg.unrar_bin.as_ref())),
-        ("7ZIP_COMMAND", configured_tool_command(cfg.sevenz_bin.as_ref())),
+        (
+            "RAR_COMMAND",
+            configured_tool_command(cfg.unrar_bin.as_ref()),
+        ),
+        (
+            "7ZIP_COMMAND",
+            configured_tool_command(cfg.sevenz_bin.as_ref()),
+        ),
         ("CAT", category.to_string()),
         ("NZO_ID", nzo_id.unwrap_or("").to_string()),
         ("VERSION", env!("CARGO_PKG_VERSION").to_string()),

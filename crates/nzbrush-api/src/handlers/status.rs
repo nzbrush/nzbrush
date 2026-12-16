@@ -1,13 +1,14 @@
 use super::{build_shared_runtime_fields, format_speed, process_uptime, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
-use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
+use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Value) {
     let cfg = engine.config_snapshot();
+    let secrets = collect_config_secrets(&cfg);
     let diag = engine.diagnostics();
     let active_jobs = engine.list_active_jobs().unwrap_or_default();
     let warnings: Vec<_> = engine
@@ -15,7 +16,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         .unwrap_or_default()
         .into_iter()
         .map(|mut w| {
-            w.text = redact_urls_in_text(&w.text);
+            w.text = scrub_secrets_in_text(&w.text, &secrets);
             w
         })
         .collect();
@@ -34,7 +35,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
             let err_str = stats_by_name
                 .get(&s.name)
                 .and_then(|st| st.last_error.as_deref())
-                .map(redact_urls_in_text)
+                .map(|e| scrub_secrets_in_text(e, &secrets))
                 .unwrap_or_default();
             let (active_conn, idle_conn, srv_bps) =
                 live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
@@ -144,6 +145,7 @@ pub(super) fn local_today_key() -> String {
 
 /// `server_stats` endpoint exposing per-server byte totals, daily breakdown, and `articles_failed` counters.
 pub(super) fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     let stats = engine.server_stats();
     let today = local_today_key();
     let day_map = |val: u64| Map::from_iter([(today.clone(), json!(val))]);
@@ -175,7 +177,7 @@ pub(super) fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
                 "articles_success": s.articles_success,
                 "articles_failed": day_map(s.articles_failed),
                 "availability": (avail_pct * 100.0).round() / 100.0,
-                "last_error": s.last_error.as_deref().map(redact_urls_in_text),
+                "last_error": s.last_error.as_deref().map(|e| scrub_secrets_in_text(e, &secrets)),
             }),
         );
     }

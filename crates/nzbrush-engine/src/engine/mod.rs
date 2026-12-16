@@ -20,6 +20,7 @@ mod tests;
 mod tests_resume;
 
 use crate::fault::FaultInjector;
+pub use crate::fetch_source::ManagedIndexerFetch;
 use crate::http_client::{explain_http_proxy_route, fetch_nzb_url_scheduled};
 use crate::indexer::{search_indexers_scheduled, test_indexer_scheduled, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
@@ -46,9 +47,12 @@ use nzbrush_core::archive::{
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::normalize_loaded_indexers;
 use nzbrush_core::config::{
-    redact_url_secrets, redact_urls_in_text, CategoryConfig, Config, DupAction, IndexerConfig,
-    NotificationChannel, NotifyEvent, PostProcessLevel, Priority, ProxyConfig, RssFeedConfig,
-    ScheduleAction, ScheduleItem, ServerConfig, SortingRule, SECRET_MASK,
+    collect_config_secrets, collect_url_secret_values, persist_config_with_secrets,
+    redact_url_secrets, redact_urls_in_text, resolve_config_secret_refs, sanitize_upstream_field,
+    scrub_secrets_in_text, url_contains_secrets, CategoryConfig, Config, ConfigSecretRefs,
+    DupAction, IndexerConfig, MissingCredential, NotificationChannel, NotifyEvent,
+    PostProcessLevel, Priority, ProxyConfig, RssFeedConfig, ScheduleAction, ScheduleItem,
+    ServerConfig, SortingRule, SECRET_MASK,
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
@@ -77,6 +81,7 @@ use nzbrush_core::storage::{
     DecodeMemoryBudget, DecodeMemoryPermit, FileAssembler, ResourceLimiter,
 };
 use nzbrush_core::yenc::{decode_yenc, YencFrame};
+use nzbrush_core::{is_secret_ref, SecretStore};
 use nzbrush_nntp::client::NntpConnection;
 use nzbrush_nntp::pool::{
     AsyncDecodeBudget, DynamicWorkItem, FetchStreamOptions, FetchWorkItem, FetchWorkResult,
@@ -436,6 +441,8 @@ pub struct NzbEngine {
     /// Serializes all config mutations and disk persistence; never held across `.await`.
     config_write_lock: Mutex<()>,
     config_path: Option<PathBuf>,
+    secret_store: Arc<SecretStore>,
+    config_secret_refs: Mutex<ConfigSecretRefs>,
     store: Arc<StateStore>,
     pool: Arc<ProviderPool>,
     pub limiter: Arc<ResourceLimiter>,
@@ -572,6 +579,11 @@ impl NzbEngine {
         self.config_path.clone()
     }
 
+    /// Return the protected local secret store (`<admin_dir>/secrets/credentials.json`).
+    pub fn secret_store(&self) -> &Arc<SecretStore> {
+        &self.secret_store
+    }
+
     /// Return the shared per-origin HTTP rate limiter / backoff scheduler.
     pub fn http_scheduler(&self) -> &Arc<OriginHttpScheduler> {
         &self.http_scheduler
@@ -597,10 +609,8 @@ impl NzbEngine {
         let Some(ref path) = self.config_path else {
             return Ok(());
         };
-        let mut persisted = cfg.clone();
-        persisted.speedlimit_percent = None;
-        persisted.bandwidth_limit_bps = 0;
-        persisted.save_toml(path)
+        let mut tracked = self.config_secret_refs.lock();
+        persist_config_with_secrets(cfg, path, &self.secret_store, &mut tracked)
     }
 
     /// Persist the current in-memory configuration to `config_path` if configured.
@@ -768,11 +778,13 @@ impl NzbEngine {
     }
 
     pub fn record_warning(&self, kind: &str, text: &str) -> Result<()> {
-        self.store.record_warning(kind, text)?;
+        let secrets = collect_config_secrets(&self.config_snapshot());
+        let clean = scrub_secrets_in_text(text, &secrets);
+        self.store.record_warning(kind, &clean)?;
         if kind.eq_ignore_ascii_case("ERROR") {
-            tracing::error!(component = "warnings", "{text}");
+            tracing::error!(component = "warnings", "{clean}");
         } else {
-            tracing::warn!(component = "warnings", "{text}");
+            tracing::warn!(component = "warnings", "{clean}");
         }
         Ok(())
     }
@@ -806,7 +818,8 @@ impl NzbEngine {
     }
 
     pub fn backup_state_db(&self, dest_path: &Path) -> Result<()> {
-        self.store.backup_to(dest_path)
+        let secrets = collect_config_secrets(&self.config_snapshot());
+        self.store.backup_to_with_secrets(dest_path, &secrets)
     }
 
     /// Restore the state database from a backup and invalidate in-memory resume/PAR2/unpack
@@ -1149,9 +1162,19 @@ impl NzbEngine {
     ) -> Result<()> {
         self.refresh_user_editable_job_fields(job);
         let cfg = self.config_snapshot();
-        let clean_reason = sanitize_error_paths_for_config(&reason, &cfg);
+        let secrets = collect_config_secrets(&cfg);
+        let clean_reason =
+            scrub_secrets_in_text(&sanitize_error_paths_for_config(&reason, &cfg), &secrets);
         job.status = JobStatus::Failed;
         job.fail_message = clean_reason.clone();
+        for w in &mut job.warnings {
+            *w = scrub_secrets_in_text(w, &secrets);
+        }
+        for entry in &mut job.stage_log {
+            for act in &mut entry.actions {
+                *act = scrub_secrets_in_text(act, &secrets);
+            }
+        }
         job.completed_at = Some(Timestamp::now().as_second());
         self.clear_clean_resume_cache_for_job(&job.nzo_id);
         let _ = self.store.clear_postproc_checkpoint(&job.nzo_id);
@@ -1172,18 +1195,25 @@ impl NzbEngine {
 
         // If `new_nzb_on_failure` is enabled and `X-DNZB-Failure` URL exists, enqueue replacement NZB!
         if cfg.new_nzb_on_failure && fetch_replacement {
-            if let Some(ref fail_url) = job.failure_url {
-                let opts = AddJobOptions {
-                    name: Some(job.name.clone()),
-                    category: Some(job.category.clone()),
-                    pp: Some(job.pp_level),
-                    script: Some(job.script.clone()),
-                    password: job.password.clone(),
-                    source_kind: "failure_replacement".into(),
-                    source_origin: fail_url.clone(),
-                    ..Default::default()
-                };
-                let _ = self.add_nzb_url(fail_url, opts).await;
+            match self.resolve_job_failure_url(job.failure_url.as_deref()) {
+                Ok(Some(fail_url)) => {
+                    let safe_origin = redact_url_secrets(&fail_url);
+                    let opts = AddJobOptions {
+                        name: Some(job.name.clone()),
+                        category: Some(job.category.clone()),
+                        pp: Some(job.pp_level),
+                        script: Some(job.script.clone()),
+                        password: job.password.clone(),
+                        source_kind: "failure_replacement".into(),
+                        source_origin: safe_origin,
+                        ..Default::default()
+                    };
+                    let _ = self.add_nzb_url(&fail_url, opts).await;
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    let _ = self.record_warning("WARNING", msg);
+                }
             }
         }
 
@@ -1282,9 +1312,27 @@ impl NzbEngine {
         } else {
             job.bytes_total
         };
+        let cfg_snap = self.config_snapshot();
+        let secrets = collect_config_secrets(&cfg_snap);
+        let safe_fail_message = scrub_secrets_in_text(
+            &sanitize_error_paths_for_config(&job.fail_message, &cfg_snap),
+            &secrets,
+        );
+        let safe_stage_log: Vec<StageLogEntry> = job
+            .stage_log
+            .iter()
+            .map(|e| StageLogEntry {
+                name: e.name.clone(),
+                actions: e
+                    .actions
+                    .iter()
+                    .map(|a| scrub_secrets_in_text(a, &secrets))
+                    .collect(),
+            })
+            .collect();
         HistoryRecord {
             nzo_id: job.nzo_id.clone(),
-            name: job.name.clone(),
+            name: scrub_secrets_in_text(&job.name, &secrets),
             nzb_name: job
                 .source
                 .original_filename
@@ -1299,10 +1347,7 @@ impl NzbEngine {
             },
             script: job.script.clone(),
             status: job.status.as_str().to_string(),
-            fail_message: sanitize_error_paths_for_config(
-                &job.fail_message,
-                &self.config_snapshot(),
-            ),
+            fail_message: safe_fail_message,
             bytes: total_bytes,
             storage: storage_str,
             path: path_str,
@@ -1312,7 +1357,7 @@ impl NzbEngine {
             download_time,
             postproc_time,
             archived: false,
-            stage_log: job.stage_log.clone(),
+            stage_log: safe_stage_log,
             retry_count: job.retry_count,
             password: job.password.clone(),
             failure_url: job.failure_url.clone(),

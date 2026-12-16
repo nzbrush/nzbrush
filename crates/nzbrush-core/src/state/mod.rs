@@ -1,3 +1,4 @@
+mod backup_scrub;
 mod batch;
 mod jobs;
 mod perf;
@@ -313,6 +314,8 @@ pub struct RssItemRecord {
     pub category: String,
     pub status: String, // "seen", "matched", "downloaded", "rejected"
     pub nzo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_secret_ref: Option<String>,
 }
 
 /// Application warning entry stored for API inspection.
@@ -643,6 +646,7 @@ impl StateStore {
                 category TEXT NOT NULL,
                 status TEXT NOT NULL,
                 nzo_id TEXT,
+                url_secret_ref TEXT,
                 PRIMARY KEY (feed_name, guid)
             );
 
@@ -756,6 +760,7 @@ impl StateStore {
             "history",
             &[("perf_json", "TEXT NOT NULL DEFAULT ''")],
         )?;
+        ensure_columns(conn, "rss_items", &[("url_secret_ref", "TEXT")])?;
 
         // Migrate any legacy inline `jobs.nzb_xml` payloads out of hot `jobs` rows into
         // cold `job_payloads` and clear `jobs.nzb_xml` so hot updates shed overflow pages.

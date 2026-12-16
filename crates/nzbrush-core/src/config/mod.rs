@@ -1,6 +1,14 @@
 pub mod indexer_policy;
+pub mod secret_store;
+mod secrets;
 
 pub use indexer_policy::{IndexerConfig, SECRET_MASK};
+pub use secrets::{
+    collect_config_secrets, collect_url_secret_values, is_sensitive_header_name,
+    persist_config_with_secrets, resolve_config_secret_refs, sanitize_upstream_field,
+    scrub_secrets_in_text, url_contains_secrets, ConfigSecretRefs, MissingCredential,
+    ResolvedConfigSecrets,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

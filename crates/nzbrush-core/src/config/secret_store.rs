@@ -1,0 +1,382 @@
+//! Protected local secret store (`<admin_dir>/secrets/credentials.json`).
+//!
+//! Keeps plaintext secrets (Newznab indexer API keys, secret-bearing RSS URLs,
+//! external signed download URLs, `X-DNZB-Failure` URLs, and pending-fetch
+//! secrets) outside ordinary `nzbrush.toml` and SQLite state tables. Ordinary
+//! config and state files store only opaque `sec:<uuid>` references.
+
+use crate::error::{NzbError, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Prefix identifying an opaque local secret reference persisted in config or SQLite.
+pub const SECRET_REF_PREFIX: &str = "sec:";
+
+/// Returns true when `value` is a syntactically valid opaque local secret reference (`sec:<id>`).
+pub fn is_secret_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix(SECRET_REF_PREFIX)
+        .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CredentialsFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+impl Default for CredentialsFile {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            secrets: BTreeMap::new(),
+        }
+    }
+}
+
+/// Thread-safe, atomic local secret store persisted at `<admin_dir>/secrets/credentials.json`.
+#[derive(Debug)]
+pub struct SecretStore {
+    secrets_dir: PathBuf,
+    file_path: PathBuf,
+    cache: Mutex<BTreeMap<String, String>>,
+}
+
+impl SecretStore {
+    /// Open (or initialize) the protected local secret store under `<admin_dir>/secrets`.
+    pub fn open(admin_dir: &Path) -> Result<Self> {
+        let secrets_dir = admin_dir.join("secrets");
+        let file_path = secrets_dir.join("credentials.json");
+        ensure_secrets_dir(&secrets_dir)?;
+
+        let initial = if file_path.exists() {
+            tighten_file_permissions(&file_path)?;
+            load_credentials_file(&file_path)?
+        } else {
+            BTreeMap::new()
+        };
+
+        Ok(Self {
+            secrets_dir,
+            file_path,
+            cache: Mutex::new(initial),
+        })
+    }
+
+    /// Directory containing `credentials.json` (`<admin_dir>/secrets`).
+    pub fn secrets_dir(&self) -> &Path {
+        &self.secrets_dir
+    }
+
+    /// Path to `credentials.json`.
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    /// Store `value` under a freshly generated `sec:<uuid>` reference, verifying disk read-back
+    /// before returning the reference.
+    pub fn put_secret(&self, value: &str) -> Result<String> {
+        let secret_ref = format!("{SECRET_REF_PREFIX}{}", Uuid::new_v4().simple());
+        self.put_secret_at(&secret_ref, value)?;
+        Ok(secret_ref)
+    }
+
+    /// Store `value` at an explicit `sec:<id>` reference, verifying disk read-back before returning.
+    pub fn put_secret_at(&self, secret_ref: &str, value: &str) -> Result<()> {
+        let key = secret_ref.trim();
+        if !is_secret_ref(key) {
+            return Err(NzbError::Config(format!(
+                "Invalid secret reference '{secret_ref}'; expected '{SECRET_REF_PREFIX}<id>'"
+            )));
+        }
+        let mut guard = self.cache.lock();
+        let mut candidate = self.load_latest_locked(&guard)?;
+        candidate.insert(key.to_string(), value.to_string());
+        self.write_and_verify_locked(&candidate, Some((key, value)))?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    /// Retrieve the plaintext secret for `secret_ref`, or `Ok(None)` if absent.
+    pub fn get_secret(&self, secret_ref: &str) -> Result<Option<String>> {
+        let key = secret_ref.trim();
+        if !is_secret_ref(key) {
+            return Ok(None);
+        }
+        let mut guard = self.cache.lock();
+        if let Some(val) = guard.get(key) {
+            return Ok(Some(val.clone()));
+        }
+        if self.file_path.exists() {
+            let reloaded = load_credentials_file(&self.file_path)?;
+            let found = reloaded.get(key).cloned();
+            *guard = reloaded;
+            return Ok(found);
+        }
+        Ok(None)
+    }
+
+    /// Remove `secret_ref` from disk and memory. Returns `Ok(true)` if an entry was removed.
+    pub fn remove_secret(&self, secret_ref: &str) -> Result<bool> {
+        let key = secret_ref.trim();
+        if !is_secret_ref(key) {
+            return Ok(false);
+        }
+        let mut guard = self.cache.lock();
+        let mut candidate = self.load_latest_locked(&guard)?;
+        let removed = candidate.remove(key).is_some();
+        if removed {
+            self.write_and_verify_locked(&candidate, None)?;
+            *guard = candidate;
+        }
+        Ok(removed)
+    }
+
+    fn load_latest_locked(
+        &self,
+        fallback: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        if self.file_path.exists() {
+            load_credentials_file(&self.file_path)
+        } else {
+            Ok(fallback.clone())
+        }
+    }
+
+    fn write_and_verify_locked(
+        &self,
+        map: &BTreeMap<String, String>,
+        verify_entry: Option<(&str, &str)>,
+    ) -> Result<()> {
+        ensure_secrets_dir(&self.secrets_dir)?;
+        let payload = CredentialsFile {
+            version: default_version(),
+            secrets: map.clone(),
+        };
+        let encoded = serde_json::to_string_pretty(&payload)
+            .map_err(|e| NzbError::Storage(format!("Failed serializing secret store: {e}")))?;
+
+        let tmp_name = format!(
+            ".credentials.json.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        );
+        let tmp_path = self.secrets_dir.join(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, &self.file_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        tighten_file_permissions(&self.file_path)?;
+
+        if let Some((expected_key, expected_val)) = verify_entry {
+            let verified = load_credentials_file(&self.file_path)?;
+            if verified.get(expected_key).map(String::as_str) != Some(expected_val) {
+                return Err(NzbError::Storage(format!(
+                    "Secret store read-back verification failed for '{expected_key}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_credentials_file(path: &Path) -> Result<BTreeMap<String, String>> {
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed: CredentialsFile = serde_json::from_str(&raw)
+        .map_err(|e| NzbError::Storage(format!("Corrupt secret store file: {e}")))?;
+    Ok(parsed.secrets)
+}
+
+fn ensure_secrets_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(windows)]
+        restrict_windows_acl(dir, true);
+    }
+    Ok(())
+}
+
+fn tighten_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        restrict_windows_acl(path, false);
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Best-effort Windows service-account / owner ACL hardening via built-in `icacls`.
+///
+/// Disables inherited ACLs and restricts access to the current user (or running service
+/// account), `SYSTEM`, and `Administrators`. Failures are intentionally non-fatal so
+/// restricted environments without `icacls` still operate.
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path, is_dir: bool) {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut cmd = std::process::Command::new("icacls");
+    cmd.arg(path).arg("/inheritance:r");
+    let perm = if is_dir { "(OI)(CI)F" } else { "F" };
+    if let Some(u) = user {
+        cmd.arg("/grant:r").arg(format!("{u}:{perm}"));
+    }
+    cmd.arg("/grant:r")
+        .arg(format!("SYSTEM:{perm}"))
+        .arg("/grant:r")
+        .arg(format!("Administrators:{perm}"));
+    let _ = cmd.output();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_ref_validation() {
+        assert!(is_secret_ref("sec:abc123"));
+        assert!(is_secret_ref("  sec:0123456789abcdef  "));
+        assert!(!is_secret_ref(""));
+        assert!(!is_secret_ref("sec:"));
+        assert!(!is_secret_ref("sec:has space"));
+        assert!(!is_secret_ref("plain-api-key"));
+        assert!(!is_secret_ref("http://example.com"));
+    }
+
+    #[test]
+    fn secret_store_atomic_put_get_remove_and_unix_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = dir.path().join("admin");
+        std::fs::create_dir_all(&admin).unwrap();
+
+        let store = SecretStore::open(&admin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(store.secrets_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let sentinel = "SentinelKey_9481!+Spec";
+        let sec_ref = store.put_secret(sentinel).unwrap();
+        assert!(is_secret_ref(&sec_ref));
+        assert_eq!(
+            store.get_secret(&sec_ref).unwrap().as_deref(),
+            Some(sentinel)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(store.file_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Re-opening tightens pre-existing overly permissive modes and preserves data.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(store.secrets_dir(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(store.file_path(), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let reopened = SecretStore::open(&admin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(reopened.secrets_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(reopened.file_path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            reopened.get_secret(&sec_ref).unwrap().as_deref(),
+            Some(sentinel)
+        );
+
+        // put_secret_at updates an existing ref idempotently.
+        reopened.put_secret_at(&sec_ref, "UpdatedSecret!").unwrap();
+        assert_eq!(
+            reopened.get_secret(&sec_ref).unwrap().as_deref(),
+            Some("UpdatedSecret!")
+        );
+
+        // remove_secret deletes cleanly and returns false on second call.
+        assert!(reopened.remove_secret(&sec_ref).unwrap());
+        assert!(!reopened.remove_secret(&sec_ref).unwrap());
+        assert_eq!(reopened.get_secret(&sec_ref).unwrap(), None);
+    }
+}

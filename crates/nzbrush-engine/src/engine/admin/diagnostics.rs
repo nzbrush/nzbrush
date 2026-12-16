@@ -464,7 +464,14 @@ impl NzbEngine {
     /// Preview RSS rule evaluation against live fetched feed items without enqueueing anything.
     pub async fn preview_rss_feed(&self, feed: &RssFeedConfig) -> Result<RssPreviewReport> {
         let cfg = self.config_snapshot();
-        let (entries, url_errors) = fetch_rss_feed_detailed_scheduled(
+        let mut secrets = collect_config_secrets(&cfg);
+        for u in feed.effective_uris() {
+            secrets.extend(collect_url_secret_values(&u));
+        }
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+
+        let (entries, raw_url_errors) = fetch_rss_feed_detailed_scheduled(
             &cfg,
             feed,
             Some(self.http_scheduler.as_ref()),
@@ -472,6 +479,15 @@ impl NzbEngine {
             true,
         )
         .await;
+        let url_errors: Vec<(String, String)> = raw_url_errors
+            .into_iter()
+            .map(|(u, e)| {
+                (
+                    scrub_secrets_in_text(&redact_url_secrets(&u), &secrets),
+                    scrub_secrets_in_text(&e, &secrets),
+                )
+            })
+            .collect();
         let existing = self.store.list_rss_items(&feed.name)?;
         let is_first_poll =
             !(self.store.is_rss_feed_initialized(&feed.name)? || !existing.is_empty());
@@ -487,8 +503,20 @@ impl NzbEngine {
 
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
+            let mut item_secrets = secrets.clone();
+            item_secrets.extend(collect_url_secret_values(&entry.url));
+            item_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            item_secrets.dedup();
+
+            let safe_guid = sanitize_upstream_field(&entry.guid, &item_secrets);
+            let safe_url = scrub_secrets_in_text(&redact_url_secrets(&entry.url), &item_secrets);
+            let safe_title = sanitize_upstream_field(&entry.title, &item_secrets);
+            let safe_category = sanitize_upstream_field(&entry.category, &item_secrets);
+
             let prev_status = existing_by_guid
-                .get(&entry.guid)
+                .get(&safe_guid)
+                .or_else(|| existing_by_guid.get(&entry.guid))
+                .or_else(|| existing_by_url.get(&safe_url))
                 .or_else(|| existing_by_url.get(&entry.url))
                 .cloned();
             let eval = if feed.is_cart && feed.filters.is_empty() {
@@ -525,8 +553,8 @@ impl NzbEngine {
                 &CategoryInputs {
                     rss_rule_cat: eval.category.as_deref(),
                     rss_feed_cat: feed.category.as_deref(),
-                    rss_entry_cat: (!entry.category.trim().is_empty())
-                        .then_some(entry.category.as_str()),
+                    rss_entry_cat: (!safe_category.trim().is_empty())
+                        .then_some(safe_category.as_str()),
                     ..Default::default()
                 },
                 eval.pp.or(feed.pp),
@@ -552,10 +580,10 @@ impl NzbEngine {
                     )
                 };
             items.push(RssPreviewItem {
-                guid: entry.guid,
-                title: entry.title,
+                guid: safe_guid,
+                title: safe_title,
                 size_bytes: entry.size_bytes,
-                category: entry.category,
+                category: safe_category,
                 pub_date: entry.pub_date,
                 decision: decision.to_string(),
                 matched_rule_index: eval.matched_rule_index,
@@ -563,7 +591,11 @@ impl NzbEngine {
                 effective_priority,
                 effective_pp,
                 effective_script,
-                warnings: eval.warnings,
+                warnings: eval
+                    .warnings
+                    .into_iter()
+                    .map(|w| scrub_secrets_in_text(&w, &item_secrets))
+                    .collect(),
             });
         }
 
@@ -598,7 +630,13 @@ impl NzbEngine {
 
     /// Clear stored downloaded/seen markers for an RSS feed so entries can be re-evaluated.
     pub fn clear_rss_feed_history(&self, feed_name: &str) -> Result<usize> {
-        let prev = self.store.list_rss_items(feed_name)?.len();
+        let items = self.store.list_rss_items(feed_name)?;
+        let prev = items.len();
+        for it in items {
+            if let Some(ref sec_ref) = it.url_secret_ref {
+                let _ = self.secret_store.remove_secret(sec_ref);
+            }
+        }
         self.store.clear_rss_items(feed_name)?;
         self.record_log(
             1,

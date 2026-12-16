@@ -182,25 +182,32 @@ impl NzbEngine {
     ) -> Result<RetryOutcome> {
         if let Some(source) = self.store.retry_source(nzo_id)? {
             let has_new_password = new_password.is_some();
-            let safe_url = redact_url_secrets(&source.raw_url);
-            let mut opts: AddJobOptions =
-                serde_json::from_str(&source.opts_json).unwrap_or_default();
-            if new_password.is_some() {
-                opts.password = new_password;
+            match self.enqueue_retry_source(&source.raw_url, &source.opts_json, new_password)? {
+                Ok((new_id, safe_url)) => {
+                    let _ = self.store.delete_history_item(nzo_id);
+                    tracing::info!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        mode = "url_replay",
+                        new_nzo_id = %new_id,
+                        url = %redact_braced_passwords(&safe_url),
+                        has_supplemental_nzb = false,
+                        has_new_password,
+                        "Retry accepted"
+                    );
+                    return Ok(RetryOutcome::Started(new_id));
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        component = "admin",
+                        nzo_id = %nzo_id,
+                        mode = "url_replay",
+                        reason = %reason,
+                        "Retry refused"
+                    );
+                    return Ok(RetryOutcome::Refused(reason));
+                }
             }
-            let new_id = self.enqueue_add_url_async(source.raw_url, opts)?;
-            let _ = self.store.delete_history_item(nzo_id);
-            tracing::info!(
-                component = "admin",
-                nzo_id = %nzo_id,
-                mode = "url_replay",
-                new_nzo_id = %new_id,
-                url = %redact_braced_passwords(&safe_url),
-                has_supplemental_nzb = false,
-                has_new_password,
-                "Retry accepted"
-            );
-            return Ok(RetryOutcome::Started(new_id));
         }
         let reason = match self.store.get_history_item(nzo_id)? {
             None => "No such failed job",
@@ -663,7 +670,7 @@ impl NzbEngine {
             let source: Option<AddJobOptions> = self
                 .store
                 .retry_source(nzo_id)?
-                .and_then(|s| serde_json::from_str(&s.opts_json).ok());
+                .and_then(|s| self.decode_retry_source_opts(&s.opts_json));
             if !gate.insert(nzo_id.to_string()) {
                 let reason = "A retry of this job is already starting";
                 tracing::warn!(

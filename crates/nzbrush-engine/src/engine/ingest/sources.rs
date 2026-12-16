@@ -720,9 +720,17 @@ impl NzbEngine {
     ) -> Result<RssPollReport> {
         let mut report = RssPollReport::default();
         let now = Timestamp::now().as_second();
+        let base_secrets = collect_config_secrets(cfg);
 
         for feed in feeds {
             report.feeds_polled += 1;
+            let mut secrets = base_secrets.clone();
+            for u in feed.effective_uris() {
+                secrets.extend(collect_url_secret_values(&u));
+            }
+            secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            secrets.dedup();
+
             let (entries, url_errors) = fetch_rss_feed_detailed_scheduled(
                 cfg,
                 feed,
@@ -731,23 +739,25 @@ impl NzbEngine {
                 true,
             )
             .await;
+            let mut scrubbed_errors: Vec<(String, String)> = Vec::with_capacity(url_errors.len());
             for (bad_url, err_msg) in &url_errors {
-                let safe_bad_url = redact_braced_passwords(&redact_url_secrets(bad_url));
-                let safe_err = sanitize_log_filename(err_msg);
+                let safe_bad_url = scrub_secrets_in_text(&redact_url_secrets(bad_url), &secrets);
+                let safe_err = scrub_secrets_in_text(&sanitize_log_filename(err_msg), &secrets);
                 tracing::warn!(
                     component = "rss",
                     feed = %feed.name,
-                    url = %safe_bad_url,
+                    url = %redact_braced_passwords(&safe_bad_url),
                     error = %safe_err,
                     "RSS feed URL fetch failed"
                 );
                 report.warnings.push(format!(
-                    "RSS feed '{}' URL '{}' failed: {err_msg}",
-                    feed.name, bad_url
+                    "RSS feed '{}' URL '{}' failed: {safe_err}",
+                    feed.name, safe_bad_url
                 ));
+                scrubbed_errors.push((safe_bad_url, safe_err));
             }
-            if entries.is_empty() && !url_errors.is_empty() {
-                let joined = url_errors
+            if entries.is_empty() && !scrubbed_errors.is_empty() {
+                let joined = scrubbed_errors
                     .into_iter()
                     .map(|(_, e)| e)
                     .collect::<Vec<_>>()
@@ -762,15 +772,55 @@ impl NzbEngine {
             let is_first_poll = !already_initialized;
             let existing_guids: HashSet<String> = existing.iter().map(|i| i.guid.clone()).collect();
             let existing_urls: HashSet<String> = existing.iter().map(|i| i.url.clone()).collect();
+            let existing_refs_by_guid: HashMap<String, String> = existing
+                .iter()
+                .filter_map(|i| {
+                    i.url_secret_ref
+                        .as_ref()
+                        .map(|r| (i.guid.clone(), r.clone()))
+                })
+                .collect();
             let total_entries = entries.len();
             let mut seeded_count = 0usize;
             let mut feed_enqueued = 0usize;
             let mut feed_rejected = 0usize;
 
+            let persist_secret_url = |entry_url: &str, guid_key: &str| -> Result<Option<String>> {
+                if !url_contains_secrets(entry_url) {
+                    return Ok(None);
+                }
+                if let Some(prev_ref) = existing_refs_by_guid.get(guid_key) {
+                    if self
+                        .secret_store
+                        .get_secret(prev_ref)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some(entry_url)
+                    {
+                        return Ok(Some(prev_ref.clone()));
+                    }
+                }
+                Ok(Some(self.secret_store.put_secret(entry_url)?))
+            };
+
             for entry in entries {
                 report.items_seen += 1;
-                let already_seen =
-                    existing_guids.contains(&entry.guid) || existing_urls.contains(&entry.url);
+                let mut item_secrets = secrets.clone();
+                item_secrets.extend(collect_url_secret_values(&entry.url));
+                item_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                item_secrets.dedup();
+
+                let safe_url =
+                    scrub_secrets_in_text(&redact_url_secrets(&entry.url), &item_secrets);
+                let safe_guid = sanitize_upstream_field(&entry.guid, &item_secrets);
+                let safe_title = sanitize_upstream_field(&entry.title, &item_secrets);
+                let safe_category = sanitize_upstream_field(&entry.category, &item_secrets);
+
+                let already_seen = existing_guids.contains(&safe_guid)
+                    || existing_urls.contains(&safe_url)
+                    || existing_guids.contains(&entry.guid)
+                    || existing_urls.contains(&entry.url);
 
                 if already_seen && !feed.allow_duplicates {
                     continue;
@@ -779,16 +829,18 @@ impl NzbEngine {
                 // First-poll safety: seed items as "seen" without auto-downloading all history,
                 // unless this is a cart feed or force_download_initial is set.
                 if is_first_poll && !feed.is_cart && !force_download_initial {
+                    let url_secret_ref = persist_secret_url(&entry.url, &safe_guid)?;
                     let rec = RssItemRecord {
                         feed_name: feed.name.clone(),
-                        guid: entry.guid.clone(),
-                        title: entry.title.clone(),
-                        url: entry.url.clone(),
+                        guid: safe_guid,
+                        title: safe_title,
+                        url: safe_url,
                         pub_date: entry.pub_date,
                         size_bytes: entry.size_bytes,
-                        category: entry.category.clone(),
+                        category: safe_category,
                         status: "seen".into(),
                         nzo_id: None,
+                        url_secret_ref,
                     };
                     self.store.upsert_rss_item(&rec)?;
                     seeded_count += 1;
@@ -808,7 +860,11 @@ impl NzbEngine {
                 } else {
                     evaluate_rss_rules(&entry, &feed.filters, now)
                 };
-                report.warnings.extend(eval.warnings.clone());
+                report.warnings.extend(
+                    eval.warnings
+                        .iter()
+                        .map(|w| scrub_secrets_in_text(w, &item_secrets)),
+                );
 
                 if !eval.accepted {
                     report.items_rejected += 1;
@@ -816,36 +872,38 @@ impl NzbEngine {
                     tracing::debug!(
                         component = "rss",
                         feed = %feed.name,
-                        title = %sanitize_log_filename(&entry.title),
+                        title = %sanitize_log_filename(&safe_title),
                         matched_rule = ?eval.matched_rule_index,
                         "RSS item rejected by filter rules"
                     );
+                    let url_secret_ref = persist_secret_url(&entry.url, &safe_guid)?;
                     let rec = RssItemRecord {
                         feed_name: feed.name.clone(),
-                        guid: entry.guid.clone(),
-                        title: entry.title.clone(),
-                        url: entry.url.clone(),
+                        guid: safe_guid,
+                        title: safe_title,
+                        url: safe_url,
                         pub_date: entry.pub_date,
                         size_bytes: entry.size_bytes,
-                        category: entry.category.clone(),
+                        category: safe_category,
                         status: "rejected".into(),
                         nzo_id: None,
+                        url_secret_ref,
                     };
                     self.store.upsert_rss_item(&rec)?;
                     continue;
                 }
 
                 let opts = AddJobOptions {
-                    name: Some(entry.title.clone()),
+                    name: Some(safe_title.clone()),
                     rss_rule_cat: eval.category.clone(),
                     rss_feed_cat: feed.category.clone(),
-                    rss_entry_cat: (!entry.category.trim().is_empty())
-                        .then(|| entry.category.clone()),
+                    rss_entry_cat: (!safe_category.trim().is_empty())
+                        .then(|| safe_category.clone()),
                     pp: eval.pp.or(feed.pp),
                     script: eval.script.clone().or_else(|| feed.script.clone()),
                     priority: eval.priority.or(feed.priority),
                     source_kind: "rss".into(),
-                    source_origin: redact_url_secrets(&entry.url),
+                    source_origin: safe_url.clone(),
                     ..Default::default()
                 };
 
@@ -857,7 +915,7 @@ impl NzbEngine {
                             component = "rss",
                             nzo_id = first_id.as_deref().unwrap_or(""),
                             feed = %feed.name,
-                            title = %sanitize_log_filename(&entry.title),
+                            title = %sanitize_log_filename(&safe_title),
                             matched_rule = ?eval.matched_rule_index,
                             rule_cat = eval.category.as_deref().unwrap_or("-"),
                             is_cart = feed.is_cart,
@@ -866,21 +924,23 @@ impl NzbEngine {
                         if let Some(ref id) = first_id {
                             report.items_enqueued.push((
                                 feed.name.clone(),
-                                entry.title.clone(),
+                                safe_title.clone(),
                                 id.clone(),
                             ));
                         }
                         if !feed.is_cart {
+                            let url_secret_ref = persist_secret_url(&entry.url, &safe_guid)?;
                             let rec = RssItemRecord {
                                 feed_name: feed.name.clone(),
-                                guid: entry.guid.clone(),
-                                title: entry.title.clone(),
-                                url: entry.url.clone(),
+                                guid: safe_guid,
+                                title: safe_title,
+                                url: safe_url,
                                 pub_date: entry.pub_date,
                                 size_bytes: entry.size_bytes,
-                                category: entry.category.clone(),
+                                category: safe_category,
                                 status: "downloaded".into(),
                                 nzo_id: first_id,
+                                url_secret_ref,
                             };
                             self.store.upsert_rss_item(&rec)?;
                         }
@@ -891,9 +951,12 @@ impl NzbEngine {
                         tracing::warn!(
                             component = "rss",
                             feed = %feed.name,
-                            title = %sanitize_log_filename(&entry.title),
-                            reason = %sanitize_log_filename(
-                                add_out.rejected_reason.as_deref().unwrap_or("rejected")
+                            title = %sanitize_log_filename(&safe_title),
+                            reason = %scrub_secrets_in_text(
+                                &sanitize_log_filename(
+                                    add_out.rejected_reason.as_deref().unwrap_or("rejected")
+                                ),
+                                &item_secrets,
                             ),
                             "RSS item rejected during NZB ingest"
                         );
@@ -903,33 +966,39 @@ impl NzbEngine {
                                 .as_deref()
                                 .is_some_and(|r| r.starts_with("Duplicate ignored:"))
                         {
+                            let url_secret_ref = persist_secret_url(&entry.url, &safe_guid)?;
                             let rec = RssItemRecord {
                                 feed_name: feed.name.clone(),
-                                guid: entry.guid.clone(),
-                                title: entry.title.clone(),
-                                url: entry.url.clone(),
+                                guid: safe_guid,
+                                title: safe_title,
+                                url: safe_url,
                                 pub_date: entry.pub_date,
                                 size_bytes: entry.size_bytes,
-                                category: entry.category.clone(),
+                                category: safe_category,
                                 status: "seen".into(),
                                 nzo_id: None,
+                                url_secret_ref,
                             };
                             self.store.upsert_rss_item(&rec)?;
                         }
                     }
                     Err(e) => {
-                        let safe_err = sanitize_log_filename(&e.to_string());
+                        let safe_err = scrub_secrets_in_text(
+                            &sanitize_log_filename(&e.to_string()),
+                            &item_secrets,
+                        );
                         tracing::warn!(
                             component = "rss",
                             feed = %feed.name,
-                            title = %sanitize_log_filename(&entry.title),
-                            url = %redact_braced_passwords(&redact_url_secrets(&entry.url)),
+                            title = %sanitize_log_filename(&safe_title),
+                            url = %redact_braced_passwords(&safe_url),
                             error = %safe_err,
                             "RSS item NZB fetch failed"
                         );
-                        report
-                            .warnings
-                            .push(format!("RSS item '{}' fetch failed: {e}", entry.title));
+                        report.warnings.push(format!(
+                            "RSS item '{}' fetch failed: {safe_err}",
+                            safe_title
+                        ));
                     }
                 }
             }
@@ -941,7 +1010,7 @@ impl NzbEngine {
                     seeded = seeded_count,
                     "Seeded initial RSS feed items as seen"
                 );
-            } else if feed_enqueued == 0 && url_errors.is_empty() {
+            } else if feed_enqueued == 0 && scrubbed_errors.is_empty() {
                 tracing::trace!(
                     component = "rss",
                     feed = %feed.name,
@@ -952,6 +1021,13 @@ impl NzbEngine {
             }
 
             if feed.is_cart {
+                if let Ok(items) = self.store.list_rss_items(&feed.name) {
+                    for it in items {
+                        if let Some(ref sec_ref) = it.url_secret_ref {
+                            let _ = self.secret_store.remove_secret(sec_ref);
+                        }
+                    }
+                }
                 self.store.clear_rss_items(&feed.name)?;
             } else {
                 self.store.mark_rss_feed_initialized(&feed.name, now)?;
@@ -970,6 +1046,30 @@ impl NzbEngine {
         let matched = reevaluate_stored_feed_items(&self.store, &feed)?;
         let mut added = Vec::new();
         for (mut item, eval) in matched {
+            let fetch_url = if let Some(ref sec_ref) = item.url_secret_ref {
+                match self.secret_store.get_secret(sec_ref)? {
+                    Some(raw) if !raw.trim().is_empty() => raw,
+                    _ => {
+                        tracing::warn!(
+                            component = "rss",
+                            feed = %feed_name,
+                            title = %sanitize_log_filename(&item.title),
+                            "Skipping stored RSS item re-evaluation: saved secret URL reference is unavailable"
+                        );
+                        continue;
+                    }
+                }
+            } else if item.url.contains(SECRET_MASK) || is_secret_ref(&item.url) {
+                tracing::warn!(
+                    component = "rss",
+                    feed = %feed_name,
+                    title = %sanitize_log_filename(&item.title),
+                    "Skipping stored RSS item re-evaluation: URL is redacted without a local secret reference"
+                );
+                continue;
+            } else {
+                item.url.clone()
+            };
             let opts = AddJobOptions {
                 name: Some(item.title.clone()),
                 rss_rule_cat: eval.category.clone(),
@@ -979,10 +1079,10 @@ impl NzbEngine {
                 script: eval.script.clone().or_else(|| feed.script.clone()),
                 priority: eval.priority.or(feed.priority),
                 source_kind: "rss".into(),
-                source_origin: redact_url_secrets(&item.url),
+                source_origin: redact_url_secrets(&fetch_url),
                 ..Default::default()
             };
-            if let Ok(out) = self.add_nzb_url(&item.url, opts).await {
+            if let Ok(out) = self.add_nzb_url(&fetch_url, opts).await {
                 if let Some(id) = out.nzo_ids.first().cloned() {
                     item.status = "downloaded".into();
                     item.nzo_id = Some(id.clone());
@@ -1069,12 +1169,12 @@ impl NzbEngine {
                     }
                 }
                 ScheduleAction::Backup => {
-                    let bpath = self
-                        .config
-                        .lock()
+                    let cfg_snap = self.config_snapshot();
+                    let bpath = cfg_snap
                         .admin_dir
                         .join(format!("backup_{}.db", now.as_second()));
-                    match self.store.backup_to(&bpath) {
+                    let secrets = collect_config_secrets(&cfg_snap);
+                    match self.store.backup_to_with_secrets(&bpath, &secrets) {
                         Ok(()) => {
                             tracing::info!(
                                 component = "schedule",

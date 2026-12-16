@@ -752,7 +752,18 @@ async fn test_indexer_persistence_failure_returns_500_and_preserves_original_bin
             );
             let on_disk = Config::load_toml(&cfg_path).unwrap();
             assert_eq!(on_disk.indexers[0].url, url_a);
-            assert_eq!(on_disk.indexers[0].api_key, FAKE_KEY_A);
+            assert!(
+                nzbrush_core::is_secret_ref(&on_disk.indexers[0].api_key),
+                "migrated nzbrush.toml must store sec: ref instead of plaintext key"
+            );
+            assert_eq!(
+                api2.engine
+                    .secret_store()
+                    .get_secret(&on_disk.indexers[0].api_key)
+                    .unwrap()
+                    .as_deref(),
+                Some(FAKE_KEY_A)
+            );
         }
     }
 }

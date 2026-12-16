@@ -4,9 +4,8 @@
 //! GUIDs, titles, or upstream error messages. Download tokens are single-use, TTL-bounded,
 //! capacity-bounded, and strictly bound to an indexer's stable `id` and `credential_version`.
 
-use nzbrush_core::config::{
-    redact_url_secrets, redact_urls_in_text, Config, IndexerConfig, SECRET_MASK,
-};
+use nzbrush_core::config::{redact_url_secrets, Config, IndexerConfig, SECRET_MASK};
+pub use nzbrush_core::config::{sanitize_upstream_field, scrub_secrets_in_text};
 use std::collections::HashMap;
 use url::Url;
 use uuid::Uuid;
@@ -259,62 +258,6 @@ pub fn collect_indexer_secrets(indexers: &[IndexerConfig]) -> Vec<String> {
     secrets
 }
 
-fn percent_encode(raw: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
-    let hex: &[u8; 16] = if lowercase_hex {
-        b"0123456789abcdef"
-    } else {
-        b"0123456789ABCDEF"
-    };
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
-        if space_as_plus && b == b' ' {
-            out.push('+');
-        } else if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.')
-            || (!space_as_plus && b == b'~')
-            || (space_as_plus && b == b'*')
-        {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(hex[(b >> 4) as usize] as char);
-            out.push(hex[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Scrub URL credentials via [`redact_urls_in_text`] and replace every non-empty secret in
-/// `secrets` (raw, RFC 3986 percent-encoded upper/lower hex, and form-encoded `+` upper/lower hex)
-/// with [`SECRET_MASK`].
-pub fn scrub_secrets_in_text(text: &str, secrets: &[String]) -> String {
-    let mut out = redact_urls_in_text(text);
-    if secrets.is_empty() || out.is_empty() {
-        return out;
-    }
-
-    let mut patterns: Vec<String> = Vec::with_capacity(secrets.len() * 5);
-    for secret in secrets {
-        if secret.is_empty() || secret == SECRET_MASK {
-            continue;
-        }
-        patterns.push(secret.clone());
-        patterns.push(percent_encode(secret, false, false));
-        patterns.push(percent_encode(secret, false, true));
-        patterns.push(percent_encode(secret, true, false));
-        patterns.push(percent_encode(secret, true, true));
-    }
-    patterns.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    patterns.dedup();
-
-    for pat in patterns {
-        if !pat.is_empty() && pat != SECRET_MASK && out.contains(&pat) {
-            out = out.replace(&pat, SECRET_MASK);
-        }
-    }
-    out
-}
-
 /// Produce a non-secret display string for a search item's `download_url`:
 /// keeps only `scheme://host[:port]/redacted-path` with NO userinfo, NO query string,
 /// and NO fragment, then scrubs any remaining configured secrets.
@@ -342,21 +285,6 @@ pub fn sanitize_search_display_url(
     } else {
         format!("{safe_name} /redacted")
     }
-}
-
-/// Sanitize upstream-controlled fields (`guid`, `title`, `category`, error messages).
-///
-/// If `raw` parses as an `http(s)` URL, strips sensitive query parameters and userinfo via
-/// [`redact_url_secrets`] first, then scrubs any echoed raw/encoded secrets.
-pub fn sanitize_upstream_field(raw: &str, secrets: &[String]) -> String {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if matches!(parsed.scheme(), "http" | "https") {
-            let redacted = redact_url_secrets(trimmed);
-            return scrub_secrets_in_text(&redacted, secrets);
-        }
-    }
-    scrub_secrets_in_text(raw, secrets)
 }
 
 #[cfg(test)]

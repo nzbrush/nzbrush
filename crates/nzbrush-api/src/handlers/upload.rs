@@ -1,8 +1,11 @@
 use crate::format::format_api_response;
 use axum::http::StatusCode;
 use axum::response::Response;
-use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, PostProcessLevel, Priority};
-use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, NzbEngine};
+use nzbrush_core::config::{
+    collect_config_secrets, redact_url_secrets, redact_urls_in_text, scrub_secrets_in_text,
+    PostProcessLevel, Priority,
+};
+use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, ManagedIndexerFetch, NzbEngine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -441,6 +444,38 @@ pub(super) async fn handle_addfile(
             (
                 StatusCode::OK,
                 json!({ "status": false, "nzo_ids": [], "error": msg }),
+            )
+        }
+    }
+}
+
+pub(super) fn handle_add_managed_indexer_url(
+    engine: &Arc<NzbEngine>,
+    params: &HashMap<String, String>,
+    fetch: ManagedIndexerFetch,
+) -> (StatusCode, Value) {
+    let safe_url = fetch.display_url.clone();
+    let opts = parse_add_opts(params, "indexer", &safe_url);
+    match engine.enqueue_managed_indexer_fetch_async(fetch, opts) {
+        Ok(nzo_id) => (
+            StatusCode::OK,
+            json!({
+                "status": true,
+                "nzo_ids": [nzo_id],
+            }),
+        ),
+        Err(e) => {
+            let secrets = collect_config_secrets(&engine.config_snapshot());
+            let err_str = scrub_secrets_in_text(&e.to_string(), &secrets);
+            let msg = format!("URL Fetching failed; {err_str}");
+            let _ = engine.record_warning("WARNING", &msg);
+            (
+                StatusCode::OK,
+                json!({
+                    "status": false,
+                    "nzo_ids": [],
+                    "error": msg,
+                }),
             )
         }
     }

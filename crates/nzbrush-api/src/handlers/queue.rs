@@ -4,7 +4,9 @@ use super::{
 };
 use crate::web_api;
 use axum::http::StatusCode;
-use nzbrush_core::config::{redact_urls_in_text, PostProcessLevel, Priority};
+use nzbrush_core::config::{
+    collect_config_secrets, scrub_secrets_in_text, PostProcessLevel, Priority,
+};
 use nzbrush_core::state::{JobRecord, JobStatus};
 use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
@@ -462,15 +464,16 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpa
     if j.duplicate_of.is_some() {
         labels.push("DUPLICATE".to_string());
     }
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     let status_label = api_status_label(j.status);
     json!({
         "index": index,
         "nzo_id": j.nzo_id,
         "unpackopts": j.pp_level.as_i32().to_string(),
-        "filename": j.name,
+        "filename": scrub_secrets_in_text(&j.name, &secrets),
         "status": status_label,
         "activity": if local_unpack { "UnpackingLocal" } else { status_label },
-        "fail_message": redact_urls_in_text(&j.fail_message),
+        "fail_message": scrub_secrets_in_text(&j.fail_message, &secrets),
         "cat": j.category,
         "priority": j.priority.label(),
         "pp": j.pp_level.as_i32(),

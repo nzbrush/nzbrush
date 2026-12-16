@@ -1,11 +1,15 @@
-use super::helpers::{parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list};
-use crate::search_tokens::{collect_indexer_secrets, scrub_secrets_in_text};
+use super::helpers::{
+    parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list, rehydrate_rss_urls_strict,
+};
+use crate::search_tokens::{
+    collect_indexer_secrets, sanitize_upstream_field, scrub_secrets_in_text,
+};
 use axum::http::StatusCode;
 use nzbrush_core::config::{
-    mask_secret, redact_url_secrets, redact_urls_in_text, NotificationChannel,
-    NotificationChannelKind, NotifyEvent, PostProcessLevel, Priority, RssFeedConfig,
-    RssFilterAction, RssFilterRule, ScheduleAction, ScheduleItem, SmtpTlsMode, SortType,
-    SortingRule, SECRET_MASK,
+    collect_config_secrets, collect_url_secret_values, mask_secret, redact_url_secrets,
+    redact_urls_in_text, NotificationChannel, NotificationChannelKind, NotifyEvent,
+    PostProcessLevel, Priority, RssFeedConfig, RssFilterAction, RssFilterRule, ScheduleAction,
+    ScheduleItem, SmtpTlsMode, SortType, SortingRule, SECRET_MASK,
 };
 use nzbrush_core::indexer_policy::{
     parse_indexer_key_intent, resolve_indexer_test_draft, IndexerFormInput, IndexerPolicyError,
@@ -685,10 +689,9 @@ pub(super) fn handle_set_rss(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
-    match parse_rss_feed_from_params(engine, params, false) {
-        Ok(feed) => {
-            engine.upsert_rss_feed(feed.clone());
-            (
+    match parse_rss_feed_from_params(engine, params) {
+        Ok(feed) => match engine.save_rss_feed_atomic(feed.clone()) {
+            Ok(()) => (
                 StatusCode::OK,
                 json!({
                     "status": true,
@@ -702,8 +705,18 @@ pub(super) fn handle_set_rss(
                         "filters": feed.filters,
                     }
                 }),
-            )
-        }
+            ),
+            Err(e) => {
+                let secrets = collect_config_secrets(&engine.config_snapshot());
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "status": false,
+                        "error": scrub_secrets_in_text(&e.to_string(), &secrets),
+                    }),
+                )
+            }
+        },
         Err(msg) => (
             StatusCode::BAD_REQUEST,
             json!({ "status": false, "error": msg }),
@@ -720,8 +733,19 @@ pub(super) fn handle_del_rss(
         .or_else(|| params.get("value"))
         .map(|s| s.trim())
         .unwrap_or("");
-    let ok = engine.remove_rss_feed(name);
-    (StatusCode::OK, json!({ "status": ok }))
+    match engine.remove_rss_feed_atomic(name) {
+        Ok(ok) => (StatusCode::OK, json!({ "status": ok })),
+        Err(e) => {
+            let secrets = collect_config_secrets(&engine.config_snapshot());
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "status": false,
+                    "error": scrub_secrets_in_text(&e.to_string(), &secrets),
+                }),
+            )
+        }
+    }
 }
 
 pub(super) async fn handle_rss_preview(
@@ -732,7 +756,7 @@ pub(super) async fn handle_rss_preview(
         || params.contains_key("uris")
         || params.contains_key("filters_json")
     {
-        match parse_rss_feed_from_params(engine, params, true) {
+        match parse_rss_feed_from_params(engine, params) {
             Ok(f) => f,
             Err(msg) => {
                 return (
@@ -763,18 +787,40 @@ pub(super) async fn handle_rss_preview(
         }
     };
 
+    let mut secrets = collect_config_secrets(&engine.config_snapshot());
+    for u in feed.effective_uris() {
+        secrets.extend(collect_url_secret_values(&u));
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+
     match engine.preview_rss_feed(&feed).await {
         Ok(mut report) => {
+            for item in &mut report.items {
+                item.guid = sanitize_upstream_field(&item.guid, &secrets);
+                item.title = sanitize_upstream_field(&item.title, &secrets);
+                item.category = sanitize_upstream_field(&item.category, &secrets);
+                item.warnings = item
+                    .warnings
+                    .iter()
+                    .map(|w| scrub_secrets_in_text(w, &secrets))
+                    .collect();
+            }
             report.url_errors = report
                 .url_errors
                 .into_iter()
-                .map(|(u, e)| (redact_url_secrets(&u), redact_urls_in_text(&e)))
+                .map(|(u, e)| {
+                    (
+                        scrub_secrets_in_text(&redact_url_secrets(&u), &secrets),
+                        scrub_secrets_in_text(&e, &secrets),
+                    )
+                })
                 .collect();
             (StatusCode::OK, json!({ "status": true, "preview": report }))
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+            json!({ "status": false, "error": scrub_secrets_in_text(&e.to_string(), &secrets) }),
         ),
     }
 }
@@ -795,23 +841,29 @@ pub(super) async fn handle_rss_read(
             json!({ "status": false, "error": "Missing RSS feed 'name'" }),
         );
     }
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     match engine.poll_single_rss_feed(name, force_download).await {
         Ok(mut rep) => {
             rep.feeds_failed = rep
                 .feeds_failed
                 .into_iter()
-                .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                .map(|(n, e)| (n, scrub_secrets_in_text(&e, &secrets)))
                 .collect();
             rep.warnings = rep
                 .warnings
                 .into_iter()
-                .map(|w| redact_urls_in_text(&w))
+                .map(|w| scrub_secrets_in_text(&w, &secrets))
+                .collect();
+            rep.items_enqueued = rep
+                .items_enqueued
+                .into_iter()
+                .map(|(f, t, id)| (f, sanitize_upstream_field(&t, &secrets), id))
                 .collect();
             (StatusCode::OK, json!({ "status": true, "report": rep }))
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
-            json!({ "status": false, "error": redact_urls_in_text(&e.to_string()) }),
+            json!({ "status": false, "error": scrub_secrets_in_text(&e.to_string(), &secrets) }),
         ),
     }
 }
@@ -846,6 +898,7 @@ pub(super) fn handle_rss_items(
         .or_else(|| params.get("value"))
         .map(|s| s.trim())
         .unwrap_or("");
+    let secrets = collect_config_secrets(&engine.config_snapshot());
     match engine.list_rss_items(name) {
         Ok(items) => {
             let safe: Vec<Value> = items
@@ -853,12 +906,12 @@ pub(super) fn handle_rss_items(
                 .map(|it| {
                     json!({
                         "feed_name": it.feed_name,
-                        "guid": it.guid,
-                        "title": it.title,
-                        "url": redact_url_secrets(&it.url),
+                        "guid": sanitize_upstream_field(&it.guid, &secrets),
+                        "title": sanitize_upstream_field(&it.title, &secrets),
+                        "url": scrub_secrets_in_text(&redact_url_secrets(&it.url), &secrets),
                         "pub_date": it.pub_date,
                         "size_bytes": it.size_bytes,
-                        "category": it.category,
+                        "category": sanitize_upstream_field(&it.category, &secrets),
                         "status": it.status,
                         "nzo_id": it.nzo_id,
                     })
@@ -868,7 +921,7 @@ pub(super) fn handle_rss_items(
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "status": false, "error": e.to_string() }),
+            json!({ "status": false, "error": scrub_secrets_in_text(&e.to_string(), &secrets) }),
         ),
     }
 }
@@ -876,7 +929,6 @@ pub(super) fn handle_rss_items(
 fn parse_rss_feed_from_params(
     engine: &NzbEngine,
     params: &HashMap<String, String>,
-    for_test: bool,
 ) -> std::result::Result<RssFeedConfig, String> {
     let name = params
         .get("name")
@@ -903,7 +955,7 @@ fn parse_rss_feed_from_params(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        rehydrate_masked_url_list(&submitted, &prev_uris, for_test)?
+        rehydrate_rss_urls_strict(&submitted, &prev_uris)?
     };
     if url_list.is_empty() {
         return Err("At least one RSS feed URL is required".into());

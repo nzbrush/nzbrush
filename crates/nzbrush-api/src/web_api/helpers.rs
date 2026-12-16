@@ -286,6 +286,57 @@ pub(super) fn rehydrate_masked_url_list(
     Ok(out)
 }
 
+/// Strictly rehydrate submitted RSS feed URLs against previously saved URLs.
+///
+/// Unlike [`rehydrate_masked_url_list`] (used by Apprise), RSS URLs never fall back to
+/// positional indexing, cross-target matching, or partial/similar-path matching:
+/// - Non-masked URLs pass through trimmed (rejecting internal `sec:` refs).
+/// - Masked URLs (containing [`SECRET_MASK`]) must match EXACTLY ONE previously saved URL's
+///   redacted representation (`redact_url_secrets(ex) == trimmed`).
+/// - `0` matches or `>= 2` matches return an error requiring the user to enter the full URL.
+pub(super) fn rehydrate_rss_urls_strict(
+    submitted: &[String],
+    prev_uris: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(submitted.len());
+    for line in submitted {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if nzbrush_core::is_secret_ref(trimmed) {
+            return Err(
+                "RSS URL cannot contain an internal secret reference; please enter the full URL"
+                    .into(),
+            );
+        }
+        if !trimmed.contains(SECRET_MASK) {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        let matches: Vec<&String> = prev_uris
+            .iter()
+            .filter(|ex| redact_url_secrets(ex) == trimmed)
+            .collect();
+        match matches.len() {
+            0 => {
+                return Err(
+                    "Masked RSS URL does not match any saved feed URL; please enter the full URL"
+                        .into(),
+                );
+            }
+            1 => out.push(matches[0].clone()),
+            _ => {
+                return Err(
+                    "Ambiguous masked RSS URL matches multiple saved URLs; please re-enter the full URL"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Resolve and validate that `raw_path` resides strictly within one of `roots`.
 /// Rejects `..` components, symlink escapes, and paths outside the allowed roots.
 pub(super) fn resolve_path_within_roots(

@@ -1,0 +1,1040 @@
+use super::tests::{sample_nzb, TestApiHarness};
+use crate::ApiState;
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Router,
+};
+use nzbrush_core::config::{
+    Config, IndexerConfig, NotificationChannel, NotificationChannelKind, RssFeedConfig,
+    RssFilterAction, RssFilterRule, ServerConfig, SECRET_MASK,
+};
+use nzbrush_core::state::JobStatus;
+use nzbrush_engine::engine::{AddJobOptions, NzbEngine};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+const SENTINEL_SECRET: &str = "SentinelKey_9481!+Spec";
+const SENTINEL_RSS_SECRET: &str = "RssSentinel_7319!+Feed";
+const SENTINEL_EXT_SECRET: &str = "ExtSentinel_5123!+Sign";
+const SENTINEL_FAIL_SECRET: &str = "FailSentinel_8241!+Url";
+const SENTINEL_PW_SECRET: &str = "PwSentinel_6402!+Arch";
+
+fn assert_no_sentinel_in_bytes(label: &str, bytes: &[u8], secrets: &[&str]) {
+    let text = String::from_utf8_lossy(bytes);
+    for secret in secrets {
+        assert!(
+            !text.contains(secret),
+            "[{label}] raw sentinel '{secret}' leaked!"
+        );
+        let prefix = secret.split('!').next().unwrap_or(secret);
+        assert!(
+            !text.contains(prefix),
+            "[{label}] sentinel prefix '{prefix}' (possible encoded form) leaked!"
+        );
+    }
+}
+
+fn assert_no_sentinel_in_file(label: &str, path: &Path, secrets: &[&str]) {
+    if let Ok(bytes) = std::fs::read(path) {
+        assert_no_sentinel_in_bytes(label, &bytes, secrets);
+    }
+}
+
+fn assert_no_sentinel_in_db_and_wal(label: &str, db_path: &Path, secrets: &[&str]) {
+    assert_no_sentinel_in_file(&format!("{label}:db"), db_path, secrets);
+    let fname = db_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let wal_path = db_path.with_file_name(format!("{fname}-wal"));
+    assert_no_sentinel_in_file(&format!("{label}:wal"), &wal_path, secrets);
+}
+
+#[derive(Clone)]
+struct MockHardeningServer {
+    base_url: String,
+    recorded_urls: Arc<Mutex<Vec<String>>>,
+    nzb_gate: Arc<Notify>,
+    block_nzb: Arc<std::sync::atomic::AtomicBool>,
+    handle: Arc<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for MockHardeningServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[derive(Clone)]
+struct MockSrvState {
+    base_url: String,
+    recorded_urls: Arc<Mutex<Vec<String>>>,
+    nzb_gate: Arc<Notify>,
+    block_nzb: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MockHardeningServer {
+    async fn spawn(block_nzb_initially: bool) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let recorded_urls = Arc::new(Mutex::new(Vec::new()));
+        let nzb_gate = Arc::new(Notify::new());
+        let block_nzb = Arc::new(std::sync::atomic::AtomicBool::new(block_nzb_initially));
+
+        let st = MockSrvState {
+            base_url: base_url.clone(),
+            recorded_urls: Arc::clone(&recorded_urls),
+            nzb_gate: Arc::clone(&nzb_gate),
+            block_nzb: Arc::clone(&block_nzb),
+        };
+
+        let app = Router::new()
+            .route("/api", get(mock_newznab_handler))
+            .route("/get", get(mock_nzb_handler))
+            .route("/rss", get(mock_rss_handler))
+            .route("/rss2", get(mock_rss_handler))
+            .with_state(st);
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Self {
+            base_url,
+            recorded_urls,
+            nzb_gate,
+            block_nzb,
+            handle: Arc::new(handle),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.recorded_urls.lock().clone()
+    }
+
+    fn clear_recorded(&self) {
+        self.recorded_urls.lock().clear();
+    }
+
+    fn unblock_nzb(&self) {
+        self.block_nzb
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.nzb_gate.notify_waiters();
+    }
+}
+
+async fn mock_newznab_handler(
+    State(st): State<MockSrvState>,
+    req: axum::extract::Request,
+) -> impl IntoResponse {
+    let uri = req.uri().to_string();
+    st.recorded_urls.lock().push(uri.clone());
+
+    let query = req.uri().query().unwrap_or("");
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mode = params.get("t").map(String::as_str).unwrap_or("search");
+    let apikey = params.get("apikey").map(String::as_str).unwrap_or("");
+
+    if mode == "get" {
+        if st.block_nzb.load(std::sync::atomic::Ordering::SeqCst) {
+            st.nzb_gate.notified().await;
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-nzb"),
+        );
+        let fail_url = format!("{}/get?id=fail&apikey={SENTINEL_FAIL_SECRET}", st.base_url);
+        headers.insert("x-dnzb-failure", HeaderValue::from_str(&fail_url).unwrap());
+        return (StatusCode::OK, headers, sample_nzb()).into_response();
+    }
+
+    let encoded_key: String = url::form_urlencoded::byte_serialize(apikey.as_bytes()).collect();
+    let dl_url = format!(
+        "{}/api?t=get&amp;id=42&amp;apikey={encoded_key}",
+        st.base_url
+    );
+    let guid_url = format!("{}/details/42?apikey={encoded_key}", st.base_url);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Sample.Release.1080p key={apikey}</title>
+      <guid isPermaLink="true">{guid_url}</guid>
+      <link>{dl_url}</link>
+      <enclosure url="{dl_url}" length="61440" type="application/x-nzb" />
+      <newznab:attr name="category" value="2000" />
+    </item>
+  </channel>
+</rss>"#
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn mock_nzb_handler(
+    State(st): State<MockSrvState>,
+    req: axum::extract::Request,
+) -> impl IntoResponse {
+    let uri = req.uri().to_string();
+    st.recorded_urls.lock().push(uri);
+    if st.block_nzb.load(std::sync::atomic::Ordering::SeqCst) {
+        st.nzb_gate.notified().await;
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-nzb"),
+    );
+    let fail_url = format!("{}/get?id=fail&apikey={SENTINEL_FAIL_SECRET}", st.base_url);
+    headers.insert("x-dnzb-failure", HeaderValue::from_str(&fail_url).unwrap());
+    (StatusCode::OK, headers, sample_nzb()).into_response()
+}
+
+async fn mock_rss_handler(
+    State(st): State<MockSrvState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let key = params
+        .get("apikey")
+        .map(String::as_str)
+        .unwrap_or(SENTINEL_RSS_SECRET);
+    let enc_key: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+    let item_url = format!("{}/get?id=rss1&amp;apikey={enc_key}", st.base_url);
+    let guid = format!("{}/guid/rss1?apikey={enc_key}", st.base_url);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Show.S01E01.1080p echo={key}</title>
+      <guid>{guid}</guid>
+      <enclosure url="{item_url}" length="61440" type="application/x-nzb" />
+      <category>TV</category>
+    </item>
+  </channel>
+</rss>"#
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn wait_for_job_status(engine: &NzbEngine, nzo_id: &str, expected: JobStatus) -> bool {
+    for _ in 0..80 {
+        if let Ok(Some(j)) = engine.get_job(nzo_id) {
+            if j.status == expected {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+async fn wait_for_history_item(engine: &NzbEngine, nzo_id: &str) -> bool {
+    for _ in 0..80 {
+        if let Ok(list) = engine.list_history(false, false, None, None) {
+            if list.iter().any(|h| h.nzo_id == nzo_id) {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
+    let srv = MockHardeningServer::spawn(false).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    let all_sentinels = [
+        SENTINEL_SECRET,
+        SENTINEL_RSS_SECRET,
+        SENTINEL_EXT_SECRET,
+        SENTINEL_FAIL_SECRET,
+        SENTINEL_PW_SECRET,
+    ];
+
+    // 1. Save indexer with sentinel secret -> persisted in SecretStore, NOT plaintext nzbrush.toml.
+    let set_idx_text = api
+        .post_form_resp(
+            "mode=set_indexer",
+            &[
+                ("name", "sentinel-idx"),
+                ("url", &srv.url("/api")),
+                ("api_key", SENTINEL_SECRET),
+                ("enabled", "1"),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_no_sentinel_in_bytes("set_indexer", set_idx_text.as_bytes(), &all_sentinels);
+
+    // 2. Save RSS feed with sentinel secret -> persisted in SecretStore, NOT plaintext nzbrush.toml.
+    let enc_rss: String =
+        url::form_urlencoded::byte_serialize(SENTINEL_RSS_SECRET.as_bytes()).collect();
+    let rss_url = format!("{}/rss?apikey={enc_rss}", srv.base_url);
+    let set_rss_text = api
+        .post_form_resp(
+            "mode=set_rss",
+            &[
+                ("name", "sentinel-rss"),
+                ("uris", &rss_url),
+                ("enabled", "1"),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_no_sentinel_in_bytes("set_rss", set_rss_text.as_bytes(), &all_sentinels);
+
+    // Verify live nzbrush.toml contains ZERO sentinel bytes (only sec: refs).
+    assert_no_sentinel_in_file("live nzbrush.toml", &cfg_path, &all_sentinels);
+    let disk_cfg = Config::load_toml(&cfg_path).unwrap();
+    assert!(nzbrush_core::is_secret_ref(&disk_cfg.indexers[0].api_key));
+    assert!(nzbrush_core::is_secret_ref(&disk_cfg.rss_feeds[0].uri));
+
+    // 3. Search indexers, preview RSS, poll RSS, inspect rss_items.
+    let search_text = api.get_text("mode=search_indexers&q=sample").await;
+    assert_no_sentinel_in_bytes("search_indexers", search_text.as_bytes(), &all_sentinels);
+    let search_json: serde_json::Value = serde_json::from_str(&search_text).unwrap();
+    let download_token = search_json["search"]["items"][0]["download_token"]
+        .as_str()
+        .expect("expected download_token")
+        .to_string();
+
+    let rss_prev_text = api
+        .post_form_resp("mode=rss_preview", &[("name", "sentinel-rss")])
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_no_sentinel_in_bytes("rss_preview", rss_prev_text.as_bytes(), &all_sentinels);
+
+    let rss_now_text = api
+        .post_form_resp("mode=rss_now", &[("name", "sentinel-rss")])
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_no_sentinel_in_bytes("rss_now", rss_now_text.as_bytes(), &all_sentinels);
+
+    let rss_items_text = api.get_text("mode=rss_items&name=sentinel-rss").await;
+    assert_no_sentinel_in_bytes("rss_items", rss_items_text.as_bytes(), &all_sentinels);
+
+    // 4. Redeem download_token and let fetch complete (receives X-DNZB-Failure with SENTINEL_FAIL_SECRET).
+    let add_tok = api
+        .post_form_json("mode=addurl", &[("download_token", &download_token)])
+        .await;
+    let tok_nzo = add_tok["nzo_ids"][0].as_str().unwrap().to_string();
+    assert!(
+        wait_for_job_status(&api.engine, &tok_nzo, JobStatus::Queued).await,
+        "managed indexer fetch should reach Queued"
+    );
+
+    // 5. Enqueue external signed URL with sentinel key + password + warning containing sentinel.
+    let enc_ext: String =
+        url::form_urlencoded::byte_serialize(SENTINEL_EXT_SECRET.as_bytes()).collect();
+    let ext_url = format!("{}/get?id=ext1&apikey={enc_ext}", srv.base_url);
+    let add_ext = api
+        .post_form_json(
+            "mode=addurl",
+            &[("name", &ext_url), ("password", SENTINEL_PW_SECRET)],
+        )
+        .await;
+    let ext_nzo = add_ext["nzo_ids"][0].as_str().unwrap().to_string();
+    assert!(
+        wait_for_job_status(&api.engine, &ext_nzo, JobStatus::Queued).await,
+        "external signed URL fetch should reach Queued"
+    );
+
+    // Record a warning that echoes the sentinel secret and verify engine scrubs it before SQLite.
+    api.engine
+        .record_warning(
+            "WARNING",
+            &format!("Upstream echoed {SENTINEL_SECRET} and {SENTINEL_RSS_SECRET}"),
+        )
+        .unwrap();
+
+    // 6. Inspect all JSON API surfaces: get_config, queue, history, warnings, fullstatus.
+    for (label, query) in [
+        ("get_config", "mode=get_config"),
+        ("queue", "mode=queue"),
+        ("history", "mode=history"),
+        ("warnings", "mode=warnings"),
+        ("fullstatus", "mode=fullstatus"),
+    ] {
+        let body = api.get_text(query).await;
+        // Note: queue.slots[].password is the user-entered archive password on live queue,
+        // so check all indexer/RSS/external/failure sentinels across every endpoint!
+        assert_no_sentinel_in_bytes(
+            label,
+            body.as_bytes(),
+            &[
+                SENTINEL_SECRET,
+                SENTINEL_RSS_SECRET,
+                SENTINEL_EXT_SECRET,
+                SENTINEL_FAIL_SECRET,
+            ],
+        );
+    }
+
+    // 7. Verify live SQLite .db + -wal contain ZERO indexer/RSS/external/failure sentinel bytes.
+    assert_no_sentinel_in_db_and_wal(
+        "live sqlite",
+        api.engine.state_db_path(),
+        &[
+            SENTINEL_SECRET,
+            SENTINEL_RSS_SECRET,
+            SENTINEL_EXT_SECRET,
+            SENTINEL_FAIL_SECRET,
+        ],
+    );
+
+    // 8. Export config backup and SQLite backup; assert redacted: true and ZERO sentinels (including password!).
+    let admin_dir = api.engine.config_snapshot().admin_dir;
+    let cfg_backup = admin_dir.join("export_cfg.toml");
+    let cfg_bk_resp = api
+        .post_form_json("mode=backup_config", &[("value", "export_cfg.toml")])
+        .await;
+    assert_eq!(cfg_bk_resp["status"], true);
+    assert_eq!(cfg_bk_resp["redacted"], true);
+    assert_no_sentinel_in_file("config backup", &cfg_backup, &all_sentinels);
+
+    let db_backup = admin_dir.join("export_state.db");
+    let db_bk_resp = api
+        .post_form_json("mode=backup", &[("value", "export_state.db")])
+        .await;
+    assert_eq!(db_bk_resp["status"], true);
+    assert_eq!(db_bk_resp["redacted"], true);
+    assert_no_sentinel_in_file("sqlite backup", &db_backup, &all_sentinels);
+
+    // 9. Verify backup and restore refuse targeting <admin_dir>/secrets or credentials.json.
+    for bad_target in ["secrets", "secrets/credentials.json"] {
+        let r_bk_cfg = api
+            .post_form_resp("mode=backup_config", &[("value", bad_target)])
+            .await;
+        assert_eq!(r_bk_cfg.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r_bk_db = api
+            .post_form_resp("mode=backup", &[("value", bad_target)])
+            .await;
+        assert_eq!(r_bk_db.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r_res_cfg = api
+            .post_form_resp("mode=restore_config", &[("value", bad_target)])
+            .await;
+        assert_eq!(r_res_cfg.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r_res_db = api
+            .post_form_resp("mode=restore", &[("value", bad_target)])
+            .await;
+        assert_eq!(r_res_db.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // 10. Verify reevaluate_rss_feed can still fetch a previously stored secret-bearing RSS item!
+    api.engine
+        .save_rss_feed_atomic(RssFeedConfig {
+            name: "sentinel-rss".into(),
+            uri: rss_url,
+            uris: Vec::new(),
+            enabled: true,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            filters: vec![RssFilterRule {
+                action: RssFilterAction::Accept,
+                pattern: "Show".into(),
+                category: None,
+                pp: None,
+                script: None,
+                priority: None,
+                enabled: true,
+            }],
+            is_cart: false,
+            allow_duplicates: false,
+        })
+        .unwrap();
+    let added = api
+        .engine
+        .reevaluate_rss_feed("sentinel-rss")
+        .await
+        .unwrap();
+    assert_eq!(
+        added.len(),
+        1,
+        "reevaluate_rss_feed must fetch via url_secret_ref"
+    );
+    assert_no_sentinel_in_db_and_wal(
+        "live sqlite after rss reevaluate",
+        api.engine.state_db_path(),
+        &[SENTINEL_RSS_SECRET, SENTINEL_FAIL_SECRET],
+    );
+}
+
+#[tokio::test]
+async fn test_managed_indexer_pending_fetch_restart_unchanged_vs_changed() {
+    // Subcase A: unchanged indexer config across restart -> fetch succeeds with live key!
+    {
+        let srv = MockHardeningServer::spawn(true).await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.save_toml(&cfg_path).unwrap();
+
+        let nzo_id = {
+            let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+            let api = TestApiHarness::from_state(
+                TempDir::new().unwrap(),
+                ApiState::new(Arc::clone(&engine)),
+            )
+            .await;
+            api.post_form_json(
+                "mode=set_indexer",
+                &[
+                    ("name", "idx-restart"),
+                    ("url", &srv.url("/api")),
+                    ("api_key", SENTINEL_SECRET),
+                    ("enabled", "1"),
+                ],
+            )
+            .await;
+            let search = api.get_json("mode=search_indexers&q=sample").await;
+            let tok = search["search"]["items"][0]["download_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let add = api
+                .post_form_json("mode=addurl", &[("download_token", &tok)])
+                .await;
+            let id = add["nzo_ids"][0].as_str().unwrap().to_string();
+            // Request shutdown while fetch is blocked on srv gate -> placeholder stays Fetching in SQLite.
+            engine.request_shutdown();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_no_sentinel_in_db_and_wal(
+                "pending managed fetch db",
+                engine.state_db_path(),
+                &[SENTINEL_SECRET],
+            );
+            id
+        };
+
+        srv.clear_recorded();
+        srv.unblock_nzb();
+
+        // Restart fresh engine from persisted nzbrush.toml + SecretStore + SQLite.
+        let reloaded = Config::load_toml(&cfg_path).unwrap();
+        let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+        engine2.recover_pending_fetches();
+
+        assert!(
+            wait_for_job_status(&engine2, &nzo_id, JobStatus::Queued).await,
+            "unchanged managed indexer pending fetch must succeed after restart"
+        );
+        let enc_key: String =
+            url::form_urlencoded::byte_serialize(SENTINEL_SECRET.as_bytes()).collect();
+        assert!(
+            srv.recorded()
+                .iter()
+                .any(|u| u.contains("t=get")
+                    && (u.contains(SENTINEL_SECRET) || u.contains(&enc_key))),
+            "restarted fetch should materialize live api_key in memory: {:?}",
+            srv.recorded()
+        );
+    }
+
+    // Subcase B: indexer key OR URL changes before restart -> fails cleanly with ZERO outbound HTTP requests!
+    for change_kind in ["change_key", "change_url"] {
+        let srv_old = MockHardeningServer::spawn(true).await;
+        let srv_new = MockHardeningServer::spawn(false).await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+        cfg.api_key = "test-api-key".into();
+        cfg.save_toml(&cfg_path).unwrap();
+
+        let nzo_id = {
+            let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+            let api = TestApiHarness::from_state(
+                TempDir::new().unwrap(),
+                ApiState::new(Arc::clone(&engine)),
+            )
+            .await;
+            api.post_form_json(
+                "mode=set_indexer",
+                &[
+                    ("name", "idx-changed"),
+                    ("url", &srv_old.url("/api")),
+                    ("api_key", SENTINEL_SECRET),
+                    ("enabled", "1"),
+                ],
+            )
+            .await;
+            let search = api.get_json("mode=search_indexers&q=sample").await;
+            let tok = search["search"]["items"][0]["download_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let add = api
+                .post_form_json("mode=addurl", &[("download_token", &tok)])
+                .await;
+            let id = add["nzo_ids"][0].as_str().unwrap().to_string();
+
+            // Mutate indexer key or URL while fetch is still blocked on srv_old's gate,
+            // then shut down so the placeholder stays Fetching in SQLite across restart.
+            if change_kind == "change_key" {
+                api.post_form_json(
+                    "mode=set_indexer",
+                    &[
+                        ("name", "idx-changed"),
+                        ("url", &srv_old.url("/api")),
+                        ("api_key", "BrandNewKey_9999"),
+                    ],
+                )
+                .await;
+            } else {
+                api.post_form_json(
+                    "mode=set_indexer",
+                    &[("name", "idx-changed"), ("url", &srv_new.url("/api"))],
+                )
+                .await;
+            }
+            engine.request_shutdown();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            id
+        };
+
+        srv_old.clear_recorded();
+        srv_new.clear_recorded();
+        srv_old.unblock_nzb();
+
+        let reloaded = Config::load_toml(&cfg_path).unwrap();
+        let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+        engine2.recover_pending_fetches();
+
+        assert!(
+            wait_for_history_item(&engine2, &nzo_id).await,
+            "[{change_kind}] invalidated managed indexer fetch should fail into history"
+        );
+        let hist = engine2.list_history(false, false, None, None).unwrap();
+        let row = hist.iter().find(|h| h.nzo_id == nzo_id).unwrap();
+        assert_eq!(row.status, "Failed");
+        assert!(
+            row.fail_message
+                .contains("Indexer configuration changed; please re-run search and re-submit"),
+            "[{change_kind}] unexpected fail_message: {}",
+            row.fail_message
+        );
+        assert!(
+            srv_old.recorded().is_empty(),
+            "[{change_kind}] ZERO outbound requests allowed to old server, got {:?}",
+            srv_old.recorded()
+        );
+        assert!(
+            srv_new.recorded().is_empty(),
+            "[{change_kind}] ZERO outbound requests allowed to new server, got {:?}",
+            srv_new.recorded()
+        );
+
+        // Retrying the failed history item must also refuse cleanly with ZERO outbound requests.
+        let retry_out = engine2.retry_job(&nzo_id, None, None).unwrap();
+        assert!(matches!(
+            retry_out,
+            nzbrush_engine::engine::RetryOutcome::Refused(ref msg)
+                if msg.contains("Indexer configuration changed")
+        ));
+        assert!(srv_old.recorded().is_empty());
+        assert!(srv_new.recorded().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_external_signed_addurl_restart_succeeds_from_secret_store_with_zero_db_leaks() {
+    let srv = MockHardeningServer::spawn(true).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let enc_ext: String =
+        url::form_urlencoded::byte_serialize(SENTINEL_EXT_SECRET.as_bytes()).collect();
+    let ext_url = format!("{}/get?id=signed99&apikey={enc_ext}", srv.base_url);
+
+    let nzo_id = {
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let id = engine
+            .enqueue_add_url_async(
+                ext_url.clone(),
+                AddJobOptions {
+                    password: Some(SENTINEL_PW_SECRET.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine.request_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_no_sentinel_in_db_and_wal(
+            "pending external signed db",
+            engine.state_db_path(),
+            &[SENTINEL_EXT_SECRET],
+        );
+        id
+    };
+
+    srv.clear_recorded();
+    srv.unblock_nzb();
+
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+    engine2.recover_pending_fetches();
+
+    assert!(
+        wait_for_job_status(&engine2, &nzo_id, JobStatus::Queued).await,
+        "external signed addurl must still succeed after restart from SecretStore"
+    );
+    assert!(
+        srv.recorded().iter().any(|u| u.contains("id=signed99")
+            && (u.contains(&enc_ext) || u.contains(SENTINEL_EXT_SECRET))),
+        "restarted external fetch should send signed key from SecretStore: {:?}",
+        srv.recorded()
+    );
+    assert_no_sentinel_in_db_and_wal(
+        "post-restart external db",
+        engine2.state_db_path(),
+        &[SENTINEL_EXT_SECRET, SENTINEL_FAIL_SECRET],
+    );
+
+    // Subcase: if SecretStore loses the ref (e.g. cross-instance DB restore without local secrets),
+    // recover_pending_fetches fails cleanly asking to re-submit with ZERO outbound requests!
+    let srv_missing = MockHardeningServer::spawn(true).await;
+    let tmp_m = TempDir::new().unwrap();
+    let cfg_path_m = tmp_m.path().join("nzbrush.toml");
+    let mut cfg_m = Config::with_base_dir(tmp_m.path().join("data"));
+    cfg_m.api_key = "test-api-key".into();
+    cfg_m.save_toml(&cfg_path_m).unwrap();
+    let ext_missing_url = format!("{}/get?id=orphaned&apikey={enc_ext}", srv_missing.base_url);
+    let orphan_nzo = {
+        let eng = NzbEngine::with_config_path(cfg_m, cfg_path_m.clone()).unwrap();
+        let id = eng
+            .enqueue_add_url_async(ext_missing_url, AddJobOptions::default())
+            .unwrap();
+        eng.request_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wipe local SecretStore credentials file to simulate cross-instance restore.
+        let _ = std::fs::remove_file(eng.secret_store().file_path());
+        id
+    };
+    srv_missing.clear_recorded();
+    srv_missing.unblock_nzb();
+    let reloaded_m = Config::load_toml(&cfg_path_m).unwrap();
+    let eng_m2 = NzbEngine::with_config_path(reloaded_m, cfg_path_m).unwrap();
+    eng_m2.recover_pending_fetches();
+    assert!(wait_for_history_item(&eng_m2, &orphan_nzo).await);
+    let hist_m = eng_m2.list_history(false, false, None, None).unwrap();
+    let row_m = hist_m.iter().find(|h| h.nzo_id == orphan_nzo).unwrap();
+    assert_eq!(row_m.status, "Failed");
+    assert!(
+        row_m.fail_message.contains("re-submit"),
+        "expected re-submit message, got: {}",
+        row_m.fail_message
+    );
+    assert!(
+        srv_missing.recorded().is_empty(),
+        "ZERO outbound requests allowed for orphaned secret_ref: {:?}",
+        srv_missing.recorded()
+    );
+}
+
+#[tokio::test]
+async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses_old_keys() {
+    let srv = MockHardeningServer::spawn(false).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "live-admin-api-key".into();
+    cfg.nzb_key = "live-admin-nzb-key".into();
+    cfg.servers.push(ServerConfig {
+        name: "usenet1".into(),
+        host: "news.example".into(),
+        username: "u1".into(),
+        password: "LiveServerPass!".into(),
+        ..Default::default()
+    });
+    cfg.notifications.push(NotificationChannel {
+        name: "wh1".into(),
+        enabled: true,
+        kind: NotificationChannelKind::Webhook {
+            url: format!("{}/hook?token=WebhookSecret!", srv.base_url),
+            headers: HashMap::from([("Authorization".into(), "Bearer SuperSecret".into())]),
+        },
+        events: Vec::new(),
+        categories: Vec::new(),
+    });
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    // Configure an indexer & RSS feed on the live instance.
+    let saved_idx = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "prod-idx"),
+                ("url", &srv.url("/api")),
+                ("api_key", SENTINEL_SECRET),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    let old_idx_id = saved_idx["indexer"]["id"].as_str().unwrap().to_string();
+    let old_idx_ver = saved_idx["indexer"]["credential_version"].as_u64().unwrap();
+
+    let rss_url = format!("{}/rss?apikey={SENTINEL_RSS_SECRET}", srv.base_url);
+    api.post_form_json(
+        "mode=set_rss",
+        &[("name", "prod-rss"), ("uris", &rss_url), ("enabled", "1")],
+    )
+    .await;
+
+    // Create redacted backup.
+    let bk = api
+        .post_form_json("mode=backup_config", &[("value", "redacted_bk.toml")])
+        .await;
+    assert_eq!(bk["status"], true);
+    assert_eq!(bk["redacted"], true);
+
+    let admin_dir = api.engine.config_snapshot().admin_dir;
+    let bk_path = admin_dir.join("redacted_bk.toml");
+    assert_no_sentinel_in_file(
+        "redacted_bk.toml",
+        &bk_path,
+        &[
+            SENTINEL_SECRET,
+            SENTINEL_RSS_SECRET,
+            "live-admin-api-key",
+            "LiveServerPass!",
+            "WebhookSecret!",
+            "SuperSecret",
+        ],
+    );
+
+    // Restore redacted backup onto the SAME instance (which still has prod-idx/prod-rss/usenet1).
+    let restored = api
+        .post_form_json(
+            "mode=restore_config",
+            &[("value", "redacted_bk.toml"), ("preserve_keys", "1")],
+        )
+        .await;
+    assert_eq!(restored["status"], true);
+    let missing = restored["missing_credentials"]
+        .as_array()
+        .expect("expected missing_credentials array");
+    assert!(
+        missing
+            .iter()
+            .any(|m| m["section"] == "indexers" && m["name"] == "prod-idx"),
+        "expected prod-idx in missing_credentials: {missing:?}"
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|m| m["section"] == "rss_feeds" && m["name"] == "prod-rss"),
+        "expected prod-rss in missing_credentials: {missing:?}"
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|m| m["section"] == "servers" && m["name"] == "usenet1"),
+        "expected usenet1 in missing_credentials: {missing:?}"
+    );
+
+    let snap = api.engine.config_snapshot();
+    // Instance admin keys preserved ONLY because preserve_keys=1.
+    assert_eq!(snap.api_key, "live-admin-api-key");
+    // Local old Indexer/RSS/server keys were NEVER auto-reused by name!
+    assert_eq!(snap.indexers[0].api_key, "");
+    assert_ne!(snap.indexers[0].id, old_idx_id);
+    assert!(snap.indexers[0].credential_version > old_idx_ver);
+    assert_eq!(snap.servers[0].password, "");
+    assert!(!snap.rss_feeds[0].enabled);
+    assert!(snap.rss_feeds[0].uri.is_empty());
+
+    // Also verify a crafted backup with literal SECRET_MASK and sec:<uuid> is stripped and never accepted!
+    let mut crafted = snap.clone();
+    crafted.indexers = vec![IndexerConfig {
+        id: "old".into(),
+        credential_version: 1,
+        name: "mask-idx".into(),
+        url: srv.url("/api"),
+        api_key: SECRET_MASK.into(),
+        enabled: true,
+        categories: Vec::new(),
+    }];
+    crafted.indexers.push(IndexerConfig {
+        id: "old2".into(),
+        credential_version: 1,
+        name: "secref-idx".into(),
+        url: srv.url("/api"),
+        api_key: "sec:deadbeef".into(),
+        enabled: true,
+        categories: Vec::new(),
+    });
+    let crafted_path = admin_dir.join("crafted_placeholders.toml");
+    crafted.save_toml(&crafted_path).unwrap();
+
+    let res_crafted = api
+        .post_form_json(
+            "mode=restore_config",
+            &[
+                ("value", "crafted_placeholders.toml"),
+                ("preserve_keys", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(res_crafted["status"], true);
+    let snap2 = api.engine.config_snapshot();
+    assert_eq!(snap2.indexers[0].api_key, "");
+    assert_eq!(snap2.indexers[1].api_key, "");
+    let missing2 = res_crafted["missing_credentials"].as_array().unwrap();
+    assert!(missing2
+        .iter()
+        .any(|m| m["section"] == "indexers" && m["name"] == "mask-idx"));
+    assert!(missing2
+        .iter()
+        .any(|m| m["section"] == "indexers" && m["name"] == "secref-idx"));
+}
+
+#[tokio::test]
+async fn test_rss_multi_url_strict_masking_save_and_preview() {
+    let srv = MockHardeningServer::spawn(false).await;
+    let api = TestApiHarness::new(false).await;
+
+    let url_a = format!("{}/rss?apikey=KeyAlpha111&cat=1000", srv.base_url);
+    let url_b = format!("{}/rss2?apikey=KeyBeta222&cat=2000", srv.base_url);
+    let masked_a = format!("{}/rss?apikey={SECRET_MASK}&cat=1000", srv.base_url);
+    let masked_b = format!("{}/rss2?apikey={SECRET_MASK}&cat=2000", srv.base_url);
+
+    // Save two unambiguous secret-bearing URLs.
+    let initial = api
+        .post_form_json(
+            "mode=set_rss",
+            &[("name", "multi"), ("uris", &format!("{url_a}\n{url_b}"))],
+        )
+        .await;
+    assert_eq!(initial["status"], true);
+
+    // 1. Unambiguous reorder of masked URLs succeeds on BOTH save and preview!
+    let reordered_masked = format!("{masked_b}\n{masked_a}");
+    let prev_ok = api
+        .post_form_resp(
+            "mode=rss_preview",
+            &[("name", "multi"), ("uris", &reordered_masked)],
+        )
+        .await;
+    assert_eq!(prev_ok.status(), reqwest::StatusCode::OK);
+
+    let save_ok = api
+        .post_form_resp(
+            "mode=set_rss",
+            &[("name", "multi"), ("uris", &reordered_masked)],
+        )
+        .await;
+    assert_eq!(save_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        api.engine.config_snapshot().rss_feeds[0].effective_uris(),
+        vec![url_b.clone(), url_a.clone()]
+    );
+
+    // 2. Positional / cross-target / similar-path masked rehydration MUST fail with 400 on BOTH save and preview!
+    let bad_masked_cases = [
+        // Cross-target host change
+        format!("http://127.0.0.1:9/rss?apikey={SECRET_MASK}&cat=1000"),
+        // Similar path change (trailing slash / different path)
+        format!("{}/rss/?apikey={SECRET_MASK}&cat=1000", srv.base_url),
+        // Extra query param on masked URL
+        format!("{}/rss?apikey={SECRET_MASK}&cat=1000&extra=1", srv.base_url),
+        // Internal sec: reference
+        "sec:0123456789abcdef".to_string(),
+    ];
+    for bad in &bad_masked_cases {
+        let r_save = api
+            .post_form_resp("mode=set_rss", &[("name", "multi"), ("uris", bad)])
+            .await;
+        assert_eq!(
+            r_save.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "set_rss must reject {bad}"
+        );
+        let r_prev = api
+            .post_form_resp("mode=rss_preview", &[("name", "multi"), ("uris", bad)])
+            .await;
+        assert_eq!(
+            r_prev.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "rss_preview must reject {bad}"
+        );
+    }
+
+    // 3. Ambiguous duplicate masked URLs (two saved URLs with different keys that mask identically)
+    //    MUST be rejected with 400 on BOTH save and preview!
+    let amb_1 = format!("{}/rss?apikey=FirstKey111", srv.base_url);
+    let amb_2 = format!("{}/rss?apikey=SecondKey222", srv.base_url);
+    let amb_masked = format!("{}/rss?apikey={SECRET_MASK}", srv.base_url);
+    let saved_amb = api
+        .post_form_json(
+            "mode=set_rss",
+            &[("name", "ambig"), ("uris", &format!("{amb_1}\n{amb_2}"))],
+        )
+        .await;
+    assert_eq!(saved_amb["status"], true);
+
+    let r_amb_save = api
+        .post_form_resp("mode=set_rss", &[("name", "ambig"), ("uris", &amb_masked)])
+        .await;
+    assert_eq!(r_amb_save.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_amb_prev = api
+        .post_form_resp(
+            "mode=rss_preview",
+            &[("name", "ambig"), ("uris", &amb_masked)],
+        )
+        .await;
+    assert_eq!(r_amb_prev.status(), reqwest::StatusCode::BAD_REQUEST);
+}

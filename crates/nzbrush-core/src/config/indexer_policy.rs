@@ -154,6 +154,10 @@ pub fn parse_indexer_key_intent(
             "API key must not contain the masked secret placeholder; enter the real key or leave blank"
                 .into(),
         ),
+        Some(v) if crate::secret_store::is_secret_ref(v) => Err(
+            "API key must not be an internal secret reference; enter the real key or leave blank"
+                .into(),
+        ),
         Some(v) => Ok((IndexerKeyIntent::Replace(v.to_string()), false)),
     }
 }
@@ -192,6 +196,11 @@ pub fn validate_indexer_url(raw: &str) -> std::result::Result<String, String> {
     if trimmed.contains(SECRET_MASK) {
         return Err(
             "Indexer URL cannot contain a masked secret placeholder; enter the full URL".into(),
+        );
+    }
+    if crate::secret_store::is_secret_ref(trimmed) {
+        return Err(
+            "Indexer URL cannot be an internal secret reference; enter the full URL".into(),
         );
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {

@@ -1403,6 +1403,8 @@ impl NzbEngine {
             );
         }
         cfg.ensure_dirs()?;
+        let secret_store = Arc::new(SecretStore::open(&cfg.admin_dir)?);
+        let resolved_secrets = resolve_config_secret_refs(&mut cfg, &secret_store)?;
         // Clean up any leftover upload temp files from an abrupt previous shutdown.
         let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
         if cfg.bandwidth_limit_bps == 0 && cfg.bandwidth_max_bps > 0 {
@@ -1410,6 +1412,10 @@ impl NzbEngine {
         }
         let db_path = cfg.admin_dir.join("nzbrush_state.db");
         let store = Arc::new(StateStore::open(db_path)?);
+        for w in &resolved_secrets.warnings {
+            tracing::warn!(component = "config", "{w}");
+            let _ = store.record_warning("WARNING", w);
+        }
         let persisted_stats = store.list_server_stats().unwrap_or_default();
         let pool = Arc::new(ProviderPool::new(
             cfg.servers.clone(),
@@ -1429,10 +1435,15 @@ impl NzbEngine {
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
 
+        let should_migrate_config = resolved_secrets.had_plaintext_secrets
+            && config_path.as_ref().is_some_and(|p| p.is_file());
+
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
             config_write_lock: Mutex::new(()),
             config_path,
+            secret_store,
+            config_secret_refs: Mutex::new(resolved_secrets.tracked),
             store,
             pool,
             limiter,
@@ -1516,6 +1527,16 @@ impl NzbEngine {
             #[cfg(test)]
             pause_drain_grace: Mutex::new(None),
         });
+
+        if should_migrate_config {
+            if let Err(e) = engine.persist_config() {
+                tracing::warn!(
+                    component = "config",
+                    error = %e,
+                    "Failed migrating plaintext secrets out of nzbrush.toml on startup"
+                );
+            }
+        }
 
         // Apply startup schedule recomputation
         let startup_actions = {

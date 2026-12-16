@@ -727,9 +727,9 @@ impl NzbEngine {
         removed
     }
 
-    pub fn upsert_rss_feed(&self, feed: RssFeedConfig) {
+    pub fn save_rss_feed_atomic(&self, feed: RssFeedConfig) -> Result<()> {
         let mut urls_to_clear = feed.effective_uris();
-        self.update_config(|cfg| {
+        self.try_update_config_with::<_, NzbError, _>(|cfg| {
             if let Some(existing) = cfg
                 .rss_feeds
                 .iter_mut()
@@ -740,20 +740,28 @@ impl NzbEngine {
             } else {
                 cfg.rss_feeds.push(feed);
             }
-        });
+            Ok(())
+        })?;
         for url in urls_to_clear {
             self.http_scheduler.clear_auth_failure_for_url(&url);
         }
+        Ok(())
+    }
+
+    pub fn upsert_rss_feed(&self, feed: RssFeedConfig) {
+        let _ = self.save_rss_feed_atomic(feed);
+    }
+
+    pub fn remove_rss_feed_atomic(&self, name: &str) -> Result<bool> {
+        self.try_update_config_with::<_, NzbError, _>(|cfg| {
+            let before = cfg.rss_feeds.len();
+            cfg.rss_feeds.retain(|f| !f.name.eq_ignore_ascii_case(name));
+            Ok(cfg.rss_feeds.len() != before)
+        })
     }
 
     pub fn remove_rss_feed(&self, name: &str) -> bool {
-        let mut removed = false;
-        self.update_config(|cfg| {
-            let before = cfg.rss_feeds.len();
-            cfg.rss_feeds.retain(|f| !f.name.eq_ignore_ascii_case(name));
-            removed = cfg.rss_feeds.len() != before;
-        });
-        removed
+        self.remove_rss_feed_atomic(name).unwrap_or(false)
     }
 
     /// Atomically validate, merge, version, persist to disk, and publish an indexer save.
@@ -836,11 +844,18 @@ impl NzbEngine {
         })
     }
 
-    /// Atomically restore a loaded configuration, normalizing and validating all indexers,
-    /// assigning fresh IDs and strictly higher credential versions above the current counter,
-    /// persisting to disk first, and publishing only on persistence success.
-    pub fn restore_config_atomic(&self, mut loaded: Config) -> Result<()> {
-        self.try_update_config_with::<_, NzbError, _>(|cfg| {
+    /// Atomically restore a loaded configuration, stripping any `SECRET_MASK` or `sec:`
+    /// placeholders across all sections (NEVER auto-reusing local old Indexer/RSS/server keys
+    /// by name), normalizing and validating all indexers, assigning fresh IDs and strictly higher
+    /// credential versions, persisting to disk first, and publishing only on persistence success.
+    ///
+    /// Returns the explicit list of restored items that require credentials to be re-entered.
+    pub fn restore_config_atomic_with_report(
+        &self,
+        mut loaded: Config,
+        preserve_keys: bool,
+    ) -> Result<Vec<MissingCredential>> {
+        let missing = self.try_update_config_with::<_, NzbError, _>(|cfg| {
             let floor = cfg
                 .indexer_version_counter
                 .max(
@@ -861,6 +876,7 @@ impl NzbEngine {
                 );
 
             normalize_loaded_indexers(&mut loaded);
+            let missing_creds = loaded.sanitize_restored_credentials(preserve_keys);
             loaded.indexer_version_counter = floor;
             for i in 0..loaded.indexers.len() {
                 let valid_url =
@@ -875,9 +891,14 @@ impl NzbEngine {
             }
 
             *cfg = loaded;
-            Ok(())
+            Ok(missing_creds)
         })?;
         self.http_scheduler.clear_all_auth_failures();
+        Ok(missing)
+    }
+
+    pub fn restore_config_atomic(&self, loaded: Config) -> Result<()> {
+        let _ = self.restore_config_atomic_with_report(loaded, true)?;
         Ok(())
     }
 
