@@ -26,7 +26,7 @@
     let maxDl = 0;
     let maxDisk = 0;
     for (const pt of samples) {
-      const dl = Number(pt.download_bps || 0);
+      const dl = Number(pt.interval_download_bps ?? pt.download_bps ?? 0);
       const dw = Number(pt.disk_write_bps || 0);
       if (dl > maxDl) maxDl = dl;
       if (dw > maxDisk) maxDisk = dw;
@@ -49,14 +49,15 @@
     const baseY = padT + plotH;
     const denom = Math.max(1, samples.length - 1);
 
-    const xAt = (i) => padL + (i / denom) * plotW;
+    const monotonic = spanSecs > 0 && samples.every((s, i) => !i || s.ts >= samples[i - 1].ts);
+    const xAt = (i) => padL + (monotonic ? (samples[i].ts - firstTs) / spanSecs : i / denom) * plotW;
     const yAt = (v) => (allZero ? baseY : baseY - (Math.max(0, Number(v || 0)) / peak) * plotH);
 
     const dlPts = [];
     const diskPts = [];
     for (let i = 0; i < samples.length; i++) {
       const x = xAt(i).toFixed(1);
-      dlPts.push(`${x},${yAt(samples[i].download_bps).toFixed(1)}`);
+      dlPts.push(`${x},${yAt(samples[i].interval_download_bps ?? samples[i].download_bps).toFixed(1)}`);
       diskPts.push(`${x},${yAt(samples[i].disk_write_bps).toFixed(1)}`);
     }
     const firstX = xAt(0).toFixed(1);
@@ -109,7 +110,7 @@
           <span class="row telemetry-legend-item" style="gap:0.4rem;">
             <span style="display:inline-block;width:16px;height:3px;border-radius:2px;background:var(--accent);"></span>
             <strong>${esc(I18N.t("Download"))}:</strong>
-            <span class="mono">${esc(I18N.formatSpeed(latest.download_bps || 0))}</span>
+            <span class="mono">${esc(I18N.formatSpeed(latest.interval_download_bps ?? latest.download_bps ?? 0))}</span>
             <span class="muted mono">(${esc(I18N.t("Peak"))} ${esc(I18N.formatSpeed(maxDl))})</span>
           </span>
           <span class="row telemetry-legend-item" style="gap:0.4rem;">

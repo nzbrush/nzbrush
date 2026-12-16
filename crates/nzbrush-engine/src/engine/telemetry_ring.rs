@@ -23,6 +23,9 @@ pub struct ProviderSample {
 pub struct TelemetrySample {
     pub ts: i64,
     pub download_bps: u64,
+    /// Measured over the actual interval; the original instantaneous field stays available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_download_bps: Option<u64>,
     pub disk_write_bps: u64,
     pub active_conns: u32,
     pub providers: Vec<ProviderSample>,
@@ -48,6 +51,7 @@ pub struct TelemetryRing {
     last_ts: Option<i64>,
     last_instant: Option<Instant>,
     last_disk_bytes_written: u64,
+    last_download_bytes: Option<u64>,
     last_provider_counts: HashMap<String, (u64, u64)>,
 }
 
@@ -67,6 +71,7 @@ impl TelemetryRing {
             last_ts: None,
             last_instant: None,
             last_disk_bytes_written: 0,
+            last_download_bytes: None,
             last_provider_counts: HashMap::new(),
         }
     }
@@ -85,6 +90,38 @@ impl TelemetryRing {
 
     pub fn samples(&self) -> Vec<TelemetrySample> {
         self.samples.iter().cloned().collect()
+    }
+
+    /// Return the throughput since the previous cumulative sample. Reset on
+    /// counter rollback or non-forward time instead of emitting a spike.
+    pub(super) fn record_with_totals(
+        &mut self,
+        ts: i64,
+        now: Instant,
+        download: (u64, u64),
+        disk_bytes_written: u64,
+        active_conns: u32,
+        providers_input: &[ProviderSampleInput],
+    ) {
+        let (instant_bps, total) = download;
+        let rate = self
+            .last_instant
+            .zip(self.last_download_bytes)
+            .and_then(|(last, bytes)| {
+                let dt = now.saturating_duration_since(last).as_secs_f64();
+                (dt > 0.0).then(|| (total.saturating_sub(bytes) as f64 / dt).round() as u64)
+            })
+            .unwrap_or(0);
+        self.record_with_instant(
+            ts,
+            now,
+            instant_bps,
+            disk_bytes_written,
+            active_conns,
+            providers_input,
+        );
+        self.last_download_bytes = Some(total);
+        self.samples.back_mut().unwrap().interval_download_bps = Some(rate);
     }
 
     /// Record a sample using a monotonic [`Instant`] to compute elapsed seconds for `disk_write_bps`.
@@ -184,6 +221,7 @@ impl TelemetryRing {
             });
         }
 
+        self.last_download_bytes = None;
         self.initialized = true;
         self.last_ts = Some(ts);
         self.last_disk_bytes_written = disk_bytes_written;
@@ -191,6 +229,7 @@ impl TelemetryRing {
 
         let sample = TelemetrySample {
             ts,
+            interval_download_bps: None,
             download_bps,
             disk_write_bps,
             active_conns,
@@ -207,6 +246,31 @@ impl TelemetryRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_download_uses_monotonic_delta_without_changing_raw_speed() {
+        let mut ring = TelemetryRing::new(10);
+        let start = Instant::now();
+        for (ms, total, expected) in [
+            (0, 1000, 0),
+            (6250, 7250, 1000),
+            (11250, 7250, 0),
+            (16250, 100, 0),
+            (16250, 200, 0),
+        ] {
+            ring.record_with_totals(
+                100,
+                start + Duration::from_millis(ms),
+                (123, total),
+                0,
+                1,
+                &[],
+            );
+            let sample = ring.samples.back().unwrap();
+            assert_eq!(sample.download_bps, 123);
+            assert_eq!(sample.interval_download_bps, Some(expected));
+        }
+    }
 
     #[test]
     fn telemetry_ring_enforces_capacity_180_fifo() {

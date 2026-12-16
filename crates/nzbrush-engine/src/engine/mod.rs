@@ -467,6 +467,8 @@ pub struct UiEventSnapshot {
     pub active_downloads: usize,
     pub pp_running: usize,
     pub speed_bps: u64,
+    #[serde(default)]
+    pub download_counter: u64,
     pub history_seq: i64,
     pub config_revision: u64,
     pub pending_restart: bool,
@@ -958,6 +960,7 @@ impl NzbEngine {
     pub fn record_telemetry_sample(&self) {
         let ts = Timestamp::now().as_second();
         let now = Instant::now();
+        let download_counter = self.pool.total_bytes_downloaded.load(Ordering::Relaxed);
         let download_bps = {
             let bps = self.pool.current_bytes_per_sec();
             if bps.is_finite() && bps > 0.0 {
@@ -1002,10 +1005,10 @@ impl NzbEngine {
                 }
             })
             .collect();
-        self.telemetry_ring.lock().record_with_instant(
+        self.telemetry_ring.lock().record_with_totals(
             ts,
             now,
-            download_bps,
+            (download_bps, download_counter),
             disk_bytes_written,
             active_conns,
             &providers_input,
@@ -1261,6 +1264,7 @@ impl NzbEngine {
             pp_paused: self.is_pp_paused(),
             active_downloads: self.active_download_ids.lock().len(),
             pp_running: self.active_postproc_ids.lock().len(),
+            download_counter: self.pool.total_bytes_downloaded.load(Ordering::Relaxed),
             speed_bps: self.pool.current_bytes_per_sec().max(0.0).round() as u64,
             history_seq: self.history_update_seq(),
             config_revision: self.config_revision.load(Ordering::SeqCst),

@@ -1505,3 +1505,40 @@ test("history export recognizes NZB media types with mixed case and parameters",
   const response = await window.NZB_APP.apiRequest("history_export_nzb", { value: "old" }, { method: "POST", nzb: true });
   assert.equal(response.blob, blob);
 });
+
+test("queue smooths speed and ETA separately and discards obsolete baselines", async () => {
+  let now = 0, queue;
+  const { window } = createWebUiHarness({
+    performance: { now: () => now },
+    async fetch() {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ queue }) };
+    },
+  });
+  const app = window.NZB_APP;
+  window.NZB_VIEWS_MAIN = { renderHeaderAndAuth() {}, renderHistory() {}, renderQueue() {} };
+  app.state.authStatus = "authenticated";
+  app.state.route.tab = "history";
+  async function sample(ms, bytes, key = "a", paused = false) {
+    now = ms;
+    const activity = "Downloading";
+    queue = { activity, paused, bytespersec: 12345, download_counter: bytes, transfer_key: key,
+      slots: [{ activity, nzo_id: key, bytes_downloaded: bytes }] };
+    await app.refreshActiveView(true, new Set(["speed", "queue"]));
+    return app.state.queue;
+  }
+  await sample(0, 0);
+  await sample(2000, 2000);
+  const q = await sample(4000, 6000);
+  assert.equal(q.rate.bps, 5000 / 3);
+  assert.equal(q.rate.etaBps, 1500);
+  assert.equal(q.slots[0].rate.bps, q.rate.bps);
+  assert.equal(q.bytespersec, 12345);
+  assert.equal((await sample(4010, 6200)).rate.bps, q.rate.bps);
+  for (let ms = 6000; ms <= 24000; ms += 2000) await sample(ms, 6200);
+  assert.equal(app.state.queue.rate.bps, 0);
+  assert.equal(app.state.queue.rate.etaBps, 10);
+  assert.equal((await sample(26000, 8200, "b")).rate.bps, undefined);
+  assert.equal((await sample(28000, 10200, "b", true)).rate, undefined);
+  assert.equal((await sample(30000, 11200, "b")).slots[0].rate.bps, undefined);
+  assert.equal((await sample(32000, 500, "b")).rate.bps, undefined);
+});

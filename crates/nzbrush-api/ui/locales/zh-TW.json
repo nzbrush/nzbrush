@@ -56,7 +56,7 @@
   "Abort": "中止",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "停止後續處理並把工作記為失敗，已釋出的檔案會保留",
   "Abort requested": "已請求中止",
-  "Downloaded payload since the previous sample": "按兩次取樣之間的有效下載量計算",
+  "Average download speed over the last 3 seconds": "最近 3 秒的平均下載速度",
   "Downloaded {size}": "已下載 {size}",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "大小未知",

@@ -1941,13 +1941,20 @@ impl NzbEngine {
                         }
                     });
                 }
+                // Wake at the next sample even when the scheduler interval
+                // (usually 2s) does not divide the 5s telemetry cadence.
+                let until_sample = telemetry_ring::TELEMETRY_SAMPLE_INTERVAL
+                    .saturating_sub(last_telemetry_sample.map_or(Duration::ZERO, |t| t.elapsed()));
                 let stop = if has_schedules {
                     sch_eng
-                        .sleep_until_shutdown(Duration::from_millis(poll_ms))
+                        .sleep_until_shutdown(Duration::from_millis(poll_ms).min(until_sample))
                         .await
                 } else {
                     sch_eng
-                        .wait_notified_or_shutdown(notified, Duration::from_secs(2))
+                        .wait_notified_or_shutdown(
+                            notified,
+                            Duration::from_secs(2).min(until_sample),
+                        )
                         .await
                 };
                 if stop {

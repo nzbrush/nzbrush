@@ -56,7 +56,7 @@
   "Abort": "ยกเลิกกลางคัน",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "หยุดการประมวลผลหลังดาวน์โหลดและทำเครื่องหมายงานนี้ว่าล้มเหลว ไฟล์ที่เผยแพร่แล้วจะยังคงถูกเก็บไว้",
   "Abort requested": "ส่งคำขอยกเลิกกลางคันแล้ว",
-  "Downloaded payload since the previous sample": "ปริมาณข้อมูลที่ดาวน์โหลดได้ตั้งแต่การวัดครั้งก่อน",
+  "Average download speed over the last 3 seconds": "ความเร็วดาวน์โหลดเฉลี่ยในช่วง 3 วินาทีที่ผ่านมา",
   "Downloaded {size}": "ดาวน์โหลดแล้ว {size}",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "ไม่ทราบขนาด",

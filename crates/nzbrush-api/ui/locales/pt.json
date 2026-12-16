@@ -56,7 +56,7 @@
   "Abort": "Abortar",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "Interromper o pós-processamento e marcar esta tarefa como Falhou. Os arquivos já publicados são mantidos.",
   "Abort requested": "Interrupção solicitada",
-  "Downloaded payload since the previous sample": "Dados úteis baixados desde a amostra anterior",
+  "Average download speed over the last 3 seconds": "Velocidade média de download nos últimos 3 segundos",
   "Downloaded {size}": "Baixado {size}",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "Tamanho desconhecido",

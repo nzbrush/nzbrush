@@ -1855,27 +1855,40 @@
     }
   });
 
+  // Samples belong to the current queue snapshot and die with it on logout.
+  // Interpolate only the boundary interval so uneven polls don't bias averages.
+  function sampleRate(previous, bytes, now, refreshSecs) {
+    if (!Number.isFinite(bytes)) return null;
+    const points = previous?.points || [];
+    const last = points[points.length - 1];
+    if (!last || now < last.ms || bytes < last.bytes ||
+        now - last.ms > Math.max(10000, (refreshSecs || 2) * 3000)) {
+      return { points: [{ ms: now, bytes }] };
+    }
+    if (now - last.ms < 500) return previous;
+    points.push({ ms: now, bytes });
+    while (points.length > 2 && points[1].ms <= now - 20000) points.shift();
+    function average(windowMs) {
+      const cutoff = Math.max(points[0].ms, now - windowMs);
+      const i = points.findIndex((p) => p.ms > cutoff);
+      const a = points[i - 1], b = points[i];
+      const start = a.bytes + (b.bytes - a.bytes) * (cutoff - a.ms) / (b.ms - a.ms);
+      return (bytes - start) * 1000 / (now - cutoff);
+    }
+    return { points, bps: average(3000), etaBps: average(20000) };
+  }
+
   function sampleJobRates(queue, previous, refreshSecs) {
     const now = performance.now();
     queue.sampledAtMs = now;
-    if (previous?.sampledAtMs == null) return;
-    const priorSlots = new Map(previous.slots.map((s) => [s.nzo_id, s]));
-    for (const slot of queue.slots) {
-      const prior = priorSlots.get(slot.nzo_id);
-      if ((slot.activity ?? slot.status) !== "Downloading" || (prior?.activity ?? prior?.status) !== "Downloading") continue;
-      const startMs = prior.rateStartMs ?? previous.sampledAtMs;
-      const startBytes = prior.rateStartBytes ?? prior.bytes_downloaded;
-      const delta = slot.bytes_downloaded - startBytes;
-      const seconds = (now - startMs) / 1000;
-      if (!Number.isFinite(delta) || delta < 0 || seconds > Math.max(10, refreshSecs * 3)) continue;
-      // Rapid manual refreshes share a baseline with the next scheduled poll.
-      if (seconds < 0.5) {
-        slot.rateStartMs = startMs;
-        slot.rateStartBytes = startBytes;
-        slot.payloadBps = prior.payloadBps;
-      } else {
-        slot.payloadBps = delta / seconds;
-      }
+    if ((queue.activity ?? queue.status) !== "Downloading" || queue.paused || queue.quota_paused) return;
+    if (previous?.sampledAtMs == null) previous = null;
+    const sameJobs = queue.transfer_key === previous?.transfer_key;
+    queue.rate = sampleRate(sameJobs && previous?.rate, queue.download_counter, now, refreshSecs);
+    const priorSlots = new Map((previous?.slots || []).map((s) => [s.nzo_id, s]));
+    for (const slot of queue.slots || []) {
+      if ((slot.activity ?? slot.status) !== "Downloading") continue;
+      slot.rate = sampleRate(priorSlots.get(slot.nzo_id)?.rate, slot.bytes_downloaded, now, refreshSecs);
     }
   }
 
@@ -1912,6 +1925,9 @@
       // Keep fetching queue rows on Queue and periodically reconcile the status header.
       if (speedOnly && tab !== "queue" && state.queue && !refreshStatus) {
         state.queue.bytespersec = sseLastSnapshot.speed_bps;
+        if (state.queue.rate && state.queue.sampledAtMs != null) {
+          state.queue.rate = sampleRate(state.queue.rate, sseLastSnapshot.download_counter, performance.now(), prefs.refreshSecs);
+        }
         window.NZB_VIEWS_MAIN?.renderHeaderAndAuth();
         return;
       }
@@ -2083,6 +2099,7 @@
   let sseGen = 0;
   let sseReconnectTimer = null;
   let sseRefreshTimer = null;
+  let sseStallTimer = null;
   let sseLastRefreshAt = 0;
   let sseBackoffIndex = 0;
   let sseLastSnapshot = null;
@@ -2165,7 +2182,21 @@
       sseChanges.add("activity");
     }
     if (snap.state_seq !== prev.state_seq) sseChanges.add("queue");
-    if (snap.speed_bps !== prev.speed_bps && Number.isFinite(snap.speed_bps)) sseChanges.add("speed");
+    if (snap.download_counter !== prev.download_counter || (snap.speed_bps !== prev.speed_bps && Number.isFinite(snap.speed_bps))) {
+      sseChanges.add("speed");
+      // Identical snapshots are suppressed. Recheck once after the last
+      // transfer has left the short window, before the 15s reconciliation.
+      if (sseStallTimer) clearTimeout(sseStallTimer);
+      sseStallTimer = null;
+      if (snap.speed_bps === 0 && snap.active_downloads && Number.isFinite(snap.download_counter)) {
+        sseStallTimer = setTimeout(() => {
+          sseStallTimer = null;
+          if (!sseLastSnapshot?.active_downloads) return;
+          sseChanges.add("speed");
+          scheduleSseRefresh();
+        }, 3500);
+      }
+    }
     if (sseChanges.size) scheduleSseRefresh();
   }
 
@@ -2176,6 +2207,8 @@
       if (typeof clearTimeout === "function") clearTimeout(sseReconnectTimer);
       sseReconnectTimer = null;
     }
+    if (sseStallTimer) clearTimeout(sseStallTimer);
+    sseStallTimer = null;
     if (sseRefreshTimer) {
       if (typeof clearTimeout === "function") clearTimeout(sseRefreshTimer);
       sseRefreshTimer = null;

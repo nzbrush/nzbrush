@@ -56,7 +56,7 @@
   "Abort": "중단",
   "Stop post-processing and mark this job Failed. Files already published are kept.": "포스트 처리 중지하고 이 작업을 실패로 표시합니다. 이미 게시된 파일은 유지됩니다.",
   "Abort requested": "중단 요청됨",
-  "Downloaded payload since the previous sample": "이전 샘플 이후 다운로드된 플레이트 크기",
+  "Average download speed over the last 3 seconds": "최근 3초간 평균 다운로드 속도",
   "Downloaded {size}": "{size} 다운로드됨",
   "{pct}% · {done} / {total}": "{pct}% · {done} / {total}",
   "Unknown size": "크기 미상",

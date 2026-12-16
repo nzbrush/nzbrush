@@ -121,30 +121,34 @@
             ? I18N.t("Disconnected")
             : I18N.t("loading");
       }
+      if (etaEl) etaEl.title = "";
       for (const el of [speedEl, etaEl, remEl, diskEl, quotaEl, ppEl]) setMetric(el, "—", false);
       if (pauseReasonEl) pauseReasonEl.hidden = true;
     } else {
       const activity = q.activity || q.status || "Idle";
-      const downloading = activity === "Downloading";
+      const downloading = activity === "Downloading" && !q.paused && !q.quota_paused;
       const qStatus = I18N.stageLabel(activity);
       if (stateEl) {
         stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} · ${q.pause_int}` : qStatus;
       }
-      const bps = Number(q.bytespersec || 0);
+      const bps = downloading ? (q.rate ? q.rate.bps ?? 0 : Number(q.bytespersec || 0)) : 0;
+      const etaBps = q.rate?.etaBps ?? bps;
       const limited = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "";
       // Speed matters while data moves; a set limit is worth seeing even when idle.
       const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: q.speedlimit })}` : "";
-      setMetric(speedEl, `${I18N.formatSpeed(bps)}${limitTxt}`, downloading || bps > 0 || limited);
+      const speedText = downloading && q.rate && q.rate.bps == null ? "—" : I18N.formatSpeed(bps);
+      setMetric(speedEl, `${speedText}${limitTxt}`, downloading || bps > 0 || limited);
 
       const estimate = q.download_estimate === undefined ? q : q.download_estimate;
       let etaText = "—";
       if (estimate && estimate.bytes_total && downloading) {
-        if (bps < 1) etaText = I18N.t("etaUnknown");
-        else if (q.eta_known && estimate.bytes_left === q.bytes_left) etaText = q.timeleft;
-        else etaText = I18N.formatDuration(Math.ceil(estimate.bytes_left / bps));
+        if (etaBps < 1) etaText = I18N.t("etaUnknown");
+        else if (!q.rate && q.eta_known && estimate.bytes_left === q.bytes_left) etaText = q.timeleft;
+        else etaText = I18N.formatDuration(Math.ceil(estimate.bytes_left / etaBps));
       }
       setMetric(etaEl, etaText, downloading && etaText !== "—");
-      if (etaEl && q.eta_known && q.eta) etaEl.title = q.eta;
+      if (etaEl) etaEl.title = downloading && estimate && etaBps >= 1
+        ? I18N.formatTimestamp(Math.floor(Date.now() / 1000) + Math.ceil(estimate.bytes_left / etaBps)) : "";
 
       const hasWork = estimate?.bytes_total > 0;
       // Keep "1.60 GiB" on one line so a narrow tile wraps at the slash, never inside a size.
@@ -581,8 +585,8 @@
               const left = s.bytes_left;
               const unknownTotal = !(total > 0);
               const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
-              const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
-                ? I18N.formatSpeed(s.payloadBps) : "—";
+              const speed = q.sampledAtMs != null && Number.isFinite(s.rate?.bps)
+                ? I18N.formatSpeed(s.rate?.bps) : "—";
               let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
               // An ETA only means something for a job that will actually move; paused and
               // waiting rows show a dash instead of "Unknown".
@@ -592,7 +596,8 @@
                   pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total),
                 });
                 if (!unknownTotal && left <= 0) etaText = "0:00:00";
-                else if (!unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
+                else if (!unknownTotal && s.rate?.etaBps >= 1) etaText = I18N.formatDuration(Math.ceil(left / s.rate.etaBps));
+                else if (!unknownTotal && !s.rate && !q.paused && !q.quota_paused && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
                 else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
               }
               const prio = String(s.priority || "Normal");

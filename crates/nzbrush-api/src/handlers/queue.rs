@@ -396,6 +396,19 @@ pub(super) async fn handle_queue(
             )
         });
     let has_local_unpack = all_jobs.iter().any(is_local_unpack);
+    // Include off-page activity in the rate reset key without returning filtered job IDs.
+    let transfer_key = {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut transfer_ids: Vec<_> = all_jobs
+            .iter()
+            .filter(|j| j.status == JobStatus::Downloading && !is_local_unpack(j))
+            .map(|j| j.nzo_id.as_str())
+            .collect();
+        transfer_ids.sort_unstable();
+        let mut hasher = DefaultHasher::new();
+        transfer_ids.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
     let mut jobs = all_jobs;
     if let Some(cat) = params.get("cat").filter(|s| !s.is_empty() && *s != "*") {
         let cats: Vec<String> = cat
@@ -507,6 +520,8 @@ pub(super) async fn handle_queue(
         "quota_bytes": cfg_snap.download_quota_limit(),
         "quota_used_bytes": diag.quota_bytes_used,
         "bytespersec": bps,
+        "download_counter": diag.total_bytes_downloaded,
+        "transfer_key": transfer_key,
         "speed": queue_speed(bps, sabconnect),
         "timeleft": queue_timeleft,
         "eta": eta,
