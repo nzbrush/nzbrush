@@ -1,4 +1,4 @@
-name: NNTP regression probes
+name: Download and recovery regression probes
 on:
   push:
   pull_request:
@@ -16,7 +16,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --release -p nzbrush-testkit --test network_bench
+      - run: cargo test --locked --release -p nzbrush-testkit --test network_bench --test process_recovery
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tools/test_webui_i18n.cjs tools/test_webui_responsive.cjs
       - if: github.event_name == 'workflow_dispatch'
         env:
           NZB_BENCH_FULL: ${{ inputs.full && '1' || '0' }}
