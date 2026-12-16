@@ -867,6 +867,7 @@
       max,
       required = false,
       readonly = false,
+      disabled = false,
       autocomplete,
       accept,
       multiple = false,
@@ -882,6 +883,7 @@
     if (placeholder !== undefined && placeholder !== "") attrs.push(`placeholder="${esc(placeholder)}"`);
     if (inputStyle) attrs.push(`style="${esc(inputStyle)}"`);
     if (readonly) attrs.push("readonly");
+    if (disabled) attrs.push("disabled");
     if (required) attrs.push("required");
     const lblStyle = style ? ` style="${esc(style)}"` : "";
     const spanHtml = `<span>${labelHtml || esc(label)}</span>`;

@@ -80,7 +80,7 @@ enum Commands {
     Diagnose,
     /// Probe the HTTP /healthz endpoint (for container HEALTHCHECK and monitors)
     Healthcheck {
-        /// Health endpoint URL to probe (defaults to NZBRUSH_HEALTHCHECK_URL or derived from NZBRUSH_PORT/NZBRUSH_URL_BASE/config)
+        /// Health endpoint URL to probe (defaults to NZBRUSH_HEALTHCHECK_URL, active listener, or NZBRUSH_HOST/NZBRUSH_PORT/config fallback)
         #[arg(long)]
         url: Option<String>,
         /// Request timeout in seconds

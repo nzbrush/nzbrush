@@ -197,6 +197,9 @@
 
   function renderGeneral(host, cfg, lockBanner) {
     const m = cfg.misc || {};
+    const cliOverridden = new Set(Array.isArray(m.cli_overridden_fields) ? m.cli_overridden_fields : []);
+    const hostOverridden = cliOverridden.has("host");
+    const portOverridden = cliOverridden.has("port");
     const sessions = APP.state.sessions || [];
     const reconnectUrl = `${window.location.protocol}//${m.host || "127.0.0.1"}:${m.port || 8080}${m.url_base ? "/" + String(m.url_base).replace(/^\/+|\/+$/g, "") : ""}/`;
 
@@ -210,8 +213,8 @@
         <h2>${esc(I18N.t("General, Network & Access"))}</h2>
         <form id="cfg-general-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "g-host", param: "host", trim: true, label: I18N.t("Listen Host (Restart required)"), value: m.host || "127.0.0.1" })}
-            ${uiField({ id: "g-port", param: "port", trim: true, type: "number", min: 1, max: 65535, label: I18N.t("Listen Port (Restart required)"), value: m.port || 8080 })}
+            ${uiField({ id: "g-host", param: hostOverridden ? undefined : "host", disabled: hostOverridden, trim: true, label: hostOverridden ? I18N.t("Listen Host (CLI/env override)") : I18N.t("Listen Host (Restart required)"), value: m.host || "127.0.0.1" })}
+            ${uiField({ id: "g-port", param: portOverridden ? undefined : "port", disabled: portOverridden, trim: true, type: "number", min: 1, max: 65535, label: portOverridden ? I18N.t("Listen Port (CLI/env override)") : I18N.t("Listen Port (Restart required)"), value: m.port || 8080 })}
             ${uiField({ id: "g-urlbase", param: "url_base", trim: true, label: I18N.t("URL Base Prefix (Restart required)"), value: m.url_base || "", placeholder: "/nzbrush" })}
             ${uiSelect({ id: "g-exposure", param: "inet_exposure", label: I18N.t("External Access (inet_exposure)"), options: exposureOptions(), selected: Number(m.inet_exposure ?? 5) })}
             ${uiField({ id: "g-bwmax", param: "bandwidth_max", trim: true, label: I18N.t("Max Line Speed (bandwidth_max, e.g. 100M)"), value: m.bandwidth_max || "", placeholder: I18N.t("e.g. 50M or 0") })}
@@ -224,6 +227,7 @@
             ${uiField({ id: "g-refresh", param: "ui_refresh_secs", type: "number", min: 0, max: 3600, label: I18N.t("Default UI Refresh (secs, 0=off)"), value: m.ui_refresh_secs ?? 2 })}
           </div>
           ${uiCheck({ id: "g-lock", param: "config_lock", checked: !!m.config_lock, labelHtml: `${esc(I18N.t("Prevent configuration changes via the API or Web UI"))} (<code>config_lock</code>)` })}
+          ${cliOverridden.size > 0 ? `<div class="muted" id="g-cli-override-note">${esc(I18N.t("CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.", { fields: Array.from(cliOverridden).join(", ") }))}</div>` : ""}
           <div class="muted">${esc(I18N.t("Effective reconnect URL after network change:"))} <code class="mono" id="g-reconnect-preview">${esc(reconnectUrl)}</code></div>
           <div class="row"><button type="submit">${esc(I18N.t("Save General Settings"))}</button></div>
         </form>

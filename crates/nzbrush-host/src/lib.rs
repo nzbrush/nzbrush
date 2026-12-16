@@ -9,8 +9,87 @@ use nzbrush_engine::engine::NzbEngine;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Filename under `data_dir` holding the active HTTP listener endpoint while [`serve`] runs.
+pub const RUNTIME_LISTENER_FILENAME: &str = ".nzbrush-runtime-listener";
+
+static RUNTIME_LISTENER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Path to the active HTTP listener endpoint file inside `data_dir`.
+pub fn runtime_listener_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(RUNTIME_LISTENER_FILENAME)
+}
+
+/// Read the active HTTP listener address published by a running [`serve`] loop, if present and valid.
+pub fn read_runtime_listener(data_dir: &Path) -> Option<SocketAddr> {
+    let raw = std::fs::read_to_string(runtime_listener_path(data_dir)).ok()?;
+    parse_runtime_listener(&raw)
+}
+
+fn parse_runtime_listener(raw: &str) -> Option<SocketAddr> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(addr_str) = trimmed.strip_prefix("addr=") {
+            return addr_str.trim().parse::<SocketAddr>().ok();
+        }
+    }
+    None
+}
+
+struct RuntimeListenerGuard {
+    path: PathBuf,
+    contents: String,
+}
+
+impl RuntimeListenerGuard {
+    fn publish(data_dir: &Path, addr: SocketAddr) -> Option<Self> {
+        if let Err(err) = std::fs::create_dir_all(data_dir) {
+            tracing::warn!(
+                component = "host",
+                dir = %data_dir.display(),
+                error = %err,
+                "Failed to create data_dir for runtime listener metadata"
+            );
+            return None;
+        }
+        let path = runtime_listener_path(data_dir);
+        let pid = std::process::id();
+        let seq = RUNTIME_LISTENER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let contents = format!("addr={addr}\npid={pid}\nseq={seq}\n");
+        let tmp_path = data_dir.join(format!("{RUNTIME_LISTENER_FILENAME}.tmp.{pid}.{seq}"));
+        if let Err(err) = std::fs::write(&tmp_path, &contents) {
+            tracing::warn!(
+                component = "host",
+                path = %tmp_path.display(),
+                error = %err,
+                "Failed to write runtime listener metadata"
+            );
+            return None;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::warn!(
+                component = "host",
+                path = %path.display(),
+                error = %err,
+                "Failed to publish runtime listener metadata"
+            );
+            return None;
+        }
+        Some(Self { path, contents })
+    }
+}
+
+impl Drop for RuntimeListenerGuard {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.contents.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// How to run the engine.
 #[derive(Debug, Clone)]
@@ -92,12 +171,13 @@ pub async fn serve(
         let _ = engine.queue_repair();
 
         let api = ApiState::new(engine.clone());
-        let (http_addr, server_handle) = if opts.http {
+        let (http_addr, server_handle, listener_guard) = if opts.http {
             let (addr, handle) = spawn_http_server_with_state(api.clone(), &bind_addr).await?;
+            let guard = RuntimeListenerGuard::publish(&opts.data_dir, addr);
             tracing::info!("NZBrush listening on http://{}", addr);
-            (Some(addr), Some(handle))
+            (Some(addr), Some(handle), guard)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         // Report the run before the startup notifications, so a host that subscribes
@@ -157,6 +237,7 @@ pub async fn serve(
                 let _ = server_handle.await;
             }
         }
+        drop(listener_guard);
         engine.disconnect_idle_connections().await;
         logging_rt.flush();
 
@@ -226,7 +307,7 @@ mod tests {
         cfg.save_toml(&config_path).unwrap();
         let opts = ServeOptions {
             config_path,
-            data_dir,
+            data_dir: data_dir.clone(),
             host: Some("127.0.0.1".into()),
             port: Some(0),
             http: true,
@@ -243,11 +324,17 @@ mod tests {
                 let _ = step_tx.send(step);
             },
         );
+        let data_dir_for_drive = data_dir.clone();
         let drive = async move {
             let Lifecycle::Started(first) = next_step(&mut steps).await else {
                 panic!("expected Started");
             };
-            assert!(first.http_addr.is_some());
+            let first_addr = first.http_addr.expect("expected bound http_addr");
+            assert_eq!(
+                read_runtime_listener(&data_dir_for_drive),
+                Some(first_addr),
+                "runtime listener file must reflect the active bound address"
+            );
             let restart = HashMap::from([("mode".to_string(), "restart".to_string())]);
             let resp = call_api(&first.api, restart, None).await;
             assert_eq!(resp.status, 200, "{:?}", resp.body);
@@ -256,6 +343,14 @@ mod tests {
             let Lifecycle::Started(second) = next_step(&mut steps).await else {
                 panic!("expected Started after the restart");
             };
+            let second_addr = second
+                .http_addr
+                .expect("expected bound http_addr after restart");
+            assert_eq!(
+                read_runtime_listener(&data_dir_for_drive),
+                Some(second_addr),
+                "runtime listener file must update after restart"
+            );
             assert!(!Arc::ptr_eq(&first.engine, &second.engine));
             assert!(first.engine.is_shutdown_requested());
             let version = HashMap::from([("mode".to_string(), "version".to_string())]);
@@ -268,5 +363,10 @@ mod tests {
         let (result, second) = tokio::join!(run, drive);
         result.unwrap();
         assert!(second.engine.is_shutdown_requested());
+        assert_eq!(
+            read_runtime_listener(&data_dir),
+            None,
+            "runtime listener file must be removed after clean shutdown"
+        );
     }
 }

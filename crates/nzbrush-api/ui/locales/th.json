@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "ดูตัวอย่างการย้ายข้อมูลไม่สำเร็จ",
   "Failed to apply migration": "ดำเนินการย้ายข้อมูลไม่สำเร็จ",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "ย้ายข้อมูลเรียบร้อยแล้ว: นำเข้า {servers} เซิร์ฟเวอร์, {categories} หมวดหมู่, {sorting} กฎการจัดเรียง, {switches} การตั้งค่าสวิตช์",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "ตั้งค่าเสร็จสมบูรณ์! นำเข้า {servers} เซิร์ฟเวอร์, {categories} หมวดหมู่, {sorting} กฎการจัดเรียง และ {switches} การตั้งค่าสวิตช์แล้ว"
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "ตั้งค่าเสร็จสมบูรณ์! นำเข้า {servers} เซิร์ฟเวอร์, {categories} หมวดหมู่, {sorting} กฎการจัดเรียง และ {switches} การตั้งค่าสวิตช์แล้ว",
+  "Listen Host (CLI/env override)": "โฮสต์ที่รับฟัง (กำหนดทับด้วย CLI/env)",
+  "Listen Port (CLI/env override)": "พอร์ตที่รับฟัง (กำหนดทับด้วย CLI/env)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "มีการกำหนดทับด้วย CLI/ตัวแปรสภาพแวดล้อมสำหรับ: {fields} กรุณาแก้ไขพารามิเตอร์การเริ่มทำงานหรือตัวแปรสภาพแวดล้อมเพื่อเปลี่ยนการตั้งค่าเหล่านี้"
 }

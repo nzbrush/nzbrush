@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "Migratievoorbeeld mislukt",
   "Failed to apply migration": "Toepassen van migratie mislukt",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "Migratie toegepast: {servers} servers, {categories} categorieën, {sorting} sorteerregels, {switches} schakelaars geïmporteerd.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Instellen voltooid! {servers} servers, {categories} categorieën, {sorting} sorteerregels en {switches} schakelaars geïmporteerd."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Instellen voltooid! {servers} servers, {categories} categorieën, {sorting} sorteerregels en {switches} schakelaars geïmporteerd.",
+  "Listen Host (CLI/env override)": "Luisterhost (CLI/omgeving overschreven)",
+  "Listen Port (CLI/env override)": "Luisterpoort (CLI/omgeving overschreven)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "CLI-/omgevingsoverschrijving actief voor: {fields}. Werk opstartargumenten of omgevingsvariabelen bij om deze instellingen te wijzigen."
 }

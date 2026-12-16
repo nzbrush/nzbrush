@@ -1,20 +1,42 @@
 use anyhow::{bail, Context, Result};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_HEALTH_RESPONSE_BYTES: usize = 64 * 1024;
+const DEFAULT_HEALTHCHECK_HOST: &str = "127.0.0.1";
 const DEFAULT_HEALTHCHECK_PORT: u16 = 8080;
 
-fn normalize_url_base(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "/" {
-        String::new()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
+fn healthcheck_url_for_addr(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            if v4.ip().is_unspecified() {
+                format!("http://127.0.0.1:{}/healthz", v4.port())
+            } else {
+                format!("http://{}:{}/healthz", v4.ip(), v4.port())
+            }
+        }
+        SocketAddr::V6(v6) => {
+            if v6.ip().is_unspecified() {
+                format!("http://[::1]:{}/healthz", v6.port())
+            } else {
+                format!("http://[{}]:{}/healthz", v6.ip(), v6.port())
+            }
+        }
+    }
+}
+
+fn normalize_fallback_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" | "0.0.0.0" | "*" => DEFAULT_HEALTHCHECK_HOST.to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        _ if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) => {
+            format!("[{trimmed}]")
+        }
+        _ => trimmed.to_string(),
     }
 }
 
@@ -46,6 +68,13 @@ where
     {
         return Ok(env_url);
     }
+    if let Some(active_addr) = nzbrush_host::read_runtime_listener(data_dir) {
+        return Ok(healthcheck_url_for_addr(active_addr));
+    }
+
+    let env_host = get_env("NZBRUSH_HOST")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let env_port = match get_env("NZBRUSH_PORT")
         .map(|s| s.trim().to_string())
@@ -63,11 +92,7 @@ where
         None => None,
     };
 
-    let env_url_base = get_env("NZBRUSH_URL_BASE")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let loaded_cfg = if env_port.is_none() || env_url_base.is_none() {
+    let loaded_cfg = if env_host.is_none() || env_port.is_none() {
         let candidate_path = config_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| data_dir.join("nzbrush.toml"));
@@ -80,15 +105,15 @@ where
         None
     };
 
+    let raw_host = env_host
+        .or_else(|| loaded_cfg.as_ref().map(|cfg| cfg.host.clone()))
+        .unwrap_or_else(|| DEFAULT_HEALTHCHECK_HOST.to_string());
+    let host = normalize_fallback_host(&raw_host);
     let port = env_port
         .or_else(|| loaded_cfg.as_ref().map(|cfg| cfg.port))
         .unwrap_or(DEFAULT_HEALTHCHECK_PORT);
-    let raw_url_base = env_url_base
-        .or_else(|| loaded_cfg.as_ref().map(|cfg| cfg.url_base.clone()))
-        .unwrap_or_default();
-    let url_base = normalize_url_base(&raw_url_base);
 
-    Ok(format!("http://127.0.0.1:{port}{url_base}/healthz"))
+    Ok(format!("http://{host}:{port}/healthz"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -415,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_healthcheck_url_honors_explicit_env_and_config_precedence() {
+    fn resolve_healthcheck_url_honors_explicit_runtime_env_and_config_precedence() {
         use nzbrush_core::config::Config;
         use std::collections::HashMap;
 
@@ -423,20 +448,24 @@ mod tests {
         let data_dir = tmp.path().join("data");
         let cfg_path = data_dir.join("nzbrush.toml");
         let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.host = "0.0.0.0".into();
         cfg.port = 9191;
         cfg.url_base = "/nzbrush/".into();
         cfg.save_toml(&cfg_path).unwrap();
 
+        let runtime_path = nzbrush_host::runtime_listener_path(&data_dir);
+        std::fs::write(&runtime_path, "addr=0.0.0.0:8080\npid=42\nseq=1\n").unwrap();
+
         let empty_env = |_k: &str| None;
 
-        // 1. Explicit --url wins over everything.
+        // 1. Explicit --url wins over everything (including runtime listener & env).
         let mut env_all = HashMap::from([
             (
                 "NZBRUSH_HEALTHCHECK_URL",
                 "http://127.0.0.1:7777/custom/healthz".to_string(),
             ),
+            ("NZBRUSH_HOST", "127.0.0.2".to_string()),
             ("NZBRUSH_PORT", "6666".to_string()),
-            ("NZBRUSH_URL_BASE", "/env".to_string()),
         ]);
         let url = resolve_healthcheck_url_with_env(
             Some("http://127.0.0.1:9999/explicit/healthz"),
@@ -454,58 +483,64 @@ mod tests {
         .unwrap();
         assert_eq!(url, "http://127.0.0.1:7777/custom/healthz");
 
-        // 3. NZBRUSH_PORT + NZBRUSH_URL_BASE win when NZBRUSH_HEALTHCHECK_URL is empty/unset.
+        // 3. Active runtime listener wins over NZBRUSH_HOST/NZBRUSH_PORT and pending TOML changes,
+        //    probing root /healthz without depending on url_base.
         env_all.insert("NZBRUSH_HEALTHCHECK_URL", "   ".into());
         let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
             env_all.get(k).cloned()
         })
         .unwrap();
-        assert_eq!(url, "http://127.0.0.1:6666/env/healthz");
+        assert_eq!(url, "http://127.0.0.1:8080/healthz");
 
-        // Leading/trailing slash normalization for NZBRUSH_URL_BASE.
-        env_all.insert("NZBRUSH_URL_BASE", "sub/path/".into());
+        // IPv6 unspecified runtime listener maps to [::1]; specific IPv4/IPv6 addresses are preserved.
+        std::fs::write(&runtime_path, "addr=[::]:8081\npid=42\nseq=2\n").unwrap();
+        let url =
+            resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, empty_env).unwrap();
+        assert_eq!(url, "http://[::1]:8081/healthz");
+
+        std::fs::write(&runtime_path, "addr=127.0.0.2:8082\npid=42\nseq=3\n").unwrap();
+        let url =
+            resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, empty_env).unwrap();
+        assert_eq!(url, "http://127.0.0.2:8082/healthz");
+
+        // 4. Without a runtime listener file, NZBRUSH_HOST + NZBRUSH_PORT win over static config.
+        std::fs::remove_file(&runtime_path).unwrap();
         let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
             env_all.get(k).cloned()
         })
         .unwrap();
-        assert_eq!(url, "http://127.0.0.1:6666/sub/path/healthz");
+        assert_eq!(url, "http://127.0.0.2:6666/healthz");
 
-        env_all.insert("NZBRUSH_URL_BASE", "/".into());
+        // NZBRUSH_PORT alone overrides config port while normalizing config host and probing root /healthz.
+        env_all.remove("NZBRUSH_HOST");
         let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
             env_all.get(k).cloned()
         })
         .unwrap();
         assert_eq!(url, "http://127.0.0.1:6666/healthz");
 
-        // 4. NZBRUSH_PORT overrides config port while still honoring config url_base.
-        env_all.remove("NZBRUSH_URL_BASE");
-        let url = resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |k| {
-            env_all.get(k).cloned()
-        })
-        .unwrap();
-        assert_eq!(url, "http://127.0.0.1:6666/nzbrush/healthz");
-
-        // 5. Reads port + url_base from --data-dir/nzbrush.toml when env vars are unset.
+        // 5. Reads host + port from --data-dir/nzbrush.toml when env vars are unset (ignores url_base).
         let url = resolve_healthcheck_url_with_env(None, None, &data_dir, empty_env).unwrap();
-        assert_eq!(url, "http://127.0.0.1:9191/nzbrush/healthz");
+        assert_eq!(url, "http://127.0.0.1:9191/healthz");
 
-        // Also reads from explicit --config path outside data_dir.
+        // Also reads from explicit --config path outside data_dir, bracketing IPv6 hosts.
         let alt_cfg_path = tmp.path().join("custom.toml");
         let mut alt_cfg = Config::with_base_dir(&data_dir);
+        alt_cfg.host = "::".into();
         alt_cfg.port = 9292;
-        alt_cfg.url_base = String::new();
+        alt_cfg.url_base = "/ignored".into();
         alt_cfg.save_toml(&alt_cfg_path).unwrap();
         let url =
             resolve_healthcheck_url_with_env(None, Some(&alt_cfg_path), tmp.path(), empty_env)
                 .unwrap();
-        assert_eq!(url, "http://127.0.0.1:9292/healthz");
+        assert_eq!(url, "http://[::1]:9292/healthz");
 
-        // 6. Falls back to default 8080 with empty url_base when no config exists.
+        // 6. Falls back to default 127.0.0.1:8080/healthz when no config exists.
         let missing_dir = tmp.path().join("missing");
         let url = resolve_healthcheck_url_with_env(None, None, &missing_dir, empty_env).unwrap();
         assert_eq!(url, "http://127.0.0.1:8080/healthz");
 
-        // 7. Rejects invalid or zero NZBRUSH_PORT.
+        // 7. Rejects invalid or zero NZBRUSH_PORT when falling back to env/config.
         assert!(
             resolve_healthcheck_url_with_env(None, None, &missing_dir, |k| {
                 (k == "NZBRUSH_PORT").then(|| "not-a-port".to_string())
@@ -518,5 +553,72 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn healthcheck_keeps_probing_active_listener_after_pending_port_and_url_base_edit() {
+        use nzbrush_core::config::Config;
+        use nzbrush_host::{serve, Lifecycle, ServeOptions};
+        use tokio::sync::{mpsc, oneshot};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_path = data_dir.join("nzbrush.toml");
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 0;
+        cfg.save_toml(&cfg_path).unwrap();
+
+        let opts = ServeOptions {
+            config_path: cfg_path.clone(),
+            data_dir: data_dir.clone(),
+            host: None,
+            port: None,
+            http: true,
+        };
+
+        let (step_tx, mut steps) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let run = serve(
+            &opts,
+            async {
+                let _ = stop_rx.await;
+            },
+            move |step| {
+                let _ = step_tx.send(step);
+            },
+        );
+        let drive = async move {
+            let Lifecycle::Started(running) =
+                tokio::time::timeout(Duration::from_secs(30), steps.recv())
+                    .await
+                    .expect("serve start timed out")
+                    .expect("serve exited early")
+            else {
+                panic!("expected Started");
+            };
+            let bound = running.http_addr.expect("expected active HTTP listener");
+
+            // Persist a pending-restart port and url_base edit to disk without restarting.
+            let mut edited = Config::load_toml(&cfg_path).unwrap();
+            edited.port = if bound.port() == 59999 { 59998 } else { 59999 };
+            edited.url_base = "/pending-prefix".into();
+            edited.save_toml(&cfg_path).unwrap();
+
+            let resolved =
+                resolve_healthcheck_url_with_env(None, Some(&cfg_path), &data_dir, |_| None)
+                    .unwrap();
+            assert_eq!(
+                resolved,
+                format!("http://127.0.0.1:{}/healthz", bound.port())
+            );
+            run_healthcheck(&resolved, 5)
+                .await
+                .expect("healthcheck should keep succeeding against active listener");
+
+            stop_tx.send(()).unwrap();
+        };
+        let (res, _) = tokio::join!(run, drive);
+        res.unwrap();
     }
 }

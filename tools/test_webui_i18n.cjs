@@ -228,6 +228,8 @@ function createWebUiHarness() {
         return [];
       },
       appendChild() {},
+      append() {},
+      replaceChildren() {},
       scrollIntoView() {},
       focus() {},
       classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
@@ -286,6 +288,7 @@ function createWebUiHarness() {
   vm.runInContext(read("i18n.js"), context);
   vm.runInContext(read("core.js"), context);
   vm.runInContext(read("views-main.js"), context);
+  vm.runInContext(read("views-config.js"), context);
   return {
     window,
     document,
@@ -632,4 +635,57 @@ test("addSelectedSearchItems stops immediately on identity change mid-batch and 
   assert.deepEqual(addurlCalls, ["tok-1", "tok-new", "tok-401-a"]);
   assert.equal(getEl("btn-search-add-selected").disabled, false);
   assert.equal(toasts.length, 1);
+});
+
+test("config general view exposes CLI/env overridden listener fields as disabled and non-submittable", () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const cfgViews = window.NZB_VIEWS_CONFIG;
+
+  app.state.route.configSection = "general";
+  app.state.sessions = [];
+  app.state.config = {
+    misc: {
+      host: "0.0.0.0",
+      port: 9090,
+      url_base: "",
+      inet_exposure: 5,
+      language: "en",
+      cli_overridden_fields: ["host", "port"],
+      pending_restart: false,
+      pending_restart_fields: [],
+    },
+  };
+
+  cfgViews.renderConfig();
+  const htmlOverridden = getEl("config-content").innerHTML;
+  assert.match(htmlOverridden, /Listen Host \(CLI\/env override\)/);
+  assert.match(htmlOverridden, /Listen Port \(CLI\/env override\)/);
+  assert.match(htmlOverridden, /id="g-host"[^>]*disabled/);
+  assert.match(htmlOverridden, /id="g-port"[^>]*disabled/);
+  assert.doesNotMatch(htmlOverridden, /id="g-host"[^>]*data-param="host"/);
+  assert.doesNotMatch(htmlOverridden, /id="g-port"[^>]*data-param="port"/);
+  assert.match(htmlOverridden, /id="g-cli-override-note"[^>]*>CLI\/environment override active for: host, port\./);
+
+  // When no CLI overrides are active, fields remain editable with Restart required labels.
+  app.state.config = {
+    misc: {
+      host: "127.0.0.1",
+      port: 8080,
+      url_base: "",
+      inet_exposure: 5,
+      language: "en",
+      cli_overridden_fields: [],
+      pending_restart: false,
+      pending_restart_fields: [],
+    },
+  };
+  cfgViews.renderConfig();
+  const htmlNormal = getEl("config-content").innerHTML;
+  assert.match(htmlNormal, /Listen Host \(Restart required\)/);
+  assert.match(htmlNormal, /Listen Port \(Restart required\)/);
+  assert.match(htmlNormal, /id="g-host"[^>]*data-param="host"/);
+  assert.match(htmlNormal, /id="g-port"[^>]*data-param="port"/);
+  assert.doesNotMatch(htmlNormal, /id="g-host"[^>]*disabled/);
+  assert.doesNotMatch(htmlNormal, /id="g-cli-override-note"/);
 });

@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "Error al previsualizar la migración",
   "Failed to apply migration": "Error al aplicar la migración",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "Migración aplicada: {servers} servidores, {categories} categorías, {sorting} reglas de ordenación, {switches} interruptores importados.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "¡Configuración completada! Se importaron {servers} servidores, {categories} categorías, {sorting} reglas de ordenación y {switches} interruptores."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "¡Configuración completada! Se importaron {servers} servidores, {categories} categorías, {sorting} reglas de ordenación y {switches} interruptores.",
+  "Listen Host (CLI/env override)": "Host de escucha (anulado por CLI/entorno)",
+  "Listen Port (CLI/env override)": "Puerto de escucha (anulado por CLI/entorno)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "Anulación por CLI/entorno activa para: {fields}. Actualice los argumentos de inicio o las variables de entorno para cambiar estos ajustes."
 }

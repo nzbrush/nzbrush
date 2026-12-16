@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "预览迁移失败",
   "Failed to apply migration": "应用迁移失败",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "迁移已应用：导入 {servers} 个服务商、{categories} 个分类、{sorting} 条排序规则、{switches} 项开关。",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "设置完成！已导入 {servers} 个服务商、{categories} 个分类、{sorting} 条排序规则和 {switches} 项开关。"
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "设置完成！已导入 {servers} 个服务商、{categories} 个分类、{sorting} 条排序规则和 {switches} 项开关。",
+  "Listen Host (CLI/env override)": "监听主机（由 CLI/环境变量覆盖）",
+  "Listen Port (CLI/env override)": "监听端口（由 CLI/环境变量覆盖）",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "以下设置正由 CLI 参数或环境变量覆盖：{fields}。如需修改，请更新启动参数或环境变量。"
 }

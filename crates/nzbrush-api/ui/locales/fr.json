@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "Échec de l’aperçu de la migration",
   "Failed to apply migration": "Échec de l’application de la migration",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "Migration appliquée : {servers} serveurs, {categories} catégories, {sorting} règles de tri, {switches} options importées.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Configuration terminée ! {servers} serveurs, {categories} catégories, {sorting} règles de tri et {switches} options importées."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Configuration terminée ! {servers} serveurs, {categories} catégories, {sorting} règles de tri et {switches} options importées.",
+  "Listen Host (CLI/env override)": "Hôte d'écoute (surchargé par CLI/env)",
+  "Listen Port (CLI/env override)": "Port d'écoute (surchargé par CLI/env)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "Surcharge CLI/environnement active pour : {fields}. Modifiez les arguments de lancement ou les variables d'environnement pour changer ces paramètres."
 }

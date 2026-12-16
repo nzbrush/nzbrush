@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "마이그레이션 미리보기 실패",
   "Failed to apply migration": "마이그레이션 적용 실패",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "마이그레이션 적용됨: 서버 {servers}개, 카테고리 {categories}개, 정렬 규칙 {sorting}개, 스위치 {switches}개 가져옴.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "설정 완료! 서버 {servers}개, 카테고리 {categories}개, 정렬 규칙 {sorting}개, 스위치 {switches}개를 가져왔습니다."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "설정 완료! 서버 {servers}개, 카테고리 {categories}개, 정렬 규칙 {sorting}개, 스위치 {switches}개를 가져왔습니다.",
+  "Listen Host (CLI/env override)": "수신 호스트 (CLI/환경 변수 재정의)",
+  "Listen Port (CLI/env override)": "수신 포트 (CLI/환경 변수 재정의)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "다음 항목에 CLI/환경 변수 재정의가 적용 중입니다: {fields}. 이 설정을 변경하려면 실행 인자나 환경 변수를 수정하세요."
 }

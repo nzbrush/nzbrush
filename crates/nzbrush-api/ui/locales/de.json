@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "Migrationsvorschau fehlgeschlagen",
   "Failed to apply migration": "Migration konnte nicht angewendet werden",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "Migration angewendet: {servers} Server, {categories} Kategorien, {sorting} Sortierregeln, {switches} Schalter importiert.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Einrichtung abgeschlossen! {servers} Server, {categories} Kategorien, {sorting} Sortierregeln und {switches} Schalter wurden importiert."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Einrichtung abgeschlossen! {servers} Server, {categories} Kategorien, {sorting} Sortierregeln und {switches} Schalter wurden importiert.",
+  "Listen Host (CLI/env override)": "Listen-Host (CLI-/Umgebungsüberschreibung)",
+  "Listen Port (CLI/env override)": "Listen-Port (CLI-/Umgebungsüberschreibung)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "CLI-/Umgebungsüberschreibung aktiv für: {fields}. Aktualisieren Sie Startparameter oder Umgebungsvariablen, um diese Einstellungen zu ändern."
 }

@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "預覽遷移失敗",
   "Failed to apply migration": "套用遷移失敗",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "遷移已套用：匯入 {servers} 個服務商、{categories} 個分類、{sorting} 條排序規則、{switches} 項開關。",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "設定完成！已匯入 {servers} 個服務商、{categories} 個分類、{sorting} 條排序規則與 {switches} 項開關。"
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "設定完成！已匯入 {servers} 個服務商、{categories} 個分類、{sorting} 條排序規則與 {switches} 項開關。",
+  "Listen Host (CLI/env override)": "監聽主機（由 CLI/環境變數覆寫）",
+  "Listen Port (CLI/env override)": "監聽連接埠（由 CLI/環境變數覆寫）",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "以下設定正由 CLI 參數或環境變數覆寫：{fields}。如需修改，請更新啟動參數或環境變數。"
 }

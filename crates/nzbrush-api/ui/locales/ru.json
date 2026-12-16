@@ -1160,5 +1160,8 @@
   "Failed to preview migration": "Не удалось выполнить предпросмотр миграции",
   "Failed to apply migration": "Не удалось применить миграцию",
   "Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.": "Миграция применена: серверов — {servers}, категорий — {categories}, правил сортировки — {sorting}, переключателей — {switches}.",
-  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Настройка завершена! Импортировано: серверов — {servers}, категорий — {categories}, правил сортировки — {sorting}, переключателей — {switches}."
+  "Setup complete! Imported {servers} servers, {categories} categories, {sorting} sorting rules, and {switches} switches.": "Настройка завершена! Импортировано: серверов — {servers}, категорий — {categories}, правил сортировки — {sorting}, переключателей — {switches}.",
+  "Listen Host (CLI/env override)": "Хост прослушивания (переопределён CLI/env)",
+  "Listen Port (CLI/env override)": "Порт прослушивания (переопределён CLI/env)",
+  "CLI/environment override active for: {fields}. Update launch arguments or environment variables to change these settings.": "Активно переопределение CLI/переменных окружения для: {fields}. Измените аргументы запуска или переменные окружения, чтобы поменять эти параметры."
 }
