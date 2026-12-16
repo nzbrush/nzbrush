@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "パスワードを入力して展開",
   "Enter Password & Retry": "パスワードを入力して再試行",
   "Please enter an archive password.": "アーカイブパスワードを入力してください。",
-  "Password saved; resuming “{name}”": "パスワードを保存しました。「{name}」を再開中"
+  "Password saved; resuming “{name}”": "パスワードを保存しました。「{name}」を再開中",
+  "Selected job(s) are already in position.": "選択したジョブはすでにその位置にあります。"
 }

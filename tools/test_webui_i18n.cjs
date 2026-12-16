@@ -1572,7 +1572,7 @@ test("queue ETA distinguishes a baseline from measured zero throughput", () => {
 });
 
 test("queue quick reordering supports menu/keyboard/batch moves, multi-drag, SSE deferral and tier protection", async () => {
-  const { window, getEl, fireDomReady } = createWebUiHarness();
+  const { window, document, getEl, fireDomReady } = createWebUiHarness();
   fireDomReady();
   const app = window.NZB_APP;
   const views = window.NZB_VIEWS_MAIN;
@@ -1622,21 +1622,49 @@ test("queue quick reordering supports menu/keyboard/batch moves, multi-drag, SSE
   await menu.find((m) => m.label === "Move down").onSelect({});
   assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-1", value2: "down" }, "POST"]);
 
-  // Keyboard ArrowUp / Home on `.q-drag-handle` dispatches queue move and re-focuses handle.
-  let focusedHandle = false;
+  // Keyboard ArrowUp / Home on `.q-drag-handle` dispatches queue move, survives SSE re-renders,
+  // and never steals focus if user moved focus to another input while the move request was in flight.
+  let focusedHandleOpts = null;
   const qBody = getEl("queue-body");
-  qBody.querySelector = (sel) =>
-    sel.includes('data-drag-id="j-2"') ? { dataset: { dragId: "j-2" }, focus() { focusedHandle = true; }, classList: { add() {}, remove() {} } } : null;
   const handleJ2 = {
     disabled: false,
+    isConnected: true,
     dataset: { dragId: "j-2" },
+    focus(opts) { focusedHandleOpts = opts ? JSON.parse(JSON.stringify(opts)) : true; },
+    classList: { add() {}, remove() {} },
     closest: (sel) => (sel === ".q-drag-handle" ? handleJ2 : null),
   };
+  qBody.querySelector = (sel) => (sel.includes('data-drag-id="j-2"') ? handleJ2 : null);
+  window.NZB_APP; // ensure reference
   await qBody.dispatch("keydown", { key: "Home", target: handleJ2 });
   assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-2", value2: "top" }, "POST"]);
-  assert.equal(focusedHandle, true);
+  assert.deepEqual(focusedHandleOpts, { preventScroll: true });
 
-  // Batch selection bar Move to Top / Up / Down / Bottom.
+  // Background SSE tick while `.q-drag-handle` holds focus preserves handle focus across tbody replacement.
+  focusedHandleOpts = null;
+  qBody.contains = (el) => el === handleJ2;
+  document.activeElement = handleJ2;
+  app.state.queue.slots[0].bytes_downloaded = 250;
+  app.state.queue.slots[0].bytes_left = 750;
+  views.renderQueue();
+  assert.deepEqual(focusedHandleOpts, { preventScroll: true });
+
+  // If user moves focus to `#queue-search-input` while `runQueueAction` is awaiting network,
+  // completion must NOT steal focus back to `.q-drag-handle`.
+  focusedHandleOpts = null;
+  const searchBox = getEl("queue-search-input");
+  searchBox.isConnected = true;
+  const origApi = app.apiRequest;
+  app.apiRequest = async (mode, params, opts) => {
+    document.activeElement = searchBox;
+    return origApi(mode, params, opts);
+  };
+  await qBody.dispatch("keydown", { key: "ArrowUp", target: handleJ2 });
+  assert.equal(focusedHandleOpts, null);
+  app.apiRequest = origApi;
+  document.activeElement = null;
+
+  // Batch selection bar Move to Top / Up / Down / Bottom uses `d.moved` and reports already-in-position when `moved === 0`.
   app.state.selectedQueueIds.add("j-1");
   app.state.selectedQueueIds.add("j-2");
   views.renderQueue();
@@ -1652,6 +1680,24 @@ test("queue quick reordering supports menu/keyboard/batch moves, multi-drag, SSE
     assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-1,j-2", value2: dir }, "POST"]);
     assert.equal(toasts.pop()[0], expectedToast);
   }
+  // P3-01 regression: `updated=2, moved=1` reports 1 moved; `updated=2, moved=0` reports already in position.
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push(JSON.parse(JSON.stringify([mode, params, opts && opts.method])));
+    return { ok: true, httpStatus: 200, data: { status: true, updated: 2, moved: 1, total: 2, failed_ids: [] } };
+  };
+  getEl("btn-q-batch-top").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(toasts.pop()[0], "Moved 1 job(s) to top.");
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push(JSON.parse(JSON.stringify([mode, params, opts && opts.method])));
+    return { ok: true, httpStatus: 200, data: { status: true, updated: 2, moved: 0, total: 2, failed_ids: [] } };
+  };
+  getEl("btn-q-batch-top").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(toasts.pop()[0], "Selected job(s) are already in position.");
+  app.apiRequest = origApi;
 
   // Multi-selected drag-and-drop defers live SSE DOM replacement mid-drag and drops relative to target ID.
   const makeRow = (id, prio, movable = "1") => ({
@@ -1694,6 +1740,33 @@ test("queue quick reordering supports menu/keyboard/batch moves, multi-drag, SSE
   await qBody.dispatch("drop", { target: rowJ1, clientY: 105 });
   assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-2,j-3", value2: "before:j-1" }, "POST"]);
   assert.ok(refreshes > 0);
+
+  // P2-01 regression: dropping a contiguous (`j-2,j-3`) or non-contiguous (`j-1,j-3`) selection
+  // onto ANY member of the selected set itself (before or after) is a pure no-op (0 API calls, 0 drop class).
+  const rowJ3 = makeRow("j-3", "Normal");
+  const addedDropClasses = [];
+  rowJ1.classList.add = (c) => addedDropClasses.push(["j-1", c]);
+  rowJ3.classList.add = (c) => addedDropClasses.push(["j-3", c]);
+  const callsBeforeSelfDrop = calls.length;
+  // Contiguous `[j-2, j-3]`: drag from `j-2`, drop onto `j-3` (top & bottom half).
+  qBody.dispatch("dragstart", { target: dragHandleJ2, dataTransfer: dt });
+  qBody.dispatch("dragover", { target: rowJ3, clientY: 105, dataTransfer: dt });
+  await qBody.dispatch("drop", { target: rowJ3, clientY: 105 });
+  // Non-contiguous `[j-1, j-3]`: drag from `j-3`, drop onto `j-1` top half (`before:j-1`).
+  app.state.selectedQueueIds.clear();
+  app.state.selectedQueueIds.add("j-1");
+  app.state.selectedQueueIds.add("j-3");
+  views.renderQueue();
+  const dragHandleJ3 = {
+    disabled: false,
+    dataset: { dragId: "j-3" },
+    closest: (sel) => (sel === ".q-drag-handle" ? dragHandleJ3 : sel === "tr[data-nzo-id]" ? rowJ3 : null),
+  };
+  qBody.dispatch("dragstart", { target: dragHandleJ3, dataTransfer: dt });
+  qBody.dispatch("dragover", { target: rowJ1, clientY: 105, dataTransfer: dt });
+  await qBody.dispatch("drop", { target: rowJ1, clientY: 105 });
+  assert.equal(calls.length, callsBeforeSelfDrop);
+  assert.deepEqual(addedDropClasses.filter(([, c]) => c.startsWith("q-drop-")), []);
 });
 
 test("inline password remediation unlocks paused queue and failed history jobs while preserving space-padded drafts across SSE", async () => {

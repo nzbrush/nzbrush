@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "Wachtwoord invoeren & uitpakken",
   "Enter Password & Retry": "Wachtwoord invoeren & opnieuw proberen",
   "Please enter an archive password.": "Voer een archiefwachtwoord in.",
-  "Password saved; resuming “{name}”": "Wachtwoord opgeslagen; ‘{name}’ wordt hervat"
+  "Password saved; resuming “{name}”": "Wachtwoord opgeslagen; ‘{name}’ wordt hervat",
+  "Selected job(s) are already in position.": "Geselecteerde taak/taken staan al op deze positie."
 }

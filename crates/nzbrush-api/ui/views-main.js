@@ -526,6 +526,32 @@
     return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Enter decryption password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="ok sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
   }
 
+  function captureActiveDragHandle(tbody) {
+    const ae = document.activeElement;
+    if (!ae || !ae.dataset || !ae.dataset.dragId) return null;
+    if (tbody && typeof tbody.contains === "function" && !tbody.contains(ae)) return null;
+    return String(ae.dataset.dragId);
+  }
+
+  function focusQueueDragHandle(tbody, id) {
+    if (!id) return;
+    const scoped =
+      tbody && typeof tbody.querySelector === "function"
+        ? tbody.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`)
+        : null;
+    const el =
+      (scoped && scoped.dataset && scoped.dataset.dragId === id ? scoped : null) ||
+      document.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`);
+    if (!el || el.disabled || typeof el.focus !== "function") return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {}
+    }
+  }
+
   function captureActivePwSelection(scopePrefix, tbody) {
     const ae = document.activeElement;
     if (!ae || !ae.dataset || !ae.dataset.pwInput) return null;
@@ -1040,9 +1066,11 @@
         pendingQueueRenderAfterCompose = true;
       } else if (nextQueueHtml !== lastQueueBodyHtml) {
         const savedPwSel = captureActivePwSelection("q:", tbody);
+        const savedDragId = savedPwSel ? null : captureActiveDragHandle(tbody);
         lastQueueBodyHtml = nextQueueHtml;
         tbody.innerHTML = nextQueueHtml;
         restoreActivePwSelection(tbody, savedPwSel);
+        if (savedDragId) focusQueueDragHandle(tbody, savedDragId);
       }
     }
 
@@ -3513,7 +3541,7 @@
         const total = d.total;
         const failed = Math.max(0, total - updated);
         if (updated === total && total > 0) {
-          if (okToastFn) APP.showToast(okToastFn(updated, total), "ok");
+          if (okToastFn) APP.showToast(okToastFn(updated, total, d), "ok");
         } else if (updated > 0) {
           APP.showToast(
             I18N.t("Updated {updated} of {total} job(s); {failed} could not be updated.", {
@@ -3535,7 +3563,7 @@
       } else if (!r.ok) {
         APP.showToast(r.error, "danger", true);
       } else if (okToastFn) {
-        APP.showToast(okToastFn(ids.length, ids.length), "ok");
+        APP.showToast(okToastFn(ids.length, ids.length, d), "ok");
       }
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
@@ -3550,35 +3578,40 @@
         I18N.t("Resumed {n} job(s).", { n: updated })
       )
     );
+    function formatBatchMoveToast(d, updated, movedKey) {
+      const moved = d && typeof d.moved === "number" ? d.moved : updated;
+      if (moved <= 0) return I18N.t("Selected job(s) are already in position.");
+      return I18N.t(movedKey, { n: moved });
+    }
     const btnQBatchTop = document.getElementById("btn-q-batch-top");
     if (btnQBatchTop) {
       btnQBatchTop.addEventListener("click", () =>
-        runQueueBatchMutation({ name: "move", value2: "top" }, (updated) =>
-          I18N.t("Moved {n} job(s) to top.", { n: updated })
+        runQueueBatchMutation({ name: "move", value2: "top" }, (updated, _total, d) =>
+          formatBatchMoveToast(d, updated, "Moved {n} job(s) to top.")
         )
       );
     }
     const btnQBatchUp = document.getElementById("btn-q-batch-up");
     if (btnQBatchUp) {
       btnQBatchUp.addEventListener("click", () =>
-        runQueueBatchMutation({ name: "move", value2: "up" }, (updated) =>
-          I18N.t("Moved {n} job(s) up.", { n: updated })
+        runQueueBatchMutation({ name: "move", value2: "up" }, (updated, _total, d) =>
+          formatBatchMoveToast(d, updated, "Moved {n} job(s) up.")
         )
       );
     }
     const btnQBatchDown = document.getElementById("btn-q-batch-down");
     if (btnQBatchDown) {
       btnQBatchDown.addEventListener("click", () =>
-        runQueueBatchMutation({ name: "move", value2: "down" }, (updated) =>
-          I18N.t("Moved {n} job(s) down.", { n: updated })
+        runQueueBatchMutation({ name: "move", value2: "down" }, (updated, _total, d) =>
+          formatBatchMoveToast(d, updated, "Moved {n} job(s) down.")
         )
       );
     }
     const btnQBatchBottom = document.getElementById("btn-q-batch-bottom");
     if (btnQBatchBottom) {
       btnQBatchBottom.addEventListener("click", () =>
-        runQueueBatchMutation({ name: "move", value2: "bottom" }, (updated) =>
-          I18N.t("Moved {n} job(s) to bottom.", { n: updated })
+        runQueueBatchMutation({ name: "move", value2: "bottom" }, (updated, _total, d) =>
+          formatBatchMoveToast(d, updated, "Moved {n} job(s) to bottom.")
         )
       );
     }
@@ -3656,21 +3689,15 @@
           : canSlotMoveDown(slot, totalCount, idx);
       if (!allowed) return;
       await runQueueAction(dir, id, handle);
-      const scopedHandle =
-        typeof qBody.querySelector === "function"
-          ? qBody.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`)
-          : null;
-      const nextHandle =
-        (scopedHandle && scopedHandle.dataset && scopedHandle.dataset.dragId === id ? scopedHandle : null) ||
-        document.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`);
-      if (nextHandle && typeof nextHandle.focus === "function") {
-        try {
-          nextHandle.focus({ preventScroll: true });
-        } catch {
-          try {
-            nextHandle.focus();
-          } catch {}
-        }
+      const ae = document.activeElement;
+      const focusMovedElsewhere =
+        ae &&
+        ae !== document.body &&
+        ae !== handle &&
+        (!ae.dataset || ae.dataset.dragId !== id) &&
+        ae.isConnected !== false;
+      if (!focusMovedElsewhere) {
+        focusQueueDragHandle(qBody, id);
       }
     });
     qBody.addEventListener("dragstart", (ev) => {
@@ -3756,8 +3783,7 @@
       }
       clearQueueDropIndicators(qBody);
       const isSelfNoop =
-        (activeQueueDrag.ids.length === 1 && activeQueueDrag.ids[0] === targetId) ||
-        targetId === activeQueueDrag.primaryId;
+        activeQueueDrag.ids.includes(targetId) || targetId === activeQueueDrag.primaryId;
       if (!isSelfNoop && tr.classList) {
         tr.classList.add(pos === "before" ? "q-drop-before" : "q-drop-after");
       }
@@ -3799,7 +3825,7 @@
         }
       }
       finishQueueDrag(qBody, true);
-      if ((drag.ids.length === 1 && drag.ids[0] === targetId) || targetId === drag.primaryId) {
+      if (drag.ids.includes(targetId) || targetId === drag.primaryId) {
         return;
       }
       const reqIdentitySeq = APP.getIdentitySeq();

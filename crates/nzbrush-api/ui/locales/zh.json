@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "输入密码并解压",
   "Enter Password & Retry": "输入密码并重试",
   "Please enter an archive password.": "请输入压缩包密码。",
-  "Password saved; resuming “{name}”": "密码已保存，正在继续“{name}”"
+  "Password saved; resuming “{name}”": "密码已保存，正在继续“{name}”",
+  "Selected job(s) are already in position.": "所选任务已在目标位置。"
 }

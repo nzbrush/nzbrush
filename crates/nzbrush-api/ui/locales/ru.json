@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "Ввести пароль и распаковать",
   "Enter Password & Retry": "Ввести пароль и повторить",
   "Please enter an archive password.": "Введите пароль архива.",
-  "Password saved; resuming “{name}”": "Пароль сохранён; возобновление «{name}»"
+  "Password saved; resuming “{name}”": "Пароль сохранён; возобновление «{name}»",
+  "Selected job(s) are already in position.": "Выбранные задачи уже находятся на этой позиции."
 }

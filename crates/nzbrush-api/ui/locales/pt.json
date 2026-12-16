@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "Inserir senha e extrair",
   "Enter Password & Retry": "Inserir senha e tentar novamente",
   "Please enter an archive password.": "Insira a senha do arquivo compactado.",
-  "Password saved; resuming “{name}”": "Senha salva; retomando “{name}”"
+  "Password saved; resuming “{name}”": "Senha salva; retomando “{name}”",
+  "Selected job(s) are already in position.": "As tarefas selecionadas já estão nessa posição."
 }

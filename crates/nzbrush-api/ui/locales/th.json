@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "ใส่รหัสผ่านและแตกไฟล์",
   "Enter Password & Retry": "ใส่รหัสผ่านและลองใหม่",
   "Please enter an archive password.": "โปรดใส่รหัสผ่านไฟล์บีบอัด",
-  "Password saved; resuming “{name}”": "บันทึกรหัสผ่านแล้ว กำลังทำ “{name}” ต่อ"
+  "Password saved; resuming “{name}”": "บันทึกรหัสผ่านแล้ว กำลังทำ “{name}” ต่อ",
+  "Selected job(s) are already in position.": "งานที่เลือกอยู่ในตำแหน่งนั้นแล้ว"
 }

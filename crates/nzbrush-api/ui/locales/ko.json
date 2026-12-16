@@ -1267,5 +1267,6 @@
   "Enter Password & Unpack": "비밀번호 입력 및 압축 해제",
   "Enter Password & Retry": "비밀번호 입력 및 재시도",
   "Please enter an archive password.": "압축 비밀번호를 입력하세요.",
-  "Password saved; resuming “{name}”": "비밀번호 저장됨, “{name}” 재개 중"
+  "Password saved; resuming “{name}”": "비밀번호 저장됨, “{name}” 재개 중",
+  "Selected job(s) are already in position.": "선택한 작업이 이미 해당 위치에 있습니다."
 }
