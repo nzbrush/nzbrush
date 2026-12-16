@@ -213,8 +213,9 @@ pub(super) fn collect_job_secret_refs_on_conn(
     Ok(())
 }
 
-/// Collect all `sec:<id>` refs associated with a `history` row (plus its `retry_sources` and
-/// potentially-deleted `job_payloads` row) BEFORE deleting that history row.
+/// Collect all `sec:<id>` refs associated with a `history` row (plus its terminal `jobs`
+/// secret columns, `retry_sources`, `pending_fetches`, and potentially-deleted `job_payloads`
+/// row) BEFORE deleting that history row.
 pub(super) fn collect_history_secret_refs_on_conn(
     conn: &Connection,
     nzo_id: &str,
@@ -237,17 +238,42 @@ pub(super) fn collect_history_secret_refs_on_conn(
         push_opt_refs(pw, out);
         push_opt_refs(fail_url, out);
     }
-    if let Some((raw_url, opts_json)) = conn
+    if let Some((pw, idx_pw, fail_url, inline_xml)) = conn
         .query_row(
-            "SELECT raw_url, opts_json FROM retry_sources WHERE nzo_id = ?1",
+            "SELECT password, indexer_password, failure_url, nzb_xml
+             FROM jobs
+             WHERE nzo_id = ?1
+               AND status IN ('Completed', 'Failed', 'Deleted')",
             params![nzo_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()
         .map_err(db_err)?
     {
-        push_opt_refs(Some(raw_url), out);
-        push_opt_refs(Some(opts_json), out);
+        push_opt_refs(pw, out);
+        push_opt_refs(idx_pw, out);
+        push_opt_refs(fail_url, out);
+        push_opt_refs(inline_xml, out);
+    }
+    for table in ["retry_sources", "pending_fetches"] {
+        let sql = format!("SELECT raw_url, opts_json FROM {table} WHERE nzo_id = ?1");
+        if let Some((raw_url, opts_json)) = conn
+            .query_row(&sql, params![nzo_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+            .map_err(db_err)?
+        {
+            push_opt_refs(Some(raw_url), out);
+            push_opt_refs(Some(opts_json), out);
+        }
     }
     if let Some(xml) = conn
         .query_row(
@@ -281,10 +307,26 @@ pub(super) fn collect_purge_history_secret_refs_on_conn(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT raw_url, opts_json FROM retry_sources
-                 WHERE nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)",
+                "SELECT password, indexer_password, failure_url, nzb_xml
+                 FROM jobs
+                 WHERE nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
+                   AND status IN ('Completed', 'Failed', 'Deleted')",
             )
             .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            push_opt_refs(r.get(0).map_err(db_err)?, out);
+            push_opt_refs(r.get(1).map_err(db_err)?, out);
+            push_opt_refs(r.get(2).map_err(db_err)?, out);
+            push_opt_refs(r.get(3).map_err(db_err)?, out);
+        }
+    }
+    for table in ["retry_sources", "pending_fetches"] {
+        let sql = format!(
+            "SELECT raw_url, opts_json FROM {table}
+             WHERE nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let mut rows = stmt.query([]).map_err(db_err)?;
         while let Some(r) = rows.next().map_err(db_err)? {
             push_opt_refs(r.get(0).map_err(db_err)?, out);
@@ -912,6 +954,262 @@ mod tests {
         assert_eq!(
             count_occurrences_in_credentials(&secret_store, "SENTINEL_PURGE_ARCH"),
             1
+        );
+    }
+
+    #[test]
+    fn p2_01_delete_history_item_releases_terminal_job_secrets_and_preserves_metadata() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        for (nzo_id, job_status, hist_status, tag) in [
+            ("term_comp", JobStatus::Completed, "Completed", "COMP"),
+            ("term_fail", JobStatus::Failed, "Failed", "FAIL"),
+        ] {
+            let pw = format!("SENTINEL_P201_DEL_PW_{tag}");
+            let idx_pw = format!("SENTINEL_P201_DEL_IDXPW_{tag}");
+            let fail_url_raw =
+                format!("https://idx.example/fail?apikey=SENTINEL_P201_DEL_FU_{tag}");
+            let fail_url_ref = secret_store.put_secret(&fail_url_raw).unwrap();
+            let content_hash = format!("hash_p201_{tag}");
+
+            let nzb = nzb_doc_with_pw(
+                &content_hash,
+                &pw,
+                vec![nzb_file(
+                    "arc.rar",
+                    &format!("m-{tag}"),
+                    1,
+                    128,
+                    1_700_000_000,
+                )],
+            );
+            let mut job = JobRecord::test_new(nzo_id, dir.path().join(nzo_id));
+            job.password = Some(pw.clone());
+            job.failure_url = Some(fail_url_ref.clone());
+            job.content_hash = content_hash.clone();
+            job.final_dir = Some(dir.path().join(format!("final_{tag}")));
+            store.insert_job(&job, &nzb).unwrap();
+            store.set_job_indexer_password(nzo_id, &idx_pw).unwrap();
+
+            job.status = job_status;
+            job.completed_at = Some(1_700_000_123);
+            store.update_job(&job).unwrap();
+
+            let mut hist = crate::state::HistoryRecord::test_new(nzo_id, nzo_id, hist_status);
+            hist.password = Some(pw.clone());
+            hist.failure_url = Some(fail_url_ref.clone());
+            hist.content_hash = content_hash.clone();
+            store.upsert_history(&hist).unwrap();
+
+            assert_eq!(count_occurrences_in_credentials(&secret_store, &pw), 1);
+            assert_eq!(count_occurrences_in_credentials(&secret_store, &idx_pw), 1);
+            assert_eq!(
+                count_occurrences_in_credentials(&secret_store, &fail_url_raw),
+                1
+            );
+
+            // Delete ONLY the history item (without calling delete_job).
+            assert!(store.delete_history_item(nzo_id).unwrap());
+
+            // Terminal job row survives with non-sensitive metadata intact, sensitive fields cleared.
+            let kept = store
+                .get_job(nzo_id)
+                .unwrap()
+                .expect("terminal job must remain");
+            assert_eq!(kept.status, job_status);
+            assert_eq!(kept.content_hash, content_hash);
+            assert_eq!(kept.completed_at, Some(1_700_000_123));
+            assert_eq!(
+                kept.final_dir,
+                Some(dir.path().join(format!("final_{tag}")))
+            );
+            assert_eq!(kept.password, None);
+            assert_eq!(kept.failure_url, None);
+            assert_eq!(store.get_job_indexer_password(nzo_id).unwrap(), None);
+            assert_eq!(store.get_job_nzb_xml(nzo_id).unwrap(), None);
+
+            // Zero copies remain in credentials.json immediately and get_secret returns None.
+            assert_eq!(count_occurrences_in_credentials(&secret_store, &pw), 0);
+            assert_eq!(count_occurrences_in_credentials(&secret_store, &idx_pw), 0);
+            assert_eq!(
+                count_occurrences_in_credentials(&secret_store, &fail_url_raw),
+                0
+            );
+            assert_eq!(secret_store.get_secret(&fail_url_ref).unwrap(), None);
+        }
+
+        // Reopen + startup orphan GC leaves 0 copies and 0 pruned (already cleanly reclaimed).
+        let reopened =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+        let live = reopened.collect_all_referenced_secret_refs().unwrap();
+        assert_eq!(secret_store.prune_unreferenced_secrets(&live).unwrap(), 0);
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_P201_DEL_"),
+            0
+        );
+    }
+
+    #[test]
+    fn p2_01_purge_history_releases_terminal_job_secrets_and_protects_archived_and_active() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let pw_comp = "SENTINEL_P201_PURGE_COMP_PW";
+        let idx_comp = "SENTINEL_P201_PURGE_COMP_IDX";
+        let fu_comp_raw = "https://idx.example/fail?apikey=SENTINEL_P201_PURGE_COMP_FU";
+        let fu_comp_ref = secret_store.put_secret(fu_comp_raw).unwrap();
+
+        let pw_fail = "SENTINEL_P201_PURGE_FAIL_PW";
+        let idx_fail = "SENTINEL_P201_PURGE_FAIL_IDX";
+        let fu_fail_raw = "https://idx.example/fail?apikey=SENTINEL_P201_PURGE_FAIL_FU";
+        let fu_fail_ref = secret_store.put_secret(fu_fail_raw).unwrap();
+
+        let pw_arch = "SENTINEL_P201_PURGE_ARCH_PW";
+        let pw_shared = "SENTINEL_P201_SHARED_ACTIVE_PW";
+        let shared_pw_ref = secret_store.put_secret(pw_shared).unwrap();
+
+        // 1. Completed unarchived job + history
+        let mut comp_job = JobRecord::test_new("p_comp", dir.path().join("p_comp"));
+        comp_job.password = Some(pw_comp.into());
+        comp_job.failure_url = Some(fu_comp_ref.clone());
+        comp_job.content_hash = "hash_p_comp".into();
+        let comp_nzb = nzb_doc_with_pw(
+            "hash_p_comp",
+            pw_comp,
+            vec![nzb_file("c.rar", "mc1", 1, 100, 1_700_000_000)],
+        );
+        store.insert_job(&comp_job, &comp_nzb).unwrap();
+        store.set_job_indexer_password("p_comp", idx_comp).unwrap();
+        comp_job.status = JobStatus::Completed;
+        store.update_job(&comp_job).unwrap();
+        let mut comp_hist = crate::state::HistoryRecord::test_new("p_comp", "p_comp", "Completed");
+        comp_hist.password = Some(pw_comp.into());
+        comp_hist.failure_url = Some(fu_comp_ref.clone());
+        store.upsert_history(&comp_hist).unwrap();
+
+        // 2. Failed unarchived job + history
+        let mut fail_job = JobRecord::test_new("p_fail", dir.path().join("p_fail"));
+        fail_job.password = Some(pw_fail.into());
+        fail_job.failure_url = Some(fu_fail_ref.clone());
+        fail_job.content_hash = "hash_p_fail".into();
+        let fail_nzb = nzb_doc_with_pw(
+            "hash_p_fail",
+            pw_fail,
+            vec![nzb_file("f.rar", "mf1", 1, 100, 1_700_000_000)],
+        );
+        store.insert_job(&fail_job, &fail_nzb).unwrap();
+        store.set_job_indexer_password("p_fail", idx_fail).unwrap();
+        fail_job.status = JobStatus::Failed;
+        store.update_job(&fail_job).unwrap();
+        let mut fail_hist = crate::state::HistoryRecord::test_new("p_fail", "p_fail", "Failed");
+        fail_hist.password = Some(pw_fail.into());
+        fail_hist.failure_url = Some(fu_fail_ref.clone());
+        store.upsert_history(&fail_hist).unwrap();
+
+        // 3. Completed archived job + history (MUST keep its secrets on purge_history)
+        let mut arch_job = JobRecord::test_new("p_arch", dir.path().join("p_arch"));
+        arch_job.password = Some(pw_arch.into());
+        let arch_nzb = nzb_doc_with_pw(
+            "hash_p_arch",
+            pw_arch,
+            vec![nzb_file("a.rar", "ma1", 1, 100, 1_700_000_000)],
+        );
+        store.insert_job(&arch_job, &arch_nzb).unwrap();
+        arch_job.status = JobStatus::Completed;
+        store.update_job(&arch_job).unwrap();
+        let mut arch_hist = crate::state::HistoryRecord::test_new("p_arch", "p_arch", "Completed");
+        arch_hist.archived = true;
+        arch_hist.password = Some(pw_arch.into());
+        store.upsert_history(&arch_hist).unwrap();
+
+        // 4. Terminal job sharing exact same sec:<ref> as a DIFFERENT active Queued job
+        let mut term_shared = JobRecord::test_new("p_term_shared", dir.path().join("p_ts"));
+        term_shared.password = Some(shared_pw_ref.clone());
+        let plain_nzb = crate::state::test_helpers::nzb_doc(
+            "hash_plain_s",
+            vec![nzb_file("s.rar", "ms1", 1, 100, 1_700_000_000)],
+        );
+        store.insert_job(&term_shared, &plain_nzb).unwrap();
+        term_shared.status = JobStatus::Completed;
+        store.update_job(&term_shared).unwrap();
+        let mut term_shared_hist =
+            crate::state::HistoryRecord::test_new("p_term_shared", "p_term_shared", "Completed");
+        term_shared_hist.password = Some(shared_pw_ref.clone());
+        store.upsert_history(&term_shared_hist).unwrap();
+
+        let mut active_other = JobRecord::test_new("p_active_other", dir.path().join("p_ao"));
+        active_other.status = JobStatus::Queued;
+        active_other.password = Some(shared_pw_ref.clone());
+        store.insert_job(&active_other, &plain_nzb).unwrap();
+
+        // Purge all unarchived history (p_comp, p_fail, p_term_shared = 3 rows).
+        assert_eq!(store.purge_history().unwrap(), 3);
+
+        // Purged Completed and Failed terminal jobs have secrets cleared & reclaimed, metadata kept.
+        for (id, hash) in [("p_comp", "hash_p_comp"), ("p_fail", "hash_p_fail")] {
+            let j = store.get_job(id).unwrap().unwrap();
+            assert_eq!(j.content_hash, hash);
+            assert_eq!(j.password, None);
+            assert_eq!(j.failure_url, None);
+            assert_eq!(store.get_job_indexer_password(id).unwrap(), None);
+        }
+        for needle in [
+            pw_comp,
+            idx_comp,
+            fu_comp_raw,
+            pw_fail,
+            idx_fail,
+            fu_fail_raw,
+        ] {
+            assert_eq!(
+                count_occurrences_in_credentials(&secret_store, needle),
+                0,
+                "secret '{needle}' must be reclaimed after purge_history"
+            );
+        }
+        assert_eq!(secret_store.get_secret(&fu_comp_ref).unwrap(), None);
+        assert_eq!(secret_store.get_secret(&fu_fail_ref).unwrap(), None);
+
+        // Archived job still has its secret intact.
+        assert_eq!(
+            store
+                .get_job("p_arch")
+                .unwrap()
+                .unwrap()
+                .password
+                .as_deref(),
+            Some(pw_arch)
+        );
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw_arch), 1);
+
+        // Active job sharing the same sec:<ref> as a deleted history row MUST NOT lose its secret!
+        assert_eq!(
+            store.get_job("p_term_shared").unwrap().unwrap().password,
+            None
+        );
+        assert_eq!(
+            store
+                .get_job("p_active_other")
+                .unwrap()
+                .unwrap()
+                .password
+                .as_deref(),
+            Some(pw_shared)
+        );
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_shared),
+            1
+        );
+        assert_eq!(
+            secret_store.get_secret(&shared_pw_ref).unwrap().as_deref(),
+            Some(pw_shared)
         );
     }
 }

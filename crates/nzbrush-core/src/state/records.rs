@@ -252,6 +252,17 @@ impl StateStore {
                     params![nzo_id],
                 )
                 .map_err(db_err)?;
+                tx.execute(
+                    "UPDATE jobs
+                     SET password = NULL,
+                         indexer_password = NULL,
+                         failure_url = NULL,
+                         nzb_xml = NULL
+                     WHERE nzo_id = ?1
+                       AND status IN ('Completed', 'Failed', 'Deleted')",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
             }
             tx.commit().map_err(db_err)?;
             n > 0
@@ -285,6 +296,17 @@ impl StateStore {
                  ) OR NOT EXISTS (
                      SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
                  )",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE jobs
+                 SET password = NULL,
+                     indexer_password = NULL,
+                     failure_url = NULL,
+                     nzb_xml = NULL
+                 WHERE nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
+                   AND status IN ('Completed', 'Failed', 'Deleted')",
                 [],
             )
             .map_err(db_err)?;
