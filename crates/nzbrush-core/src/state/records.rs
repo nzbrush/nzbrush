@@ -7,24 +7,25 @@ use super::sql::{
 use super::*;
 
 impl StateStore {
-    pub fn download_quota(&self) -> Result<(i64, u64)> {
+    pub fn download_quota(&self) -> Result<(i64, u64, bool)> {
         self.read_conn()
             .query_row(
                 "SELECT COALESCE((SELECT value FROM state_meta WHERE key='download_window'),0),
-                        COALESCE((SELECT value FROM state_meta WHERE key='download_bytes'),0)",
+                        COALESCE((SELECT value FROM state_meta WHERE key='download_bytes'),0),
+                        COALESCE((SELECT value FROM state_meta WHERE key='download_exhausted'),0)",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(db_err)
     }
 
-    pub fn save_download_quota(&self, window: i64, used: u64) -> Result<()> {
+    pub fn save_download_quota(&self, window: i64, used: u64, exhausted: bool) -> Result<()> {
         self.conn
             .lock()
             .execute(
                 "INSERT OR REPLACE INTO state_meta(key,value)
-             VALUES ('download_window',?1),('download_bytes',?2)",
-                params![window, used],
+             VALUES ('download_window',?1),('download_bytes',?2),('download_exhausted',?3)",
+                params![window, used, exhausted],
             )
             .map_err(db_err)?;
         Ok(())

@@ -19,17 +19,19 @@ fn window(period: QuotaPeriod, now: Timestamp) -> i64 {
 pub(super) struct Usage {
     key: i64,
     used: u64,
-    saved: (i64, u64),
+    exhausted: bool,
+    saved: (i64, u64, bool),
     saved_at: i64,
 }
 
 impl Usage {
     pub(super) fn load(store: &StateStore) -> Result<Self> {
-        let (key, used) = store.download_quota()?;
+        let (key, used, exhausted) = store.download_quota()?;
         Ok(Self {
             key,
             used,
-            saved: (key, used),
+            exhausted,
+            saved: (key, used, exhausted),
             saved_at: 0,
         })
     }
@@ -58,7 +60,17 @@ impl NzbEngine {
         flush: bool,
     ) -> bool {
         let cfg = self.config.lock();
-        let now = clock();
+        self.update_quota_locked(&cfg, clock(), bytes, reset, flush)
+    }
+
+    pub(super) fn update_quota_locked(
+        &self,
+        cfg: &Config,
+        now: Timestamp,
+        bytes: u64,
+        reset: bool,
+        flush: bool,
+    ) -> bool {
         let limit = cfg.download_quota_limit();
         let key = if limit == 0 {
             0
@@ -67,9 +79,9 @@ impl NzbEngine {
         };
         let resume = cfg.quota_resume;
         let mut q = self.download_quota.lock();
-        drop(cfg);
         // Startup may be the first observation of a new period after an offline reset.
-        let previous_exhausted = limit > 0 && q.used >= limit;
+        let previous_exhausted = q.exhausted;
+        let same_period = q.key.rem_euclid(4) == key.rem_euclid(4);
         let rollover = q.key != key;
         if rollover || reset {
             q.key = key;
@@ -80,16 +92,23 @@ impl NzbEngine {
         }
         let exhausted = limit > 0 && q.used >= limit;
         let was_held = self.quota_paused.load(Ordering::SeqCst);
-        if previous_exhausted && !exhausted && !resume && (reset || rollover) {
+        q.exhausted = exhausted;
+        // A change in policy starts a fresh bucket, not an automatic calendar reset.
+        if previous_exhausted
+            && !exhausted
+            && !resume
+            && limit > 0
+            && (reset || (rollover && same_period))
+        {
             self.global_paused.store(true, Ordering::SeqCst);
         }
         self.quota_paused.store(exhausted, Ordering::SeqCst);
         if (flush || reset || rollover || exhausted || q.saved_at != now.as_second())
-            && q.saved != (key, q.used)
+            && q.saved != (key, q.used, exhausted)
         {
-            match self.store.save_download_quota(key, q.used) {
+            match self.store.save_download_quota(key, q.used, exhausted) {
                 Ok(()) => {
-                    q.saved = (key, q.used);
+                    q.saved = (key, q.used, exhausted);
                     q.saved_at = now.as_second();
                 }
                 Err(error) => tracing::error!(%error, "Cannot checkpoint global download quota"),
@@ -167,7 +186,7 @@ mod tests {
         e.config.lock().quota_period = QuotaPeriod::None;
         assert!(!e.update_quota(|| now, 101, false, false));
         assert!(!e.is_global_paused());
-        assert_eq!(e.store.download_quota().unwrap(), (0, 0));
+        assert_eq!(e.store.download_quota().unwrap(), (0, 0, false));
     }
 
     #[tokio::test]
@@ -189,5 +208,37 @@ mod tests {
             assert_eq!(e.is_global_paused(), !resume);
             assert_eq!(e.store.download_quota().unwrap().1, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn policy_changes_and_state_restore_reconcile_quota_without_scheduler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.quota_size_bytes = 100;
+        cfg.quota_period = QuotaPeriod::Day;
+        cfg.quota_resume = false;
+        let e = NzbEngine::new(cfg).unwrap();
+        assert!(!e.update_quota(Timestamp::now, 50, false, true));
+        e.update_config(|c| {
+            c.quota_period = QuotaPeriod::Week;
+            c.quota_size_bytes = 20;
+        });
+        assert_eq!(e.diagnostics().quota_bytes_used, 0);
+        assert!(!e.is_global_paused());
+        let backup = tmp.path().join("quota.sqlite");
+        e.update_quota(Timestamp::now, 10, false, true);
+        e.backup_state_db(&backup).unwrap();
+        assert!(e.update_quota(Timestamp::now, 17, false, true));
+        e.update_config(|c| c.quota_size_bytes = 30);
+        assert!(!e.is_global_paused());
+        e.update_config(|c| c.quota_size_bytes = 20);
+        assert!(e.is_quota_paused());
+        e.restore_state_db(&backup).unwrap();
+        assert_eq!(e.diagnostics().quota_bytes_used, 10);
+        assert!(!e.is_global_paused());
+        assert!(e.update_quota(Timestamp::now, 11, false, true));
+        e.update_config(|c| c.quota_period = QuotaPeriod::None);
+        assert!(!e.is_global_paused());
+        assert_eq!(e.diagnostics().quota_bytes_used, 0);
     }
 }

@@ -833,7 +833,12 @@ impl NzbEngine {
     /// Restore the state database from a backup and invalidate in-memory resume/PAR2/unpack
     /// caches so runtime state cannot diverge from the restored database.
     pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
-        self.store.restore_from(backup_path)?;
+        {
+            let cfg = self.config.lock();
+            self.store.restore_from(backup_path)?;
+            *self.download_quota.lock() = quota::Usage::load(&self.store)?;
+            self.update_quota_locked(&cfg, Timestamp::now(), 0, false, true);
+        }
         self.clean_resume_cache.lock().clear();
         self.clean_par2_cache.lock().clear();
         self.paused_direct_unpack_cache.lock().clear();
@@ -902,6 +907,7 @@ impl NzbEngine {
         prev_proxy: &ProxyConfig,
         cfg: &mut Config,
     ) -> bool {
+        self.update_quota_locked(cfg, Timestamp::now(), 0, false, true);
         if cfg.bandwidth_max_bps != prev_max {
             if let Some(pct) = cfg.speedlimit_percent {
                 cfg.bandwidth_limit_bps = if pct == 0 || cfg.bandwidth_max_bps == 0 {
