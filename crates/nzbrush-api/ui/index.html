@@ -73,6 +73,8 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4.5 5.5h15l-5.8 7v5.2l-3.4 1.8v-7z"/></symbol>
     <symbol id="i-sort" viewBox="0 0 24 24"><path d="M7.5 5v14m0 0-3-3m3 3 3-3"/><path d="M16.5 19V5m0 0-3 3m3-3 3 3"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8.5" cy="12" r="4"/><path d="M12.5 12H21M18 12v3M21 12v2.5"/></symbol>
   </svg>
   <a class="skip-link" href="#main-content" data-i18n="skipToContent">Skip to main content</a>
   <div id="live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -174,6 +176,10 @@
                 <div class="row">
                   <button type="button" class="secondary sm" id="btn-q-batch-pause" data-i18n="Pause Selected">Pause Selected</button>
                   <button type="button" class="ok sm" id="btn-q-batch-resume" data-i18n="Resume Selected">Resume Selected</button>
+                  <button type="button" class="secondary sm" id="btn-q-batch-top" data-i18n="moveTop">Move to top</button>
+                  <button type="button" class="secondary sm" id="btn-q-batch-up" data-i18n="moveUp">Move up</button>
+                  <button type="button" class="secondary sm" id="btn-q-batch-down" data-i18n="moveDown">Move down</button>
+                  <button type="button" class="secondary sm" id="btn-q-batch-bottom" data-i18n="moveBottom">Move to bottom</button>
                   <select id="q-batch-cat" class="sm" aria-label="Batch category" data-i18n-aria-label="Batch category"></select>
                   <button type="button" class="secondary sm" id="btn-q-batch-cat" data-i18n="Set Category">Set Category</button>
                   <select id="q-batch-prio" class="sm" aria-label="Batch priority" data-i18n-aria-label="Batch priority"></select>

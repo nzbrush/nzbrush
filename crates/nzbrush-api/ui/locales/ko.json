@@ -1256,5 +1256,16 @@
   "Publish method": "게시 방식",
   "Directory rename": "디렉터리 이름 변경",
   "Cross-filesystem copy": "파일 시스템 간 복사",
-  "Hard link": "하드 링크"
+  "Hard link": "하드 링크",
+  "Drag to reorder (or use Arrow keys)": "드래그하여 순서 변경 (또는 방향키 사용)",
+  "Moved {n} job(s) to top.": "{n}개 작업을 맨 위로 이동했습니다.",
+  "Moved {n} job(s) to bottom.": "{n}개 작업을 맨 아래로 이동했습니다.",
+  "Moved {n} job(s) up.": "{n}개 작업을 위로 이동했습니다.",
+  "Moved {n} job(s) down.": "{n}개 작업을 아래로 이동했습니다.",
+  "Cannot reorder across different priority tiers; change priority first.": "서로 다른 우선순위 간에는 순서를 변경할 수 없습니다. 먼저 우선순위를 변경하세요.",
+  "Enter Password & Resume": "비밀번호 입력 및 재개",
+  "Enter Password & Unpack": "비밀번호 입력 및 압축 해제",
+  "Enter Password & Retry": "비밀번호 입력 및 재시도",
+  "Please enter an archive password.": "압축 비밀번호를 입력하세요.",
+  "Password saved; resuming “{name}”": "비밀번호 저장됨, “{name}” 재개 중"
 }

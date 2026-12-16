@@ -1256,5 +1256,16 @@
   "Publish method": "Способ публикации",
   "Directory rename": "Переименование каталога",
   "Cross-filesystem copy": "Копирование между файловыми системами",
-  "Hard link": "Жёсткая ссылка"
+  "Hard link": "Жёсткая ссылка",
+  "Drag to reorder (or use Arrow keys)": "Перетащите для изменения порядка (или стрелками)",
+  "Moved {n} job(s) to top.": "Перемещено в начало задач: {n}.",
+  "Moved {n} job(s) to bottom.": "Перемещено в конец задач: {n}.",
+  "Moved {n} job(s) up.": "Перемещено вверх задач: {n}.",
+  "Moved {n} job(s) down.": "Перемещено вниз задач: {n}.",
+  "Cannot reorder across different priority tiers; change priority first.": "Нельзя менять порядок между разными приоритетами; сначала измените приоритет.",
+  "Enter Password & Resume": "Ввести пароль и продолжить",
+  "Enter Password & Unpack": "Ввести пароль и распаковать",
+  "Enter Password & Retry": "Ввести пароль и повторить",
+  "Please enter an archive password.": "Введите пароль архива.",
+  "Password saved; resuming “{name}”": "Пароль сохранён; возобновление «{name}»"
 }

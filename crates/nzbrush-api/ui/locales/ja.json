@@ -1256,5 +1256,16 @@
   "Publish method": "配置方法",
   "Directory rename": "ディレクトリ名変更",
   "Cross-filesystem copy": "ファイルシステム間コピー",
-  "Hard link": "ハードリンク"
+  "Hard link": "ハードリンク",
+  "Drag to reorder (or use Arrow keys)": "ドラッグして並べ替え（または矢印キーを使用）",
+  "Moved {n} job(s) to top.": "{n} 件のジョブを先頭に移動しました。",
+  "Moved {n} job(s) to bottom.": "{n} 件のジョブを末尾に移動しました。",
+  "Moved {n} job(s) up.": "{n} 件のジョブを上に移動しました。",
+  "Moved {n} job(s) down.": "{n} 件のジョブを下に移動しました。",
+  "Cannot reorder across different priority tiers; change priority first.": "異なる優先度間では並べ替えできません。先に優先度を変更してください。",
+  "Enter Password & Resume": "パスワードを入力して再開",
+  "Enter Password & Unpack": "パスワードを入力して展開",
+  "Enter Password & Retry": "パスワードを入力して再試行",
+  "Please enter an archive password.": "アーカイブパスワードを入力してください。",
+  "Password saved; resuming “{name}”": "パスワードを保存しました。「{name}」を再開中"
 }

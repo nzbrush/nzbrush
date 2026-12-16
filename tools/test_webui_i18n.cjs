@@ -1571,6 +1571,240 @@ test("queue ETA distinguishes a baseline from measured zero throughput", () => {
   }
 });
 
+test("queue quick reordering supports menu/keyboard/batch moves, multi-drag, SSE deferral and tier protection", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+  app.state.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+
+  const calls = [];
+  const toasts = [];
+  let menu = [];
+  let refreshes = 0;
+  app.openMenu = (_, items) => { menu = items.filter(Boolean); };
+  app.showToast = (msg, tone) => toasts.push([msg, tone]);
+  app.refreshActiveView = async () => { refreshes++; };
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push(JSON.parse(JSON.stringify([mode, params, opts && opts.method])));
+    const total = (params.value || "").split(",").filter(Boolean).length;
+    return { ok: true, httpStatus: 200, data: { status: true, updated: total, moved: total, total, failed_ids: [] } };
+  };
+
+  app.state.queue = {
+    noofslots: 4,
+    noofslots_total: 4,
+    bytes_total: 4000,
+    slots: [
+      { nzo_id: "j-high", index: 0, filename: "HighJob", status: "Queued", priority: "High", can_move_up: false, can_move_down: false, bytes_total: 1000, bytes_downloaded: 0, bytes_left: 1000 },
+      { nzo_id: "j-1", index: 1, filename: "NormOne", status: "Queued", priority: "Normal", can_move_up: false, can_move_down: true, bytes_total: 1000, bytes_downloaded: 0, bytes_left: 1000 },
+      { nzo_id: "j-2", index: 2, filename: "NormTwo", status: "Paused", priority: "Normal", can_move_up: true, can_move_down: true, bytes_total: 1000, bytes_downloaded: 0, bytes_left: 1000 },
+      { nzo_id: "j-fetch", index: 3, filename: "ParFetch", status: "Fetching", priority: "Normal", can_move_up: false, can_move_down: false, bytes_total: 1000, bytes_downloaded: 200, bytes_left: 800 },
+    ],
+  };
+  views.renderQueue();
+  const qHtml = getEl("queue-body").innerHTML;
+  // Direct child `> input.q-select` and `> .job-title` invariant preserved alongside `.q-drag-handle`.
+  assert.match(qHtml, /data-drag-id="j-1" draggable="true"/);
+  assert.match(qHtml, /data-drag-id="j-high" draggable="false" disabled/);
+  assert.match(qHtml, /data-drag-id="j-fetch" draggable="false" disabled/);
+
+  // Row menu respects server `can_move_up` / `can_move_down` tier bounds (j-1 is at index 1 behind High, so Move Up/Top disabled!).
+  const openMenuFor = (id) => {
+    const btn = { dataset: { qAct: "menu", id }, closest: (s) => (s === "button[data-q-act]" ? btn : null) };
+    return getEl("queue-body").dispatch("click", { target: btn });
+  };
+  openMenuFor("j-1");
+  assert.equal(menu.find((m) => m.label === "Move to top").disabled, true);
+  assert.equal(menu.find((m) => m.label === "Move up").disabled, true);
+  assert.equal(menu.find((m) => m.label === "Move down").disabled, false);
+  await menu.find((m) => m.label === "Move down").onSelect({});
+  assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-1", value2: "down" }, "POST"]);
+
+  // Keyboard ArrowUp / Home on `.q-drag-handle` dispatches queue move and re-focuses handle.
+  let focusedHandle = false;
+  const qBody = getEl("queue-body");
+  qBody.querySelector = (sel) =>
+    sel.includes('data-drag-id="j-2"') ? { dataset: { dragId: "j-2" }, focus() { focusedHandle = true; }, classList: { add() {}, remove() {} } } : null;
+  const handleJ2 = {
+    disabled: false,
+    dataset: { dragId: "j-2" },
+    closest: (sel) => (sel === ".q-drag-handle" ? handleJ2 : null),
+  };
+  await qBody.dispatch("keydown", { key: "Home", target: handleJ2 });
+  assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-2", value2: "top" }, "POST"]);
+  assert.equal(focusedHandle, true);
+
+  // Batch selection bar Move to Top / Up / Down / Bottom.
+  app.state.selectedQueueIds.add("j-1");
+  app.state.selectedQueueIds.add("j-2");
+  views.renderQueue();
+  for (const [btnId, dir, expectedToast] of [
+    ["btn-q-batch-top", "top", "Moved 2 job(s) to top."],
+    ["btn-q-batch-up", "up", "Moved 2 job(s) up."],
+    ["btn-q-batch-down", "down", "Moved 2 job(s) down."],
+    ["btn-q-batch-bottom", "bottom", "Moved 2 job(s) to bottom."],
+  ]) {
+    getEl(btnId).dispatch("click");
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-1,j-2", value2: dir }, "POST"]);
+    assert.equal(toasts.pop()[0], expectedToast);
+  }
+
+  // Multi-selected drag-and-drop defers live SSE DOM replacement mid-drag and drops relative to target ID.
+  const makeRow = (id, prio, movable = "1") => ({
+    dataset: { nzoId: id, prio, movable },
+    classList: { add() {}, remove() {} },
+    getBoundingClientRect: () => ({ top: 100, height: 40 }),
+    closest(sel) { return sel === "tr[data-nzo-id]" ? this : null; },
+  });
+  const rowJ1 = makeRow("j-1", "Normal");
+  const rowJ2 = makeRow("j-2", "Normal");
+  const rowHigh = makeRow("j-high", "High");
+  const dragHandleJ2 = {
+    disabled: false,
+    dataset: { dragId: "j-2" },
+    closest: (sel) => (sel === ".q-drag-handle" ? dragHandleJ2 : sel === "tr[data-nzo-id]" ? rowJ2 : null),
+  };
+  const dt = { types: [], setData(k) { this.types.push(k); } };
+  qBody.dispatch("dragstart", { target: dragHandleJ2, dataTransfer: dt });
+  assert.ok(!dt.types.includes("Files"), "row drag must never advertise Files to global NZB dropzone");
+
+  // Mutate queue state while drag is active -> tbody HTML must NOT be replaced until drag finishes!
+  const htmlBeforeSse = qBody.innerHTML;
+  app.state.queue.slots[1].filename = "MutatedMidDragTitle";
+  views.renderQueue();
+  assert.equal(qBody.innerHTML, htmlBeforeSse);
+
+  // Cross-priority drop warns localized message without mutating server order, and flushes deferred SSE render.
+  await qBody.dispatch("drop", { target: rowHigh, clientY: 105 });
+  assert.equal(toasts.pop()[0], "Cannot reorder across different priority tiers; change priority first.");
+  assert.ok(qBody.innerHTML.includes("MutatedMidDragTitle"));
+
+  // Same-priority multi-selected drop before `j-1` moves selected Normal jobs in queue order (`j-1,j-2` -> `before:j-1`).
+  app.state.selectedQueueIds.clear();
+  app.state.selectedQueueIds.add("j-2");
+  app.state.queue.slots.push({ nzo_id: "j-3", index: 4, filename: "NormThree", status: "Queued", priority: "Normal", can_move_up: true, can_move_down: false, bytes_total: 1000, bytes_downloaded: 0, bytes_left: 1000 });
+  app.state.selectedQueueIds.add("j-3");
+  views.renderQueue();
+  qBody.dispatch("dragstart", { target: dragHandleJ2, dataTransfer: dt });
+  qBody.dispatch("dragover", { target: rowJ1, clientY: 105, dataTransfer: dt });
+  await qBody.dispatch("drop", { target: rowJ1, clientY: 105 });
+  assert.deepEqual(calls.pop(), ["queue", { name: "move", value: "j-2,j-3", value2: "before:j-1" }, "POST"]);
+  assert.ok(refreshes > 0);
+});
+
+test("inline password remediation unlocks paused queue and failed history jobs while preserving space-padded drafts across SSE", async () => {
+  const { window, document, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+  app.state.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  getEl("panel-history").hidden = false;
+
+  const calls = [];
+  const toasts = [];
+  app.showToast = (msg, tone) => toasts.push([msg, tone]);
+  app.refreshActiveView = async () => {};
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push(JSON.parse(JSON.stringify([mode, params, opts && opts.method])));
+    return { ok: true, httpStatus: 200, data: { status: true, nzo_id: params.value + "-new" } };
+  };
+
+  // 1. Queue password-paused row renders inline trigger, preserves focus/selection & untrimmed spaces on submit.
+  app.state.queue = {
+    noofslots: 2,
+    noofslots_total: 2,
+    bytes_total: 2000,
+    slots: [
+      { nzo_id: "q-pw", index: 0, filename: "Encrypted.Show", status: "Paused", needs_password: true, fail_message: "Unpacking failed, archive requires a password", bytes_total: 1000, bytes_downloaded: 1000, bytes_left: 0 },
+      { nzo_id: "q-norm", index: 1, filename: "NormalPaused", status: "Paused", needs_password: false, fail_message: "", bytes_total: 1000, bytes_downloaded: 200, bytes_left: 800 },
+    ],
+  };
+  views.renderQueue();
+  const qBody = getEl("queue-body");
+  assert.ok(qBody.innerHTML.includes('data-q-act="inline-pw" data-id="q-pw"'));
+  assert.ok(!qBody.innerHTML.includes('data-q-act="inline-pw" data-id="q-norm"'));
+
+  const openQBtn = { dataset: { qAct: "inline-pw", id: "q-pw" }, closest: (s) => (s === "button[data-q-act]" ? openQBtn : null) };
+  await qBody.dispatch("click", { target: openQBtn });
+  assert.ok(qBody.innerHTML.includes('data-pw-input="q:q-pw"'));
+
+  // Empty/whitespace submit shows inline validation error without calling API.
+  let activeInput = {
+    value: "   ",
+    selectionStart: 2,
+    selectionEnd: 2,
+    dataset: { pwInput: "q:q-pw" },
+    closest: (s) => (s === ".inline-pw-input" ? activeInput : null),
+    focus() { this.focused = true; },
+    setSelectionRange(a, b) { this.restoredRange = [a, b]; },
+  };
+  qBody.querySelector = (sel) => (sel.includes('data-pw-input="q:q-pw"') ? activeInput : null);
+  qBody.dispatch("input", { target: activeInput });
+  await qBody.dispatch("keydown", { key: "Enter", target: activeInput });
+  assert.equal(calls.length, 0);
+  assert.ok(qBody.innerHTML.includes("Please enter an archive password."));
+
+  // Type a space-padded password, simulate another job ticking via SSE -> draft, focus & selection range survive!
+  activeInput.value = "  SpaceSecret#1  ";
+  activeInput.selectionStart = 4;
+  activeInput.selectionEnd = 9;
+  document.activeElement = activeInput;
+  qBody.dispatch("input", { target: activeInput });
+  app.state.queue.slots[1].bytes_downloaded = 500;
+  app.state.queue.slots[1].bytes_left = 500;
+  views.renderQueue();
+  assert.ok(qBody.innerHTML.includes('value="  SpaceSecret#1  "'));
+  assert.deepEqual(activeInput.restoredRange, [4, 9]);
+
+  // Submit via Enter -> sends UNTRIMMED password to POST mode=retry.
+  await qBody.dispatch("keydown", { key: "Enter", target: activeInput });
+  assert.deepEqual(calls.pop(), ["retry", { value: "q-pw", password: "  SpaceSecret#1  " }, "POST"]);
+  assert.equal(toasts.pop()[0], "Password saved; resuming “Encrypted.Show”");
+
+  // 2. History password-failed rows distinguish `can_repostprocess` (`postproc_only: 1`) vs full `retry`.
+  app.state.history = {
+    noofslots: 2,
+    noofslots_total: 2,
+    slots: [
+      { nzo_id: "h-pp", name: "Movie.7z", status: "Failed", retry: true, can_repostprocess: true, needs_password: true, fail_message: "Unpacking failed, archive requires a password", bytes: 1000, completed: 1700000000 },
+      { nzo_id: "h-full", name: "Album.rar", status: "Failed", retry: true, can_repostprocess: false, needs_password: true, fail_message: "Unpacking failed: decryption or integrity check failed (tried password sources: manual)", bytes: 500, completed: 1700000000 },
+    ],
+  };
+  views.renderHistory();
+  const hBody = getEl("history-body");
+  assert.ok(hBody.innerHTML.includes("Enter Password &amp; Unpack"));
+  assert.ok(hBody.innerHTML.includes("Enter Password &amp; Retry"));
+
+  const openH1 = { dataset: { hAct: "inline-pw", id: "h-pp" }, closest: (s) => (s === "button[data-h-act]" ? openH1 : null) };
+  await hBody.dispatch("click", { target: openH1 });
+  const hInput1 = {
+    value: " ArchivePw1 ",
+    dataset: { pwInput: "h:h-pp" },
+    closest: (s) => (s === ".inline-pw-input" ? hInput1 : null),
+    focus() {},
+  };
+  hBody.querySelector = (sel) => (sel.includes('data-pw-input="h:h-pp"') ? hInput1 : null);
+  hBody.dispatch("input", { target: hInput1 });
+  const submitH1 = { dataset: { pwAct: "submit", pwScope: "h", id: "h-pp" }, closest: (s) => (s === "button[data-pw-act]" ? submitH1 : null) };
+  await hBody.dispatch("click", { target: submitH1 });
+  assert.deepEqual(calls.pop(), ["retry", { value: "h-pp", password: " ArchivePw1 ", postproc_only: 1 }, "POST"]);
+
+  // Open h-full draft and verify `resetSensitiveViewState()` wipes draft passwords immediately.
+  const openH2 = { dataset: { hAct: "inline-pw", id: "h-full" }, closest: (s) => (s === "button[data-h-act]" ? openH2 : null) };
+  await hBody.dispatch("click", { target: openH2 });
+  const hInput2 = { value: "TopSecretDraft", dataset: { pwInput: "h:h-full" }, closest: (s) => (s === ".inline-pw-input" ? hInput2 : null) };
+  hBody.dispatch("input", { target: hInput2 });
+  views.resetSensitiveViewState();
+  views.renderHistory();
+  assert.ok(!hBody.innerHTML.includes("TopSecretDraft"));
+  assert.ok(!hBody.innerHTML.includes('data-pw-input="h:h-full"'));
+});
+
 test("history performance shows optional tail metrics and compares two selections across pages", () => {
   const { window, getEl } = createWebUiHarness();
   const st = window.NZB_APP.state;

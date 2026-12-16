@@ -1256,5 +1256,16 @@
   "Publish method": "Mode de publication",
   "Directory rename": "Renommage du dossier",
   "Cross-filesystem copy": "Copie entre systèmes de fichiers",
-  "Hard link": "Lien physique"
+  "Hard link": "Lien physique",
+  "Drag to reorder (or use Arrow keys)": "Glisser pour réorganiser (ou touches fléchées)",
+  "Moved {n} job(s) to top.": "{n} tâche(s) déplacée(s) en haut.",
+  "Moved {n} job(s) to bottom.": "{n} tâche(s) déplacée(s) en bas.",
+  "Moved {n} job(s) up.": "{n} tâche(s) déplacée(s) vers le haut.",
+  "Moved {n} job(s) down.": "{n} tâche(s) déplacée(s) vers le bas.",
+  "Cannot reorder across different priority tiers; change priority first.": "Impossible de réorganiser entre différents niveaux de priorité ; modifiez d’abord la priorité.",
+  "Enter Password & Resume": "Saisir le mot de passe et reprendre",
+  "Enter Password & Unpack": "Saisir le mot de passe et extraire",
+  "Enter Password & Retry": "Saisir le mot de passe et réessayer",
+  "Please enter an archive password.": "Veuillez saisir un mot de passe d’archive.",
+  "Password saved; resuming “{name}”": "Mot de passe enregistré ; reprise de « {name} »"
 }

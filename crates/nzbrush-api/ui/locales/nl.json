@@ -1256,5 +1256,16 @@
   "Publish method": "Publicatiemethode",
   "Directory rename": "Map hernoemen",
   "Cross-filesystem copy": "Kopie tussen bestandssystemen",
-  "Hard link": "Harde koppeling"
+  "Hard link": "Harde koppeling",
+  "Drag to reorder (or use Arrow keys)": "Sleep om te herschikken (of gebruik pijltjestoetsen)",
+  "Moved {n} job(s) to top.": "{n} taak/taken naar boven verplaatst.",
+  "Moved {n} job(s) to bottom.": "{n} taak/taken naar beneden verplaatst.",
+  "Moved {n} job(s) up.": "{n} taak/taken omhoog verplaatst.",
+  "Moved {n} job(s) down.": "{n} taak/taken omlaag verplaatst.",
+  "Cannot reorder across different priority tiers; change priority first.": "Kan niet herschikken tussen verschillende prioriteiten; wijzig eerst de prioriteit.",
+  "Enter Password & Resume": "Wachtwoord invoeren & hervatten",
+  "Enter Password & Unpack": "Wachtwoord invoeren & uitpakken",
+  "Enter Password & Retry": "Wachtwoord invoeren & opnieuw proberen",
+  "Please enter an archive password.": "Voer een archiefwachtwoord in.",
+  "Password saved; resuming “{name}”": "Wachtwoord opgeslagen; ‘{name}’ wordt hervat"
 }

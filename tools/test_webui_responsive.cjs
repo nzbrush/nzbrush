@@ -154,13 +154,16 @@ test("styles.css defines language-neutral responsive card, breakpoint, and anti-
     "#queue-selection-bar",
     "#history-selection-bar",
     "#panel-history .segmented",
+    ".q-drag-handle",
+    ".inline-pw-form",
+    ".inline-pw-input",
   ]) {
     assert.ok(css.includes(needle), `styles.css missing expected responsive selector/rule: ${needle}`);
   }
 });
 
 test("edited WebUI JavaScript files parse cleanly without syntax errors", () => {
-  for (const rel of ["core.js", "views-status.js", "views-config.js"]) {
+  for (const rel of ["core.js", "views-main.js", "views-status.js", "views-config.js"]) {
     assert.doesNotThrow(() => new vm.Script(readUi(rel), { filename: rel }), `${rel} syntax error`);
   }
 });

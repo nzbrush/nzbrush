@@ -1256,5 +1256,16 @@
   "Publish method": "วิธีเผยแพร่",
   "Directory rename": "เปลี่ยนชื่อไดเรกทอรี",
   "Cross-filesystem copy": "คัดลอกข้ามระบบไฟล์",
-  "Hard link": "ฮาร์ดลิงก์"
+  "Hard link": "ฮาร์ดลิงก์",
+  "Drag to reorder (or use Arrow keys)": "ลากเพื่อจัดลำดับ (หรือใช้ปุ่มลูกศร)",
+  "Moved {n} job(s) to top.": "ย้าย {n} งานไปบนสุดแล้ว",
+  "Moved {n} job(s) to bottom.": "ย้าย {n} งานไปล่างสุดแล้ว",
+  "Moved {n} job(s) up.": "เลื่อน {n} งานขึ้นแล้ว",
+  "Moved {n} job(s) down.": "เลื่อน {n} งานลงแล้ว",
+  "Cannot reorder across different priority tiers; change priority first.": "ไม่สามารถจัดลำดับข้ามระดับความสำคัญได้ โปรดเปลี่ยนลำดับความสำคัญก่อน",
+  "Enter Password & Resume": "ใส่รหัสผ่านและทำต่อ",
+  "Enter Password & Unpack": "ใส่รหัสผ่านและแตกไฟล์",
+  "Enter Password & Retry": "ใส่รหัสผ่านและลองใหม่",
+  "Please enter an archive password.": "โปรดใส่รหัสผ่านไฟล์บีบอัด",
+  "Password saved; resuming “{name}”": "บันทึกรหัสผ่านแล้ว กำลังทำ “{name}” ต่อ"
 }

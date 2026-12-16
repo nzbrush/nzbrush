@@ -1256,5 +1256,16 @@
   "Publish method": "Ablagemethode",
   "Directory rename": "Verzeichnis umbenennen",
   "Cross-filesystem copy": "Dateisystemübergreifende Kopie",
-  "Hard link": "Hardlink"
+  "Hard link": "Hardlink",
+  "Drag to reorder (or use Arrow keys)": "Zum Neuordnen ziehen (oder Pfeiltasten nutzen)",
+  "Moved {n} job(s) to top.": "{n} Auftrag/Aufträge ganz nach oben verschoben.",
+  "Moved {n} job(s) to bottom.": "{n} Auftrag/Aufträge ganz nach unten verschoben.",
+  "Moved {n} job(s) up.": "{n} Auftrag/Aufträge nach oben verschoben.",
+  "Moved {n} job(s) down.": "{n} Auftrag/Aufträge nach unten verschoben.",
+  "Cannot reorder across different priority tiers; change priority first.": "Neuordnen über Prioritätsstufen hinweg nicht möglich; bitte zuerst Priorität ändern.",
+  "Enter Password & Resume": "Passwort eingeben & fortsetzen",
+  "Enter Password & Unpack": "Passwort eingeben & entpacken",
+  "Enter Password & Retry": "Passwort eingeben & wiederholen",
+  "Please enter an archive password.": "Bitte ein Archivpasswort eingeben.",
+  "Password saved; resuming “{name}”": "Passwort gespeichert; „{name}“ wird fortgesetzt"
 }

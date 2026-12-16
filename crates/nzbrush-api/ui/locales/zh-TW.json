@@ -1256,5 +1256,16 @@
   "Publish method": "發布方式",
   "Directory rename": "目錄重新命名",
   "Cross-filesystem copy": "跨檔案系統複製",
-  "Hard link": "硬連結"
+  "Hard link": "硬連結",
+  "Drag to reorder (or use Arrow keys)": "拖曳以調整順序（或使用方向鍵）",
+  "Moved {n} job(s) to top.": "已將 {n} 個任務移至頂端。",
+  "Moved {n} job(s) to bottom.": "已將 {n} 個任務移至底部。",
+  "Moved {n} job(s) up.": "已將 {n} 個任務上移。",
+  "Moved {n} job(s) down.": "已將 {n} 個任務下移。",
+  "Cannot reorder across different priority tiers; change priority first.": "無法跨不同優先順序調整順序，請先修改優先順序。",
+  "Enter Password & Resume": "輸入密碼並繼續",
+  "Enter Password & Unpack": "輸入密碼並解壓縮",
+  "Enter Password & Retry": "輸入密碼並重試",
+  "Please enter an archive password.": "請輸入壓縮檔密碼。",
+  "Password saved; resuming “{name}”": "密碼已儲存，正在繼續「{name}」"
 }

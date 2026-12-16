@@ -465,6 +465,362 @@
   let lastWizardRenderKey = null;
   let historyBatchRetrying = false;
   const selectedHistoryMeta = new Map();
+  const selectedQueueMeta = new Map();
+  let activeQueueDrag = null;
+  let pendingQueueRenderAfterDrag = false;
+  const inlinePwEditors = new Map();
+  let inlinePwComposing = false;
+  let inlinePwComposingScope = "";
+  let pendingQueueRenderAfterCompose = false;
+  let pendingHistoryRenderAfterCompose = false;
+
+  function cssEsc(val) {
+    const s = String(val ?? "");
+    return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(s)
+      : s.replace(/["\\]/g, "\\$&");
+  }
+
+  function canSlotMoveUp(slot, totalCount, fallbackIdx = -1) {
+    if (!slot || slot.status === "Fetching") return false;
+    if (typeof slot.can_move_up === "boolean") return slot.can_move_up;
+    void totalCount;
+    const idx = slot.index != null ? Number(slot.index) : fallbackIdx >= 0 ? fallbackIdx : 0;
+    return idx > 0;
+  }
+
+  function canSlotMoveDown(slot, totalCount, fallbackIdx = -1) {
+    if (!slot || slot.status === "Fetching") return false;
+    if (typeof slot.can_move_down === "boolean") return slot.can_move_down;
+    const idx = slot.index != null ? Number(slot.index) : fallbackIdx >= 0 ? fallbackIdx : 0;
+    return idx < Math.max(0, Number(totalCount || 0) - 1);
+  }
+
+  function isPasswordFailure(msg) {
+    return /archive requires a password|tried password sources:/i.test(String(msg || ""));
+  }
+
+  function queueSlotNeedsPassword(slot) {
+    if (!slot) return false;
+    if (typeof slot.needs_password === "boolean") return slot.needs_password;
+    return slot.status === "Paused" && isPasswordFailure(slot.fail_message);
+  }
+
+  function historyItemNeedsPassword(item) {
+    if (!item) return false;
+    if (typeof item.needs_password === "boolean") return item.needs_password;
+    return (
+      String(item.status || "").toLowerCase() === "failed" &&
+      Boolean(item.can_repostprocess || item.retry) &&
+      isPasswordFailure(item.fail_message)
+    );
+  }
+
+  function renderInlinePasswordHtml(scope, id, openLabel, submitLabel) {
+    const pwKey = `${scope}:${id}`;
+    const actAttr = scope === "q" ? "data-q-act" : "data-h-act";
+    const ed = inlinePwEditors.get(pwKey);
+    if (!ed) {
+      return `<div class="inline-pw-bar"><button type="button" class="secondary sm inline-pw-open" ${actAttr}="inline-pw" data-id="${esc(id)}">${esc(openLabel)}</button></div>`;
+    }
+    return `<div class="inline-pw-form" data-pw-scope="${esc(scope)}" data-id="${esc(id)}"><div class="inline-pw-row"><input type="password" class="inline-pw-input sm" data-pw-input="${esc(pwKey)}" autocomplete="new-password" aria-label="${esc(I18N.t("Archive password"))}" placeholder="${esc(I18N.t("Enter decryption password"))}" value="${esc(ed.draft)}" ${ed.busy ? "disabled" : ""} /><button type="button" class="ok sm" data-pw-act="submit" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(submitLabel)}</button><button type="button" class="secondary sm" data-pw-act="cancel" data-pw-scope="${esc(scope)}" data-id="${esc(id)}" ${ed.busy ? "disabled" : ""}>${esc(I18N.t("cancel"))}</button></div>${ed.error ? `<div class="field-error" role="alert">${esc(ed.error)}</div>` : ""}</div>`;
+  }
+
+  function captureActivePwSelection(scopePrefix, tbody) {
+    const ae = document.activeElement;
+    if (!ae || !ae.dataset || !ae.dataset.pwInput) return null;
+    const pwKey = String(ae.dataset.pwInput);
+    if (!pwKey.startsWith(scopePrefix)) return null;
+    if (tbody && typeof tbody.contains === "function" && !tbody.contains(ae)) return null;
+    let start = null;
+    let end = null;
+    try {
+      start = ae.selectionStart;
+      end = ae.selectionEnd;
+    } catch {}
+    return { pwKey, start, end };
+  }
+
+  function restoreActivePwSelection(tbody, saved) {
+    if (!saved || !tbody || typeof tbody.querySelector !== "function") return;
+    const el = tbody.querySelector(`input[data-pw-input="${cssEsc(saved.pwKey)}"]`);
+    if (!el || !el.dataset || el.dataset.pwInput !== saved.pwKey) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {}
+    }
+    if (typeof saved.start === "number" && typeof saved.end === "number" && typeof el.setSelectionRange === "function") {
+      try {
+        el.setSelectionRange(saved.start, saved.end);
+      } catch {}
+    }
+  }
+
+  function isActivePwComposingInTbody(scope, tbody) {
+    if (!inlinePwComposing) return false;
+    if (inlinePwComposingScope === scope) return true;
+    return captureActivePwSelection(`${scope}:`, tbody) !== null;
+  }
+
+  function focusInlinePasswordInput(pwKey) {
+    const tbody = document.getElementById(pwKey.startsWith("q:") ? "queue-body" : "history-body");
+    const scoped =
+      tbody && typeof tbody.querySelector === "function"
+        ? tbody.querySelector(`input[data-pw-input="${cssEsc(pwKey)}"]`)
+        : null;
+    const inp =
+      (scoped && scoped.dataset && scoped.dataset.pwInput === pwKey ? scoped : null) ||
+      document.querySelector(`input[data-pw-input="${cssEsc(pwKey)}"]`);
+    if (inp && typeof inp.focus === "function") {
+      try {
+        inp.focus({ preventScroll: true });
+      } catch {
+        try {
+          inp.focus();
+        } catch {}
+      }
+    }
+  }
+
+  function localizeQueueMoveError(raw) {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    if (!s) return "";
+    if (/priority tier/i.test(s)) {
+      return I18N.t("Cannot reorder across different priority tiers; change priority first.");
+    }
+    return I18N.message(s);
+  }
+
+  function pruneInlinePwEditors(scopePrefix, slotMap, totalCount, needsFn) {
+    for (const [pwKey, ed] of Array.from(inlinePwEditors.entries())) {
+      if (!pwKey.startsWith(scopePrefix) || ed.busy) continue;
+      const entry = slotMap.get(pwKey.slice(scopePrefix.length));
+      if (totalCount === 0 || (entry && !needsFn(entry)) || (!entry && !ed.draft)) {
+        inlinePwEditors.delete(pwKey);
+      }
+    }
+    while (inlinePwEditors.size > 32) {
+      const victim = Array.from(inlinePwEditors.entries()).find(([, v]) => !v.busy);
+      if (!victim) break;
+      inlinePwEditors.delete(victim[0]);
+    }
+  }
+
+  function openInlinePassword(scope, id) {
+    const pwKey = `${scope}:${id}`;
+    if (!inlinePwEditors.has(pwKey)) {
+      inlinePwEditors.set(pwKey, { draft: "", busy: false, error: "" });
+    }
+    if (scope === "q") renderQueue();
+    else renderHistory();
+    focusInlinePasswordInput(pwKey);
+  }
+
+  function closeInlinePassword(scope, id) {
+    const pwKey = `${scope}:${id}`;
+    const ed = inlinePwEditors.get(pwKey);
+    if (ed && ed.busy) return;
+    inlinePwEditors.delete(pwKey);
+    if (inlinePwComposing && inlinePwComposingScope === scope) {
+      inlinePwComposing = false;
+      inlinePwComposingScope = "";
+    }
+    if (scope === "q") renderQueue();
+    else renderHistory();
+    const tbody = document.getElementById(scope === "q" ? "queue-body" : "history-body");
+    const openBtn =
+      (tbody &&
+        typeof tbody.querySelector === "function" &&
+        tbody.querySelector(`.inline-pw-open[data-id="${cssEsc(id)}"]`)) ||
+      document.querySelector(`.inline-pw-open[data-id="${cssEsc(id)}"]`);
+    if (openBtn && openBtn.dataset && openBtn.dataset.id === id && typeof openBtn.focus === "function") {
+      try {
+        openBtn.focus({ preventScroll: true });
+      } catch {
+        try {
+          openBtn.focus();
+        } catch {}
+      }
+    }
+  }
+
+  async function submitInlinePassword(scope, id) {
+    const pwKey = `${scope}:${id}`;
+    const ed = inlinePwEditors.get(pwKey);
+    if (!ed || ed.busy) return;
+
+    const tbody = document.getElementById(scope === "q" ? "queue-body" : "history-body");
+    const domInput =
+      tbody && typeof tbody.querySelector === "function"
+        ? tbody.querySelector(`input[data-pw-input="${cssEsc(pwKey)}"]`)
+        : null;
+    if (domInput && domInput.dataset && domInput.dataset.pwInput === pwKey && typeof domInput.value === "string") {
+      ed.draft = domInput.value;
+    }
+
+    const rawPw = String(ed.draft ?? "");
+    if (!rawPw.trim()) {
+      ed.error = I18N.t("Please enter an archive password.");
+      if (scope === "q") renderQueue();
+      else renderHistory();
+      focusInlinePasswordInput(pwKey);
+      return;
+    }
+
+    const reqIdentitySeq = APP.getIdentitySeq();
+    ed.busy = true;
+    ed.error = "";
+    if (scope === "q") renderQueue();
+    else renderHistory();
+
+    if (scope === "q") {
+      const slots = (APP.state.queue && APP.state.queue.slots) || [];
+      const slot = slots.find((s) => s.nzo_id === id);
+      const res = await APP.apiRequest("retry", { value: id, password: rawPw }, { method: "POST" });
+      if (res.stale || APP.getIdentitySeq() !== reqIdentitySeq || res.httpStatus === 401 || res.status === 401) return;
+      if (!res.ok) {
+        const cur = inlinePwEditors.get(pwKey);
+        if (cur) {
+          cur.busy = false;
+          cur.error = res.error || I18N.t("Retry failed");
+        }
+        renderQueue();
+        focusInlinePasswordInput(pwKey);
+        return;
+      }
+      inlinePwEditors.delete(pwKey);
+      APP.showToast(
+        I18N.t("Password saved; resuming “{name}”", { name: slot ? slot.filename : id }),
+        "ok"
+      );
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      await APP.refreshActiveView(true);
+    } else {
+      const slots = (APP.state.history && APP.state.history.slots) || [];
+      const item = slots.find((s) => s.nzo_id === id);
+      const postprocOnly = Boolean(item && item.can_repostprocess);
+      const params = { value: id, password: rawPw };
+      if (postprocOnly) params.postproc_only = 1;
+      const res = await APP.apiRequest("retry", params, { method: "POST" });
+      if (res.stale || APP.getIdentitySeq() !== reqIdentitySeq || res.httpStatus === 401 || res.status === 401) return;
+      if (!res.ok) {
+        const cur = inlinePwEditors.get(pwKey);
+        if (cur) {
+          cur.busy = false;
+          cur.error = res.error || I18N.t("Retry failed");
+        }
+        renderHistory();
+        focusInlinePasswordInput(pwKey);
+        return;
+      }
+      inlinePwEditors.delete(pwKey);
+      const targetName = item ? item.name : id;
+      const targetId = (res.data && res.data.nzo_id) || id;
+      APP.showToast(
+        postprocOnly
+          ? I18N.t("Re-running post-processing for “{name}” (ID: {id})", { name: targetName, id: targetId })
+          : I18N.t("Retrying “{name}” (ID: {id})", { name: targetName, id: targetId }),
+        "ok"
+      );
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      await APP.refreshActiveView(true);
+    }
+  }
+
+  function clearQueueDropIndicators(tbody) {
+    if (!tbody || typeof tbody.querySelectorAll !== "function") return;
+    tbody.querySelectorAll(".q-drop-before, .q-drop-after, .q-drop-invalid").forEach((el) => {
+      el.classList.remove("q-drop-before", "q-drop-after", "q-drop-invalid");
+    });
+  }
+
+  function finishQueueDrag(tbody, flushDeferred = true) {
+    if (tbody && typeof tbody.querySelectorAll === "function") {
+      tbody.querySelectorAll(".q-dragging, .q-drop-before, .q-drop-after, .q-drop-invalid").forEach((el) => {
+        el.classList.remove("q-dragging", "q-drop-before", "q-drop-after", "q-drop-invalid");
+      });
+    }
+    activeQueueDrag = null;
+    if (flushDeferred && pendingQueueRenderAfterDrag) {
+      pendingQueueRenderAfterDrag = false;
+      renderQueue();
+    }
+  }
+
+  function bindInlinePasswordEvents(tbody, scope) {
+    if (!tbody) return;
+    const findPwInput = (ev) =>
+      (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".inline-pw-input")) ||
+      (ev.target && ev.target.dataset && ev.target.dataset.pwInput ? ev.target : null);
+
+    tbody.addEventListener("compositionstart", (ev) => {
+      if (!findPwInput(ev)) return;
+      inlinePwComposing = true;
+      inlinePwComposingScope = scope;
+    });
+    tbody.addEventListener("compositionend", (ev) => {
+      const inp = findPwInput(ev);
+      if (inp && inp.dataset && inp.dataset.pwInput) {
+        const ed = inlinePwEditors.get(inp.dataset.pwInput);
+        if (ed && typeof inp.value === "string") ed.draft = inp.value;
+      }
+      if (!inlinePwComposing) return;
+      inlinePwComposing = false;
+      inlinePwComposingScope = "";
+      if (scope === "q" && pendingQueueRenderAfterCompose) {
+        pendingQueueRenderAfterCompose = false;
+        renderQueue();
+      } else if (scope === "h" && pendingHistoryRenderAfterCompose) {
+        pendingHistoryRenderAfterCompose = false;
+        renderHistory();
+      }
+    });
+    tbody.addEventListener("focusout", (ev) => {
+      if (!findPwInput(ev) || !inlinePwComposing || inlinePwComposingScope !== scope) return;
+      inlinePwComposing = false;
+      inlinePwComposingScope = "";
+      if (scope === "q" && pendingQueueRenderAfterCompose) {
+        pendingQueueRenderAfterCompose = false;
+        renderQueue();
+      } else if (scope === "h" && pendingHistoryRenderAfterCompose) {
+        pendingHistoryRenderAfterCompose = false;
+        renderHistory();
+      }
+    });
+    tbody.addEventListener("input", (ev) => {
+      const inp = findPwInput(ev);
+      if (!inp || !inp.dataset || !inp.dataset.pwInput) return;
+      const pwKey = inp.dataset.pwInput;
+      const ed = inlinePwEditors.get(pwKey);
+      if (!ed) return;
+      ed.draft = String(inp.value ?? "");
+      if (ed.error) {
+        ed.error = "";
+        const form = typeof inp.closest === "function" ? inp.closest(".inline-pw-form") : null;
+        const errEl = form && typeof form.querySelector === "function" ? form.querySelector('.field-error[role="alert"]') : null;
+        if (errEl && typeof errEl.remove === "function") errEl.remove();
+        if (scope === "q") lastQueueBodyHtml = null;
+        else lastHistoryBodyHtml = null;
+      }
+    });
+    tbody.addEventListener("keydown", (ev) => {
+      const inp = findPwInput(ev);
+      if (!inp || !inp.dataset || !inp.dataset.pwInput) return;
+      if (ev.isComposing || inlinePwComposing) return;
+      const id = inp.dataset.pwInput.slice(2);
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitInlinePassword(scope, id);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        closeInlinePassword(scope, id);
+      }
+    });
+  }
 
   function syncQueueBatchControls(cats) {
     const catSel = document.getElementById("q-batch-cat");
@@ -532,6 +888,21 @@
       st.queuePage = Math.max(0, totalPages - 1);
     }
 
+    const qSlotById = new Map(slots.map((s) => [s.nzo_id, s]));
+    for (const id of Array.from(selectedQueueMeta.keys())) {
+      if (!st.selectedQueueIds.has(id)) selectedQueueMeta.delete(id);
+    }
+    slots.forEach((s, idx) => {
+      if (st.selectedQueueIds.has(s.nzo_id)) {
+        selectedQueueMeta.set(s.nzo_id, {
+          priority: String(s.priority || "Normal"),
+          status: s.status,
+          index: Number(s.index ?? idx),
+        });
+      }
+    });
+    pruneInlinePwEditors("q:", qSlotById, totalCount, queueSlotNeedsPassword);
+
     if (summaryEl) {
       const count = filteredCount !== totalCount
         ? I18N.t("filteredQueueCount", { matched: filteredCount, total: totalCount })
@@ -567,7 +938,7 @@
             return `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
           })()
         : slots
-            .map((s) => {
+            .map((s, rowIdx) => {
               const checked = st.selectedQueueIds.has(s.nzo_id);
               const activity = s.activity || s.status;
               const stage = I18N.stageLabel(activity);
@@ -621,15 +992,25 @@
               const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
               const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
               const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
+              const canUp = canSlotMoveUp(s, totalCount, rowIdx);
+              const canDown = canSlotMoveDown(s, totalCount, rowIdx);
+              const canReorderRow = !isFetching && (canUp || canDown);
+              const needsPw = queueSlotNeedsPassword(s);
+              const inlinePwHtml = needsPw
+                ? renderInlinePasswordHtml("q", s.nzo_id, I18N.t("Enter Password & Resume"), I18N.t("resumeDownloads"))
+                : "";
+              const dragTitle = esc(I18N.t("Drag to reorder (or use Arrow keys)"));
               return `
-                <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
+                <tr data-nzo-id="${esc(s.nzo_id)}" data-prio="${esc(prio)}" data-movable="${!isFetching ? "1" : "0"}" class="${checked ? "selected-row" : ""}">
                   <td data-label="${esc(I18N.t("Select"))}">
+                    <button type="button" class="plain q-drag-handle" data-drag-id="${esc(s.nzo_id)}" draggable="${canReorderRow ? "true" : "false"}" ${canReorderRow ? "" : "disabled"} aria-label="${dragTitle} ${name}" title="${dragTitle}"><svg class="icon" aria-hidden="true"><use href="#i-grip"/></svg></button>
                     <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
                   </td>
                   <td data-label="${esc(I18N.t("Job"))}">
                     <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
                     ${meta ? `<div class="job-meta">${meta}</div>` : ""}
                     ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
+                    ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
                   <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
@@ -653,9 +1034,15 @@
               `;
             })
             .join("");
-      if (nextQueueHtml !== lastQueueBodyHtml) {
+      if (activeQueueDrag) {
+        pendingQueueRenderAfterDrag = true;
+      } else if (isActivePwComposingInTbody("q", tbody)) {
+        pendingQueueRenderAfterCompose = true;
+      } else if (nextQueueHtml !== lastQueueBodyHtml) {
+        const savedPwSel = captureActivePwSelection("q:", tbody);
         lastQueueBodyHtml = nextQueueHtml;
         tbody.innerHTML = nextQueueHtml;
+        restoreActivePwSelection(tbody, savedPwSel);
       }
     }
 
@@ -1257,6 +1644,7 @@
     if (retryAll) retryAll.hidden = !(st.historyView === "failed" && totalCount > 0);
 
     const slotById = new Map(slots.map((s) => [s.nzo_id, s]));
+    pruneInlinePwEditors("h:", slotById, totalCount, historyItemNeedsPassword);
     for (const id of Array.from(selectedHistoryMeta.keys())) {
       if (!st.selectedHistoryIds.has(id)) selectedHistoryMeta.delete(id);
     }
@@ -1367,6 +1755,15 @@
               const retryBtn = isFailed && item.retry
                 ? `<button type="button" class="secondary sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button>`
                 : "";
+              const needsPw = historyItemNeedsPassword(item);
+              const inlinePwHtml = needsPw
+                ? renderInlinePasswordHtml(
+                    "h",
+                    item.nzo_id,
+                    item.can_repostprocess ? I18N.t("Enter Password & Unpack") : I18N.t("Enter Password & Retry"),
+                    item.can_repostprocess ? I18N.t("Re-run Post-Processing") : I18N.t("Retry Now")
+                  )
+                : "";
               return `
                 <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
                   <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} /></td>
@@ -1375,6 +1772,7 @@
                       <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
                     </button>
                     ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
+                    ${inlinePwHtml}
                   </td>
                   <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
                   <td data-label="${esc(I18N.t("Category"))}"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
@@ -1391,7 +1789,10 @@
               `;
             })
             .join("");
-      if (nextHistoryHtml !== lastHistoryBodyHtml) {
+      if (isActivePwComposingInTbody("h", tbody)) {
+        pendingHistoryRenderAfterCompose = true;
+      } else if (nextHistoryHtml !== lastHistoryBodyHtml) {
+        const savedPwSel = captureActivePwSelection("h:", tbody);
         const savedScroll = new Map();
         tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
           savedScroll.set(pre.dataset.scriptlogPre, { top: pre.scrollTop, left: pre.scrollLeft });
@@ -1409,6 +1810,7 @@
             pre.scrollLeft = pos.left;
           }
         });
+        restoreActivePwSelection(tbody, savedPwSel);
       }
     }
 
@@ -1450,7 +1852,8 @@
           className: "ok",
           id: "modal-confirm-retry",
           onClick: async () => {
-            const pw = document.getElementById("retry-pw-input").value.trim();
+            const rawPw = document.getElementById("retry-pw-input").value;
+            const pw = rawPw.trim() ? rawPw : "";
             const postprocOnly = !!(canRepostproc && document.getElementById("retry-postproc-only")?.checked);
             const file = postprocOnly ? null : document.getElementById("retry-nzb-file")?.files?.[0];
             const reqIdentitySeq = APP.getIdentitySeq();
@@ -2202,6 +2605,14 @@
     lastFilesBodyHtml = null;
     lastHistoryBodyHtml = null;
     historyBatchRetrying = false;
+    activeQueueDrag = null;
+    pendingQueueRenderAfterDrag = false;
+    selectedQueueMeta.clear();
+    inlinePwEditors.clear();
+    inlinePwComposing = false;
+    inlinePwComposingScope = "";
+    pendingQueueRenderAfterCompose = false;
+    pendingHistoryRenderAfterCompose = false;
     updateComparison([]);
     selectedHistoryMeta.clear();
     if (APP.state && APP.state.selectedQueueIds) APP.state.selectedQueueIds.clear();
@@ -2717,17 +3128,9 @@
         APP.showToast(r.error, "danger", true);
       }
     } else if (act === "up" || act === "down" || act === "top" || act === "bottom") {
-      const idx = Number(slot ? slot.index : 0);
-      const total = Number((APP.state.queue && APP.state.queue.noofslots_total) || slots.length);
-      const target =
-        act === "top"
-          ? 0
-          : act === "bottom"
-          ? Math.max(0, total - 1)
-          : act === "up"
-          ? Math.max(0, idx - 1)
-          : Math.min(Math.max(0, total - 1), idx + 1);
-      await postAndRefresh("switch", { value: id, value2: target });
+      await postAndRefresh("queue", { name: "move", value: id, value2: act });
+    } else if (act === "inline-pw") {
+      openInlinePassword("q", id);
     } else if (act === "cancel-pp") {
       await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
     } else if (act === "delete") {
@@ -2737,7 +3140,9 @@
 
   function openQueueRowMenu(trigger, id) {
     const q = APP.state.queue || {};
-    const slot = (q.slots || []).find((s) => s.nzo_id === id);
+    const slots = q.slots || [];
+    const slotIdx = slots.findIndex((s) => s.nzo_id === id);
+    const slot = slotIdx >= 0 ? slots[slotIdx] : null;
     if (!slot) return;
     const run = (act) => (t) => runQueueAction(act, id, t);
     if (slot.status === "Fetching") {
@@ -2748,16 +3153,20 @@
       ], { label: slot.filename });
       return;
     }
-    const idx = Number(slot.index || 0);
-    const last = Math.max(0, Number(q.noofslots_total || (q.slots || []).length) - 1);
+    const totalCount = Number(q.noofslots_total ?? q.noofslots ?? slots.length);
+    const canUp = canSlotMoveUp(slot, totalCount, slotIdx);
+    const canDown = canSlotMoveDown(slot, totalCount, slotIdx);
+    const needsPw = queueSlotNeedsPassword(slot);
     APP.openMenu(trigger, [
+      needsPw && { label: I18N.t("Enter Password & Resume"), onSelect: run("inline-pw") },
+      needsPw && { sep: true },
       { label: `${I18N.t("editJob")}…`, onSelect: run("edit") },
       { label: I18N.t("showFiles"), onSelect: run("files") },
       { sep: true },
-      { label: I18N.t("moveTop"), disabled: idx <= 0, onSelect: run("top") },
-      { label: I18N.t("moveUp"), disabled: idx <= 0, onSelect: run("up") },
-      { label: I18N.t("moveDown"), disabled: idx >= last, onSelect: run("down") },
-      { label: I18N.t("moveBottom"), disabled: idx >= last, onSelect: run("bottom") },
+      { label: I18N.t("moveTop"), disabled: !canUp, onSelect: run("top") },
+      { label: I18N.t("moveUp"), disabled: !canUp, onSelect: run("up") },
+      { label: I18N.t("moveDown"), disabled: !canDown, onSelect: run("down") },
+      { label: I18N.t("moveBottom"), disabled: !canDown, onSelect: run("bottom") },
       { sep: true },
       { label: `${I18N.t("delete")}…`, tone: "danger", onSelect: run("delete") },
     ], { label: slot.filename });
@@ -2951,6 +3360,8 @@
       await APP.refreshActiveView(true);
     } else if (act === "cancel-pp") {
       await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
+    } else if (act === "inline-pw") {
+      openInlinePassword("h", id);
     } else if (act === "retry-opts" && item) {
       openRetryWithOptsModal(item, trigger);
     } else if (act === "archive" || act === "unarchive") {
@@ -2975,7 +3386,13 @@
     const isFailed = String(item.status || "").toLowerCase() === "failed";
     const isActive = !isFailed && item.status !== "Completed";
     const expanded = APP.state.expandedHistoryIds.has(id);
+    const needsPw = historyItemNeedsPassword(item);
     APP.openMenu(trigger, [
+      needsPw && {
+        label: item.can_repostprocess ? I18N.t("Enter Password & Unpack") : I18N.t("Enter Password & Retry"),
+        onSelect: run("inline-pw"),
+      },
+      needsPw && { sep: true },
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
       !isActive && { label: I18N.t("Run again"), disabled: !item.has_saved_nzb, onSelect: run("rerun") },
       !isActive && { label: I18N.t("Export NZB"), disabled: !item.has_saved_nzb, hint: item.has_saved_nzb ? "" : I18N.t("NZB unavailable"), onSelect: run("export-nzb") },
@@ -3108,7 +3525,7 @@
             true
           );
         } else {
-          const explicitErr = typeof d.error === "string" && d.error.trim() ? d.error.trim() : "";
+          const explicitErr = localizeQueueMoveError(d.error);
           APP.showToast(
             explicitErr || I18N.t("None of the {total} selected job(s) could be updated.", { total }),
             "danger",
@@ -3133,6 +3550,38 @@
         I18N.t("Resumed {n} job(s).", { n: updated })
       )
     );
+    const btnQBatchTop = document.getElementById("btn-q-batch-top");
+    if (btnQBatchTop) {
+      btnQBatchTop.addEventListener("click", () =>
+        runQueueBatchMutation({ name: "move", value2: "top" }, (updated) =>
+          I18N.t("Moved {n} job(s) to top.", { n: updated })
+        )
+      );
+    }
+    const btnQBatchUp = document.getElementById("btn-q-batch-up");
+    if (btnQBatchUp) {
+      btnQBatchUp.addEventListener("click", () =>
+        runQueueBatchMutation({ name: "move", value2: "up" }, (updated) =>
+          I18N.t("Moved {n} job(s) up.", { n: updated })
+        )
+      );
+    }
+    const btnQBatchDown = document.getElementById("btn-q-batch-down");
+    if (btnQBatchDown) {
+      btnQBatchDown.addEventListener("click", () =>
+        runQueueBatchMutation({ name: "move", value2: "down" }, (updated) =>
+          I18N.t("Moved {n} job(s) down.", { n: updated })
+        )
+      );
+    }
+    const btnQBatchBottom = document.getElementById("btn-q-batch-bottom");
+    if (btnQBatchBottom) {
+      btnQBatchBottom.addEventListener("click", () =>
+        runQueueBatchMutation({ name: "move", value2: "bottom" }, (updated) =>
+          I18N.t("Moved {n} job(s) to bottom.", { n: updated })
+        )
+      );
+    }
     const btnQBatchCat = document.getElementById("btn-q-batch-cat");
     if (btnQBatchCat) {
       btnQBatchCat.addEventListener("click", () => {
@@ -3166,14 +3615,222 @@
       });
       confirmQueueDelete(ids, names, ev.currentTarget, paths);
     });
-    document.getElementById("queue-body").addEventListener("click", async (ev) => {
+    const qBody = document.getElementById("queue-body");
+    bindInlinePasswordEvents(qBody, "q");
+    qBody.addEventListener("click", async (ev) => {
       if (qSel.handleRowClick(ev)) return;
+      const pwBtn = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("button[data-pw-act]") : null;
+      if (pwBtn) {
+        const pwAct = pwBtn.dataset.pwAct;
+        const pwScope = pwBtn.dataset.pwScope || "q";
+        const pwId = pwBtn.dataset.id;
+        if (pwAct === "submit") await submitInlinePassword(pwScope, pwId);
+        else if (pwAct === "cancel") closeInlinePassword(pwScope, pwId);
+        return;
+      }
       const btn = ev.target.closest("button[data-q-act]");
       if (!btn) return;
       const act = btn.dataset.qAct;
       const id = btn.dataset.id;
       if (act === "menu") openQueueRowMenu(btn, id);
       else await runQueueAction(act, id, btn);
+    });
+    qBody.addEventListener("keydown", async (ev) => {
+      const keyDirMap = { ArrowUp: "up", ArrowDown: "down", Home: "top", End: "bottom" };
+      if (!Object.hasOwn(keyDirMap, ev.key)) return;
+      const handle = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".q-drag-handle") : null;
+      if (!handle) return;
+      ev.preventDefault();
+      if (handle.disabled) return;
+      const id = handle.dataset.dragId;
+      const q = APP.state.queue || {};
+      const slots = q.slots || [];
+      const idx = slots.findIndex((s) => s.nzo_id === id);
+      const slot = idx >= 0 ? slots[idx] : null;
+      if (!slot) return;
+      const totalCount = Number(q.noofslots_total ?? q.noofslots ?? slots.length);
+      const dir = keyDirMap[ev.key];
+      const allowed =
+        dir === "up" || dir === "top"
+          ? canSlotMoveUp(slot, totalCount, idx)
+          : canSlotMoveDown(slot, totalCount, idx);
+      if (!allowed) return;
+      await runQueueAction(dir, id, handle);
+      const scopedHandle =
+        typeof qBody.querySelector === "function"
+          ? qBody.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`)
+          : null;
+      const nextHandle =
+        (scopedHandle && scopedHandle.dataset && scopedHandle.dataset.dragId === id ? scopedHandle : null) ||
+        document.querySelector(`.q-drag-handle[data-drag-id="${cssEsc(id)}"]`);
+      if (nextHandle && typeof nextHandle.focus === "function") {
+        try {
+          nextHandle.focus({ preventScroll: true });
+        } catch {
+          try {
+            nextHandle.focus();
+          } catch {}
+        }
+      }
+    });
+    qBody.addEventListener("dragstart", (ev) => {
+      const handle = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".q-drag-handle") : null;
+      if (!handle || handle.disabled) {
+        ev.preventDefault();
+        return;
+      }
+      const id = handle.dataset.dragId;
+      const q = APP.state.queue || {};
+      const slots = q.slots || [];
+      const slot = slots.find((s) => s.nzo_id === id);
+      if (!slot || slot.status === "Fetching") {
+        ev.preventDefault();
+        return;
+      }
+      const prio = String(slot.priority || "Normal");
+      const visibleMeta = new Map(
+        slots.map((s, i) => [s.nzo_id, { priority: String(s.priority || "Normal"), status: s.status, index: Number(s.index ?? i) }])
+      );
+      let ids = [id];
+      if (APP.state.selectedQueueIds.has(id) && APP.state.selectedQueueIds.size > 1) {
+        const candidates = [];
+        for (const selId of APP.state.selectedQueueIds) {
+          const meta = visibleMeta.get(selId) || selectedQueueMeta.get(selId);
+          if (meta && meta.status !== "Fetching" && meta.priority === prio) {
+            candidates.push({ id: selId, index: Number(meta.index ?? 0) });
+          }
+        }
+        candidates.sort((a, b) => a.index - b.index);
+        if (candidates.length) ids = candidates.map((c) => c.id);
+      }
+      activeQueueDrag = { ids, primaryId: id, priority: prio, overId: null, pos: null };
+      pendingQueueRenderAfterDrag = false;
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        if (typeof ev.dataTransfer.setData === "function") {
+          try {
+            ev.dataTransfer.setData("text/plain", id);
+          } catch {}
+        }
+        const tr = typeof handle.closest === "function" ? handle.closest("tr[data-nzo-id]") : null;
+        if (tr && typeof ev.dataTransfer.setDragImage === "function") {
+          try {
+            ev.dataTransfer.setDragImage(tr, 16, Math.min(24, (tr.offsetHeight || 32) / 2));
+          } catch {}
+        }
+      }
+      for (const dragId of ids) {
+        const row = typeof qBody.querySelector === "function" ? qBody.querySelector(`tr[data-nzo-id="${cssEsc(dragId)}"]`) : null;
+        if (row && row.classList) row.classList.add("q-dragging");
+      }
+    });
+    qBody.addEventListener("dragover", (ev) => {
+      if (!activeQueueDrag) return;
+      const tr = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("tr[data-nzo-id]") : null;
+      if (!tr) return;
+      const targetId = tr.dataset.nzoId;
+      if (tr.dataset.movable !== "1") {
+        clearQueueDropIndicators(qBody);
+        activeQueueDrag.overId = null;
+        activeQueueDrag.pos = null;
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "none";
+        return;
+      }
+      if (tr.dataset.prio !== activeQueueDrag.priority) {
+        ev.preventDefault();
+        clearQueueDropIndicators(qBody);
+        if (tr.classList) tr.classList.add("q-drop-invalid");
+        activeQueueDrag.overId = targetId;
+        activeQueueDrag.pos = null;
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+        return;
+      }
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      let pos = "after";
+      if (typeof tr.getBoundingClientRect === "function" && Number.isFinite(ev.clientY)) {
+        const rect = tr.getBoundingClientRect();
+        if (rect && rect.height > 0 && ev.clientY < rect.top + rect.height / 2) {
+          pos = "before";
+        }
+      }
+      clearQueueDropIndicators(qBody);
+      const isSelfNoop =
+        (activeQueueDrag.ids.length === 1 && activeQueueDrag.ids[0] === targetId) ||
+        targetId === activeQueueDrag.primaryId;
+      if (!isSelfNoop && tr.classList) {
+        tr.classList.add(pos === "before" ? "q-drop-before" : "q-drop-after");
+      }
+      activeQueueDrag.overId = targetId;
+      activeQueueDrag.pos = pos;
+    });
+    qBody.addEventListener("dragleave", (ev) => {
+      if (!activeQueueDrag) return;
+      if (!ev.relatedTarget || (typeof qBody.contains === "function" && !qBody.contains(ev.relatedTarget))) {
+        clearQueueDropIndicators(qBody);
+        activeQueueDrag.overId = null;
+        activeQueueDrag.pos = null;
+      }
+    });
+    qBody.addEventListener("dragend", () => {
+      if (!activeQueueDrag) return;
+      finishQueueDrag(qBody, true);
+    });
+    qBody.addEventListener("drop", async (ev) => {
+      if (!activeQueueDrag) return;
+      ev.preventDefault();
+      const drag = activeQueueDrag;
+      const tr = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("tr[data-nzo-id]") : null;
+      if (!tr || tr.dataset.movable !== "1") {
+        finishQueueDrag(qBody, true);
+        return;
+      }
+      const targetId = tr.dataset.nzoId;
+      if (tr.dataset.prio !== drag.priority) {
+        finishQueueDrag(qBody, true);
+        APP.showToast(I18N.t("Cannot reorder across different priority tiers; change priority first."), "warn");
+        return;
+      }
+      let pos = drag.overId === targetId && drag.pos ? drag.pos : "after";
+      if (typeof tr.getBoundingClientRect === "function" && Number.isFinite(ev.clientY)) {
+        const rect = tr.getBoundingClientRect();
+        if (rect && rect.height > 0) {
+          pos = ev.clientY < rect.top + rect.height / 2 ? "before" : "after";
+        }
+      }
+      finishQueueDrag(qBody, true);
+      if ((drag.ids.length === 1 && drag.ids[0] === targetId) || targetId === drag.primaryId) {
+        return;
+      }
+      const reqIdentitySeq = APP.getIdentitySeq();
+      const r = await APP.apiRequest(
+        "queue",
+        { name: "move", value: drag.ids.join(","), value2: `${pos}:${targetId}` },
+        { method: "POST" }
+      );
+      if (r.stale || APP.getIdentitySeq() !== reqIdentitySeq || r.httpStatus === 401 || r.status === 401) return;
+      if (!r.ok) {
+        const d = r.data && typeof r.data === "object" ? r.data : null;
+        if (d && typeof d.updated === "number" && typeof d.total === "number" && d.updated > 0 && d.updated < d.total) {
+          APP.showToast(
+            I18N.t("Updated {updated} of {total} job(s); {failed} could not be updated.", {
+              updated: d.updated,
+              total: d.total,
+              failed: Math.max(0, d.total - d.updated),
+            }),
+            "warn",
+            true
+          );
+        } else if (d && typeof d.error === "string" && d.error.trim()) {
+          APP.showToast(localizeQueueMoveError(d.error), "danger", true);
+        } else if (d && typeof d.updated === "number" && typeof d.total === "number" && d.total > 1 && d.updated === 0) {
+          APP.showToast(I18N.t("None of the {total} selected job(s) could be updated.", { total: d.total }), "danger", true);
+        } else if (r.error) {
+          APP.showToast(r.error, "danger", true);
+        }
+      }
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      await APP.refreshActiveView(true);
     });
 
     // Files drawer controls
@@ -3338,8 +3995,19 @@
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
     });
-    document.getElementById("history-body").addEventListener("click", async (ev) => {
+    const hBody = document.getElementById("history-body");
+    bindInlinePasswordEvents(hBody, "h");
+    hBody.addEventListener("click", async (ev) => {
       if (hSel.handleRowClick(ev)) return;
+      const pwBtn = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("button[data-pw-act]") : null;
+      if (pwBtn) {
+        const pwAct = pwBtn.dataset.pwAct;
+        const pwScope = pwBtn.dataset.pwScope || "h";
+        const pwId = pwBtn.dataset.id;
+        if (pwAct === "submit") await submitInlinePassword(pwScope, pwId);
+        else if (pwAct === "cancel") closeInlinePassword(pwScope, pwId);
+        return;
+      }
       const copyBtn = ev.target.closest("button[data-copy-scriptlog]");
       if (copyBtn) {
         const pre = document.querySelector(`pre[data-scriptlog-pre="${CSS.escape(copyBtn.dataset.copyScriptlog)}"]`);

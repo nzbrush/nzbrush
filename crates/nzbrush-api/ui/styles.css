@@ -1312,6 +1312,37 @@ td.col-actions {
   margin-top: 0.3rem;
 }
 
+.inline-pw-bar,
+.inline-pw-form {
+  margin-top: 0.38rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.inline-pw-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.inline-pw-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.inline-pw-input {
+  flex: 1 1 11rem;
+  min-width: 0;
+  max-width: 20rem;
+  min-height: var(--btn-sm-h);
+  padding: 0.25rem 0.55rem;
+  font-size: 0.82rem;
+}
+
 button.job-toggle {
   display: inline-flex;
   align-items: flex-start;
@@ -2626,6 +2657,16 @@ pre.log-box {
     padding-inline-end: 2.35rem;
   }
 
+  table.responsive-cards .q-drag-handle {
+    display: none;
+  }
+
+  .inline-pw-input {
+    min-height: 40px;
+    max-width: 100%;
+    flex: 1 1 10rem;
+  }
+
   /* Language-independent card footer action bar with touch-friendly wrapping. */
   table.responsive-cards td.col-actions,
   table.responsive-cards td:has(> .action-group),
@@ -3049,7 +3090,79 @@ button.select-trigger:disabled {
 .queue-table td:nth-child(6) {
   font-variant-numeric: tabular-nums;
 }
+.q-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.72;
+  cursor: grab;
+  vertical-align: middle;
+  flex: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color var(--motion), background-color var(--motion), opacity var(--motion);
+}
+.q-drag-handle .icon {
+  width: 14px;
+  height: 14px;
+}
+@media (hover: hover) {
+  .q-drag-handle:not(:disabled):hover {
+    color: var(--text-strong);
+    background: var(--ghost-hover-bg, var(--surface-2));
+    opacity: 1;
+  }
+}
+.q-drag-handle:not(:disabled):active {
+  cursor: grabbing;
+}
+.q-drag-handle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  color: var(--text-strong);
+  opacity: 1;
+}
+.q-drag-handle:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+tr.q-dragging {
+  opacity: 0.55;
+}
+tr.q-drop-before td {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+tr.q-drop-after td {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+tr.q-drop-invalid,
+tr.q-drop-invalid td {
+  cursor: not-allowed;
+}
 @media (min-width: 641px) {
+  .queue-table thead th:first-child,
+  .queue-table tbody td:first-child:not([colspan]) {
+    width: 1%;
+    white-space: nowrap;
+  }
+  .queue-table thead th:first-child {
+    padding-inline-start: calc(var(--cell-px) + 20px + 0.25rem);
+  }
+  .queue-table .q-drag-handle {
+    margin-inline-end: 0.25rem;
+  }
+  .queue-table input.q-select,
+  #queue-select-all-page {
+    vertical-align: middle;
+  }
   .queue-table th.col-stage { width: 8.5rem; }
   .queue-table th.col-cat { width: 7rem; }
   .queue-table th.col-progress { width: clamp(13rem, 19vw, 16.5rem); }
@@ -3358,6 +3471,20 @@ button.select-trigger:disabled {
   #panel-status .detail-box .row-between > button,
   #panel-status #st-loglevel,
   #panel-status label:has(> #st-loglevel) {
+    width: 100%;
+  }
+
+  .inline-pw-input {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .inline-pw-row > button {
+    flex: 1 1 auto;
+  }
+
+  .inline-pw-open {
     width: 100%;
   }
 }

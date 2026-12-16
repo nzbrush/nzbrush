@@ -1256,5 +1256,16 @@
   "Publish method": "发布方式",
   "Directory rename": "目录重命名",
   "Cross-filesystem copy": "跨文件系统复制",
-  "Hard link": "硬链接"
+  "Hard link": "硬链接",
+  "Drag to reorder (or use Arrow keys)": "拖动以调整顺序（或使用方向键）",
+  "Moved {n} job(s) to top.": "已将 {n} 个任务移到顶部。",
+  "Moved {n} job(s) to bottom.": "已将 {n} 个任务移到底部。",
+  "Moved {n} job(s) up.": "已将 {n} 个任务上移。",
+  "Moved {n} job(s) down.": "已将 {n} 个任务下移。",
+  "Cannot reorder across different priority tiers; change priority first.": "无法跨不同优先级调整顺序，请先修改优先级。",
+  "Enter Password & Resume": "输入密码并继续",
+  "Enter Password & Unpack": "输入密码并解压",
+  "Enter Password & Retry": "输入密码并重试",
+  "Please enter an archive password.": "请输入压缩包密码。",
+  "Password saved; resuming “{name}”": "密码已保存，正在继续“{name}”"
 }
