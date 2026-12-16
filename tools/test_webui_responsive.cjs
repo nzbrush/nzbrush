@@ -1,0 +1,452 @@
+// Run with: node --test tools/test_webui_responsive.cjs
+// Verifies mobile responsive cards, 13-language data-label safety, theme compatibility, and CSS integrity.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+
+const uiDir = join(__dirname, "../crates/nzbrush-api/ui");
+const readUi = (rel) => readFileSync(join(uiDir, rel), "utf8");
+
+const THEME_FILES = [
+  "themes/aurora.css",
+  "themes/brutal.css",
+  "themes/phosphor.css",
+  "themes/rush.css",
+  "themes/tonal.css",
+];
+
+function stripCssComments(css) {
+  let out = "";
+  let i = 0;
+  let inComment = false;
+  let quote = null;
+  while (i < css.length) {
+    const ch = css[i];
+    const next = css[i + 1];
+    if (inComment) {
+      if (ch === "*" && next === "/") {
+        inComment = false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < css.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
+    i += 1;
+  }
+  assert.equal(inComment, false, "unclosed CSS block comment");
+  assert.equal(quote, null, "unclosed CSS string literal");
+  return out;
+}
+
+function assertBalancedCssBraces(css, label) {
+  const stripped = stripCssComments(css);
+  let depth = 0;
+  let parenDepth = 0;
+  let quote = null;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < stripped.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      assert.ok(depth >= 0, `${label}: unexpected closing brace '}' at index ${i}`);
+    } else if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      assert.ok(parenDepth >= 0, `${label}: unexpected closing paren ')' at index ${i}`);
+    }
+  }
+  assert.equal(depth, 0, `${label}: unclosed '{' (remaining depth=${depth})`);
+  assert.equal(parenDepth, 0, `${label}: unclosed '(' (remaining depth=${parenDepth})`);
+}
+
+function assertEveryTdHasDataLabel(html, tableName) {
+  const tbodyMatch = html.match(/<tbody[^>]*>([\s\S]*?)<\/tbody>/);
+  assert.ok(tbodyMatch, `${tableName}: missing <tbody>`);
+  const body = tbodyMatch[1];
+  const tds = [...body.matchAll(/<td\b([^>]*)>/g)];
+  assert.ok(tds.length > 0, `${tableName}: expected rendered <td> cells`);
+  for (const [, attrs] of tds) {
+    if (/\bcolspan=/.test(attrs)) continue;
+    assert.match(
+      attrs,
+      /\bdata-label="[^"]+"/,
+      `${tableName}: <td> missing non-empty data-label attribute: <td${attrs}>`
+    );
+  }
+}
+
+test("all WebUI stylesheets have balanced braces and valid comment/string structure", () => {
+  for (const rel of ["styles.css", ...THEME_FILES]) {
+    assertBalancedCssBraces(readUi(rel), rel);
+  }
+});
+
+test("no hardcoded English data-label selectors remain in base or theme CSS", () => {
+  for (const rel of ["styles.css", ...THEME_FILES]) {
+    const css = stripCssComments(readUi(rel));
+    const hardcoded = [...css.matchAll(/\[data-label="([^"]+)"\]/g)].map((m) => m[0]);
+    assert.deepEqual(
+      hardcoded,
+      [],
+      `${rel} must not rely on English-only data-label selectors: ${hardcoded.join(", ")}`
+    );
+  }
+});
+
+test("styles.css defines language-neutral responsive card, breakpoint, and anti-overflow rules", () => {
+  const css = stripCssComments(readUi("styles.css"));
+  for (const needle of [
+    "@media (max-width: 768px)",
+    "@media (max-width: 640px)",
+    "@media (max-width: 420px)",
+    "table.responsive-cards td.col-check",
+    "table.responsive-cards td.col-job",
+    "table.responsive-cards td.job-title",
+    "table.responsive-cards td.col-actions",
+    "td:has(> input.q-select)",
+    "td:has(> input.h-select)",
+    "td:has(> input.f-select)",
+    "td:has(> input.search-sel)",
+    "td:has(> .job-title)",
+    "td:has(> .job-toggle)",
+    "td:has(> .search-title-wrap)",
+    "td:has(> .search-title-cell)",
+    "table.responsive-cards tr.detail-row",
+    "table.kv-table",
+    "#search-form",
+    "#search-structured-row",
+    ".search-toolbar",
+    "#queue-selection-bar",
+    "#history-selection-bar",
+    "#panel-history .segmented",
+  ]) {
+    assert.ok(css.includes(needle), `styles.css missing expected responsive selector/rule: ${needle}`);
+  }
+});
+
+test("edited WebUI JavaScript files parse cleanly without syntax errors", () => {
+  for (const rel of ["core.js", "views-status.js", "views-config.js"]) {
+    assert.doesNotThrow(() => new vm.Script(readUi(rel), { filename: rel }), `${rel} syntax error`);
+  }
+});
+
+test("views-status.js and views-config.js do not disable responsive cards on tables", () => {
+  for (const rel of ["views-status.js", "views-config.js"]) {
+    const src = readUi(rel);
+    assert.doesNotMatch(src, /responsive\s*:\s*false/, `${rel} should not pass responsive: false to uiTable`);
+  }
+});
+
+test("views-status.js renders responsive cards with translated data-labels across locales", () => {
+  const catalogs = {};
+  for (const lang of ["de", "ru", "th", "zh"]) {
+    catalogs[lang] = JSON.parse(readUi(`locales/${lang}.json`));
+  }
+
+  for (const lang of ["en", "de", "ru", "th"]) {
+    const elements = new Map();
+    const makeEl = (id) => ({
+      id,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      innerHTML: "",
+      dataset: {},
+      scrollTop: 0,
+      scrollLeft: 0,
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    });
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    };
+
+    const win = {
+      NZB_LOCALES: catalogs,
+      NZB_PREFS: {
+        get: () => ({
+          lang,
+          refreshSecs: 5,
+          queuePageSize: 20,
+          historyPageSize: 20,
+          dateFormat: "locale",
+          speedUnit: "bytes",
+          sizeUnit: "binary",
+          density: "default",
+          skin: "",
+          theme: "auto",
+          extraColumns: false,
+          shortcuts: true,
+          confirmDelete: true,
+        }),
+        set() {},
+        reset() {},
+      },
+      addEventListener() {},
+    };
+    const doc = {
+      documentElement: { lang: "en", dataset: {} },
+      body: { hidden: false },
+      activeElement: null,
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    };
+    const ctx = vm.createContext({
+      window: win,
+      document: doc,
+      Intl,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      HTMLSelectElement: class {},
+      Element: class {},
+      MutationObserver: class { observe() {} },
+    });
+    vm.runInContext(readUi("i18n.js"), ctx);
+    vm.runInContext(readUi("core.js"), ctx);
+    vm.runInContext(readUi("views-status.js"), ctx);
+
+    const app = win.NZB_APP;
+    app.state.authStatus = "admin";
+    app.state.telemetryHistory = {
+      samples: [
+        {
+          ts: 1700000000,
+          download_bps: 1024 * 1024 * 20,
+          disk_write_bps: 1024 * 1024 * 18,
+          providers: [{ name: "news.primary.test", bps: 1024 * 1024 * 20, active_conns: 12, tried_delta: 100, failed_delta: 1 }],
+        },
+        {
+          ts: 1700000060,
+          download_bps: 1024 * 1024 * 25,
+          disk_write_bps: 1024 * 1024 * 22,
+          providers: [{ name: "news.primary.test", bps: 1024 * 1024 * 25, active_conns: 14, tried_delta: 120, failed_delta: 2 }],
+        },
+      ],
+    };
+    app.state.status = {
+      version: "0.9.0",
+      pid: 4242,
+      uptime: "2h",
+      timezone: "UTC",
+      configfn: "/etc/nzbrush.toml",
+      downloaddir: "/data/incomplete",
+      completedir: "/data/complete",
+      diskspace1: "100",
+      diskspacetotal1: "500",
+      diskspace2: "200",
+      diskspacetotal2: "500",
+      cache_size: "64 MB",
+      cache_art: 120,
+      active_connections: 14,
+      warnings: [{ type: "WARN", time: 1700000050, text: "Provider timeout" }],
+      servers: [
+        {
+          servername: "news.primary.test",
+          serverpriority: 0,
+          serveractive: true,
+          serveractiveconn: 14,
+          servertotalconn: 20,
+          serverbps: 1024 * 1024 * 25,
+          servererror: "",
+        },
+      ],
+    };
+    app.state.orphans = [
+      { folder: "Sample.Release.2026", file_count: 18, size_bytes: 1024 * 1024 * 512, has_nzb: true },
+    ];
+    app.state.logs = { loglevel: 1, entries: [] };
+
+    win.NZB_VIEWS_STATUS.renderStatus();
+
+    const statusShellHtml = getEl("status-content").innerHTML;
+    assert.match(statusShellHtml, /<table class="kv-table"><tbody id="st-diag-tbody">/, `${lang}: diagnostics table missing kv-table`);
+
+    const telemetryHtml = getEl("st-telemetry-host").innerHTML;
+    assert.match(telemetryHtml, /<table class="responsive-cards">/, `${lang}: 15m provider health table must use responsive-cards`);
+    assertEveryTdHasDataLabel(telemetryHtml, `${lang}: 15m provider health`);
+    assert.ok(telemetryHtml.includes(`data-label="${win.NZB_I18N.t("Failure Rate")}"`), `${lang}: expected translated Failure Rate data-label`);
+
+    const serversHtml = getEl("st-servers-host").innerHTML;
+    assert.match(serversHtml, /<table class="responsive-cards">/, `${lang}: live server connections table must use responsive-cards`);
+    assertEveryTdHasDataLabel(serversHtml, `${lang}: live server connections`);
+    assert.ok(serversHtml.includes('class="col-job"'), `${lang}: server cell should carry .col-job`);
+
+    const orphansHtml = getEl("st-orphans-host").innerHTML;
+    assert.match(orphansHtml, /<table class="responsive-cards">/, `${lang}: orphans table must use responsive-cards`);
+    assertEveryTdHasDataLabel(orphansHtml, `${lang}: orphan folders`);
+    assert.ok(orphansHtml.includes('class="col-actions"'), `${lang}: orphan actions cell should carry .col-actions`);
+  }
+});
+
+test("views-config.js renders responsive cards with data-labels across config sections", async () => {
+  const catalogs = { de: JSON.parse(readUi("locales/de.json")) };
+  const elements = new Map();
+  const makeEl = (id) => ({
+    id,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    dataset: {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild() {},
+    append() {},
+    replaceChildren() {},
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    _listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    },
+    async trigger(type, ev = {}) {
+      for (const fn of this._listeners.get(type) || []) {
+        await fn({ target: this, currentTarget: this, preventDefault() {}, ...ev });
+      }
+    },
+    querySelectorAll: () => [],
+    querySelector: () => makeEl("child"),
+  });
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const win = {
+    NZB_LOCALES: catalogs,
+    NZB_PREFS: { get: () => ({ lang: "de" }), set() {}, reset() {} },
+    location: { pathname: "/config/general", protocol: "http:", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" },
+    addEventListener() {},
+  };
+  const doc = {
+    documentElement: { lang: "en", dataset: {} },
+    body: { hidden: false },
+    getElementById: getEl,
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    Intl,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    HTMLSelectElement: class {},
+    Element: class {},
+    MutationObserver: class { observe() {} },
+  });
+  vm.runInContext(readUi("i18n.js"), ctx);
+  vm.runInContext(readUi("core.js"), ctx);
+  vm.runInContext(readUi("views-config.js"), ctx);
+
+  const app = win.NZB_APP;
+  app.apiRequest = async (mode) => {
+    if (mode === "proxy_explain") {
+      return {
+        ok: true,
+        data: {
+          proxy: {
+            routes: {
+              nntp: { mode: "direct", bypassed: false, proxy_url: "", reason: "Direct" },
+              nzb_fetch: { mode: "socks5", bypassed: false, proxy_url: "socks5://127.0.0.1:1080", reason: "SOCKS5" },
+              rss: { mode: "http", bypassed: false, proxy_url: "http://127.0.0.1:8888", reason: "HTTP" },
+              indexers: { mode: "direct", bypassed: true, proxy_url: "", reason: "Bypassed" },
+            },
+          },
+        },
+      };
+    }
+    return { ok: true, data: {} };
+  };
+  app.state.authStatus = "admin";
+  app.state.sessions = [
+    { id: "sid-1", id_short: "sid-1", current: true, username: "admin", remote_ip: "127.0.0.1", last_seen: 1700000000 },
+  ];
+  app.state.status = { servers: [] };
+  app.state.serverStats = { servers: {} };
+  app.state.scripts = [];
+  app.state.notificationHistory = [
+    { timestamp: 1700000000, channel: "hook-1", event: "complete", success: true, title: "Done" },
+  ];
+  app.state.specialMeta = [
+    { key: "article_timeout_secs", description: "Timeout", type: "integer", effect: "live", current: 30, default: 30, is_default: true },
+  ];
+  app.state.config = {
+    misc: { admin_dir: "/admin", complete_dir: "/complete", download_dir: "/dl" },
+    servers: [{ name: "srv1", displayname: "Primary", host: "news.example.test", port: 563, connections: 10, priority: 0, enabled: true, ssl: true, ssl_verify: 2 }],
+    categories: [{ name: "tv", dir: "tv", priority: 0, pp: 3, script: "None", groups: ["alt.tv"] }],
+    sorting: [{ name: "TV Rule", sort_type: "tv", categories: ["tv"], template: "%sn/S%0sE%0e.%ext", enabled: true }],
+    notifications: [{ name: "hook-1", kind: { type: "webhook" }, events: ["complete"], categories: ["tv"], enabled: true }],
+    scheduling: [{ id: "sch-1", hour: 2, minute: 30, days: [1, 2], action: { action: "pause_all" }, enabled: true }],
+    rss: [{ name: "feed-1", uri: ["https://example.test/rss"], filters: [], enabled: true }],
+    indexers: [{ name: "idx-1", url: "https://indexer.example.test", api_key_configured: true, enabled: true, use_proxy: true }],
+    proxy: { socks5_url: "", http_proxy: "", https_proxy: "", no_proxy: [] },
+  };
+
+  for (const section of ["general", "server", "categories", "sorting", "notify", "scheduling", "rss", "nzbsearch", "special"]) {
+    app.state.route = { tab: "config", configSection: section };
+    win.NZB_VIEWS_CONFIG.renderConfig();
+    const html = getEl("config-content").innerHTML;
+    const tables = [...html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map((m) => m[0]);
+    assert.ok(tables.length > 0, `config/${section}: expected at least one rendered table`);
+    for (const tableHtml of tables) {
+      assert.match(tableHtml, /^<table class="responsive-cards">/, `config/${section}: table must have responsive-cards`);
+      assertEveryTdHasDataLabel(tableHtml, `config/${section}`);
+    }
+  }
+
+  // Also test Proxy Effective Route Inspector table
+  app.state.route = { tab: "config", configSection: "proxy" };
+  win.NZB_VIEWS_CONFIG.renderConfig();
+  await getEl("cfg-proxy-explain-form").trigger("submit");
+  await new Promise((resolve) => setImmediate(resolve));
+  const proxyOut = getEl("px-explain-out").innerHTML;
+  assert.match(proxyOut, /<table class="responsive-cards">/, "config/proxy explain table must have responsive-cards");
+  assertEveryTdHasDataLabel(proxyOut, "config/proxy explain");
+});

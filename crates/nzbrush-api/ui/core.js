@@ -1039,10 +1039,11 @@
     });
   }
 
-  function uiTable({ headers, rows = [], rowsHtml = "", emptyText = "", responsive = true, bodyId = "" }) {
+  function uiTable({ headers, rows = [], rowsHtml = "", emptyText = "", responsive = true, bodyId = "", className = "" }) {
     const hasRows = rowsHtml ? rowsHtml.length > 0 : rows.length > 0;
     if (!hasRows && emptyText) return `<div class="muted">${esc(emptyText)}</div>`;
-    const cls = responsive ? ' class="responsive-cards"' : "";
+    const classes = [responsive ? "responsive-cards" : "", className].filter(Boolean).join(" ");
+    const cls = classes ? ` class="${esc(classes)}"` : "";
     const bid = bodyId ? ` id="${esc(bodyId)}"` : "";
     const head = headers.map((h) => `<th>${h}</th>`).join("");
     const body = rowsHtml || rows.join("");

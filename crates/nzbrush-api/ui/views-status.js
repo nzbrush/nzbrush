@@ -86,7 +86,6 @@
     const provRows = [...provMap.values()];
     const provHtml = provRows.length
       ? uiTable({
-          responsive: false,
           headers: [I18N.t("Server"), I18N.t("Active Connections"), I18N.t("networkSpeed"), I18N.t("Availability"), I18N.t("Failure Rate")],
           emptyText: I18N.t("No servers configured."),
           rows: provRows.map((p) => {
@@ -94,26 +93,26 @@
             const failPct = p.tried > 0 ? ((p.failed / p.tried) * 100) : 0;
             const pill = availPct >= 99 ? "ok" : availPct >= 90 ? "warn" : "danger";
             return `<tr>
-              <td>${esc(p.name)}</td>
-              <td class="mono">${esc(p.active_conns)}</td>
-              <td class="mono">${esc(I18N.formatSpeed(p.bps))}</td>
-              <td><span class="pill ${pill}">${esc(availPct.toFixed(1))}%</span></td>
-              <td class="mono">${esc(failPct.toFixed(1))}% <span class="muted">(${esc(p.failed)}/${esc(p.tried)})</span></td>
+              <td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(p.name)}</span></td>
+              <td data-label="${esc(I18N.t("Active Connections"))}" class="mono">${esc(p.active_conns)}</td>
+              <td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(p.bps))}</td>
+              <td data-label="${esc(I18N.t("Availability"))}"><span class="pill ${pill}">${esc(availPct.toFixed(1))}%</span></td>
+              <td data-label="${esc(I18N.t("Failure Rate"))}" class="mono">${esc(failPct.toFixed(1))}% <span class="muted">(${esc(p.failed)}/${esc(p.tried)})</span></td>
             </tr>`;
           }),
         })
       : "";
 
     return `
-      <div class="row-between" style="flex-wrap:wrap;gap:0.5rem;">
-        <div class="row" style="flex-wrap:wrap;gap:1rem;">
-          <span class="row" style="gap:0.4rem;">
+      <div class="row-between telemetry-legend" style="flex-wrap:wrap;gap:0.5rem;">
+        <div class="row telemetry-legend-items" style="flex-wrap:wrap;gap:0.65rem 1rem;">
+          <span class="row telemetry-legend-item" style="gap:0.4rem;">
             <span style="display:inline-block;width:16px;height:3px;border-radius:2px;background:var(--accent);"></span>
             <strong>${esc(I18N.t("Download"))}:</strong>
             <span class="mono">${esc(I18N.formatSpeed(latest.download_bps || 0))}</span>
             <span class="muted mono">(${esc(I18N.t("Peak"))} ${esc(I18N.formatSpeed(maxDl))})</span>
           </span>
-          <span class="row" style="gap:0.4rem;">
+          <span class="row telemetry-legend-item" style="gap:0.4rem;">
             <span style="display:inline-block;width:16px;height:0;border-top:2px dashed var(--warn);"></span>
             <strong>${esc(I18N.t("Disk Write"))}:</strong>
             <span class="mono">${esc(I18N.formatSpeed(latest.disk_write_bps || 0))}</span>
@@ -121,7 +120,7 @@
           </span>
         </div>
       </div>
-      <div class="detail-box" style="padding:0.5rem;">
+      <div class="detail-box telemetry-chart-wrap" style="padding:0.5rem;">
         <svg viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="${esc(I18N.t("Throughput & Provider Health (15m)"))}" style="width:100%;height:auto;max-height:220px;display:block;">
           <line x1="${padL}" y1="${topY}" x2="${vbW - padR}" y2="${topY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
           <line x1="${padL}" y1="${midY}" x2="${vbW - padR}" y2="${midY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
@@ -189,7 +188,7 @@
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Daemon & Runtime Diagnostics"))}</h2>
-            <div class="table-wrap"><table><tbody id="st-diag-tbody"></tbody></table></div>
+            <div class="table-wrap"><table class="kv-table"><tbody id="st-diag-tbody"></tbody></table></div>
             <div class="btn-grid">
               <button type="button" class="secondary" id="st-disconnect">${esc(I18N.t("Disconnect Idle Sockets"))}</button>
               <button type="button" class="secondary" id="st-repair">${esc(I18N.t("Repair Queue"))}</button>
@@ -416,11 +415,10 @@
     }
 
     const serversHtml = uiTable({
-      responsive: false,
       headers: [I18N.t("Server"), I18N.t("State"), I18N.t("Active / Max"), I18N.t("networkSpeed"), I18N.t("Error")],
       emptyText: I18N.t("No servers configured."),
       rows: servers.map(
-        (sv) => `<tr><td>${esc(sv.servername)}</td><td><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td>${sv.serveractiveconn} / ${sv.servertotalconn}</td><td>${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td class="field-error">${esc(sv.servererror || "")}</td></tr>`
+        (sv) => `<tr><td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(sv.servername)}</span></td><td data-label="${esc(I18N.t("State"))}"><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td data-label="${esc(I18N.t("Active / Max"))}" class="mono">${sv.serveractiveconn} / ${sv.servertotalconn}</td><td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td data-label="${esc(I18N.t("Error"))}" class="field-error${sv.servererror ? "" : " cell-empty"}">${esc(sv.servererror || "")}</td></tr>`
       ),
     });
     const serversHost = document.getElementById("st-servers-host");
@@ -432,11 +430,10 @@
     const orphansCountEl = document.getElementById("st-orphans-count");
     if (orphansCountEl) orphansCountEl.textContent = String(orphans.length);
     const orphansHtml = uiTable({
-      responsive: false,
       headers: [I18N.t("Folder"), I18N.t("Files / Size"), "NZB", I18N.t("Actions")],
       emptyText: I18N.t("No orphan folders detected."),
       rows: orphans.map(
-        (o) => `<tr><td class="mono">${esc(o.folder)}</td><td>${esc(I18N.t("{n} files", { n: o.file_count }))} · ${esc(I18N.formatBytes(o.size_bytes))}</td><td>${o.has_nzb ? `<span class="pill ok">${esc(I18N.t("Yes"))}</span>` : `<span class="pill">${esc(I18N.t("No"))}</span>`}</td><td><div class="action-group">${o.has_nzb ? `<button type="button" class="ok sm" data-orphan-act="add" data-folder="${esc(o.folder)}">${esc(I18N.t("Re-queue"))}</button>` : ""}<button type="button" class="secondary danger sm" data-orphan-act="delete" data-folder="${esc(o.folder)}">${esc(I18N.t("delete"))}</button></div></td></tr>`
+        (o) => `<tr><td data-label="${esc(I18N.t("Folder"))}" class="col-job mono">${esc(o.folder)}</td><td data-label="${esc(I18N.t("Files / Size"))}">${esc(I18N.t("{n} files", { n: o.file_count }))} · ${esc(I18N.formatBytes(o.size_bytes))}</td><td data-label="NZB">${o.has_nzb ? `<span class="pill ok">${esc(I18N.t("Yes"))}</span>` : `<span class="pill">${esc(I18N.t("No"))}</span>`}</td><td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><div class="action-group">${o.has_nzb ? `<button type="button" class="ok sm" data-orphan-act="add" data-folder="${esc(o.folder)}">${esc(I18N.t("Re-queue"))}</button>` : ""}<button type="button" class="secondary danger sm" data-orphan-act="delete" data-folder="${esc(o.folder)}">${esc(I18N.t("delete"))}</button></div></td></tr>`
       ),
     });
     const orphansHost = document.getElementById("st-orphans-host");

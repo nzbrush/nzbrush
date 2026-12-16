@@ -318,3 +318,39 @@
 .theme-preview[data-ui="tonal"] .tp-top {
   border-radius: 6px;
 }
+
+@media (max-width: 640px) {
+  [data-ui="tonal"] .table-wrap:has(> table.responsive-cards) {
+    background: transparent;
+  }
+  [data-ui="tonal"] table.responsive-cards tr {
+    background: var(--bg);
+  }
+  [data-ui="tonal"] table.responsive-cards tr.detail-row {
+    background: transparent;
+    border-radius: 0;
+  }
+  [data-ui="tonal"] .segmented {
+    border-radius: 16px;
+    gap: 2px;
+    padding: 3px;
+    background: var(--surface-2);
+    overflow: visible;
+  }
+  [data-ui="tonal"] .segmented .seg-btn {
+    border-radius: 12px;
+    padding-inline: 0.65rem;
+  }
+  [data-ui="tonal"] .segmented .seg-btn + .seg-btn {
+    border-inline-start: 0;
+  }
+  [data-ui="tonal"] button:not(.plain) {
+    padding: 0.35rem 1rem;
+  }
+  [data-ui="tonal"] button.sm {
+    padding: 0.3rem 0.75rem;
+  }
+  [data-ui="tonal"] button.icon-btn:not(.plain) {
+    padding: 0;
+  }
+}

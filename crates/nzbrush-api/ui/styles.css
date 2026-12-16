@@ -226,6 +226,8 @@ code {
   background: var(--code-bg);
   border-radius: 4px;
   padding: 0.05em 0.35em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 strong {
@@ -843,6 +845,7 @@ strong {
   text-transform: var(--title-transform);
   line-height: 1.25;
   color: var(--text-strong);
+  overflow-wrap: break-word;
 }
 
 .card h3 {
@@ -853,10 +856,12 @@ strong {
   color: var(--subtitle-color);
   text-transform: var(--subtitle-transform, none);
   letter-spacing: var(--subtitle-tracking, 0);
+  overflow-wrap: break-word;
 }
 
 .card p {
   margin: 0.35rem 0;
+  overflow-wrap: break-word;
 }
 
 .grid-2 {
@@ -871,6 +876,11 @@ strong {
   gap: var(--space);
 }
 
+.grid-2 > *,
+.grid-3 > * {
+  min-width: 0;
+}
+
 .grid-2 > .card,
 .grid-3 > .card {
   margin-bottom: 0;
@@ -881,6 +891,7 @@ strong {
   flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+  min-width: 0;
 }
 
 .row-between {
@@ -889,12 +900,14 @@ strong {
   justify-content: space-between;
   align-items: center;
   gap: 0.6rem;
+  min-width: 0;
 }
 
 .stack {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
+  min-width: 0;
 }
 
 .muted {
@@ -916,6 +929,7 @@ code.mono {
   font-weight: 600;
   color: var(--text-strong);
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .field-error {
@@ -945,6 +959,7 @@ label.field > span {
   font-size: var(--field-label-size, 0.84rem);
   text-transform: var(--field-label-transform, none);
   letter-spacing: var(--field-label-tracking, 0);
+  overflow-wrap: break-word;
 }
 
 label.check {
@@ -952,8 +967,11 @@ label.check {
   align-items: center;
   gap: 0.5rem;
   min-height: 34px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text);
   font-size: 0.88rem;
+  overflow-wrap: break-word;
   cursor: pointer;
 }
 
@@ -1042,6 +1060,7 @@ button:not(.plain) {
   justify-content: center;
   gap: 0.4rem;
   min-height: var(--btn-h);
+  max-width: 100%;
   padding: 0 0.85rem;
   border: var(--border-w) solid var(--btn-border, transparent);
   border-radius: var(--btn-radius);
@@ -1392,12 +1411,21 @@ button.job-toggle {
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
+  min-width: 0;
+  max-width: 100%;
   margin-bottom: var(--space);
   padding: 0.7rem 0.95rem;
   border: var(--border-w) solid var(--border);
   border-inline-start-width: var(--banner-stripe, var(--border-w));
   border-radius: var(--banner-radius, var(--radius-sm));
   background: var(--surface-2);
+  overflow-wrap: break-word;
+}
+
+.banner > span,
+.banner > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .stack > .banner,
@@ -1466,6 +1494,17 @@ th {
   text-transform: var(--label-transform);
   letter-spacing: var(--label-tracking);
   white-space: nowrap;
+}
+
+table.kv-table th {
+  width: 36%;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+table.kv-table td {
+  overflow-wrap: anywhere;
 }
 
 tbody tr:nth-child(even) {
@@ -1657,6 +1696,9 @@ html:has(#panel-history:not([hidden])) {
 .detail-box {
   margin-top: 0.35rem;
   padding: 0.85rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   background: var(--surface-2);
   border: var(--border-w) solid var(--border);
   border-radius: var(--radius-sm);
@@ -1769,6 +1811,8 @@ pre.log-box {
   align-items: flex-start;
   justify-content: space-between;
   gap: 0.6rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 0.65rem 0.85rem;
   background: var(--modal-bg, var(--surface));
   color: var(--text);
@@ -1811,6 +1855,7 @@ pre.log-box {
 
 .segmented {
   display: inline-flex;
+  max-width: 100%;
   padding: 3px;
   gap: 2px;
   background: var(--surface-2);
@@ -2238,6 +2283,35 @@ pre.log-box {
   }
 }
 
+@media (max-width: 768px) {
+  .segmented {
+    display: flex;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .segmented .seg-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0.35rem 0.65rem;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.25;
+    overflow-wrap: break-word;
+  }
+
+  .config-link {
+    white-space: normal;
+    line-height: 1.25;
+    overflow-wrap: break-word;
+  }
+
+  .modal-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 1rem);
+  }
+}
+
 @media (max-width: 640px) {
   :root {
     --shell-pad: 0.6rem;
@@ -2249,7 +2323,6 @@ pre.log-box {
   }
 
   button:not(.plain),
-  .config-link,
   input[type="text"],
   input[type="password"],
   input[type="number"],
@@ -2261,9 +2334,60 @@ pre.log-box {
     min-height: 44px;
   }
 
+  button:not(.plain) {
+    white-space: normal;
+    text-align: center;
+    line-height: 1.25;
+    padding: 0.35rem 0.7rem;
+    overflow-wrap: break-word;
+  }
+
   button.sm {
     min-height: 40px;
-    padding: 0 0.6rem;
+    padding: 0.3rem 0.6rem;
+  }
+
+  :root button.icon-btn:not(.plain),
+  :root button.icon-btn.sm:not(.plain) {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    white-space: nowrap;
+  }
+
+  .config-link {
+    min-height: 40px;
+    padding: 0.35rem 0.7rem;
+    white-space: normal;
+    line-height: 1.25;
+    overflow-wrap: break-word;
+  }
+
+  /* Allow long translated labels/pills in de/ru/th/fr/nl/pt to wrap cleanly instead of clipping. */
+  .metric-label {
+    white-space: normal;
+    overflow-wrap: break-word;
+    line-height: 1.2;
+  }
+
+  .pill {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
+    text-align: start;
+    padding: 0.16rem 0.55rem;
+  }
+
+  .add-url-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .row > label.field,
+  #special-filter {
+    min-width: 0 !important;
+    flex: 1 1 100%;
+    width: 100%;
   }
 
   /* Phones: a full-width 2-up board of label-over-value tiles. The header icons take the
@@ -2320,6 +2444,39 @@ pre.log-box {
     overflow-x: visible;
   }
 
+  /* Key-value diagnostics table stacks label over value on phones. */
+  table.kv-table,
+  table.kv-table tbody,
+  table.kv-table tr,
+  table.kv-table th,
+  table.kv-table td {
+    display: block;
+    width: 100%;
+  }
+
+  table.kv-table tr {
+    padding: 0.45rem 0;
+    border-bottom: var(--border-w) solid var(--border);
+  }
+
+  table.kv-table tr:last-child {
+    border-bottom: 0;
+  }
+
+  table.kv-table th {
+    padding: 0 0 0.15rem;
+    border: 0;
+    color: var(--muted);
+    font-size: 0.76rem;
+    white-space: normal;
+  }
+
+  table.kv-table td {
+    padding: 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+
   table.responsive-cards,
   table.responsive-cards thead,
   table.responsive-cards tbody,
@@ -2339,8 +2496,9 @@ pre.log-box {
   }
 
   table.responsive-cards tr {
-    margin-bottom: 0.6rem;
-    padding: 0.6rem;
+    position: relative;
+    margin-bottom: 0.65rem;
+    padding: 0.7rem;
     background: var(--surface-2);
     border: var(--border-w) solid var(--border);
     border-radius: var(--radius-sm);
@@ -2351,16 +2509,24 @@ pre.log-box {
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 0.4rem;
-    padding: 0.22rem 0;
+    gap: 0.3rem 0.6rem;
+    min-width: 0;
+    max-width: 100%;
+    padding: 0.28rem 0;
     border: none;
+    overflow-wrap: anywhere;
   }
 
   table.responsive-cards td::before {
     content: attr(data-label);
+    flex: 0 1 auto;
+    max-width: 100%;
+    margin-inline-end: auto;
     color: var(--muted);
     font-size: 0.76rem;
     font-weight: 600;
+    text-align: start;
+    overflow-wrap: anywhere;
   }
 
   table.responsive-cards td[data-label=""]::before,
@@ -2368,9 +2534,25 @@ pre.log-box {
     content: none;
   }
 
-  table.responsive-cards td.col-actions {
-    justify-content: flex-end;
-    width: 100%;
+  /* Multi-line cells (e.g., Provider Live Conns / Usage) stack cleanly under their label. */
+  table.responsive-cards td:has(> div + div) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.25rem;
+  }
+
+  table.responsive-cards td:has(> div + div) > div {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  table.responsive-cards td input[type="text"],
+  table.responsive-cards td select,
+  table.responsive-cards td .select-trigger {
+    min-width: 0 !important;
+    flex: 1 1 160px;
+    max-width: 100%;
   }
 
   table.responsive-cards td.col-hide-sm,
@@ -2379,34 +2561,194 @@ pre.log-box {
     display: none;
   }
 
-  /* The job name is self-describing; its "Job" label only costs a line. */
-  table.responsive-cards td[data-label="Job"]::before {
+  /* Language-independent card header cell (works across all 13 locales). */
+  table.responsive-cards td.col-job,
+  table.responsive-cards td.job-title,
+  table.responsive-cards td:has(> .job-title),
+  table.responsive-cards td:has(> .job-toggle),
+  table.responsive-cards td:has(> .search-title-wrap),
+  table.responsive-cards td:has(> .search-title-cell),
+  #files-body td:nth-child(2) {
+    display: block;
+    padding: 0 0 0.45rem;
+    margin-bottom: 0.25rem;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    overflow-wrap: anywhere;
+  }
+
+  table.responsive-cards td.col-job::before,
+  table.responsive-cards td.job-title::before,
+  table.responsive-cards td:has(> .job-title)::before,
+  table.responsive-cards td:has(> .job-toggle)::before,
+  table.responsive-cards td:has(> .search-title-wrap)::before,
+  table.responsive-cards td:has(> .search-title-cell)::before,
+  #files-body td:nth-child(2)::before {
     content: none;
   }
 
-  table.responsive-cards td[data-label="Job"] {
-    display: block;
-  }
-
-  /* The selection checkbox rides in the card's corner instead of taking a row. */
-  table.responsive-cards tr {
-    position: relative;
-  }
-
-  table.responsive-cards td[data-label="Select"] {
+  /* Language-independent corner selection checkbox cell. */
+  table.responsive-cards td.col-check,
+  table.responsive-cards td:has(> input.q-select),
+  table.responsive-cards td:has(> input.h-select),
+  table.responsive-cards td:has(> input.f-select),
+  table.responsive-cards td:has(> input.search-sel) {
     position: absolute;
-    top: 0.55rem;
-    inset-inline-end: 0.6rem;
+    top: 0.5rem;
+    inset-inline-end: 0.5rem;
     width: auto;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0.2rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 2;
+  }
+
+  table.responsive-cards td.col-check::before,
+  table.responsive-cards td:has(> input.q-select)::before,
+  table.responsive-cards td:has(> input.h-select)::before,
+  table.responsive-cards td:has(> input.f-select)::before,
+  table.responsive-cards td:has(> input.search-sel)::before {
+    content: none;
+  }
+
+  table.responsive-cards td.col-check + td,
+  table.responsive-cards td:has(> input.q-select) + td,
+  table.responsive-cards td:has(> input.h-select) + td,
+  table.responsive-cards td:has(> input.f-select) + td,
+  table.responsive-cards td:has(> input.search-sel) + td {
+    padding-inline-end: 2.35rem;
+  }
+
+  /* Language-independent card footer action bar with touch-friendly wrapping. */
+  table.responsive-cards td.col-actions,
+  table.responsive-cards td:has(> .action-group),
+  table.responsive-cards td:has(> .row-actions) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    width: 100%;
+    white-space: normal;
+    text-align: start;
+    margin-top: 0.35rem;
+    padding: 0.5rem 0 0;
+    border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  }
+
+  table.responsive-cards td.col-actions::before,
+  table.responsive-cards td:has(> .action-group)::before,
+  table.responsive-cards td:has(> .row-actions)::before {
+    content: none;
+  }
+
+  table.responsive-cards td.col-actions .action-group,
+  table.responsive-cards td.col-actions .row-actions,
+  table.responsive-cards td:has(> .action-group) > .action-group,
+  table.responsive-cards td:has(> .row-actions) > .row-actions {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.4rem;
+  }
+
+  /* Queue progress cell: keep label + percent on line 1, full-width bar & speed below. */
+  .queue-table td:nth-child(5),
+  .queue-table td:has(.progress-bar) {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .queue-table td:nth-child(5) > .progress-bar,
+  .queue-table td:has(.progress-bar) > .progress-bar {
+    flex: 1 0 100%;
+    width: 100%;
+    margin-top: 0.15rem;
+  }
+
+  .queue-table td:nth-child(5) > .muted,
+  .queue-table td:has(.progress-bar) > .muted {
+    flex: 1 0 100%;
+  }
+
+  /* History expanded detail row renders seamlessly inside mobile card flow. */
+  table.responsive-cards tr.detail-row {
+    margin-top: -0.45rem;
+    margin-bottom: 0.65rem;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+
+  table.responsive-cards tr.detail-row > td {
+    display: block;
     padding: 0;
   }
 
-  table.responsive-cards td[data-label="Select"]::before {
+  table.responsive-cards tr.detail-row > td::before {
     content: none;
   }
 
-  table.responsive-cards td[data-label="Select"] + td {
-    padding-inline-end: 2rem;
+  table.responsive-cards tr.detail-row .detail-box {
+    margin-top: 0;
+    contain: none;
+  }
+
+  /* Empty table rows span cleanly without card label artifacts. */
+  table.responsive-cards tr:has(> td[colspan]):not(.detail-row) > td {
+    display: block;
+    text-align: center;
+    padding: 0.5rem 0;
+  }
+
+  table.responsive-cards tr:has(> td[colspan]):not(.detail-row) > td::before {
+    content: none;
+  }
+
+  /* Selection & batch action bars stack cleanly. */
+  #queue-selection-bar,
+  #history-selection-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+
+  #queue-selection-bar > .row,
+  #history-selection-bar > .row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.4rem;
+  }
+
+  #queue-selection-bar button,
+  #history-selection-bar button {
+    width: 100%;
+  }
+
+  /* History 4-way segmented control wraps cleanly into a balanced 2x2 grid. */
+  #panel-history .segmented {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .segmented .seg-btn {
+    min-height: 40px;
+  }
+
+  /* Status telemetry legend & benchmark rows wrap cleanly on narrow viewports. */
+  .telemetry-legend-items {
+    gap: 0.4rem 0.85rem;
+  }
+
+  .telemetry-legend-item {
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 
   .modal-dialog {
@@ -2481,6 +2823,8 @@ button.select-trigger {
   display: inline-flex;
   align-items: center;
   gap: 0.55rem;
+  min-width: 0;
+  max-width: 100%;
   padding-inline-end: 0.6rem;
   color: var(--text);
   text-align: start;
@@ -2660,6 +3004,28 @@ button.select-trigger:disabled {
   .filter-bar {
     --filter-h: 40px;
   }
+  .filter-bar > h2 {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0 auto 0 0;
+  }
+  .filter-bar > .filter-summary {
+    order: 10;
+    flex: 1 1 100%;
+    margin: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+  }
+  .filter-search:focus-within,
+  .filter-search:has(input:not(:placeholder-shown)) {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+  :root .filter-bar button.filter-cat.is-active {
+    max-width: 100%;
+  }
   :root .filter-bar input[type="search"] {
     min-height: 40px;
   }
@@ -2672,8 +3038,10 @@ button.select-trigger:disabled {
    Preferred widths with room for the longest live text pin the columns (they can
    still shrink on narrow screens), and tabular figures keep digits from changing
    width as they tick. */
-.queue-table td[data-label="Progress"],
-.queue-table td[data-label="ETA"] {
+.queue-table td.col-progress,
+.queue-table td.col-eta,
+.queue-table td:nth-child(5),
+.queue-table td:nth-child(6) {
   font-variant-numeric: tabular-nums;
 }
 @media (min-width: 641px) {
@@ -2830,7 +3198,161 @@ button.select-trigger:disabled {
   -webkit-user-select: none;
 }
 
-#panel-search .col-check {
-  width: 2.25rem;
-  text-align: center;
+@media (min-width: 641px) {
+  #panel-search .col-check {
+    width: 2.25rem;
+    text-align: center;
+  }
+}
+
+@media (max-width: 768px) {
+  #search-form > input,
+  #search-form > select,
+  #search-form > .select-trigger {
+    min-width: 0 !important;
+  }
+
+  #search-structured-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    width: 100%;
+  }
+
+  #search-structured-row > * {
+    min-width: 0;
+    flex: 1 1 130px;
+  }
+
+  .search-toolbar {
+    align-items: stretch;
+  }
+}
+
+@media (max-width: 640px) {
+  /* Search form, structured filter row & toolbar stack cleanly without overflow. */
+  #search-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #search-form > input,
+  #search-form > select,
+  #search-form > .select-trigger,
+  #search-form > button {
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 0 0 auto !important;
+  }
+
+  #search-structured-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.45rem;
+    width: 100%;
+  }
+
+  #search-structured-row > * {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100%;
+  }
+
+  .search-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.55rem;
+  }
+
+  .search-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.45rem;
+    width: 100%;
+  }
+
+  .search-controls select,
+  .search-controls .select-trigger {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .search-batch-actions {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  .search-batch-actions > button {
+    flex: 1 1 auto;
+  }
+
+  /* Search results cards: thumbnail + full title header, visible metadata, full-width queue CTA. */
+  .search-title-cell {
+    align-items: flex-start;
+  }
+
+  .search-thumb {
+    width: 48px;
+    height: 66px;
+  }
+
+  .search-title-text {
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+
+  #search-body td.col-hide-sm {
+    display: flex;
+  }
+
+  #search-body td:last-child:not([colspan]) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: stretch;
+    width: 100%;
+    margin-top: 0.35rem;
+    padding: 0.5rem 0 0;
+    border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  }
+
+  #search-body td:last-child:not([colspan])::before {
+    content: none;
+  }
+
+  #search-body td:last-child:not([colspan]) > button {
+    width: 100%;
+    min-height: 42px;
+  }
+}
+
+@media (max-width: 420px) {
+  :root {
+    --shell-pad: 0.45rem;
+    --card-pad: 0.7rem;
+  }
+
+  .btn-grid,
+  .search-controls,
+  #search-structured-row,
+  #queue-selection-bar > .row,
+  #history-selection-bar > .row,
+  .theme-gallery {
+    grid-template-columns: 1fr;
+  }
+
+  .modal-footer {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .modal-footer > button {
+    width: 100%;
+  }
+
+  #panel-status .detail-box .row-between > button,
+  #panel-status #st-loglevel,
+  #panel-status label:has(> #st-loglevel) {
+    width: 100%;
+  }
 }

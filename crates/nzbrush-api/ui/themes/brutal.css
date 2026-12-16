@@ -525,3 +525,26 @@
   border: 1px solid var(--border);
   border-radius: 6px;
 }
+
+@media (max-width: 640px) {
+  [data-ui="brutal"] .table-wrap:has(> table.responsive-cards) {
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+  }
+  [data-ui="brutal"] table.responsive-cards tr {
+    background: var(--surface);
+    box-shadow: 3px 3px 0 var(--ink);
+  }
+  [data-ui="brutal"][data-mode="dark"] table.responsive-cards tr {
+    box-shadow: 3px 3px 0 #f4f1e8;
+  }
+  [data-ui="brutal"] table.responsive-cards tr.detail-row {
+    background: transparent;
+    box-shadow: none;
+  }
+  [data-ui="brutal"] .segmented,
+  [data-ui="brutal"] .segmented .seg-btn {
+    border-radius: var(--radius-sm);
+  }
+}

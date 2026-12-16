@@ -258,11 +258,10 @@
           </form>
           <h3>${esc(I18N.t("Active Sessions"))} (${sessions.length})</h3>
           ${uiTable({
-            responsive: false,
             headers: [I18N.t("Session"), I18N.t("User"), "IP", I18N.t("Last Seen"), I18N.t("Action")],
             emptyText: I18N.t("No active web login sessions."),
             rows: sessions.map(
-              (s) => `<tr><td class="mono">${esc(s.id_short)}${s.current ? " (this)" : ""}</td><td>${esc(s.username)}</td><td>${esc(s.remote_ip)}</td><td>${esc(I18N.formatTimestamp(s.last_seen))}</td><td><button type="button" class="secondary danger sm" data-revoke-sid="${esc(s.id)}">${esc(I18N.t("Revoke"))}</button></td></tr>`
+              (s) => `<tr><td data-label="${esc(I18N.t("Session"))}" class="col-job mono">${esc(s.id_short)}${s.current ? " (this)" : ""}</td><td data-label="${esc(I18N.t("User"))}">${esc(s.username)}</td><td data-label="IP" class="mono">${esc(s.remote_ip)}</td><td data-label="${esc(I18N.t("Last Seen"))}">${esc(I18N.formatTimestamp(s.last_seen))}</td><td data-label="${esc(I18N.t("Action"))}" class="col-actions"><button type="button" class="secondary danger sm" data-revoke-sid="${esc(s.id)}">${esc(I18N.t("Revoke"))}</button></td></tr>`
             ),
           })}
         </div>
@@ -513,7 +512,7 @@
             const sn = esc(sv.name);
             return `
               <tr>
-                <td data-label="${esc(I18N.t("Provider"))}"><div class="job-title">${esc(sv.displayname || sv.name)}</div><div class="muted mono">${sn}${sv.expire_date ? ` · exp ${esc(sv.expire_date)}` : ""}</div></td>
+                <td data-label="${esc(I18N.t("Provider"))}" class="col-job"><div class="job-title">${esc(sv.displayname || sv.name)}</div><div class="muted mono">${sn}${sv.expire_date ? ` · exp ${esc(sv.expire_date)}` : ""}</div></td>
                 <td data-label="${esc(I18N.t("Host:Port"))}" class="mono">${esc(sv.host)}:${esc(sv.port)}</td>
                 <td data-label="${esc(I18N.t("Live Conns"))}">
                   <div>${policyTags}</div>
@@ -522,7 +521,7 @@
                 </td>
                 <td data-label="${esc(I18N.t("Priority"))}">${esc(I18N.t("Prio"))} ${esc(sv.priority)} · Ret ${esc(sv.retention || 0)}d · TO ${esc(sv.timeout || 30)}s</td>
                 <td data-label="${esc(I18N.t("Usage"))}"><div>${esc(I18N.t("Total"))} ${esc(I18N.formatBytes(st.total || 0))} (Day ${esc(I18N.formatBytes(st.day || 0))})</div><div class="muted">${esc(availText)}</div></td>
-                <td data-label="${esc(I18N.t("Actions"))}">
+                <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                   <div class="action-group">
                     <button type="button" class="secondary sm" data-srv-edit="${sn}">${esc(I18N.t("editJob"))}</button>
                     <button type="button" class="secondary sm" data-srv-toggle="${sn}" data-enabled="${sv.enabled ? "1" : "0"}">${sv.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
@@ -714,13 +713,13 @@
           rows: cats.map(
             (c) => `
             <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${esc(c.name)}</td>
+              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
               <td data-label="${esc(I18N.t("Priority"))}">${c.priority == null ? `<span class="pill">${esc(I18N.t("Inherit default"))}</span>` : `<span class="pill info">${esc(c.priority)}</span>`}</td>
               <td data-label="PP">${c.pp == null ? `<span class="pill">${esc(I18N.t("Inherit"))} (${esc(m.default_pp ?? 3)})</span>` : `<span class="pill info">${esc(c.pp)}</span>`}</td>
               <td data-label="${esc(I18N.t("Script"))}">${c.script == null ? `<span class="pill">${esc(I18N.t("Inherit"))}</span>` : c.script === "None" ? `<span class="pill warn">${esc(I18N.t("Explicitly Disabled (None)"))}</span>` : `<span class="pill ok">${esc(c.script)}</span>`}</td>
               <td data-label="${esc(I18N.t("Target Path"))}" class="mono">${esc(effectiveDirPreview(c.dir))}</td>
               <td data-label="${esc(I18N.t("Groups"))}">${esc((c.groups || []).join(", ") || "—")}</td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-cat-edit="${esc(c.name)}">${esc(I18N.t("editJob"))}</button>
                   ${c.name === "*" ? "" : `<button type="button" class="secondary danger sm" data-cat-del="${esc(c.name)}">${esc(I18N.t("delete"))}</button>`}
@@ -932,12 +931,12 @@
             (r, i) => `
             <tr>
               <td data-label="#">${i + 1}</td>
-              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${esc(r.name)}</td>
+              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(r.name)}</td>
               <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc(r.sort_type)}</span></td>
               <td data-label="${esc(I18N.t("Categories"))}">${esc((r.categories || []).join(", ") || I18N.t("All (*)"))}</td>
               <td data-label="${esc(I18N.t("Template"))}" class="mono">${esc(r.template)}</td>
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${r.enabled ? "ok" : "warn"}">${r.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-sort-move="up" data-idx="${i}" ${i === 0 ? "disabled" : ""}>↑</button>
                   <button type="button" class="secondary sm" data-sort-move="down" data-idx="${i}" ${i === rules.length - 1 ? "disabled" : ""}>↓</button>
@@ -1073,12 +1072,12 @@
           rows: channels.map(
             (c) => `
             <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${esc(c.name)}</td>
+              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${esc(c.name)}</td>
               <td data-label="${esc(I18N.t("Type"))}"><span class="pill">${esc((c.kind && c.kind.type) || "channel")}</span></td>
               <td data-label="${esc(I18N.t("Events"))}">${esc((c.events || []).join(", ") || I18N.t("All events"))}</td>
               <td data-label="${esc(I18N.t("Categories"))}">${esc((c.categories || []).join(", ") || I18N.t("All (*)"))}</td>
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${c.enabled ? "ok" : "warn"}">${c.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-n-test="${esc(c.name)}">${esc(I18N.t("Test saved channel"))}</button>
                   <button type="button" class="secondary danger sm" data-n-del="${esc(c.name)}">${esc(I18N.t("delete"))}</button>
@@ -1123,14 +1122,13 @@
       <div class="card">
         <h2>${esc(I18N.t("Recent Notification Deliveries"))} (${recs.length})</h2>
         ${uiTable({
-          responsive: false,
           headers: [I18N.t("Time"), I18N.t("Channel"), I18N.t("Event"), I18N.t("Result"), I18N.t("Details")],
           emptyText: I18N.t("No notifications dispatched in this session yet."),
           rows: recs
             .slice(-20)
             .reverse()
             .map(
-              (r) => `<tr><td>${esc(I18N.formatTimestamp(r.timestamp))}</td><td>${esc(r.channel)}</td><td>${esc(r.event)}</td><td><span class="pill ${r.success ? "ok" : "danger"}">${r.success ? I18N.t("Delivered") : I18N.t("Failed")}</span></td><td>${esc(r.error || r.title)}</td></tr>`
+              (r) => `<tr><td data-label="${esc(I18N.t("Time"))}" class="mono">${esc(I18N.formatTimestamp(r.timestamp))}</td><td data-label="${esc(I18N.t("Channel"))}">${esc(r.channel)}</td><td data-label="${esc(I18N.t("Event"))}">${esc(r.event)}</td><td data-label="${esc(I18N.t("Result"))}"><span class="pill ${r.success ? "ok" : "danger"}">${r.success ? I18N.t("Delivered") : I18N.t("Failed")}</span></td><td data-label="${esc(I18N.t("Details"))}">${esc(r.error || r.title)}</td></tr>`
             ),
         })}
       </div>
@@ -1245,7 +1243,7 @@
                   ${missingSrv ? `<div class="field-error">Warning: referenced provider "${esc(targetSrv)}" does not exist</div>` : ""}
                 </td>
                 <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${s.enabled ? "ok" : "warn"}">${s.enabled ? I18N.t("Enabled (Saved)") : I18N.t("Disabled")}</span></td>
-                <td data-label="${esc(I18N.t("Actions"))}"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
+                <td data-label="${esc(I18N.t("Actions"))}" class="col-actions"><button type="button" class="secondary danger sm" data-sch-del="${esc(s.id)}">${esc(I18N.t("delete"))}</button></td>
               </tr>`;
           }),
         })}
@@ -1330,14 +1328,14 @@
             const fn = esc(f.name);
             return `
             <tr>
-              <td data-label="${esc(I18N.t("Feed"))}" class="job-title">${fn}</td>
+              <td data-label="${esc(I18N.t("Feed"))}" class="col-job job-title">${fn}</td>
               <td data-label="${esc(I18N.t("URLs"))}" class="mono">${(f.uri || []).map(esc).join("<br>")}</td>
               <td data-label="${esc(I18N.t("Rules"))}">${(f.filters || []).length} rule(s)</td>
               <td data-label="${esc(I18N.t("Options"))}">
                 <span class="pill ${f.enabled ? "ok" : "warn"}">${f.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span>
                 ${f.is_cart ? `<span class="pill info">${esc(I18N.t("Cart"))}</span>` : ""}${f.allow_duplicates ? `<span class="pill">${esc(I18N.t("Allow Dupes"))}</span>` : ""}
               </td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-rss-edit="${fn}">${esc(I18N.t("Edit / Rules"))}</button>
                   <button type="button" class="secondary sm" data-rss-preview="${fn}">${esc(I18N.t("Preview"))}</button>
@@ -1508,10 +1506,9 @@
       </div>
       ${(data.url_errors || []).length ? `<div class="banner warn"><span>${esc(I18N.t("URL error(s)"))}: ${data.url_errors.map(([u, e]) => `${esc(u)}: ${esc(e)}`).join(" | ")}</span></div>` : ""}
       ${uiTable({
-        responsive: false,
         headers: [I18N.t("Title"), I18N.t("Decision"), I18N.t("Rule #"), I18N.t("Size"), I18N.t("Effective Cat")],
         rows: data.items.map(
-          (it) => `<tr><td>${esc(it.title)}</td><td><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(it.decision)}</span></td><td>${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td>${esc(I18N.formatBytes(it.size_bytes))}</td><td>${esc(it.effective_category || I18N.t("Auto (*)"))}</td></tr>`
+          (it) => `<tr><td data-label="${esc(I18N.t("Title"))}" class="col-job job-title">${esc(it.title)}</td><td data-label="${esc(I18N.t("Decision"))}"><span class="pill ${it.decision === "matched" ? "ok" : it.decision === "rejected" ? "danger" : "warn"}">${esc(it.decision)}</span></td><td data-label="${esc(I18N.t("Rule #"))}">${it.matched_rule_index != null ? "#" + (it.matched_rule_index + 1) : "—"}</td><td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td><td data-label="${esc(I18N.t("Effective Cat"))}">${esc(it.effective_category || I18N.t("Auto (*)"))}</td></tr>`
         ),
       })}
     </div>`;
@@ -1626,7 +1623,7 @@
                 : `<span class="muted">${esc(I18N.t("{used} / 24h (Unlimited)", { used: i.api_calls_used || 0 }))}</span>`;
             return `
             <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${iname}</td>
+              <td data-label="${esc(I18N.t("Name"))}" class="col-job job-title">${iname}</td>
               <td data-label="URL" class="mono">${esc(i.url)}</td>
               <td data-label="${esc(I18N.t("API Key"))}"><span class="pill ${configured ? "ok" : ""}">${esc(configured ? I18N.t("Configured") : I18N.t("Not set"))}</span></td>
               <td data-label="${esc(I18N.t("API Quota"))}">${quotaHtml}</td>
@@ -1636,7 +1633,7 @@
                   <span class="pill">${esc(i.use_proxy === false ? I18N.t("Direct") : I18N.t("Proxy"))}</span>
                 </div>
               </td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
                   <button type="button" class="secondary sm" data-idx-test="${iname}">${esc(I18N.t("Test"))}</button>
@@ -2001,7 +1998,7 @@
           rows: items.map(
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
-              <td data-label="${esc(I18N.t("Key"))}"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
+              <td data-label="${esc(I18N.t("Key"))}" class="col-job"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
               <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current"))}">
                 ${
@@ -2011,7 +2008,7 @@
                 }
               </td>
               <td data-label="${esc(I18N.t("Default"))}" class="mono">${esc(it.default == null ? "(none)" : it.default)}</td>
-              <td data-label="${esc(I18N.t("Actions"))}">
+              <td data-label="${esc(I18N.t("Actions"))}" class="col-actions">
                 <div class="action-group">
                   <button type="button" class="ok sm" data-spec-save="${esc(it.key)}">${esc(I18N.t("save"))}</button>
                   <button type="button" class="secondary sm" data-spec-reset="${esc(it.key)}" ${it.is_default ? "disabled" : ""}>${esc(I18N.t("Reset"))}</button>
@@ -2115,7 +2112,6 @@
       }
       const rt = r.data.proxy.routes;
       out.innerHTML = uiTable({
-        responsive: false,
         headers: [I18N.t("Subsystem"), I18N.t("Effective Mode"), I18N.t("Proxy"), I18N.t("Reason")],
         rows: [
           ["NNTP", rt.nntp],
@@ -2124,7 +2120,7 @@
           [I18N.t("Indexers"), rt.indexers],
         ].map(
           ([label, info]) =>
-            `<tr><td><strong>${esc(label)}</strong></td><td><span class="pill ${info.bypassed ? "warn" : info.mode === "direct" ? "" : "info"}">${esc(info.mode)}</span></td><td class="mono">${esc(info.proxy_url || "(direct)")}</td><td>${esc(I18N.message(info.reason))}</td></tr>`
+            `<tr><td data-label="${esc(I18N.t("Subsystem"))}" class="col-job"><strong>${esc(label)}</strong></td><td data-label="${esc(I18N.t("Effective Mode"))}"><span class="pill ${info.bypassed ? "warn" : info.mode === "direct" ? "" : "info"}">${esc(info.mode)}</span></td><td data-label="${esc(I18N.t("Proxy"))}" class="mono">${esc(info.proxy_url || "(direct)")}</td><td data-label="${esc(I18N.t("Reason"))}">${esc(I18N.message(info.reason))}</td></tr>`
         ),
       });
     }
