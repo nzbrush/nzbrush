@@ -1472,3 +1472,34 @@ async fn history_retention_runs_without_user_schedules() {
     loops.abort_all();
     expired.expect("startup must expire old history without configured schedules");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedged_tail_steady_progress_does_not_duplicate_articles() {
+    // More than two seconds in the tail, but every response gap is much
+    // shorter. The last BODY runs after the other connections become idle.
+    let data = deterministic_payload(0x5450, 12 * 16384);
+    let (xml, bodies, mids) = build_yenc_nzb("steady", &[("steady.bin", &data, 16384)]);
+    let last = mids[0].last().unwrap();
+    let srv = MockNntpTestServer::builder(bodies)
+        .delay(Duration::from_millis(600))
+        .mid_delays(HashMap::from([(last.clone(), Duration::from_millis(1200))]))
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .direct_unpack(false)
+        .default_pp(PostProcessLevel::Download)
+        .server(&srv, 3)
+        .configure(|cfg| {
+            cfg.max_inflight_articles = 6;
+            cfg.articles_per_request = 2;
+            cfg.servers[0].articles_per_request = Some(2);
+            cfg.servers[0].adaptive_pipeline = false;
+        })
+        .build();
+    let id = engine
+        .add_and_run_idle("steady.nzb", &xml, AddJobOptions::default())
+        .await;
+    let hist = engine.assert_history_completed(&id);
+    assert_eq!(std::fs::read(hist.storage).unwrap(), data);
+    assert_eq!(srv.body_calls(), 12);
+}

@@ -1532,6 +1532,7 @@ impl NzbEngine {
                 excluded_servers: Vec::new(),
                 last_corrupt_err: None,
                 is_retry: false,
+                awaiting_decode: false,
             });
             ready_to_send.push_back((
                 DynamicWorkItem {

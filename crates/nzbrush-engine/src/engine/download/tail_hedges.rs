@@ -29,6 +29,12 @@ enum Race {
 }
 
 impl TailHedges {
+    // Measure a gap in network progress, not time spent in the last 16 articles.
+    // Local MD5 completions and disk events must not restart the clock.
+    pub fn reset_grace(&mut self) {
+        self.since = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         &mut self,
@@ -43,7 +49,6 @@ impl TailHedges {
         telemetry: &mut DownloadPipelineTelemetry,
     ) {
         if !eligible || !(1..=MAX_TAIL).contains(&count) || count != slab.live_len {
-            self.since = None;
             return;
         }
         let quota = (total / 100).clamp(1, MAX_TAIL as u64) as usize;
@@ -70,6 +75,7 @@ impl TailHedges {
             }
             let Some(meta) = meta else { continue };
             if self.pairs.contains_key(&id)
+                || meta.awaiting_decode
                 || meta.is_retry
                 || !(1..=4 * 1024 * 1024).contains(&meta.declared_bytes)
                 || meta.budget_bytes + self.extra_bytes > bytes

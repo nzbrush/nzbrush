@@ -1138,6 +1138,7 @@ struct SegmentDispatchMeta {
     excluded_servers: Vec<String>,
     last_corrupt_err: Option<String>,
     is_retry: bool,
+    awaiting_decode: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1365,6 +1366,7 @@ mod tests {
             excluded_servers: Vec::new(),
             last_corrupt_err: None,
             is_retry: false,
+            awaiting_decode: false,
         }
     }
 

@@ -736,13 +736,15 @@ impl NzbEngine {
                             }
                         }
                     }
+                    if dispatched_this_step != 0 {
+                        hedges.reset_grace();
+                    }
                     hedges.dispatch(
                         &mut dispatch_meta,
                         &control,
                         effective_depth >= 2
                             && pending_files.is_empty()
                             && ready_to_send.is_empty()
-                            && decode_tasks.is_empty()
                             && disk_budget_ok
                             && !control.is_stop_sending()
                             && decode_budget.used_bytes() < pipeline_limits.inflight_byte_budget,
@@ -900,9 +902,7 @@ impl NzbEngine {
             let can_feed_wait = can_feed_wire
                 && (in_flight_segments + hedges.extra == 0
                     || resident_for_wait < pipeline_limits.inflight_byte_budget);
-            let wait_decode_budget = can_feed_wire
-                && in_flight_segments > 0
-                && resident_for_wait >= pipeline_limits.inflight_byte_budget;
+            let wait_decode_budget = can_feed_wire && !can_feed_wait;
             let has_assembler_cache = !control.is_abort_reads()
                 && active_files
                     .values()
@@ -1109,6 +1109,7 @@ impl NzbEngine {
                         continue;
                     }
                     let received_at = Instant::now();
+                    hedges.reset_grace();
                     last_progress_at = received_at;
                     last_stall_warn_at = None;
                     telemetry.record(TelemetryEvent::PrimaryRequestFinished(received_at));
@@ -1157,6 +1158,7 @@ impl NzbEngine {
                             let full_md5 = cfg.par2_full_md5_verify;
                             if pre_decoded.is_none() || (par2_spec.is_some() && full_md5) {
                                 telemetry.record(TelemetryEvent::DecodedBlocking);
+                                dispatch_meta.get_mut(id).awaiting_decode = true;
                                 decode_tasks.push(tokio::task::spawn_blocking(move || {
                                     let decoded = match pre_decoded {
                                         Some(d) => {
@@ -1504,7 +1506,8 @@ impl NzbEngine {
             )) = ready_decoded
             {
                 let (budget_bytes, file_index, post_date, seg_number) = {
-                    let meta_ref = dispatch_meta.get(work_id);
+                    let meta_ref = dispatch_meta.get_mut(work_id);
+                    meta_ref.awaiting_decode = false;
                     (
                         meta_ref.budget_bytes,
                         meta_ref.file_index,
