@@ -865,6 +865,9 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
         ("unknown", "invalid"),
         ("quota_period", "monthly"),
         ("quota_size", "50%"),
+        ("bandwidth_max", "50%"),
+        ("cache_limit", "50%"),
+        ("min_free_space_bytes", "50%"),
     ] {
         let patch = json!([["direct_write", "0"], [invalid, value]]).to_string();
         let response = api.post_form_resp(query, &[("value", &patch)]).await;
@@ -959,4 +962,29 @@ async fn special_timing_matches_live_capacity_and_reset() {
         .post_json("mode=reset_special&key=max_open_file_handles")
         .await;
     assert_eq!(reset["restart_required"], true);
+}
+
+#[tokio::test]
+async fn batch_line_speed_survives_restart_without_temporary_percentage() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("settings.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.bandwidth_max_bps = 1024;
+    let engine = NzbEngine::with_config_path(cfg, path.clone()).unwrap();
+    engine.set_speed_limit_spec(512, Some(50));
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+    let reply = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", r#"[["bandwidth_max","4M"]]"#)],
+        )
+        .await;
+    assert_eq!(reply["status"], true);
+    assert_eq!(api.engine.diagnostics().bandwidth_limit_bps, 2 << 20);
+    let saved = Config::load_toml(&path).unwrap();
+    assert_eq!(saved.bandwidth_max_bps, 4 << 20);
+    assert_eq!(saved.speedlimit_percent, None);
+    let restarted = NzbEngine::new(saved).unwrap();
+    assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 4 << 20);
 }

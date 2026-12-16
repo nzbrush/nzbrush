@@ -590,7 +590,7 @@ fn apply_misc_setting(
                     }),
                 );
             }
-            if let Some((max_bps, _)) = parse_speed_limit_spec(value, 0, false) {
+            if let Some(max_bps) = parse_byte_size_with_units(value, true) {
                 c.bandwidth_max_bps = max_bps;
                 return (
                     StatusCode::OK,
@@ -603,7 +603,7 @@ fn apply_misc_setting(
             }
         }
         "cache_limit" => {
-            if let Some((bytes, _)) = parse_speed_limit_spec(value, 0, false) {
+            if let Some(bytes) = parse_byte_size_with_units(value, true) {
                 c.article_cache_limit_bytes = bytes as usize;
                 return misc_ok("cache_limit", format_bandwidth_max(bytes));
             }
@@ -624,7 +624,7 @@ fn apply_misc_setting(
             let trimmed = value.trim();
             let bytes = if trimmed.is_empty() || trimmed == "0" {
                 0
-            } else if let Some((b, _)) = parse_speed_limit_spec(trimmed, 0, false) {
+            } else if let Some(b) = parse_byte_size_with_units(trimmed, true) {
                 b
             } else {
                 return bad_request("Invalid min_free_space_bytes");
