@@ -414,7 +414,7 @@
   "Search failed": "A pesquisa falhou",
   "Setup wizard (step {step} of 3)": "Assistente de configuração (etapa {step} de 3)",
   "Skip to Queue": "Ir para a fila",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Escolha o idioma e o tema de sua preferência para a interface. Você pode alterar isso a qualquer momento em Status → Preferências da interface.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Escolha o idioma e o tema de sua preferência para a interface. Você pode alterar isso a qualquer momento em {path}.",
   "Language": "Idioma",
   "System Auto": "Automático do sistema",
   "Next: Configure News Server": "Próxima: Configurar servidor Usenet",

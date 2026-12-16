@@ -414,7 +414,7 @@
   "Search failed": "搜尋失敗",
   "Setup wizard (step {step} of 3)": "設定嚮導（第 {step} 步，共 3 步）",
   "Skip to Queue": "跳轉到佇列",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "選擇您偏好的介面語言和主題。您隨時可以在狀態 → UI偏好中更改這些設定。",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "選擇您偏好的介面語言和主題。您隨時可以在{path}中更改這些設定。",
   "Language": "語言",
   "System Auto": "系統自動",
   "Next: Configure News Server": "下一步：配置 Usenet 伺服器",

@@ -414,7 +414,7 @@
   "Search failed": "Ошибка поиска",
   "Setup wizard (step {step} of 3)": "Установка-навигатор (шаг {step} из 3)",
   "Skip to Queue": "Перейти к очереди",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Выберите предпочитаемый язык интерфейса и тему. Вы можете изменить их в любое время в Статус → Предпочтения интерфейса.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Выберите предпочитаемый язык интерфейса и тему. Вы можете изменить их в любое время в {path}.",
   "Language": "Язык",
   "System Auto": "Система автоматически",
   "Next: Configure News Server": "Далее: Настройка сервера новостей",

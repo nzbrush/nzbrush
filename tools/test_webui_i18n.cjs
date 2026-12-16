@@ -638,6 +638,43 @@ test("addSelectedSearchItems stops immediately on identity change mid-batch and 
   assert.equal(toasts.length, 1);
 });
 
+test("interface preferences live in Config and reflect local edits, shared defaults and reset", async () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const prefs = window.NZB_PREFS;
+  const host = getEl("config-content");
+  assert.ok(app.CONFIG_SECTIONS.includes("preferences"));
+  assert.match(html, /href="__BASE__\/config\/preferences" data-section="preferences"/);
+  assert.doesNotMatch(read("views-status.js"), /pref-refresh|pref-save-global/);
+  app.state.route.configSection = "preferences";
+  app.state.config = { misc: {} };
+  app.showToast = () => {};
+  app.onPrefsChanged = window.NZB_VIEWS_CONFIG.renderConfig;
+  let actions;
+  app.bindActionButtons = (_, bindings) => { actions = Object.fromEntries(bindings.map(b => [b.selector, b])); };
+  app.onPrefsChanged();
+  assert.equal((host.innerHTML.match(/id="pref-/g) || []).length, 16);
+  const page = getEl("pref-hpage");
+  page.value = "50";
+  page.dispatch("change");
+  assert.equal(prefs.get().historyPageSize, 50);
+  const save = actions["#pref-save-global"];
+  assert.equal(save.mode, "set_ui_prefs");
+  assert.equal(JSON.parse(save.params().prefs).historyPageSize, 50);
+  app.apiRequest = async (mode) => {
+    assert.equal(mode, "get_ui_prefs");
+    return { ok: true, data: { prefs: { historyPageSize: 100 } } };
+  };
+  await actions["#pref-load-global"].onClick();
+  assert.match(host.innerHTML, /id="pref-hpage">[^]*?value="100" selected/);
+  actions["#pref-reset"].onClick();
+  assert.equal(prefs.get().historyPageSize, prefs.defaults.historyPageSize);
+  app.state.config.misc.config_lock = true;
+  app.onPrefsChanged();
+  assert.match(host.innerHTML, /id="pref-save-global" disabled/);
+  assert.doesNotMatch(host.innerHTML, /id="pref-reset" disabled/);
+});
+
 test("config general view exposes CLI/env overridden listener fields as disabled and non-submittable", () => {
   const { window, getEl } = createWebUiHarness();
   const app = window.NZB_APP;

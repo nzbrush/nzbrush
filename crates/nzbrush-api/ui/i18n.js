@@ -166,6 +166,7 @@
     },
     configNav: {
       general: "General",
+      preferences: "Interface Preferences",
       folders: "Folders",
       server: "Servers",
       categories: "Categories",

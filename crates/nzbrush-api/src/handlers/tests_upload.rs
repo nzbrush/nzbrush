@@ -954,6 +954,7 @@ async fn test_url_base_trailing_slashes_and_ui_security_headers() {
         "/nzb/history/",
         "/nzb/config",
         "/nzb/config/",
+        "/nzb/config/preferences",
         "/nzb/config/server",
         "/nzb/config/server/",
     ] {

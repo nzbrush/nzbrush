@@ -414,7 +414,7 @@
   "Search failed": "Ricerca non riuscita",
   "Setup wizard (step {step} of 3)": "Configurazione guidata (passaggio {step} di 3)",
   "Skip to Queue": "Vai alla Coda",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Scegli la lingua e il tema preferiti per l'interfaccia. Puoi modificarli in qualsiasi momento in Stato → Preferenze interfaccia.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Scegli la lingua e il tema preferiti per l'interfaccia. Puoi modificarli in qualsiasi momento in {path}.",
   "Language": "Lingua",
   "System Auto": "Automatico di sistema",
   "Next: Configure News Server": "Avanti: configura server Usenet",

@@ -2180,7 +2180,7 @@
         ${
           wizardStep === 1
             ? `<div class="stack">
-                 <p>${esc(I18N.t("Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences."))}</p>
+                 <p>${esc(I18N.t("Choose your preferred interface language and theme. You can change these anytime under {path}.", { path: `${I18N.t("navConfig")} → ${I18N.configLabel("preferences")}` }))}</p>
                  <label class="field"><span>${esc(I18N.t("Language"))}</span>
                    <select id="wiz-lang">
                      ${uiOptions(APP.LANG_OPTIONS, I18N.getLang())}

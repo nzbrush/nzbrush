@@ -2162,8 +2162,91 @@
     runExplain();
   }
 
+  function renderPreferences(host, cfg, banners) {
+    const locked = APP.state.authInfo?.config_lock || cfg.misc?.config_lock;
+    const prefs = window.NZB_PREFS.get();
+    const PAGE_SIZE_OPTIONS = [5, 10, 20, 50, 100].map((n) => [n, I18N.t("{n} items", { n })]);
+    const selects = [
+      {
+        id: "pref-refresh",
+        key: "refreshSecs",
+        num: true,
+        label: I18N.t("Auto-Refresh Interval"),
+        options: [[0, I18N.t("Off (Manual only)")], [2, I18N.t("Every 2 seconds")], [5, I18N.t("Every 5 seconds")], [10, I18N.t("Every 10 seconds")], [30, I18N.t("Every 30 seconds")]],
+      },
+      { id: "pref-qpage", key: "queuePageSize", num: true, label: I18N.t("Queue Page Size"), options: PAGE_SIZE_OPTIONS },
+      { id: "pref-hpage", key: "historyPageSize", num: true, label: I18N.t("History Page Size"), options: PAGE_SIZE_OPTIONS },
+      { id: "pref-date", key: "dateFormat", label: I18N.t("Date Format"), options: [["locale", I18N.t("Local Date & Time")], ["iso", "ISO 8601 (UTC)"], ["relative", I18N.t("Relative (e.g. 5m ago)")]] },
+      { id: "pref-speed", key: "speedUnit", label: I18N.t("Transfer Rate Unit"), options: [["bytes", I18N.t("Bytes/sec (KiB/s, MiB/s)")], ["bits", I18N.t("Bits/sec (Kbit/s, Mbit/s)")]] },
+      { id: "pref-size", key: "sizeUnit", label: I18N.t("Size Unit"), options: [["binary", I18N.t("Binary (KiB / MiB / GiB)")], ["decimal", I18N.t("Decimal (KB / MB / GB)")]] },
+      { id: "pref-density", key: "density", label: I18N.t("Layout Density"), options: [["default", I18N.t("Standard")], ["compact", I18N.t("Compact")], ["wide", I18N.t("Full-Width (Wide)")]] },
+      {
+        id: "pref-skin",
+        key: "skin",
+        label: I18N.t("designTheme"),
+        options: [
+          ["", I18N.t("followServerTheme", { name: APP.serverUiTheme().name })],
+          ...APP.uiThemes.map((t) => [t.id, t.name + " — " + t.lineage]),
+        ],
+      },
+      { id: "pref-theme", key: "theme", label: I18N.t("colorMode"), options: APP.THEME_OPTIONS },
+      { id: "pref-lang", key: "lang", label: I18N.t("Language"), options: APP.LANG_OPTIONS },
+    ];
+
+    const PREF_CHECKS = [
+      { id: "pref-extra", key: "extraColumns", label: I18N.t("Show extra Queue columns (Age / PP / Script)") },
+      { id: "pref-shortcuts", key: "shortcuts", label: I18N.t("Enable keyboard shortcuts (r, /, p, 1-6; disabled while typing)") },
+      { id: "pref-confdel", key: "confirmDelete", label: I18N.t("Require delete confirmation modal") },
+    ];
+
+    host.innerHTML = `${banners}
+      <div class="card stack">
+        <h2>${esc(I18N.t("Interface Preferences"))}</h2>
+        <p class="muted">${esc(I18N.t("Changes apply immediately in this browser. You can also save or load shared preferences on the server."))} <code>admin_dir/ui_prefs.json</code></p>
+        <div class="grid-3">
+          ${selects.map((f) => uiSelect({ id: f.id, label: f.label, options: f.options, selected: f.num ? Number(prefs[f.key]) : prefs[f.key] })).join("")}
+        </div>
+        <div class="row">
+          ${PREF_CHECKS.map((c) => uiCheck({ id: c.id, checked: !!prefs[c.key], label: c.label })).join("")}
+        </div>
+        <div class="row">
+          <button type="button" class="secondary" id="pref-save-global" ${locked ? "disabled" : ""}>${esc(I18N.t("Save as Global Server Prefs"))}</button>
+          <button type="button" class="secondary" id="pref-load-global">${esc(I18N.t("Load Global Server Prefs"))}</button>
+          <button type="button" class="secondary" id="pref-reset">${esc(I18N.t("Reset Local Prefs"))}</button>
+        </div>
+      </div>
+    `;
+    APP.bindActionButtons(host, [
+      { selector: "#pref-save-global", mode: "set_ui_prefs", params: () => ({ prefs: JSON.stringify(window.NZB_PREFS.get()) }), refresh: false, okMsg: I18N.t("Saved UI preferences to server (admin_dir/ui_prefs.json).") },
+      {
+        selector: "#pref-load-global",
+        onClick: async () => {
+          const r = await APP.apiRequest("get_ui_prefs", {});
+          if (r.stale) return;
+          if (!r.ok) APP.showToast(r.error, "danger", true);
+          else if (r.data && r.data.prefs && Object.keys(r.data.prefs).length) {
+            window.NZB_PREFS.set(r.data.prefs);
+            APP.showToast(I18N.t("Loaded global server UI preferences."), "ok");
+          } else {
+            APP.showToast(I18N.t("No global server UI preferences saved yet."), "warn");
+          }
+        },
+      },
+      { selector: "#pref-reset", onClick: () => { window.NZB_PREFS.reset(); APP.showToast(I18N.t("Reset local UI preferences to defaults."), "ok"); } },
+    ]);
+
+    for (const f of [...selects, ...PREF_CHECKS]) {
+      document.getElementById(f.id)?.addEventListener("change", (ev) => {
+        const el = ev.currentTarget;
+        window.NZB_PREFS.set({ [f.key]: el.type === "checkbox" ? el.checked : f.num ? Number(el.value) : el.value });
+        APP.showToast(I18N.t("Interface preference saved locally."), "ok");
+      });
+    }
+  }
+
   const SECTION_RENDERERS = {
     general: renderGeneral,
+    preferences: renderPreferences,
     folders: renderFolders,
     server: renderServers,
     categories: renderCategories,
@@ -2239,6 +2322,8 @@
         ? JSON.stringify(st.specialMeta || [])
         : sec === "notify"
         ? `${creatingFlag}|${String((st.notificationsLog || []).length)}`
+        : sec === "preferences"
+        ? JSON.stringify(window.NZB_PREFS.get())
         : sec === "general"
         ? String((st.sessions || []).length)
         : "";

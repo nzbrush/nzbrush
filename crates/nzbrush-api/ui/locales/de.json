@@ -414,7 +414,7 @@
   "Search failed": "Suche fehlgeschlagen",
   "Setup wizard (step {step} of 3)": "Einrichtungsassistent (Schritt {step} von 3)",
   "Skip to Queue": "Zur Warteschlange springen",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Wählen Sie Ihre bevorzugte Oberflächensprache und Ihr Design. Sie können dies jederzeit unter Status → Oberflächeneinstellungen ändern.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Wählen Sie Ihre bevorzugte Oberflächensprache und Ihr Design. Sie können beides jederzeit unter {path} ändern.",
   "Language": "Sprache",
   "System Auto": "Systemstandard",
   "Next: Configure News Server": "Weiter: Newsserver konfigurieren",

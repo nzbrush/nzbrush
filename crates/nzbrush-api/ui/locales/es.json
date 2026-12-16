@@ -414,7 +414,7 @@
   "Search failed": "La búsqueda falló",
   "Setup wizard (step {step} of 3)": "Asistente de configuración (paso {step} de 3)",
   "Skip to Queue": "Ir a la cola",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Elige el idioma y el tema de la interfaz. Puedes cambiarlos en Estado → Preferencias de interfaz.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Elige el idioma y el tema de la interfaz. Puedes cambiarlos en {path}.",
   "Language": "Idioma",
   "System Auto": "Sistema Automático",
   "Next: Configure News Server": "Siguiente: Configurar Servidor de Noticias",

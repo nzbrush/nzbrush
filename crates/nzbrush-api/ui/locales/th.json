@@ -414,7 +414,7 @@
   "Search failed": "การค้นหาล้มเหลว",
   "Setup wizard (step {step} of 3)": "ตัวช่วยตั้งค่า (ขั้นตอนที่ {step} จาก 3)",
   "Skip to Queue": "ข้ามไปยังคิว",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "เลือกภาษาและธีมของอินเทอร์เฟซที่คุณต้องการ คุณสามารถเปลี่ยนแปลงได้ทุกเมื่อที่ สถานะ → ค่ากำหนดอินเทอร์เฟซ",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "เลือกภาษาและธีมของอินเทอร์เฟซที่คุณต้องการ คุณสามารถเปลี่ยนแปลงได้ทุกเมื่อที่ {path}",
   "Language": "ภาษา",
   "System Auto": "อัตโนมัติตามระบบ",
   "Next: Configure News Server": "ถัดไป: ตั้งค่าเซิร์ฟเวอร์ Usenet",

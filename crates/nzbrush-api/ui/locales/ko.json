@@ -414,7 +414,7 @@
   "Search failed": "검색 실패",
   "Setup wizard (step {step} of 3)": "설정 가이드(단계 {step} of 3)",
   "Skip to Queue": "대기열로 이동",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "선호하는 인터페이스 언어와 테마를 선택하세요. 언제든지 상태 → UI 설정에서 변경할 수 있습니다.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "선호하는 인터페이스 언어와 테마를 선택하세요. 언제든지 {path}에서 변경할 수 있습니다.",
   "Language": "언어",
   "System Auto": "시스템 자동",
   "Next: Configure News Server": "다음: 뉴스 서버 설정",

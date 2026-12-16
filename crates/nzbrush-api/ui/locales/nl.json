@@ -414,7 +414,7 @@
   "Search failed": "Zoeken mislukt",
   "Setup wizard (step {step} of 3)": "Installatiewizard (stap {step} van 3)",
   "Skip to Queue": "Overslaan naar wachtrij",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Kies je gewenste interfacetaal en thema. Je kunt dit op elk moment wijzigen onder Status → Interfacevoorkeuren.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Kies je gewenste interfacetaal en thema. Je kunt dit op elk moment wijzigen onder {path}.",
   "Language": "Taal",
   "System Auto": "Systeem (automatisch)",
   "Next: Configure News Server": "Volgende: nieuwsserver configureren",

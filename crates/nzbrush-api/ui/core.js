@@ -363,6 +363,7 @@
 
   const CONFIG_SECTIONS = [
     "general",
+    "preferences",
     "folders",
     "server",
     "categories",

@@ -414,7 +414,7 @@
   "Search failed": "Échec de la recherche",
   "Setup wizard (step {step} of 3)": "Assistant de configuration (étape {step} sur 3)",
   "Skip to Queue": "Passer à la file d'attente",
-  "Choose your preferred interface language and theme. You can change these anytime under Status → UI Preferences.": "Choisissez la langue et le thème d'interface souhaités. Vous pouvez les modifier à tout moment dans État → Préférences d'interface.",
+  "Choose your preferred interface language and theme. You can change these anytime under {path}.": "Choisissez la langue et le thème d'interface souhaités. Vous pouvez les modifier à tout moment dans {path}.",
   "Language": "Langue",
   "System Auto": "Automatique (système)",
   "Next: Configure News Server": "Suivant : configurer un serveur Usenet",
