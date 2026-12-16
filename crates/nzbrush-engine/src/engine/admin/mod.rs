@@ -927,6 +927,7 @@ impl NzbEngine {
         mut loaded: Config,
         preserve_keys: bool,
     ) -> Result<RestoreConfigReport> {
+        let auth_epoch_before = self.auth_epoch();
         let report = self.try_update_config_with::<_, NzbError, _>(|cfg| {
             let live_admin_dir = cfg.admin_dir.clone();
             let preserved_admin_dir = loaded.admin_dir != live_admin_dir;
@@ -983,6 +984,10 @@ impl NzbEngine {
                 admin_dir_notice,
             })
         })?;
+        if self.auth_epoch() == auth_epoch_before {
+            self.auth_epoch.fetch_add(1, Ordering::SeqCst);
+            self.notify_queue();
+        }
         if let Some(ref notice) = report.admin_dir_notice {
             tracing::warn!(component = "config", "{notice}");
         }

@@ -63,6 +63,7 @@ struct SseStreamState {
     state: ApiState,
     engine: Arc<NzbEngine>,
     queue_notify: Arc<tokio::sync::Notify>,
+    initial_auth_epoch: u64,
     session_id: Option<String>,
     last_snapshot: Option<UiEventSnapshot>,
     _guard: SseSubscriberGuard,
@@ -105,6 +106,9 @@ pub async fn ui_events_handler(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
+    // Capture auth_epoch BEFORE snapshotting config so any concurrent auth/exposure
+    // change after the snapshot strictly advances auth_epoch above initial_auth_epoch.
+    let initial_auth_epoch = state.engine.auth_epoch();
     let cfg = state.engine.config_snapshot();
     let peer = connect_info.map(|c| c.0);
     let client = resolve_client_access(&cfg, peer, &headers);
@@ -157,6 +161,7 @@ pub async fn ui_events_handler(
         state,
         engine,
         queue_notify,
+        initial_auth_epoch,
         session_id,
         last_snapshot: None,
         _guard: guard,
@@ -165,6 +170,9 @@ pub async fn ui_events_handler(
     let stream = futures::stream::unfold(stream_state, |mut st| async move {
         loop {
             if st.engine.is_shutdown_requested() {
+                return None;
+            }
+            if st.engine.auth_epoch() != st.initial_auth_epoch {
                 return None;
             }
             if let Some(ref sid) = st.session_id {
@@ -180,6 +188,9 @@ pub async fn ui_events_handler(
             notified.as_mut().enable();
 
             if st.engine.is_shutdown_requested() {
+                return None;
+            }
+            if st.engine.auth_epoch() != st.initial_auth_epoch {
                 return None;
             }
 

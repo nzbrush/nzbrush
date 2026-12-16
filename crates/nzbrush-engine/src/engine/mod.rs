@@ -61,8 +61,9 @@ use nzbrush_core::config::{
     external_url_requires_secret_store, persist_config_with_secrets, redact_external_download_url,
     redact_url_secrets, redact_urls_in_text, resolve_config_secret_refs, sanitize_upstream_field,
     scrub_secrets_in_text, CategoryConfig, Config, ConfigSecretRefs, DupAction, IndexerConfig,
-    MissingCredential, NotificationChannel, NotifyEvent, PostProcessLevel, Priority, ProxyConfig,
-    RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig, SortingRule, SECRET_MASK,
+    InetExposure, MissingCredential, NotificationChannel, NotifyEvent, PostProcessLevel, Priority,
+    ProxyConfig, RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig, SortingRule,
+    SECRET_MASK,
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};
@@ -460,6 +461,29 @@ pub struct UiEventSnapshot {
     pub state_seq: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthExposureSnapshot {
+    api_key: String,
+    nzb_key: String,
+    web_username: String,
+    web_password: String,
+    inet_exposure: InetExposure,
+    xff_trusted_hosts: Vec<String>,
+}
+
+impl AuthExposureSnapshot {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            api_key: cfg.api_key.clone(),
+            nzb_key: cfg.nzb_key.clone(),
+            web_username: cfg.web_username.clone(),
+            web_password: cfg.web_password.clone(),
+            inet_exposure: cfg.inet_exposure,
+            xff_trusted_hosts: cfg.xff_trusted_hosts.clone(),
+        }
+    }
+}
+
 /// Core NZBrush orchestration engine coordinating concurrent download & post-processing,
 /// PAR2, Direct Unpack, watch folder, RSS, indexers, schedules, scripts, and notifications.
 pub struct NzbEngine {
@@ -504,6 +528,9 @@ pub struct NzbEngine {
     queue_notify: Arc<tokio::sync::Notify>,
     /// Monotonic counter bumped on config mutations and speed-limit updates.
     config_revision: AtomicU64,
+    /// Monotonic counter bumped whenever authentication credentials or network exposure
+    /// settings change (or config is restored), used to revoke active SSE streams immediately.
+    auth_epoch: AtomicU64,
     /// Monotonic counter bumped on queue/control state transitions via `notify_queue`.
     ui_state_seq: AtomicU64,
     /// Jobs currently being downloaded or post-processed (prevents double-picking across concurrent workers).
@@ -994,12 +1021,21 @@ impl NzbEngine {
         self.config.lock().clone()
     }
 
+    /// Monotonic epoch incremented whenever auth credentials or network exposure settings change.
+    pub fn auth_epoch(&self) -> u64 {
+        self.auth_epoch.load(Ordering::SeqCst)
+    }
+
     fn apply_config_side_effects_locked(
         &self,
         prev_max: u64,
         prev_proxy: &ProxyConfig,
+        prev_auth: &AuthExposureSnapshot,
         cfg: &mut Config,
     ) -> bool {
+        if AuthExposureSnapshot::from_config(cfg) != *prev_auth {
+            self.auth_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.update_quota_locked(cfg, Timestamp::now(), 0, false, true);
         if cfg.bandwidth_max_bps != prev_max {
             if let Some(pct) = cfg.speedlimit_percent {
@@ -1079,6 +1115,7 @@ impl NzbEngine {
         let mut candidate = self.config.lock().clone();
         let prev_max = candidate.bandwidth_max_bps;
         let prev_proxy = candidate.proxy.clone();
+        let prev_auth = AuthExposureSnapshot::from_config(&candidate);
 
         let result = f(&mut candidate)?;
         self.persist_config_snapshot(&candidate).map_err(E::from)?;
@@ -1086,7 +1123,7 @@ impl NzbEngine {
         let proxy_changed = {
             let mut live = self.config.lock();
             *live = candidate;
-            self.apply_config_side_effects_locked(prev_max, &prev_proxy, &mut live)
+            self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut live)
         };
         self.config_revision.fetch_add(1, Ordering::SeqCst);
         drop(_write_guard);
@@ -1104,8 +1141,10 @@ impl NzbEngine {
             let mut cfg = self.config.lock();
             let prev_max = cfg.bandwidth_max_bps;
             let prev_proxy = cfg.proxy.clone();
+            let prev_auth = AuthExposureSnapshot::from_config(&cfg);
             f(&mut cfg);
-            let changed = self.apply_config_side_effects_locked(prev_max, &prev_proxy, &mut cfg);
+            let changed =
+                self.apply_config_side_effects_locked(prev_max, &prev_proxy, &prev_auth, &mut cfg);
             (changed, cfg.clone())
         };
         let _ = self.persist_config_snapshot(&snapshot);

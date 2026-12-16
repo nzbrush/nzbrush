@@ -408,3 +408,177 @@ async fn sse_honors_url_base_and_terminates_cleanly_on_shutdown() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn sse_revokes_active_stream_on_rotate_api_key() {
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let url = sse_url(&api);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .get(&url)
+        .header("X-Api-Key", "test-api-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut reader = SseEventReader::new(resp);
+    let (ev, _) = reader
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("expected initial state event");
+    assert_eq!(ev, "state");
+    assert_eq!(api.state.sse_subscribers.load(Ordering::SeqCst), 1);
+
+    // Rotate admin API key via the live config API endpoint
+    let rotated = api
+        .post_form_json(
+            "mode=set_config",
+            &[("section", "misc"), ("keyword", "rotate_api_key")],
+        )
+        .await;
+    assert_eq!(rotated["status"], true);
+    let new_key = rotated["api_key"]
+        .as_str()
+        .expect("rotate_api_key must return new api_key");
+    assert_ne!(new_key, "test-api-key");
+
+    // Existing SSE stream authenticated with the old key must reach EOF promptly
+    let eof = reader.next_event(Duration::from_secs(3)).await;
+    assert!(
+        eof.is_none(),
+        "expected SSE stream EOF after rotate_api_key, got {eof:?}"
+    );
+    drop(reader);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sse_subscribers did not return to 0 after rotate_api_key"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Old key is now rejected; new key can subscribe cleanly
+    let r_old = client
+        .get(&url)
+        .header("X-Api-Key", "test-api-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_old.status(), 401);
+
+    let r_new = client
+        .get(&url)
+        .header("X-Api-Key", new_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_new.status(), 200);
+}
+
+#[tokio::test]
+async fn sse_revokes_active_stream_on_inet_exposure_and_xff_trusted_hosts_changes() {
+    let api = TestApiHarness::with_custom_state(|state| {
+        state.engine.update_config(|cfg| {
+            cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+            cfg.inet_exposure = InetExposure::FullWeb;
+        });
+    })
+    .await;
+    let url = sse_url(&api);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Tighten inet_exposure (FullWeb -> LocalOnly) revokes active SSE stream promptly
+    let resp1 = client
+        .get(&url)
+        .header("X-Api-Key", "test-api-key")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), 200);
+    let mut reader1 = SseEventReader::new(resp1);
+    let (ev1, _) = reader1
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("expected initial state event before inet_exposure change");
+    assert_eq!(ev1, "state");
+    assert_eq!(api.state.sse_subscribers.load(Ordering::SeqCst), 1);
+
+    let set_local = api
+        .post_form_json(
+            "mode=set_config",
+            &[
+                ("section", "misc"),
+                ("keyword", "inet_exposure"),
+                ("value", "0"),
+            ],
+        )
+        .await;
+    assert_eq!(set_local["status"], true);
+
+    let eof1 = reader1.next_event(Duration::from_secs(3)).await;
+    assert!(
+        eof1.is_none(),
+        "expected SSE stream EOF after tightening inet_exposure, got {eof1:?}"
+    );
+    drop(reader1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sse_subscribers did not return to 0 after inet_exposure change"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Changing xff_trusted_hosts revokes active SSE stream promptly
+    api.engine
+        .update_config(|cfg| cfg.inet_exposure = InetExposure::FullWeb);
+    let resp2 = client
+        .get(&url)
+        .header("X-Api-Key", "test-api-key")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    let mut reader2 = SseEventReader::new(resp2);
+    let (ev2, _) = reader2
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("expected initial state event before xff_trusted_hosts change");
+    assert_eq!(ev2, "state");
+    assert_eq!(api.state.sse_subscribers.load(Ordering::SeqCst), 1);
+
+    let set_xff = api
+        .post_form_json(
+            "mode=set_config",
+            &[
+                ("section", "misc"),
+                ("keyword", "xff_trusted_hosts"),
+                ("value", "10.0.0.1"),
+            ],
+        )
+        .await;
+    assert_eq!(set_xff["status"], true);
+
+    let eof2 = reader2.next_event(Duration::from_secs(3)).await;
+    assert!(
+        eof2.is_none(),
+        "expected SSE stream EOF after xff_trusted_hosts change, got {eof2:?}"
+    );
+    drop(reader2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while api.state.sse_subscribers.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sse_subscribers did not return to 0 after xff_trusted_hosts change"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
