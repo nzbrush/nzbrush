@@ -104,6 +104,29 @@ pub fn is_sensitive_query_key(key: &str) -> bool {
         || kl == "api"
 }
 
+/// Returns true when a URL query parameter key represents a signed-URL or Newznab auth parameter.
+pub fn is_signed_url_query_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    matches!(
+        kl.as_str(),
+        "sig"
+            | "signature"
+            | "hmac"
+            | "hash"
+            | "r"
+            | "i"
+            | "h"
+            | "credential"
+            | "credentials"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+    ) || kl.ends_with("-signature")
+        || kl.ends_with("_signature")
+}
+
 /// Returns true if the URL carries embedded userinfo or non-empty sensitive query parameters.
 pub fn url_has_credentials(url: &Url) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
@@ -111,6 +134,17 @@ pub fn url_has_credentials(url: &Url) -> bool {
     }
     url.query_pairs()
         .any(|(k, v)| is_sensitive_query_key(&k) && !v.is_empty())
+}
+
+/// Returns true if the URL carries embedded userinfo, sensitive credential query parameters,
+/// or signed-URL parameters (e.g. `apikey`, `token`, `sig`, `hmac`, `hash`, `r`, `i`, `h`,
+/// `x-amz-signature`, `x-amz-credential`, `x-amz-security-token`).
+pub fn url_has_credentials_or_signature(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return true;
+    }
+    url.query_pairs()
+        .any(|(k, v)| !v.is_empty() && (is_sensitive_query_key(&k) || is_signed_url_query_key(&k)))
 }
 
 fn is_local_or_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -467,7 +501,7 @@ fn validate_redirect_hop(
         }
     }
 
-    if ctx.enforce_https_for_credentials && url_has_credentials(&next_url) {
+    if ctx.enforce_https_for_credentials && url_has_credentials_or_signature(&next_url) {
         validate_credentialed_http_scheme(&next_url, true)?;
     }
 
@@ -576,8 +610,9 @@ where
         push_unique_secret(&mut initial_secrets, secret);
     }
 
-    let has_credentials =
-        url_has_credentials(&current_url) || !config.extra_secrets.is_empty() || headers_have_creds;
+    let has_credentials = url_has_credentials_or_signature(&current_url)
+        || !config.extra_secrets.is_empty()
+        || headers_have_creds;
 
     if config.enforce_https_for_credentials {
         validate_credentialed_http_scheme(&current_url, has_credentials)
@@ -1419,5 +1454,89 @@ mod tests {
             "rss_err={rss_err}"
         );
         assert!(!rss_err.contains("FakeRssSecret88"));
+    }
+
+    #[tokio::test]
+    async fn remote_http_with_credentials_or_signatures_rejected_in_nzb_fetch() {
+        let proxy = local_no_proxy();
+        for rejected in [
+            "http://remote.public.example/getnzb?apikey=Fake1",
+            "http://remote.public.example/dl?sig=FakeSig",
+            "http://remote.public.example/dl?signature=FakeSig2",
+            "http://remote.public.example/dl?hmac=FakeHmac",
+            "http://remote.public.example/dl?hash=FakeHash",
+            "http://remote.public.example/dl?r=FakeRssHash&i=42",
+            "http://remote.public.example/dl?h=FakeShortHash",
+            "http://remote.public.example/dl?X-Amz-Signature=FakeAwsSig&X-Amz-Credential=AKIAFAKE",
+            "http://alice:FakePass@remote.public.example/dl/file.nzb",
+        ] {
+            let u = Url::parse(rejected).unwrap();
+            assert!(
+                url_has_credentials_or_signature(&u),
+                "expected credentials/signature detection for {rejected}"
+            );
+            let err = fetch_nzb_url(rejected, &proxy, 2, 1).await.unwrap_err();
+            assert!(
+                matches!(err, NzbError::SecurityBoundary(_)),
+                "expected SecurityBoundary for {rejected}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Refusing to send API credentials over insecure HTTP to remote host"),
+                "unexpected error for {rejected}: {msg}"
+            );
+            for secret in ["Fake1", "FakeSig", "FakeHmac", "FakeHash", "FakePass"] {
+                assert!(!msg.contains(secret), "secret leaked in error: {msg}");
+            }
+        }
+
+        // Remote uncredentialed plain HTTP NZB download remains allowed (verified via local proxy).
+        let proxy_srv = spawn_mock_http(|req, _| {
+            assert!(
+                req.request_line
+                    .starts_with("GET http://remote.public.example/public/release.nzb?id=12345 "),
+                "unexpected request line: {}",
+                req.request_line
+            );
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
+        })
+        .await;
+        let forward_proxy = ProxyConfig {
+            http_proxy: Some(format!("http://127.0.0.1:{}", proxy_srv.port)),
+            no_proxy: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let uncred_url = "http://remote.public.example/public/release.nzb?id=12345";
+        assert!(!url_has_credentials_or_signature(
+            &Url::parse(uncred_url).unwrap()
+        ));
+        let fetched = fetch_nzb_url(uncred_url, &forward_proxy, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(fetched.bytes, b"<nzb/>");
+        assert_eq!(proxy_srv.hit_count(), 1);
+
+        // Local/LAN credentialed & signed HTTP NZB download remains allowed.
+        let local_srv = spawn_mock_http(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-nzb\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<nzb/>".to_vec()
+        })
+        .await;
+        let local_signed = format!(
+            "http://127.0.0.1:{}/getnzb?apikey=LocalKey1&sig=LocalSig1",
+            local_srv.port
+        );
+        let fetched_local = fetch_nzb_url(&local_signed, &proxy, 1, 1).await.unwrap();
+        assert_eq!(fetched_local.bytes, b"<nzb/>");
+        assert_eq!(local_srv.hit_count(), 1);
+
+        // Remote HTTPS with credentials/signatures passes scheme validation.
+        for allowed_https in [
+            "https://remote.public.example/getnzb?apikey=Fake1",
+            "https://remote.public.example/dl?sig=FakeSig",
+        ] {
+            let u = Url::parse(allowed_https).unwrap();
+            assert!(url_has_credentials_or_signature(&u));
+            assert!(validate_credentialed_http_scheme(&u, true).is_ok());
+        }
     }
 }

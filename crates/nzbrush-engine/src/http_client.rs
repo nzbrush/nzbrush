@@ -1,7 +1,8 @@
 use crate::http_redirect::{
     decode_percent_hex_pair, execute_guarded_get_with_redirects,
     execute_guarded_get_with_redirects_scheduled, percent_decode_bytes, sanitize_reqwest_error,
-    GuardedHttpResponse, RedirectRequestConfig, ScheduledHttpError,
+    url_has_credentials_or_signature, validate_credentialed_http_scheme, GuardedHttpResponse,
+    RedirectRequestConfig, ScheduledHttpError,
 };
 use crate::origin_rate_limit::{
     detect_newznab_xml_error_bytes, duration_ceil_secs, parse_retry_after, NewznabErrorKind,
@@ -757,12 +758,19 @@ async fn fetch_nzb_url_with_limit_scheduled(
             "Unsupported URL scheme for {safe_url}; expected http:// or https://"
         )));
     }
+    let parsed_url = Url::parse(url).map_err(|e| {
+        NzbError::Config(format!(
+            "Invalid HTTP URL {safe_url}: {}",
+            redact_urls_in_text(&e.to_string())
+        ))
+    })?;
+    validate_credentialed_http_scheme(&parsed_url, url_has_credentials_or_signature(&parsed_url))?;
     let route = explain_http_proxy_route(proxy, url);
     // Validate proxy configuration upfront so invalid proxy URLs fail fast without retrying.
     let _ = build_http_client_no_redirect(proxy, url, 30).inspect_err(|e| {
         tracing::warn!(component = "http", url = %safe_url, proxy_mode = %route.mode, error = %e, "Failed creating HTTP client for NZB URL fetch");
     })?;
-    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(30, false);
+    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(30, true);
     let max_attempts = max_attempts.max(1);
     let mut last_err = String::new();
 

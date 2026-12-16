@@ -2,7 +2,7 @@ use crate::http_client::{
     parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled,
 };
 use crate::http_redirect::{
-    url_has_credentials, validate_credentialed_http_scheme, RedirectRequestConfig,
+    url_has_credentials_or_signature, validate_credentialed_http_scheme, RedirectRequestConfig,
 };
 pub use crate::origin_rate_limit::{
     classify_newznab_error, detect_newznab_xml_error, detect_newznab_xml_error_bytes,
@@ -653,7 +653,7 @@ async fn fetch_single_rss_url_scheduled(
             redact_urls_in_text(&e.to_string())
         ))
     })?;
-    validate_credentialed_http_scheme(&parsed_url, url_has_credentials(&parsed_url))?;
+    validate_credentialed_http_scheme(&parsed_url, url_has_credentials_or_signature(&parsed_url))?;
     let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(20, true);
     let mut guarded = send_http_get_scheduled(
         &cfg.proxy,

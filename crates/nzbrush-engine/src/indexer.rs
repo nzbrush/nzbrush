@@ -2,7 +2,7 @@ use crate::http_client::{
     parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled,
 };
 use crate::http_redirect::{
-    url_has_credentials, validate_credentialed_http_scheme, RedirectRequestConfig,
+    url_has_credentials_or_signature, validate_credentialed_http_scheme, RedirectRequestConfig,
 };
 use crate::origin_rate_limit::{duration_ceil_secs, OriginHttpScheduler, OriginKey};
 use crate::rss::{
@@ -148,7 +148,7 @@ async fn query_single_indexer_scheduled(
     cancel: Option<&Arc<Notify>>,
 ) -> Result<Vec<IndexerSearchItem>, String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
-    let has_credentials = !idx.api_key.is_empty() || url_has_credentials(&url);
+    let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
     validate_credentialed_http_scheme(&url, has_credentials)
         .map_err(|e| redact_urls_in_text(&e.to_string()))?;
     {
