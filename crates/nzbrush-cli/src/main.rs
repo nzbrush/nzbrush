@@ -1,3 +1,5 @@
+mod healthcheck;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nzbrush_core::config::{Config, LoggingConfig};
@@ -76,6 +78,15 @@ enum Commands {
     },
     /// Run directory, queue, and provider diagnostics
     Diagnose,
+    /// Probe the HTTP /healthz endpoint (for container HEALTHCHECK and monitors)
+    Healthcheck {
+        /// Health endpoint URL to probe
+        #[arg(long, default_value = "http://127.0.0.1:8080/healthz")]
+        url: String,
+        /// Request timeout in seconds
+        #[arg(long, default_value_t = 5)]
+        timeout_secs: u64,
+    },
     /// Print version information
     Version,
 }
@@ -190,6 +201,9 @@ async fn main() -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
+        }
+        Commands::Healthcheck { url, timeout_secs } => {
+            healthcheck::run_healthcheck(&url, timeout_secs).await
         }
         Commands::Serve { host, port } => {
             let opts = ServeOptions {

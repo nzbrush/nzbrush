@@ -368,3 +368,145 @@ async fn test_xff_non_utf8_and_malformed_rejected_under_local_only() {
         "expected 403 warning attributed to real client IP 198.51.100.7, got: {entries:?}"
     );
 }
+
+#[tokio::test]
+async fn test_healthz_unauthenticated_with_lock_login_and_local_only() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "super-secret-api-key".into();
+    cfg.web_username = "admin".into();
+    cfg.web_password = "super-secret-password".into();
+    cfg.config_lock = true;
+    cfg.inet_exposure = nzbrush_core::config::InetExposure::LocalOnly;
+    cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    // Even without credentials and with a spoofed/external X-Forwarded-For header under
+    // LocalOnly + config_lock + web login, /healthz must remain accessible and minimal.
+    let resp = api
+        .client
+        .get(format!("http://{}/healthz", api.addr))
+        .header("x-forwarded-for", "198.51.100.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let raw = resp.text().await.unwrap();
+    assert!(!raw.contains("super-secret-api-key"));
+    assert!(!raw.contains("super-secret-password"));
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "status": "ok",
+            "service": "nzbrush"
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_healthz_with_url_base_and_config_lock() {
+    let api = TestApiHarness::with_url_base("/nzbrush", true).await;
+
+    for path in ["/healthz", "/nzbrush/healthz"] {
+        let resp = api
+            .client
+            .get(format!("http://{}{path}", api.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "GET {path} should return 200");
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "status": "ok",
+                "service": "nzbrush"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_healthz_returns_503_after_shutdown_requested() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "test-api-key".into();
+    let engine = NzbEngine::new(cfg).unwrap();
+    let router = crate::build_router_with_state(ApiState::new(engine.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}/healthz");
+
+    let ok_resp = client.get(&url).send().await.unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    assert_eq!(
+        ok_resp.json::<Value>().await.unwrap(),
+        serde_json::json!({
+            "status": "ok",
+            "service": "nzbrush"
+        })
+    );
+
+    engine.request_shutdown();
+
+    let shutting_down_resp = client.get(&url).send().await.unwrap();
+    assert_eq!(shutting_down_resp.status(), 503);
+    assert_eq!(
+        shutting_down_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        shutting_down_resp
+            .headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        shutting_down_resp.json::<Value>().await.unwrap(),
+        serde_json::json!({
+            "status": "shutting_down",
+            "service": "nzbrush"
+        })
+    );
+
+    server.abort();
+}

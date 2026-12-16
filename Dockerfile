@@ -19,6 +19,8 @@ RUN apt-get update \
     && mkdir -p /data
 
 COPY --from=builder /src/target/release/nzbrush /usr/local/bin/nzbrush
+COPY docker/entrypoint.sh /usr/local/bin/nzbrush-entrypoint
+RUN chmod 0755 /usr/local/bin/nzbrush-entrypoint
 
 LABEL org.opencontainers.image.title="NZBrush" \
       org.opencontainers.image.description="Self-contained Rust NZB downloader" \
@@ -29,5 +31,8 @@ ENV RUST_LOG=info
 EXPOSE 8080
 VOLUME ["/data"]
 
-ENTRYPOINT ["/usr/local/bin/nzbrush"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/nzbrush", "healthcheck", "--url", "http://127.0.0.1:8080/healthz"]
+
+ENTRYPOINT ["/usr/local/bin/nzbrush-entrypoint"]
 CMD ["--data-dir", "/data", "serve", "--host", "0.0.0.0", "--port", "8080"]

@@ -12,7 +12,9 @@ use crate::handlers::{
     UPLOAD_MIN_RATE_WINDOW, UPLOAD_PERMIT_WAIT_TIMEOUT, UPLOAD_TOTAL_TIMEOUT,
 };
 use crate::ui::{normalize_url_base, ui_index_handler, ui_locales_handler, ui_stylesheet_handler};
-use axum::extract::{DefaultBodyLimit, FromRef};
+use axum::extract::{DefaultBodyLimit, FromRef, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use nzbrush_engine::engine::NzbEngine;
@@ -96,6 +98,32 @@ pub const MAX_FORM_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum HTTP request body size accepted by the API (260 MiB: 256 MiB max NZB + 4 MiB multipart overhead).
 pub const MAX_API_BODY_BYTES: usize = MAX_UPLOAD_FILE_BYTES + 4 * 1024 * 1024;
 
+/// Unauthenticated liveness/readiness endpoint for container orchestrators and probes.
+///
+/// Intentionally exposes only minimal process health status without secrets, paths,
+/// queue counts, or private configuration state.
+pub async fn healthz_handler(State(state): State<ApiState>) -> Response {
+    let (status, body) = if state.engine.is_shutdown_requested() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"status":"shutting_down","service":"nzbrush"}"#,
+        )
+    } else {
+        (StatusCode::OK, r#"{"status":"ok","service":"nzbrush"}"#)
+    };
+
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// Build the Axum router from an explicit `ApiState` mounted at `cfg.url_base`.
 pub fn build_router_with_state(state: ApiState) -> Router {
     let url_base = normalize_url_base(&state.engine.config_snapshot().url_base);
@@ -143,6 +171,11 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
         .route(&p("/ui/locales.js"), get(ui_locales_handler));
 
+    let mut health_routes = Router::new().route("/healthz", get(healthz_handler));
+    if !url_base.is_empty() {
+        health_routes = health_routes.route(&p("/healthz"), get(healthz_handler));
+    }
+
     let api_routes_at = |path: &str, state: ApiState| {
         let handler = get(api_get_handler).post(api_post_handler);
         Router::new()
@@ -159,6 +192,7 @@ pub fn build_router_with_state(state: ApiState) -> Router {
         .layer(CorsLayer::permissive());
 
     ui_routes
+        .merge(health_routes)
         .merge(api_routes)
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))

@@ -72,3 +72,126 @@ async fn service_acknowledges_restart_and_shutdown_before_exiting() {
         .unwrap();
     assert!(status.success(), "{status}");
 }
+
+#[tokio::test]
+async fn healthcheck_subcommand_tracks_healthy_shutting_down_and_unreachable() {
+    use nzbrush_api::spawn_http_server;
+    use nzbrush_engine::engine::NzbEngine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Healthy ephemeral NZBrush HTTP server returns exit code 0.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path());
+    cfg.api_key = "health-test-key".into();
+    cfg.config_lock = true;
+    let engine = NzbEngine::new(cfg).unwrap();
+    let (addr, server_handle) = spawn_http_server(engine.clone(), "127.0.0.1:0")
+        .await
+        .unwrap();
+
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args([
+            "healthcheck",
+            "--url",
+            &format!("http://{addr}/healthz"),
+            "--timeout-secs",
+            "5",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "expected healthcheck to exit 0, stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // 2. After engine.request_shutdown(), server shuts down and healthcheck exits non-zero.
+    engine.request_shutdown();
+    let _ = timeout(Duration::from_secs(5), server_handle).await;
+
+    let after_shutdown_out = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args([
+            "healthcheck",
+            "--url",
+            &format!("http://{addr}/healthz"),
+            "--timeout-secs",
+            "2",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !after_shutdown_out.status.success(),
+        "expected healthcheck to fail after shutdown"
+    );
+    assert!(
+        !after_shutdown_out.stderr.is_empty(),
+        "expected concise stderr error after shutdown"
+    );
+
+    // 3. Explicit HTTP 503 shutting_down response exits non-zero with concise stderr.
+    let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_503 = listener_503.local_addr().unwrap();
+    let responder_503 = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener_503.accept().await {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let body = r#"{"status":"shutting_down","service":"nzbrush"}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let out_503 = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args([
+            "healthcheck",
+            "--url",
+            &format!("http://{addr_503}/healthz"),
+            "--timeout-secs",
+            "5",
+        ])
+        .output()
+        .await
+        .unwrap();
+    let _ = responder_503.await;
+    assert!(
+        !out_503.status.success(),
+        "expected healthcheck to fail on HTTP 503"
+    );
+    let stderr_503 = String::from_utf8_lossy(&out_503.stderr);
+    assert!(
+        stderr_503.contains("503") && stderr_503.contains("shutting_down"),
+        "expected 503 shutting_down diagnostic in stderr, got: {stderr_503}"
+    );
+
+    // 4. Unreachable port exits non-zero with concise stderr.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let unreachable_out = Command::new(env!("CARGO_BIN_EXE_nzbrush"))
+        .args([
+            "healthcheck",
+            "--url",
+            &format!("http://{closed_addr}/healthz"),
+            "--timeout-secs",
+            "2",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !unreachable_out.status.success(),
+        "expected healthcheck to fail on unreachable port"
+    );
+    assert!(
+        !unreachable_out.stderr.is_empty(),
+        "expected concise stderr error on unreachable port"
+    );
+}
