@@ -1058,5 +1058,19 @@
   "URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.": "URL が変更されました: 保存すると以前の API キーはクリアされます。新しいエンドポイントにキーが必要な場合は下に入力してください。",
   "URL changed: enter an API key below if the new endpoint requires one.": "URL が変更されました: 新しいエンドポイントにキーが必要な場合は下に入力してください。",
   "Indexer was modified elsewhere. Refresh and try again.": "インデクサーは別の場所で変更されました。更新してから再試行してください。",
-  "Failed to save indexer": "インデクサーの保存に失敗しました"
+  "Failed to save indexer": "インデクサーの保存に失敗しました",
+  "API Quota": "API クォータ",
+  "{used} / 24h (Unlimited)": "{used} / 24時間（無制限）",
+  "Resets in {wait}": "{wait}後にリセット",
+  "Direct": "直接",
+  "Use proxy for API calls": "API 呼び出しにプロキシを使用",
+  "Limit API calls per rolling window": "ローリングウィンドウあたりの API 呼び出し回数を制限",
+  "Window preset": "ウィンドウプリセット",
+  "7d (168h)": "7日 (168時間)",
+  "Custom": "カスタム",
+  "Window (hours)": "ウィンドウ（時間）",
+  "Max API calls": "最大 API 呼び出し回数",
+  "e.g. 1000": "例: 1000",
+  "{name} ({used}/{limit} in {hours}h, resets in {wait})": "{name}（{hours}時間で {used}/{limit}、{wait}後にリセット）",
+  "Skipped due to API call limit (not searched): {list}": "API 呼び出し上限のためスキップ（未検索）: {list}"
 }

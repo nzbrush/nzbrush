@@ -1304,6 +1304,19 @@
   }
 
   /* ==================== INDEXER SEARCH ==================== */
+  function formatDurationShort(secs) {
+    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    if (s >= 3600) {
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return m === 0 ? `${h}h` : `${h}h ${m}m`;
+    }
+    if (s >= 60) {
+      return `${Math.floor(s / 60)}m`;
+    }
+    return "<1m";
+  }
+
   function renderSearch() {
     const st = APP.state;
     const panel = document.getElementById("panel-search");
@@ -1340,35 +1353,89 @@
     const d = st.searchData;
     const items = d.items || [];
     const errors = d.errors || [];
+    const quotaSkipped = Array.isArray(d.quota_skipped) ? d.quota_skipped : [];
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
+    const banners = [];
+    if (d.enabled === false) {
+      banners.push(
+        `<div class="banner warn"><span>${esc(I18N.t("Global indexer search is disabled (enable under Config → Indexers)."))}</span></div>`
+      );
+    } else if (d.enabled_indexers === 0) {
+      banners.push(
+        `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
+      );
+    } else {
+      if (errors.length && !items.length) {
+        banners.push(
+          `<div class="banner danger" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span></div>`
+        );
+      } else if (errors.length) {
+        banners.push(
+          `<div class="banner warn"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span></div>`
+        );
+      } else if (!items.length && quotaSkipped.length >= d.enabled_indexers) {
+        // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
+      } else if (!items.length) {
+        banners.push(
+          `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: d.enabled_indexers }))}</span></div>`
+        );
+      } else {
+        banners.push(
+          `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: d.enabled_indexers }))}</span></div>`
+        );
+      }
+      if (quotaSkipped.length > 0) {
+        const skippedList = quotaSkipped
+          .map((s) =>
+            I18N.t("{name} ({used}/{limit} in {hours}h, resets in {wait})", {
+              name: s.indexer,
+              used: s.used,
+              limit: s.limit,
+              hours: s.window_hours,
+              wait: formatDurationShort(s.retry_after_secs),
+            })
+          )
+          .join(" | ");
+        banners.push(
+          `<div class="banner warn" role="status"><span>${esc(I18N.t("Skipped due to API call limit (not searched): {list}", { list: skippedList }))}</span></div>`
+        );
+      }
+    }
     statusBox.innerHTML =
-      d.enabled === false
-        ? `<div class="banner warn"><span>${esc(I18N.t("Global indexer search is disabled (enable under Config → Indexers)."))}</span></div>`
-        : d.enabled_indexers === 0
-        ? `<div class="banner warn"><span>${esc(I18N.t("No enabled indexers configured. Add and enable an indexer under Config → Indexers."))}</span></div>`
-        : errors.length && !items.length
-        ? `<div class="banner danger" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span></div>`
-        : errors.length
-        ? `<div class="banner warn"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span></div>`
-        : !items.length
-        ? `<div class="banner info"><span>${esc(I18N.t("No results from {n} indexers.", { n: d.enabled_indexers }))}</span></div>`
-        : `<div class="banner ok"><span>${esc(I18N.t("{count} results from {n} indexers.", { count: items.length, n: d.enabled_indexers }))}</span></div>`;
+      banners.length > 1 ? `<div class="search-status-stack">${banners.join("")}</div>` : banners.join("");
 
     tbody.innerHTML = items.length
       ? items
-          .map(
-            (it) => `
+          .map((it) => {
+            const thumb =
+              typeof it.thumbnail_url === "string" && /^https?:\/\//i.test(it.thumbnail_url)
+                ? it.thumbnail_url
+                : "";
+            const titleCell = thumb
+              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" /><span class="search-title-text">${esc(it.title)}</span></div>`
+              : esc(it.title);
+            return `
           <tr>
-            <td data-label="${esc(I18N.t("Title"))}" class="job-title">${esc(it.title)}</td>
+            <td data-label="${esc(I18N.t("Title"))}" class="job-title">${titleCell}</td>
             <td data-label="${esc(I18N.t("Indexer"))}"><span class="pill">${esc(it.indexer)}</span></td>
             <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td>
             <td data-label="${esc(I18N.t("Category"))}">${esc(it.category || "—")}</td>
             <td data-label="${esc(I18N.t("Published"))}" class="col-hide-sm">${esc(I18N.formatTimestamp(it.pub_date))}</td>
             <td data-label="${esc(I18N.t("Action"))}"><button type="button" class="sm ok" data-search-add="${esc(it.download_token)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}">${esc(I18N.t("Add to Queue"))}</button></td>
-          </tr>`
-          )
+          </tr>`;
+          })
           .join("")
       : `<tr><td colspan="6" class="muted">${esc(I18N.t("No items to display."))}</td></tr>`;
+
+    tbody.querySelectorAll("img.search-thumb").forEach((img) => {
+      img.addEventListener(
+        "error",
+        () => {
+          img.hidden = true;
+        },
+        { once: true }
+      );
+    });
 
     APP.renderPager(pager, {
       prevId: "s-prev",

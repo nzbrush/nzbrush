@@ -1058,5 +1058,19 @@
   "URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.": "URL изменён: при сохранении ранее сохранённый ключ API будет очищен. Введите новый ключ ниже, если он требуется для нового адреса.",
   "URL changed: enter an API key below if the new endpoint requires one.": "URL изменён: введите ключ API ниже, если он требуется для нового адреса.",
   "Indexer was modified elsewhere. Refresh and try again.": "Индексатор был изменён в другом месте. Обновите страницу и попробуйте снова.",
-  "Failed to save indexer": "Не удалось сохранить индексатор"
+  "Failed to save indexer": "Не удалось сохранить индексатор",
+  "API Quota": "Квота API",
+  "{used} / 24h (Unlimited)": "{used} / 24ч (Без лимита)",
+  "Resets in {wait}": "Сброс через {wait}",
+  "Direct": "Напрямую",
+  "Use proxy for API calls": "Использовать прокси для запросов API",
+  "Limit API calls per rolling window": "Ограничить вызовы API за скользящее окно",
+  "Window preset": "Пресет окна",
+  "7d (168h)": "7д (168ч)",
+  "Custom": "Своё",
+  "Window (hours)": "Окно (часы)",
+  "Max API calls": "Макс. вызовов API",
+  "e.g. 1000": "напр. 1000",
+  "{name} ({used}/{limit} in {hours}h, resets in {wait})": "{name} ({used}/{limit} за {hours}ч, сброс через {wait})",
+  "Skipped due to API call limit (not searched): {list}": "Пропущено из-за лимита вызовов API (поиск не выполнялся): {list}"
 }

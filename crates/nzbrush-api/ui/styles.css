@@ -2716,3 +2716,40 @@ button.select-trigger:disabled {
   color: var(--text-strong);
   font-size: 1rem;
 }
+
+/* ------------------------------------------- search thumbnails & quota -- */
+
+.search-title-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.search-thumb {
+  width: 44px;
+  height: 60px;
+  object-fit: cover;
+  border-radius: var(--radius-sm, 4px);
+  flex: 0 0 auto;
+  background: rgba(127, 127, 127, 0.14);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+
+.search-thumb[hidden] {
+  display: none;
+}
+
+.search-title-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.idx-quota-fields[hidden] {
+  display: none;
+}
+
+.search-status-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}

@@ -1058,5 +1058,19 @@
   "URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.": "URL modificada: al guardar se borrará la clave API almacenada anteriormente. Introduce una nueva clave API abajo si el nuevo destino la requiere.",
   "URL changed: enter an API key below if the new endpoint requires one.": "URL modificada: introduce una clave API abajo si el nuevo destino la requiere.",
   "Indexer was modified elsewhere. Refresh and try again.": "El indexador fue modificado en otro lugar. Actualiza e inténtalo de nuevo.",
-  "Failed to save indexer": "Error al guardar el indexador"
+  "Failed to save indexer": "Error al guardar el indexador",
+  "API Quota": "Cuota de API",
+  "{used} / 24h (Unlimited)": "{used} / 24h (Sin límite)",
+  "Resets in {wait}": "Se restablece en {wait}",
+  "Direct": "Directo",
+  "Use proxy for API calls": "Usar proxy para llamadas API",
+  "Limit API calls per rolling window": "Limitar llamadas API por ventana móvil",
+  "Window preset": "Preajuste de ventana",
+  "7d (168h)": "7d (168h)",
+  "Custom": "Personalizado",
+  "Window (hours)": "Ventana (horas)",
+  "Max API calls": "Máx. llamadas API",
+  "e.g. 1000": "p. ej. 1000",
+  "{name} ({used}/{limit} in {hours}h, resets in {wait})": "{name} ({used}/{limit} en {hours}h, se restablece en {wait})",
+  "Skipped due to API call limit (not searched): {list}": "Omitido por límite de llamadas API (no buscado): {list}"
 }

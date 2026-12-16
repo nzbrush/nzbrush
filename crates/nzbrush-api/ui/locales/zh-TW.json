@@ -1058,5 +1058,19 @@
   "URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.": "網址已變更：儲存後將清除先前儲存的 API 金鑰。若新網址需要金鑰，請於下方重新輸入。",
   "URL changed: enter an API key below if the new endpoint requires one.": "網址已變更：若新網址需要金鑰，請於下方輸入新的 API 金鑰。",
   "Indexer was modified elsewhere. Refresh and try again.": "該索引器已在其他地方被修改，請重新整理後再試。",
-  "Failed to save indexer": "儲存索引器失敗"
+  "Failed to save indexer": "儲存索引器失敗",
+  "API Quota": "API 配額",
+  "{used} / 24h (Unlimited)": "{used} / 24小時（無限制）",
+  "Resets in {wait}": "約 {wait} 後重設",
+  "Direct": "直連",
+  "Use proxy for API calls": "透過代理發起 API 請求",
+  "Limit API calls per rolling window": "限制滾動時間視窗內的 API 呼叫次數",
+  "Window preset": "時間視窗預設",
+  "7d (168h)": "7天（168小時）",
+  "Custom": "自訂",
+  "Window (hours)": "時間視窗（小時）",
+  "Max API calls": "最大 API 呼叫次數",
+  "e.g. 1000": "例如 1000",
+  "{name} ({used}/{limit} in {hours}h, resets in {wait})": "{name}（{hours}小時內已用 {used}/{limit}，約 {wait} 後重設）",
+  "Skipped due to API call limit (not searched): {list}": "因達到 API 呼叫上限已略過（未搜尋）：{list}"
 }

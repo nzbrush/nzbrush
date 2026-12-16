@@ -1315,6 +1315,19 @@
   }
 
   /* ==================== 10. INDEXERS ==================== */
+  function formatDurationShort(secs) {
+    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    if (s >= 3600) {
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return m === 0 ? `${h}h` : `${h}h ${m}m`;
+    }
+    if (s >= 60) {
+      return `${Math.floor(s / 60)}m`;
+    }
+    return "<1m";
+  }
+
   function clearIndexerSecretInput() {
     const el = document.getElementById("idx-key");
     if (el) {
@@ -1342,6 +1355,15 @@
     }
     const editing = editingRecord;
     const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
+    const WINDOW_PRESETS = ["1", "6", "12", "24", "168"];
+    const useProxyChecked = editing ? editing.use_proxy !== false : true;
+    const limitEnabled = Boolean(editing && editing.api_limit_count != null);
+    const limitWindowHours =
+      editing && editing.api_limit_window_hours != null ? Number(editing.api_limit_window_hours) : 24;
+    const limitCountVal = editing && editing.api_limit_count != null ? String(editing.api_limit_count) : "";
+    const selectedWindowPreset = WINDOW_PRESETS.includes(String(limitWindowHours))
+      ? String(limitWindowHours)
+      : "custom";
 
     host.innerHTML = `
       ${lockBanner}
@@ -1355,19 +1377,43 @@
         </div>
         <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
         ${uiTable({
-          headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("metricStatus"), I18N.t("Actions")],
+          headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("API Quota"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No indexers configured."),
           rows: idxs.map((i) => {
             const configured = Boolean(i.api_key_configured);
             const iname = esc(i.name);
             const ver = i.credential_version != null ? String(i.credential_version) : "";
             const rev = i.revision != null ? String(i.revision) : "";
+            const quotaHtml =
+              i.api_limit_count != null
+                ? (() => {
+                    const used = Number(i.api_calls_used || 0);
+                    const limit = Number(i.api_limit_count);
+                    const winHours = Number(i.api_limit_window_hours || 24);
+                    const cls = i.api_limit_exceeded
+                      ? "danger"
+                      : limit > 0 && used / limit >= 0.8
+                      ? "warn"
+                      : "ok";
+                    const retryHint =
+                      i.api_limit_exceeded && i.api_limit_retry_after_secs != null
+                        ? I18N.t("Resets in {wait}", { wait: formatDurationShort(i.api_limit_retry_after_secs) })
+                        : "";
+                    return `<span class="pill ${cls}"${retryHint ? ` title="${esc(retryHint)}"` : ""}>${esc(`${used}/${limit} (${winHours}h)`)}</span>${retryHint ? ` <span class="muted">${esc(retryHint)}</span>` : ""}`;
+                  })()
+                : `<span class="muted">${esc(I18N.t("{used} / 24h (Unlimited)", { used: i.api_calls_used || 0 }))}</span>`;
             return `
             <tr>
               <td data-label="${esc(I18N.t("Name"))}" class="job-title">${iname}</td>
               <td data-label="URL" class="mono">${esc(i.url)}</td>
               <td data-label="${esc(I18N.t("API Key"))}"><span class="pill ${configured ? "ok" : ""}">${esc(configured ? I18N.t("Configured") : I18N.t("Not set"))}</span></td>
-              <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${i.enabled ? "ok" : "warn"}">${i.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
+              <td data-label="${esc(I18N.t("API Quota"))}">${quotaHtml}</td>
+              <td data-label="${esc(I18N.t("metricStatus"))}">
+                <div class="row">
+                  <span class="pill ${i.enabled ? "ok" : "warn"}">${esc(i.enabled ? I18N.t("Enabled") : I18N.t("Disabled"))}</span>
+                  <span class="pill">${esc(i.use_proxy === false ? I18N.t("Direct") : I18N.t("Proxy"))}</span>
+                </div>
+              </td>
               <td data-label="${esc(I18N.t("Actions"))}">
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
@@ -1407,11 +1453,36 @@
           <div id="idx-url-change-banner" aria-live="polite" hidden></div>
           <div class="row">
             ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
+            ${uiCheck({ id: "idx-use-proxy", checked: useProxyChecked, label: I18N.t("Use proxy for API calls") })}
+            ${uiCheck({ id: "idx-limit-en", checked: limitEnabled, label: I18N.t("Limit API calls per rolling window") })}
             ${
               editingKeyConfigured
                 ? `${uiCheck({ id: "idx-clear-key", label: I18N.t("Clear API key") })}<button type="button" class="secondary sm" id="btn-idx-replace-key">${esc(I18N.t("Replace API key"))}</button>`
                 : ""
             }
+          </div>
+          <div id="idx-quota-fields" class="grid-3 idx-quota-fields"${limitEnabled ? "" : " hidden"}>
+            ${uiSelect({
+              id: "idx-limit-window-preset",
+              label: I18N.t("Window preset"),
+              selected: selectedWindowPreset,
+              options: [
+                ["1", "1h"],
+                ["6", "6h"],
+                ["12", "12h"],
+                ["24", "24h"],
+                ["168", I18N.t("7d (168h)")],
+                ["custom", I18N.t("Custom")],
+              ],
+            })}
+            <label class="field">
+              <span>${esc(I18N.t("Window (hours)"))}</span>
+              <input id="idx-limit-window" type="number" min="1" max="720" step="1" value="${esc(String(limitWindowHours))}"${limitEnabled ? " required" : " disabled"} />
+            </label>
+            <label class="field">
+              <span>${esc(I18N.t("Max API calls"))}</span>
+              <input id="idx-limit-count" type="number" min="1" step="1" placeholder="${esc(I18N.t("e.g. 1000"))}" value="${esc(limitCountVal)}"${limitEnabled ? " required" : " disabled"} />
+            </label>
           </div>
           <div id="idx-test-out" aria-live="polite"></div>
           <div class="row">
@@ -1427,6 +1498,43 @@
     const keyInput = document.getElementById("idx-key");
     const clearChk = document.getElementById("idx-clear-key");
     const urlBanner = document.getElementById("idx-url-change-banner");
+    const useProxyChk = document.getElementById("idx-use-proxy");
+    const limitEnChk = document.getElementById("idx-limit-en");
+    const quotaFields = document.getElementById("idx-quota-fields");
+    const limitWindowPreset = document.getElementById("idx-limit-window-preset");
+    const limitWindowInput = document.getElementById("idx-limit-window");
+    const limitCountInput = document.getElementById("idx-limit-count");
+
+    const syncQuotaFields = () => {
+      const enabled = Boolean(limitEnChk && limitEnChk.checked);
+      if (quotaFields) quotaFields.hidden = !enabled;
+      if (limitWindowPreset) limitWindowPreset.disabled = !enabled;
+      if (limitWindowInput) {
+        limitWindowInput.disabled = !enabled;
+        limitWindowInput.required = enabled;
+      }
+      if (limitCountInput) {
+        limitCountInput.disabled = !enabled;
+        limitCountInput.required = enabled;
+      }
+    };
+    if (limitEnChk) {
+      limitEnChk.addEventListener("change", syncQuotaFields);
+    }
+    if (limitWindowPreset && limitWindowInput) {
+      limitWindowPreset.addEventListener("change", () => {
+        if (limitWindowPreset.value !== "custom") {
+          limitWindowInput.value = limitWindowPreset.value;
+        }
+      });
+      const syncPresetFromWindow = () => {
+        const val = String(limitWindowInput.value || "").trim();
+        limitWindowPreset.value = WINDOW_PRESETS.includes(val) ? val : "custom";
+      };
+      limitWindowInput.addEventListener("input", syncPresetFromWindow);
+      limitWindowInput.addEventListener("change", syncPresetFromWindow);
+    }
+    syncQuotaFields();
 
     let lastObservedUrl = editingIndexer ? editingIndexer.originalUrl : "";
     const syncUrlChangeNotice = () => {
@@ -1480,6 +1588,14 @@
         p.clear_api_key = "1";
       } else if (kVal !== "") {
         p.api_key = kVal;
+      }
+      p.use_proxy = useProxyChk && useProxyChk.checked ? "1" : "0";
+      if (limitEnChk && limitEnChk.checked) {
+        p.api_limit_enabled = "1";
+        p.api_limit_count = String((limitCountInput && limitCountInput.value) || "").trim();
+        p.api_limit_window_hours = String((limitWindowInput && limitWindowInput.value) || "24").trim();
+      } else {
+        p.api_limit_enabled = "0";
       }
       return p;
     };

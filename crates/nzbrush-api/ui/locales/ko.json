@@ -1058,5 +1058,19 @@
   "URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.": "URL이 변경되었습니다: 저장하면 이전에 저장된 API 키가 지워집니다. 새 엔드포인트에 키가 필요하면 아래에 새 키를 입력하세요.",
   "URL changed: enter an API key below if the new endpoint requires one.": "URL이 변경되었습니다: 새 엔드포인트에 키가 필요하면 아래에 API 키를 입력하세요.",
   "Indexer was modified elsewhere. Refresh and try again.": "인덱서가 다른 곳에서 수정되었습니다. 새로 고침 후 다시 시도하세요.",
-  "Failed to save indexer": "인덱서 저장 실패"
+  "Failed to save indexer": "인덱서 저장 실패",
+  "API Quota": "API 할당량",
+  "{used} / 24h (Unlimited)": "{used} / 24시간 (무제한)",
+  "Resets in {wait}": "{wait} 후 초기화",
+  "Direct": "직접 연결",
+  "Use proxy for API calls": "API 호출에 프록시 사용",
+  "Limit API calls per rolling window": "롤링 시간 창당 API 호출 횟수 제한",
+  "Window preset": "시간 창 프리셋",
+  "7d (168h)": "7일 (168시간)",
+  "Custom": "사용자 지정",
+  "Window (hours)": "시간 창 (시간)",
+  "Max API calls": "최대 API 호출 수",
+  "e.g. 1000": "예: 1000",
+  "{name} ({used}/{limit} in {hours}h, resets in {wait})": "{name} ({hours}시간 내 {used}/{limit}, {wait} 후 초기화)",
+  "Skipped due to API call limit (not searched): {list}": "API 호출 한도 초과로 건너뜀(검색 안 함): {list}"
 }
