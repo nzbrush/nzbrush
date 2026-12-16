@@ -1341,6 +1341,12 @@ impl NzbEngine {
                             }
 
                             segments_missing = segments_missing.saturating_add(1);
+                            tail_metrics.terminal(
+                                segments_total,
+                                segments_ok,
+                                segments_missing,
+                                received_at,
+                            );
 
                             let file_idx = meta.file_index;
                             let seg_number = meta.seg_number;
@@ -1780,10 +1786,10 @@ impl NzbEngine {
                                                 received_at.saturating_duration_since(sent),
                                             );
                                         }
-                                        tail_metrics.advance(
-                                            segments_total
-                                                .saturating_sub(segments_ok)
-                                                .saturating_sub(segments_missing),
+                                        tail_metrics.terminal(
+                                            segments_total,
+                                            segments_ok,
+                                            segments_missing,
                                             received_at,
                                         );
                                         job.bytes_downloaded += decoded_len;
@@ -1898,6 +1904,12 @@ impl NzbEngine {
                                             af.counted_missing_data_segs += 1;
                                         }
                                         segments_missing = segments_missing.saturating_add(1);
+                                        tail_metrics.terminal(
+                                            segments_total,
+                                            segments_ok,
+                                            segments_missing,
+                                            received_at,
+                                        );
                                         NzbEngine::record_file_missing(
                                             &mut file_missing_segs,
                                             &file_total_segs,
@@ -1941,6 +1953,12 @@ impl NzbEngine {
                                 af.counted_missing_data_segs += 1;
                             }
                             segments_missing = segments_missing.saturating_add(1);
+                            tail_metrics.terminal(
+                                segments_total,
+                                segments_ok,
+                                segments_missing,
+                                received_at,
+                            );
                             NzbEngine::record_file_missing(
                                 &mut file_missing_segs,
                                 &file_total_segs,
@@ -2037,17 +2055,14 @@ impl NzbEngine {
         if telemetry.hedges_sent > 0 {
             normalize_hedge_cancellations(&mut summary.cancelled_items, |id| hedges.redundant(id));
         }
-        hedges.reconcile_deferral(
-            &mut summary,
-            segments_ok == segments_total
-                && segments_missing == 0
-                && deferred_job_only_fallback.is_none()
-                && early_outcome.is_none()
-                && !control.is_stop_sending(),
-        );
+        let drained = segments_ok.saturating_add(segments_missing) == segments_total
+            && deferred_job_only_fallback.is_none()
+            && early_outcome.is_none()
+            && summary.cancelled_items.is_empty()
+            && !control.is_stop_sending();
+        hedges.reconcile_deferral(&mut summary, drained && segments_missing == 0);
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
-        telemetry.tail =
-            tail_metrics.snapshot(segments_ok == segments_total && segments_missing == 0);
+        telemetry.tail = tail_metrics.snapshot(drained);
         telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);

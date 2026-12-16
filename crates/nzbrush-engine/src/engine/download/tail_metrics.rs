@@ -13,7 +13,6 @@ pub(super) struct TailSnapshot {
     pub slowest_ms: u64,
 }
 
-#[derive(Default)]
 pub(super) struct TailMetrics {
     // 16 sub-buckets per power of two, one allocation per stream. Sample
     // costs stay constant even for jobs with millions of articles.
@@ -30,7 +29,12 @@ impl TailMetrics {
     pub fn new() -> Self {
         Self {
             histogram: vec![0; 512].into_boxed_slice(),
-            ..Self::default()
+            samples: 0,
+            max_ms: 0,
+            initial: 0,
+            last_percent: None,
+            last_sixteen: None,
+            last_response: None,
         }
     }
 
@@ -43,7 +47,16 @@ impl TailMetrics {
         }
     }
 
-    pub fn advance(&mut self, remaining: u64, received_at: Instant) {
+    // Missing articles consume wall time too, even when PAR2 later repairs
+    // them. Only valid responses contribute to the latency histogram.
+    pub fn terminal(&mut self, total: u64, ok: u64, missing: u64, received_at: Instant) {
+        self.advance(
+            total.saturating_sub(ok).saturating_sub(missing),
+            received_at,
+        );
+    }
+
+    fn advance(&mut self, remaining: u64, received_at: Instant) {
         if self.initial == 0 {
             return;
         }
@@ -90,7 +103,7 @@ impl TailMetrics {
 
     pub fn snapshot(&self, complete: bool) -> TailSnapshot {
         let elapsed = |start: Option<Instant>| {
-            if !complete || self.samples == 0 {
+            if !complete || self.initial == 0 {
                 return None;
             }
             Some(
@@ -130,6 +143,31 @@ mod tests {
             assert_eq!(s.last_1pct_ms, Some(n.div_ceil(100) * 7));
             assert_eq!(s.last_16_articles_ms, Some(n.min(16) * 7));
         }
+    }
+
+    #[test]
+    fn terminal_misses_bound_tail_windows_without_adding_latency_samples() {
+        let start = Instant::now();
+        let mut m = TailMetrics::new();
+        m.start(17, start);
+        m.terminal(17, 0, 1, start + Duration::from_millis(20));
+        for ok in 1..=15 {
+            m.record(Duration::from_millis(2));
+            m.terminal(17, ok, 1, start + Duration::from_millis(20 + ok * 2));
+        }
+        m.terminal(17, 15, 2, start + Duration::from_millis(550));
+        assert_eq!(m.snapshot(false).last_16_articles_ms, None);
+        let s = m.snapshot(true);
+        assert_eq!(s.last_16_articles_ms, Some(530));
+        assert_eq!(s.last_1pct_ms, Some(500));
+        assert_eq!((s.samples, s.slowest_ms), (15, 2));
+
+        // A resumed download may have only a single missing article left.
+        let mut m = TailMetrics::new();
+        m.start(1, start);
+        m.terminal(17, 16, 1, start + Duration::from_millis(70));
+        assert_eq!(m.snapshot(true).last_1pct_ms, Some(70));
+        assert_eq!(m.snapshot(true).samples, 0);
     }
 
     #[test]
