@@ -28,6 +28,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         .map(|s| (s.server_name.clone(), s))
         .collect();
     let live_by_name = engine.server_runtime_metrics();
+    let pipelines = full.then(|| engine.provider_pipeline_status());
     let servers_status: Vec<Value> = cfg
         .servers
         .iter()
@@ -39,7 +40,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
                 .unwrap_or_default();
             let (active_conn, idle_conn, srv_bps) =
                 live_by_name.get(&s.name).copied().unwrap_or((0, 0, 0));
-            json!({
+            let mut row = json!({
                 "servername": s.name,
                 "serveractive": s.enabled,
                 "serveractiveconn": active_conn,
@@ -55,7 +56,11 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
                 "serverpriority": s.priority,
                 "serveroptional": if s.optional { 1 } else { 0 },
                 "serverbps": srv_bps.to_string(),
-            })
+            });
+            if let Some(pipeline) = pipelines.as_ref().and_then(|all| all.get(&s.name)) {
+                row["pipeline"] = json!(pipeline);
+            }
+            row
         })
         .collect();
     let (dl_bench, comp_bench) = engine.last_benchmarks();
@@ -130,6 +135,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     });
 
     if full {
+        obj.insert(
+            "download_pressure".into(),
+            json!(engine.download_pressure()),
+        );
         obj.insert(
             "diagnostics".into(),
             serde_json::to_value(&diag).unwrap_or(Value::Null),

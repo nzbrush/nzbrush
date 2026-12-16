@@ -174,11 +174,11 @@ test("views-status.js and views-config.js do not disable responsive cards on tab
 
 test("views-status.js renders responsive cards with translated data-labels across locales", () => {
   const catalogs = {};
-  for (const lang of ["de", "ru", "th", "zh"]) {
+  for (const lang of ["de", "ru", "th", "zh", "zh-TW", "ja", "ko", "it", "es", "pt", "fr", "nl"]) {
     catalogs[lang] = JSON.parse(readUi(`locales/${lang}.json`));
   }
 
-  for (const lang of ["en", "de", "ru", "th"]) {
+  for (const lang of ["en", ...Object.keys(catalogs)]) {
     const elements = new Map();
     const makeEl = (id) => ({
       id,
@@ -280,12 +280,15 @@ test("views-status.js renders responsive cards with translated data-labels acros
       cache_size: "64 MB",
       cache_art: 120,
       active_connections: 14,
+      download_pressure: [{ nzo_id: "<test>", signal: "request_limit", inflight: 256, request_limit: 256, remaining: 1234,
+        decode_bytes: 1024, decode_limit: 8192, matching_samples: 34, samples: 60, observation_ms: 29500, disk_p95_ms: 7, response_gap_ms: null }],
       warnings: [{ type: "WARN", time: 1700000050, text: "Provider timeout" }],
       servers: [
         {
           servername: "news.primary.test",
           serverpriority: 0,
           serveractive: true,
+          pipeline: { target_depth: 6, first_byte_ewma_us: 1200, backoff_secs: 9, auth_locked: false },
           serveractiveconn: 14,
           servertotalconn: 20,
           serverbps: 1024 * 1024 * 25,
@@ -308,7 +311,18 @@ test("views-status.js renders responsive cards with translated data-labels acros
     assertEveryTdHasDataLabel(telemetryHtml, `${lang}: 15m provider health`);
     assert.ok(telemetryHtml.includes(`data-label="${win.NZB_I18N.t("Failure Rate")}"`), `${lang}: expected translated Failure Rate data-label`);
 
+    const pressure = getEl("st-pressure-host").innerHTML;
+    assertEveryTdHasDataLabel(pressure, lang + ": download diagnostics");
+    assert.ok(pressure.includes(win.NZB_I18N.t("Request window full")));
+    assert.ok(pressure.includes("34/60"));
+    assert.ok(pressure.includes("&lt;test&gt;"));
+    assert.doesNotMatch(pressure, /undefined|NaN|<test>/);
+    app.state.status.download_pressure = [];
+    win.NZB_VIEWS_STATUS.renderStatus();
+    assert.equal(getEl("st-pressure-host").hidden, true);
+    assert.equal(getEl("st-pressure-host").innerHTML, "");
     const serversHtml = getEl("st-servers-host").innerHTML;
+    assert.ok(serversHtml.includes(win.NZB_I18N.t("Target depth: {n}", { n: 6 })));
     assert.match(serversHtml, /<table class="responsive-cards">/, `${lang}: live server connections table must use responsive-cards`);
     assertEveryTdHasDataLabel(serversHtml, `${lang}: live server connections`);
     assert.ok(serversHtml.includes('class="col-job"'), `${lang}: server cell should carry .col-job`);

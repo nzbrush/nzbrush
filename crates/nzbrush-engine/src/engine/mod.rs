@@ -13,6 +13,8 @@ mod checkpoint;
 mod control;
 mod download;
 mod ingest;
+mod live_download;
+pub use live_download::{DownloadPressure, Signal as DownloadSignal};
 mod pipeline;
 mod quota;
 mod telemetry_ring;
@@ -600,6 +602,7 @@ pub struct NzbEngine {
     local_logs: Mutex<nzbrush_core::logging::LogRing>,
     /// Bounded 15-minute telemetry ring buffer sampled periodically in the background loop.
     telemetry_ring: Mutex<TelemetryRing>,
+    live_downloads: live_download::Registry,
     /// Optional shared process-wide logging runtime wired by `nzbrush-host`.
     logging_runtime: Mutex<Option<Arc<LoggingRuntime>>>,
     download_dir_bench: Mutex<Option<DirBenchmarkResult>>,

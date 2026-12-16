@@ -17,6 +17,52 @@
   let lastWarningsHtml = null;
   let lastLogsText = null;
 
+  function buildPressureHtml(streams, queue) {
+    if (!Array.isArray(streams) || !streams.length) return "";
+    const names = new Map((queue?.slots || []).map((s) => [s.nzo_id, s.filename]));
+    const signals = {
+      disk: I18N.t("Disk backpressure"),
+      memory: I18N.t("Waiting for decode memory"),
+      admission: I18N.t("Waiting to open another file"),
+      request_limit: I18N.t("Request window full"),
+      byte_limit: I18N.t("In-flight byte limit"),
+      awaiting_response: I18N.t("Waiting for NNTP responses"),
+      tail: I18N.t("Waiting for final articles"),
+      draining: I18N.t("Finishing in-flight work"),
+      handles: I18N.t("Waiting for file handles"),
+    };
+    const headers = [I18N.t("Job"), I18N.t("Current signal"), I18N.t("In-flight requests"),
+      I18N.t("Decode memory"), I18N.t("Disk write P95"), I18N.t("Since last response")];
+    const rows = streams.map((r) => {
+      const signal = Object.hasOwn(signals, r.signal) ? signals[r.signal] : I18N.t("No clear bottleneck");
+      const evidence = r.samples > 1 && Object.hasOwn(signals, r.signal)
+        ? I18N.t("{hits}/{total} samples in {secs} s", { hits: r.matching_samples, total: r.samples, secs: Math.ceil(r.observation_ms / 1000) })
+        : "";
+      const cells = [
+        '<span class="job-title">' + esc(names.get(r.nzo_id) || r.nzo_id) + '</span>',
+        esc(signal) + (evidence ? '<div class="muted">' + esc(evidence) + '</div>' : ""),
+        esc(r.inflight + " / " + r.request_limit) + '<div class="muted">' + esc(I18N.t("Articles left: {n}", { n: r.remaining })) + '</div>',
+        esc(I18N.formatBytes(r.decode_bytes) + " / " + I18N.formatBytes(r.decode_limit)),
+        r.disk_p95_ms == null ? "—" : esc(r.disk_p95_ms + " ms"),
+        r.response_gap_ms == null ? "—" : esc(r.response_gap_ms + " ms"),
+      ];
+      return '<tr>' + cells.map((cell, i) => `<td data-label="${esc(headers[i])}"${i === 0 ? ' class="col-job"' : ""}>${cell}</td>`).join("") + '</tr>';
+    });
+    return '<h3>' + esc(I18N.t("Download diagnostics")) + '</h3>' + uiTable({ headers, rows });
+  }
+
+  function providerPipeline(sv) {
+    const p = sv.pipeline;
+    if (!p || !sv.serveractive) return "";
+    const parts = [I18N.t("Target depth: {n}", { n: p.target_depth })];
+    if (p.first_byte_ewma_us > 0 && sv.serveractiveconn > 0) {
+      parts.push(I18N.t("First byte (EWMA): {ms} ms", { ms: Math.ceil(p.first_byte_ewma_us / 1000) }));
+    }
+    if (p.auth_locked) parts.push(I18N.t("Authentication blocked"));
+    if (p.backoff_secs > 0) parts.push(I18N.t("Retry in {secs} s", { secs: p.backoff_secs }));
+    return '<div class="muted">' + esc(parts.join(" · ")) + '</div>';
+  }
+
   function buildTelemetryHtml(telemetry) {
     const samples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
     if (samples.length < 2) {
@@ -183,6 +229,7 @@
             <h2>${esc(I18N.t("Throughput & Provider Health (15m)"))}</h2>
             <span class="muted mono" id="st-telemetry-meta"></span>
           </div>
+          <div id="st-pressure-host" class="stack" hidden></div>
           <div id="st-telemetry-host" class="stack"></div>
         </div>
 
@@ -370,6 +417,16 @@
       });
     }
 
+    const pressureHost = document.getElementById("st-pressure-host");
+    if (pressureHost) {
+      const html = buildPressureHtml(s.download_pressure, st.queue);
+      pressureHost.hidden = !html;
+      if (pressureHost.dataset.html !== html) {
+        pressureHost.dataset.html = html;
+        pressureHost.innerHTML = html;
+      }
+    }
+
     const telemetry = st.telemetryHistory;
     const telemetrySamples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
     const telemetryMetaEl = document.getElementById("st-telemetry-meta");
@@ -419,7 +476,7 @@
       headers: [I18N.t("Server"), I18N.t("State"), I18N.t("Active / Max"), I18N.t("networkSpeed"), I18N.t("Error")],
       emptyText: I18N.t("No servers configured."),
       rows: servers.map(
-        (sv) => `<tr><td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(sv.servername)}</span></td><td data-label="${esc(I18N.t("State"))}"><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td data-label="${esc(I18N.t("Active / Max"))}" class="mono">${sv.serveractiveconn} / ${sv.servertotalconn}</td><td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td data-label="${esc(I18N.t("Error"))}" class="field-error${sv.servererror ? "" : " cell-empty"}">${esc(sv.servererror || "")}</td></tr>`
+        (sv) => `<tr><td data-label="${esc(I18N.t("Server"))}" class="col-job"><span class="job-title">${esc(sv.servername)}</span>${providerPipeline(sv)}</td><td data-label="${esc(I18N.t("State"))}"><span class="pill ${sv.serveractive ? "ok" : "warn"}">${esc(I18N.t(sv.serveractive ? "Enabled" : "Disabled"))}</span></td><td data-label="${esc(I18N.t("Active / Max"))}" class="mono">${sv.serveractiveconn} / ${sv.servertotalconn}</td><td data-label="${esc(I18N.t("networkSpeed"))}" class="mono">${esc(I18N.formatSpeed(sv.serverbps || 0))}</td><td data-label="${esc(I18N.t("Error"))}" class="field-error${sv.servererror ? "" : " cell-empty"}">${esc(sv.servererror || "")}</td></tr>`
       ),
     });
     const serversHost = document.getElementById("st-servers-host");

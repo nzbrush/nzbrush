@@ -1539,6 +1539,7 @@ impl NzbEngine {
             log_level: AtomicU8::new(initial_log_level),
             local_logs: Mutex::new(nzbrush_core::logging::LogRing::default()),
             telemetry_ring: Mutex::new(TelemetryRing::default()),
+            live_downloads: live_download::Registry::default(),
             logging_runtime: Mutex::new(None),
             download_dir_bench: Mutex::new(None),
             complete_dir_bench: Mutex::new(None),

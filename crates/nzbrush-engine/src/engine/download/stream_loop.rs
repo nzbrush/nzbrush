@@ -290,6 +290,9 @@ impl NzbEngine {
         let pool_clone = self.pool.clone();
         let tail_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let control_for_stream = control.clone().with_tail_stop(tail_stop.clone());
+        use crate::engine::live_download::{Reading, Signal};
+        let mut probe = self.live_downloads.register(&job.nzo_id);
+        let mut flight_started = Instant::now();
         let mut tail_metrics = super::tail_metrics::TailMetrics::new();
         let mut hedges = super::tail_hedges::TailHedges::default();
         let stream_handle = tokio::spawn(async move {
@@ -557,7 +560,21 @@ impl NzbEngine {
                                 file_admission_blocked_since.get_or_insert_with(Instant::now);
                                 control.set_starvation_phase(StarvationPhase::Runnable);
                             }
+                            probe.record(
+                                Instant::now(),
+                                Reading {
+                                    signal: Signal::Handles,
+                                    request_limit: wire_max_inflight,
+                                    decode_bytes: decode_budget.used_bytes(),
+                                    decode_limit: decode_budget.budget().capacity_bytes(),
+                                    remaining: segments_total
+                                        .saturating_sub(segments_ok)
+                                        .saturating_sub(segments_missing),
+                                    ..Default::default()
+                                },
+                            );
                             let permit_res = self.acquire_handle_permit_interruptible(job).await;
+                            probe.clear_handle_wait();
                             if let Some(since) = file_admission_blocked_since.take() {
                                 telemetry
                                     .record(TelemetryEvent::FileAdmissionBlocked(since.elapsed()));
@@ -704,6 +721,9 @@ impl NzbEngine {
                             Ok(()) => {
                                 dispatched_this_step += 1;
                                 let sent = Instant::now();
+                                if in_flight_segments == decode_tasks.len() {
+                                    flight_started = sent;
+                                }
                                 tail_metrics.start(
                                     segments_total
                                         .saturating_sub(segments_ok)
@@ -925,6 +945,64 @@ impl NzbEngine {
                     .any(|af| af.awaiting_finalize_op.is_none() && af.assembler.cached_bytes() > 0);
 
             let select_started = Instant::now();
+            if probe.due(select_started) {
+                let reasons = budget_blocked_since.map_or(BudgetBlockReasons::NONE, |(_, r)| r);
+                let remaining = segments_total
+                    .saturating_sub(segments_ok)
+                    .saturating_sub(segments_missing);
+                let inflight = in_flight_segments + hedges.extra;
+                let gap = select_started.saturating_duration_since(
+                    telemetry
+                        .last_primary_request_at
+                        .unwrap_or(flight_started)
+                        .max(flight_started),
+                );
+                let signal = if control.is_stop_sending() || remaining == 0 {
+                    Signal::Draining
+                } else if awaiting_fail_fast_for_wait {
+                    Signal::Unknown
+                } else if disk_bp_for_wait {
+                    Signal::Disk
+                } else if reasons.has(BudgetBlockReasons::DECODE_MEMORY)
+                    || decode_budget.budget().max_waiting_bytes()
+                        > decode_budget.budget().available_bytes()
+                {
+                    Signal::Memory
+                } else if in_flight_segments > decode_tasks.len()
+                    && can_recv
+                    && gap >= Duration::from_secs(3)
+                {
+                    if remaining <= 16 {
+                        Signal::Tail
+                    } else {
+                        Signal::AwaitingResponse
+                    }
+                } else if reasons.has(BudgetBlockReasons::WIRE_BYTES) {
+                    Signal::ByteLimit
+                } else if reasons.has(BudgetBlockReasons::INFLIGHT_LIMIT) {
+                    Signal::RequestLimit
+                } else if file_admission_blocked_since.is_some() {
+                    Signal::Admission
+                } else {
+                    Signal::Unknown
+                };
+                probe.record(
+                    select_started,
+                    Reading {
+                        signal,
+                        inflight,
+                        request_limit: wire_max_inflight,
+                        remaining,
+                        decode_bytes: resident_for_wait,
+                        decode_limit: decode_budget.budget().capacity_bytes(),
+                        disk_p95_ms: (telemetry.disk_write_hist.total_ops > 0)
+                            .then(|| telemetry.disk_write_hist.p95_ms()),
+                        response_gap_ms: telemetry.last_primary_request_at.map(|at| {
+                            select_started.saturating_duration_since(at).as_millis() as u64
+                        }),
+                    },
+                );
+            }
             let event = tokio::select! {
                 biased;
                 disk_step = disk_coord.next_event_step(&mut active_files, &mut telemetry), if has_disk_work => {
@@ -2049,6 +2127,7 @@ impl NzbEngine {
             tail_stop.store(true, Ordering::SeqCst);
             control.notify.notify_waiters();
         }
+        drop(probe);
         drop(rx);
         drop(decode_tasks);
         let mut summary = stream_handle.await.unwrap_or_default();

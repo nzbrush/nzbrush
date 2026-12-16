@@ -56,6 +56,15 @@ const DEFAULT_BACKUP_AUTH_BACKOFF_BASE: Duration = Duration::from_secs(300);
 /// Upper cap for exponential cooldown on backup/optional provider authentication failures (1 hour).
 pub(super) const BACKUP_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 
+/// Current controller targets, before per-socket and per-stream caps.
+#[derive(Debug, serde::Serialize)]
+pub struct ProviderPipelineStatus {
+    pub target_depth: usize,
+    pub first_byte_ewma_us: u64,
+    pub backoff_secs: u64,
+    pub auth_locked: bool,
+}
+
 /// A single article fetch request submitted to [`ProviderPool::fetch_stream`].
 #[derive(Debug, Clone)]
 pub struct FetchWorkItem {
@@ -1551,6 +1560,28 @@ impl ProviderPool {
             .iter()
             .map(|p| p.active_conn_count())
             .sum()
+    }
+
+    pub fn provider_pipeline_status(&self) -> HashMap<String, ProviderPipelineStatus> {
+        let providers = self.providers.lock().clone();
+        providers
+            .iter()
+            .map(|p| {
+                (
+                    p.name(),
+                    ProviderPipelineStatus {
+                        target_depth: p.target_pipeline_depth(),
+                        first_byte_ewma_us: p
+                            .adaptive_pipeline_controller()
+                            .first_byte_rtt_ewma_us(),
+                        backoff_secs: p
+                            .remaining_backoff()
+                            .map_or(0, |d| d.as_secs_f64().ceil() as u64),
+                        auth_locked: p.is_auth_locked(),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Return live `(active_conns, idle_conns, current_bps)` per configured server name.

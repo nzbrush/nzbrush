@@ -1503,3 +1503,52 @@ async fn hedged_tail_steady_progress_does_not_duplicate_articles() {
     assert_eq!(std::fs::read(hist.storage).unwrap(), data);
     assert_eq!(srv.body_calls(), 12);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_pressure_reports_gated_tail_then_clears_on_exit() {
+    let data = deterministic_payload(409, 2 * 16384);
+    let (xml, bodies, mids) = build_yenc_nzb("pressure", &[("pressure.bin", &data, 16384)]);
+    let srv = MockNntpTestServer::builder(bodies)
+        .gate_mid(mids[0].last().unwrap().clone())
+        .spawn()
+        .await;
+    let engine = TestEngine::builder()
+        .server(&srv, 1)
+        .default_pp(PostProcessLevel::Download)
+        .configure(|cfg| {
+            cfg.articles_per_request = 1;
+            cfg.max_inflight_articles = 1;
+        })
+        .build();
+    let id = engine
+        .add_nzb_simple(
+            "pressure.nzb",
+            xml.as_bytes(),
+            "Pressure",
+            PostProcessLevel::Download,
+        )
+        .await;
+    let eng = Arc::clone(&engine);
+    let task = tokio::spawn(async move { eng.download_next_job().await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        srv.wait_for_body_calls_at_least(2).await;
+        loop {
+            if let Some(row) = engine.download_pressure().first() {
+                let row = serde_json::to_value(row).unwrap();
+                if row["signal"] == "tail" {
+                    assert_eq!(row["nzo_id"], id);
+                    assert_eq!(row["remaining"], 1);
+                    assert_eq!(row["inflight"], 1);
+                    assert!(row["response_gap_ms"].as_u64().unwrap() >= 3000);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        srv.release_all();
+        assert!(task.await.unwrap().unwrap());
+        assert!(engine.download_pressure().is_empty());
+    })
+    .await
+    .unwrap();
+}

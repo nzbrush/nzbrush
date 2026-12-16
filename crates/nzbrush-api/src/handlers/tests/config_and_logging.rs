@@ -1240,3 +1240,17 @@ async fn cli_listener_overrides_exclude_pinned_fields_from_pending_restart_and_e
         vec!["host", "port", "url_base"]
     );
 }
+
+#[tokio::test]
+async fn live_pressure_and_provider_targets_are_fullstatus_only() {
+    let api = TestApiHarness::new(false).await;
+    let base = api.get_json("mode=status").await;
+    assert!(base["status"].get("download_pressure").is_none());
+    assert!(base["status"]["servers"][0].get("pipeline").is_none());
+    let full = api.get_json("mode=fullstatus").await;
+    assert_eq!(full["status"]["download_pressure"], json!([]));
+    let pipeline = &full["status"]["servers"][0]["pipeline"];
+    assert!(pipeline["target_depth"].as_u64().unwrap() >= 1);
+    assert_eq!(pipeline["backoff_secs"], 0);
+    assert_eq!(pipeline["auth_locked"], false);
+}
