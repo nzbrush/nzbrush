@@ -901,3 +901,37 @@ async fn misc_batch_special_save_and_reset_keep_live_config_on_disk_error() {
         assert_eq!(live.par2_threads, 7);
     }
 }
+
+#[tokio::test]
+async fn history_retention_rejects_invalid_policies() {
+    let api = TestApiHarness::new(false).await;
+    for value in [
+        "keep:100",
+        "days:30",
+        "archive",
+        "all",
+        "days:0",
+        "keep:0",
+        "days:-1",
+        "keep:4294967296",
+        "other",
+    ] {
+        let response = api
+            .authed_post("mode=set_config")
+            .query(&[
+                ("section", "misc"),
+                ("keyword", "history_retention"),
+                ("value", value),
+            ])
+            .send()
+            .await
+            .unwrap();
+        if matches!(value, "keep:100" | "days:30" | "archive" | "all") {
+            assert_eq!(response.status(), 200);
+            assert_eq!(api.engine.config_snapshot().history_retention, value);
+        } else {
+            assert_eq!(response.status(), 400);
+            assert_eq!(api.engine.config_snapshot().history_retention, "all");
+        }
+    }
+}

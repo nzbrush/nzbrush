@@ -253,49 +253,7 @@ impl StateStore {
         let deleted = {
             let conn = self.conn.lock();
             let tx = conn.unchecked_transaction().map_err(db_err)?;
-            if self.secret_store.is_some() {
-                secret_lifecycle::collect_history_secret_refs_on_conn(
-                    &tx,
-                    nzo_id,
-                    &mut reclaim_candidates,
-                )?;
-            }
-            let n = tx
-                .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
-                .map_err(db_err)?;
-            if n > 0 {
-                tx.execute(
-                    "DELETE FROM job_payloads
-                     WHERE nzo_id = ?1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM jobs
-                           WHERE jobs.nzo_id = ?1
-                             AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
-                       )",
-                    params![nzo_id],
-                )
-                .map_err(db_err)?;
-                tx.execute(
-                    "DELETE FROM job_payload_secret_refs
-                     WHERE nzo_id = ?1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM job_payloads WHERE job_payloads.nzo_id = ?1
-                       )",
-                    params![nzo_id],
-                )
-                .map_err(db_err)?;
-                tx.execute(
-                    "UPDATE jobs
-                     SET password = NULL,
-                         indexer_password = NULL,
-                         failure_url = NULL,
-                         nzb_xml = NULL
-                     WHERE nzo_id = ?1
-                       AND status IN ('Completed', 'Failed', 'Deleted')",
-                    params![nzo_id],
-                )
-                .map_err(db_err)?;
-            }
+            let n = self.delete_history_on_conn(&tx, nzo_id, &mut reclaim_candidates)?;
             tx.commit().map_err(db_err)?;
             n > 0
         };
@@ -303,6 +261,106 @@ impl StateStore {
             self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         }
         Ok(deleted)
+    }
+
+    fn delete_history_on_conn(
+        &self,
+        tx: &Connection,
+        nzo_id: &str,
+        reclaim_candidates: &mut Vec<String>,
+    ) -> Result<usize> {
+        if self.secret_store.is_some() {
+            secret_lifecycle::collect_history_secret_refs_on_conn(tx, nzo_id, reclaim_candidates)?;
+        }
+        let n = tx
+            .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
+            .map_err(db_err)?;
+        if n > 0 {
+            tx.execute(
+                "DELETE FROM job_payloads
+                     WHERE nzo_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs
+                           WHERE jobs.nzo_id = ?1
+                             AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                       )",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM job_payload_secret_refs
+                     WHERE nzo_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM job_payloads WHERE job_payloads.nzo_id = ?1
+                       )",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE jobs
+                     SET password = NULL,
+                         indexer_password = NULL,
+                         failure_url = NULL,
+                         nzb_xml = NULL
+                     WHERE nzo_id = ?1
+                       AND status IN ('Completed', 'Failed', 'Deleted')",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(n)
+    }
+
+    /// Exclude archived records and stale history of jobs that are being retried.
+    /// Select and mutate under one writer transaction to protect concurrent retries.
+    pub fn apply_history_retention(
+        &self,
+        policy: crate::config::HistoryRetention,
+        now: i64,
+    ) -> Result<usize> {
+        use crate::config::HistoryRetention;
+        const ELIGIBLE: &str = "archived = 0 AND NOT EXISTS (
+            SELECT 1 FROM jobs WHERE jobs.nzo_id = history.nzo_id
+            AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted'))";
+        let (tail, arg) = match policy {
+            HistoryRetention::All => return Ok(0),
+            HistoryRetention::Archive => {
+                return self.conn.lock().execute(
+                    &format!("UPDATE history SET archived = 1 WHERE {ELIGIBLE} AND status = 'Completed'"), []
+                ).map_err(db_err);
+            }
+            HistoryRetention::Keep(n) => (
+                "ORDER BY completed DESC, nzo_id LIMIT -1 OFFSET ?1",
+                i64::from(n.get()),
+            ),
+            HistoryRetention::Days(n) => (
+                "AND completed < ?1",
+                now.saturating_sub(i64::from(n.get()) * 86400),
+            ),
+        };
+        let mut candidates = Vec::new();
+        let removed = {
+            let conn = self.conn.lock();
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let ids = {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT nzo_id FROM history WHERE {ELIGIBLE} {tail}"
+                    ))
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([arg], |row| row.get::<_, String>(0))
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for id in &ids {
+                self.delete_history_on_conn(&tx, id, &mut candidates)?;
+            }
+            tx.commit().map_err(db_err)?;
+            ids.len()
+        };
+        self.reclaim_unreferenced_secret_refs(&candidates);
+        Ok(removed)
     }
 
     pub fn purge_history(&self) -> Result<usize> {

@@ -1350,6 +1350,47 @@ impl Default for LoggingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryRetention {
+    All,
+    Archive,
+    Keep(std::num::NonZeroU32),
+    Days(std::num::NonZeroU32),
+}
+
+impl HistoryRetention {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let value = raw.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "all" => Some(Self::All),
+            "archive" => Some(Self::Archive),
+            _ => {
+                let (unit, amount) = value.split_once(':')?;
+                if !amount.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let n = amount.parse().ok()?;
+                match unit {
+                    "keep" => Some(Self::Keep(n)),
+                    "days" => Some(Self::Days(n)),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn deserialize_history_retention<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<String, D::Error> {
+    // Older releases accepted arbitrary strings. Never delete on an invalid legacy value.
+    let raw = String::deserialize(d)?;
+    if raw.trim().is_empty() || HistoryRetention::parse(&raw).is_none() {
+        return Ok("all".into());
+    }
+    Ok(raw.trim().to_ascii_lowercase())
+}
+
 /// Main NZBrush configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1386,6 +1427,7 @@ pub struct Config {
     /// Default UI auto-refresh interval in seconds (0 = off).
     pub ui_refresh_secs: u64,
     /// History retention policy ("all", "keep:<N>", "days:<N>", "archive").
+    #[serde(deserialize_with = "deserialize_history_retention")]
     pub history_retention: String,
     pub config_lock: bool,
     pub inet_exposure: InetExposure,

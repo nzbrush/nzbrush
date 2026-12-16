@@ -1440,3 +1440,35 @@ async fn pause_followed_by_shutdown_disarms_pause_timer_and_hands_off_to_shutdow
         JobStatus::Queued
     );
 }
+
+#[tokio::test]
+async fn history_retention_runs_without_user_schedules() {
+    let engine = TestEngine::new_default();
+    engine.update_config(|cfg| {
+        cfg.history_retention = "days:30".into();
+        cfg.schedules.clear();
+    });
+    let id = engine
+        .add_nzb(
+            "expiry.nzb",
+            make_watch_nzb("Expiry", "expiry_missing"),
+            AddJobOptions::default(),
+        )
+        .await;
+    let mut job = engine.job(&id);
+    job.status = JobStatus::Completed;
+    job.completed_at = Some(1);
+    engine.store.update_job_progress(&job).unwrap();
+    engine.record_history_entry(&job, 0, 0).unwrap();
+    assert!(engine.store.get_history_item(&id).unwrap().is_some());
+    let loops = engine.spawn_background_loops();
+    let expired = tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.store.get_history_item(&id).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    engine.request_shutdown();
+    loops.abort_all();
+    expired.expect("startup must expire old history without configured schedules");
+}

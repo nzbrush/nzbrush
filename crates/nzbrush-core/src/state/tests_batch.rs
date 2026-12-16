@@ -835,3 +835,53 @@ fn wal_read_pool_serves_concurrent_readers_during_open_writer_tx_and_in_memory_f
     );
     mem_store.passive_wal_checkpoint().unwrap();
 }
+
+#[test]
+fn history_retention_protects_archives_and_retries() {
+    use crate::config::HistoryRetention;
+    let store = StateStore::open_in_memory().unwrap();
+    let sample = nzb_doc(
+        "hash_clean",
+        vec![nzb_file("payload.bin", "seg-clean", 1, 256, 1_700_000_000)],
+    );
+    for (id, status, completed) in [
+        ("active", JobStatus::Queued, 1),
+        ("archived", JobStatus::Completed, 2),
+        ("old", JobStatus::Failed, 3),
+        ("boundary", JobStatus::Failed, 4),
+        ("new", JobStatus::Completed, 5),
+        ("latest", JobStatus::Failed, 6),
+    ] {
+        let mut rec = HistoryRecord::test_new(id, id, status.as_str());
+        rec.completed = completed;
+        rec.archived = id == "archived";
+        store
+            .insert_job(
+                &JobRecord {
+                    status,
+                    ..JobRecord::test_new(id, id)
+                },
+                &sample,
+            )
+            .unwrap();
+        store.upsert_history(&rec).unwrap();
+    }
+    let apply = |p| {
+        store
+            .apply_history_retention(HistoryRetention::parse(p).unwrap(), 86404)
+            .unwrap()
+    };
+    assert_eq!(apply("all"), 0);
+    assert_eq!(apply("days:1"), 1);
+    assert!(store.get_job_nzb_xml("old").unwrap().is_none());
+    assert!(store.get_history_item("boundary").unwrap().is_some());
+    assert_eq!(apply("keep:2"), 1);
+    assert!(store.get_job_nzb_xml("boundary").unwrap().is_none());
+    assert_eq!(apply("archive"), 1);
+    assert_eq!(apply("archive"), 0);
+    for id in ["archived", "active", "new", "latest"] {
+        let rec = store.get_history_item(id).unwrap().unwrap();
+        assert_eq!(rec.archived, matches!(id, "archived" | "new"));
+        assert!(store.get_job_nzb_xml(id).unwrap().is_some());
+    }
+}

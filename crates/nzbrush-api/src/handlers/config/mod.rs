@@ -570,7 +570,15 @@ fn apply_misc_setting(
         }
         "url_base" => misc_str_default!(url_base, ""),
         "language" => misc_str_default!(language, "en"),
-        "history_retention" => misc_str_default!(history_retention, "all"),
+        "history_retention" => {
+            if nzbrush_core::config::HistoryRetention::parse(value.trim()).is_none() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({"status":false, "error":"Expected all, archive, keep:N or days:N with positive N"}),
+                );
+            }
+            misc_str_default!(history_retention, "all")
+        }
 
         // --- Bandwidth, cache, quota & timers ---
         "bandwidth_max" | "bandwidth_max_bps" => {

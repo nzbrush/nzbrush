@@ -1830,6 +1830,7 @@ impl NzbEngine {
         let sch_eng = self.clone();
         handles.push(tokio::spawn(async move {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
+            let mut last_retention_key = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
             let expiry_dispatch_in_flight = Arc::new(AtomicBool::new(false));
             let mut expiry_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -1851,6 +1852,23 @@ impl NzbEngine {
                 if has_schedules && last_fired_key != Some(key) {
                     last_fired_key = Some(key);
                     let _ = sch_eng.run_schedules_at(now).await;
+                }
+                if last_retention_key != Some(key) {
+                    use nzbrush_core::config::HistoryRetention;
+                    last_retention_key = Some(key);
+                    let policy = HistoryRetention::parse(&sch_eng.config.lock().history_retention);
+                    if let Some(policy) = policy.filter(|p| *p != HistoryRetention::All) {
+                        let eng = sch_eng.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            eng.store.apply_history_retention(policy, now.as_second())
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => tracing::warn!("History retention failed: {e}"),
+                            Err(e) => tracing::warn!("History retention worker failed: {e}"),
+                        }
+                    }
                 }
                 while expiry_tasks.try_join_next().is_some() {}
                 if last_expiry_check_key != Some(key)
