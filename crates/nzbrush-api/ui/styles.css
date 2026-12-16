@@ -2733,6 +2733,9 @@ button.select-trigger:disabled {
   flex: 0 0 auto;
   background: rgba(127, 127, 127, 0.14);
   border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
 }
 
 .search-thumb[hidden] {
@@ -2742,6 +2745,19 @@ button.select-trigger:disabled {
 .search-title-text {
   min-width: 0;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+#panel-search thead th,
+#panel-search tbody td:not(.job-title) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#panel-search tbody td.job-title {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .idx-quota-fields[hidden] {

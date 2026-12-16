@@ -1317,6 +1317,8 @@
     return "<1m";
   }
 
+  let lastSearchRender = null;
+
   function renderSearch() {
     const st = APP.state;
     const panel = document.getElementById("panel-search");
@@ -1330,6 +1332,32 @@
     // that can only fail. An unloaded config keeps the search box (never guess "none").
     const indexers = st.config && Array.isArray(st.config.indexers) ? st.config.indexers : null;
     const noIndexer = !!indexers && indexers.length === 0;
+    const isHttpsPage = !!(window.location && window.location.protocol === "https:");
+    const lang = I18N.getLang();
+    if (
+      lastSearchRender &&
+      lastSearchRender.noIndexer === noIndexer &&
+      lastSearchRender.loading === st.searchLoading &&
+      lastSearchRender.error === st.searchError &&
+      lastSearchRender.data === st.searchData &&
+      lastSearchRender.offset === st.searchOffset &&
+      lastSearchRender.limit === st.searchLimit &&
+      lastSearchRender.lang === lang &&
+      lastSearchRender.isHttpsPage === isHttpsPage
+    ) {
+      return;
+    }
+    lastSearchRender = {
+      noIndexer,
+      loading: st.searchLoading,
+      error: st.searchError,
+      data: st.searchData,
+      offset: st.searchOffset,
+      limit: st.searchLimit,
+      lang,
+      isHttpsPage,
+    };
+
     const emptyEl = document.getElementById("search-empty");
     const mainEl = document.getElementById("search-main");
     if (emptyEl) emptyEl.hidden = !noIndexer;
@@ -1406,7 +1434,6 @@
     statusBox.innerHTML =
       banners.length > 1 ? `<div class="search-status-stack">${banners.join("")}</div>` : banners.join("");
 
-    const isHttpsPage = !!(window.location && window.location.protocol === "https:");
     const thumbSchemeRe = isHttpsPage ? /^https:\/\//i : /^https?:\/\//i;
     tbody.innerHTML = items.length
       ? items
@@ -1416,8 +1443,8 @@
                 ? it.thumbnail_url
                 : "";
             const titleCell = thumb
-              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" /><span class="search-title-text">${esc(it.title)}</span></div>`
-              : esc(it.title);
+              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" /><span class="search-title-text">${esc(it.title)}</span></div>`
+              : `<span class="search-title-text">${esc(it.title)}</span>`;
             return `
           <tr>
             <td data-label="${esc(I18N.t("Title"))}" class="job-title">${titleCell}</td>
