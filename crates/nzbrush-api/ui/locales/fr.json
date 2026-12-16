@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "Aucun résultat ne correspond aux filtres actifs.",
   "Added {added} item(s) to the queue.": "{added} élément(s) ajouté(s) à la file d’attente.",
   "Added {added} item(s); {failed} failed.": "{added} ajouté(s) ; {failed} échec(s).",
-  "Failed to add {failed} selected item(s).": "Échec de l’ajout de {failed} élément(s) sélectionné(s)."
+  "Failed to add {failed} selected item(s).": "Échec de l’ajout de {failed} élément(s) sélectionné(s).",
+  "Availability": "Disponibilité",
+  "Collecting telemetry samples...": "Collecte des échantillons de télémétrie...",
+  "Disk Write": "Écriture disque",
+  "Download": "Téléchargement",
+  "Failure Rate": "Taux d’échec",
+  "Now": "Actuel",
+  "Peak": "Pic",
+  "Publish": "Publication",
+  "Repair": "Réparation",
+  "Stage Breakdown:": "Détail par étape :",
+  "Throughput & Provider Health (15m)": "Débit et état des fournisseurs (15 min)",
+  "Unpack": "Extraction",
+  "Verify": "Vérification",
+  "{n} samples": "{n} échantillons"
 }

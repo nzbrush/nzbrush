@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "ไม่มีผลลัพธ์ที่ตรงกับตัวกรองที่เลือก",
   "Added {added} item(s) to the queue.": "เพิ่ม {added} รายการลงในคิวแล้ว",
   "Added {added} item(s); {failed} failed.": "เพิ่มแล้ว {added} รายการ; ล้มเหลว {failed} รายการ",
-  "Failed to add {failed} selected item(s).": "ไม่สามารถเพิ่มรายการที่เลือก {failed} รายการได้"
+  "Failed to add {failed} selected item(s).": "ไม่สามารถเพิ่มรายการที่เลือก {failed} รายการได้",
+  "Availability": "ความพร้อมใช้งาน",
+  "Collecting telemetry samples...": "กำลังเก็บตัวอย่างข้อมูลการทำงาน...",
+  "Disk Write": "การเขียนดิสก์",
+  "Download": "ดาวน์โหลด",
+  "Failure Rate": "อัตราความล้มเหลว",
+  "Now": "ปัจจุบัน",
+  "Peak": "สูงสุด",
+  "Publish": "เผยแพร่",
+  "Repair": "ซ่อมแซม",
+  "Stage Breakdown:": "เวลาแต่ละขั้นตอน:",
+  "Throughput & Provider Health (15m)": "ความเร็วและสถานะผู้ให้บริการ (15 นาที)",
+  "Unpack": "แตกไฟล์",
+  "Verify": "ตรวจสอบ",
+  "{n} samples": "{n} ตัวอย่าง"
 }

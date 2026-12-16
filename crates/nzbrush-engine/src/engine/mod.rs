@@ -15,10 +15,13 @@ mod download;
 mod ingest;
 mod pipeline;
 mod quota;
+mod telemetry_ring;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_resume;
+
+pub use telemetry_ring::{ProviderSample, TelemetryRing, TelemetrySample, TELEMETRY_RING_CAPACITY};
 
 use crate::fault::FaultInjector;
 pub use crate::fetch_source::ManagedIndexerFetch;
@@ -549,6 +552,8 @@ pub struct NzbEngine {
     log_level: AtomicU8,
     /// Per-engine in-memory log ring used when no shared `LoggingRuntime` is attached (e.g. unit tests).
     local_logs: Mutex<nzbrush_core::logging::LogRing>,
+    /// Bounded 15-minute telemetry ring buffer sampled periodically in the background loop.
+    telemetry_ring: Mutex<TelemetryRing>,
     /// Optional shared process-wide logging runtime wired by `nzbrush-host`.
     logging_runtime: Mutex<Option<Arc<LoggingRuntime>>>,
     download_dir_bench: Mutex<Option<DirBenchmarkResult>>,
@@ -885,6 +890,70 @@ impl NzbEngine {
 
     pub fn server_runtime_metrics(&self) -> HashMap<String, (usize, usize, u64)> {
         self.pool.server_runtime_metrics()
+    }
+
+    /// Capture one point-in-time throughput and provider-health sample into the bounded
+    /// 15-minute in-memory telemetry ring buffer.
+    pub fn record_telemetry_sample(&self) {
+        let ts = Timestamp::now().as_second();
+        let now = Instant::now();
+        let download_bps = {
+            let bps = self.pool.current_bytes_per_sec();
+            if bps.is_finite() && bps > 0.0 {
+                bps.round() as u64
+            } else {
+                0
+            }
+        };
+        let disk_bytes_written = self
+            .limiter
+            .metrics
+            .total_bytes_written
+            .load(Ordering::Relaxed);
+        let active_conns = u32::try_from(self.pool.active_connection_count()).unwrap_or(u32::MAX);
+        let stats_by_name: HashMap<String, ServerStatsRecord> = self
+            .server_stats()
+            .into_iter()
+            .map(|s| (s.server_name.clone(), s))
+            .collect();
+        let live_by_name = self.server_runtime_metrics();
+        let server_names: Vec<String> = self
+            .config
+            .lock()
+            .servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let providers_input: Vec<telemetry_ring::ProviderSampleInput> = server_names
+            .into_iter()
+            .map(|name| {
+                let (active, _, bps) = live_by_name.get(&name).copied().unwrap_or((0, 0, 0));
+                let (articles_tried, articles_failed) = stats_by_name
+                    .get(&name)
+                    .map(|s| (s.articles_tried, s.articles_failed))
+                    .unwrap_or((0, 0));
+                telemetry_ring::ProviderSampleInput {
+                    name,
+                    bps,
+                    active_conns: u32::try_from(active).unwrap_or(u32::MAX),
+                    articles_tried,
+                    articles_failed,
+                }
+            })
+            .collect();
+        self.telemetry_ring.lock().record_with_instant(
+            ts,
+            now,
+            download_bps,
+            disk_bytes_written,
+            active_conns,
+            &providers_input,
+        );
+    }
+
+    /// Return the chronological snapshot of recent telemetry samples (up to 180 entries / 15m).
+    pub fn telemetry_history(&self) -> Vec<TelemetrySample> {
+        self.telemetry_ring.lock().samples()
     }
 
     /// Reset runtime statistics for one named server or all servers and persist the reset
@@ -1331,7 +1400,7 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
     ) -> Result<()> {
-        self.record_history_entry_with_perf(job, download_time, postproc_time, None)
+        self.record_history_entry_with_perf(job, download_time, postproc_time, None, None)
     }
 
     pub(super) fn record_history_entry_with_perf(
@@ -1340,9 +1409,11 @@ impl NzbEngine {
         download_time: u64,
         postproc_time: u64,
         perf_telemetry: Option<nzbrush_core::state::JobPerfTelemetry>,
+        stage_timings: Option<nzbrush_core::state::StageTimings>,
     ) -> Result<()> {
         let mut rec = self.history_record_for(job, download_time, postproc_time);
         rec.perf_telemetry = perf_telemetry;
+        rec.stage_timings = stage_timings;
         self.store.upsert_history(&rec)
     }
 
@@ -1457,6 +1528,7 @@ impl NzbEngine {
             failure_url: job.failure_url.clone(),
             content_hash: job.content_hash.clone(),
             perf_telemetry: None,
+            stage_timings: None,
         }
     }
 }

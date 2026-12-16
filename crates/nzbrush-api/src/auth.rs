@@ -335,6 +335,7 @@ pub fn is_session_readonly_mode(mode: &str, params: &HashMap<String, String>) ->
         | "status"
         | "fullstatus"
         | "server_stats"
+        | "telemetry_history"
         | "get_cats"
         | "get_scripts"
         | "get_config"

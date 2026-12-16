@@ -2,6 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod host;
+pub mod metrics;
 pub mod search_cache;
 pub mod search_tokens;
 pub mod sse;
@@ -182,7 +183,11 @@ pub fn build_router_with_state(state: ApiState) -> Router {
     ui_routes = ui_routes
         .route(&p("/ui/app.css"), get(ui_stylesheet_handler))
         .route(&p("/ui/locales.js"), get(ui_locales_handler))
-        .route(&p("/ui/events"), get(ui_events_handler));
+        .route(&p("/ui/events"), get(ui_events_handler))
+        .route(&p("/metrics"), get(metrics::metrics_handler));
+    if !url_base.is_empty() {
+        ui_routes = ui_routes.route("/metrics", get(metrics::metrics_handler));
+    }
 
     let mut health_routes = Router::new().route("/healthz", get(healthz_handler));
     if !url_base.is_empty() {

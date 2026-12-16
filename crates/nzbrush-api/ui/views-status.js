@@ -10,11 +10,136 @@
   }
 
   let lastStatusShellKey = null;
+  let lastTelemetryHtml = null;
   let lastDiagHtml = null;
   let lastServersHtml = null;
   let lastOrphansHtml = null;
   let lastWarningsHtml = null;
   let lastLogsText = null;
+
+  function buildTelemetryHtml(telemetry) {
+    const samples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
+    if (samples.length < 2) {
+      return `<div class="muted">${esc(I18N.t("Collecting telemetry samples..."))}</div>`;
+    }
+
+    let maxDl = 0;
+    let maxDisk = 0;
+    for (const pt of samples) {
+      const dl = Number(pt.download_bps || 0);
+      const dw = Number(pt.disk_write_bps || 0);
+      if (dl > maxDl) maxDl = dl;
+      if (dw > maxDisk) maxDisk = dw;
+    }
+    const allZero = maxDl === 0 && maxDisk === 0;
+    const peak = Math.max(maxDl, maxDisk, 1);
+    const latest = samples[samples.length - 1] || {};
+    const firstTs = Number(samples[0].ts || 0);
+    const lastTs = Number(latest.ts || 0);
+    const spanSecs = Math.max(0, lastTs - firstTs);
+
+    const vbW = 680;
+    const vbH = 176;
+    const padL = 82;
+    const padR = 14;
+    const padT = 14;
+    const padB = 26;
+    const plotW = vbW - padL - padR;
+    const plotH = vbH - padT - padB;
+    const baseY = padT + plotH;
+    const denom = Math.max(1, samples.length - 1);
+
+    const xAt = (i) => padL + (i / denom) * plotW;
+    const yAt = (v) => (allZero ? baseY : baseY - (Math.max(0, Number(v || 0)) / peak) * plotH);
+
+    const dlPts = [];
+    const diskPts = [];
+    for (let i = 0; i < samples.length; i++) {
+      const x = xAt(i).toFixed(1);
+      dlPts.push(`${x},${yAt(samples[i].download_bps).toFixed(1)}`);
+      diskPts.push(`${x},${yAt(samples[i].disk_write_bps).toFixed(1)}`);
+    }
+    const firstX = xAt(0).toFixed(1);
+    const lastX = xAt(samples.length - 1).toFixed(1);
+    const areaPath = `M ${firstX},${baseY.toFixed(1)} L ${dlPts.join(" L ")} L ${lastX},${baseY.toFixed(1)} Z`;
+
+    const midY = (padT + plotH / 2).toFixed(1);
+    const topY = padT.toFixed(1);
+    const btmY = baseY.toFixed(1);
+    const leftLabel = spanSecs > 0 ? `-${I18N.formatDuration(spanSecs)}` : "0s";
+    const midLabel = spanSecs > 1 ? `-${I18N.formatDuration(Math.floor(spanSecs / 2))}` : "";
+
+    const provMap = new Map();
+    for (const pt of samples) {
+      for (const p of pt.providers || []) {
+        let agg = provMap.get(p.name);
+        if (!agg) {
+          agg = { name: p.name, bps: 0, active_conns: 0, tried: 0, failed: 0 };
+          provMap.set(p.name, agg);
+        }
+        agg.bps = Number(p.bps || 0);
+        agg.active_conns = Number(p.active_conns || 0);
+        agg.tried += Number(p.tried_delta || 0);
+        agg.failed += Number(p.failed_delta || 0);
+      }
+    }
+    const provRows = [...provMap.values()];
+    const provHtml = provRows.length
+      ? uiTable({
+          responsive: false,
+          headers: [I18N.t("Server"), I18N.t("Active Connections"), I18N.t("networkSpeed"), I18N.t("Availability"), I18N.t("Failure Rate")],
+          emptyText: I18N.t("No servers configured."),
+          rows: provRows.map((p) => {
+            const availPct = p.tried > 0 ? ((Math.max(0, p.tried - p.failed) / p.tried) * 100) : 100;
+            const failPct = p.tried > 0 ? ((p.failed / p.tried) * 100) : 0;
+            const pill = availPct >= 99 ? "ok" : availPct >= 90 ? "warn" : "danger";
+            return `<tr>
+              <td>${esc(p.name)}</td>
+              <td class="mono">${esc(p.active_conns)}</td>
+              <td class="mono">${esc(I18N.formatSpeed(p.bps))}</td>
+              <td><span class="pill ${pill}">${esc(availPct.toFixed(1))}%</span></td>
+              <td class="mono">${esc(failPct.toFixed(1))}% <span class="muted">(${esc(p.failed)}/${esc(p.tried)})</span></td>
+            </tr>`;
+          }),
+        })
+      : "";
+
+    return `
+      <div class="row-between" style="flex-wrap:wrap;gap:0.5rem;">
+        <div class="row" style="flex-wrap:wrap;gap:1rem;">
+          <span class="row" style="gap:0.4rem;">
+            <span style="display:inline-block;width:16px;height:3px;border-radius:2px;background:var(--accent);"></span>
+            <strong>${esc(I18N.t("Download"))}:</strong>
+            <span class="mono">${esc(I18N.formatSpeed(latest.download_bps || 0))}</span>
+            <span class="muted mono">(${esc(I18N.t("Peak"))} ${esc(I18N.formatSpeed(maxDl))})</span>
+          </span>
+          <span class="row" style="gap:0.4rem;">
+            <span style="display:inline-block;width:16px;height:0;border-top:2px dashed var(--warn);"></span>
+            <strong>${esc(I18N.t("Disk Write"))}:</strong>
+            <span class="mono">${esc(I18N.formatSpeed(latest.disk_write_bps || 0))}</span>
+            <span class="muted mono">(${esc(I18N.t("Peak"))} ${esc(I18N.formatSpeed(maxDisk))})</span>
+          </span>
+        </div>
+      </div>
+      <div class="detail-box" style="padding:0.5rem;">
+        <svg viewBox="0 0 ${vbW} ${vbH}" role="img" aria-label="${esc(I18N.t("Throughput & Provider Health (15m)"))}" style="width:100%;height:auto;max-height:220px;display:block;">
+          <line x1="${padL}" y1="${topY}" x2="${vbW - padR}" y2="${topY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+          <line x1="${padL}" y1="${midY}" x2="${vbW - padR}" y2="${midY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+          <line x1="${padL}" y1="${btmY}" x2="${vbW - padR}" y2="${btmY}" stroke="var(--border)" stroke-width="1" />
+          <text x="${padL - 8}" y="${(padT + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(I18N.formatSpeed(allZero ? 0 : peak))}</text>
+          <text x="${padL - 8}" y="${(padT + plotH / 2 + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(I18N.formatSpeed(allZero ? 0 : peak / 2))}</text>
+          <text x="${padL - 8}" y="${(baseY + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(I18N.formatSpeed(0))}</text>
+          <text x="${padL}" y="${vbH - 6}" text-anchor="start" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(leftLabel)}</text>
+          ${midLabel ? `<text x="${(padL + plotW / 2).toFixed(1)}" y="${vbH - 6}" text-anchor="middle" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(midLabel)}</text>` : ""}
+          <text x="${vbW - padR}" y="${vbH - 6}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${esc(I18N.t("Now"))}</text>
+          <path d="${areaPath}" fill="var(--accent)" fill-opacity="0.14" stroke="none" />
+          <polyline points="${dlPts.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+          <polyline points="${diskPts.join(" ")}" fill="none" stroke="var(--warn)" stroke-width="1.75" stroke-dasharray="5 3" stroke-linejoin="round" stroke-linecap="round" />
+        </svg>
+      </div>
+      ${provHtml}
+    `;
+  }
 
   function renderStatus() {
     const st = APP.state;
@@ -83,6 +208,7 @@
     const shellKey = `${I18N.getLang()}|${APP.serverUiTheme().id}|${JSON.stringify(prefs)}`;
     if (shellKey !== lastStatusShellKey || !document.getElementById("st-diag-tbody")) {
       lastStatusShellKey = shellKey;
+      lastTelemetryHtml = null;
       lastDiagHtml = null;
       lastServersHtml = null;
       lastOrphansHtml = null;
@@ -90,6 +216,14 @@
       lastLogsText = null;
 
       host.innerHTML = `
+        <div class="card stack">
+          <div class="row-between">
+            <h2>${esc(I18N.t("Throughput & Provider Health (15m)"))}</h2>
+            <span class="muted mono" id="st-telemetry-meta"></span>
+          </div>
+          <div id="st-telemetry-host" class="stack"></div>
+        </div>
+
         <div class="grid-2">
           <div class="card stack">
             <h2>${esc(I18N.t("Daemon & Runtime Diagnostics"))}</h2>
@@ -311,6 +445,21 @@
           APP.showToast(I18N.t("Interface preference saved locally."), "ok");
         });
       }
+    }
+
+    const telemetry = st.telemetryHistory;
+    const telemetrySamples = telemetry && Array.isArray(telemetry.samples) ? telemetry.samples : [];
+    const telemetryMetaEl = document.getElementById("st-telemetry-meta");
+    if (telemetryMetaEl) {
+      telemetryMetaEl.textContent = telemetrySamples.length
+        ? I18N.t("{n} samples", { n: telemetrySamples.length })
+        : "";
+    }
+    const telemetryHtml = buildTelemetryHtml(telemetry);
+    const telemetryHost = document.getElementById("st-telemetry-host");
+    if (telemetryHost && telemetryHtml !== lastTelemetryHtml) {
+      lastTelemetryHtml = telemetryHtml;
+      telemetryHost.innerHTML = telemetryHtml;
     }
 
     const commit = s.commit_id ? ` <span title="${esc(s.commit_id)}">(${esc(s.commit_id.slice(0, 7))})</span>` : "";

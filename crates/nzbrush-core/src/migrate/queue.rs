@@ -143,6 +143,10 @@ pub fn import_legacy_history_json(store: &StateStore, json_text: &str) -> Result
                     .get("perf_telemetry")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok()),
+                stage_timings: item
+                    .get("stage_timings")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
             }
         };
         store.upsert_history(&rec)?;

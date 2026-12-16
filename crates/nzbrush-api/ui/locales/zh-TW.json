@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "沒有符合目前篩選條件的結果。",
   "Added {added} item(s) to the queue.": "已將 {added} 筆項目加入佇列。",
   "Added {added} item(s); {failed} failed.": "已新增 {added} 筆，失敗 {failed} 筆。",
-  "Failed to add {failed} selected item(s).": "新增已選的 {failed} 筆失敗。"
+  "Failed to add {failed} selected item(s).": "新增已選的 {failed} 筆失敗。",
+  "Availability": "可用率",
+  "Collecting telemetry samples...": "正在收集遙測樣本...",
+  "Disk Write": "磁碟寫入",
+  "Download": "下載",
+  "Failure Rate": "失敗率",
+  "Now": "目前",
+  "Peak": "峰值",
+  "Publish": "發佈",
+  "Repair": "修復",
+  "Stage Breakdown:": "階段耗時：",
+  "Throughput & Provider Health (15m)": "吞吐量與服務商健康度（15 分鐘）",
+  "Unpack": "解壓縮",
+  "Verify": "驗證",
+  "{n} samples": "{n} 個樣本"
 }

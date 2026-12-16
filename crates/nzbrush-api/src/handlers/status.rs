@@ -196,3 +196,17 @@ pub(super) fn handle_server_stats(engine: &NzbEngine) -> (StatusCode, Value) {
         }),
     )
 }
+
+/// `telemetry_history` endpoint returning the bounded 15-minute in-memory telemetry ring buffer.
+pub(super) fn handle_telemetry_history(engine: &NzbEngine) -> (StatusCode, Value) {
+    let samples = engine.telemetry_history();
+    (
+        StatusCode::OK,
+        json!({
+            "status": true,
+            "interval_secs": 5,
+            "capacity": nzbrush_engine::engine::TELEMETRY_RING_CAPACITY,
+            "samples": samples,
+        }),
+    )
+}

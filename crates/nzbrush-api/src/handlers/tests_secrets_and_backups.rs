@@ -1536,6 +1536,7 @@ async fn test_p2_01_archive_passwords_protected_in_db_wal_backup_and_recovered_o
             failure_url: None,
             content_hash: "hash_p2_01".into(),
             perf_telemetry: None,
+            stage_timings: None,
         };
         engine.upsert_history_record(&hist).unwrap();
 

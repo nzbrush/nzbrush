@@ -392,6 +392,7 @@
     config: null,
     status: null,
     serverStats: null,
+    telemetryHistory: null,
     scripts: ["None"],
     cats: ["*"],
     orphans: null,
@@ -631,6 +632,7 @@
     state.config = null;
     state.status = null;
     state.serverStats = null;
+    state.telemetryHistory = null;
     state.scripts = ["None"];
     state.cats = ["*"];
     state.orphans = null;
@@ -1960,6 +1962,9 @@
           }),
           apiRequest("server_stats", {}, { channel: "server_stats" }).then((r) => {
             if (!r.stale && r.ok) state.serverStats = r.data;
+          }),
+          apiRequest("telemetry_history", {}, { channel: "telemetry" }).then((r) => {
+            if (!r.stale && r.ok) state.telemetryHistory = r.data;
           }),
           apiRequest("orphans", {}, { channel: "orphans" }).then((r) => {
             if (!r.stale && r.ok) state.orphans = r.data.orphans || [];

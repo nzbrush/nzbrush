@@ -79,6 +79,7 @@ pub(crate) fn test_history_record(
         failure_url: None,
         content_hash: String::new(),
         perf_telemetry: None,
+        stage_timings: None,
     }
 }
 

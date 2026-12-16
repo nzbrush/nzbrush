@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "没有符合当前筛选条件的结果。",
   "Added {added} item(s) to the queue.": "已将 {added} 项添加到队列。",
   "Added {added} item(s); {failed} failed.": "已添加 {added} 项，失败 {failed} 项。",
-  "Failed to add {failed} selected item(s).": "添加已选的 {failed} 项失败。"
+  "Failed to add {failed} selected item(s).": "添加已选的 {failed} 项失败。",
+  "Availability": "可用率",
+  "Collecting telemetry samples...": "正在采集遥测样本...",
+  "Disk Write": "磁盘写入",
+  "Download": "下载",
+  "Failure Rate": "失败率",
+  "Now": "当前",
+  "Peak": "峰值",
+  "Publish": "发布",
+  "Repair": "修复",
+  "Stage Breakdown:": "阶段耗时：",
+  "Throughput & Provider Health (15m)": "吞吐量与服务商健康度（15 分钟）",
+  "Unpack": "解压",
+  "Verify": "校验",
+  "{n} samples": "{n} 个样本"
 }

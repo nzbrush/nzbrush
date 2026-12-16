@@ -50,3 +50,20 @@ pub struct JobPerfTelemetry {
     #[serde(default)]
     pub time_to_complete_wall_ms: Option<u64>,
 }
+
+/// Compact per-stage wall-clock timing breakdown (in seconds) persisted on [`super::HistoryRecord`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageTimings {
+    #[serde(default)]
+    pub download_secs: u64,
+    #[serde(default)]
+    pub verify_secs: u64,
+    #[serde(default)]
+    pub repair_secs: u64,
+    #[serde(default)]
+    pub unpack_secs: u64,
+    #[serde(default)]
+    pub move_secs: u64,
+    #[serde(default)]
+    pub script_secs: u64,
+}

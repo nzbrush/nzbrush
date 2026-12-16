@@ -1339,6 +1339,73 @@ fn history_perf_telemetry_roundtrip_and_legacy_schema_migration() {
 }
 
 #[test]
+fn history_stage_timings_roundtrip_and_legacy_schema_migration() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_stage_timings.db");
+
+    // 1. Pre-migration `history` table lacking `stage_timings_json`.
+    seed_legacy_sqlite(
+        &db_path,
+        "CREATE TABLE history (
+            nzo_id TEXT PRIMARY KEY, name TEXT NOT NULL, nzb_name TEXT NOT NULL,
+            category TEXT NOT NULL, pp TEXT NOT NULL, script TEXT NOT NULL,
+            status TEXT NOT NULL, fail_message TEXT NOT NULL, bytes INTEGER NOT NULL,
+            storage TEXT NOT NULL, path TEXT NOT NULL, completed INTEGER NOT NULL,
+            download_time INTEGER NOT NULL, postproc_time INTEGER NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0, stage_log_json TEXT NOT NULL DEFAULT '[]',
+            retry_count INTEGER NOT NULL DEFAULT 0, password TEXT, failure_url TEXT,
+            content_hash TEXT NOT NULL DEFAULT '', perf_json TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO history (
+            nzo_id, name, nzb_name, category, pp, script, status, fail_message,
+            bytes, storage, path, completed, download_time, postproc_time
+        ) VALUES (
+            'legacy_st_1', 'LegacyStageRelease', 'LegacyStageRelease.nzb', 'movies', 'U', '',
+            'Completed', '', 2097152, '/complete/LegacyStageRelease', '/complete/LegacyStageRelease',
+            1700001000, 12, 7
+        );",
+    );
+
+    // 2. Opening StateStore runs idempotent ALTER TABLE migration; NULL `stage_timings_json` maps to `None`.
+    let store = StateStore::open(&db_path).unwrap();
+    let legacy = store
+        .get_history_item("legacy_st_1")
+        .unwrap()
+        .expect("legacy history row");
+    assert_eq!(legacy.stage_timings, None);
+    assert_eq!(legacy.download_time, 12);
+    assert_eq!(legacy.postproc_time, 7);
+
+    // 3. Upsert a history record with populated `StageTimings` and verify round-trip across reopen.
+    let sample_timings = StageTimings {
+        download_secs: 12,
+        verify_secs: 2,
+        repair_secs: 3,
+        unpack_secs: 4,
+        move_secs: 1,
+        script_secs: 5,
+    };
+    let mut with_timings = legacy.clone();
+    with_timings.nzo_id = "stage_timings_2".into();
+    with_timings.stage_timings = Some(sample_timings);
+    store.upsert_history(&with_timings).unwrap();
+
+    drop(store);
+    let reopened = StateStore::open(&db_path).unwrap();
+    let loaded = reopened
+        .get_history_item("stage_timings_2")
+        .unwrap()
+        .expect("stage timings history row");
+    assert_eq!(loaded.stage_timings, Some(sample_timings));
+
+    let legacy_after = reopened
+        .get_history_item("legacy_st_1")
+        .unwrap()
+        .expect("legacy row after reopen");
+    assert_eq!(legacy_after.stage_timings, None);
+}
+
+#[test]
 fn state_store_protects_and_resolves_passwords_via_secret_store() {
     use crate::config::secret_store::{is_secret_ref, SecretStore};
     use std::sync::Arc;

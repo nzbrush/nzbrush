@@ -1153,6 +1153,23 @@
                 const stages = (item.stage_log || [])
                   .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
                   .join("");
+                let stageTimingsHtml = "";
+                if (item.stage_timings && typeof item.stage_timings === "object") {
+                  const stg = item.stage_timings;
+                  const parts = [];
+                  if (Number(stg.download_secs) > 0 || Number(item.download_time) > 0) {
+                    parts.push(`${I18N.t("Download")} ${I18N.formatDuration(stg.download_secs || 0)}`);
+                  }
+                  if (Number(stg.verify_secs) > 0) parts.push(`${I18N.t("Verify")} ${I18N.formatDuration(stg.verify_secs)}`);
+                  if (Number(stg.repair_secs) > 0) parts.push(`${I18N.t("Repair")} ${I18N.formatDuration(stg.repair_secs)}`);
+                  if (Number(stg.unpack_secs) > 0) parts.push(`${I18N.t("Unpack")} ${I18N.formatDuration(stg.unpack_secs)}`);
+                  if (Number(stg.move_secs) > 0) parts.push(`${I18N.t("Publish")} ${I18N.formatDuration(stg.move_secs)}`);
+                  if (Number(stg.script_secs) > 0) parts.push(`${I18N.t("Script")} ${I18N.formatDuration(stg.script_secs)}`);
+                  if (!parts.length) {
+                    parts.push(`${I18N.t("Download")} ${I18N.formatDuration(stg.download_secs || 0)}`);
+                  }
+                  stageTimingsHtml = `<div><strong>${esc(I18N.t("Stage Breakdown:"))}</strong> <span class="mono">${esc(parts.join(" · "))}</span></div>`;
+                }
                 const slCache = st.scriptLogCache.get(item.nzo_id);
                 let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
                 if (slCache) {
@@ -1183,6 +1200,7 @@
                           <div><strong>${esc(I18N.t("Download / PP Time:"))}</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
                           <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
                         </div>
+                        ${stageTimingsHtml}
                         <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
                         <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
                         <div>${scriptHtml}</div>

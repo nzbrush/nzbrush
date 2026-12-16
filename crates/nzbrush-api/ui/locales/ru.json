@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "Нет результатов, соответствующих фильтрам.",
   "Added {added} item(s) to the queue.": "Добавлено в очередь: {added}.",
   "Added {added} item(s); {failed} failed.": "Добавлено: {added}; ошибок: {failed}.",
-  "Failed to add {failed} selected item(s).": "Не удалось добавить выбранные элементы ({failed})."
+  "Failed to add {failed} selected item(s).": "Не удалось добавить выбранные элементы ({failed}).",
+  "Availability": "Доступность",
+  "Collecting telemetry samples...": "Сбор образцов телеметрии...",
+  "Disk Write": "Запись на диск",
+  "Download": "Загрузка",
+  "Failure Rate": "Доля ошибок",
+  "Now": "Сейчас",
+  "Peak": "Пик",
+  "Publish": "Публикация",
+  "Repair": "Восстановление",
+  "Stage Breakdown:": "Время по этапам:",
+  "Throughput & Provider Health (15m)": "Пропускная способность и состояние поставщиков (15 мин)",
+  "Unpack": "Распаковка",
+  "Verify": "Проверка",
+  "{n} samples": "образцов: {n}"
 }

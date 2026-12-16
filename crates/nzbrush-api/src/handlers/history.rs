@@ -336,6 +336,9 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
             slot["time_to_complete_ms"] = json!(ttc);
         }
     }
+    if let Some(ref timings) = h.stage_timings {
+        slot["stage_timings"] = serde_json::to_value(timings).unwrap_or(Value::Null);
+    }
     slot
 }
 

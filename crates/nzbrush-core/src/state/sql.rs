@@ -21,7 +21,8 @@ pub(super) const JOB_FILE_SELECT_COLS: &str =
 pub(super) const HISTORY_SELECT_COLS: &str =
     "nzo_id, name, nzb_name, category, pp, script, status, fail_message,
      bytes, storage, path, completed, download_time, postproc_time,
-     archived, stage_log_json, retry_count, password, failure_url, content_hash, perf_json";
+     archived, stage_log_json, retry_count, password, failure_url, content_hash, perf_json,
+     stage_timings_json";
 
 pub(super) fn ensure_columns(
     conn: &Connection,
@@ -249,6 +250,12 @@ pub(super) fn row_to_history(r: &Row<'_>) -> rusqlite::Result<HistoryRecord> {
     } else {
         serde_json::from_str(&perf_s).ok()
     };
+    let stage_timings_s: Option<String> = r.get(21)?;
+    let stage_timings: Option<StageTimings> = stage_timings_s
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok());
     Ok(HistoryRecord {
         nzo_id: r.get(0)?,
         name: r.get(1)?,
@@ -271,6 +278,7 @@ pub(super) fn row_to_history(r: &Row<'_>) -> rusqlite::Result<HistoryRecord> {
         failure_url: r.get(18)?,
         content_hash: r.get(19)?,
         perf_telemetry,
+        stage_timings,
     })
 }
 

@@ -17,6 +17,8 @@ mod tests_auth_and_tokens;
 #[cfg(test)]
 mod tests_indexer_hardening;
 #[cfg(test)]
+mod tests_observability;
+#[cfg(test)]
 mod tests_retry;
 #[cfg(test)]
 mod tests_sabconnect;
@@ -38,7 +40,7 @@ use config::{
 };
 use history::{handle_cancel_pp, handle_history, handle_retry, handle_scriptlog, handle_warnings};
 use queue::{handle_get_files, handle_move_nzf_bulk, handle_queue, handle_switch};
-use status::{handle_server_stats, handle_status};
+use status::{handle_server_stats, handle_status, handle_telemetry_history};
 use upload::{
     acquire_upload_permit, handle_add_managed_indexer_url, handle_addfile, handle_addlocalfile,
     handle_addurl, multipart_error_response, too_many_uploads_response, upload_timeout_response,
@@ -1189,6 +1191,7 @@ pub(crate) async fn route_api_mode(
         "scriptlog" => handle_scriptlog(&engine, &params),
         "status" | "fullstatus" => handle_status(&engine, mode == "fullstatus"),
         "server_stats" => handle_server_stats(&engine),
+        "telemetry_history" => handle_telemetry_history(&engine),
         "disconnect" => {
             engine.disconnect_idle_connections().await;
             (StatusCode::OK, json!({ "status": true }))
@@ -1990,15 +1993,15 @@ fn compute_speedlimit_display(cfg: &Config, effective_limit_bps: u64) -> String 
     }
 }
 
-/// Query filesystem free and total space in GiB for `path` (falling back to nearest existing ancestor).
-fn query_disk_space_gb(path: &Path) -> (f64, f64) {
+/// Query filesystem free and total space in bytes for `path` (falling back to nearest existing ancestor).
+pub(crate) fn query_disk_space_bytes(path: &Path) -> (u64, u64) {
     #[cfg(unix)]
     {
         let mut probe = path;
         while !probe.exists() {
             match probe.parent() {
                 Some(p) => probe = p,
-                None => return (0.0, 0.0),
+                None => return (0, 0),
             }
         }
         let Ok(out) = std::process::Command::new("df")
@@ -2006,10 +2009,10 @@ fn query_disk_space_gb(path: &Path) -> (f64, f64) {
             .arg(probe)
             .output()
         else {
-            return (0.0, 0.0);
+            return (0, 0);
         };
         if !out.status.success() {
-            return (0.0, 0.0);
+            return (0, 0);
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines().skip(1) {
@@ -2019,17 +2022,24 @@ fn query_disk_space_gb(path: &Path) -> (f64, f64) {
                     let total_kib = cols[pct_idx - 3].parse::<u64>().unwrap_or(0);
                     let avail_kib = cols[pct_idx - 1].parse::<u64>().unwrap_or(0);
                     return (
-                        avail_kib as f64 / 1_048_576.0,
-                        total_kib as f64 / 1_048_576.0,
+                        avail_kib.saturating_mul(1024),
+                        total_kib.saturating_mul(1024),
                     );
                 }
             }
         }
-        (0.0, 0.0)
+        (0, 0)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        (0.0, 0.0)
+        (0, 0)
     }
+}
+
+/// Query filesystem free and total space in GiB for `path` (falling back to nearest existing ancestor).
+fn query_disk_space_gb(path: &Path) -> (f64, f64) {
+    let (avail_bytes, total_bytes) = query_disk_space_bytes(path);
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    (avail_bytes as f64 / GIB, total_bytes as f64 / GIB)
 }

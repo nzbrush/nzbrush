@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "현재 필터와 일치하는 결과가 없습니다.",
   "Added {added} item(s) to the queue.": "{added}개 항목을 대기열에 추가했습니다.",
   "Added {added} item(s); {failed} failed.": "{added}개 추가됨, {failed}개 실패.",
-  "Failed to add {failed} selected item(s).": "선택한 {failed}개 항목 추가에 실패했습니다."
+  "Failed to add {failed} selected item(s).": "선택한 {failed}개 항목 추가에 실패했습니다.",
+  "Availability": "가용성",
+  "Collecting telemetry samples...": "원격 측정 샘플 수집 중...",
+  "Disk Write": "디스크 쓰기",
+  "Download": "다운로드",
+  "Failure Rate": "실패율",
+  "Now": "현재",
+  "Peak": "최고",
+  "Publish": "게시",
+  "Repair": "복구",
+  "Stage Breakdown:": "단계별 소요 시간:",
+  "Throughput & Provider Health (15m)": "처리량 및 제공자 상태 (15분)",
+  "Unpack": "압축 해제",
+  "Verify": "검증",
+  "{n} samples": "{n}개 샘플"
 }

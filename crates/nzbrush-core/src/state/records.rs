@@ -105,18 +105,22 @@ impl StateStore {
                 .as_ref()
                 .and_then(|p| serde_json::to_string(p).ok())
                 .unwrap_or_default();
+            let stage_timings_json: Option<String> = rec
+                .stage_timings
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
             conn.execute(
                 r#"
                 INSERT OR REPLACE INTO history (
                     nzo_id, name, nzb_name, category, pp, script, status, fail_message,
                     bytes, storage, path, completed, download_time, postproc_time,
                     archived, stage_log_json, retry_count, password, failure_url, content_hash,
-                    perf_json
+                    perf_json, stage_timings_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21
+                    ?21, ?22
                 )
                 "#,
                 params![
@@ -141,6 +145,7 @@ impl StateStore {
                     rec.failure_url,
                     rec.content_hash,
                     perf_json,
+                    stage_timings_json,
                 ],
             )
             .map_err(db_err)?;

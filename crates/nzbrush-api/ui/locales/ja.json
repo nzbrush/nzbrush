@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "現在のフィルターに一致する結果はありません。",
   "Added {added} item(s) to the queue.": "{added} 件をキューに追加しました。",
   "Added {added} item(s); {failed} failed.": "{added} 件追加、{failed} 件失敗。",
-  "Failed to add {failed} selected item(s).": "選択した {failed} 件の追加に失敗しました。"
+  "Failed to add {failed} selected item(s).": "選択した {failed} 件の追加に失敗しました。",
+  "Availability": "可用性",
+  "Collecting telemetry samples...": "テレメトリサンプルを収集中...",
+  "Disk Write": "ディスク書き込み",
+  "Download": "ダウンロード",
+  "Failure Rate": "失敗率",
+  "Now": "現在",
+  "Peak": "ピーク",
+  "Publish": "公開",
+  "Repair": "修復",
+  "Stage Breakdown:": "段階別所要時間：",
+  "Throughput & Provider Health (15m)": "スループットとプロバイダー状態（15分）",
+  "Unpack": "展開",
+  "Verify": "検証",
+  "{n} samples": "{n} サンプル"
 }

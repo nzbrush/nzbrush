@@ -9,7 +9,7 @@ mod segments;
 mod sql;
 
 pub use batch::{DownloadDbFlushBatch, FileDbFlushUpdate};
-pub use perf::JobPerfTelemetry;
+pub use perf::{JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
 
@@ -247,6 +247,8 @@ pub struct HistoryRecord {
     pub content_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf_telemetry: Option<JobPerfTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timings: Option<StageTimings>,
 }
 
 /// Byte totals for the history API's rolling time windows.
@@ -657,7 +659,8 @@ impl StateStore {
                 password TEXT,
                 failure_url TEXT,
                 content_hash TEXT NOT NULL DEFAULT '',
-                perf_json TEXT NOT NULL DEFAULT ''
+                perf_json TEXT NOT NULL DEFAULT '',
+                stage_timings_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_history_recent
@@ -853,7 +856,10 @@ impl StateStore {
         ensure_columns(
             conn,
             "history",
-            &[("perf_json", "TEXT NOT NULL DEFAULT ''")],
+            &[
+                ("perf_json", "TEXT NOT NULL DEFAULT ''"),
+                ("stage_timings_json", "TEXT"),
+            ],
         )?;
         ensure_columns(conn, "rss_items", &[("url_secret_ref", "TEXT")])?;
 

@@ -276,10 +276,13 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     assert!(perf_a.db_commit_ms >= 1);
     assert!(perf_a.postproc_total_ms >= 1);
 
-    // Re-open StateStore from disk to confirm full SQLite `perf_json` persistence round-trip.
+    // Re-open StateStore from disk to confirm full SQLite `perf_json` + `stage_timings_json` round-trip.
+    let stage_a = hist_a.stage_timings.expect("stage_timings A");
+    assert_eq!(stage_a.download_secs, hist_a.download_time);
     let reopened = StateStore::open(eng_a.base_dir().join("admin/nzbrush_state.db")).unwrap();
     let disk_hist_a = reopened.get_history_item(&id_a).unwrap().unwrap();
     assert_eq!(disk_hist_a.perf_telemetry.as_ref(), Some(&perf_a));
+    assert_eq!(disk_hist_a.stage_timings, Some(stage_a));
 
     // ── Job B: Supplemental PAR2 download + PAR2 repair + regular unpack_ms ──
     let eng_b = build_perf_engine(&srv, false);

@@ -1126,5 +1126,19 @@
   "No results match the active filters.": "Geen resultaten komen overeen met de actieve filters.",
   "Added {added} item(s) to the queue.": "{added} item(s) aan de wachtrij toegevoegd.",
   "Added {added} item(s); {failed} failed.": "{added} toegevoegd; {failed} mislukt.",
-  "Failed to add {failed} selected item(s).": "Toevoegen van {failed} geselecteerde item(s) mislukt."
+  "Failed to add {failed} selected item(s).": "Toevoegen van {failed} geselecteerde item(s) mislukt.",
+  "Availability": "Beschikbaarheid",
+  "Collecting telemetry samples...": "Telemetriemonsters verzamelen...",
+  "Disk Write": "Schijf schrijven",
+  "Download": "Download",
+  "Failure Rate": "Foutpercentage",
+  "Now": "Nu",
+  "Peak": "Piek",
+  "Publish": "Publiceren",
+  "Repair": "Herstel",
+  "Stage Breakdown:": "Tijd per fase:",
+  "Throughput & Provider Health (15m)": "Doorvoer en providerstatus (15 min)",
+  "Unpack": "Uitpakken",
+  "Verify": "Verificatie",
+  "{n} samples": "{n} monsters"
 }

@@ -1,7 +1,7 @@
 use super::super::checkpoint::DownloadPerfSnapshot;
 use super::super::*;
 use crate::postproc::PostProcPerfSnapshot;
-use nzbrush_core::state::JobPerfTelemetry;
+use nzbrush_core::state::{JobPerfTelemetry, StageTimings};
 
 /// Warm capacity (16 MiB) retained in the global article buffer pool between queued jobs so
 /// consecutive downloads reuse 1 MiB buffers without holding the full 64 MiB peak once idle.
@@ -63,6 +63,24 @@ pub(super) fn build_job_perf_telemetry(
         postproc_total_ms,
         time_to_complete_ms,
         time_to_complete_wall_ms,
+    }
+}
+
+pub(super) fn build_stage_timings(
+    download_time: u64,
+    pp_perf: &PostProcPerfSnapshot,
+) -> StageTimings {
+    let verify_ms = pp_perf
+        .par2_verify_ms
+        .saturating_add(pp_perf.sfv_rar_verify_ms)
+        .saturating_add(pp_perf.completeness_ms);
+    StageTimings {
+        download_secs: download_time,
+        verify_secs: verify_ms / 1000,
+        repair_secs: pp_perf.par2_repair_ms / 1000,
+        unpack_secs: pp_perf.unpack_ms / 1000,
+        move_secs: pp_perf.publish_ms / 1000,
+        script_secs: pp_perf.script_ms / 1000,
     }
 }
 
@@ -247,6 +265,32 @@ mod control_housekeeping_tests {
         assert_eq!(
             nzbrush_core::storage::article_buf_pool_stats().retained_bytes,
             0
+        );
+    }
+
+    #[test]
+    fn build_stage_timings_maps_postproc_perf_milliseconds_to_seconds() {
+        let pp = PostProcPerfSnapshot {
+            par2_verify_ms: 1_500,
+            sfv_rar_verify_ms: 400,
+            completeness_ms: 200,
+            par2_repair_ms: 3_100,
+            unpack_ms: 4_900,
+            publish_ms: 1_250,
+            script_ms: 2_000,
+            ..Default::default()
+        };
+        let timings = build_stage_timings(12, &pp);
+        assert_eq!(
+            timings,
+            StageTimings {
+                download_secs: 12,
+                verify_secs: 2,
+                repair_secs: 3,
+                unpack_secs: 4,
+                move_secs: 1,
+                script_secs: 2,
+            }
         );
     }
 }

@@ -1433,11 +1433,13 @@ impl NzbEngine {
                     extra_db_us,
                     is_completed,
                 );
+                let stage_timings = perf_telemetry::build_stage_timings(download_time, &pp_perf);
                 self.record_history_entry_with_perf(
                     &job,
                     download_time,
                     pp_time,
                     Some(perf.clone()),
+                    Some(stage_timings),
                 )?;
                 if is_completed {
                     self.completed_since_idle.fetch_add(1, Ordering::SeqCst);
@@ -1840,6 +1842,7 @@ impl NzbEngine {
             let mut last_fired_key: Option<(i16, i16, i8, i8)> = None;
             let mut last_retention_key = None;
             let mut last_expiry_check_key: Option<(i16, i16, i8, i8)> = None;
+            let mut last_telemetry_sample: Option<Instant> = None;
             let expiry_dispatch_in_flight = Arc::new(AtomicBool::new(false));
             let mut expiry_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
@@ -1849,6 +1852,13 @@ impl NzbEngine {
                 let notified = sch_eng.queue_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                if last_telemetry_sample
+                    .map(|t| t.elapsed() >= telemetry_ring::TELEMETRY_SAMPLE_INTERVAL)
+                    .unwrap_or(true)
+                {
+                    sch_eng.record_telemetry_sample();
+                    last_telemetry_sample = Some(Instant::now());
+                }
                 let now = Timestamp::now();
                 sch_eng.update_quota(Timestamp::now, 0, false, false);
                 let zdt = Offset::UTC.to_datetime(now);
