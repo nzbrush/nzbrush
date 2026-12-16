@@ -139,26 +139,26 @@ pub async fn serve(
 ) -> Result<()> {
     tokio::pin!(stop);
     loop {
-        let mut cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
-        if let Some(ref h) = opts.host {
-            cfg.host = h.clone();
-        }
-        if let Some(p) = opts.port {
-            cfg.port = p;
-        }
+        let cfg = load_or_default_config(Some(&opts.config_path), &opts.data_dir)?;
+        let effective_host = opts.host.as_deref().unwrap_or(&cfg.host);
+        let effective_port = opts.port.unwrap_or(cfg.port);
         let logging_rt = nzbrush_core::logging::init_global_logging(
             &cfg.logging,
             cfg.effective_log_dir(),
             nzbrush_core::logging::ConsoleSink::Stdout,
             None,
         );
-        let bind_addr = bind_address(&cfg);
+        let bind_addr = bind_address_parts(effective_host, effective_port);
         let log_file_display = logging_rt.log_file_path();
         let log_to_file = cfg.logging.log_to_file;
         let log_level_label =
             nzbrush_core::logging::log_level_name(cfg.logging.clamped_log_level());
-        let engine = NzbEngine::with_config_path(cfg, opts.config_path.clone())?;
-        engine.set_listener_overrides(opts.host.is_some(), opts.port.is_some());
+        let engine = NzbEngine::with_config_path_and_listener_overrides(
+            cfg,
+            opts.config_path.clone(),
+            opts.host.clone(),
+            opts.port,
+        )?;
         engine.attach_logging_runtime(logging_rt.clone());
         tracing::info!(
             component = "host",
@@ -173,6 +173,9 @@ pub async fn serve(
         let api = ApiState::new(engine.clone());
         let (http_addr, server_handle, listener_guard) = if opts.http {
             let (addr, handle) = spawn_http_server_with_state(api.clone(), &bind_addr).await?;
+            if opts.port == Some(0) {
+                engine.set_runtime_listener_overrides(opts.host.clone(), Some(addr.port()));
+            }
             let guard = RuntimeListenerGuard::publish(&opts.data_dir, addr);
             tracing::info!("NZBrush listening on http://{}", addr);
             (Some(addr), Some(handle), guard)
@@ -260,13 +263,18 @@ pub fn load_or_default_config(config_path: Option<&Path>, data_dir: &Path) -> Re
 }
 
 /// `host:port` to bind, with brackets around a bare IPv6 host.
-fn bind_address(cfg: &Config) -> String {
-    let raw_host = cfg.host.trim();
+fn bind_address_parts(host: &str, port: u16) -> String {
+    let raw_host = host.trim();
     if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']')) {
-        format!("[{raw_host}]:{}", cfg.port)
+        format!("[{raw_host}]:{port}")
     } else {
-        format!("{raw_host}:{}", cfg.port)
+        format!("{raw_host}:{port}")
     }
+}
+
+#[cfg(test)]
+fn bind_address(cfg: &Config) -> String {
+    bind_address_parts(&cfg.host, cfg.port)
 }
 
 #[cfg(test)]
@@ -368,5 +376,149 @@ mod tests {
             None,
             "runtime listener file must be removed after clean shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_listener_overrides_do_not_overwrite_persisted_toml_on_save_or_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let config_path = tmp.path().join("nzbrush.toml");
+
+        // Reserve an ephemeral free port to represent the original persisted TOML port.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let original_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = Config::with_base_dir(&data_dir);
+        cfg.api_key = "host-cli-override-test".into();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = original_port;
+        cfg.save_toml(&config_path).unwrap();
+
+        // 1. Start with temporary CLI host/port overrides (e.g., --host 0.0.0.0 --port 0).
+        let override_opts = ServeOptions {
+            config_path: config_path.clone(),
+            data_dir: data_dir.clone(),
+            host: Some("0.0.0.0".into()),
+            port: Some(0),
+            http: true,
+        };
+        let (step_tx, mut steps) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let run = serve(
+            &override_opts,
+            async {
+                let _ = stop_rx.await;
+            },
+            move |step| {
+                let _ = step_tx.send(step);
+            },
+        );
+        let drive = async move {
+            let Lifecycle::Started(first) = next_step(&mut steps).await else {
+                panic!("expected Started");
+            };
+            let active_port = first.http_addr.expect("expected active listener").port();
+            assert_ne!(active_port, 0);
+
+            // get_config exposes the active runtime overrides and flags them as CLI-overridden.
+            let get_cfg = call_api(
+                &first.api,
+                HashMap::from([("mode".to_string(), "get_config".to_string())]),
+                None,
+            )
+            .await;
+            assert_eq!(get_cfg.status, 200);
+            let misc = &get_cfg.body["config"]["misc"];
+            assert_eq!(misc["host"], "0.0.0.0");
+            assert_eq!(misc["port"], active_port);
+            let overridden: Vec<&str> = misc["cli_overridden_fields"]
+                .as_array()
+                .expect("cli_overridden_fields array")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(overridden, vec!["host", "port"]);
+
+            let st = call_api(
+                &first.api,
+                HashMap::from([("mode".to_string(), "status".to_string())]),
+                None,
+            )
+            .await;
+            assert_eq!(st.status, 200);
+            assert_eq!(st.body["status"]["localipv4"], "0.0.0.0");
+
+            // Save an unrelated setting through the API and trigger a restart (which calls persist_config).
+            let save_resp = call_api(
+                &first.api,
+                HashMap::from([
+                    ("mode".to_string(), "set_config".to_string()),
+                    ("section".to_string(), "misc".to_string()),
+                    ("keyword".to_string(), "bandwidth_max".to_string()),
+                    ("value".to_string(), "50M".to_string()),
+                ]),
+                None,
+            )
+            .await;
+            assert_eq!(save_resp.status, 200, "{:?}", save_resp.body);
+
+            let restart_resp = call_api(
+                &first.api,
+                HashMap::from([("mode".to_string(), "restart".to_string())]),
+                None,
+            )
+            .await;
+            assert_eq!(restart_resp.status, 200, "{:?}", restart_resp.body);
+            assert!(matches!(next_step(&mut steps).await, Lifecycle::Restarting));
+            let Lifecycle::Started(_second) = next_step(&mut steps).await else {
+                panic!("expected Started after restart");
+            };
+
+            stop_tx.send(()).unwrap();
+            assert!(matches!(next_step(&mut steps).await, Lifecycle::Stopping));
+        };
+        let (res, _) = tokio::join!(run, drive);
+        res.unwrap();
+
+        // 2. Persisted TOML must still retain the original host/port alongside the saved bandwidth_max.
+        let saved = Config::load_toml(&config_path).unwrap();
+        assert_eq!(saved.host, "127.0.0.1");
+        assert_eq!(saved.port, original_port);
+        assert_eq!(saved.bandwidth_max_bps, 50 * 1024 * 1024);
+
+        // 3. Starting again WITHOUT CLI overrides restores the original persisted listener.
+        let restored_opts = ServeOptions {
+            config_path: config_path.clone(),
+            data_dir: data_dir.clone(),
+            host: None,
+            port: None,
+            http: true,
+        };
+        let (step_tx2, mut steps2) = mpsc::unbounded_channel();
+        let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+        let run2 = serve(
+            &restored_opts,
+            async {
+                let _ = stop_rx2.await;
+            },
+            move |step| {
+                let _ = step_tx2.send(step);
+            },
+        );
+        let drive2 = async move {
+            let Lifecycle::Started(running) = next_step(&mut steps2).await else {
+                panic!("expected Started without CLI overrides");
+            };
+            let bound = running.http_addr.expect("expected active listener");
+            assert_eq!(bound.ip().to_string(), "127.0.0.1");
+            assert_eq!(bound.port(), original_port);
+            assert!(running.engine.cli_overridden_fields().is_empty());
+
+            stop_tx2.send(()).unwrap();
+            assert!(matches!(next_step(&mut steps2).await, Lifecycle::Stopping));
+        };
+        let (res2, _) = tokio::join!(run2, drive2);
+        res2.unwrap();
     }
 }

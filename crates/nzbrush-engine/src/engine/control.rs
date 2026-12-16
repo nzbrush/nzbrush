@@ -1380,16 +1380,35 @@ impl NzbEngine {
     // Ingestion Entrypoints
 
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, None, Arc::new(OriginHttpScheduler::default()))
+        Self::new_inner(
+            cfg,
+            None,
+            Arc::new(OriginHttpScheduler::default()),
+            None,
+            None,
+        )
     }
 
     /// Construct an engine bound to a TOML configuration path so runtime config mutations persist
     /// across restarts.
     pub fn with_config_path(cfg: Config, config_path: PathBuf) -> Result<Arc<Self>> {
+        Self::with_config_path_and_listener_overrides(cfg, config_path, None, None)
+    }
+
+    /// Construct an engine bound to a TOML configuration path while keeping external CLI/env
+    /// listener overrides separate from the persisted `Config` values.
+    pub fn with_config_path_and_listener_overrides(
+        cfg: Config,
+        config_path: PathBuf,
+        host_override: Option<String>,
+        port_override: Option<u16>,
+    ) -> Result<Arc<Self>> {
         Self::new_inner(
             cfg,
             Some(config_path),
             Arc::new(OriginHttpScheduler::default()),
+            host_override,
+            port_override,
         )
     }
 
@@ -1398,13 +1417,15 @@ impl NzbEngine {
         cfg: Config,
         http_scheduler: Arc<OriginHttpScheduler>,
     ) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, None, http_scheduler)
+        Self::new_inner(cfg, None, http_scheduler, None, None)
     }
 
     fn new_inner(
         mut cfg: Config,
         config_path: Option<PathBuf>,
         http_scheduler: Arc<OriginHttpScheduler>,
+        host_override: Option<String>,
+        port_override: Option<u16>,
     ) -> Result<Arc<Self>> {
         normalize_loaded_indexers(&mut cfg);
         if cfg.rss_rate_secs.is_none()
@@ -1480,8 +1501,8 @@ impl NzbEngine {
             startup_host,
             startup_port,
             startup_url_base,
-            cli_host_override: AtomicBool::new(false),
-            cli_port_override: AtomicBool::new(false),
+            cli_host_override: Mutex::new(host_override),
+            cli_port_override: Mutex::new(port_override),
             pending_postproc: Mutex::new(HashMap::new()),
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),

@@ -76,6 +76,8 @@ fn opt_redacted_url(u: &Option<String>) -> String {
 
 fn build_misc_config_map(
     cfg: &Config,
+    effective_host: &str,
+    effective_port: u16,
     pending_restart_fields: &[&'static str],
     cli_overridden_fields: &[&'static str],
 ) -> Map<String, Value> {
@@ -86,8 +88,8 @@ fn build_misc_config_map(
         "script_dir": opt_path_str(&cfg.script_dir),
         "dirscan_dir": opt_path_str(&cfg.watch_dir),
         "nzb_backup_dir": opt_path_str(&cfg.nzb_backup_dir),
-        "host": cfg.host,
-        "port": cfg.port,
+        "host": effective_host,
+        "port": effective_port,
         "url_base": cfg.url_base,
         "allow_incomplete_nzb": cfg.allow_incomplete_nzb,
         "direct_write": cfg.direct_write,
@@ -385,6 +387,8 @@ pub(in super::super) fn handle_get_config(
     let matches_kw = |name: &str| keyword.is_none_or(|kw| name.eq_ignore_ascii_case(kw));
     let pending_restart_fields = engine.pending_restart_fields();
     let cli_overridden_fields = engine.cli_overridden_fields();
+    let effective_host = engine.effective_host();
+    let effective_port = engine.effective_port();
 
     let mut root = Map::new();
     match section.as_deref() {
@@ -394,6 +398,8 @@ pub(in super::super) fn handle_get_config(
                 filter_object_keyword(
                     Value::Object(build_misc_config_map(
                         cfg,
+                        &effective_host,
+                        effective_port,
                         &pending_restart_fields,
                         &cli_overridden_fields,
                     )),
@@ -490,6 +496,8 @@ pub(in super::super) fn handle_get_config(
                 "misc".into(),
                 Value::Object(build_misc_config_map(
                     cfg,
+                    &effective_host,
+                    effective_port,
                     &pending_restart_fields,
                     &cli_overridden_fields,
                 )),

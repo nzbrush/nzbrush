@@ -511,10 +511,11 @@ pub struct NzbEngine {
     startup_host: String,
     startup_port: u16,
     startup_url_base: String,
-    /// Whether `host` / `port` are pinned by external CLI flags or environment overrides so
-    /// restarting with the same launch args will not apply config changes to those fields.
-    cli_host_override: AtomicBool,
-    cli_port_override: AtomicBool,
+    /// Runtime-only listener overrides from external CLI flags or environment variables.
+    /// Stored separately from `self.config` so persisting config changes never overwrites the
+    /// saved `host`/`port` in `nzbrush.toml`.
+    cli_host_override: Mutex<Option<String>>,
+    cli_port_override: Mutex<Option<u16>>,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
     /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
@@ -1075,23 +1076,45 @@ impl NzbEngine {
         self.open_handles_capacity.load(Ordering::Acquire)
     }
 
+    /// Record runtime-only `host` and/or `port` values pinned by external CLI flags or
+    /// environment overrides, without mutating the persisted `Config` values.
+    pub fn set_runtime_listener_overrides(&self, host: Option<String>, port: Option<u16>) {
+        *self.cli_host_override.lock() = host;
+        *self.cli_port_override.lock() = port;
+    }
+
     /// Record whether `host` and/or `port` are pinned by external CLI flags or environment
-    /// overrides.
+    /// overrides (using the engine's startup host/port as the active runtime override values).
     pub fn set_listener_overrides(&self, host_overridden: bool, port_overridden: bool) {
+        self.set_runtime_listener_overrides(
+            host_overridden.then(|| self.startup_host.clone()),
+            port_overridden.then_some(self.startup_port),
+        );
+    }
+
+    /// Effective runtime listen host (CLI/env override if active, otherwise persisted config host).
+    pub fn effective_host(&self) -> String {
         self.cli_host_override
-            .store(host_overridden, Ordering::Release);
+            .lock()
+            .clone()
+            .unwrap_or_else(|| self.config.lock().host.clone())
+    }
+
+    /// Effective runtime listen port (CLI/env override if active, otherwise persisted config port).
+    pub fn effective_port(&self) -> u16 {
         self.cli_port_override
-            .store(port_overridden, Ordering::Release);
+            .lock()
+            .unwrap_or_else(|| self.config.lock().port)
     }
 
     /// Return listener config field names currently pinned by external CLI/environment overrides,
     /// in deterministic order.
     pub fn cli_overridden_fields(&self) -> Vec<&'static str> {
         let mut fields = Vec::new();
-        if self.cli_host_override.load(Ordering::Acquire) {
+        if self.cli_host_override.lock().is_some() {
             fields.push("host");
         }
-        if self.cli_port_override.load(Ordering::Acquire) {
+        if self.cli_port_override.lock().is_some() {
             fields.push("port");
         }
         fields
@@ -1104,10 +1127,10 @@ impl NzbEngine {
     pub fn pending_restart_fields(&self) -> Vec<&'static str> {
         let cfg = self.config.lock();
         let mut fields = Vec::new();
-        if !self.cli_host_override.load(Ordering::Acquire) && cfg.host.trim() != self.startup_host {
+        if self.cli_host_override.lock().is_none() && cfg.host.trim() != self.startup_host {
             fields.push("host");
         }
-        if !self.cli_port_override.load(Ordering::Acquire) && cfg.port != self.startup_port {
+        if self.cli_port_override.lock().is_none() && cfg.port != self.startup_port {
             fields.push("port");
         }
         if normalize_url_base_str(&cfg.url_base) != self.startup_url_base {

@@ -112,7 +112,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "internetbandwidth": Value::Null,
         "active_socks5_proxy": cfg.proxy.socks5_url.as_deref().map(redact_url_secrets),
         "proxy": web_api::proxy_to_safe_json(&cfg.proxy),
-        "localipv4": cfg.host,
+        "localipv4": engine.effective_host(),
         "publicipv4": Value::Null,
         "ipv6": Value::Null,
         "dnslookup": false,
