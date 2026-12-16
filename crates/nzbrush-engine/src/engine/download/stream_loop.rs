@@ -273,9 +273,8 @@ impl NzbEngine {
 
         let mut par2_pending_files: usize = pending_files.iter().filter(|(_, f)| f.is_par2).count();
 
-        let (work_tx_inner, work_rx) =
-            mpsc::channel::<(DynamicWorkItem, Option<i64>)>(pipeline_limits.work_cap);
-        let mut work_tx: Option<mpsc::Sender<(DynamicWorkItem, Option<i64>)>> = Some(work_tx_inner);
+        let (work_tx_inner, work_rx) = mpsc::channel(pipeline_limits.work_cap);
+        let mut work_tx = Some(work_tx_inner);
         let (res_tx, mut rx) = mpsc::channel::<FetchWorkResult>(pipeline_limits.result_cap);
 
         let stream_opts = FetchStreamOptions {
@@ -292,7 +291,7 @@ impl NzbEngine {
         let control_for_stream = control.clone();
         let stream_handle = tokio::spawn(async move {
             pool_clone
-                .fetch_stream_by_file(work_rx, stream_opts, res_tx, control_for_stream)
+                .fetch_stream_ordered(work_rx, stream_opts, res_tx, control_for_stream)
                 .await
         });
 
@@ -303,6 +302,15 @@ impl NzbEngine {
         let mut ready_to_send: VecDeque<(DynamicWorkItem, usize)> = VecDeque::new();
         let mut in_flight_budget_bytes: usize = 0;
         let mut in_flight_segments: usize = 0;
+        // Use the same predicate on both sides of the dispatch pump so the
+        // post-dispatch immediate admission check cannot spin.
+        let waiting_order = |du: &super::DirectUnpackSession, empty: bool, inflight: usize| {
+            if empty && inflight < effective_max_conns.min(wire_max_inflight) {
+                du.waiting_order()
+            } else {
+                None
+            }
+        };
         let mut budget_blocked_since: Option<(Instant, BudgetBlockReasons)> = None;
         let mut file_admission_blocked_since: Option<Instant> = None;
 
@@ -501,8 +509,12 @@ impl NzbEngine {
                     && ready_to_send.len() < pipeline_limits.ready_queue_cap
                     && !pending_files.is_empty()
                 {
-                    let admit_snap =
-                        admission::classify_active_files(&active_files, &dispatch_meta, &control);
+                    let (admit_snap, unpack_credit) = admission::classify_active_files(
+                        &active_files,
+                        &dispatch_meta,
+                        &control,
+                        waiting_order(&du_session, ready_to_send.is_empty(), in_flight_segments),
+                    );
                     let disk_bp_for_admit = disk_coord
                         .queue_budget(awaiting_fail_fast_for_admit)
                         .disk_backpressured;
@@ -615,12 +627,25 @@ impl NzbEngine {
                         && active_files.len() > pre_active_len
                     {
                         telemetry.record(TelemetryEvent::ExtraAdmission);
+                        if unpack_credit
+                            && admit_snap.normal_active + 1 == admission_policy.max_active_files
+                        {
+                            telemetry.du_lookahead_admissions += 1;
+                        }
                     }
-                    disk_coord.observe_admission_snapshot(admission::classify_active_files(
-                        &active_files,
-                        &dispatch_meta,
-                        &control,
-                    ));
+                    disk_coord.observe_admission_snapshot(
+                        admission::classify_active_files(
+                            &active_files,
+                            &dispatch_meta,
+                            &control,
+                            waiting_order(
+                                &du_session,
+                                ready_to_send.is_empty(),
+                                in_flight_segments,
+                            ),
+                        )
+                        .0,
+                    );
                 }
 
                 if early_outcome.is_some() {
@@ -663,7 +688,10 @@ impl NzbEngine {
                             let meta_ref = dispatch_meta.get(work.item.id);
                             (meta_ref.post_date, meta_ref.file_index)
                         };
-                        match tx.try_send((work, date)) {
+                        let hint = active_files
+                            .get(&dispatched_fidx)
+                            .and_then(|af| du_session.article_hint(af.order_idx));
+                        match tx.try_send((work, date, hint)) {
                             Ok(()) => {
                                 dispatched_this_step += 1;
                                 if let Some(af) = active_files.get_mut(&dispatched_fidx) {
@@ -686,12 +714,12 @@ impl NzbEngine {
                                     in_flight_budget_bytes,
                                 ));
                             }
-                            Err(mpsc::error::TrySendError::Full((work, _))) => {
+                            Err(mpsc::error::TrySendError::Full((work, _, _))) => {
                                 telemetry.record(TelemetryEvent::WorkChanFullHit);
                                 ready_to_send.push_front((work, budget));
                                 break;
                             }
-                            Err(mpsc::error::TrySendError::Closed((work, _))) => {
+                            Err(mpsc::error::TrySendError::Closed((work, _, _))) => {
                                 let meta = dispatch_meta.remove(work.item.id);
                                 if let Some(af) = active_files.get_mut(&meta.file_index) {
                                     af.undispatched_segments =
@@ -763,8 +791,12 @@ impl NzbEngine {
                 can_dispatch_work: disk_ok_for_wait,
                 disk_backpressured: disk_bp_for_wait,
             } = disk_coord.queue_budget(awaiting_fail_fast_for_wait);
-            let post_snapshot =
-                admission::classify_active_files(&active_files, &dispatch_meta, &control);
+            let (post_snapshot, _) = admission::classify_active_files(
+                &active_files,
+                &dispatch_meta,
+                &control,
+                waiting_order(&du_session, ready_to_send.is_empty(), in_flight_segments),
+            );
             telemetry.record(TelemetryEvent::DrainingFiles(post_snapshot.draining));
             disk_coord.observe_admission_snapshot(post_snapshot);
 
@@ -1930,6 +1962,7 @@ impl NzbEngine {
         drop(decode_tasks);
         let summary = stream_handle.await.unwrap_or_default();
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
+        telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
         self.record_provider_warnings_for_job(job, &summary.provider_warnings);
 

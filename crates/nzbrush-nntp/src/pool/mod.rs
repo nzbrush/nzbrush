@@ -76,6 +76,30 @@ pub struct DynamicWorkItem {
     pub excluded_servers: Vec<String>,
 }
 
+/// A live consumer cursor, shared only within one stream. Order is the logical
+/// feed position, independent of the NZB file index or recycled article ID.
+#[derive(Clone, Debug)]
+pub struct OrderedArticleHint {
+    pub order: usize,
+    pub cursor: Arc<OrderedConsumer>,
+}
+
+#[derive(Debug, Default)]
+pub struct OrderedConsumer {
+    next_needed: AtomicUsize,
+    promoted: AtomicUsize,
+}
+
+impl OrderedConsumer {
+    pub fn advance_to(&self, order: usize) {
+        self.next_needed.store(order, Ordering::Relaxed);
+    }
+
+    pub fn promoted_retries(&self) -> usize {
+        self.promoted.load(Ordering::Relaxed)
+    }
+}
+
 /// Fine-grained stop controls for streaming article fetches.
 ///
 /// - `stop_sending`: immediately prevents workers from dequeuing or writing any new `BODY`

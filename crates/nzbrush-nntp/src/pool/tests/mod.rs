@@ -926,6 +926,7 @@ pub(super) fn make_test_queued_item(
     num_providers: usize,
 ) -> DynamicQueuedItem {
     DynamicQueuedItem {
+        order_hint: None,
         item: make_work_item(id, message_id, 0),
         group: None,
         post_date: None,

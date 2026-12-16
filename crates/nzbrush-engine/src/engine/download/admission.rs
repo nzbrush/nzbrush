@@ -68,7 +68,8 @@ pub(super) fn classify_active_files(
     active_files: &HashMap<usize, ActiveFileState>,
     dispatch_meta: &SegmentDispatchSlab,
     control: &StreamControl,
-) -> FileAdmissionSnapshot {
+    waiting_order: Option<usize>,
+) -> (FileAdmissionSnapshot, bool) {
     let mut nntp_retrying_files: Vec<usize> = Vec::new();
     if control.has_retrying_work() {
         control.for_each_retrying_work_id(|work_id| {
@@ -78,19 +79,36 @@ pub(super) fn classify_active_files(
         });
     }
     let mut draining = 0usize;
+    let mut unpack_credit = false;
     for af in active_files.values() {
         let has_nntp_retry =
             !nntp_retrying_files.is_empty() && nntp_retrying_files.contains(&af.file.file_index);
+        // At most one additional tail can qualify: the exact gap in the
+        // unpack feed. Keep the normal retry, RAM and admission limits.
+        let unpack_tail = waiting_order == Some(af.order_idx)
+            && (3..=4).contains(&af.remaining_segments)
+            && af.undispatched_segments == 0
+            && af.pending_retry_segments == 0
+            && !has_nntp_retry
+            && af.assembler.cached_bytes() <= DRAINING_MAX_CACHED_BYTES
+            && !af.file.is_par2
+            && nzbrush_core::archive::parse_rar_volume_name(&af.file.filename).is_some();
         if is_file_draining(af, has_nntp_retry) {
+            draining += 1;
+        } else if unpack_tail {
+            unpack_credit = true;
             draining += 1;
         }
     }
     let total_files = active_files.len();
-    FileAdmissionSnapshot {
-        normal_active: total_files.saturating_sub(draining),
-        draining,
-        total_files,
-    }
+    (
+        FileAdmissionSnapshot {
+            normal_active: total_files.saturating_sub(draining),
+            draining,
+            total_files,
+        },
+        unpack_credit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

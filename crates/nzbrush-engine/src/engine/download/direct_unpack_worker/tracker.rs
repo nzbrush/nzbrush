@@ -354,6 +354,7 @@ pub(super) struct ActiveWorker {
     pub(super) shared: Arc<WorkerShared>,
     pub(super) done_rx: Option<oneshot::Receiver<WorkerExit>>,
     pub(super) progress: Arc<AtomicUsize>,
+    pub(super) cursor: Arc<nzbrush_nntp::pool::OrderedConsumer>,
     pub(super) _barrier: Arc<DirectUnpackWorkerBarrier>,
 }
 

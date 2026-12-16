@@ -468,7 +468,7 @@ impl ProviderPool {
 
         let summary = shared_pool
             .fetch_dynamic_inner(work_rx, options, result_tx, control, move |w| {
-                (w, post_date)
+                (w, post_date, None)
             })
             .await;
         drop(sync_guard);

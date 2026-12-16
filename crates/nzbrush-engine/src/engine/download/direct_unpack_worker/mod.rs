@@ -303,6 +303,11 @@ impl DirectUnpackSession {
                     shared,
                     done_rx: Some(done_rx),
                     progress,
+                    cursor: {
+                        let cursor = Arc::new(nzbrush_nntp::pool::OrderedConsumer::default());
+                        cursor.advance_to(next_du_order);
+                        cursor
+                    },
                     _barrier: barrier,
                 }),
             },
@@ -353,6 +358,31 @@ impl DirectUnpackSession {
 
     pub(in crate::engine::download) fn is_enabled(&self) -> bool {
         self.worker.is_some()
+    }
+
+    // This is the first gap in the ordered input, not the count of volumes
+    // already extracted. Paused sessions rebuild it from their resume cursor.
+    pub(super) fn article_hint(
+        &self,
+        order: usize,
+    ) -> Option<nzbrush_nntp::pool::OrderedArticleHint> {
+        self.worker
+            .as_ref()
+            .map(|worker| nzbrush_nntp::pool::OrderedArticleHint {
+                order,
+                cursor: Arc::clone(&worker.cursor),
+            })
+    }
+
+    pub(super) fn promoted_retries(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(0, |w| w.cursor.promoted_retries())
+    }
+
+    pub(super) fn waiting_order(&self) -> Option<usize> {
+        let worker = self.worker.as_ref()?;
+        (worker.shared.queued_vols.load(Ordering::Relaxed) == 0).then_some(self.next_du_order)
     }
 
     fn progress_handle(&self) -> Option<Arc<AtomicUsize>> {
@@ -493,6 +523,9 @@ impl DirectUnpackSession {
         while let Some(path) = self.completed_for_du.remove(&self.next_du_order) {
             let order_idx = self.next_du_order;
             self.next_du_order += 1;
+            if let Some(worker) = &self.worker {
+                worker.cursor.advance_to(self.next_du_order);
+            }
             let known_sz = self.completed_sizes.remove(&order_idx);
             let trigger_filename = self
                 .trigger_filenames

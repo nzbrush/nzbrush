@@ -531,3 +531,82 @@ async fn cross_job_handle_contention_records_file_admission_blocked_time() {
         snap_b.file_admission_blocked_us
     );
 }
+
+#[tokio::test]
+async fn unpack_frontier_releases_one_hdd_slot_while_three_articles_are_slow() {
+    use nzbrush_core::archive::create_rar4_volumes_real;
+    let dir = tempfile::tempdir().unwrap();
+    let part = 64 * 1024;
+    let data = deterministic_payload(837, 7 * part * 7 / 2);
+    let names: Vec<_> = (1..=7).map(|i| format!("demo.part{i}.rar")).collect();
+    let files =
+        create_rar4_volumes_real(&[("video.mkv", &data)], dir.path(), &names, false, None).unwrap();
+    let blobs: Vec<_> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let specs: Vec<_> = names
+        .iter()
+        .zip(&blobs)
+        .map(|(n, b)| (n.as_str(), b.as_slice(), part))
+        .collect();
+    let (xml, bodies, mids) = build_yenc_nzb("du_tail", &specs);
+    assert!(mids.iter().all(|m| m.len() == 4));
+    for enabled in [false, true] {
+        let gated = mids[..6]
+            .iter()
+            .flat_map(|m| m[1..].iter().cloned())
+            .collect::<Vec<_>>();
+        let srv = MockNntpTestServer::builder(bodies.clone())
+            .gate_mids(gated.clone())
+            .spawn()
+            .await;
+        let engine = TestEngine::builder()
+            .direct_write(true)
+            .direct_unpack(enabled)
+            .default_pp(PostProcessLevel::Delete)
+            .server(&srv, 24)
+            .configure(|cfg| {
+                cfg.storage_io_profile = StorageIoProfile::Hdd;
+                cfg.max_open_file_handles = 16;
+                cfg.articles_per_request = 1;
+                cfg.max_inflight_articles = 256;
+            })
+            .build();
+        let id = engine
+            .add_nzb("du_tail.nzb", &xml, AddJobOptions::default())
+            .await;
+        let bg = Arc::<NzbEngine>::clone(&engine);
+        let task = tokio::spawn(async move { bg.download_next_job().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for mid in &gated {
+                srv.wait_for_hit(mid).await;
+            }
+        })
+        .await
+        .expect("initial six volumes should be in flight");
+        let wait = if enabled {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(80)
+        };
+        let started = tokio::time::timeout(wait, srv.wait_for_hit(&mids[6][0]))
+            .await
+            .is_ok();
+        srv.release_all();
+        assert_eq!(
+            started, enabled,
+            "only the unpack gap can release a slot here"
+        );
+        task.await.unwrap().unwrap();
+        engine.run_until_idle().await.unwrap();
+        let hist = engine.assert_history_completed(&id);
+        let output = Path::new(&hist.storage);
+        let file = if output.is_file() {
+            output.to_owned()
+        } else {
+            output.join("video.mkv")
+        };
+        assert!(std::fs::read(file).unwrap() == data);
+        for mid in mids.iter().flatten() {
+            assert_eq!(srv.request_count_for(mid), 1);
+        }
+    }
+}

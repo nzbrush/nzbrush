@@ -13,6 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
+type OrderedArticle = (
+    DynamicWorkItem,
+    Option<i64>,
+    Option<super::OrderedArticleHint>,
+);
+
 impl ProviderPool {
     /// Fetch a stream of articles using per-connection sliding-window pipelining across
     /// priority-grouped providers.
@@ -75,7 +81,7 @@ impl ProviderPool {
         let auth_err_tx = result_tx.clone();
         let mut summary = self
             .fetch_dynamic_inner(work_rx, options, result_tx, control, move |w| {
-                (w, default_date)
+                (w, default_date, None)
             })
             .await;
 
@@ -123,7 +129,7 @@ impl ProviderPool {
     ) -> FetchStreamSummary {
         let default_date = options.post_date;
         self.fetch_dynamic_inner(work_rx, options, result_tx, control, move |w| {
-            (w, default_date)
+            (w, default_date, None)
         })
         .await
     }
@@ -133,6 +139,20 @@ impl ProviderPool {
     pub async fn fetch_stream_by_file(
         self: &Arc<Self>,
         work_rx: mpsc::Receiver<(DynamicWorkItem, Option<i64>)>,
+        options: FetchStreamOptions,
+        result_tx: mpsc::Sender<FetchWorkResult>,
+        control: StreamControl,
+    ) -> FetchStreamSummary {
+        self.fetch_dynamic_inner(work_rx, options, result_tx, control, |(w, date)| {
+            (w, date, None)
+        })
+        .await
+    }
+
+    /// Like fetch_stream_by_file, with an optional ordered consumer for retry scheduling.
+    pub async fn fetch_stream_ordered(
+        self: &Arc<Self>,
+        work_rx: mpsc::Receiver<OrderedArticle>,
         options: FetchStreamOptions,
         result_tx: mpsc::Sender<FetchWorkResult>,
         control: StreamControl,
@@ -151,12 +171,12 @@ impl ProviderPool {
     ) -> FetchStreamSummary
     where
         W: Send + 'static,
-        F: Fn(W) -> (DynamicWorkItem, Option<i64>) + Send + 'static,
+        F: Fn(W) -> OrderedArticle + Send + 'static,
     {
         let mut summary = FetchStreamSummary::default();
         if control.is_stop_sending() {
             while let Ok(w) = work_rx.try_recv() {
-                let (w, _) = split(w);
+                let (w, _, _) = split(w);
                 summary.cancelled_items.push(w.item);
             }
             return summary;
@@ -173,7 +193,7 @@ impl ProviderPool {
             );
             summary.required_failure = Some(rf);
             while let Ok(w) = work_rx.try_recv() {
-                let (w, _) = split(w);
+                let (w, _, _) = split(w);
                 summary.cancelled_items.push(w.item);
             }
             return summary;
@@ -193,7 +213,7 @@ impl ProviderPool {
             );
             summary.temporary_unavailable = Some(tu);
             while let Ok(w) = work_rx.try_recv() {
-                let (w, _) = split(w);
+                let (w, _, _) = split(w);
                 summary.cancelled_items.push(w.item);
             }
             return summary;
@@ -228,7 +248,7 @@ impl ProviderPool {
                 );
                 summary.temporary_unavailable = Some(tu);
                 while let Ok(w) = work_rx.try_recv() {
-                    let (w, _) = split(w);
+                    let (w, _, _) = split(w);
                     summary.cancelled_items.push(w.item);
                 }
                 return summary;
@@ -246,7 +266,7 @@ impl ProviderPool {
                 );
                 summary.auth_failure = Some(af);
                 while let Ok(w) = work_rx.try_recv() {
-                    let (w, _) = split(w);
+                    let (w, _, _) = split(w);
                     summary.cancelled_items.push(w.item);
                 }
                 return summary;
@@ -257,7 +277,7 @@ impl ProviderPool {
             );
             let err = NntpError::ConnectFailed("No enabled/available NNTP servers".into());
             while let Some(w) = work_rx.recv().await {
-                let (w, _) = split(w);
+                let (w, _, _) = split(w);
                 if control.is_stop_sending() {
                     summary.cancelled_items.push(w.item);
                     continue;
@@ -408,7 +428,7 @@ impl ProviderPool {
                 };
 
                 let mut recv_buf: Vec<W> = Vec::with_capacity(FEEDER_BATCH_CAP);
-                let mut pending_intake: VecDeque<(DynamicWorkItem, Option<i64>)> =
+                let mut pending_intake: VecDeque<OrderedArticle> =
                     VecDeque::with_capacity(FEEDER_BATCH_CAP);
                 let mut batch_wakes = vec![GroupBatchWake::default(); all_states.len()];
 
@@ -431,7 +451,7 @@ impl ProviderPool {
 
                     let has_clean_items = pending_intake
                         .iter()
-                        .any(|(w, d)| *d == stream_post_date && w.excluded_servers.is_empty());
+                        .any(|(w, d, _)| *d == stream_post_date && w.excluded_servers.is_empty());
                     let (common_rf, common_tu) = if has_clean_items {
                         let rf = feeder_pool
                             .required_provider_unavailable(stream_post_date, &stream_excluded);
@@ -450,7 +470,7 @@ impl ProviderPool {
                     // `excluded_servers.is_empty()`) under a single group mutex hold.
                     if common_rf.is_none()
                         && common_tu.is_none()
-                        && pending_intake.front().is_some_and(|(w, d)| {
+                        && pending_intake.front().is_some_and(|(w, d, _)| {
                             *d == stream_post_date && w.excluded_servers.is_empty()
                         })
                     {
@@ -467,14 +487,16 @@ impl ProviderPool {
                                 }
                                 let g_size = all_sizes[g];
                                 while !is_dynamic_stop_sending(&control, &internal_stop) {
-                                    let is_clean = pending_intake.front().is_some_and(|(w, d)| {
-                                        *d == stream_post_date && w.excluded_servers.is_empty()
-                                    });
+                                    let is_clean =
+                                        pending_intake.front().is_some_and(|(w, d, _)| {
+                                            *d == stream_post_date && w.excluded_servers.is_empty()
+                                        });
                                     if !is_clean {
                                         break;
                                     }
-                                    let (w, _) = pending_intake.pop_front().unwrap();
+                                    let (w, _, order_hint) = pending_intake.pop_front().unwrap();
                                     st.queue.push_back(DynamicQueuedItem {
+                                        order_hint,
                                         item: w.item,
                                         group: w.group.or_else(|| default_group.clone()),
                                         post_date: stream_post_date,
@@ -513,7 +535,7 @@ impl ProviderPool {
                         }
                     }
 
-                    while let Some((w, date)) = pending_intake.pop_front() {
+                    while let Some((w, date, order_hint)) = pending_intake.pop_front() {
                         if is_dynamic_stop_sending(&control, &internal_stop) {
                             flush_batch_wakes(&mut batch_wakes);
                             all_states[0].lock().cancelled_out.push(w.item);
@@ -678,6 +700,7 @@ impl ProviderPool {
                                 }
                                 let w = pending.take().unwrap();
                                 let q = DynamicQueuedItem {
+                                    order_hint,
                                     item: w.item,
                                     group: w.group.or_else(|| default_group.clone()),
                                     post_date: effective_date,
@@ -693,7 +716,11 @@ impl ProviderPool {
                                     from_corrupt_failover: is_corrupt_failover,
                                     retry_guard: None,
                                 };
-                                st.queue.push_back(q);
+                                if is_corrupt_failover {
+                                    st.enqueue_retry(q);
+                                } else {
+                                    st.queue.push_back(q);
+                                }
                                 batch_wakes[g].pushed += 1;
                                 batch_wakes[g].idle_waiters = st.idle_waiters;
                                 batch_wakes[g].has_permit_waiters |= st.permit_waiters > 0;
@@ -839,11 +866,11 @@ impl ProviderPool {
                 flush_batch_wakes(&mut batch_wakes);
                 {
                     let mut st = all_states[0].lock();
-                    while let Some((w, _)) = pending_intake.pop_front() {
+                    while let Some((w, _, _)) = pending_intake.pop_front() {
                         st.cancelled_out.push(w.item);
                     }
                     while let Ok(w) = work_rx.try_recv() {
-                        let (w, _) = split(w);
+                        let (w, _, _) = split(w);
                         st.cancelled_out.push(w.item);
                     }
                     st.input_closed = true;
@@ -1210,6 +1237,7 @@ pub(super) type NextDynamicGroup = (
 pub(super) type TerminalErrorEntry = (FetchWorkItem, Option<(String, NntpError)>, Vec<String>);
 
 pub(super) struct DynamicQueuedItem {
+    pub(super) order_hint: Option<super::OrderedArticleHint>,
     pub(super) item: FetchWorkItem,
     pub(super) group: Option<String>,
     pub(super) post_date: Option<i64>,
@@ -1278,6 +1306,20 @@ pub(super) struct DynamicGroupState {
 }
 
 impl DynamicGroupState {
+    /// Keep the FIFO head ahead of any new retry so ordinary work always
+    /// advances. Never change provider eligibility, group rules or socket order.
+    fn enqueue_retry(&mut self, item: DynamicQueuedItem) {
+        if let Some(hint) = &item.order_hint {
+            if self.queue.len() > 1 && hint.cursor.next_needed.load(Ordering::Relaxed) == hint.order
+            {
+                hint.cursor.promoted.fetch_add(1, Ordering::Relaxed);
+                self.queue.insert(1, item);
+                return;
+            }
+        }
+        self.queue.push_back(item);
+    }
+
     pub(super) fn has_other_alive_provider(&self, p_idx: usize) -> bool {
         self.alive_providers
             .iter()
@@ -1845,7 +1887,7 @@ pub(super) fn route_dynamic_after_provider_done(
 ) {
     if st.has_untried_alive_provider(&item) {
         item.mark_retrying(control);
-        st.queue.push_back(item);
+        st.enqueue_retry(item);
         return;
     }
 
@@ -1867,6 +1909,7 @@ pub(super) fn route_dynamic_after_provider_done(
         {
             item.mark_retrying(control);
             let forwarded = DynamicQueuedItem {
+                order_hint: item.order_hint,
                 item: item.item,
                 group: item.group,
                 post_date: item.post_date,
@@ -1882,7 +1925,7 @@ pub(super) fn route_dynamic_after_provider_done(
                 from_corrupt_failover: item.from_corrupt_failover,
                 retry_guard: item.retry_guard,
             };
-            nst.queue.push_back(forwarded);
+            nst.enqueue_retry(forwarded);
             drop(nst);
             next_notify.notify_waiters();
             return;
@@ -1989,4 +2032,34 @@ pub(super) async fn emit_terminal_errors(
         }
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_retry_follows_live_cursor_without_displacing_fifo_head() {
+    use super::tests::{make_test_group_state, make_test_queued_item};
+    let mut group = make_test_group_state(&["p"], &[true], &[1]);
+    let cursor = Arc::new(super::OrderedConsumer::default());
+    cursor.advance_to(2);
+    let article = |id| {
+        let mut q = make_test_queued_item(id, "test", 1);
+        q.order_hint = Some(super::OrderedArticleHint {
+            order: id,
+            cursor: cursor.clone(),
+        });
+        q
+    };
+    group.queue.extend([article(5), article(6), article(7)]);
+    group.enqueue_retry(article(3));
+    group.enqueue_retry(article(2));
+    assert_eq!(group.pop_for_provider(0, None).unwrap().item.id, 5);
+    assert_eq!(group.pop_for_provider(0, None).unwrap().item.id, 2);
+    cursor.advance_to(4);
+    group.enqueue_retry(article(4));
+    group.enqueue_retry(article(1));
+    assert_eq!(cursor.promoted_retries(), 2);
+    assert_eq!(
+        group.queue.iter().map(|q| q.item.id).collect::<Vec<_>>(),
+        [6, 4, 7, 3, 1]
+    );
 }
