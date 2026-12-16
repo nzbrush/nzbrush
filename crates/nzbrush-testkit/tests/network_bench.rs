@@ -1,0 +1,455 @@
+//! Release benchmark and lightweight regression probes. See docs/BENCHMARKS.md.
+mod common;
+
+use common::{assert_job_completed_file_sha, EngineTestHarness};
+use nzbrush_core::{
+    archive::create_rar4_volumes_real, config::PostProcessLevel, nzb::NzbMeta,
+    par2::create_par2_set, storage::register_path_write_delay,
+};
+use nzbrush_nntp::protocol::dot_stuff_body;
+use nzbrush_testkit::fixtures::{
+    build_nzb_for_files, build_nzb_from_paths_with_meta, deterministic_bytes,
+    file_segment_message_ids, named_server_cfg, sha256_hex,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinSet,
+    time::{sleep_until, timeout, Instant},
+};
+
+#[derive(Default)]
+struct Origin {
+    bodies: HashMap<String, Vec<u8>>,
+    missing: HashSet<String>,
+    delayed: Option<String>,
+    delayed_hits: AtomicUsize,
+    peak_depth: AtomicUsize,
+    backup_hits: AtomicUsize,
+    connections: AtomicUsize,
+    rtt: u64,
+    slow: bool,
+    jitter: bool,
+}
+
+// Measure propagation from command ARRIVAL. A single writer preserves FIFO,
+// but the reader keeps timestamping later BODYs while earlier ones are pending.
+async fn serve(socket: TcpStream, src: Arc<Origin>, backup: bool) -> std::io::Result<()> {
+    let index = src.connections.fetch_add(1, Relaxed);
+    socket.set_nodelay(true)?;
+    let (read, mut write) = socket.into_split();
+    write.write_all(b"200 local benchmark\r\n").await?;
+    let mut lines = BufReader::new(read).lines();
+    let (tx, mut rx) = mpsc::channel::<(Instant, String)>(128);
+    let pending = AtomicUsize::new(0);
+    let reader = async {
+        let mut seq = 0;
+        while let Some(cmd) = lines.next_line().await? {
+            let arrival = Instant::now();
+            let mut delay = 0;
+            if let Some(mid) = cmd.strip_prefix("BODY ") {
+                let mid = mid.trim_matches(['<', '>']);
+                delay = if src.jitter {
+                    100 + (index as u64 * 337 + seq * 769) % 1401
+                } else if src.slow && index.is_multiple_of(20) {
+                    1400
+                } else {
+                    src.rtt
+                };
+                seq += 1;
+                if src.delayed.as_deref() == Some(mid)
+                    && src.delayed_hits.fetch_add(1, Relaxed) == 0
+                {
+                    delay = 10_000;
+                }
+                src.peak_depth
+                    .fetch_max(pending.fetch_add(1, Relaxed) + 1, Relaxed);
+            }
+            if tx
+                .send((arrival + Duration::from_millis(delay), cmd))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        drop(tx);
+        Ok::<(), std::io::Error>(())
+    };
+    let writer = async {
+        while let Some((due, cmd)) = rx.recv().await {
+            sleep_until(due).await;
+            if let Some(mid) = cmd.strip_prefix("BODY ") {
+                let mid = mid.trim_matches(['<', '>']);
+                if backup {
+                    src.backup_hits.fetch_add(1, Relaxed);
+                }
+                if !backup && src.missing.contains(mid) {
+                    write.write_all(b"430 missing\r\n").await?;
+                } else if let Some(body) = src.bodies.get(mid) {
+                    write
+                        .write_all(format!("222 0 <{mid}>\r\n").as_bytes())
+                        .await?;
+                    write.write_all(body).await?;
+                } else {
+                    write.write_all(b"430 unknown\r\n").await?;
+                }
+                pending.fetch_sub(1, Relaxed);
+            } else if cmd.starts_with("GROUP ") {
+                write.write_all(b"211 1 1 1 alt.test\r\n").await?;
+            } else if cmd == "QUIT" {
+                break;
+            } else {
+                write.write_all(b"500 unsupported\r\n").await?;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::select! {r=reader=>r, w=writer=>w}
+}
+
+async fn listen(tasks: &mut JoinSet<()>, src: Arc<Origin>, backup: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tasks.spawn(async move {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                peer=listener.accept()=> {
+                    let (stream,_)=peer.unwrap();
+                    clients.spawn(serve(stream,src.clone(),backup));
+                }
+                Some(result)=clients.join_next(), if !clients.is_empty()=>{let _=result.unwrap();}
+            }
+        }
+    });
+    port
+}
+
+const MIB: usize = 1 << 20;
+struct Workload {
+    xml: String,
+    expected: Vec<(String, String)>,
+}
+
+fn fixture(case: &str, full: bool, index: usize, src: &mut Origin) -> (Workload, usize) {
+    let title = format!("job{index}");
+    let small = case == "small-files";
+    let count = if small {
+        if full {
+            5000
+        } else {
+            24
+        }
+    } else {
+        1
+    };
+    let size = match case {
+        "small-files" => 4096,
+        "repair" | "rar" | "slow-disk" | "concurrent" if full => 64 * MIB,
+        _ if full => 1024 * MIB,
+        _ => 2 * MIB,
+    };
+    let part = if full { 768 * 1024 } else { 32 * 1024 };
+    let data: Vec<_> = (0..count)
+        .map(|i| {
+            (
+                format!("data{index}-{i}.bin"),
+                deterministic_bytes(size, (1 + index * count + i) as u64),
+            )
+        })
+        .collect();
+    let files: Vec<_> = data
+        .iter()
+        .map(|(name, b)| (name.as_str(), b.as_slice()))
+        .collect();
+    let (xml, articles) = if case == "rar" || case == "repair" {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = if case == "rar" {
+            let names = (1..=if full { 100 } else { 4 })
+                .map(|i| format!("archive.part{i:03}.rar"))
+                .collect::<Vec<_>>();
+            create_rar4_volumes_real(&files, dir.path(), &names, false, None).unwrap()
+        } else {
+            let path = dir.path().join(files[0].0);
+            std::fs::write(&path, files[0].1).unwrap();
+            let mut paths = create_par2_set(
+                std::slice::from_ref(&path),
+                dir.path(),
+                "repair",
+                part as u64,
+                &[(0, 2)],
+            )
+            .unwrap();
+            paths.push(path);
+            paths
+        };
+        build_nzb_from_paths_with_meta(
+            &title,
+            paths,
+            part,
+            NzbMeta::default(),
+            "alt.test",
+            1_700_000_000,
+        )
+    } else {
+        build_nzb_for_files(
+            &title,
+            &files,
+            part,
+            NzbMeta::default(),
+            "alt.test",
+            1_700_000_000,
+        )
+    };
+    if matches!(case, "tail" | "repair" | "backup") {
+        let ids = file_segment_message_ids(&xml, files[0].0);
+        assert!(!ids.is_empty());
+        match case {
+            "tail" => src.delayed = ids.last().cloned(),
+            "repair" => {
+                src.missing.insert(ids[0].clone());
+            }
+            _ => src.missing.extend(ids.into_iter().step_by(100)),
+        }
+    }
+    let expected = data
+        .into_iter()
+        .map(|(name, b)| (name, sha256_hex(&b)))
+        .collect();
+    for (id, body) in articles {
+        src.bodies.insert(id, dot_stuff_body(&body));
+    }
+    (Workload { xml, expected }, count * size)
+}
+
+const CASES: &[&str] = &[
+    "serial",
+    "pipeline",
+    "wan",
+    "jitter",
+    "slow-sockets",
+    "tail",
+    "backup",
+    "slow-disk",
+    "small-files",
+    "rar",
+    "repair",
+    "concurrent",
+    "repair-overlap",
+];
+
+async fn run(case: &str, full: bool) -> Value {
+    let single = matches!(case, "serial" | "pipeline");
+    let rtt = if single {
+        10
+    } else if full {
+        280
+    } else {
+        5
+    };
+    let mut src = Origin {
+        rtt,
+        slow: case == "slow-sockets",
+        jitter: case == "jitter",
+        ..Default::default()
+    };
+    let mut jobs = Vec::new();
+    let mut bytes = 0;
+    let job_count = match case {
+        "concurrent" => 3,
+        "repair-overlap" => 2,
+        _ => 1,
+    };
+    for i in 0..job_count {
+        let profile = match (case, i) {
+            ("repair-overlap", 0) => "repair",
+            ("repair-overlap", _) => "concurrent",
+            _ => case,
+        };
+        let (fixture, n) = fixture(profile, full && !single, i, &mut src);
+        jobs.push(fixture);
+        bytes += n;
+    }
+    let src = Arc::new(src);
+    let mut tasks = JoinSet::new();
+    let primary = listen(&mut tasks, src.clone(), false).await;
+    let backup = if case == "backup" {
+        Some(listen(&mut tasks, src.clone(), true).await)
+    } else {
+        None
+    };
+    let depth = if case == "serial" { 1 } else { 4 };
+    let connections = if single {
+        1
+    } else if full {
+        52
+    } else {
+        4
+    };
+    let h = EngineTestHarness::builder()
+        .no_primary_server()
+        .pp(match case {
+            "rar" => PostProcessLevel::Delete,
+            "repair" | "repair-overlap" => PostProcessLevel::Repair,
+            _ => PostProcessLevel::Download,
+        })
+        .articles_per_request(depth)
+        .direct_write(true)
+        .configure(move |cfg| {
+            let mut server = named_server_cfg("primary", primary, connections, 0);
+            server.timeout_secs = 30;
+            server.adaptive_pipeline = !single;
+            server.articles_per_request = Some(depth);
+            cfg.servers.push(server);
+            if let Some(port) = backup {
+                cfg.servers.push(named_server_cfg("backup", port, 2, 1));
+            }
+            cfg.direct_unpack = true;
+            cfg.max_inflight_articles = if full { 256 } else { 16 };
+            cfg.article_cache_limit_bytes = if full { 32 * MIB } else { MIB };
+        })
+        .build()
+        .await;
+    let _slow = (case == "slow-disk")
+        .then(|| register_path_write_delay(h.base_path().into(), Duration::from_millis(220)));
+    let mut ids = Vec::new();
+    for (i, w) in jobs.iter().enumerate() {
+        ids.push(h.add_nzb(&format!("job{i}.nzb"), &w.xml).await.nzo_ids[0].clone());
+    }
+    let start = Instant::now();
+    if case == "repair-overlap" {
+        assert!(Box::pin(h.engine.download_next_job()).await.unwrap());
+        let (pp, download) = tokio::join!(
+            Box::pin(h.engine.postproc_next_job()),
+            Box::pin(h.engine.download_next_job())
+        );
+        assert!(pp.unwrap() && download.unwrap());
+    } else if case == "concurrent" {
+        // Poll each claim on the same task. Otherwise all three workers can
+        // simultaneously select the first job before any claims it.
+        let (a, b, c) = tokio::join!(
+            Box::pin(h.engine.download_next_job()),
+            Box::pin(h.engine.download_next_job()),
+            Box::pin(h.engine.download_next_job())
+        );
+        assert!(a.unwrap() && b.unwrap() && c.unwrap());
+    }
+    h.run_until_idle().await;
+    let elapsed = start.elapsed().as_secs_f64();
+    let diag = h.engine.diagnostics();
+    let mut perf = Vec::new();
+    for (id, w) in ids.iter().zip(jobs) {
+        let job = h.job(id);
+        for (name, hash) in w.expected {
+            assert_job_completed_file_sha(&job, &name, &hash);
+        }
+        perf.push(h.history(id).perf_telemetry);
+    }
+    h.shutdown();
+    tasks.shutdown().await;
+    let peak = src.peak_depth.load(Relaxed);
+    let hits = src.backup_hits.load(Relaxed);
+    if case == "pipeline" {
+        assert!(peak > 1, "RTTs did not overlap");
+    }
+    if case == "backup" {
+        assert!(hits >= src.missing.len());
+    }
+    if case == "tail" {
+        assert!(src.delayed_hits.load(Relaxed) >= 2, "tail not hedged");
+    }
+    json!({"elapsed_ms":elapsed*1000.0,"mib_s":bytes as f64/MIB as f64/elapsed,"payload_bytes":bytes,
+        "peak_cache_bytes":diag.peak_cache_bytes,"disk_bytes_read":diag.disk_bytes_read,
+        "disk_bytes_written":diag.disk_bytes_written,"disk_write_ops":diag.disk_write_ops,
+        "rtt_ms":rtt,"connections":connections,"peak_socket_depth":peak,"backup_requests":hits,
+        "tail_requests":src.delayed_hits.load(Relaxed),"jobs":perf})
+}
+
+async fn timed(case: &str, full: bool) -> Value {
+    timeout(
+        Duration::from_secs(if full { 900 } else { 60 }),
+        run(case, full),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{case} did not complete"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_smoke() {
+    for case in ["pipeline", "backup", "concurrent"] {
+        println!("{case} {}", timed(case, false).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release matrix"]
+async fn network_matrix() {
+    let full = std::env::var("NZB_BENCH_FULL").as_deref() == Ok("1");
+    let rounds = std::env::var("NZB_BENCH_ROUNDS")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=31).contains(&rounds));
+    let cases = std::env::var("NZB_BENCH_CASES").unwrap_or_else(|_| CASES.join(","));
+    let mut report = json!({"full":full,"rounds":rounds,"cases":{}});
+    let baseline = std::env::var_os("NZB_BENCH_BASE").map(|path| {
+        let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(v["full"], full);
+        v
+    });
+    for case in cases.split(',') {
+        assert!(CASES.contains(&case), "unknown case {case}");
+        let mut runs = Vec::new();
+        for _ in 0..rounds {
+            runs.push(timed(case, full).await);
+        }
+        runs.sort_by(|a, b| {
+            a["elapsed_ms"]
+                .as_f64()
+                .unwrap()
+                .total_cmp(&b["elapsed_ms"].as_f64().unwrap())
+        });
+        let median = &runs[rounds / 2];
+        println!(
+            "{case}: {} ms, {} MiB/s",
+            median["elapsed_ms"], median["mib_s"]
+        );
+        let mut delta = json!({});
+        if let Some(base) = &baseline {
+            let old = &base["cases"][case]["median"];
+            assert_eq!(
+                old["payload_bytes"], median["payload_bytes"],
+                "incompatible baseline for {case}"
+            );
+            for k in [
+                "elapsed_ms",
+                "mib_s",
+                "peak_cache_bytes",
+                "disk_bytes_read",
+                "disk_bytes_written",
+                "disk_write_ops",
+            ] {
+                let n = old[k].as_f64().unwrap();
+                if n > 0.0 {
+                    delta[k] = json!((median[k].as_f64().unwrap() / n - 1.0) * 100.0);
+                }
+            }
+            println!("{case} percent changes: {delta}");
+        }
+        report["cases"][case] = json!({"median":median,"runs":runs,"delta_pct":delta});
+    }
+    if let Some(path) = std::env::var_os("NZB_BENCH_OUT") {
+        let file = std::fs::File::create_new(path).unwrap();
+        serde_json::to_writer_pretty(file, &report).unwrap();
+    }
+}

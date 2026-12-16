@@ -1,0 +1,29 @@
+name: NNTP regression probes
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full WAN matrix (up to 1 GiB per case)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --release -p nzbrush-testkit --test network_bench
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          NZB_BENCH_FULL: ${{ inputs.full && '1' || '0' }}
+          NZB_BENCH_OUT: ${{ runner.temp }}/network.json
+        run: cargo test --locked --release -p nzbrush-testkit --test network_bench -- --ignored --nocapture
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-benchmark
+          path: ${{ runner.temp }}/network.json
