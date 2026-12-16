@@ -1689,12 +1689,7 @@ impl NzbEngine {
                                         segments_ok = segments_ok.saturating_add(1);
                                         job.bytes_downloaded += decoded_len;
                                         af.accepted_unflushed_bytes += decoded_len;
-                                        quota_exceeded = self.update_quota(
-                                            Timestamp::now,
-                                            decoded_len,
-                                            false,
-                                            false,
-                                        );
+                                        quota_exceeded = self.charge_quota(decoded_len);
                                     } else if af
                                         .assembler
                                         .is_range_written(frame_offset, decoded_len)

@@ -574,12 +574,19 @@ impl NzbEngine {
         if self.update_quota(Timestamp::now, 0, false, false) {
             return Ok(false);
         }
-        let Some(mut job) = self.select_next_downloadable_job()? else {
+        let Some(job) = self.select_next_downloadable_job()? else {
             self.check_idle_and_end_of_queue().await?;
             return Ok(false);
         };
 
-        let _quota_checkpoint = quota::Checkpoint(self);
+        let mut checkpoint = quota::Checkpoint(Some(self));
+        let outcome = self.download_selected_job(job).await;
+        self.flush_quota_async().await;
+        checkpoint.0 = None;
+        outcome
+    }
+
+    async fn download_selected_job(&self, mut job: JobRecord) -> Result<bool> {
         // Atomically claim job for download
         {
             let mut active = self.active_download_ids.lock();
@@ -923,7 +930,7 @@ impl NzbEngine {
                 );
                 job.status = JobStatus::Queued;
                 self.store.update_job_progress(&job)?;
-                if !self.update_quota(Timestamp::now, 0, false, true)
+                if !self.update_quota(Timestamp::now, 0, false, false)
                     || !self.claim_quota_notification()
                 {
                     return Ok(true);

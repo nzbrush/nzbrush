@@ -1450,7 +1450,7 @@ impl NzbEngine {
             config_path,
             secret_store,
             config_secret_refs: Mutex::new(resolved_secrets.tracked),
-            download_quota: Mutex::new(quota::Usage::load(&store)?),
+            download_quota: Arc::new(quota::Ledger::load(&store)?),
             store,
             pool,
             limiter,

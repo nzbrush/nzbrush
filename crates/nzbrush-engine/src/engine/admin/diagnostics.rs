@@ -44,7 +44,7 @@ impl NzbEngine {
         let pause_remaining_secs = pause_until_ts
             .map(|u| u.saturating_sub(now_s).max(0) as u64)
             .unwrap_or(0);
-        let quota_bytes_used = self.download_quota.lock().bytes();
+        let quota_bytes_used = self.quota_usage();
         EngineDiagnostics {
             global_paused: self.is_global_paused(),
             quota_bytes_used,

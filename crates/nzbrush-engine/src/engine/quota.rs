@@ -16,7 +16,9 @@ fn window(period: QuotaPeriod, now: Timestamp) -> i64 {
 }
 
 #[derive(Default)]
-pub(super) struct Usage {
+struct Usage {
+    limit: u64,
+    checked_second: i64,
     key: i64,
     used: u64,
     exhausted: bool,
@@ -35,25 +37,155 @@ impl Usage {
             notify_pending: false,
             saved: (key, used, exhausted),
             saved_at: 0,
+            ..Self::default()
         })
     }
 
-    pub(super) fn bytes(&self) -> u64 {
-        self.used
+    fn snapshot(&self) -> (i64, u64, bool) {
+        (self.key, self.used, self.exhausted)
     }
 }
 
-// Flush the last partial second even on a short download, cancellation or error.
-pub(super) struct Checkpoint<'a>(pub(super) &'a NzbEngine);
+pub(super) struct Ledger {
+    enabled: AtomicBool,
+    usage: Mutex<Usage>,
+    writer: Mutex<()>,
+    background: Mutex<FlushState>,
+}
+
+#[derive(Default)]
+enum FlushState {
+    #[default]
+    Idle,
+    Running,
+    Again,
+}
+
+impl Ledger {
+    pub(super) fn load(store: &StateStore) -> Result<Self> {
+        Ok(Self {
+            enabled: AtomicBool::new(false),
+            usage: Mutex::new(Usage::load(store)?),
+            writer: Mutex::new(()),
+            background: Mutex::new(FlushState::Idle),
+        })
+    }
+
+    // Read the latest snapshot *after* taking the writer lock. A queued write
+    // can never undo a newer reset or restore. No usage lock during SQLite I/O.
+    pub(super) fn flush(&self, store: &StateStore) -> Result<()> {
+        let _writer = self.writer.lock();
+        let snapshot = {
+            let q = self.usage.lock();
+            if q.saved == q.snapshot() {
+                return Ok(());
+            }
+            q.snapshot()
+        };
+        store.save_download_quota(snapshot.0, snapshot.1, snapshot.2)?;
+        self.usage.lock().saved = snapshot;
+        Ok(())
+    }
+
+    pub(super) fn restore(&self, store: &StateStore, path: &Path) -> Result<()> {
+        let _writer = self.writer.lock();
+        let mut q = self.usage.lock();
+        store.restore_from(path)?;
+        *q = Usage::load(store)?;
+        Ok(())
+    }
+
+    fn dirty(&self) -> bool {
+        let q = self.usage.lock();
+        q.saved != q.snapshot()
+    }
+
+    fn checkpoint(&self, store: &StateStore) {
+        if let Err(error) = self.flush(store) {
+            tracing::error!(%error, "Cannot checkpoint global download quota");
+        }
+    }
+}
+
+// Cancellation can drop the future before its normal async persistence barrier.
+pub(super) struct Checkpoint<'a>(pub(super) Option<&'a NzbEngine>);
 impl Drop for Checkpoint<'_> {
     fn drop(&mut self) {
-        self.0.update_quota(Timestamp::now, 0, false, true);
+        if let Some(engine) = self.0 {
+            engine.schedule_quota_flush();
+        }
     }
 }
 
 impl NzbEngine {
+    // Coalesce ticks even if SQLite stays busy for several seconds.
+    fn schedule_quota_flush(&self) {
+        if !self.download_quota.dirty() {
+            return;
+        }
+        let ledger = Arc::clone(&self.download_quota);
+        let store = Arc::clone(&self.store);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            ledger.checkpoint(&store);
+            return;
+        };
+        {
+            let mut state = ledger.background.lock();
+            if !matches!(*state, FlushState::Idle) {
+                *state = FlushState::Again;
+                return;
+            }
+            *state = FlushState::Running;
+        }
+        runtime.spawn_blocking(move || loop {
+            ledger.checkpoint(&store);
+            let mut state = ledger.background.lock();
+            if matches!(*state, FlushState::Again) {
+                *state = FlushState::Running;
+            } else {
+                *state = FlushState::Idle;
+                break;
+            }
+        });
+    }
+
+    pub(super) async fn flush_quota_async(&self) {
+        if self.download_quota.dirty() {
+            let ledger = Arc::clone(&self.download_quota);
+            let store = Arc::clone(&self.store);
+            if let Err(error) = tokio::task::spawn_blocking(move || ledger.checkpoint(&store)).await
+            {
+                tracing::error!(%error, "Quota checkpoint worker failed");
+            }
+        }
+    }
+
+    pub(super) fn quota_usage(&self) -> u64 {
+        if self.download_quota.enabled.load(Ordering::Acquire) {
+            self.update_quota(Timestamp::now, 0, false, false);
+        }
+        self.download_quota.usage.lock().used
+    }
+
+    // Disabled quotas need only an atomic read. Within a second, the calendar
+    // cannot roll over and only a limit crossing needs the full transition.
+    pub(super) fn charge_quota(&self, bytes: u64) -> bool {
+        if !self.download_quota.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut q = self.download_quota.usage.lock();
+            let used = q.used.saturating_add(bytes);
+            if used < q.limit && q.checked_second == Timestamp::now().as_second() {
+                q.used = used;
+                return false;
+            }
+        }
+        self.update_quota(Timestamp::now, bytes, false, false)
+    }
+
     pub(super) fn claim_quota_notification(&self) -> bool {
-        std::mem::take(&mut self.download_quota.lock().notify_pending)
+        std::mem::take(&mut self.download_quota.usage.lock().notify_pending)
     }
 
     // Serialize counter changes with SQLite checkpoints, including concurrent resets.
@@ -84,7 +216,12 @@ impl NzbEngine {
             window(cfg.quota_period, now)
         };
         let resume = cfg.quota_resume;
-        let mut q = self.download_quota.lock();
+        let mut q = self.download_quota.usage.lock();
+        q.limit = limit;
+        q.checked_second = now.as_second();
+        self.download_quota
+            .enabled
+            .store(limit > 0, Ordering::Release);
         // Startup may be the first observation of a new period after an offline reset.
         let previous_exhausted = q.exhausted;
         let same_period = q.key.rem_euclid(4) == key.rem_euclid(4);
@@ -112,18 +249,20 @@ impl NzbEngine {
             self.global_paused.store(true, Ordering::SeqCst);
         }
         self.quota_paused.store(exhausted, Ordering::SeqCst);
-        if (flush || reset || rollover || exhausted || q.saved_at != now.as_second())
-            && q.saved != (key, q.used, exhausted)
-        {
-            match self.store.save_download_quota(key, q.used, exhausted) {
-                Ok(()) => {
-                    q.saved = (key, q.used, exhausted);
-                    q.saved_at = now.as_second();
-                }
-                Err(error) => tracing::error!(%error, "Cannot checkpoint global download quota"),
-            }
+        let due =
+            (flush || reset || rollover || was_held != exhausted || q.saved_at != now.as_second())
+                && q.saved != q.snapshot();
+        if due {
+            q.saved_at = now.as_second();
         }
         drop(q);
+        if due {
+            if flush || reset {
+                self.download_quota.checkpoint(&self.store);
+            } else {
+                self.schedule_quota_flush();
+            }
+        }
         if !was_held && exhausted {
             self.stop_all_active_streams();
         }
@@ -195,7 +334,7 @@ mod tests {
         assert!(e.is_quota_paused());
         assert!(!e.global_paused.load(Ordering::SeqCst));
         assert!(e.pause_until.lock().is_none());
-        e.config.lock().quota_period = QuotaPeriod::None;
+        e.update_config(|cfg| cfg.quota_period = QuotaPeriod::None);
         assert!(!e.update_quota(|| now, 101, false, false));
         assert!(!e.is_global_paused());
         assert_eq!(e.store.download_quota().unwrap(), (0, 0, false));
@@ -218,6 +357,7 @@ mod tests {
             ));
             assert!(!e.update_quota(|| "2025-09-01T00:00:00Z".parse().unwrap(), 0, false, false));
             assert_eq!(e.is_global_paused(), !resume);
+            e.flush_quota_async().await;
             assert_eq!(e.store.download_quota().unwrap().1, 0);
         }
     }
@@ -252,5 +392,34 @@ mod tests {
         e.update_config(|c| c.quota_period = QuotaPeriod::None);
         assert!(!e.is_global_paused());
         assert_eq!(e.diagnostics().quota_bytes_used, 0);
+    }
+
+    #[tokio::test]
+    async fn delayed_quota_writer_neither_blocks_accounting_nor_overwrites_resets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_base_dir(tmp.path());
+        cfg.quota_size_bytes = 100;
+        cfg.quota_period = QuotaPeriod::Day;
+        cfg.quota_resume = true;
+        let e = NzbEngine::new(cfg).unwrap();
+        {
+            let _blocked = e.download_quota.writer.lock();
+            assert!(!e.charge_quota(40));
+            e.schedule_quota_flush();
+            assert!(e.charge_quota(60));
+            assert_eq!(e.diagnostics().quota_bytes_used, 100);
+            assert!(matches!(
+                *e.download_quota.background.lock(),
+                FlushState::Again
+            ));
+        }
+        e.reset_quota();
+        assert!(!e.charge_quota(12));
+        e.flush_quota_async().await;
+        assert_eq!(e.store.download_quota().unwrap().1, 12);
+        e.update_config(|cfg| cfg.quota_period = QuotaPeriod::None);
+        let _state = e.download_quota.usage.lock();
+        let _cfg = e.config.lock();
+        assert!(!e.charge_quota(100));
     }
 }

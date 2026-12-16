@@ -550,7 +550,7 @@ pub struct NzbEngine {
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,
     processed_since_idle: AtomicUsize,
-    download_quota: Mutex<quota::Usage>,
+    download_quota: Arc<quota::Ledger>,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
     shutdown_requested: Arc<AtomicBool>,
@@ -827,6 +827,7 @@ impl NzbEngine {
 
     pub fn backup_state_db(&self, dest_path: &Path) -> Result<()> {
         let secrets = collect_config_secrets(&self.config_snapshot());
+        self.download_quota.flush(&self.store)?;
         self.store.backup_to_with_secrets(dest_path, &secrets)
     }
 
@@ -835,8 +836,7 @@ impl NzbEngine {
     pub fn restore_state_db(&self, backup_path: &Path) -> Result<()> {
         {
             let cfg = self.config.lock();
-            self.store.restore_from(backup_path)?;
-            *self.download_quota.lock() = quota::Usage::load(&self.store)?;
+            self.download_quota.restore(&self.store, backup_path)?;
             self.update_quota_locked(&cfg, Timestamp::now(), 0, false, true);
         }
         self.clean_resume_cache.lock().clear();
