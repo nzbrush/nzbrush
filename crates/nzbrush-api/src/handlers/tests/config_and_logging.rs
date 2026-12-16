@@ -935,3 +935,28 @@ async fn history_retention_rejects_invalid_policies() {
         }
     }
 }
+
+#[tokio::test]
+async fn special_timing_matches_live_capacity_and_reset() {
+    let api = TestApiHarness::new(false).await;
+    for (key, value, effect) in [
+        ("max_open_file_handles", 1024, "hot"),
+        ("max_open_file_handles", 4, "restart"),
+        ("max_inflight_articles", 32, "next_use"),
+        ("articles_per_request", 5, "next_use"),
+        ("max_art_tries", 7, "next_use"),
+        ("watch_dir_scan_secs", 10, "next_cycle"),
+    ] {
+        let body = api
+            .post_json(&format!(
+                "mode=set_config&section=misc&keyword={key}&value={value}"
+            ))
+            .await;
+        assert_eq!(body["effect"], effect, "{key}: {body}");
+        assert_eq!(body["restart_required"], effect == "restart");
+    }
+    let reset = api
+        .post_json("mode=reset_special&key=max_open_file_handles")
+        .await;
+    assert_eq!(reset["restart_required"], true);
+}

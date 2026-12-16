@@ -577,6 +577,24 @@ impl ProviderPool {
         self.limiter.limit_bps()
     }
 
+    /// New streams snapshot the retry limit. Existing providers also need their
+    /// adaptive base updated, without resetting explicit overrides or connections.
+    pub fn apply_article_defaults(&self, depth: usize, tries: u32) {
+        self.max_art_tries
+            .store(tries.max(1) as usize, Ordering::Relaxed);
+        let depth = depth.max(1);
+        let providers = self.providers.lock();
+        if self.default_pipeline_depth.swap(depth, Ordering::Relaxed) == depth {
+            return;
+        }
+        for provider in providers.iter() {
+            let cfg = provider.config_snapshot();
+            if cfg.articles_per_request.is_none() {
+                provider.update_config(&cfg, depth);
+            }
+        }
+    }
+
     /// Apply updated network settings (proxy and download bandwidth cap) live to the pool.
     pub fn apply_network_config(&self, proxy: ProxyConfig, bandwidth_limit_bps: u64) {
         let proxy_changed = {
@@ -1408,9 +1426,9 @@ impl ProviderPool {
     /// Add or replace a server configuration live in the pool.
     pub fn upsert_server(&self, cfg: ServerConfig) {
         let srv_name = cfg.name.clone();
-        let default_depth = self.default_pipeline_depth.load(Ordering::Relaxed);
         {
             let mut guard = self.providers.lock();
+            let default_depth = self.default_pipeline_depth.load(Ordering::Relaxed);
             if let Some(existing) = guard.iter().find(|p| p.matches_name(&cfg.name)) {
                 existing.replace_config_and_reset_with_default_depth(cfg, default_depth);
             } else {

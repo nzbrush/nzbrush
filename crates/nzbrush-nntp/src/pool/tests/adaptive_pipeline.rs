@@ -1993,3 +1993,27 @@ async fn concurrent_fetch_stream_by_file_isolates_per_stream_pipeline_telemetry(
     assert!(tel_b.max_first_byte_rtt_ewma_us > 0);
     assert!(tel_b.max_sojourn_ewma_us > 0);
 }
+
+#[test]
+fn live_article_defaults_refresh_inherited_depth_and_new_stream_retries() {
+    let mut inherited = make_server_cfg("base", 119, 0, 1, 2);
+    inherited.articles_per_request = None;
+    let fixed = make_server_cfg("fixed", 119, 0, 1, 3);
+    let pool = ProviderPool::new(
+        vec![inherited.clone(), fixed],
+        ProxyConfig::default(),
+        2,
+        3,
+        0,
+        &[],
+    );
+    pool.apply_article_defaults(5, 7);
+    inherited.name = "new".to_owned();
+    pool.upsert_server(inherited);
+    let snapshot = pool.shallow_clone_for_batch();
+    assert_eq!(snapshot.max_art_tries.load(Ordering::Relaxed), 7);
+    let providers = snapshot.providers.lock();
+    assert_eq!(providers[0].target_pipeline_depth(), 5);
+    assert_eq!(providers[1].target_pipeline_depth(), 3);
+    assert_eq!(providers[2].target_pipeline_depth(), 5);
+}

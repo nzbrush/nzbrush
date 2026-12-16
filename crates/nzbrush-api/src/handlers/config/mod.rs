@@ -252,6 +252,10 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
                 body["keyword"] = json!(key);
                 return Err(SaveError(status, body));
             }
+            if let Some(effect) = crate::web_api::setting_effect(key, candidate, engine) {
+                body["effect"] = json!(effect);
+                body["restart_required"] = json!(effect == "restart");
+            }
             if !batch {
                 return Ok(body);
             }
@@ -302,13 +306,6 @@ fn apply_misc_setting(
                 let v = ($map)(raw);
                 c.$field = v;
                 return misc_ok($key, v);
-            }
-        }};
-        (restart $ty:ty, $field:ident, $map:expr) => {{
-            if let Ok(raw) = value.trim().parse::<$ty>() {
-                let v = ($map)(raw);
-                c.$field = v;
-                return misc_restart_ok(stringify!($field), v);
             }
         }};
     }
@@ -444,10 +441,10 @@ fn apply_misc_setting(
                 .max(1024 * 1024))
         }
         "max_inflight_articles" => {
-            misc_num!(restart usize, max_inflight_articles, |v: usize| v.clamp(1, 4096))
+            misc_num!(usize, max_inflight_articles, |v: usize| v.clamp(1, 4096))
         }
         "max_open_file_handles" => {
-            misc_num!(restart usize, max_open_file_handles, |v: usize| v.clamp(4, 1024))
+            misc_num!(usize, max_open_file_handles, |v: usize| v.clamp(4, 1024))
         }
         "schedule_poll_ms" => misc_num!(u64, schedule_poll_ms, |v: u64| v.max(50)),
 

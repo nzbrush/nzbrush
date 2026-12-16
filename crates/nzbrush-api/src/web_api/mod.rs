@@ -744,24 +744,24 @@ macro_rules! special_spec {
 }
 
 const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
-    special_spec!("articles_per_request", "integer", "hot", "NNTP pipelining depth (articles queued per connection before flushing)", articles_per_request),
-    special_spec!("article_cache_limit_bytes", "bytes", "hot", "In-memory article cache budget in bytes before spilling to disk", article_cache_limit_bytes),
-    special_spec!("max_inflight_articles", "integer", "restart", "Maximum concurrent in-flight NNTP article requests across workers", max_inflight_articles),
-    special_spec!("max_open_file_handles", "integer", "restart", "Semaphore limit for simultaneously open partial output file descriptors", max_open_file_handles),
-    special_spec!("par2_streaming_verify", "boolean", "hot", "Verify PAR2 slices incrementally while downloading articles", par2_streaming_verify),
-    special_spec!("par2_full_md5_verify", "boolean", "hot", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", par2_full_md5_verify),
-    special_spec!("par2_inplace", "boolean", "hot", "Repair damaged files in-place when safe", par2_inplace),
-    special_spec!("par2_threads", "integer", "hot", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", par2_threads),
-    special_spec!("par2_memory_mb", "integer", "hot", "PAR2 repair stripe memory budget in MiB", par2_memory_mb),
-    special_spec!(csv "quick_check_ext_ignore", "hot", "Comma-separated file extensions ignored during PAR2 quick-check when all non-ignored files are intact", quick_check_ext_ignore),
-    special_spec!("rss_rate_mins", "integer", "hot", "Default RSS polling interval in minutes", rss_rate_mins),
-    special_spec!("rss_rate_secs", "optional_integer", "hot", "Optional sub-minute RSS poll override in seconds", rss_rate_secs),
-    special_spec!("schedule_poll_ms", "integer", "hot", "Schedule evaluation poll interval in milliseconds", schedule_poll_ms),
-    special_spec!("watch_dir_scan_secs", "integer", "hot", "Watch directory scan cadence in seconds", watch_dir_scan_secs),
-    special_spec!("script_timeout_secs", "integer", "hot", "Maximum runtime in seconds for pre-queue, post-processing, and notification scripts", script_timeout_secs),
-    special_spec!(csv "script_env_prefixes", "hot", "Comma-separated environment variable prefixes exported to scripts", script_env_prefixes),
-    special_spec!("unrar_bin", "optional_path", "hot", "unrar path for script environment variables only (*RAR_COMMAND). Extraction stays built in.", unrar_bin),
-    special_spec!("sevenz_bin", "optional_path", "hot", "7z path for script environment variables only (*7ZIP_COMMAND). Extraction stays built in.", sevenz_bin),
+    special_spec!("articles_per_request", "integer", "next_use", "NNTP pipelining depth (articles queued per connection before flushing)", articles_per_request),
+    special_spec!("article_cache_limit_bytes", "bytes", "next_use", "In-memory article cache budget in bytes before spilling to disk", article_cache_limit_bytes),
+    special_spec!("max_inflight_articles", "integer", "next_use", "Maximum concurrent in-flight NNTP article requests across workers", max_inflight_articles),
+    special_spec!("max_open_file_handles", "integer", "restart_on_decrease", "Semaphore limit for simultaneously open partial output file descriptors", max_open_file_handles),
+    special_spec!("par2_streaming_verify", "boolean", "next_use", "Verify PAR2 slices incrementally while downloading articles", par2_streaming_verify),
+    special_spec!("par2_full_md5_verify", "boolean", "next_use", "Require full MD5 + CRC32 verification on every PAR2 slice instead of CRC32-first quick check", par2_full_md5_verify),
+    special_spec!("par2_inplace", "boolean", "next_use", "Repair damaged files in-place when safe", par2_inplace),
+    special_spec!("par2_threads", "integer", "next_use", "PAR2 Reed-Solomon worker thread count (0 = automatic CPU count)", par2_threads),
+    special_spec!("par2_memory_mb", "integer", "next_use", "PAR2 repair stripe memory budget in MiB", par2_memory_mb),
+    special_spec!(csv "quick_check_ext_ignore", "next_use", "Comma-separated file extensions ignored during PAR2 quick-check when all non-ignored files are intact", quick_check_ext_ignore),
+    special_spec!("rss_rate_mins", "integer", "next_cycle", "Default RSS polling interval in minutes", rss_rate_mins),
+    special_spec!("rss_rate_secs", "optional_integer", "next_cycle", "Optional sub-minute RSS poll override in seconds", rss_rate_secs),
+    special_spec!("schedule_poll_ms", "integer", "next_cycle", "Schedule evaluation poll interval in milliseconds", schedule_poll_ms),
+    special_spec!("watch_dir_scan_secs", "integer", "next_cycle", "Watch directory scan cadence in seconds", watch_dir_scan_secs),
+    special_spec!("script_timeout_secs", "integer", "next_use", "Maximum runtime in seconds for pre-queue, post-processing, and notification scripts", script_timeout_secs),
+    special_spec!(csv "script_env_prefixes", "next_use", "Comma-separated environment variable prefixes exported to scripts", script_env_prefixes),
+    special_spec!("unrar_bin", "optional_path", "next_use", "unrar path for script environment variables only (*RAR_COMMAND). Extraction stays built in.", unrar_bin),
+    special_spec!("sevenz_bin", "optional_path", "next_use", "7z path for script environment variables only (*7ZIP_COMMAND). Extraction stays built in.", sevenz_bin),
     SpecialSettingSpec {
         key: "allowed_root_dirs",
         value_type: "csv",
@@ -786,6 +786,22 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
         reset: |c, d| c.logging.api_logging = d.logging.api_logging,
     },
 ];
+
+pub(crate) fn setting_effect(key: &str, cfg: &Config, engine: &NzbEngine) -> Option<&'static str> {
+    if key == "max_art_tries" {
+        return Some("next_use");
+    }
+    let spec = SPECIAL_SETTINGS.iter().find(|s| s.key == key)?;
+    Some(if spec.effect == "restart_on_decrease" {
+        if cfg.max_open_file_handles < engine.live_open_handles_capacity() {
+            "restart"
+        } else {
+            "hot"
+        }
+    } else {
+        spec.effect
+    })
+}
 
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
 fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
@@ -827,22 +843,22 @@ fn handle_reset_special(
             json!({ "status": false, "error": format!("Unknown special key '{key}'") }),
         );
     };
-    if engine
-        .try_update_config_with(|cfg| {
-            (spec.reset)(cfg, &Config::with_base_dir(&cfg.admin_dir));
-            Ok::<_, nzbrush_core::error::NzbError>(())
-        })
-        .is_err()
-    {
+    let Ok(effect) = engine.try_update_config_with(|cfg| {
+        (spec.reset)(cfg, &Config::with_base_dir(&cfg.admin_dir));
+        Ok::<_, nzbrush_core::error::NzbError>(setting_effect(&key, cfg, engine))
+    }) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"status": false, "error": "Failed to persist configuration"}),
         );
-    }
+    };
     if spec.key == "api_logging" {
         engine.apply_logging_config();
     }
-    (StatusCode::OK, json!({ "status": true, "key": key }))
+    (
+        StatusCode::OK,
+        json!({ "status": true, "key": key, "effect": effect, "restart_required": effect == Some("restart") }),
+    )
 }
 
 /// Browse directories strictly within the server's configured allowed root directories.

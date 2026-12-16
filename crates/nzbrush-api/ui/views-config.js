@@ -839,7 +839,7 @@
             ${uiSelect({ id: "sw-defpp", param: "default_pp", label: I18N.t("Default Post-Processing Level"), optionsHtml: APP.ppOptions({ selected: Number(m.default_pp ?? 3) }) })}
             ${queueChecks.map(([id, param, label]) => uiCheck({ id, param, checked: !!m[param], label })).join("")}
             <div class="grid-2">
-              ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: I18N.t("Max Article Retries"), value: m.max_art_tries ?? 3 })}
+              ${uiField({ id: "sw-retries", param: "max_art_tries", type: "number", min: 1, label: `${I18N.t("Max Article Retries")} · ${settingTiming("next_use")}`, value: m.max_art_tries ?? 3 })}
               ${uiField({ id: "sw-propdelay", param: "propagation_delay", type: "number", min: 0, label: I18N.t("Propagation Delay (mins)"), value: m.propagation_delay ?? 0 })}
             </div>
           </div>
@@ -1947,6 +1947,16 @@
   }
 
   /* ==================== 11. SPECIAL ==================== */
+  function settingTiming(effect) {
+    switch (effect) {
+      case "next_use": return I18N.t("Next task or processing stage");
+      case "next_cycle": return I18N.t("Next polling cycle");
+      case "restart_on_decrease": return I18N.t("Restart to reduce the limit");
+      case "restart": return I18N.t("Restart required");
+      default: return I18N.t("Immediate");
+    }
+  }
+
   function renderSpecial(host, _cfg, lockBanner) {
     const items = APP.state.specialMeta || [];
     host.innerHTML = `
@@ -1964,7 +1974,7 @@
             (it) => `
             <tr data-spec-row="${esc(it.key)} ${esc(I18N.message(it.description))}">
               <td data-label="${esc(I18N.t("Key"))}"><div class="mono"><strong>${esc(it.key)}</strong> ${it.is_default ? "" : `<span class="pill warn">${esc(I18N.t("Modified"))}</span>`}</div><div class="muted">${esc(I18N.message(it.description))}</div></td>
-              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type)}</span> <span class="pill ${it.effect === "hot" ? "ok" : "warn"}">${esc(it.effect === "hot" ? I18N.t("Immediate") : I18N.t("Restart required"))}</span></td>
+              <td data-label="${esc(I18N.t("Timing"))}"><span class="pill">${esc(it.type)}</span> <span class="pill ${it.effect.startsWith("restart") ? "warn" : "ok"}">${esc(settingTiming(it.effect))}</span></td>
               <td data-label="${esc(I18N.t("Current"))}">
                 ${
                   it.type === "boolean"
@@ -1997,13 +2007,14 @@
         onClick: async (btn) => {
           const key = btn.dataset.specSave;
           const input = host.querySelector(`[data-spec-input="${CSS.escape(key)}"]`);
-          if ((await saveMiscPair(key, input ? input.value : "")).ok) {
-            APP.showToast(`${key} · ${I18N.t("Saved")}`, "ok");
+          const result = await saveMiscPair(key, input ? input.value : "");
+          if (result.ok) {
+            APP.showToast(`${key} · ${I18N.t("Saved")} · ${settingTiming(result.data.effect)}`, "ok");
             await APP.refreshActiveView(true);
           }
         },
       },
-      { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (_r, btn) => I18N.t("Restored default for {key}", { key: btn.dataset.specReset }) },
+      { selector: "[data-spec-reset]", mode: "reset_special", params: (btn) => ({ key: btn.dataset.specReset }), refreshOnError: false, okMsg: (r, btn) => `${I18N.t("Restored default for {key}", { key: btn.dataset.specReset })} · ${settingTiming(r.data.effect)}` },
     ]);
   }
 

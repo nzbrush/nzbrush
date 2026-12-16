@@ -922,12 +922,18 @@ impl NzbEngine {
             self.open_handles_sem.add_permits(delta);
         }
         self.pool
+            .apply_article_defaults(cfg.articles_per_request, cfg.max_art_tries);
+        self.pool
             .apply_network_config(cfg.proxy.clone(), cfg.bandwidth_limit_bps);
         cfg.proxy.socks5_url != prev_proxy.socks5_url
             || cfg.proxy.http_proxy != prev_proxy.http_proxy
             || cfg.proxy.https_proxy != prev_proxy.https_proxy
             || cfg.proxy.no_proxy != prev_proxy.no_proxy
             || cfg.proxy.nntp_over_http_connect != prev_proxy.nntp_over_http_connect
+    }
+
+    pub fn live_open_handles_capacity(&self) -> usize {
+        self.open_handles_capacity.load(Ordering::Acquire)
     }
 
     fn reset_provider_state_after_proxy_change(&self) {
