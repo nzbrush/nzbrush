@@ -654,6 +654,10 @@
     state.csrfToken = "";
     state.dirtyForms.clear();
 
+    if (window.NZB_VIEWS_MAIN && typeof window.NZB_VIEWS_MAIN.resetSensitiveViewState === "function") {
+      window.NZB_VIEWS_MAIN.resetSensitiveViewState();
+    }
+
     // Immediately wipe sensitive DOM regions so no stale data from previous identity remains
     for (const id of [
       "queue-body",
@@ -662,6 +666,7 @@
       "files-body",
       "config-content",
       "status-content",
+      "panel-wizard",
     ]) {
       const el = document.getElementById(id);
       if (el) el.innerHTML = "";
@@ -2395,6 +2400,7 @@
     openMenu,
     closeMenu,
     isMenuOpen,
+    getIdentitySeq: () => state.identitySeq,
     clearAllSensitiveState,
     navigate,
     checkAuthAndBoot,

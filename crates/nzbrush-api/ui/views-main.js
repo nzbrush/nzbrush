@@ -1728,27 +1728,43 @@
       (it) => selectedSearchTokens.has(it.download_token) && !queuedSearchTokens.has(it.download_token)
     );
     if (!targets.length) return;
+    const startIdentity = APP.getIdentitySeq();
     searchBatchAdding = true;
     renderSearch();
     let added = 0;
     let failed = 0;
-    for (const it of targets) {
-      const res = await APP.apiRequest(
-        "addurl",
-        { download_token: it.download_token, nzbname: it.title, cat: it.category || "" },
-        { method: "POST" }
-      );
-      if (res.ok) {
-        const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
-        queuedSearchTokens.set(it.download_token, id);
-        selectedSearchTokens.delete(it.download_token);
-        added++;
-      } else {
-        failed++;
+    let stopped = false;
+    try {
+      for (const it of targets) {
+        if (APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        const res = await APP.apiRequest(
+          "addurl",
+          { download_token: it.download_token, nzbname: it.title, cat: it.category || "" },
+          { method: "POST" }
+        );
+        if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        if (res.ok) {
+          const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
+          queuedSearchTokens.set(it.download_token, id);
+          selectedSearchTokens.delete(it.download_token);
+          added++;
+        } else {
+          failed++;
+        }
+      }
+    } finally {
+      searchBatchAdding = false;
+      if (APP.getIdentitySeq() === startIdentity) {
+        renderSearch();
       }
     }
-    searchBatchAdding = false;
-    renderSearch();
+    if (stopped || APP.getIdentitySeq() !== startIdentity) return;
     if (failed === 0 && added > 0) {
       APP.showToast(I18N.t("Added {added} item(s) to the queue.", { added }), "ok");
     } else if (added > 0 && failed > 0) {
@@ -1759,23 +1775,57 @@
   }
 
   /* ==================== FIRST-RUN WIZARD ==================== */
+  function defaultWizardMigrateFlags() {
+    return {
+      import_servers: true,
+      import_categories: true,
+      import_sorting: true,
+      import_switches: false,
+      overwrite_existing: false,
+    };
+  }
+
   let wizardStep = 1;
   let wizardTestResult = null;
   let wizardMigrateOpen = false;
   let wizardMigratePendingFile = null;
-  let wizardMigrateFileName = "";
-  let wizardMigrateIniText = "";
+  let wizardMigrateFileSeq = 0;
   let wizardMigratePreview = null;
   let wizardMigrateError = "";
   let wizardMigrateBusy = false;
   let wizardMigrateResult = null;
-  let wizardMigrateFlags = {
-    import_servers: true,
-    import_categories: true,
-    import_sorting: true,
-    import_switches: false,
-    overwrite_existing: false,
-  };
+  let wizardMigrateFlags = defaultWizardMigrateFlags();
+
+  function resetWizardMigrationState() {
+    wizardMigrateOpen = false;
+    wizardMigratePendingFile = null;
+    wizardMigratePreview = null;
+    wizardMigrateResult = null;
+    wizardMigrateError = "";
+    wizardMigrateBusy = false;
+    wizardMigrateFlags = defaultWizardMigrateFlags();
+    wizardMigrateFileSeq += 1;
+    const fileInput = document.getElementById("wiz-migrate-file") || document.getElementById("wiz-mig-file");
+    if (fileInput) fileInput.value = "";
+    lastWizardRenderKey = null;
+  }
+
+  function resetSensitiveViewState() {
+    resetWizardMigrationState();
+    wizardStep = 1;
+    wizardTestResult = null;
+    selectedSearchTokens.clear();
+    queuedSearchTokens.clear();
+    searchBatchAdding = false;
+    lastSearchRender = null;
+    lastSearchDataRef = null;
+    searchSort = "default";
+    searchIndexerFilter = "";
+    searchMinSize = 0;
+    lastQueueBodyHtml = null;
+    lastFilesBodyHtml = null;
+    lastHistoryBodyHtml = null;
+  }
 
   function renderWizardMigrateCard() {
     const pv = wizardMigratePreview;
@@ -1887,11 +1937,12 @@
              ${uiCheck({ id: "wiz-mig-overwrite", label: I18N.t("Overwrite existing entries with same name"), checked: wizardMigrateFlags.overwrite_existing })}
            </div>
            <div class="row">
-             <button type="button" class="ok" id="wiz-migrate-apply-btn" ${wizardMigrateBusy ? "disabled" : ""}>${esc(I18N.t("Apply Migration"))}</button>
+             <button type="button" class="ok" id="wiz-migrate-apply-btn" ${wizardMigrateBusy || !wizardMigratePendingFile ? "disabled" : ""}>${esc(I18N.t("Apply Migration"))}</button>
            </div>
          </div>`
       : "";
 
+    const migFileName = (wizardMigratePendingFile && wizardMigratePendingFile.name) || "";
     return `
       <details id="wiz-migrate-card" class="card" style="margin-top:12px;" ${wizardMigrateOpen ? "open" : ""}>
         <summary style="cursor:pointer;font-weight:600;">${esc(I18N.t("Migrating from SABnzbd?"))}</summary>
@@ -1901,7 +1952,7 @@
             <span>${esc(I18N.t("SABnzbd configuration file (.ini)"))}</span>
             <input id="wiz-migrate-file" type="file" accept=".ini,.txt" />
           </label>
-          ${wizardMigrateFileName ? `<div class="muted">${esc(I18N.t("Selected file: {name}", { name: wizardMigrateFileName }))}</div>` : ""}
+          ${migFileName ? `<div class="muted">${esc(I18N.t("Selected file: {name}", { name: migFileName }))}</div>` : ""}
           <div class="row">
             <button type="button" class="secondary" id="wiz-migrate-preview-btn" ${wizardMigrateBusy ? "disabled" : ""}>${esc(I18N.t("Preview Import"))}</button>
           </div>
@@ -1910,6 +1961,124 @@
         </div>
       </details>
     `;
+  }
+
+  async function previewWizardMigration() {
+    if (wizardMigrateBusy) return;
+    const fileInput = document.getElementById("wiz-migrate-file");
+    const picked = (fileInput && fileInput.files && fileInput.files[0]) || null;
+    if (picked && picked !== wizardMigratePendingFile) {
+      wizardMigratePendingFile = picked;
+      wizardMigrateFileSeq += 1;
+    }
+    const file = wizardMigratePendingFile;
+    if (!file) {
+      wizardMigrateError = I18N.t("Please select a sabnzbd.ini file first.");
+      wizardMigrateOpen = true;
+      renderWizard();
+      return;
+    }
+    if (file.size > 512 * 1024) {
+      wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
+      wizardMigratePreview = null;
+      wizardMigrateOpen = true;
+      renderWizard();
+      return;
+    }
+    const startIdentity = APP.getIdentitySeq();
+    const startFileSeq = wizardMigrateFileSeq;
+    wizardMigrateBusy = true;
+    wizardMigrateError = "";
+    wizardMigrateOpen = true;
+    renderWizard();
+    try {
+      const fd = new FormData();
+      fd.append("ini_file", file, file.name || "sabnzbd.ini");
+      const res = await APP.apiRequest("migrate_preview", {}, { method: "POST", body: fd });
+      if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
+      if (res.stale) return;
+      if (!res.ok) {
+        wizardMigratePreview = null;
+        wizardMigrateError = res.error || I18N.t("Failed to preview migration");
+      } else {
+        wizardMigratePreview = res.data;
+        wizardMigrateError = "";
+      }
+    } catch (err) {
+      if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
+      wizardMigratePreview = null;
+      wizardMigrateError = (err && err.message) || I18N.t("Failed to preview migration");
+    } finally {
+      if (APP.getIdentitySeq() === startIdentity && wizardMigrateFileSeq === startFileSeq) {
+        wizardMigrateBusy = false;
+        renderWizard();
+      }
+    }
+  }
+
+  async function applyWizardMigration() {
+    if (wizardMigrateBusy || !wizardMigratePendingFile) return;
+    const file = wizardMigratePendingFile;
+    if (file.size > 512 * 1024) {
+      wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
+      wizardMigrateOpen = true;
+      renderWizard();
+      return;
+    }
+    const startIdentity = APP.getIdentitySeq();
+    const startFileSeq = wizardMigrateFileSeq;
+    wizardMigrateBusy = true;
+    wizardMigrateError = "";
+    renderWizard();
+    try {
+      const fd = new FormData();
+      fd.append("ini_file", file, file.name || "sabnzbd.ini");
+      fd.append("import_servers", wizardMigrateFlags.import_servers ? "1" : "0");
+      fd.append("import_categories", wizardMigrateFlags.import_categories ? "1" : "0");
+      fd.append("import_sorting", wizardMigrateFlags.import_sorting ? "1" : "0");
+      fd.append("import_switches", wizardMigrateFlags.import_switches ? "1" : "0");
+      fd.append("overwrite_existing", wizardMigrateFlags.overwrite_existing ? "1" : "0");
+      const res = await APP.apiRequest("migrate_apply", {}, { method: "POST", body: fd });
+      if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
+      if (res.stale) return;
+      if (!res.ok) {
+        wizardMigrateError = res.error || I18N.t("Failed to apply migration");
+        APP.showToast(wizardMigrateError, "danger", true);
+        return;
+      }
+      const imp = (res.data && res.data.imported) || {};
+      wizardMigrateResult = imp;
+      wizardMigratePendingFile = null;
+      wizardMigratePreview = null;
+      wizardMigrateError = "";
+      wizardMigrateFlags = defaultWizardMigrateFlags();
+      const fileInput = document.getElementById("wiz-migrate-file");
+      if (fileInput) fileInput.value = "";
+      await APP.loadSharedMetadata();
+      if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
+      if (APP.state.authInfo && Number(imp.servers || 0) > 0) {
+        APP.state.authInfo.needs_setup = false;
+      }
+      APP.showToast(
+        I18N.t("Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.", {
+          servers: imp.servers || 0,
+          categories: imp.categories || 0,
+          sorting: imp.sorting || 0,
+          switches: imp.switches || 0,
+        }),
+        "ok"
+      );
+      wizardStep = 3;
+    } catch (err) {
+      if (APP.getIdentitySeq() !== startIdentity || wizardMigrateFileSeq !== startFileSeq) return;
+      wizardMigrateError = (err && err.message) || I18N.t("Failed to apply migration");
+      APP.showToast(wizardMigrateError, "danger", true);
+    } finally {
+      if (APP.getIdentitySeq() === startIdentity && wizardMigrateFileSeq === startFileSeq) {
+        wizardMigrateBusy = false;
+        renderWizard();
+      }
+    }
   }
 
   function bindWizardMigrateEvents() {
@@ -1925,9 +2094,10 @@
         const picked = fileInput.files && fileInput.files[0];
         if (!picked) return;
         wizardMigratePendingFile = picked;
-        wizardMigrateFileName = picked.name;
-        wizardMigrateIniText = "";
+        wizardMigrateFileSeq += 1;
+        wizardMigrateBusy = false;
         wizardMigratePreview = null;
+        wizardMigrateResult = null;
         wizardMigrateError = "";
         wizardMigrateOpen = true;
         renderWizard();
@@ -1936,52 +2106,8 @@
 
     const previewBtn = document.getElementById("wiz-migrate-preview-btn");
     if (previewBtn) {
-      previewBtn.addEventListener("click", async () => {
-        if (wizardMigrateBusy) return;
-        const file = (fileInput && fileInput.files && fileInput.files[0]) || wizardMigratePendingFile;
-        if (!file && !wizardMigrateIniText) {
-          wizardMigrateError = I18N.t("Please select a sabnzbd.ini file first.");
-          wizardMigrateOpen = true;
-          renderWizard();
-          return;
-        }
-        if (file && file.size > 512 * 1024) {
-          wizardMigrateError = I18N.t("INI file exceeds the 512 KiB size limit.");
-          wizardMigratePreview = null;
-          wizardMigrateOpen = true;
-          renderWizard();
-          return;
-        }
-        wizardMigrateBusy = true;
-        wizardMigrateError = "";
-        wizardMigrateOpen = true;
-        renderWizard();
-        try {
-          if (file) {
-            wizardMigrateIniText = await file.text();
-            wizardMigrateFileName = file.name;
-          }
-          const fd = new FormData();
-          fd.append(
-            "ini_file",
-            new Blob([wizardMigrateIniText], { type: "text/plain" }),
-            wizardMigrateFileName || "sabnzbd.ini"
-          );
-          const res = await APP.apiRequest("migrate_preview", {}, { method: "POST", body: fd });
-          if (!res.ok) {
-            wizardMigratePreview = null;
-            wizardMigrateError = res.error || I18N.t("Failed to preview migration");
-          } else {
-            wizardMigratePreview = res.data;
-            wizardMigrateError = "";
-          }
-        } catch (err) {
-          wizardMigratePreview = null;
-          wizardMigrateError = (err && err.message) || I18N.t("Failed to preview migration");
-        } finally {
-          wizardMigrateBusy = false;
-          renderWizard();
-        }
+      previewBtn.addEventListener("click", () => {
+        previewWizardMigration();
       });
     }
 
@@ -2003,56 +2129,8 @@
 
     const applyBtn = document.getElementById("wiz-migrate-apply-btn");
     if (applyBtn) {
-      applyBtn.addEventListener("click", async () => {
-        if (wizardMigrateBusy || !wizardMigrateIniText) return;
-        wizardMigrateBusy = true;
-        wizardMigrateError = "";
-        renderWizard();
-        try {
-          const fd = new FormData();
-          fd.append(
-            "ini_file",
-            new Blob([wizardMigrateIniText], { type: "text/plain" }),
-            wizardMigrateFileName || "sabnzbd.ini"
-          );
-          fd.append("import_servers", wizardMigrateFlags.import_servers ? "1" : "0");
-          fd.append("import_categories", wizardMigrateFlags.import_categories ? "1" : "0");
-          fd.append("import_sorting", wizardMigrateFlags.import_sorting ? "1" : "0");
-          fd.append("import_switches", wizardMigrateFlags.import_switches ? "1" : "0");
-          fd.append("overwrite_existing", wizardMigrateFlags.overwrite_existing ? "1" : "0");
-          const res = await APP.apiRequest("migrate_apply", {}, { method: "POST", body: fd });
-          if (!res.ok) {
-            wizardMigrateError = res.error || I18N.t("Failed to apply migration");
-            APP.showToast(wizardMigrateError, "danger", true);
-            return;
-          }
-          const imp = (res.data && res.data.imported) || {};
-          wizardMigrateResult = imp;
-          wizardMigrateIniText = "";
-          wizardMigratePendingFile = null;
-          wizardMigratePreview = null;
-          wizardMigrateError = "";
-          await APP.loadSharedMetadata();
-          if (APP.state.authInfo && Number(imp.servers || 0) > 0) {
-            APP.state.authInfo.needs_setup = false;
-          }
-          APP.showToast(
-            I18N.t("Migration applied: {servers} servers, {categories} categories, {sorting} sorting rules, {switches} switches imported.", {
-              servers: imp.servers || 0,
-              categories: imp.categories || 0,
-              sorting: imp.sorting || 0,
-              switches: imp.switches || 0,
-            }),
-            "ok"
-          );
-          wizardStep = 3;
-        } catch (err) {
-          wizardMigrateError = (err && err.message) || I18N.t("Failed to apply migration");
-          APP.showToast(wizardMigrateError, "danger", true);
-        } finally {
-          wizardMigrateBusy = false;
-          renderWizard();
-        }
+      applyBtn.addEventListener("click", () => {
+        applyWizardMigration();
       });
     }
   }
@@ -2068,7 +2146,8 @@
       theme: prefs.theme,
       skin: prefs.skin,
       migOpen: wizardMigrateOpen,
-      migFile: wizardMigrateFileName,
+      migFile: (wizardMigratePendingFile && wizardMigratePendingFile.name) || "",
+      migFileSeq: wizardMigrateFileSeq,
       migPreview: wizardMigratePreview,
       migErr: wizardMigrateError,
       migBusy: wizardMigrateBusy,
@@ -2723,6 +2802,7 @@
       const btn = ev.target.closest("button[data-search-add]");
       if (!btn || btn.disabled) return;
       btn.disabled = true;
+      const startIdentity = APP.getIdentitySeq();
       const tok = btn.dataset.searchAdd;
       const title = btn.dataset.searchTitle;
       const cat = btn.dataset.searchCat;
@@ -2731,6 +2811,7 @@
         { download_token: tok, nzbname: title, cat },
         { method: "POST" }
       );
+      if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) return;
       if (!res.ok) {
         APP.showToast(I18N.t("Could not add “{title}”: {error}", { title, error: res.error }), "danger", true);
         btn.disabled = false;
@@ -2836,5 +2917,7 @@
     renderHistory,
     renderSearch,
     renderWizard,
+    resetWizardMigrationState,
+    resetSensitiveViewState,
   };
 })();

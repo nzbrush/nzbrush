@@ -143,3 +143,493 @@ test("switches validate retention and save all fields in one request", async () 
   assert.ok(fields.some(([key]) => key === "history_retention"));
   assert.deepEqual(JSON.parse(params.value), fields);
 });
+
+function createWebUiHarness() {
+  class MockFormData {
+    constructor() {
+      this.entries = [];
+    }
+    append(name, value, filename) {
+      this.entries.push({ name, value, filename });
+    }
+    getEntry(name) {
+      return this.entries.find((e) => e.name === name);
+    }
+  }
+
+  function makeElement(id) {
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      indeterminate: false,
+      open: false,
+      value: "",
+      files: [],
+      textContent: "",
+      dataset: {},
+      className: "",
+      _innerHTML: "",
+      _listeners: new Map(),
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(val) {
+        this._innerHTML = String(val);
+        if (id === "panel-wizard") {
+          for (const childId of [
+            "wiz-skip",
+            "wiz-skin",
+            "wiz-next-1",
+            "wiz-back-2",
+            "wiz-test-btn",
+            "wiz-srv-form",
+            "wiz-go-queue",
+            "wiz-go-servers",
+            "wiz-migrate-card",
+            "wiz-migrate-file",
+            "wiz-migrate-preview-btn",
+            "wiz-migrate-apply-btn",
+            "wiz-mig-servers",
+            "wiz-mig-categories",
+            "wiz-mig-sorting",
+            "wiz-mig-switches",
+            "wiz-mig-overwrite",
+          ]) {
+            if (elements.has(childId)) elements.get(childId)._listeners.clear();
+          }
+        }
+      },
+      addEventListener(type, fn) {
+        if (!this._listeners.has(type)) this._listeners.set(type, []);
+        this._listeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        const fns = this._listeners.get(type) || [];
+        let last;
+        for (const fn of fns) {
+          last = fn({ target: this, currentTarget: this, preventDefault() {}, ...ev });
+        }
+        return last;
+      },
+      closest() {
+        return null;
+      },
+      setAttribute() {},
+      getAttribute() {
+        return null;
+      },
+      removeAttribute() {},
+      querySelector() {
+        return makeElement("child");
+      },
+      querySelectorAll() {
+        return [];
+      },
+      appendChild() {},
+      scrollIntoView() {},
+      focus() {},
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    };
+    return el;
+  }
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeElement(id));
+    return elements.get(id);
+  };
+
+  const domReady = [];
+  const winListeners = new Map();
+  const document = {
+    documentElement: { lang: "en", dataset: {} },
+    body: { hidden: false, appendChild() {} },
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeElement(tag),
+    addEventListener() {},
+  };
+  const window = {
+    NZB_LOCALES: catalogs,
+    location: { pathname: "/wizard", protocol: "http:" },
+    history: { pushState() {}, replaceState() {} },
+    addEventListener(type, fn) {
+      if (type === "DOMContentLoaded") domReady.push(fn);
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+  };
+  const store = new Map();
+  const context = vm.createContext({
+    window,
+    document,
+    Intl,
+    FormData: MockFormData,
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    HTMLSelectElement: class {},
+    Element: class {},
+    MutationObserver: class {
+      observe() {}
+    },
+  });
+  vm.runInContext(read("i18n.js"), context);
+  vm.runInContext(read("core.js"), context);
+  vm.runInContext(read("views-main.js"), context);
+  return {
+    window,
+    document,
+    getEl,
+    MockFormData,
+    fireDomReady() {
+      // Skip core.js's initial checkAuthAndBoot DOMContentLoaded (index 0); bind views-main handlers.
+      for (const fn of domReady.slice(1)) fn();
+    },
+  };
+}
+
+test("wizard migration preview and apply append raw File directly without calling file.text()", async () => {
+  const { window, getEl, MockFormData } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const calls = [];
+  let metadataReloads = 0;
+  app.loadSharedMetadata = async () => {
+    metadataReloads += 1;
+  };
+  app.showToast = () => {};
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push({ mode, params, opts });
+    if (mode === "migrate_preview") {
+      return {
+        ok: true,
+        data: {
+          servers: [
+            {
+              name: "primary",
+              host: "news.example.com",
+              port: 563,
+              connections: 8,
+              priority: 0,
+              enabled: true,
+              ssl: true,
+              has_password: true,
+              exists: false,
+            },
+          ],
+          categories: [],
+          sorting: [],
+          warnings: [],
+        },
+      };
+    }
+    if (mode === "migrate_apply") {
+      return {
+        ok: true,
+        data: { imported: { servers: 1, categories: 0, sorting: 0, switches: 0 } },
+      };
+    }
+    return { ok: true, data: {} };
+  };
+
+  let textCalled = false;
+  const rawFile = {
+    name: "sabnzbd.ini",
+    size: 256,
+    text() {
+      textCalled = true;
+      throw new Error("file.text() must never be called");
+    },
+  };
+
+  views.renderWizard();
+  const fileInput = getEl("wiz-migrate-file");
+  fileInput.files = [rawFile];
+  fileInput.dispatch("change");
+
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(textCalled, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].mode, "migrate_preview");
+  assert.equal(calls[0].opts.method, "POST");
+  assert.ok(calls[0].opts.body instanceof MockFormData);
+  const previewFileEntry = calls[0].opts.body.getEntry("ini_file");
+  assert.equal(previewFileEntry.value, rawFile);
+  assert.equal(previewFileEntry.filename, "sabnzbd.ini");
+
+  const overwriteCb = getEl("wiz-mig-overwrite");
+  overwriteCb.checked = true;
+  overwriteCb.dispatch("change");
+
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(textCalled, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].mode, "migrate_apply");
+  assert.equal(calls[1].opts.method, "POST");
+  assert.ok(calls[1].opts.body instanceof MockFormData);
+  const applyFileEntry = calls[1].opts.body.getEntry("ini_file");
+  assert.equal(applyFileEntry.value, rawFile);
+  assert.equal(applyFileEntry.filename, "sabnzbd.ini");
+  assert.equal(calls[1].opts.body.getEntry("overwrite_existing").value, "1");
+  assert.equal(metadataReloads, 1);
+});
+
+test("clearAllSensitiveState resets wizard migration state, overwrite flag, and discards stale in-flight preview", async () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const toasts = [];
+  app.showToast = (...args) => toasts.push(args);
+
+  let deferredResolve = null;
+  const calls = [];
+  app.apiRequest = (mode, params, opts) => {
+    calls.push({ mode, params, opts });
+    if (calls.length === 1) {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          servers: [
+            {
+              name: "old-user-srv",
+              host: "old.example.com",
+              port: 563,
+              connections: 4,
+              priority: 0,
+              enabled: true,
+              ssl: true,
+              has_password: false,
+              exists: false,
+            },
+          ],
+          categories: [],
+          sorting: [],
+          warnings: [],
+        },
+      });
+    }
+    if (calls.length === 2) {
+      return new Promise((resolve) => {
+        deferredResolve = resolve;
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      data: { servers: [], categories: [], sorting: [], warnings: [] },
+    });
+  };
+
+  const fileA = { name: "user-a.ini", size: 100 };
+  views.renderWizard();
+  const fileInput = getEl("wiz-migrate-file");
+  fileInput.value = "C:\\fakepath\\user-a.ini";
+  fileInput.files = [fileA];
+  fileInput.dispatch("change");
+
+  // 1st preview succeeds and shows preview + lets user tick overwrite_existing
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.match(getEl("panel-wizard").innerHTML, /old-user-srv/);
+
+  const overwriteCb = getEl("wiz-mig-overwrite");
+  overwriteCb.checked = true;
+  overwriteCb.dispatch("change");
+
+  // Start 2nd preview that stays in-flight across identity change
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  assert.equal(calls.length, 2);
+  assert.ok(deferredResolve);
+
+  const seqBefore = app.getIdentitySeq();
+  app.clearAllSensitiveState();
+  assert.equal(app.getIdentitySeq(), seqBefore + 1);
+  assert.equal(getEl("panel-wizard").innerHTML, "");
+  assert.equal(fileInput.value, "");
+
+  // Resolve stale in-flight preview AFTER identity change
+  deferredResolve({
+    ok: true,
+    data: {
+      servers: [
+        {
+          name: "stale-leaked-srv",
+          host: "stale.example.com",
+          port: 563,
+          connections: 4,
+          priority: 0,
+          enabled: true,
+          ssl: true,
+          has_password: false,
+          exists: false,
+        },
+      ],
+      categories: [],
+      sorting: [],
+      warnings: [],
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+
+  // Stale response must not mutate state or re-render #panel-wizard
+  assert.equal(getEl("panel-wizard").innerHTML, "");
+
+  // Next identity renders wizard cleanly with no pending file, preview, error, or overwrite flag
+  views.renderWizard();
+  const renderedHtml = getEl("panel-wizard").innerHTML;
+  assert.doesNotMatch(renderedHtml, /stale-leaked-srv|old-user-srv|user-a\.ini|wiz-migrate-preview-out/);
+
+  // Clicking preview without selecting a file fails locally with no API call (wizardMigratePendingFile is null)
+  fileInput.files = [];
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 2);
+  assert.match(getEl("panel-wizard").innerHTML, /Please select a sabnzbd\.ini file first\./);
+
+  // Subsequent clearAllSensitiveState clears the error too
+  app.clearAllSensitiveState();
+  views.renderWizard();
+  assert.doesNotMatch(getEl("panel-wizard").innerHTML, /Please select a sabnzbd\.ini file first\./);
+
+  // New identity selects a new file and previews: overwrite_existing must be reset to false (unchecked)
+  const fileB = { name: "user-b.ini", size: 80 };
+  fileInput.files = [fileB];
+  fileInput.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 3);
+  const htmlB = getEl("panel-wizard").innerHTML;
+  assert.match(htmlB, /id="wiz-mig-overwrite"/);
+  assert.doesNotMatch(htmlB, /id="wiz-mig-overwrite"[^>]*checked/);
+
+  // Stale in-flight applyWizardMigration is also discarded across identity switch
+  let applyResolve = null;
+  let metaReloads = 0;
+  app.loadSharedMetadata = async () => {
+    metaReloads += 1;
+  };
+  app.apiRequest = () =>
+    new Promise((resolve) => {
+      applyResolve = resolve;
+    });
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  assert.ok(applyResolve);
+  app.clearAllSensitiveState();
+  applyResolve({
+    ok: true,
+    data: { imported: { servers: 1, categories: 0, sorting: 0, switches: 0 } },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(metaReloads, 0);
+  assert.equal(getEl("panel-wizard").innerHTML, "");
+  assert.equal(toasts.length, 0);
+});
+
+test("addSelectedSearchItems stops immediately on identity change mid-batch and resets searchBatchAdding", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const toasts = [];
+  const addurlCalls = [];
+  let refreshCalls = 0;
+  app.showToast = (...args) => toasts.push(args);
+  app.refreshActiveView = async () => {
+    refreshCalls += 1;
+  };
+  app.renderPager = () => {};
+
+  const itemsA = [
+    { download_token: "tok-1", title: "Release One", indexer: "idx1", size_bytes: 1000, category: "tv", pub_date: 1 },
+    { download_token: "tok-2", title: "Release Two", indexer: "idx1", size_bytes: 2000, category: "tv", pub_date: 2 },
+    { download_token: "tok-3", title: "Release Three", indexer: "idx1", size_bytes: 3000, category: "tv", pub_date: 3 },
+  ];
+
+  app.state.authStatus = "authenticated";
+  app.state.searchData = { items: itemsA, errors: [], queried_indexers: 1, enabled_indexers: 1, search_enabled: true };
+  views.renderSearch();
+
+  // Select all 3 items
+  const selectAll = getEl("search-select-all");
+  selectAll.checked = true;
+  selectAll.dispatch("change");
+  assert.equal(getEl("btn-search-add-selected").disabled, false);
+
+  // Mid-batch on 1st addurl call, trigger identity switch via clearAllSensitiveState()
+  app.apiRequest = async (mode, params) => {
+    if (mode === "addurl") {
+      addurlCalls.push(params.download_token);
+      if (params.download_token === "tok-1") {
+        app.clearAllSensitiveState();
+      }
+      return { ok: true, data: { nzo_ids: ["nzo_1"] } };
+    }
+    return { ok: true, data: {} };
+  };
+
+  getEl("btn-search-add-selected").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Only tok-1 should have been sent; tok-2 and tok-3 must make 0 addurl calls
+  assert.deepEqual(addurlCalls, ["tok-1"]);
+  assert.equal(toasts.length, 0);
+  assert.equal(refreshCalls, 0);
+
+  // Verify searchBatchAdding was reset to false and new identity can immediately batch-add
+  const itemsB = [
+    { download_token: "tok-new", title: "New Release", indexer: "idx2", size_bytes: 5000, category: "movies", pub_date: 4 },
+  ];
+  app.state.authStatus = "authenticated";
+  app.state.searchData = { items: itemsB, errors: [], queried_indexers: 1, enabled_indexers: 1, search_enabled: true };
+  views.renderSearch();
+  selectAll.checked = true;
+  selectAll.dispatch("change");
+  assert.equal(getEl("btn-search-add-selected").disabled, false);
+
+  getEl("btn-search-add-selected").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(addurlCalls, ["tok-1", "tok-new"]);
+  assert.equal(toasts.length, 1);
+
+  // Also stops immediately when a batch item returns HTTP 401
+  const itemsC = [
+    { download_token: "tok-401-a", title: "Alpha", indexer: "idx3", size_bytes: 1000, category: "tv", pub_date: 5 },
+    { download_token: "tok-401-b", title: "Beta", indexer: "idx3", size_bytes: 2000, category: "tv", pub_date: 6 },
+  ];
+  app.state.searchData = { items: itemsC, errors: [], queried_indexers: 1, enabled_indexers: 1, search_enabled: true };
+  views.renderSearch();
+  selectAll.checked = true;
+  selectAll.dispatch("change");
+  app.apiRequest = async (mode, params) => {
+    if (mode === "addurl") {
+      addurlCalls.push(params.download_token);
+      return { ok: false, status: 401, httpStatus: 401, error: "Unauthorized" };
+    }
+    return { ok: true, data: {} };
+  };
+  getEl("btn-search-add-selected").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(addurlCalls, ["tok-1", "tok-new", "tok-401-a"]);
+  assert.equal(getEl("btn-search-add-selected").disabled, false);
+  assert.equal(toasts.length, 1);
+});
