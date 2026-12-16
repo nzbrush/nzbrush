@@ -15,6 +15,7 @@ pub(in crate::engine) enum MockStatMode {
 pub(in crate::engine) enum MockNntpHookOutcome {
     Continue,
     ReplyAndClose(Vec<u8>),
+    MissingAfter(Arc<Notify>),
     Hold {
         arrived: Arc<Notify>,
         release: Arc<Notify>,
@@ -275,6 +276,12 @@ async fn handle_mock_nntp_conn(
                     let _ = w.write_all(&bytes).await;
                     let _ = w.flush().await;
                     break;
+                }
+                MockNntpHookOutcome::MissingAfter(release) => {
+                    release.notified().await;
+                    w.write_all(b"430 No such article\r\n").await.unwrap();
+                    w.flush().await.unwrap();
+                    continue;
                 }
                 MockNntpHookOutcome::Hold { arrived, release } => {
                     arrived.notify_waiters();

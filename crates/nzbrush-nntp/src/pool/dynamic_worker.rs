@@ -408,7 +408,7 @@ impl ProviderPool {
                                 ) => res,
                                 // Last in the biased select: only advertise after
                                 // ordinary work, preemption and shrink all park.
-                                h = control.wait_hedge(&provider, &active_group, &result_tx),
+                                h = control.wait_hedge(&provider, &active_group, &result_tx, &shared, &internal_stop),
                                     if has_open_conn && hedge_eligible => {
                                     hedge = Some(h);
                                     None

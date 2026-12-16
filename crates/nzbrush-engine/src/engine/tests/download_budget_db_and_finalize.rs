@@ -1817,14 +1817,34 @@ async fn hedged_tail_completes_without_waiting_for_stalled_original() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hedged_tail_pause_while_both_requests_are_stalled() {
+    pause_and_resume_hedge(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedged_tail_resume_after_original_430_and_interrupted_copy() {
+    pause_and_resume_hedge(true).await;
+}
+
+async fn pause_and_resume_hedge(first_missing: bool) {
     let data = deterministic_payload(419, 128 * 16384);
     let (xml, bodies, mids) = build_yenc_nzb("pausehedge", &[("hedge.bin", &data, 16384)]);
     let last = mids[0].last().unwrap();
-    let srv = MockNntpTestServer::builder(bodies)
-        .gate_mid(last.clone())
-        .delay(Duration::from_millis(4))
-        .spawn()
-        .await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let builder = MockNntpTestServer::builder(bodies);
+    let builder = if first_missing {
+        let release = release.clone();
+        let seen = AtomicBool::new(false);
+        let command = format!("BODY {last}").to_ascii_uppercase();
+        builder.gate_mid_once(last.clone()).on_command(move |ctx| {
+            if ctx.cmd_upper() == command && !seen.swap(true, Ordering::SeqCst) {
+                return MockNntpHookOutcome::MissingAfter(release.clone());
+            }
+            MockNntpHookOutcome::Continue
+        })
+    } else {
+        builder.gate_mid(last.clone())
+    };
+    let srv = builder.delay(Duration::from_millis(4)).spawn().await;
     let engine = TestEngine::builder()
         .direct_write(true)
         .direct_unpack(false)
@@ -1847,13 +1867,25 @@ async fn hedged_tail_pause_while_both_requests_are_stalled() {
         .await;
     let eng = Arc::clone(&engine);
     let dl = tokio::spawn(async move { eng.download_next_job().await });
+    // The hook handles the original before the server's BODY counter.
+    let counted = if first_missing { 1 } else { 2 };
     tokio::time::timeout(
         Duration::from_secs(7),
-        srv.wait_for_body_calls_at_least(129),
+        srv.wait_for_body_calls_at_least(127 + counted),
     )
     .await
     .unwrap();
-    assert_eq!(srv.request_count_for(last), 2);
+    assert_eq!(srv.request_count_for(last), counted);
+    if first_missing {
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.pool.all_stats()[0].articles_failed == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     engine.pause_global(Some("slow tail".into())).await;
     assert!(tokio::time::timeout(Duration::from_secs(2), dl)
         .await
@@ -1866,7 +1898,7 @@ async fn hedged_tail_pause_while_both_requests_are_stalled() {
     engine.run_until_idle().await.unwrap();
     let hist = engine.assert_history_completed(&id);
     assert_eq!(std::fs::read(&hist.storage).unwrap(), data);
-    assert_eq!(srv.request_count_for(last), 3);
+    assert_eq!(srv.request_count_for(last), counted + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

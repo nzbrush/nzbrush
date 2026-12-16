@@ -270,6 +270,9 @@ mod tests {
                 assert!(races
                     .accept(deferred, &slab, &streaming, &files, &mut stats)
                     .is_none());
+                // If shutdown cancels the peer now, the stream summary must
+                // retain the unfinished logical article for resume.
+                assert!(!races.redundant(!first));
                 let second = reply(!first, (!succeeds).then_some(NntpError::ArticleNotFound));
                 let settled = races
                     .accept(second, &slab, &streaming, &files, &mut stats)

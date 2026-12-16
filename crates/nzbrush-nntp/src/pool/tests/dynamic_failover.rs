@@ -980,3 +980,113 @@ async fn tail_hedge_uses_only_idle_primary_and_never_fails_over() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn interrupted_tail_hedge_is_cancelled_not_a_second_430() {
+    for pool_stop in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let warm = "<warm@test>";
+            let slow = "<slow@test>";
+            let server = MockServerState::raw(HashMap::from([
+                (warm.into(), encode_test_yenc(b"warm", "warm.bin")),
+                (slow.into(), encode_test_yenc(b"valid", "slow.bin")),
+            ]))
+            .with_delay(Duration::from_millis(250))
+            .into_arc();
+            let (port, _srv) = spawn_mock_nntp(server.clone()).await;
+            let pool = Arc::new(ProviderPool::new(
+                vec![make_server_cfg("main", port, 0, 1, 2)],
+                ProxyConfig::default(),
+                1,
+                1,
+                0,
+                &[],
+            ));
+            let (tx, rx) = mpsc::channel(8);
+            let (out, mut results) = mpsc::channel(8);
+            let control = StreamControl::new();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = control.clone().with_tail_stop(stop.clone());
+            let task = tokio::spawn(async move {
+                pool.fetch_stream_ordered(
+                    rx,
+                    FetchStreamOptions {
+                        decode_yenc: true,
+                        ..Default::default()
+                    },
+                    out,
+                    stream,
+                )
+                .await
+            });
+            tx.send((make_dyn_item(0, warm), None, None)).await.unwrap();
+            assert!(results.recv().await.unwrap().outcome.is_ok());
+            while control.idle_connections() == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(control.try_dispatch_hedge(make_dyn_item(!1, slow), None));
+            while !server.requests_per_id.lock().contains_key(slow) {
+                tokio::task::yield_now().await;
+            }
+            if pool_stop {
+                stop.store(true, Ordering::SeqCst);
+                control.notify.notify_waiters();
+            } else {
+                control.request_stop_sending();
+                control.request_abort();
+            }
+            drop(tx);
+            let summary = task.await.unwrap();
+            assert!(
+                results.recv().await.is_none(),
+                "interruption emitted a terminal reply"
+            );
+            assert_eq!(summary.cancelled_items.len(), 1);
+            assert_eq!(summary.cancelled_items[0].id, !1);
+            assert_eq!(summary.cancelled_items[0].message_id, slow);
+            assert_eq!(control.idle_connections(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unclaimed_hedge_distinguishes_pause_from_live_preemption() {
+    for pause in [true, false] {
+        let control = StreamControl::new();
+        let provider = Arc::new(ProviderRuntime::new(
+            make_server_cfg("main", 119, 0, 1, 2),
+            None,
+        ));
+        let shared = Arc::new(parking_lot::Mutex::new(make_test_group_state(
+            &["main"],
+            &[true],
+            &[1],
+        )));
+        let internal = Arc::new(AtomicBool::new(false));
+        let (out, mut results) = mpsc::channel(2);
+        {
+            let mut wait = Box::pin(control.wait_hedge(&provider, &None, &out, &shared, &internal));
+            tokio::select! {
+                biased;
+                _ = &mut wait => panic!("no hedge dispatched yet"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(control.try_dispatch_hedge(make_dyn_item(!7, "<pending@test>"), None));
+            if pause {
+                control.request_stop_sending();
+            }
+            // An ordinary select branch wins before the receiver is polled again.
+        }
+        if pause {
+            assert_eq!(shared.lock().cancelled_out[0].id, !7);
+            assert!(results.try_recv().is_err());
+        } else {
+            assert!(shared.lock().cancelled_out.is_empty());
+            assert_eq!(results.try_recv().unwrap().id, !7);
+        }
+        assert_eq!(out.capacity(), 2);
+        assert_eq!(control.idle_connections(), 0);
+    }
+}
