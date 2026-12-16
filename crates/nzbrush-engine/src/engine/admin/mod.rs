@@ -2,6 +2,7 @@ mod auto_backup;
 mod diagnostics;
 mod retry;
 
+pub(crate) use auto_backup::AutoBackupRunState;
 pub use auto_backup::{
     auto_backup_dir, AutoBackupFileInfo, AutoBackupKind, AutoBackupRunReport, AutoBackupStatus,
 };

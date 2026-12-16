@@ -602,8 +602,9 @@ pub struct NzbEngine {
     /// so concurrent scanners never race on claim/clear_candidate/partial-container progress.
     watch_scan_lock: tokio::sync::Mutex<()>,
     /// Serializes automatic backup runs (scheduled ticks and manual `run_auto_backup_now`)
-    /// so backups and retention rotations never overlap or race.
-    auto_backup_lock: Mutex<()>,
+    /// and tracks scheduled failure backoff so backups and retention rotations never overlap
+    /// or hammer disk on persistent failures.
+    auto_backup_lock: Mutex<admin::AutoBackupRunState>,
     /// Per-job cached distinct non-deleted file `post_date` values keyed by
     /// `(retry_count, bytes_total)` so propagation-delay scheduling avoids N+1 `job_files` queries.
     propagation_post_date_cache: Mutex<PropagationPostDateCache>,

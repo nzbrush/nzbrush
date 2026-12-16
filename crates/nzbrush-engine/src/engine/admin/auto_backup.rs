@@ -8,6 +8,53 @@ const AUTO_CONFIG_EXT: &str = ".toml";
 const AUTO_STATE_PREFIX: &str = "auto_state_";
 const AUTO_STATE_EXT: &str = ".db";
 const MAX_SAME_SECOND_SUFFIX: u32 = 999;
+const SCHEDULED_FAILURE_BACKOFF_SECS: &[i64] = &[300, 900, 1800, 3600];
+
+/// In-memory scheduled auto-backup failure backoff state serialized under `auto_backup_lock`.
+#[derive(Debug, Default)]
+pub(crate) struct AutoBackupRunState {
+    pub(crate) consecutive_failures: u32,
+    pub(crate) next_retry_at: Option<i64>,
+    pub(crate) last_config: Option<nzbrush_core::config::AutoBackupConfig>,
+}
+
+impl AutoBackupRunState {
+    fn reset_if_config_changed(&mut self, cfg: &nzbrush_core::config::AutoBackupConfig) {
+        if self.last_config.as_ref() != Some(cfg) {
+            self.consecutive_failures = 0;
+            self.next_retry_at = None;
+            self.last_config = Some(cfg.clone());
+        }
+    }
+
+    fn record_success(&mut self, cfg: &nzbrush_core::config::AutoBackupConfig) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.last_config = Some(cfg.clone());
+    }
+
+    fn record_scheduled_failure(
+        &mut self,
+        cfg: &nzbrush_core::config::AutoBackupConfig,
+        now_secs: i64,
+    ) -> i64 {
+        let idx = (self.consecutive_failures as usize)
+            .min(SCHEDULED_FAILURE_BACKOFF_SECS.len().saturating_sub(1));
+        let delay = SCHEDULED_FAILURE_BACKOFF_SECS[idx];
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let retry_at = now_secs.saturating_add(delay);
+        self.next_retry_at = Some(retry_at);
+        self.last_config = Some(cfg.clone());
+        delay
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoBackupFaultStep {
+    Config,
+    StateDb,
+    StateMeta,
+}
 
 /// Kind of automatic backup artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -371,12 +418,23 @@ impl NzbEngine {
         let last_run_at = self.store.get_auto_backup_last_run().ok().flatten();
         let active = cfg.auto_backup.enabled
             && (cfg.auto_backup.include_config || cfg.auto_backup.include_state_db);
+        let next_retry_at = {
+            let mut run_state = self.auto_backup_lock.lock();
+            run_state.reset_if_config_changed(&cfg.auto_backup);
+            run_state.next_retry_at
+        };
         let next_due_at = if !active {
             None
-        } else if let Some(last) = last_run_at {
-            Some(last.saturating_add(cfg.auto_backup.interval.interval_secs()))
         } else {
-            Some(Timestamp::now().as_second())
+            let base_due = if let Some(last) = last_run_at {
+                last.saturating_add(cfg.auto_backup.interval.interval_secs())
+            } else {
+                Timestamp::now().as_second()
+            };
+            Some(match next_retry_at {
+                Some(retry_at) => base_due.max(retry_at),
+                None => base_due,
+            })
         };
         let files = list_auto_backup_files(&backup_dir);
         AutoBackupStatus {
@@ -399,7 +457,6 @@ impl NzbEngine {
     }
 
     pub(crate) fn run_auto_backup_now_at(&self, now: Timestamp) -> Result<AutoBackupRunReport> {
-        let _guard = self.auto_backup_lock.lock();
         let cfg = self.config_snapshot();
         if !cfg.auto_backup.include_config && !cfg.auto_backup.include_state_db {
             return Err(NzbError::Config(
@@ -407,7 +464,8 @@ impl NzbEngine {
                     .into(),
             ));
         }
-        self.execute_auto_backup_locked(&cfg, now, false)
+        let mut run_state = self.auto_backup_lock.lock();
+        self.execute_auto_backup_locked(&cfg, now, false, &mut run_state)
     }
 
     /// Execute a scheduled automatic backup if enabled and due at `now`.
@@ -423,19 +481,18 @@ impl NzbEngine {
         now: Timestamp,
     ) -> Result<Option<AutoBackupRunReport>> {
         // Fast path without acquiring the backup lock when disabled.
-        {
-            let cfg = self.config_snapshot();
-            if !cfg.auto_backup.enabled
-                || (!cfg.auto_backup.include_config && !cfg.auto_backup.include_state_db)
-            {
-                return Ok(None);
-            }
-        }
-
-        let _guard = self.auto_backup_lock.lock();
         let cfg = self.config_snapshot();
         if !cfg.auto_backup.enabled
             || (!cfg.auto_backup.include_config && !cfg.auto_backup.include_state_db)
+        {
+            return Ok(None);
+        }
+
+        let mut run_state = self.auto_backup_lock.lock();
+        run_state.reset_if_config_changed(&cfg.auto_backup);
+        if run_state
+            .next_retry_at
+            .is_some_and(|retry_at| now.as_second() < retry_at)
         {
             return Ok(None);
         }
@@ -447,7 +504,8 @@ impl NzbEngine {
             }
         }
 
-        self.execute_auto_backup_locked(&cfg, now, true).map(Some)
+        self.execute_auto_backup_locked(&cfg, now, true, &mut run_state)
+            .map(Some)
     }
 
     fn execute_auto_backup_locked(
@@ -455,94 +513,175 @@ impl NzbEngine {
         cfg: &Config,
         now: Timestamp,
         is_scheduled: bool,
+        run_state: &mut AutoBackupRunState,
     ) -> Result<AutoBackupRunReport> {
-        let backup_dir = auto_backup_dir(cfg);
-        if let Err(e) = ensure_backup_dir(&backup_dir) {
+        self.execute_auto_backup_impl(cfg, now, is_scheduled, run_state, |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    fn execute_auto_backup_with_fault(
+        &self,
+        cfg: &Config,
+        now: Timestamp,
+        is_scheduled: bool,
+        run_state: &mut AutoBackupRunState,
+        fault: Option<AutoBackupFaultStep>,
+    ) -> Result<AutoBackupRunReport> {
+        self.execute_auto_backup_impl(cfg, now, is_scheduled, run_state, |step| {
+            if fault == Some(step) {
+                Err(NzbError::Storage(format!(
+                    "injected auto-backup failure at {step:?}"
+                )))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn execute_auto_backup_impl<F>(
+        &self,
+        cfg: &Config,
+        now: Timestamp,
+        is_scheduled: bool,
+        run_state: &mut AutoBackupRunState,
+        mut check_fault: F,
+    ) -> Result<AutoBackupRunReport>
+    where
+        F: FnMut(AutoBackupFaultStep) -> Result<()>,
+    {
+        let fail_run = |run_state: &mut AutoBackupRunState,
+                        created_paths: &[PathBuf],
+                        err: NzbError|
+         -> Result<AutoBackupRunReport> {
+            // Roll back ONLY files newly created during this failed run; pre-existing backups
+            // are never deleted or rotated when any target or metadata write fails.
+            for path in created_paths {
+                let _ = std::fs::remove_file(path);
+            }
             if is_scheduled {
+                let backoff_secs =
+                    run_state.record_scheduled_failure(&cfg.auto_backup, now.as_second());
                 let _ = self.record_warning(
                     "WARNING",
-                    &format!("Scheduled automatic backup failed: {e}"),
+                    &format!(
+                        "Scheduled automatic backup failed (retrying in {backoff_secs}s): {err}"
+                    ),
                 );
             }
-            return Err(e);
+            Err(err)
+        };
+
+        let backup_dir = auto_backup_dir(cfg);
+        if let Err(e) = ensure_backup_dir(&backup_dir) {
+            return fail_run(run_state, &[], e);
         }
 
         let stamp = format_utc_stamp(now);
         let retention = cfg.auto_backup.effective_retention_count();
-        let mut config_backup = None;
-        let mut state_db_backup = None;
-        let mut pruned_config_files = Vec::new();
-        let mut pruned_state_db_files = Vec::new();
-        let mut errors = Vec::new();
+        let mut created_paths: Vec<PathBuf> = Vec::new();
+        let mut config_backup: Option<AutoBackupFileInfo> = None;
+        let mut state_db_backup: Option<AutoBackupFileInfo> = None;
 
         if cfg.auto_backup.include_config {
-            match pick_unique_backup_path(&backup_dir, AutoBackupKind::Config, &stamp) {
-                Ok((filename, dest_path)) => {
-                    let redacted = cfg.redacted_for_backup();
-                    match redacted.save_toml(&dest_path) {
-                        Ok(()) => {
-                            let info =
-                                file_info_for_created(AutoBackupKind::Config, filename, &dest_path);
-                            // Rotate config backups ONLY AFTER the new config backup succeeded.
-                            pruned_config_files =
-                                rotate_auto_backups(&backup_dir, AutoBackupKind::Config, retention);
-                            config_backup = Some(info);
-                        }
-                        Err(e) => errors.push(format!("Config backup failed: {e}")),
+            let (filename, dest_path) =
+                match pick_unique_backup_path(&backup_dir, AutoBackupKind::Config, &stamp) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return fail_run(
+                            run_state,
+                            &created_paths,
+                            NzbError::Storage(format!("Config backup path failed: {e}")),
+                        );
                     }
+                };
+            let cfg_res = check_fault(AutoBackupFaultStep::Config)
+                .and_then(|()| cfg.redacted_for_backup().save_toml(&dest_path));
+            match cfg_res {
+                Ok(()) => {
+                    created_paths.push(dest_path.clone());
+                    config_backup = Some(file_info_for_created(
+                        AutoBackupKind::Config,
+                        filename,
+                        &dest_path,
+                    ));
                 }
-                Err(e) => errors.push(format!("Config backup path failed: {e}")),
+                Err(e) => {
+                    return fail_run(
+                        run_state,
+                        &created_paths,
+                        NzbError::Storage(format!("Config backup failed: {e}")),
+                    );
+                }
             }
         }
 
         if cfg.auto_backup.include_state_db {
-            match pick_unique_backup_path(&backup_dir, AutoBackupKind::StateDb, &stamp) {
-                Ok((filename, dest_path)) => {
-                    let secrets = collect_config_secrets(cfg);
-                    let db_res = self
-                        .download_quota
-                        .flush(&self.store)
-                        .and_then(|()| self.store.backup_to_with_secrets(&dest_path, &secrets));
-                    match db_res {
-                        Ok(()) => {
-                            let info = file_info_for_created(
-                                AutoBackupKind::StateDb,
-                                filename,
-                                &dest_path,
-                            );
-                            // Rotate state DB backups ONLY AFTER the new state DB backup succeeded.
-                            pruned_state_db_files = rotate_auto_backups(
-                                &backup_dir,
-                                AutoBackupKind::StateDb,
-                                retention,
-                            );
-                            state_db_backup = Some(info);
-                        }
-                        Err(e) => errors.push(format!("State DB backup failed: {e}")),
+            let (filename, dest_path) =
+                match pick_unique_backup_path(&backup_dir, AutoBackupKind::StateDb, &stamp) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return fail_run(
+                            run_state,
+                            &created_paths,
+                            NzbError::Storage(format!("State DB backup path failed: {e}")),
+                        );
                     }
+                };
+            let secrets = collect_config_secrets(cfg);
+            let db_res = check_fault(AutoBackupFaultStep::StateDb)
+                .and_then(|()| self.download_quota.flush(&self.store))
+                .and_then(|()| self.store.backup_to_with_secrets(&dest_path, &secrets));
+            match db_res {
+                Ok(()) => {
+                    created_paths.push(dest_path.clone());
+                    state_db_backup = Some(file_info_for_created(
+                        AutoBackupKind::StateDb,
+                        filename,
+                        &dest_path,
+                    ));
                 }
-                Err(e) => errors.push(format!("State DB backup path failed: {e}")),
+                Err(e) => {
+                    return fail_run(
+                        run_state,
+                        &created_paths,
+                        NzbError::Storage(format!("State DB backup failed: {e}")),
+                    );
+                }
             }
         }
 
         let succeeded_count =
             usize::from(config_backup.is_some()) + usize::from(state_db_backup.is_some());
-        if !errors.is_empty() || succeeded_count == 0 {
-            let msg = if errors.is_empty() {
-                "No automatic backup targets were enabled".to_string()
-            } else {
-                errors.join("; ")
-            };
-            if is_scheduled {
-                let _ = self.record_warning(
-                    "WARNING",
-                    &format!("Scheduled automatic backup failed: {msg}"),
-                );
-            }
-            return Err(NzbError::Storage(msg));
+        if succeeded_count == 0 {
+            return fail_run(
+                run_state,
+                &created_paths,
+                NzbError::Storage("No automatic backup targets were enabled".to_string()),
+            );
         }
 
-        self.store.set_auto_backup_last_run(now.as_second())?;
+        // Persist state_meta timestamp BEFORE rotating any older backups so a metadata failure
+        // leaves the previous complete backup pair untouched.
+        if let Err(e) = check_fault(AutoBackupFaultStep::StateMeta)
+            .and_then(|()| self.store.set_auto_backup_last_run(now.as_second()))
+        {
+            return fail_run(run_state, &created_paths, e);
+        }
+
+        run_state.record_success(&cfg.auto_backup);
+
+        // All enabled targets and metadata persistence succeeded; now safely rotate old backups.
+        let pruned_config_files = if config_backup.is_some() {
+            rotate_auto_backups(&backup_dir, AutoBackupKind::Config, retention)
+        } else {
+            Vec::new()
+        };
+        let pruned_state_db_files = if state_db_backup.is_some() {
+            rotate_auto_backups(&backup_dir, AutoBackupKind::StateDb, retention)
+        } else {
+            Vec::new()
+        };
+
         tracing::info!(
             component = "auto_backup",
             backup_dir = %backup_dir.display(),
@@ -985,5 +1124,140 @@ mod tests {
             0o700,
             "pre-existing 0755 backups dir must be tightened to 0700"
         );
+    }
+
+    #[test]
+    fn partial_failure_rolls_back_new_files_preserves_old_pair_and_backs_off() {
+        let tmp = TempDir::new().unwrap();
+        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
+        engine.update_config(|c| {
+            c.auto_backup.enabled = true;
+            c.auto_backup.retention_count = 1;
+            c.auto_backup.include_config = true;
+            c.auto_backup.include_state_db = true;
+        });
+
+        let t0 = Timestamp::from_second(1_775_400_000).unwrap();
+        let initial = engine.run_auto_backup_if_due_sync(t0).unwrap().unwrap();
+        let bdir = PathBuf::from(&initial.backup_dir);
+        let old_cfg_name = initial.config_backup.unwrap().filename;
+        let old_db_name = initial.state_db_backup.unwrap().filename;
+        let old_cfg = bdir.join(&old_cfg_name);
+        let old_db = bdir.join(&old_db_name);
+        assert!(old_cfg.exists());
+        assert!(old_db.exists());
+
+        // Case A: Config backup succeeds, State DB backup fails -> new config rolled back,
+        // yesterday's config & DB pair both preserved, last_run_at unchanged, backoff armed.
+        let t1 = Timestamp::from_second(t0.as_second() + 86_400).unwrap();
+        {
+            let cfg = engine.config_snapshot();
+            let mut run_state = engine.auto_backup_lock.lock();
+            let err = engine
+                .execute_auto_backup_with_fault(
+                    &cfg,
+                    t1,
+                    true,
+                    &mut run_state,
+                    Some(AutoBackupFaultStep::StateDb),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("State DB backup failed"));
+            assert_eq!(run_state.consecutive_failures, 1);
+            assert_eq!(run_state.next_retry_at, Some(t1.as_second() + 300));
+        }
+        assert!(
+            old_cfg.exists(),
+            "old config must not be pruned on DB failure"
+        );
+        assert!(old_db.exists(), "old DB must not be pruned on DB failure");
+        let files_after_a: Vec<String> = engine
+            .auto_backup_status()
+            .files
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        assert_eq!(
+            files_after_a.len(),
+            2,
+            "partial new config must be rolled back: {files_after_a:?}"
+        );
+        assert!(files_after_a.contains(&old_cfg_name));
+        assert!(files_after_a.contains(&old_db_name));
+        assert_eq!(
+            engine.auto_backup_status().last_run_at,
+            Some(t0.as_second())
+        );
+
+        // Backoff skips scheduled retries before +300s.
+        let t1_plus_60 = Timestamp::from_second(t1.as_second() + 60).unwrap();
+        assert!(
+            engine
+                .run_auto_backup_if_due_sync(t1_plus_60)
+                .unwrap()
+                .is_none(),
+            "scheduled tick must respect failure backoff"
+        );
+
+        // Case B: Config backup fails -> DB skipped, existing pair untouched.
+        let t2 = Timestamp::from_second(t1.as_second() + 300).unwrap();
+        {
+            let cfg = engine.config_snapshot();
+            let mut run_state = engine.auto_backup_lock.lock();
+            let err = engine
+                .execute_auto_backup_with_fault(
+                    &cfg,
+                    t2,
+                    true,
+                    &mut run_state,
+                    Some(AutoBackupFaultStep::Config),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("Config backup failed"));
+            assert_eq!(run_state.consecutive_failures, 2);
+            assert_eq!(run_state.next_retry_at, Some(t2.as_second() + 900));
+        }
+        assert!(old_cfg.exists());
+        assert!(old_db.exists());
+        assert_eq!(engine.auto_backup_status().files.len(), 2);
+
+        // Case C: Both Config & State DB succeed, state_meta write fails -> BOTH new files
+        // rolled back and previous pair preserved without rotation!
+        let t3 = Timestamp::from_second(t2.as_second() + 900).unwrap();
+        {
+            let cfg = engine.config_snapshot();
+            let mut run_state = engine.auto_backup_lock.lock();
+            let err = engine
+                .execute_auto_backup_with_fault(
+                    &cfg,
+                    t3,
+                    true,
+                    &mut run_state,
+                    Some(AutoBackupFaultStep::StateMeta),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("StateMeta"));
+        }
+        assert!(old_cfg.exists());
+        assert!(old_db.exists());
+        assert_eq!(engine.auto_backup_status().files.len(), 2);
+        assert_eq!(
+            engine.auto_backup_status().last_run_at,
+            Some(t0.as_second())
+        );
+
+        // Once backoff elapses and backup succeeds, old pair rotates to new pair and backoff resets.
+        let t4 = Timestamp::from_second(t3.as_second() + 1800).unwrap();
+        let recovered = engine.run_auto_backup_if_due_sync(t4).unwrap().unwrap();
+        assert_eq!(recovered.pruned_config_files, vec![old_cfg_name]);
+        assert_eq!(recovered.pruned_state_db_files, vec![old_db_name]);
+        assert!(!old_cfg.exists());
+        assert!(!old_db.exists());
+        assert_eq!(
+            engine.auto_backup_status().last_run_at,
+            Some(t4.as_second())
+        );
+        assert_eq!(engine.auto_backup_lock.lock().consecutive_failures, 0);
+        assert_eq!(engine.auto_backup_lock.lock().next_retry_at, None);
     }
 }
