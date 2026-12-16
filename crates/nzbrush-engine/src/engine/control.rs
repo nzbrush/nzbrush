@@ -1435,8 +1435,10 @@ impl NzbEngine {
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
 
-        let should_migrate_config = resolved_secrets.had_plaintext_secrets
+        let should_repersist_config = (resolved_secrets.had_plaintext_secrets
+            || resolved_secrets.config_needs_repersist)
             && config_path.as_ref().is_some_and(|p| p.is_file());
+        let invalidated_secret_refs = resolved_secrets.invalidated_secret_refs;
 
         let engine = Arc::new(Self {
             config: Mutex::new(cfg),
@@ -1528,12 +1530,21 @@ impl NzbEngine {
             pause_drain_grace: Mutex::new(None),
         });
 
-        if should_migrate_config {
+        if should_repersist_config {
             if let Err(e) = engine.persist_config() {
                 tracing::warn!(
                     component = "config",
                     error = %e,
-                    "Failed migrating plaintext secrets out of nzbrush.toml on startup"
+                    "Failed persisting updated secret references to nzbrush.toml on startup"
+                );
+            }
+        }
+        for stale_ref in &invalidated_secret_refs {
+            if let Err(e) = engine.secret_store.remove_secret(stale_ref) {
+                tracing::warn!(
+                    component = "config",
+                    error = %e,
+                    "Failed removing invalidated indexer secret reference from local secret store"
                 );
             }
         }

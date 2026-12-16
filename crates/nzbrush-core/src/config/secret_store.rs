@@ -24,12 +24,50 @@ pub fn is_secret_ref(value: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
 }
 
+/// Binding metadata tying a stored indexer API key secret to a specific indexer ID,
+/// canonical base URL, and credential version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexerSecretBinding {
+    pub indexer_id: String,
+    pub bound_url: String,
+    pub credential_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SecretEntry {
+    Plain(String),
+    Bound {
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer_binding: Option<IndexerSecretBinding>,
+    },
+}
+
+impl SecretEntry {
+    fn value(&self) -> &str {
+        match self {
+            Self::Plain(v) => v.as_str(),
+            Self::Bound { value, .. } => value.as_str(),
+        }
+    }
+
+    fn indexer_binding(&self) -> Option<&IndexerSecretBinding> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Bound {
+                indexer_binding, ..
+            } => indexer_binding.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CredentialsFile {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
-    secrets: BTreeMap<String, String>,
+    secrets: BTreeMap<String, SecretEntry>,
 }
 
 fn default_version() -> u32 {
@@ -50,7 +88,7 @@ impl Default for CredentialsFile {
 pub struct SecretStore {
     secrets_dir: PathBuf,
     file_path: PathBuf,
-    cache: Mutex<BTreeMap<String, String>>,
+    cache: Mutex<BTreeMap<String, SecretEntry>>,
 }
 
 impl SecretStore {
@@ -94,6 +132,39 @@ impl SecretStore {
 
     /// Store `value` at an explicit `sec:<id>` reference, verifying disk read-back before returning.
     pub fn put_secret_at(&self, secret_ref: &str, value: &str) -> Result<()> {
+        self.put_entry_at(secret_ref, SecretEntry::Plain(value.to_string()))
+    }
+
+    /// Store an indexer API key `value` bound to `binding` under a freshly generated `sec:<uuid>`
+    /// reference, verifying disk read-back before returning the reference.
+    pub fn put_bound_indexer_secret(
+        &self,
+        value: &str,
+        binding: IndexerSecretBinding,
+    ) -> Result<String> {
+        let secret_ref = format!("{SECRET_REF_PREFIX}{}", Uuid::new_v4().simple());
+        self.put_bound_indexer_secret_at(&secret_ref, value, binding)?;
+        Ok(secret_ref)
+    }
+
+    /// Store an indexer API key `value` bound to `binding` at an explicit `sec:<id>` reference,
+    /// verifying disk read-back before returning.
+    pub fn put_bound_indexer_secret_at(
+        &self,
+        secret_ref: &str,
+        value: &str,
+        binding: IndexerSecretBinding,
+    ) -> Result<()> {
+        self.put_entry_at(
+            secret_ref,
+            SecretEntry::Bound {
+                value: value.to_string(),
+                indexer_binding: Some(binding),
+            },
+        )
+    }
+
+    fn put_entry_at(&self, secret_ref: &str, entry: SecretEntry) -> Result<()> {
         let key = secret_ref.trim();
         if !is_secret_ref(key) {
             return Err(NzbError::Config(format!(
@@ -102,14 +173,31 @@ impl SecretStore {
         }
         let mut guard = self.cache.lock();
         let mut candidate = self.load_latest_locked(&guard)?;
-        candidate.insert(key.to_string(), value.to_string());
-        self.write_and_verify_locked(&candidate, Some((key, value)))?;
+        candidate.insert(key.to_string(), entry.clone());
+        self.write_and_verify_locked(&candidate, Some((key, &entry)))?;
         *guard = candidate;
         Ok(())
     }
 
     /// Retrieve the plaintext secret for `secret_ref`, or `Ok(None)` if absent.
     pub fn get_secret(&self, secret_ref: &str) -> Result<Option<String>> {
+        Ok(self
+            .get_entry(secret_ref)?
+            .map(|entry| entry.value().to_string()))
+    }
+
+    /// Retrieve the plaintext secret and optional [`IndexerSecretBinding`] for `secret_ref`,
+    /// or `Ok(None)` if absent.
+    pub fn get_bound_indexer_secret(
+        &self,
+        secret_ref: &str,
+    ) -> Result<Option<(String, Option<IndexerSecretBinding>)>> {
+        Ok(self
+            .get_entry(secret_ref)?
+            .map(|entry| (entry.value().to_string(), entry.indexer_binding().cloned())))
+    }
+
+    fn get_entry(&self, secret_ref: &str) -> Result<Option<SecretEntry>> {
         let key = secret_ref.trim();
         if !is_secret_ref(key) {
             return Ok(None);
@@ -145,8 +233,8 @@ impl SecretStore {
 
     fn load_latest_locked(
         &self,
-        fallback: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>> {
+        fallback: &BTreeMap<String, SecretEntry>,
+    ) -> Result<BTreeMap<String, SecretEntry>> {
         if self.file_path.exists() {
             load_credentials_file(&self.file_path)
         } else {
@@ -156,8 +244,8 @@ impl SecretStore {
 
     fn write_and_verify_locked(
         &self,
-        map: &BTreeMap<String, String>,
-        verify_entry: Option<(&str, &str)>,
+        map: &BTreeMap<String, SecretEntry>,
+        verify_entry: Option<(&str, &SecretEntry)>,
     ) -> Result<()> {
         ensure_secrets_dir(&self.secrets_dir)?;
         let payload = CredentialsFile {
@@ -200,9 +288,9 @@ impl SecretStore {
 
         tighten_file_permissions(&self.file_path)?;
 
-        if let Some((expected_key, expected_val)) = verify_entry {
+        if let Some((expected_key, expected_entry)) = verify_entry {
             let verified = load_credentials_file(&self.file_path)?;
-            if verified.get(expected_key).map(String::as_str) != Some(expected_val) {
+            if verified.get(expected_key) != Some(expected_entry) {
                 return Err(NzbError::Storage(format!(
                     "Secret store read-back verification failed for '{expected_key}'"
                 )));
@@ -212,7 +300,7 @@ impl SecretStore {
     }
 }
 
-fn load_credentials_file(path: &Path) -> Result<BTreeMap<String, String>> {
+fn load_credentials_file(path: &Path) -> Result<BTreeMap<String, SecretEntry>> {
     let raw = std::fs::read_to_string(path)?;
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
@@ -378,5 +466,71 @@ mod tests {
         assert!(reopened.remove_secret(&sec_ref).unwrap());
         assert!(!reopened.remove_secret(&sec_ref).unwrap());
         assert_eq!(reopened.get_secret(&sec_ref).unwrap(), None);
+    }
+
+    #[test]
+    fn bound_indexer_secret_round_trip_and_plain_backwards_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = dir.path().join("admin");
+        let secrets_dir = admin.join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+
+        // Seed legacy plain string format in credentials.json.
+        let legacy_json = r#"{
+  "version": 1,
+  "secrets": {
+    "sec:legacyplain1": "LegacyPlainKey!"
+  }
+}"#;
+        std::fs::write(secrets_dir.join("credentials.json"), legacy_json).unwrap();
+
+        let store = SecretStore::open(&admin).unwrap();
+        assert_eq!(
+            store.get_secret("sec:legacyplain1").unwrap().as_deref(),
+            Some("LegacyPlainKey!")
+        );
+        assert_eq!(
+            store.get_bound_indexer_secret("sec:legacyplain1").unwrap(),
+            Some(("LegacyPlainKey!".to_string(), None))
+        );
+
+        let binding = IndexerSecretBinding {
+            indexer_id: "idx-uuid-1".into(),
+            bound_url: "https://idx-a.example/api".into(),
+            credential_version: 3,
+        };
+        let bound_ref = store
+            .put_bound_indexer_secret("BoundKey_123!", binding.clone())
+            .unwrap();
+        assert!(is_secret_ref(&bound_ref));
+        assert_eq!(
+            store.get_secret(&bound_ref).unwrap().as_deref(),
+            Some("BoundKey_123!")
+        );
+        assert_eq!(
+            store.get_bound_indexer_secret(&bound_ref).unwrap(),
+            Some(("BoundKey_123!".to_string(), Some(binding.clone())))
+        );
+
+        let updated_binding = IndexerSecretBinding {
+            indexer_id: "idx-uuid-1".into(),
+            bound_url: "https://idx-b.example/api".into(),
+            credential_version: 4,
+        };
+        store
+            .put_bound_indexer_secret_at(&bound_ref, "BoundKey_456!", updated_binding.clone())
+            .unwrap();
+
+        let reopened = SecretStore::open(&admin).unwrap();
+        assert_eq!(
+            reopened
+                .get_bound_indexer_secret("sec:legacyplain1")
+                .unwrap(),
+            Some(("LegacyPlainKey!".to_string(), None))
+        );
+        assert_eq!(
+            reopened.get_bound_indexer_secret(&bound_ref).unwrap(),
+            Some(("BoundKey_456!".to_string(), Some(updated_binding)))
+        );
     }
 }

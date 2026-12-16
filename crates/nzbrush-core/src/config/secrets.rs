@@ -1,7 +1,7 @@
 //! Secret extraction, scrubbing, backup redaction, safe restore sanitization,
 //! and idempotent `nzbrush.toml` <-> `SecretStore` secret migration helpers.
 
-use super::secret_store::{is_secret_ref, SecretStore};
+use super::secret_store::{is_secret_ref, IndexerSecretBinding, SecretStore};
 use super::{
     redact_url_secrets, redact_urls_in_text, Config, NotificationChannelKind, SECRET_MASK,
 };
@@ -189,36 +189,70 @@ pub struct ResolvedConfigSecrets {
     pub tracked: ConfigSecretRefs,
     pub warnings: Vec<String>,
     pub had_plaintext_secrets: bool,
+    pub config_needs_repersist: bool,
+    pub invalidated_secret_refs: Vec<String>,
 }
 
 /// Resolve any `sec:<uuid>` references in `cfg` (`indexers[].api_key` and `rss_feeds[].uri`/`uris`)
-/// from `secret_store` into live memory. Missing references are cleared and reported in `warnings`.
+/// from `secret_store` into live memory. Missing references or bound indexer keys whose TOML
+/// `id`, `url`, or `credential_version` no longer match are cleared and reported in `warnings`.
 pub fn resolve_config_secret_refs(
     cfg: &mut Config,
     secret_store: &SecretStore,
 ) -> Result<ResolvedConfigSecrets> {
     let mut out = ResolvedConfigSecrets::default();
 
-    for idx in &mut cfg.indexers {
-        if is_secret_ref(&idx.api_key) {
-            let sec_ref = idx.api_key.trim().to_string();
-            match secret_store.get_secret(&sec_ref)? {
-                Some(real_key) => {
-                    idx.api_key = real_key;
-                    out.tracked
-                        .indexer_refs
-                        .insert(idx.id.clone(), sec_ref.clone());
+    for i in 0..cfg.indexers.len() {
+        if is_secret_ref(&cfg.indexers[i].api_key) {
+            let sec_ref = cfg.indexers[i].api_key.trim().to_string();
+            let idx_id = cfg.indexers[i].id.clone();
+            let idx_url = cfg.indexers[i].url.trim().to_string();
+            let idx_ver = cfg.indexers[i].credential_version;
+            let idx_name = cfg.indexers[i].name.clone();
+            match secret_store.get_bound_indexer_secret(&sec_ref)? {
+                Some((real_key, Some(binding))) => {
+                    let url_changed = binding.bound_url != idx_url;
+                    let id_changed = binding.indexer_id != idx_id;
+                    let version_changed =
+                        binding.credential_version != 0 && binding.credential_version != idx_ver;
+                    if url_changed || id_changed || version_changed {
+                        cfg.indexers[i].api_key.clear();
+                        let next_ver = cfg.next_indexer_credential_version();
+                        cfg.indexers[i].credential_version = next_ver;
+                        out.invalidated_secret_refs.push(sec_ref);
+                        out.config_needs_repersist = true;
+                        let reason = if url_changed {
+                            "URL changed"
+                        } else if id_changed {
+                            "indexer ID changed"
+                        } else {
+                            "credential version mismatched"
+                        };
+                        out.warnings.push(format!(
+                            "Indexer '{idx_name}' {reason} since its API key was saved; bound API key cleared — please re-enter it"
+                        ));
+                    } else {
+                        cfg.indexers[i].api_key = real_key;
+                        out.tracked.indexer_refs.insert(idx_id, sec_ref.clone());
+                        out.tracked.all_refs.insert(sec_ref);
+                    }
+                }
+                Some((real_key, None)) => {
+                    // Legacy plain SecretStore entry: load into memory and re-persist on startup
+                    // so it acquires an explicit IndexerSecretBinding.
+                    cfg.indexers[i].api_key = real_key;
+                    out.tracked.indexer_refs.insert(idx_id, sec_ref.clone());
                     out.tracked.all_refs.insert(sec_ref);
+                    out.config_needs_repersist = true;
                 }
                 None => {
-                    idx.api_key.clear();
+                    cfg.indexers[i].api_key.clear();
                     out.warnings.push(format!(
-                        "Missing local secret reference for indexer '{}'; API key cleared — please re-enter it",
-                        idx.name
+                        "Missing local secret reference for indexer '{idx_name}'; API key cleared — please re-enter it"
                     ));
                 }
             }
-        } else if !idx.api_key.trim().is_empty() {
+        } else if !cfg.indexers[i].api_key.trim().is_empty() {
             out.had_plaintext_secrets = true;
         }
     }
@@ -266,6 +300,9 @@ pub fn resolve_config_secret_refs(
             feed.uris = resolved_uris;
         }
     }
+
+    out.invalidated_secret_refs
+        .retain(|r| !out.tracked.all_refs.contains(r));
 
     Ok(out)
 }
@@ -331,25 +368,43 @@ impl PreparedConfigPersistence {
                 idx.api_key.clear();
                 continue;
             }
+            let binding = IndexerSecretBinding {
+                indexer_id: idx.id.clone(),
+                bound_url: idx.url.trim().to_string(),
+                credential_version: idx.credential_version,
+            };
             if is_secret_ref(&trimmed) {
-                idx.api_key = trimmed.clone();
+                let sec_ref = match secret_store.get_bound_indexer_secret(&trimmed)? {
+                    Some((_, Some(existing_binding))) if existing_binding == binding => trimmed,
+                    Some((stored_val, _)) => {
+                        let r = secret_store.put_bound_indexer_secret(&stored_val, binding)?;
+                        newly_created_refs.push(r.clone());
+                        r
+                    }
+                    None => trimmed,
+                };
+                idx.api_key = sec_ref.clone();
                 next_refs
                     .indexer_refs
-                    .insert(idx.id.clone(), trimmed.clone());
-                next_refs.all_refs.insert(trimmed);
+                    .insert(idx.id.clone(), sec_ref.clone());
+                next_refs.all_refs.insert(sec_ref);
                 continue;
             }
             let reused = prev_refs
                 .indexer_refs
                 .get(&idx.id)
                 .and_then(|existing_ref| {
-                    let stored = secret_store.get_secret(existing_ref).ok().flatten()?;
-                    (stored == trimmed).then(|| existing_ref.clone())
+                    let (stored, stored_binding) = secret_store
+                        .get_bound_indexer_secret(existing_ref)
+                        .ok()
+                        .flatten()?;
+                    (stored == trimmed && stored_binding.as_ref() == Some(&binding))
+                        .then(|| existing_ref.clone())
                 });
             let sec_ref = match reused {
                 Some(r) => r,
                 None => {
-                    let r = secret_store.put_secret(&trimmed)?;
+                    let r = secret_store.put_bound_indexer_secret(&trimmed, binding)?;
                     newly_created_refs.push(r.clone());
                     r
                 }
@@ -901,5 +956,67 @@ mod tests {
             .any(|m| m.section == "rss_feeds" && m.name == "rss1"));
         assert!(!redacted.rss_feeds[0].enabled);
         assert!(redacted.rss_feeds[0].uri.is_empty());
+    }
+
+    #[test]
+    fn resolve_config_secret_refs_invalidates_indexer_key_on_manual_url_or_id_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::open(dir.path()).unwrap();
+        let mut cfg = Config::with_base_dir(dir.path());
+        cfg.indexers.push(IndexerConfig {
+            id: "idx-a".into(),
+            credential_version: 2,
+            name: "alpha".into(),
+            url: "https://alpha.example/api".into(),
+            api_key: "FakeKeyA_9001!".into(),
+            enabled: true,
+            categories: Vec::new(),
+        });
+        cfg.indexer_version_counter = 2;
+
+        let mut tracked = ConfigSecretRefs::default();
+        let prep = PreparedConfigPersistence::prepare(&cfg, &store, &tracked).unwrap();
+        let sec_ref = prep.persisted_config.indexers[0].api_key.clone();
+        assert!(is_secret_ref(&sec_ref));
+        let mut edited_url = prep.persisted_config.clone();
+        let mut edited_id = prep.persisted_config.clone();
+        let mut copied_ref = prep.persisted_config.clone();
+        prep.commit(&store, &mut tracked);
+
+        // Manual URL edit invalidates key, bumps version, and schedules old ref for removal.
+        edited_url.indexers[0].url = "https://beta.example/api".into();
+        let res_url = resolve_config_secret_refs(&mut edited_url, &store).unwrap();
+        assert!(edited_url.indexers[0].api_key.is_empty());
+        assert_eq!(edited_url.indexers[0].credential_version, 3);
+        assert!(res_url.config_needs_repersist);
+        assert_eq!(res_url.invalidated_secret_refs, vec![sec_ref.clone()]);
+        assert!(!res_url.warnings.is_empty());
+
+        // Manual indexer ID edit also invalidates key.
+        edited_id.indexers[0].id = "idx-other".into();
+        let res_id = resolve_config_secret_refs(&mut edited_id, &store).unwrap();
+        assert!(edited_id.indexers[0].api_key.is_empty());
+        assert_eq!(edited_id.indexers[0].credential_version, 3);
+        assert!(res_id.config_needs_repersist);
+        assert_eq!(res_id.invalidated_secret_refs, vec![sec_ref.clone()]);
+
+        // Copying sec_ref to a second indexer clears the copier but does NOT invalidate owner's ref.
+        copied_ref.indexers.push(IndexerConfig {
+            id: "idx-b".into(),
+            credential_version: 2,
+            name: "beta".into(),
+            url: "https://beta.example/api".into(),
+            api_key: sec_ref.clone(),
+            enabled: true,
+            categories: Vec::new(),
+        });
+        let res_copy = resolve_config_secret_refs(&mut copied_ref, &store).unwrap();
+        assert_eq!(copied_ref.indexers[0].api_key, "FakeKeyA_9001!");
+        assert!(copied_ref.indexers[1].api_key.is_empty());
+        assert!(res_copy.config_needs_repersist);
+        assert!(
+            res_copy.invalidated_secret_refs.is_empty(),
+            "owner still legitimately references sec_ref"
+        );
     }
 }

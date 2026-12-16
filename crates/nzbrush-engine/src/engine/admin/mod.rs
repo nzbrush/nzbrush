@@ -14,6 +14,14 @@ pub struct IndexerSaveOutcome {
     pub created: bool,
 }
 
+/// Outcome report from atomically restoring a configuration backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreConfigReport {
+    pub missing_credentials: Vec<MissingCredential>,
+    pub preserved_admin_dir: bool,
+    pub admin_dir_notice: Option<String>,
+}
+
 /// Error returned by atomic indexer mutations.
 #[derive(Debug)]
 pub enum IndexerMutationError {
@@ -844,18 +852,34 @@ impl NzbEngine {
         })
     }
 
-    /// Atomically restore a loaded configuration, stripping any `SECRET_MASK` or `sec:`
-    /// placeholders across all sections (NEVER auto-reusing local old Indexer/RSS/server keys
-    /// by name), normalizing and validating all indexers, assigning fresh IDs and strictly higher
-    /// credential versions, persisting to disk first, and publishing only on persistence success.
+    /// Atomically restore a loaded configuration, preserving the live `admin_dir` so
+    /// `nzbrush.toml`, `StateStore`, and `SecretStore` stay consistent, stripping any
+    /// `SECRET_MASK` or `sec:` placeholders across all sections (NEVER auto-reusing local old
+    /// Indexer/RSS/server keys by name), normalizing and validating all indexers, assigning fresh
+    /// IDs and strictly higher credential versions, persisting to disk first, and publishing only
+    /// on persistence success.
     ///
-    /// Returns the explicit list of restored items that require credentials to be re-entered.
+    /// Returns a [`RestoreConfigReport`] detailing missing credentials and whether `admin_dir`
+    /// was preserved.
     pub fn restore_config_atomic_with_report(
         &self,
         mut loaded: Config,
         preserve_keys: bool,
-    ) -> Result<Vec<MissingCredential>> {
-        let missing = self.try_update_config_with::<_, NzbError, _>(|cfg| {
+    ) -> Result<RestoreConfigReport> {
+        let report = self.try_update_config_with::<_, NzbError, _>(|cfg| {
+            let live_admin_dir = cfg.admin_dir.clone();
+            let preserved_admin_dir = loaded.admin_dir != live_admin_dir;
+            let admin_dir_notice = if preserved_admin_dir {
+                let requested = loaded.admin_dir.display().to_string();
+                let preserved = live_admin_dir.display().to_string();
+                loaded.admin_dir = live_admin_dir;
+                Some(format!(
+                    "Preserved live admin_dir '{preserved}' instead of backup admin_dir '{requested}' to keep the live secret store and state database consistent"
+                ))
+            } else {
+                None
+            };
+
             let floor = cfg
                 .indexer_version_counter
                 .max(
@@ -876,7 +900,7 @@ impl NzbEngine {
                 );
 
             normalize_loaded_indexers(&mut loaded);
-            let missing_creds = loaded.sanitize_restored_credentials(preserve_keys);
+            let missing_credentials = loaded.sanitize_restored_credentials(preserve_keys);
             loaded.indexer_version_counter = floor;
             for i in 0..loaded.indexers.len() {
                 let valid_url =
@@ -891,10 +915,17 @@ impl NzbEngine {
             }
 
             *cfg = loaded;
-            Ok(missing_creds)
+            Ok(RestoreConfigReport {
+                missing_credentials,
+                preserved_admin_dir,
+                admin_dir_notice,
+            })
         })?;
+        if let Some(ref notice) = report.admin_dir_notice {
+            tracing::warn!(component = "config", "{notice}");
+        }
         self.http_scheduler.clear_all_auth_failures();
-        Ok(missing)
+        Ok(report)
     }
 
     pub fn restore_config_atomic(&self, loaded: Config) -> Result<()> {

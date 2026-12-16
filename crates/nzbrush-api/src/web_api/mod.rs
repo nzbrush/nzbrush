@@ -1201,22 +1201,24 @@ fn handle_restore_config(
                 || loaded.port != cfg.port
                 || loaded.url_base != cfg.url_base;
             match engine.restore_config_atomic_with_report(loaded, preserve_keys) {
-                Ok(missing_credentials) => {
+                Ok(report) => {
                     engine.apply_logging_config();
                     if web_creds_changed {
                         state.sessions.lock().clear();
                     }
-                    (
-                        StatusCode::OK,
-                        json!({
-                            "status": true,
-                            "scope": "config_toml",
-                            "path": src.to_string_lossy(),
-                            "preserved_credentials": preserve_keys,
-                            "missing_credentials": missing_credentials,
-                            "restart_required": restart_needed,
-                        }),
-                    )
+                    let mut body = json!({
+                        "status": true,
+                        "scope": "config_toml",
+                        "path": src.to_string_lossy(),
+                        "preserved_credentials": preserve_keys,
+                        "preserved_admin_dir": report.preserved_admin_dir,
+                        "missing_credentials": report.missing_credentials,
+                        "restart_required": restart_needed,
+                    });
+                    if let Some(notice) = report.admin_dir_notice {
+                        body["warning"] = json!(notice);
+                    }
+                    (StatusCode::OK, body)
                 }
                 Err(nzbrush_core::error::NzbError::Config(msg)) => (
                     StatusCode::BAD_REQUEST,

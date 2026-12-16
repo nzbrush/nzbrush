@@ -1038,3 +1038,209 @@ async fn test_rss_multi_url_strict_masking_save_and_preview() {
         .await;
     assert_eq!(r_amb_prev.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_manual_toml_indexer_url_edit_invalidates_bound_key_on_restart() {
+    let srv_a = MockHardeningServer::spawn(false).await;
+    let srv_b = MockHardeningServer::spawn(false).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let fake_key_a = "FakeKeyA_9481!+Spec";
+    let (old_sec_ref, old_version) = {
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let api =
+            TestApiHarness::from_state(TempDir::new().unwrap(), ApiState::new(Arc::clone(&engine)))
+                .await;
+        let saved = api
+            .post_form_json(
+                "mode=set_indexer",
+                &[
+                    ("name", "manual-edit-idx"),
+                    ("url", &srv_a.url("/api")),
+                    ("api_key", fake_key_a),
+                    ("enabled", "1"),
+                ],
+            )
+            .await;
+        assert_eq!(saved["status"], true);
+
+        let on_disk = Config::load_toml(&cfg_path).unwrap();
+        assert!(nzbrush_core::is_secret_ref(&on_disk.indexers[0].api_key));
+        assert_no_sentinel_in_file("nzbrush.toml before manual edit", &cfg_path, &[fake_key_a]);
+        let sec_ref = on_disk.indexers[0].api_key.clone();
+        let ver = on_disk.indexers[0].credential_version;
+        engine.request_shutdown();
+        (sec_ref, ver)
+    };
+
+    // Manually edit nzbrush.toml on disk: point url at srv_b while leaving api_key = "sec:..." intact.
+    let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    let edited_toml = raw_toml.replace(&srv_a.url("/api"), &srv_b.url("/api"));
+    assert_ne!(raw_toml, edited_toml);
+    assert!(edited_toml.contains(&old_sec_ref));
+    std::fs::write(&cfg_path, edited_toml).unwrap();
+
+    srv_a.clear_recorded();
+    srv_b.clear_recorded();
+
+    // Restart fresh engine from the manually edited nzbrush.toml.
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+
+    let snap = engine2.config_snapshot();
+    assert_eq!(snap.indexers[0].url, srv_b.url("/api"));
+    assert!(
+        snap.indexers[0].api_key.is_empty(),
+        "bound API key must be cleared after manual TOML URL edit"
+    );
+    assert!(
+        snap.indexers[0].credential_version > old_version,
+        "credential_version must bump when bound key is invalidated"
+    );
+    assert_eq!(
+        engine2.secret_store().get_secret(&old_sec_ref).unwrap(),
+        None,
+        "invalidated secret ref must be removed from SecretStore"
+    );
+
+    // On-disk nzbrush.toml must also be re-persisted with cleared api_key and bumped version.
+    let repersisted = Config::load_toml(&cfg_path).unwrap();
+    assert!(repersisted.indexers[0].api_key.is_empty());
+    assert_eq!(
+        repersisted.indexers[0].credential_version,
+        snap.indexers[0].credential_version
+    );
+
+    // Searching and testing must hit srv_b with ZERO FakeKeyA (and zero hits to srv_a).
+    let api2 = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine2))).await;
+    let search = api2.get_json("mode=search_indexers&q=sample").await;
+    assert_eq!(search["status"], true);
+    let test_resp = api2
+        .post_form_json("mode=test_indexer", &[("name", "manual-edit-idx")])
+        .await;
+    assert_eq!(test_resp["status"], true);
+
+    assert!(
+        srv_a.recorded().is_empty(),
+        "old server srv_a must receive zero requests: {:?}",
+        srv_a.recorded()
+    );
+    let b_hits = srv_b.recorded();
+    assert!(
+        !b_hits.is_empty(),
+        "expected search/test requests to reach srv_b"
+    );
+    let enc_fake: String = url::form_urlencoded::byte_serialize(fake_key_a.as_bytes()).collect();
+    for hit in &b_hits {
+        assert!(
+            !hit.contains(fake_key_a) && !hit.contains(&enc_fake) && !hit.contains("FakeKeyA"),
+            "srv_b received leaked old key in request: {hit}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_cross_admin_dir_config_restore_preserves_live_admin_dir_and_keeps_new_key_across_restart(
+) {
+    let srv = MockHardeningServer::spawn(false).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "live-admin-api-key".into();
+    cfg.nzb_key = "live-admin-nzb-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let live_admin_dir = cfg.admin_dir.clone();
+    let other_admin_dir = tmp.path().join("other_admin");
+    let new_key = "RestoredKey_7741!+Spec";
+
+    {
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let api =
+            TestApiHarness::from_state(TempDir::new().unwrap(), ApiState::new(Arc::clone(&engine)))
+                .await;
+
+        // Build a backup whose admin_dir points to a completely different directory.
+        let mut backup_cfg = Config::with_base_dir(tmp.path().join("other_data"));
+        backup_cfg.admin_dir = other_admin_dir.clone();
+        backup_cfg.indexers.push(IndexerConfig {
+            id: "old-id".into(),
+            credential_version: 1,
+            name: "restored-idx".into(),
+            url: srv.url("/api"),
+            api_key: String::new(),
+            enabled: true,
+            categories: Vec::new(),
+        });
+        let backup_path = live_admin_dir.join("cross_admin_backup.toml");
+        backup_cfg.save_toml(&backup_path).unwrap();
+
+        // Restore the cross-admin_dir backup.
+        let restored = api
+            .post_form_json(
+                "mode=restore_config",
+                &[("value", "cross_admin_backup.toml"), ("preserve_keys", "1")],
+            )
+            .await;
+        assert_eq!(restored["status"], true);
+        assert_eq!(restored["preserved_admin_dir"], true);
+        let warning = restored["warning"]
+            .as_str()
+            .expect("expected warning notice when admin_dir is preserved");
+        assert!(
+            warning.contains("admin_dir"),
+            "unexpected admin_dir notice: {warning}"
+        );
+
+        // Live config and persisted nzbrush.toml must stay pinned to live_admin_dir.
+        assert_eq!(engine.config_snapshot().admin_dir, live_admin_dir);
+        assert_eq!(
+            Config::load_toml(&cfg_path).unwrap().admin_dir,
+            live_admin_dir
+        );
+
+        // Re-enter the indexer API key on the restored config.
+        let saved = api
+            .post_form_json(
+                "mode=set_indexer",
+                &[
+                    ("name", "restored-idx"),
+                    ("url", &srv.url("/api")),
+                    ("api_key", new_key),
+                    ("enabled", "1"),
+                ],
+            )
+            .await;
+        assert_eq!(saved["status"], true);
+        assert_eq!(engine.config_snapshot().indexers[0].api_key, new_key);
+        engine.request_shutdown();
+    }
+
+    // Restart a fresh NzbEngine from the persisted nzbrush.toml and verify the key survives!
+    srv.clear_recorded();
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    assert_eq!(reloaded.admin_dir, live_admin_dir);
+    let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+    let snap2 = engine2.config_snapshot();
+    assert_eq!(snap2.admin_dir, live_admin_dir);
+    assert_eq!(
+        snap2.indexers[0].api_key, new_key,
+        "re-entered indexer API key must survive restart after cross-admin_dir config restore"
+    );
+
+    let api2 = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine2))).await;
+    let search = api2.get_json("mode=search_indexers&q=sample").await;
+    assert_eq!(search["status"], true);
+    let enc_new: String = url::form_urlencoded::byte_serialize(new_key.as_bytes()).collect();
+    assert!(
+        srv.recorded()
+            .iter()
+            .any(|u| u.contains(new_key) || u.contains(&enc_new)),
+        "restarted engine should send re-entered API key to indexer: {:?}",
+        srv.recorded()
+    );
+}

@@ -36,7 +36,7 @@ use crate::rss::{
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
-pub use admin::{IndexerMutationError, IndexerSaveOutcome};
+pub use admin::{IndexerMutationError, IndexerSaveOutcome, RestoreConfigReport};
 use checkpoint::CleanFileResumeState;
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::tz::Offset;
