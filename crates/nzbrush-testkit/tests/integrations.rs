@@ -224,9 +224,24 @@ async fn outbound_socks5_http_connect_tls_and_inbound_reverse_proxy() {
         }
 
         engine.update_config(|c| c.xff_trusted_hosts.clear());
-        let auth_json: Value = api
+        // Unauthenticated `mode=auth` exposes only minimal bootstrap fields (no proxy topology).
+        let unauthed_auth_json: Value = api
             .client
             .get(format!("{}?mode=auth", api.base_url))
+            .header("X-Forwarded-For", "8.8.8.8")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(unauthed_auth_json.get("via_trusted_proxy").is_none());
+        assert!(unauthed_auth_json.get("client_local").is_none());
+
+        // Authenticated `mode=auth` confirms XFF is ignored once `xff_trusted_hosts` is cleared.
+        let auth_json: Value = api
+            .client
+            .get(api.api_url("mode=auth"))
             .header("X-Forwarded-For", "8.8.8.8")
             .send()
             .await

@@ -224,7 +224,18 @@ pub(super) fn handle_set_config(
             misc_num!(u64, propagation_delay_mins, "propagation_delay", |n: u64| n)
         }
         "rss_rate" | "rss_rate_mins" => {
-            misc_num!(u64, rss_rate_mins, "rss_rate", |n: u64| n.max(1))
+            if let Ok(raw) = value.trim().parse::<u64>() {
+                let clamped = raw.max(1);
+                engine.update_config(|c| c.rss_rate_mins = clamped);
+                let (status, mut body) = misc_ok("rss_rate", clamped);
+                if clamped < nzbrush_core::MIN_RECOMMENDED_RSS_RATE_MINS {
+                    body["warning"] = json!(format!(
+                        "RSS check interval ({clamped} min) is below the recommended minimum of {} minutes; existing setting preserved.",
+                        nzbrush_core::MIN_RECOMMENDED_RSS_RATE_MINS
+                    ));
+                }
+                return (status, body);
+            }
         }
         "ui_refresh_secs" => misc_num!(u64, ui_refresh_secs, |v: u64| v.min(3600)),
         "par2_threads" => misc_num!(usize, par2_threads),

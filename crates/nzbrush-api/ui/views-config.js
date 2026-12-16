@@ -1142,7 +1142,7 @@
         <div class="row-between">
           <h2>${esc(I18N.t("RSS Feeds"))} (${feeds.length})</h2>
           <div class="row">
-            <span class="pill">${hasReadRssSchedule ? I18N.t("Controlled by ReadRss Schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 60 })}</span>
+            <span class="pill">${hasReadRssSchedule ? I18N.t("Controlled by ReadRss Schedule") : I18N.t("Check every {n} minutes", { n: m.rss_rate || 30 })}</span>
             <button type="button" class="secondary sm" id="btn-rss-new">${esc(I18N.t("New Feed"))}</button>
           </div>
         </div>

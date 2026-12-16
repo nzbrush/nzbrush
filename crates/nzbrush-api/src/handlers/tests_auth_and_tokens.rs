@@ -814,3 +814,39 @@ fn test_ui_indexer_and_auth_hardening_invariants() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_rss_rate_below_recommended_minimum_warns_without_breaking_legacy() {
+    let api = TestApiHarness::new(false).await;
+
+    // Default rss_rate is now 30 minutes.
+    assert_eq!(api.engine.config_snapshot().rss_rate_mins, 30);
+
+    // Setting below 15 minutes preserves compatibility while surfacing a recommendation warning.
+    let low = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=rss_rate",
+            &[("value", "5")],
+        )
+        .await;
+    assert_eq!(low["status"], true);
+    assert_eq!(low["config"]["misc"]["rss_rate"], 5);
+    assert!(
+        low["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("recommended minimum of 15")),
+        "expected recommendation warning for rss_rate=5, got {low}"
+    );
+    assert_eq!(api.engine.config_snapshot().rss_rate_mins, 5);
+
+    // Setting >= 15 minutes returns cleanly without a warning.
+    let ok = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=rss_rate",
+            &[("value", "30")],
+        )
+        .await;
+    assert_eq!(ok["status"], true);
+    assert_eq!(ok["config"]["misc"]["rss_rate"], 30);
+    assert!(ok.get("warning").is_none());
+}
