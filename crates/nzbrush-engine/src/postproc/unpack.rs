@@ -59,6 +59,20 @@ fn summarize_password_sources(passwords: &[PasswordCandidate]) -> String {
     out.join(",")
 }
 
+// A history rerun already carries the resolved password. Braces in an
+// edited display title are literal, even when the job has no password.
+pub(crate) fn unpack_filename_password(job: &JobRecord) -> Option<String> {
+    if job.source.kind == "history" {
+        return None;
+    }
+    extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
+        job.source
+            .original_filename
+            .as_deref()
+            .and_then(extract_braced_password_after_cat_prefix)
+    })
+}
+
 /// Load all NZB `<meta type="password">` and `<meta type="retry_password*">` values for `job`,
 /// checking the stored NZB XML in SQLite first and falling back to `__nzbrush_job.nzb` in
 /// `job.work_dir`.
@@ -1314,12 +1328,7 @@ pub(super) async fn run_unpack_stage_for_lane(
             .unwrap_or_else(|| Arc::new(Mutex::new(NestedPar2Cache::new())));
         let mut _unpack_cache_guard: Option<ScopedUnpackPar2CacheGuard> = None;
         let mut unpack_actions = Vec::new();
-        let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
-            job.source
-                .original_filename
-                .as_deref()
-                .and_then(extract_braced_password_after_cat_prefix)
-        });
+        let name_pw = unpack_filename_password(job);
         let nzb_meta_pws = load_job_nzb_meta_passwords(store, job);
         let mut passwords = resolve_password_candidates(
             job.password.as_deref(),

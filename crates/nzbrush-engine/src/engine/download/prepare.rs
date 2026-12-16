@@ -289,12 +289,7 @@ impl NzbEngine {
         let direct_unpacker: Option<DirectUnpacker> = if cfg.direct_unpack
             && job.pp_level.as_i32() >= PostProcessLevel::Unpack.as_i32()
         {
-            let name_pw = extract_braced_password_after_cat_prefix(&job.name).or_else(|| {
-                job.source
-                    .original_filename
-                    .as_deref()
-                    .and_then(extract_braced_password_after_cat_prefix)
-            });
+            let name_pw = crate::postproc::unpack_filename_password(job);
             let idx_pw = self
                 .indexer_passwords
                 .lock()

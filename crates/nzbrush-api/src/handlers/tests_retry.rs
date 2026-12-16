@@ -437,7 +437,11 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     let xml=sample_nzb().replacen("  <file",r#"  <head><meta type="password">TestSecret789</meta><meta type="retry_password_1">private2</meta><meta type="link">private3</meta></head>
   <file"#,1);
     let id = engine
-        .add_nzb_bytes("demo.nzb", xml.as_bytes(), AddJobOptions::default())
+        .add_nzb_bytes(
+            "Demo.Release{{TestSecret789}}.nzb",
+            xml.as_bytes(),
+            AddJobOptions::default(),
+        )
         .await
         .unwrap()
         .nzo_ids[0]
@@ -503,6 +507,10 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     assert_eq!(new.category, job.category);
     assert_eq!(new.pp_level, job.pp_level);
     assert_eq!(new.password.as_deref(), Some("TestSecret789"));
+    assert_eq!(
+        new.source.original_filename.as_deref(),
+        Some("Demo.Release.nzb")
+    );
     assert_eq!(new.bytes_downloaded, 0);
     assert_eq!(new.status, JobStatus::Queued);
     assert!(engine.get_history_item(&id).unwrap().unwrap().archived);
@@ -613,5 +621,5 @@ async fn history_rerun_preserves_literal_braces_after_rename() {
     assert_eq!(new.name, title);
     assert_eq!(new.category, job.category);
     assert_eq!(new.password, None);
-    assert!(!new.source.original_filename.unwrap().contains("{{"));
+    assert_eq!(new.source.original_filename.as_deref(), Some("demo.nzb"));
 }

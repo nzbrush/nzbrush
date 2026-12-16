@@ -24,7 +24,9 @@ pub(crate) use fs_ops::{
     split_leading_category_prefix, sweep_orphaned_target_fs_staging_dirs, PathMatchIndex,
 };
 pub(crate) use par2_helpers::par2_set_has_complete_index;
-pub(crate) use unpack::{append_extra_nzb_meta_passwords, load_job_nzb_meta_passwords};
+pub(crate) use unpack::{
+    append_extra_nzb_meta_passwords, load_job_nzb_meta_passwords, unpack_filename_password,
+};
 
 use archive_ops::{
     collect_rar_candidates, run_rar_recovery_in_dir, try_rar_recovery_on_par2_shortfall,

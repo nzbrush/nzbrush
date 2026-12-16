@@ -279,8 +279,17 @@ impl NzbEngine {
         let Some((job, xml)) = self.history_source(id)? else {
             return Ok(None);
         };
-        // Keep the display name out of filename-based password recovery on later retries.
-        let filename = format!("{id}.nzb");
+        // Scripts consume this filename as ORIG_NZB_NAME and $2. Never
+        // synthesize it from a potentially edited title or expose a password.
+        let filename = job
+            .source
+            .original_filename
+            .as_deref()
+            .filter(|name| !name.contains("://"))
+            .and_then(|name| name.rsplit(['/', '\\']).next())
+            .map(strip_braced_password)
+            .filter(|name| !strip_nzb_ext(name).trim().is_empty())
+            .unwrap_or_else(|| format!("{id}.nzb"));
         let opts = AddJobOptions {
             name: Some(job.name),
             category: Some(job.category),
