@@ -772,7 +772,21 @@ impl NzbEngine {
                 self.store.is_rss_feed_initialized(&feed.name)? || !existing.is_empty();
             let is_first_poll = !already_initialized;
             let existing_guids: HashSet<String> = existing.iter().map(|i| i.guid.clone()).collect();
-            let existing_urls: HashSet<String> = existing.iter().map(|i| i.url.clone()).collect();
+            let existing_urls: HashSet<String> = existing
+                .iter()
+                .filter_map(|i| {
+                    if let Some(ref sec_ref) = i.url_secret_ref {
+                        if let Ok(Some(raw)) = self.secret_store.get_secret(sec_ref) {
+                            return Some(raw);
+                        }
+                    }
+                    if !i.url.contains(SECRET_MASK) {
+                        Some(i.url.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let existing_refs_by_guid: HashMap<String, String> = existing
                 .iter()
                 .filter_map(|i| {
@@ -787,7 +801,7 @@ impl NzbEngine {
             let mut feed_rejected = 0usize;
 
             let persist_secret_url = |entry_url: &str, guid_key: &str| -> Result<Option<String>> {
-                if !url_contains_secrets(entry_url) {
+                if !external_url_requires_secret_store(entry_url) {
                     return Ok(None);
                 }
                 if let Some(prev_ref) = existing_refs_by_guid.get(guid_key) {
@@ -813,13 +827,20 @@ impl NzbEngine {
                 item_secrets.dedup();
 
                 let safe_url =
-                    scrub_secrets_in_text(&redact_url_secrets(&entry.url), &item_secrets);
-                let safe_guid = sanitize_upstream_field(&entry.guid, &item_secrets);
+                    scrub_secrets_in_text(&redact_external_download_url(&entry.url), &item_secrets);
+                let safe_guid = {
+                    let trimmed = entry.guid.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        scrub_secrets_in_text(&redact_external_download_url(trimmed), &item_secrets)
+                    } else {
+                        sanitize_upstream_field(&entry.guid, &item_secrets)
+                    }
+                };
                 let safe_title = sanitize_upstream_field(&entry.title, &item_secrets);
                 let safe_category = sanitize_upstream_field(&entry.category, &item_secrets);
 
                 let already_seen = existing_guids.contains(&safe_guid)
-                    || existing_urls.contains(&safe_url)
+                    || (!safe_url.contains(SECRET_MASK) && existing_urls.contains(&safe_url))
                     || existing_guids.contains(&entry.guid)
                     || existing_urls.contains(&entry.url);
 
@@ -1080,7 +1101,7 @@ impl NzbEngine {
                 script: eval.script.clone().or_else(|| feed.script.clone()),
                 priority: eval.priority.or(feed.priority),
                 source_kind: "rss".into(),
-                source_origin: redact_url_secrets(&fetch_url),
+                source_origin: redact_external_download_url(&fetch_url),
                 ..Default::default()
             };
             if let Ok(out) = self.add_nzb_url(&fetch_url, opts).await {

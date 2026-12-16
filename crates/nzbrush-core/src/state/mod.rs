@@ -16,6 +16,7 @@ pub use sql::{
     deduplicate_job_filename, nzb_deduplicated_declared_bytes, strip_dedup_filename_suffix,
 };
 
+use crate::config::secret_store::{is_secret_ref, SecretStore};
 use crate::config::{PostProcessLevel, Priority};
 use crate::error::{NzbError, Result};
 use crate::nzb::NzbDocument;
@@ -26,6 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Job lifecycle status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,14 +387,60 @@ pub struct WatchFileStateRecord {
     pub had_enqueued: bool,
 }
 
+pub(super) fn protect_password_opt(
+    secret_store: Option<&SecretStore>,
+    pw: Option<&str>,
+) -> Result<Option<String>> {
+    match pw {
+        None => Ok(None),
+        Some("") => Ok(Some(String::new())),
+        Some(s) if is_secret_ref(s) => Ok(Some(s.to_string())),
+        Some(s) => match secret_store {
+            Some(ss) => Ok(Some(ss.put_secret(s)?)),
+            None => Ok(Some(s.to_string())),
+        },
+    }
+}
+
+pub(super) fn resolve_password_opt(
+    secret_store: Option<&SecretStore>,
+    stored: Option<String>,
+) -> Option<String> {
+    match stored {
+        Some(s) if is_secret_ref(&s) => secret_store
+            .and_then(|ss| ss.get_secret(&s).ok().flatten())
+            .filter(|v| !v.is_empty()),
+        other => other,
+    }
+}
+
 pub struct StateStore {
     db_path: PathBuf,
     conn: Mutex<Connection>,
     read_pool: Option<batch::ReadConnPool>,
+    secret_store: Option<Arc<SecretStore>>,
 }
 
 impl StateStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(db_path, None)
+    }
+
+    pub fn open_with_secret_store(
+        db_path: impl AsRef<Path>,
+        secret_store: Arc<SecretStore>,
+    ) -> Result<Self> {
+        Self::open_internal(db_path, Some(secret_store))
+    }
+
+    pub fn attach_secret_store(&mut self, secret_store: Arc<SecretStore>) {
+        self.secret_store = Some(secret_store);
+    }
+
+    fn open_internal(
+        db_path: impl AsRef<Path>,
+        secret_store: Option<Arc<SecretStore>>,
+    ) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         let in_memory = batch::is_in_memory_db_path(&db_path);
         if !in_memory {
@@ -432,7 +480,26 @@ impl StateStore {
             db_path,
             conn: Mutex::new(conn),
             read_pool,
+            secret_store,
         })
+    }
+
+    pub(super) fn protect_password_for_db(&self, pw: Option<&str>) -> Result<Option<String>> {
+        protect_password_opt(self.secret_store.as_deref(), pw)
+    }
+
+    pub(super) fn resolve_password_from_db(&self, stored: Option<String>) -> Option<String> {
+        resolve_password_opt(self.secret_store.as_deref(), stored)
+    }
+
+    pub(super) fn resolve_job(&self, mut job: JobRecord) -> JobRecord {
+        job.password = self.resolve_password_from_db(job.password);
+        job
+    }
+
+    pub(super) fn resolve_history(&self, mut rec: HistoryRecord) -> HistoryRecord {
+        rec.password = self.resolve_password_from_db(rec.password);
+        rec
     }
 
     /// Re-evaluate persisted `job_files.is_par2` and `job_files.is_par2_recovery` flags using the

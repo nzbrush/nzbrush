@@ -32,6 +32,7 @@ impl StateStore {
     }
 
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
+        let protected_pw = self.protect_password_for_db(rec.password.as_deref())?;
         let conn = self.conn.lock();
         let stage_log_json = serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
         let perf_json = rec
@@ -71,7 +72,7 @@ impl StateStore {
                 rec.archived as i32,
                 stage_log_json,
                 rec.retry_count as i64,
-                rec.password,
+                protected_pw,
                 rec.failure_url,
                 rec.content_hash,
                 perf_json,
@@ -114,13 +115,15 @@ impl StateStore {
         let start = i64::try_from(start).unwrap_or(i64::MAX);
         let page = query_rows(&tx, &sql, params![limit, start], row_to_history)?;
         tx.commit().map_err(db_err)?;
+        let page = page.into_iter().map(|h| self.resolve_history(h)).collect();
         Ok((page, totals))
     }
 
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {
         let sql =
             format!("SELECT {HISTORY_SELECT_COLS} FROM history ORDER BY completed DESC, nzo_id");
-        query_rows(&self.read_conn(), &sql, [], row_to_history)
+        let rows = query_rows(&self.read_conn(), &sql, [], row_to_history)?;
+        Ok(rows.into_iter().map(|h| self.resolve_history(h)).collect())
     }
 
     pub fn list_history(
@@ -153,7 +156,7 @@ impl StateStore {
                     continue;
                 }
             }
-            out.push(rec);
+            out.push(self.resolve_history(rec));
         }
         Ok(out)
     }
@@ -161,9 +164,11 @@ impl StateStore {
     pub fn get_history_item(&self, nzo_id: &str) -> Result<Option<HistoryRecord>> {
         let conn = self.read_conn();
         let sql = format!("SELECT {HISTORY_SELECT_COLS} FROM history WHERE nzo_id = ?1");
-        conn.query_row(&sql, params![nzo_id], row_to_history)
+        let rec = conn
+            .query_row(&sql, params![nzo_id], row_to_history)
             .optional()
-            .map_err(db_err)
+            .map_err(db_err)?;
+        Ok(rec.map(|h| self.resolve_history(h)))
     }
 
     pub fn archive_history_item(&self, nzo_id: &str, archived: bool) -> Result<bool> {

@@ -361,6 +361,7 @@ pub(super) fn row_to_watch_file_state(r: &Row<'_>) -> rusqlite::Result<WatchFile
 
 pub(super) struct EncodedJobProgress<'a> {
     job: &'a JobRecord,
+    password: Option<String>,
     status: &'static str,
     paused: i32,
     warnings_json: String,
@@ -373,9 +374,10 @@ pub(super) struct EncodedJobProgress<'a> {
 }
 
 impl<'a> EncodedJobProgress<'a> {
-    pub(super) fn new(job: &'a JobRecord) -> Self {
+    pub(super) fn new(job: &'a JobRecord, protected_password: Option<String>) -> Self {
         Self {
             job,
+            password: protected_password,
             status: job.status.as_str(),
             paused: i32::from(job.paused),
             warnings_json: serde_json::to_string(&job.warnings).unwrap_or_else(|_| "[]".into()),
@@ -406,9 +408,9 @@ pub(super) struct EncodedJob<'a> {
 }
 
 impl<'a> EncodedJob<'a> {
-    pub(super) fn new(job: &'a JobRecord) -> Self {
+    pub(super) fn new(job: &'a JobRecord, protected_password: Option<String>) -> Self {
         Self {
-            progress: EncodedJobProgress::new(job),
+            progress: EncodedJobProgress::new(job, protected_password),
             source_json: serde_json::to_string(&job.source).unwrap_or_default(),
             priority: job.priority.as_i32(),
             pp_level: job.pp_level.as_i32(),
@@ -430,7 +432,7 @@ impl<'a> EncodedJob<'a> {
             &self.priority,
             &self.pp_level,
             &p.job.script,
-            &p.job.password,
+            &p.password,
             &p.status,
             &p.paused,
             &p.job.fail_message,
@@ -528,7 +530,7 @@ pub(super) fn update_job_row(conn: &Connection, enc: &EncodedJobProgress<'_>) ->
             enc.job.priority.as_i32(),
             enc.job.pp_level.as_i32(),
             enc.job.script,
-            enc.job.password,
+            enc.password,
             enc.status,
             enc.paused,
             enc.job.fail_message,

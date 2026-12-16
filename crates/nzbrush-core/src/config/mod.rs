@@ -4,8 +4,9 @@ mod secrets;
 
 pub use indexer_policy::{IndexerConfig, SECRET_MASK};
 pub use secrets::{
-    collect_config_secrets, collect_url_secret_values, is_sensitive_header_name,
-    persist_config_with_secrets, resolve_config_secret_refs, sanitize_upstream_field,
+    collect_config_secrets, collect_url_secret_values, external_url_requires_secret_store,
+    is_sensitive_header_name, is_sensitive_or_signed_query_key, persist_config_with_secrets,
+    redact_external_download_url, resolve_config_secret_refs, sanitize_upstream_field,
     scrub_secrets_in_text, url_contains_secrets, ConfigSecretRefs, MissingCredential,
     ResolvedConfigSecrets,
 };
@@ -766,15 +767,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
                 out.push('&');
             }
             if let Some((k, v)) = pair.split_once('=') {
-                let kl = k.to_ascii_lowercase();
-                if !v.is_empty()
-                    && (kl.contains("token")
-                        || kl.contains("key")
-                        || kl.contains("secret")
-                        || kl.contains("pass")
-                        || kl.contains("auth")
-                        || kl == "api")
-                {
+                if !v.is_empty() && secrets::is_sensitive_or_signed_query_key(k) {
                     out.push_str(k);
                     out.push('=');
                     out.push_str(SECRET_MASK);

@@ -2,8 +2,8 @@
 //! retry sources, `opts_json`, and `X-DNZB-Failure` URLs.
 
 use nzbrush_core::config::{
-    redact_url_secrets, redact_urls_in_text, url_contains_secrets, Config, IndexerConfig,
-    SECRET_MASK,
+    external_url_requires_secret_store, redact_external_download_url, redact_urls_in_text, Config,
+    IndexerConfig, SECRET_MASK,
 };
 use nzbrush_core::error::Result;
 use nzbrush_core::{is_secret_ref, SecretStore};
@@ -124,10 +124,10 @@ impl PersistedFetchSource {
 
     pub(crate) fn from_external_url(raw_url: &str, secret_store: &SecretStore) -> Result<Self> {
         let trimmed = raw_url.trim();
-        if url_contains_secrets(trimmed) {
+        if external_url_requires_secret_store(trimmed) {
             let secret_ref = secret_store.put_secret(trimmed)?;
             Ok(Self::ProtectedExternal {
-                display_url: redact_url_secrets(trimmed),
+                display_url: redact_external_download_url(trimmed),
                 secret_ref,
             })
         } else {
@@ -157,7 +157,7 @@ impl PersistedFetchSource {
         match self {
             Self::ManagedIndexer { display_url, .. } => display_url.clone(),
             Self::ProtectedExternal { display_url, .. } => display_url.clone(),
-            Self::PlainUrl { url } => redact_url_secrets(url),
+            Self::PlainUrl { url } => redact_external_download_url(url),
         }
     }
 
@@ -206,7 +206,7 @@ pub(crate) fn protect_failure_url(
     if is_secret_ref(val) {
         return Ok(Some(val.to_string()));
     }
-    if url_contains_secrets(val) {
+    if external_url_requires_secret_store(val) {
         let sec_ref = secret_store.put_secret(val)?;
         return Ok(Some(sec_ref));
     }
@@ -244,7 +244,7 @@ pub(crate) fn protect_fetch_opts_fields(
     *indexer_header_pw = protect_opt_secret_field(indexer_header_pw, secret_store)?;
     if !source_origin.is_empty() {
         *source_origin = if source_origin.contains("://") {
-            redact_url_secrets(source_origin)
+            redact_external_download_url(source_origin)
         } else {
             redact_urls_in_text(source_origin)
         };

@@ -1337,3 +1337,164 @@ fn history_perf_telemetry_roundtrip_and_legacy_schema_migration() {
     let legacy_after = reopened.get_history_item("legacy_hist_1").unwrap().unwrap();
     assert_eq!(legacy_after.perf_telemetry, None);
 }
+
+#[test]
+fn state_store_protects_and_resolves_passwords_via_secret_store() {
+    use crate::config::secret_store::{is_secret_ref, SecretStore};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+    let store = StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+    let pw_main = "ArchivePw_Main_8812!+Sec";
+    let pw_edit = "ArchivePw_Edit_9923!+Sec";
+    let pw_idx = "IndexerHdrPw_7734!+Sec";
+    let pw_hist = "HistoryPw_6645!+Sec";
+
+    let job = JobRecord {
+        status: JobStatus::Fetching,
+        password: Some(pw_main.into()),
+        ..JobRecord::test_new("pw_job_1", dir.path().join("work"))
+    };
+    store
+        .insert_placeholder_job_with_fetch(&job, "http://127.0.0.1/test.nzb", "{}")
+        .unwrap();
+    store.set_job_indexer_password("pw_job_1", pw_idx).unwrap();
+
+    assert_eq!(
+        store
+            .get_job("pw_job_1")
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(pw_main)
+    );
+    assert_eq!(
+        store
+            .get_job_indexer_password("pw_job_1")
+            .unwrap()
+            .as_deref(),
+        Some(pw_idx)
+    );
+
+    // Edit job password and record history with its own password.
+    assert!(store
+        .edit_job_options("pw_job_1", None, None, None, Some(pw_edit))
+        .unwrap());
+    assert_eq!(
+        store
+            .get_job("pw_job_1")
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(pw_edit)
+    );
+
+    let mut hist = HistoryRecord::test_new("pw_hist_1", "pw_hist_1", "Completed");
+    hist.password = Some(pw_hist.into());
+    store.upsert_history(&hist).unwrap();
+    assert_eq!(
+        store
+            .get_history_item("pw_hist_1")
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(pw_hist)
+    );
+
+    // Raw SQLite columns must store opaque sec:<uuid> refs, never plaintext!
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        let raw_pw: String = raw_conn
+            .query_row(
+                "SELECT password FROM jobs WHERE nzo_id = 'pw_job_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw_idx: String = raw_conn
+            .query_row(
+                "SELECT indexer_password FROM jobs WHERE nzo_id = 'pw_job_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw_hist: String = raw_conn
+            .query_row(
+                "SELECT password FROM history WHERE nzo_id = 'pw_hist_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(is_secret_ref(&raw_pw), "raw jobs.password={raw_pw}");
+        assert!(
+            is_secret_ref(&raw_idx),
+            "raw jobs.indexer_password={raw_idx}"
+        );
+        assert!(is_secret_ref(&raw_hist), "raw history.password={raw_hist}");
+    }
+
+    // Raw DB and WAL files must contain ZERO plaintext password bytes.
+    for path in [&db_path, &dir.path().join("state.db-wal")] {
+        if let Ok(bytes) = std::fs::read(path) {
+            let text = String::from_utf8_lossy(&bytes);
+            for secret in [pw_main, pw_edit, pw_idx, pw_hist] {
+                assert!(
+                    !text.contains(secret),
+                    "plaintext password '{secret}' leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Reopening with the same SecretStore recovers all passwords transparently.
+    drop(store);
+    let ss2 = Arc::new(SecretStore::open(dir.path()).unwrap());
+    let reopened = StateStore::open_with_secret_store(&db_path, ss2).unwrap();
+    assert_eq!(
+        reopened
+            .get_job("pw_job_1")
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(pw_edit)
+    );
+    assert_eq!(
+        reopened
+            .get_job_indexer_password("pw_job_1")
+            .unwrap()
+            .as_deref(),
+        Some(pw_idx)
+    );
+    assert_eq!(
+        reopened
+            .get_history_item("pw_hist_1")
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some(pw_hist)
+    );
+
+    // Reopening WITHOUT the matching SecretStore must return None, NEVER raw "sec:<uuid>".
+    let empty_dir = tempdir().unwrap();
+    let empty_ss = Arc::new(SecretStore::open(empty_dir.path()).unwrap());
+    let orphan = StateStore::open_with_secret_store(&db_path, empty_ss).unwrap();
+    assert_eq!(orphan.get_job("pw_job_1").unwrap().unwrap().password, None);
+    assert_eq!(orphan.get_job_indexer_password("pw_job_1").unwrap(), None);
+    assert_eq!(
+        orphan
+            .get_history_item("pw_hist_1")
+            .unwrap()
+            .unwrap()
+            .password,
+        None
+    );
+}

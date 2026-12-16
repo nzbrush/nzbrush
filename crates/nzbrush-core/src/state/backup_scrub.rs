@@ -2,7 +2,7 @@
 
 use super::sql::db_err;
 use super::{JobSource, StageLogEntry};
-use crate::config::{redact_url_secrets, scrub_secrets_in_text};
+use crate::config::{redact_external_download_url, scrub_secrets_in_text};
 use crate::error::Result;
 use crate::logging::{redact_braced_passwords, redact_log_message};
 use crate::secret_store::is_secret_ref;
@@ -19,7 +19,7 @@ fn scrub_url_field(raw: &str, extra_secrets: &[String]) -> String {
         return String::new();
     }
     let redacted = if trimmed.contains("://") {
-        redact_url_secrets(trimmed)
+        redact_external_download_url(trimmed)
     } else {
         redact_log_message(trimmed)
     };

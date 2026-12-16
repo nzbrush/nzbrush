@@ -1411,7 +1411,10 @@ impl NzbEngine {
             cfg.bandwidth_limit_bps = cfg.bandwidth_max_bps;
         }
         let db_path = cfg.admin_dir.join("nzbrush_state.db");
-        let store = Arc::new(StateStore::open(db_path)?);
+        let store = Arc::new(StateStore::open_with_secret_store(
+            db_path,
+            Arc::clone(&secret_store),
+        )?);
         for w in &resolved_secrets.warnings {
             tracing::warn!(component = "config", "{w}");
             let _ = store.record_warning("WARNING", w);

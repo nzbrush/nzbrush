@@ -648,7 +648,7 @@ impl NzbEngine {
 
         let secrets = collect_config_secrets(&cfg);
         let safe_source_origin = if opts.source_origin.contains("://") {
-            scrub_secrets_in_text(&redact_url_secrets(&opts.source_origin), &secrets)
+            scrub_secrets_in_text(&redact_external_download_url(&opts.source_origin), &secrets)
         } else {
             scrub_secrets_in_text(&opts.source_origin, &secrets)
         };

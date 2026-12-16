@@ -2,8 +2,8 @@ use crate::format::format_api_response;
 use axum::http::StatusCode;
 use axum::response::Response;
 use nzbrush_core::config::{
-    collect_config_secrets, redact_url_secrets, redact_urls_in_text, scrub_secrets_in_text,
-    PostProcessLevel, Priority,
+    collect_config_secrets, redact_external_download_url, redact_urls_in_text,
+    scrub_secrets_in_text, PostProcessLevel, Priority,
 };
 use nzbrush_engine::engine::{AddJobOptions, AddJobOutcome, ManagedIndexerFetch, NzbEngine};
 use serde_json::{json, Value};
@@ -491,7 +491,7 @@ pub(super) fn handle_addurl(
             json!({ "status": false, "error": "Missing 'name' URL parameter" }),
         );
     };
-    let safe_url = redact_url_secrets(url);
+    let safe_url = redact_external_download_url(url);
     let opts = parse_add_opts(params, "url", &safe_url);
     match engine.enqueue_add_url_async(url.clone(), opts) {
         Ok(nzo_id) => (

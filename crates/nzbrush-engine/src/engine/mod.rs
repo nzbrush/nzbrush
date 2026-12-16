@@ -47,12 +47,12 @@ use nzbrush_core::archive::{
 use nzbrush_core::category::{resolve_category, CategoryInputs};
 use nzbrush_core::config::normalize_loaded_indexers;
 use nzbrush_core::config::{
-    collect_config_secrets, collect_url_secret_values, persist_config_with_secrets,
-    redact_url_secrets, redact_urls_in_text, resolve_config_secret_refs, sanitize_upstream_field,
-    scrub_secrets_in_text, url_contains_secrets, CategoryConfig, Config, ConfigSecretRefs,
-    DupAction, IndexerConfig, MissingCredential, NotificationChannel, NotifyEvent,
-    PostProcessLevel, Priority, ProxyConfig, RssFeedConfig, ScheduleAction, ScheduleItem,
-    ServerConfig, SortingRule, SECRET_MASK,
+    collect_config_secrets, collect_url_secret_values, external_url_requires_secret_store,
+    persist_config_with_secrets, redact_external_download_url, redact_url_secrets,
+    redact_urls_in_text, resolve_config_secret_refs, sanitize_upstream_field,
+    scrub_secrets_in_text, CategoryConfig, Config, ConfigSecretRefs, DupAction, IndexerConfig,
+    MissingCredential, NotificationChannel, NotifyEvent, PostProcessLevel, Priority, ProxyConfig,
+    RssFeedConfig, ScheduleAction, ScheduleItem, ServerConfig, SortingRule, SECRET_MASK,
 };
 use nzbrush_core::dedup::{check_duplicate, smart_dedup_key, DupDecision};
 use nzbrush_core::error::{NzbError, Result};

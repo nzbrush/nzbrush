@@ -34,14 +34,248 @@ pub fn is_sensitive_header_name(key: &str) -> bool {
         || kl.contains("sign")
 }
 
-fn is_sensitive_query_key(key: &str) -> bool {
-    let kl = key.to_ascii_lowercase();
+fn decode_percent_ascii_lower(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            decoded.push(b' ');
+            i += 1;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_classic_credential_query_key(kl: &str) -> bool {
     kl.contains("token")
         || kl.contains("key")
         || kl.contains("secret")
         || kl.contains("pass")
         || kl.contains("auth")
         || kl == "api"
+}
+
+/// Returns true when a URL query parameter name is credential-bearing or signed-URL-related
+/// (including percent-encoded key names such as `%61pikey`, `api%5Fkey`, or `x%2Damz%2Dsignature`).
+pub fn is_sensitive_or_signed_query_key(raw_key: &str) -> bool {
+    let kl = decode_percent_ascii_lower(raw_key);
+    if kl.is_empty() {
+        return false;
+    }
+    is_classic_credential_query_key(&kl)
+        || kl.contains("signature")
+        || kl.contains("hmac")
+        || kl.contains("credential")
+        || kl.contains("dlhash")
+        || kl.starts_with("x-amz-")
+        || kl.starts_with("x_amz_")
+        || kl.starts_with("x-goog-")
+        || kl.starts_with("x_goog_")
+        || matches!(
+            kl.as_str(),
+            "sig"
+                | "hash"
+                | "h"
+                | "r"
+                | "i"
+                | "digest"
+                | "mac"
+                | "jwt"
+                | "session"
+                | "nonce"
+                | "sign"
+                | "dl"
+                | "access"
+        )
+        || kl.ends_with("-sig")
+        || kl.ends_with("_sig")
+        || kl.ends_with("-hash")
+        || kl.ends_with("_hash")
+        || kl.ends_with("-digest")
+        || kl.ends_with("_digest")
+        || kl.ends_with("-mac")
+        || kl.ends_with("_mac")
+        || kl.ends_with("-sign")
+        || kl.ends_with("_sign")
+        || kl.ends_with("-nonce")
+        || kl.ends_with("_nonce")
+        || kl.ends_with("-session")
+        || kl.ends_with("_session")
+        || kl.ends_with("-access")
+        || kl.ends_with("_access")
+}
+
+fn should_collect_query_secret_value(raw_key: &str, value: &str) -> bool {
+    if value.is_empty() || value == SECRET_MASK {
+        return false;
+    }
+    let kl = decode_percent_ascii_lower(raw_key);
+    if is_classic_credential_query_key(&kl) {
+        return true;
+    }
+    // For signed-URL parameters (e.g. `dl=1`, `i=999`, `h=<hash>`), only extract values
+    // long enough to avoid replacing single-digit flags in arbitrary error messages/titles.
+    is_sensitive_or_signed_query_key(raw_key) && value.len() >= 6
+}
+
+fn is_opaque_download_path_token(seg: &str) -> bool {
+    if seg.len() < 20 || seg == SECRET_MASK {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    if lower.ends_with(".nzb") || lower.ends_with(".nzb.gz") || lower.ends_with(".nzb.bz2") {
+        return false;
+    }
+    let dot_parts: Vec<&str> = seg.split('.').collect();
+    if dot_parts.len() == 3
+        && seg.len() >= 30
+        && dot_parts[0].starts_with("eyJ")
+        && dot_parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        })
+    {
+        return true;
+    }
+    seg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~' | b'=' | b'+' | b'%'))
+}
+
+fn redact_opaque_download_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(path.len());
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if is_opaque_download_path_token(seg) {
+            out.push_str(SECRET_MASK);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+fn is_benign_external_download_query_param(raw_key: &str, raw_val: &str) -> bool {
+    if raw_val.is_empty() || raw_val.len() > 12 {
+        return false;
+    }
+    let kl = decode_percent_ascii_lower(raw_key);
+    match kl.as_str() {
+        "t" => {
+            (raw_val.len() <= 10 && raw_val.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (raw_val.len() <= 6 && raw_val.bytes().all(|b| b.is_ascii_digit()))
+        }
+        "o" => matches!(raw_val.to_ascii_lowercase().as_str(), "xml" | "json"),
+        "cat" => raw_val.bytes().all(|b| b.is_ascii_digit() || b == b','),
+        "extended" | "num" | "limit" | "offset" | "page" => {
+            raw_val.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Strictly redact an external download URL for persistence (`display_url`, `rss_items.url`,
+/// `jobs.source_json`, and SQLite backups): masks userinfo, webhook/bot tokens, opaque high-entropy
+/// non-`.nzb` path segments (>= 20 hex/base64url chars), fragments, and EVERY non-empty query
+/// parameter value outside a tiny benign scalar allowlist, while preserving `.nzb` filenames.
+pub fn redact_external_download_url(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let base = redact_url_secrets(raw);
+    let Some(scheme_pos) = base.find("://") else {
+        return base;
+    };
+    let after_scheme = scheme_pos + 3;
+    let rest = &base[after_scheme..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let (before_frag, frag) = match tail.find('#') {
+        Some(f) => (&tail[..f], &tail[f..]),
+        None => (tail, ""),
+    };
+    let (path, query) = match before_frag.find('?') {
+        Some(q) => (&before_frag[..q], Some(&before_frag[q + 1..])),
+        None => (before_frag, None),
+    };
+
+    let mut out = String::with_capacity(base.len());
+    out.push_str(&base[..after_scheme]);
+    out.push_str(authority);
+    out.push_str(&redact_opaque_download_path(path));
+
+    if let Some(query_str) = query {
+        out.push('?');
+        for (idx, pair) in query_str.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                if v.is_empty() || is_benign_external_download_query_param(k, v) {
+                    out.push_str(pair);
+                } else {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(SECRET_MASK);
+                }
+            } else if !pair.is_empty() {
+                out.push_str(SECRET_MASK);
+            }
+        }
+    }
+    if frag.len() > 1 {
+        out.push('#');
+        out.push_str(SECRET_MASK);
+    } else {
+        out.push_str(frag);
+    }
+    out
+}
+
+/// Returns true when an external download URL must be persisted in `SecretStore` instead of
+/// verbatim in SQLite: any credential/signed URL, any query string (`?`), any authority userinfo
+/// (`@`), any fragment (`#`), or any URL altered by [`redact_external_download_url`].
+pub fn external_url_requires_secret_store(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_secret_ref(trimmed) {
+        return false;
+    }
+    if url_contains_secrets(trimmed) || redact_external_download_url(trimmed) != trimmed {
+        return true;
+    }
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let rest = &trimmed[scheme_pos + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.contains('@') {
+            return true;
+        }
+        let tail = &rest[authority_end..];
+        if tail.contains('?') || tail.contains('#') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract raw and percent-decoded secret values embedded in a URL (userinfo password and
@@ -66,7 +300,7 @@ pub fn collect_url_secret_values(raw: &str) -> Vec<String> {
             }
         }
         for (k, v) in parsed.query_pairs() {
-            if is_sensitive_query_key(&k) && !v.is_empty() && v != SECRET_MASK {
+            if should_collect_query_secret_value(&k, &v) {
                 out.push(v.into_owned());
             }
         }
@@ -75,7 +309,7 @@ pub fn collect_url_secret_values(raw: &str) -> Vec<String> {
         let raw_q = raw_q.split_once('#').map(|(q, _)| q).unwrap_or(raw_q);
         for pair in raw_q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                if is_sensitive_query_key(k) && !v.is_empty() && v != SECRET_MASK {
+                if should_collect_query_secret_value(k, v) {
                     out.push(v.to_string());
                 }
             }
@@ -1022,5 +1256,91 @@ mod tests {
             res_copy.invalidated_secret_refs.is_empty(),
             "owner still legitimately references sec_ref"
         );
+    }
+
+    #[test]
+    fn signed_query_keys_and_external_download_url_redaction_matrix() {
+        // Sensitive and signed keys (including percent-encoded variants) must match.
+        for key in [
+            "apikey",
+            "%61pikey",
+            "api%5Fkey",
+            "sig",
+            "signature",
+            "X-Amz-Signature",
+            "x%2Damz%2Dsignature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "X-Goog-Credential",
+            "hmac",
+            "hash",
+            "h",
+            "r",
+            "i",
+            "credential",
+            "credentials",
+            "digest",
+            "mac",
+            "jwt",
+            "session",
+            "nonce",
+            "sign",
+            "dl",
+            "dlhash",
+            "access",
+        ] {
+            assert!(
+                is_sensitive_or_signed_query_key(key),
+                "expected '{key}' to be classified as sensitive/signed"
+            );
+        }
+
+        // Benign Newznab/API pagination/query keys must NOT match redact_url_secrets.
+        for benign in [
+            "t", "id", "guid", "cat", "q", "offset", "limit", "num", "o", "extended", "page",
+            "capital", "rapid", "wait", "format",
+        ] {
+            assert!(
+                !is_sensitive_or_signed_query_key(benign),
+                "benign key '{benign}' must not be classified as sensitive/signed"
+            );
+        }
+
+        // External download URL redaction masks unknown query keys, opaque path tokens, and fragments
+        // while preserving `.nzb` filenames and tiny benign scalar params.
+        let path_tok_url =
+            "https://cdn.example/dl/SENTINEL_PATH_TOKEN_AABBCCDDEEFF00112233/My.Release.nzb?t=get&custom=SENTINEL_CUSTOM%2BVAL#fragSecret";
+        let redacted = redact_external_download_url(path_tok_url);
+        assert!(
+            redacted.ends_with(&format!(
+                "/dl/{SECRET_MASK}/My.Release.nzb?t=get&custom={SECRET_MASK}#{SECRET_MASK}"
+            )),
+            "unexpected external redaction: {redacted}"
+        );
+        assert!(!redacted.contains("SENTINEL_PATH_TOKEN"));
+        assert!(!redacted.contains("SENTINEL_CUSTOM"));
+        assert!(!redacted.contains("fragSecret"));
+        assert!(external_url_requires_secret_store(path_tok_url));
+
+        // Plain queryless, credential-less URL stays PlainUrl.
+        assert!(!external_url_requires_secret_store(
+            "http://127.0.0.1:8080/test.nzb"
+        ));
+        assert_eq!(
+            redact_external_download_url("http://127.0.0.1:8080/test.nzb"),
+            "http://127.0.0.1:8080/test.nzb"
+        );
+
+        // Any query string, fragment, or userinfo forces SecretStore persistence.
+        assert!(external_url_requires_secret_store(
+            "http://127.0.0.1:8080/get?t=get"
+        ));
+        assert!(external_url_requires_secret_store(
+            "http://user@127.0.0.1:8080/test.nzb"
+        ));
+        assert!(external_url_requires_secret_store(
+            "http://127.0.0.1:8080/test.nzb#frag"
+        ));
     }
 }

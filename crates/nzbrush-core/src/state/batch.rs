@@ -166,7 +166,9 @@ impl StateStore {
         }
 
         // Pre-encode JSON fields (`warnings_json`, `stage_log_json`, `final_dir`) outside the DB lock.
-        let encoded_progress = batch.job_progress.map(EncodedJobProgress::new);
+        let encoded_progress = batch
+            .job_progress
+            .map(|job| EncodedJobProgress::new(job, None));
 
         let has_meta = batch.files.iter().any(|f| f.update_meta);
         let has_crc_only = batch.files.iter().any(|f| {

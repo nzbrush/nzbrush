@@ -100,8 +100,10 @@ impl MockHardeningServer {
         let app = Router::new()
             .route("/api", get(mock_newznab_handler))
             .route("/get", get(mock_nzb_handler))
+            .route("/dl/*rest", get(mock_nzb_handler))
             .route("/rss", get(mock_rss_handler))
             .route("/rss2", get(mock_rss_handler))
+            .route("/rss_signed", get(mock_signed_rss_handler))
             .with_state(st);
 
         let handle = tokio::spawn(async move {
@@ -228,6 +230,36 @@ async fn mock_rss_handler(
   <channel>
     <item>
       <title>Show.S01E01.1080p echo={key}</title>
+      <guid>{guid}</guid>
+      <enclosure url="{item_url}" length="61440" type="application/x-nzb" />
+      <category>TV</category>
+    </item>
+  </channel>
+</rss>"#
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn mock_signed_rss_handler(State(st): State<MockSrvState>) -> impl IntoResponse {
+    let item_url = format!(
+        "{}/get?sig=SENTINEL_RSS_SIG_111&amp;h=SENTINEL_RSS_H_222&amp;custom=SENTINEL_RSS_CUSTOM%2B333",
+        st.base_url
+    );
+    let guid = format!(
+        "{}/dl/SENTINEL_RSS_PATH_TOKEN_AABBCCDDEEFF001122/item.nzb?sig=SENTINEL_RSS_GUID_SIG_444",
+        st.base_url
+    );
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>SignedRssRelease.S01E01.1080p</title>
       <guid>{guid}</guid>
       <enclosure url="{item_url}" length="61440" type="application/x-nzb" />
       <category>TV</category>
@@ -415,17 +447,8 @@ async fn test_sentinel_never_leaks_in_api_db_wal_toml_or_backups() {
         );
     }
 
-    // 7. Verify live SQLite .db + -wal contain ZERO indexer/RSS/external/failure sentinel bytes.
-    assert_no_sentinel_in_db_and_wal(
-        "live sqlite",
-        api.engine.state_db_path(),
-        &[
-            SENTINEL_SECRET,
-            SENTINEL_RSS_SECRET,
-            SENTINEL_EXT_SECRET,
-            SENTINEL_FAIL_SECRET,
-        ],
-    );
+    // 7. Verify live SQLite .db + -wal contain ZERO indexer/RSS/external/failure/password sentinel bytes.
+    assert_no_sentinel_in_db_and_wal("live sqlite", api.engine.state_db_path(), &all_sentinels);
 
     // 8. Export config backup and SQLite backup; assert redacted: true and ZERO sentinels (including password!).
     let admin_dir = api.engine.config_snapshot().admin_dir;
@@ -712,7 +735,7 @@ async fn test_external_signed_addurl_restart_succeeds_from_secret_store_with_zer
         assert_no_sentinel_in_db_and_wal(
             "pending external signed db",
             engine.state_db_path(),
-            &[SENTINEL_EXT_SECRET],
+            &[SENTINEL_EXT_SECRET, SENTINEL_PW_SECRET],
         );
         id
     };
@@ -737,7 +760,11 @@ async fn test_external_signed_addurl_restart_succeeds_from_secret_store_with_zer
     assert_no_sentinel_in_db_and_wal(
         "post-restart external db",
         engine2.state_db_path(),
-        &[SENTINEL_EXT_SECRET, SENTINEL_FAIL_SECRET],
+        &[
+            SENTINEL_EXT_SECRET,
+            SENTINEL_FAIL_SECRET,
+            SENTINEL_PW_SECRET,
+        ],
     );
 
     // Subcase: if SecretStore loses the ref (e.g. cross-instance DB restore without local secrets),
@@ -1245,5 +1272,365 @@ async fn test_cross_admin_dir_config_restore_preserves_live_admin_dir_and_keeps_
             .any(|u| u.contains(new_key) || u.contains(&enc_new)),
         "restarted engine should send re-entered API key to indexer: {:?}",
         srv.recorded()
+    );
+}
+
+#[tokio::test]
+async fn test_p1_03_signed_external_urls_and_rss_never_leak_to_db_wal_or_backup() {
+    let srv = MockHardeningServer::spawn(false).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    let matrix: Vec<(String, &str, Vec<&str>)> = vec![
+        (
+            format!(
+                "{}/get?sig=SENTINEL_SIG_ALPHA99&expires=1799999999",
+                srv.base_url
+            ),
+            "/get?sig=SENTINEL_SIG_ALPHA99&expires=1799999999",
+            vec!["SENTINEL_SIG_ALPHA99"],
+        ),
+        (
+            format!(
+                "{}/get?h=SENTINEL_H_BETA88&i=999&t=1799999999",
+                srv.base_url
+            ),
+            "/get?h=SENTINEL_H_BETA88&i=999&t=1799999999",
+            vec!["SENTINEL_H_BETA88"],
+        ),
+        (
+            format!(
+                "{}/get?X-Amz-Signature=SENTINEL_AMZ_SIG77&X-Amz-Credential=SENTINEL_CRED_66",
+                srv.base_url
+            ),
+            "/get?X-Amz-Signature=SENTINEL_AMZ_SIG77&X-Amz-Credential=SENTINEL_CRED_66",
+            vec!["SENTINEL_AMZ_SIG77", "SENTINEL_CRED_66"],
+        ),
+        (
+            format!(
+                "{}/get?api%5Fkey=SENTINEL_ENC_KEY55&custom=SENTINEL_CUSTOM%2BVAL44",
+                srv.base_url
+            ),
+            "/get?api%5Fkey=SENTINEL_ENC_KEY55&custom=SENTINEL_CUSTOM%2BVAL44",
+            vec![
+                "SENTINEL_ENC_KEY55",
+                "SENTINEL_CUSTOM+VAL44",
+                "SENTINEL_CUSTOM%2BVAL44",
+                "SENTINEL_CUSTOM",
+            ],
+        ),
+        (
+            format!(
+                "{}/dl/SENTINEL_PATH_TOKEN_AABBCCDDEEFF00112233/release.nzb",
+                srv.base_url
+            ),
+            "/dl/SENTINEL_PATH_TOKEN_AABBCCDDEEFF00112233/release.nzb",
+            vec![
+                "SENTINEL_PATH_TOKEN_AABBCCDDEEFF00112233",
+                "SENTINEL_PATH_TOKEN",
+            ],
+        ),
+    ];
+
+    let mut all_sentinels: Vec<&str> = vec![
+        "SENTINEL_RSS_SIG_111",
+        "SENTINEL_RSS_H_222",
+        "SENTINEL_RSS_CUSTOM+333",
+        "SENTINEL_RSS_CUSTOM%2B333",
+        "SENTINEL_RSS_CUSTOM",
+        "SENTINEL_RSS_PATH_TOKEN_AABBCCDDEEFF001122",
+        "SENTINEL_RSS_PATH_TOKEN",
+        "SENTINEL_RSS_GUID_SIG_444",
+        SENTINEL_FAIL_SECRET,
+    ];
+
+    // 1. Submit all 5 external signed URL shapes via mode=addurl and verify outbound fetches receive
+    //    the exact original full signed URLs.
+    for (idx, (full_url, expected_path_and_query, sentinels)) in matrix.iter().enumerate() {
+        all_sentinels.extend(sentinels.iter().copied());
+        let resp = api
+            .post_form_json("mode=addurl", &[("name", full_url.as_str())])
+            .await;
+        assert_eq!(resp["status"], true, "matrix[{idx}] addurl failed: {resp}");
+        let nzo_id = resp["nzo_ids"][0].as_str().unwrap().to_string();
+        assert!(
+            wait_for_job_status(&api.engine, &nzo_id, JobStatus::Queued).await,
+            "matrix[{idx}] signed URL fetch should reach Queued"
+        );
+        let recorded = srv.recorded();
+        assert!(
+            recorded.iter().any(|u| u == expected_path_and_query),
+            "matrix[{idx}] mock server must receive exact original signed URL '{expected_path_and_query}', got: {recorded:?}"
+        );
+    }
+
+    // 2. Poll an RSS feed whose item URL and GUID carry non-standard signed params & opaque path token,
+    //    then re-evaluate to verify SecretStore resolution still sends the exact signed URL!
+    let rss_feed_url = format!("{}/rss_signed", srv.base_url);
+    let set_rss = api
+        .post_form_json(
+            "mode=set_rss",
+            &[
+                ("name", "signed-rss"),
+                ("uris", rss_feed_url.as_str()),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(set_rss["status"], true);
+
+    let rss_now = api
+        .post_form_json("mode=rss_now", &[("name", "signed-rss")])
+        .await;
+    assert_eq!(rss_now["status"], true);
+
+    // Re-evaluate stored RSS item with an Accept rule and verify the exact signed URL is fetched.
+    srv.clear_recorded();
+    api.engine
+        .save_rss_feed_atomic(RssFeedConfig {
+            name: "signed-rss".into(),
+            uri: rss_feed_url,
+            uris: Vec::new(),
+            enabled: true,
+            category: None,
+            pp: None,
+            script: None,
+            priority: None,
+            filters: vec![RssFilterRule {
+                action: RssFilterAction::Accept,
+                pattern: "SignedRssRelease".into(),
+                category: None,
+                pp: None,
+                script: None,
+                priority: None,
+                enabled: true,
+            }],
+            is_cart: false,
+            allow_duplicates: false,
+        })
+        .unwrap();
+    let added = api.engine.reevaluate_rss_feed("signed-rss").await.unwrap();
+    assert_eq!(
+        added.len(),
+        1,
+        "re-evaluated signed RSS item should enqueue cleanly from SecretStore"
+    );
+    let expected_rss_uri =
+        "/get?sig=SENTINEL_RSS_SIG_111&h=SENTINEL_RSS_H_222&custom=SENTINEL_RSS_CUSTOM%2B333";
+    assert!(
+        srv.recorded().iter().any(|u| u == expected_rss_uri),
+        "RSS re-evaluation must send exact signed URL '{expected_rss_uri}', got: {:?}",
+        srv.recorded()
+    );
+
+    // 3. Assert ZERO occurrences of ANY sentinel in live SQLite .db, live -wal, and exported backup!
+    assert_no_sentinel_in_db_and_wal(
+        "p1-03 live sqlite",
+        api.engine.state_db_path(),
+        &all_sentinels,
+    );
+
+    let admin_dir = api.engine.config_snapshot().admin_dir;
+    let db_backup = admin_dir.join("p1_03_export.db");
+    let bk_resp = api
+        .post_form_json("mode=backup", &[("value", "p1_03_export.db")])
+        .await;
+    assert_eq!(bk_resp["status"], true);
+    assert_eq!(bk_resp["redacted"], true);
+    assert_no_sentinel_in_file("p1-03 sqlite backup", &db_backup, &all_sentinels);
+}
+
+#[tokio::test]
+async fn test_p2_01_archive_passwords_protected_in_db_wal_backup_and_recovered_on_restart() {
+    use nzbrush_core::state::{HistoryRecord, StateStore};
+
+    let srv = MockHardeningServer::spawn(true).await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let pw_addurl = "SENTINEL_ARCHIVE_PW_ADDURL_9012!+Key";
+    let pw_addfile = "SENTINEL_ARCHIVE_PW_ADDFILE_8123!+Key";
+    let pw_indexer = "SENTINEL_INDEXER_PW_HDR_7234!+Key";
+    let pw_history = "SENTINEL_HISTORY_PW_REC_6345!+Key";
+    let all_pw_sentinels = [pw_addurl, pw_addfile, pw_indexer, pw_history];
+
+    let (addurl_nzo, addfile_nzo, db_backup_path, state_db_path) = {
+        let engine = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let api =
+            TestApiHarness::from_state(TempDir::new().unwrap(), ApiState::new(Arc::clone(&engine)))
+                .await;
+
+        // 1. Submit archive password via mode=addurl (stays in Fetching placeholder + pending_fetches).
+        let fetch_url = format!("{}/get?sig=SignedFetch99", srv.base_url);
+        let url_resp = api
+            .post_form_json(
+                "mode=addurl",
+                &[("name", fetch_url.as_str()), ("password", pw_addurl)],
+            )
+            .await;
+        assert_eq!(url_resp["status"], true);
+        let addurl_nzo = url_resp["nzo_ids"][0].as_str().unwrap().to_string();
+
+        // 2. Submit archive password via mode=addfile (live job) + indexer header password + history row.
+        let part = reqwest::multipart::Part::bytes(sample_nzb().into_bytes())
+            .file_name("protected_archive.nzb")
+            .mime_str("application/x-nzb")
+            .unwrap();
+        let form = reqwest::multipart::Form::new()
+            .part("nzbfile", part)
+            .text("password", pw_addfile);
+        let file_resp: serde_json::Value = api
+            .client
+            .post(api.url("mode=addfile"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(file_resp["status"], true);
+        let addfile_nzo = file_resp["nzo_ids"][0].as_str().unwrap().to_string();
+
+        let store_handle = StateStore::open_with_secret_store(
+            engine.state_db_path(),
+            Arc::clone(engine.secret_store()),
+        )
+        .unwrap();
+        store_handle
+            .set_job_indexer_password(&addfile_nzo, pw_indexer)
+            .unwrap();
+        let hist = HistoryRecord {
+            nzo_id: "hist_pw_p2_01".into(),
+            name: "ProtectedHist".into(),
+            nzb_name: "protected_archive.nzb".into(),
+            category: "*".into(),
+            pp: "D".into(),
+            script: "Default".into(),
+            status: "Completed".into(),
+            fail_message: String::new(),
+            bytes: 1024,
+            storage: String::new(),
+            path: String::new(),
+            completed: 1_700_000_000,
+            download_time: 1,
+            postproc_time: 1,
+            archived: false,
+            stage_log: Vec::new(),
+            retry_count: 0,
+            password: Some(pw_history.into()),
+            failure_url: None,
+            content_hash: "hash_p2_01".into(),
+            perf_telemetry: None,
+        };
+        engine.upsert_history_record(&hist).unwrap();
+
+        // 3. Export SQLite backup before shutdown.
+        let admin_dir = engine.config_snapshot().admin_dir;
+        let db_backup = admin_dir.join("p2_01_export.db");
+        let bk_resp = api
+            .post_form_json("mode=backup", &[("value", "p2_01_export.db")])
+            .await;
+        assert_eq!(bk_resp["status"], true);
+        assert_eq!(bk_resp["redacted"], true);
+
+        engine.request_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let db_path = engine.state_db_path().to_path_buf();
+        assert_no_sentinel_in_db_and_wal("p2-01 live sqlite", &db_path, &all_pw_sentinels);
+        assert_no_sentinel_in_file("p2-01 sqlite backup", &db_backup, &all_pw_sentinels);
+
+        (addurl_nzo, addfile_nzo, db_backup, db_path)
+    };
+
+    // 4. Reopen NzbEngine on the same admin_dir (restart recovery) and verify exact plaintext
+    //    passwords are recovered transparently (and never "sec:...").
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    let engine2 = NzbEngine::with_config_path(reloaded, cfg_path.clone()).unwrap();
+
+    let rec_url_job = engine2.get_job(&addurl_nzo).unwrap().unwrap();
+    assert_eq!(rec_url_job.password.as_deref(), Some(pw_addurl));
+
+    let rec_file_job = engine2.get_job(&addfile_nzo).unwrap().unwrap();
+    assert_eq!(rec_file_job.password.as_deref(), Some(pw_addfile));
+
+    let reopened_store = StateStore::open_with_secret_store(
+        engine2.state_db_path(),
+        Arc::clone(engine2.secret_store()),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened_store
+            .get_job_indexer_password(&addfile_nzo)
+            .unwrap()
+            .as_deref(),
+        Some(pw_indexer)
+    );
+
+    let hist_list = engine2.list_history(false, false, None, None).unwrap();
+    let rec_hist = hist_list
+        .iter()
+        .find(|h| h.nzo_id == "hist_pw_p2_01")
+        .expect("reopened history row");
+    assert_eq!(rec_hist.password.as_deref(), Some(pw_history));
+
+    // 5. Verify both an exported backup AND a raw DB opened without the matching SecretStore
+    //    return None instead of leaking raw "sec:<uuid>" references.
+    let backup_store = StateStore::open(&db_backup_path).unwrap();
+    assert_eq!(
+        backup_store
+            .get_job(&addfile_nzo)
+            .unwrap()
+            .unwrap()
+            .password,
+        None
+    );
+    assert_eq!(
+        backup_store.get_job_indexer_password(&addfile_nzo).unwrap(),
+        None
+    );
+    assert_eq!(
+        backup_store
+            .get_history_item("hist_pw_p2_01")
+            .unwrap()
+            .unwrap()
+            .password,
+        None
+    );
+
+    let orphan_dir = TempDir::new().unwrap();
+    let orphan_ss = Arc::new(nzbrush_core::SecretStore::open(orphan_dir.path()).unwrap());
+    let orphan_store = StateStore::open_with_secret_store(&state_db_path, orphan_ss).unwrap();
+    assert_eq!(
+        orphan_store
+            .get_job(&addfile_nzo)
+            .unwrap()
+            .unwrap()
+            .password,
+        None
+    );
+    assert_eq!(
+        orphan_store.get_job_indexer_password(&addfile_nzo).unwrap(),
+        None
+    );
+    assert_eq!(
+        orphan_store
+            .get_history_item("hist_pw_p2_01")
+            .unwrap()
+            .unwrap()
+            .password,
+        None
     );
 }

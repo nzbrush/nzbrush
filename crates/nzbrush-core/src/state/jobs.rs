@@ -2,7 +2,7 @@ use super::retry_merge::{
     archive_member_key, evict_planned_files_in_tx, evict_stale_par2_for_replaced_files_in_tx,
     load_pre_retry_job_meta, load_retry_disk_inputs, plan_archive_group_evictions,
     reconcile_retry_password_and_nzb_in_tx, record_replaced_non_par2, scan_retry_disk_context,
-    ArchiveMemberKey, DiskRetryContext,
+    ArchiveMemberKey, DiskRetryContext, RetryPasswordReconcileCtx,
 };
 use super::sql::{
     canonical_message_id_set, db_err, deduplicate_job_filename, insert_job_file_row,
@@ -21,7 +21,8 @@ use std::collections::HashSet;
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
         let nzb_xml = nzb.to_xml();
-        let enc = EncodedJob::new(job);
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
@@ -40,7 +41,8 @@ impl StateStore {
 
     /// Insert a lightweight `Fetching` placeholder job row with empty `nzb_xml` and 0 files/segments.
     pub fn insert_placeholder_job(&self, job: &JobRecord) -> Result<()> {
-        let enc = EncodedJob::new(job);
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let enc = EncodedJob::new(job, protected_pw);
         let conn = self.conn.lock();
         insert_job_row(&conn, &enc)
     }
@@ -53,7 +55,8 @@ impl StateStore {
         raw_url: &str,
         opts_json: &str,
     ) -> Result<()> {
-        let enc = EncodedJob::new(job);
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
@@ -75,7 +78,11 @@ impl StateStore {
              LEFT JOIN pending_fetches pf ON pf.nzo_id = j.nzo_id
              ORDER BY j.queue_order ASC, j.created_at ASC"
         );
-        query_rows(&conn, &sql, [], row_to_fetching_job)
+        let rows = query_rows(&conn, &sql, [], row_to_fetching_job)?;
+        Ok(rows
+            .into_iter()
+            .map(|(job, pf)| (self.resolve_job(job), pf))
+            .collect())
     }
 
     /// Atomically replace an existing `Fetching` placeholder job with a parsed NZB under the same `nzo_id`.
@@ -86,7 +93,8 @@ impl StateStore {
         nzb: &NzbDocument,
     ) -> Result<bool> {
         let nzb_xml = nzb.to_xml();
-        let enc = EncodedJob::new(job);
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
@@ -159,7 +167,7 @@ impl StateStore {
         }
 
         tx.commit().map_err(db_err)?;
-        Ok(existing)
+        Ok(existing.map(|j| self.resolve_job(j)))
     }
 
     /// Like [`Self::take_fetching_placeholder_job`] for a fetch that failed: in the same
@@ -193,7 +201,7 @@ impl StateStore {
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
-        Ok(existing)
+        Ok(existing.map(|j| self.resolve_job(j)))
     }
 
     /// The replayable request saved for a failed URL attempt, if any.
@@ -294,9 +302,11 @@ impl StateStore {
     pub fn get_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
         let conn = self.read_conn();
         let sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1");
-        conn.query_row(&sql, params![nzo_id], row_to_job)
+        let job = conn
+            .query_row(&sql, params![nzo_id], row_to_job)
             .optional()
-            .map_err(db_err)
+            .map_err(db_err)?;
+        Ok(job.map(|j| self.resolve_job(j)))
     }
 
     pub fn list_active_jobs(&self) -> Result<Vec<JobRecord>> {
@@ -306,7 +316,8 @@ impl StateStore {
              WHERE status NOT IN ('Completed', 'Failed', 'Deleted')
              ORDER BY priority DESC, queue_order ASC"
         );
-        query_rows(&conn, &sql, [], row_to_job)
+        let jobs = query_rows(&conn, &sql, [], row_to_job)?;
+        Ok(jobs.into_iter().map(|j| self.resolve_job(j)).collect())
     }
 
     /// List all jobs that still own their working directory (all active queue jobs plus
@@ -318,13 +329,14 @@ impl StateStore {
              WHERE status NOT IN ('Completed', 'Deleted')
              ORDER BY priority DESC, queue_order ASC"
         );
-        query_rows(&conn, &sql, [], row_to_job)
+        let jobs = query_rows(&conn, &sql, [], row_to_job)?;
+        Ok(jobs.into_iter().map(|j| self.resolve_job(j)).collect())
     }
 
     /// Persist worker state without replaying the queue settings captured when the
     /// download started. Users can edit those settings while articles are in flight.
     pub fn update_job_progress(&self, job: &JobRecord) -> Result<()> {
-        let enc = EncodedJobProgress::new(job);
+        let enc = EncodedJobProgress::new(job, None);
         update_job_progress_row(&self.conn.lock(), &enc)
     }
 
@@ -425,6 +437,7 @@ impl StateStore {
         script: Option<&str>,
         password: Option<&str>,
     ) -> Result<bool> {
+        let protected_pw = self.protect_password_for_db(password)?;
         let changed = self
             .conn
             .lock()
@@ -437,7 +450,7 @@ impl StateStore {
                     name,
                     pp.map(PostProcessLevel::as_i32),
                     script,
-                    password
+                    protected_pw.as_deref()
                 ],
             )
             .map_err(db_err)?;
@@ -445,7 +458,8 @@ impl StateStore {
     }
 
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
-        let enc = EncodedJobProgress::new(job);
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let enc = EncodedJobProgress::new(job, protected_pw);
         update_job_row(&self.conn.lock(), &enc)
     }
 
@@ -467,10 +481,11 @@ impl StateStore {
     /// Persist the indexer HTTP header password (`X-DNZB-Password`) for a job so it remains
     /// available as a fallback candidate across restarts and retries.
     pub fn set_job_indexer_password(&self, nzo_id: &str, password: &str) -> Result<()> {
+        let protected = self.protect_password_for_db(Some(password))?;
         let conn = self.conn.lock();
         conn.execute(
             "UPDATE jobs SET indexer_password = ?2 WHERE nzo_id = ?1",
-            params![nzo_id, password],
+            params![nzo_id, protected],
         )
         .map_err(db_err)?;
         Ok(())
@@ -487,7 +502,8 @@ impl StateStore {
             )
             .optional()
             .map_err(db_err)?;
-        Ok(val.flatten().filter(|s| !s.is_empty()))
+        let raw = val.flatten().filter(|s| !s.is_empty());
+        Ok(self.resolve_password_from_db(raw).filter(|s| !s.is_empty()))
     }
 
     /// Retrieve the persisted NZB XML for a job, if stored and non-empty.
@@ -1010,6 +1026,7 @@ impl StateStore {
         new_password: Option<&str>,
         clear_postproc_checkpoint: bool,
         disk_ctx: &DiskRetryContext,
+        secret_store: Option<&SecretStore>,
     ) -> Result<(usize, Vec<String>)> {
         let files_sql = format!(
             "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
@@ -1017,7 +1034,7 @@ impl StateStore {
         );
         let existing_files: Vec<JobFileRecord> =
             query_rows(tx, &files_sql, params![nzo_id], row_to_job_file)?;
-        let pre_meta = load_pre_retry_job_meta(tx, nzo_id)?;
+        let pre_meta = load_pre_retry_job_meta(tx, nzo_id, secret_store)?;
         let mut existing_files_by_fidx: HashMap<usize, JobFileRecord> = existing_files
             .iter()
             .cloned()
@@ -1514,12 +1531,15 @@ impl StateStore {
 
         reconcile_retry_password_and_nzb_in_tx(
             tx,
-            nzo_id,
-            &pre_meta,
-            new_nzb,
-            new_password,
-            &eviction_plan,
-            !replaced_filenames.is_empty() || added_segments > 0,
+            &RetryPasswordReconcileCtx {
+                nzo_id,
+                pre_meta: &pre_meta,
+                new_nzb,
+                explicit_password: new_password,
+                plan: &eviction_plan,
+                any_replaced_or_evicted: !replaced_filenames.is_empty() || added_segments > 0,
+                secret_store,
+            },
         )?;
 
         tx.execute(
@@ -1530,7 +1550,7 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
-        Self::finalize_retry_queue_reset_in_tx(tx, nzo_id, None, "Queued")?;
+        Self::finalize_retry_queue_reset_in_tx(tx, nzo_id, None, "Queued", secret_store)?;
 
         Ok((added_segments, replaced_filenames))
     }
@@ -1567,11 +1587,13 @@ impl StateStore {
         nzo_id: &str,
         new_password: Option<&str>,
         target_status: &str,
+        secret_store: Option<&SecretStore>,
     ) -> Result<()> {
         if let Some(pw) = new_password {
+            let protected = protect_password_opt(secret_store, Some(pw))?;
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
-                params![nzo_id, pw],
+                params![nzo_id, protected],
             )
             .map_err(db_err)?;
         }
@@ -1623,7 +1645,15 @@ impl StateStore {
         {
             return Err(NzbError::Database(reason));
         }
-        let outcome = Self::merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, None, false, &disk_ctx)?;
+        let outcome = Self::merge_retry_nzb_in_tx(
+            &tx,
+            nzo_id,
+            new_nzb,
+            None,
+            false,
+            &disk_ctx,
+            self.secret_store.as_deref(),
+        )?;
         tx.commit().map_err(db_err)?;
         Ok(outcome)
     }
@@ -1655,8 +1685,15 @@ impl StateStore {
         if let Err(reason) = Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
             return Ok(Err(reason));
         }
-        let outcome =
-            Self::merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, new_password, true, &disk_ctx)?;
+        let outcome = Self::merge_retry_nzb_in_tx(
+            &tx,
+            nzo_id,
+            new_nzb,
+            new_password,
+            true,
+            &disk_ctx,
+            self.secret_store.as_deref(),
+        )?;
         tx.commit().map_err(db_err)?;
         Ok(Ok(outcome))
     }
@@ -1678,7 +1715,13 @@ impl StateStore {
         }
 
         let reset_count = Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, false)?;
-        Self::finalize_retry_queue_reset_in_tx(&tx, nzo_id, new_password.as_deref(), "Queued")?;
+        Self::finalize_retry_queue_reset_in_tx(
+            &tx,
+            nzo_id,
+            new_password.as_deref(),
+            "Queued",
+            self.secret_store.as_deref(),
+        )?;
 
         tx.commit().map_err(db_err)?;
         Ok(reset_count)
@@ -1714,6 +1757,7 @@ impl StateStore {
             nzo_id,
             new_password.as_deref(),
             target_status,
+            self.secret_store.as_deref(),
         )?;
 
         tx.commit().map_err(db_err)?;
