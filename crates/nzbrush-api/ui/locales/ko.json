@@ -1213,6 +1213,8 @@
   "Run again": "다시 실행",
   "Export NZB": "NZB 내보내기",
   "NZB unavailable": "NZB 없음",
+  "The pre-queue script rejected this job.": "대기열 추가 전 스크립트가 이 작업을 거부했습니다.",
+  "The pre-queue script marked this job as failed. See History.": "대기열 추가 전 스크립트가 이 작업을 실패로 표시했습니다. 기록을 확인하세요.",
   "Already queued or history entry unavailable.": "이미 대기열에 있거나 기록을 사용할 수 없습니다.",
   "Download “{name}” again as a new job? The original history entry will be kept.": "“{name}”을 새 작업으로 다시 다운로드할까요? 기존 기록은 유지됩니다."
 }

@@ -1213,6 +1213,8 @@
   "Run again": "重新執行",
   "Export NZB": "匯出 NZB",
   "NZB unavailable": "未保留 NZB",
+  "The pre-queue script rejected this job.": "入列前指令碼拒絕了此工作。",
+  "The pre-queue script marked this job as failed. See History.": "入列前指令碼已將此工作標記為失敗，請查看歷史記錄。",
   "Already queued or history entry unavailable.": "相同工作已在佇列中，或原歷史記錄已無法使用。",
   "Download “{name}” again as a new job? The original history entry will be kept.": "要建立新工作重新下載「{name}」嗎？原歷史記錄會保留。"
 }

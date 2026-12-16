@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
 use nzbrush_core::is_secret_ref;
 use nzbrush_core::state::{HistoryFilter, HistoryRecord, StageLogEntry};
-use nzbrush_engine::engine::{ActiveHistoryRow, NzbEngine, RetryOutcome};
+use nzbrush_engine::engine::{ActiveHistoryRow, NzbEngine, PreQueueBlock, RetryOutcome};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -508,6 +508,26 @@ pub(super) async fn export_nzb(engine: Arc<NzbEngine>, id: String) -> axum::resp
 
 pub(super) async fn rerun(engine: &NzbEngine, id: &str) -> (StatusCode, Value) {
     match engine.rerun_history(id).await {
+        Ok(Some(nzbrush_engine::engine::AddJobOutcome {
+            pre_queue_block: Some(block),
+            nzo_ids,
+            ..
+        })) => {
+            let (code, message) = match block {
+                PreQueueBlock::Rejected => (
+                    "pre_queue_rejected",
+                    "The pre-queue script rejected this job.",
+                ),
+                PreQueueBlock::MarkedFailed => (
+                    "pre_queue_failed",
+                    "The pre-queue script marked this job as failed. See History.",
+                ),
+            };
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"status":false,"error":message,"code":code,"nzo_id":nzo_ids.first()}),
+            )
+        }
         Ok(Some(out)) if out.accepted => (
             StatusCode::OK,
             json!({"status":true,"nzo_id":out.nzo_ids.first()}),

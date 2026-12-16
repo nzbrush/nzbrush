@@ -1213,6 +1213,8 @@
   "Run again": "Executar novamente",
   "Export NZB": "Exportar NZB",
   "NZB unavailable": "NZB indisponível",
+  "The pre-queue script rejected this job.": "O script anterior à entrada na fila rejeitou esta tarefa.",
+  "The pre-queue script marked this job as failed. See History.": "O script anterior à entrada na fila marcou esta tarefa como falhada. Consulte o histórico.",
   "Already queued or history entry unavailable.": "Já está na fila ou o registro do histórico está indisponível.",
   "Download “{name}” again as a new job? The original history entry will be kept.": "Baixar “{name}” novamente como uma nova tarefa? O registro original será mantido no histórico."
 }

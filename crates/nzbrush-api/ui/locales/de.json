@@ -1213,6 +1213,8 @@
   "Run again": "Erneut ausführen",
   "Export NZB": "NZB exportieren",
   "NZB unavailable": "NZB nicht verfügbar",
+  "The pre-queue script rejected this job.": "Das Skript vor dem Einreihen hat diesen Auftrag abgelehnt.",
+  "The pre-queue script marked this job as failed. See History.": "Das Skript vor dem Einreihen hat diesen Auftrag als fehlgeschlagen markiert. Siehe Verlauf.",
   "Already queued or history entry unavailable.": "Bereits in der Warteschlange oder Verlaufseintrag nicht verfügbar.",
   "Download “{name}” again as a new job? The original history entry will be kept.": "„{name}“ als neuen Auftrag erneut herunterladen? Der ursprüngliche Verlaufseintrag bleibt erhalten."
 }

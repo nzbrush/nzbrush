@@ -1213,6 +1213,8 @@
   "Run again": "重新运行",
   "Export NZB": "导出 NZB",
   "NZB unavailable": "未保留 NZB",
+  "The pre-queue script rejected this job.": "入队前脚本拒绝了此任务。",
+  "The pre-queue script marked this job as failed. See History.": "入队前脚本已将此任务标记为失败，请查看历史记录。",
   "Already queued or history entry unavailable.": "相同任务已在队列中，或原历史记录已不可用。",
   "Download “{name}” again as a new job? The original history entry will be kept.": "要新建任务重新下载“{name}”吗？原历史记录将保留。"
 }

@@ -137,8 +137,17 @@ pub struct AddJobOptions {
     pub original_filename: Option<String>,
 }
 
+/// Single-entry decision at ingest time, independent of subsequent queue transitions.
+#[derive(Debug, Clone, Copy)]
+pub enum PreQueueBlock {
+    Rejected,
+    MarkedFailed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddJobOutcome {
+    #[serde(skip)]
+    pub pre_queue_block: Option<PreQueueBlock>,
     pub accepted: bool,
     pub nzo_ids: Vec<String>,
     pub warnings: Vec<String>,

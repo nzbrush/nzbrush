@@ -1213,6 +1213,8 @@
   "Run again": "再実行",
   "Export NZB": "NZB をエクスポート",
   "NZB unavailable": "NZB なし",
+  "The pre-queue script rejected this job.": "キュー追加前のスクリプトがこのジョブを拒否しました。",
+  "The pre-queue script marked this job as failed. See History.": "キュー追加前のスクリプトがこのジョブを失敗として記録しました。履歴を確認してください。",
   "Already queued or history entry unavailable.": "すでにキューにあるか、履歴が利用できません。",
   "Download “{name}” again as a new job? The original history entry will be kept.": "「{name}」を新しいジョブとして再ダウンロードしますか？元の履歴は残ります。"
 }

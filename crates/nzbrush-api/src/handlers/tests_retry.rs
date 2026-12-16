@@ -498,3 +498,64 @@ async fn history_rerun_and_export_keep_original_and_reject_active_duplicates() {
     assert!(engine.get_job(&id).unwrap().unwrap().published);
     assert_eq!(api.post_resp(&export).await.status(), 200);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn history_rerun_reports_pre_queue_decisions() {
+    use std::os::unix::fs::PermissionsExt;
+    let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    let id = engine
+        .add_nzb_bytes(
+            "demo.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut job = engine.get_job(&id).unwrap().unwrap();
+    job.status = JobStatus::Completed;
+    engine.update_job_record(&job).unwrap();
+    engine
+        .upsert_history_record(&test_history_record(
+            &id,
+            "demo",
+            "Completed",
+            jiff::Timestamp::now().as_second(),
+        ))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("policy.sh");
+    engine.update_config(|cfg| {
+        cfg.script_dir = Some(dir.path().to_owned());
+        cfg.pre_script = Some("policy.sh".into());
+    });
+    for (decision, code) in [(0, "pre_queue_rejected"), (2, "pre_queue_failed")] {
+        std::fs::write(&script, format!("#!/bin/sh\necho {decision}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let r = api
+            .post_resp(&format!("mode=history_rerun&value={id}"))
+            .await;
+        assert_eq!(r.status(), 422);
+        let data = r.json::<Value>().await.unwrap();
+        assert_eq!(data["code"], code);
+        assert_eq!(data["status"], false);
+        if decision == 0 {
+            assert!(data["nzo_id"].is_null());
+        } else {
+            let new = data["nzo_id"].as_str().unwrap();
+            assert_ne!(new, id);
+            assert_eq!(
+                engine.get_history_item(new).unwrap().unwrap().status,
+                "Failed"
+            );
+        }
+        assert_eq!(
+            engine.get_job(&id).unwrap().unwrap().status,
+            JobStatus::Completed
+        );
+    }
+}

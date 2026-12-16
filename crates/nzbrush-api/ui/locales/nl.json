@@ -1213,6 +1213,8 @@
   "Run again": "Opnieuw uitvoeren",
   "Export NZB": "NZB exporteren",
   "NZB unavailable": "NZB niet beschikbaar",
+  "The pre-queue script rejected this job.": "Het script vóór het in de wachtrij plaatsen heeft deze taak geweigerd.",
+  "The pre-queue script marked this job as failed. See History.": "Het script vóór het in de wachtrij plaatsen heeft deze taak als mislukt gemarkeerd. Zie de geschiedenis.",
   "Already queued or history entry unavailable.": "Staat al in de wachtrij of het geschiedenisitem is niet beschikbaar.",
   "Download “{name}” again as a new job? The original history entry will be kept.": "‘{name}’ opnieuw downloaden als nieuwe taak? Het oorspronkelijke item blijft in de geschiedenis staan."
 }

@@ -2758,10 +2758,13 @@
       const res = await APP.apiRequest(mode, { value: item.nzo_id }, { method: "POST", nzb: exportFile });
       if (res.stale || APP.getIdentitySeq() !== identity || res.httpStatus === 401) return;
       if (!res.ok || (exportFile && !res.blob)) {
-        const message = res.httpStatus === 404 ? I18N.t("NZB unavailable")
+        const message = res.data?.code === "pre_queue_rejected" ? I18N.t("The pre-queue script rejected this job.")
+          : res.data?.code === "pre_queue_failed" ? I18N.t("The pre-queue script marked this job as failed. See History.")
+          : res.httpStatus === 404 ? I18N.t("NZB unavailable")
           : res.httpStatus === 409 ? I18N.t("Already queued or history entry unavailable.")
           : res.error || I18N.t("NZB unavailable");
         APP.showToast(message, "danger", true);
+        if (res.data?.code === "pre_queue_failed") await APP.refreshActiveView(true);
         return;
       }
       if (exportFile) {

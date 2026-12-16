@@ -1213,6 +1213,8 @@
   "Run again": "เรียกใช้อีกครั้ง",
   "Export NZB": "ส่งออก NZB",
   "NZB unavailable": "ไม่มี NZB",
+  "The pre-queue script rejected this job.": "สคริปต์ก่อนเข้าคิวปฏิเสธงานนี้",
+  "The pre-queue script marked this job as failed. See History.": "สคริปต์ก่อนเข้าคิวระบุว่างานนี้ล้มเหลว โปรดดูประวัติ",
   "Already queued or history entry unavailable.": "อยู่ในคิวแล้วหรือไม่พบรายการในประวัติ",
   "Download “{name}” again as a new job? The original history entry will be kept.": "ดาวน์โหลด “{name}” อีกครั้งเป็นงานใหม่หรือไม่ รายการเดิมจะยังอยู่ในประวัติ"
 }

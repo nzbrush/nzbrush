@@ -210,6 +210,7 @@ impl NzbEngine {
             }
         }
         Ok(AddJobOutcome {
+            pre_queue_block: None,
             accepted: !all_ids.is_empty(),
             nzo_ids: all_ids,
             warnings: all_warnings,
@@ -409,6 +410,7 @@ impl NzbEngine {
             overrode_script: bool,
         }
         let mut pre_script_audit: Option<PreScriptAudit> = None;
+        let mut pre_queue_block = None;
 
         // Pre-Queue Script hook via `NZBRUSH_*` env vars
         if let Some(ref pre_script) = cfg.pre_script {
@@ -457,6 +459,7 @@ impl NzbEngine {
                             "Pre-queue script rejected NZB"
                         );
                         return Ok(AddJobOutcome {
+                            pre_queue_block: Some(PreQueueBlock::Rejected),
                             accepted: false,
                             nzo_ids: Vec::new(),
                             warnings: report.warnings,
@@ -466,6 +469,7 @@ impl NzbEngine {
                         });
                     }
                     2 => {
+                        pre_queue_block = Some(PreQueueBlock::MarkedFailed);
                         fail_immediately =
                             Some(format!("Marked failed by pre-queue script '{pre_script}'"));
                     }
@@ -630,6 +634,7 @@ impl NzbEngine {
                             "Duplicate NZB ignored"
                         );
                         return Ok(AddJobOutcome {
+                            pre_queue_block: None,
                             accepted: false,
                             nzo_ids: Vec::new(),
                             warnings: report.warnings,
@@ -811,6 +816,7 @@ impl NzbEngine {
                     "Discarded fetched NZB because placeholder was removed"
                 );
                 return Ok(AddJobOutcome {
+                    pre_queue_block: None,
                     accepted: false,
                     nzo_ids: Vec::new(),
                     warnings: report.warnings,
@@ -831,6 +837,7 @@ impl NzbEngine {
             }
             if !inserted? {
                 return Ok(AddJobOutcome {
+                    pre_queue_block: None,
                     accepted: false,
                     nzo_ids: vec![],
                     warnings: vec![],
@@ -1116,6 +1123,7 @@ impl NzbEngine {
         }
 
         Ok(AddJobOutcome {
+            pre_queue_block,
             accepted: true,
             nzo_ids: vec![nzo_id],
             warnings: report.warnings,

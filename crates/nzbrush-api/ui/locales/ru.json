@@ -1213,6 +1213,8 @@
   "Run again": "Запустить снова",
   "Export NZB": "Экспорт NZB",
   "NZB unavailable": "NZB недоступен",
+  "The pre-queue script rejected this job.": "Скрипт перед добавлением в очередь отклонил это задание.",
+  "The pre-queue script marked this job as failed. See History.": "Скрипт перед добавлением в очередь отметил это задание как неудавшееся. См. историю.",
   "Already queued or history entry unavailable.": "Задание уже в очереди или запись истории недоступна.",
   "Download “{name}” again as a new job? The original history entry will be kept.": "Скачать «{name}» ещё раз как новое задание? Исходная запись останется в истории."
 }

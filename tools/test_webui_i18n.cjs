@@ -1470,6 +1470,20 @@ test("history menu confirms reruns, exports a named NZB and disables missing pay
   await find("Export NZB").onSelect(target);
   assert.deepEqual(calls, [["history_rerun", "old", "POST"], ["history_export_nzb", "old", "POST"]]);
   assert.equal(download, "Test_Name.nzb");
+  const notices = [];
+  let refreshes = 0;
+  app.showToast = (msg, level) => notices.push([msg, level]);
+  app.refreshActiveView = async () => { refreshes++; };
+  for (const code of ["pre_queue_rejected", "pre_queue_failed"]) {
+    app.apiRequest = async () => ({ ok: false, httpStatus: 422, data: { code } });
+    await find("Run again").onSelect(target);
+    await modal.actions[1].onClick();
+  }
+  assert.deepEqual(notices, [
+    ["The pre-queue script rejected this job.", "danger"],
+    ["The pre-queue script marked this job as failed. See History.", "danger"],
+  ]);
+  assert.equal(refreshes, 1);
   job.has_saved_nzb = false;
   open();
   assert.ok(find("Run again").disabled && find("Export NZB").disabled);
