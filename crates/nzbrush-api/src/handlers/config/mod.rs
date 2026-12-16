@@ -503,7 +503,8 @@ fn apply_misc_setting(
                 "day" => QuotaPeriod::Day,
                 "week" => QuotaPeriod::Week,
                 "month" => QuotaPeriod::Month,
-                _ => QuotaPeriod::None,
+                "none" | "" => QuotaPeriod::None,
+                _ => return bad_request("Invalid quota_period value"),
             };
             c.quota_period = p;
             return misc_ok("quota_period", p);
@@ -606,8 +607,8 @@ fn apply_misc_setting(
             let bytes = if value.trim().is_empty() {
                 0
             } else {
-                match parse_speed_limit_spec(value, 0, false) {
-                    Some((b, _)) => b,
+                match parse_byte_size_with_units(value, true) {
+                    Some(b) => b,
                     None => return bad_request("Invalid quota_size value"),
                 }
             };

@@ -858,8 +858,15 @@ async fn misc_batch_validates_all_entries_before_publishing_or_saving() {
     assert_eq!(saved.par2_threads, 7);
     assert_eq!(saved.port, 9123);
     let bytes = std::fs::read(&path).unwrap();
-    for invalid in ["par2_threads", "rss_rate_secs", "flat_unpack", "unknown"] {
-        let patch = json!([["direct_write", "0"], [invalid, "invalid"]]).to_string();
+    for (invalid, value) in [
+        ("par2_threads", "invalid"),
+        ("rss_rate_secs", "invalid"),
+        ("flat_unpack", "invalid"),
+        ("unknown", "invalid"),
+        ("quota_period", "monthly"),
+        ("quota_size", "50%"),
+    ] {
+        let patch = json!([["direct_write", "0"], [invalid, value]]).to_string();
         let response = api.post_form_resp(query, &[("value", &patch)]).await;
         assert_eq!(response.status(), 400);
         assert_eq!(response.json::<Value>().await.unwrap()["keyword"], invalid);
