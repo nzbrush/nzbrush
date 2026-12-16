@@ -916,6 +916,7 @@
       label = "",
       labelHtml = "",
       checked = false,
+      disabled = false,
       type = "checkbox",
       name,
       value,
@@ -930,6 +931,7 @@
     if (value !== undefined) attrs.push(`value="${esc(value)}"`);
     if (param) attrs.push(`data-param="${esc(param)}"`);
     if (checked) attrs.push("checked");
+    if (disabled) attrs.push("disabled");
     return `<label class="check"><input ${attrs.join(" ")} /><span>${labelHtml || esc(label)}</span></label>`;
   }
 

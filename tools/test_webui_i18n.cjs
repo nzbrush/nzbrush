@@ -689,3 +689,203 @@ test("config general view exposes CLI/env overridden listener fields as disabled
   assert.doesNotMatch(htmlNormal, /id="g-host"[^>]*disabled/);
   assert.doesNotMatch(htmlNormal, /id="g-cli-override-note"/);
 });
+
+test("switching migration INI file resets overwrite_existing and import flags across change and fallback preview paths", async () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const calls = [];
+  app.loadSharedMetadata = async () => {};
+  app.showToast = () => {};
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push({ mode, params, opts });
+    if (mode === "migrate_preview") {
+      const f = opts.body.getEntry("ini_file").value;
+      return {
+        ok: true,
+        data: {
+          servers: [
+            {
+              name: `srv-${f.name}`,
+              host: "news.example.com",
+              port: 563,
+              connections: 4,
+              priority: 0,
+              enabled: true,
+              ssl: true,
+              has_password: false,
+              exists: true,
+            },
+          ],
+          categories: [],
+          sorting: [],
+          warnings: [],
+        },
+      };
+    }
+    return { ok: true, data: { imported: { servers: 1, categories: 0, sorting: 0, switches: 0 } } };
+  };
+
+  const fileA = { name: "a.ini", size: 100 };
+  const fileB = { name: "b.ini", size: 120 };
+  const fileC = { name: "c.ini", size: 140 };
+
+  views.renderWizard();
+  const fileInput = getEl("wiz-migrate-file");
+  fileInput.files = [fileA];
+  fileInput.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  // Tick overwrite_existing for A.ini
+  const overwriteCb = getEl("wiz-mig-overwrite");
+  overwriteCb.checked = true;
+  overwriteCb.dispatch("change");
+
+  // Switch to B.ini via normal change event without applying A.ini
+  fileInput.files = [fileB];
+  fileInput.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  const htmlB = getEl("panel-wizard").innerHTML;
+  assert.match(htmlB, /srv-b\.ini/);
+  assert.doesNotMatch(htmlB, /id="wiz-mig-overwrite"[^>]*checked/);
+
+  // Re-tick overwrite_existing on B.ini, then switch to C.ini directly via fallback preview path (without change event)
+  const overwriteCbB = getEl("wiz-mig-overwrite");
+  overwriteCbB.checked = true;
+  overwriteCbB.dispatch("change");
+  fileInput.files = [fileC];
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  const htmlC = getEl("panel-wizard").innerHTML;
+  assert.match(htmlC, /srv-c\.ini/);
+  assert.doesNotMatch(htmlC, /id="wiz-mig-overwrite"[^>]*checked/);
+
+  // Apply C.ini and confirm overwrite_existing is sent as "0"
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  const applyCall = calls.find((c) => c.mode === "migrate_apply");
+  assert.ok(applyCall);
+  assert.equal(applyCall.opts.body.getEntry("ini_file").value, fileC);
+  assert.equal(applyCall.opts.body.getEntry("overwrite_existing").value, "0");
+});
+
+test("wizard migration locks file input and options during apply while keeping preview cancellable by file change", async () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const calls = [];
+  const toasts = [];
+  let metadataReloads = 0;
+  let deferredPreviewResolve = null;
+  let deferredApplyResolve = null;
+
+  app.loadSharedMetadata = async () => {
+    metadataReloads += 1;
+  };
+  app.showToast = (...args) => toasts.push(args);
+  app.apiRequest = (mode, params, opts) => {
+    const file = opts && opts.body ? opts.body.getEntry("ini_file").value : null;
+    calls.push({ mode, fileName: file && file.name, opts });
+    if (mode === "migrate_preview" && file && file.name === "slow-a.ini") {
+      return new Promise((resolve) => {
+        deferredPreviewResolve = resolve;
+      });
+    }
+    if (mode === "migrate_preview") {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          servers: [
+            {
+              name: `srv-${file.name}`,
+              host: "news.example.com",
+              port: 563,
+              connections: 4,
+              priority: 0,
+              enabled: true,
+              ssl: true,
+              has_password: false,
+              exists: false,
+            },
+          ],
+          categories: [],
+          sorting: [],
+          warnings: [],
+        },
+      });
+    }
+    if (mode === "migrate_apply") {
+      return new Promise((resolve) => {
+        deferredApplyResolve = resolve;
+      });
+    }
+    return Promise.resolve({ ok: true, data: {} });
+  };
+
+  const fileSlowA = { name: "slow-a.ini", size: 100 };
+  const fileB = { name: "b.ini", size: 120 };
+  const fileC = { name: "c.ini", size: 140 };
+
+  views.renderWizard();
+  const fileInput = getEl("wiz-migrate-file");
+
+  // 1. During preview, file input remains enabled and switching to B.ini invalidates stale slow-a.ini preview.
+  fileInput.files = [fileSlowA];
+  fileInput.dispatch("change");
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  assert.doesNotMatch(getEl("panel-wizard").innerHTML, /id="wiz-migrate-file"[^>]*disabled/);
+
+  fileInput.files = [fileB];
+  fileInput.dispatch("change");
+  deferredPreviewResolve({
+    ok: true,
+    data: { servers: [{ name: "stale-a", host: "a", port: 563, connections: 1, priority: 0, enabled: true, ssl: true, has_password: false, exists: false }], categories: [], sorting: [], warnings: [] },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.doesNotMatch(getEl("panel-wizard").innerHTML, /stale-a/);
+
+  // 2. Preview B.ini, then start apply (remains in-flight).
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.match(getEl("panel-wizard").innerHTML, /srv-b\.ini/);
+
+  getEl("wiz-migrate-apply-btn").dispatch("click");
+  assert.ok(deferredApplyResolve);
+
+  const lockedHtml = getEl("panel-wizard").innerHTML;
+  assert.match(lockedHtml, /id="wiz-migrate-file"[^>]*disabled/);
+  assert.match(lockedHtml, /id="wiz-mig-overwrite"[^>]*disabled/);
+  assert.match(lockedHtml, /id="wiz-migrate-preview-btn"[^>]*disabled/);
+  assert.match(lockedHtml, /id="wiz-migrate-apply-btn"[^>]*disabled/);
+
+  // Attempting to switch to C.ini, toggle overwrite, or preview during apply is ignored.
+  fileInput.files = [fileC];
+  fileInput.dispatch("change");
+  const ovCb = getEl("wiz-mig-overwrite");
+  ovCb.checked = true;
+  ovCb.dispatch("change");
+  assert.equal(ovCb.checked, false);
+  getEl("wiz-migrate-preview-btn").dispatch("click");
+  assert.deepEqual(
+    calls.map((c) => `${c.mode}:${c.fileName}`),
+    ["migrate_preview:slow-a.ini", "migrate_preview:b.ini", "migrate_apply:b.ini"]
+  );
+
+  // 3. When B.ini's apply resolves, completion is NOT discarded: metadata reloads, toast fires, wizard advances to step 3.
+  deferredApplyResolve({
+    ok: true,
+    data: { imported: { servers: 1, categories: 0, sorting: 0, switches: 0 } },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(metadataReloads, 1);
+  assert.equal(toasts.length, 1);
+  assert.match(getEl("panel-wizard").innerHTML, /Setup wizard \(step 3 of 3\)/);
+});
