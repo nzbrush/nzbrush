@@ -160,6 +160,17 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Guidance returned with HTTP 401 when no usable authentication credentials are configured.
+pub const NO_CREDENTIALS_CONFIGURED_MSG: &str = "No credentials configured. Run 'nzbrush init' locally or configure api_key / web_username+web_password in nzbrush.toml.";
+
+/// Return whether at least one usable authentication credential is configured
+/// (API key, NZB key, or web username + password).
+pub fn has_usable_credentials(cfg: &Config) -> bool {
+    !cfg.api_key.trim().is_empty()
+        || !cfg.nzb_key.trim().is_empty()
+        || (!cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty())
+}
+
 /// Return whether API key authentication is configured.
 pub fn is_auth_enabled(cfg: &Config) -> bool {
     !cfg.api_key.is_empty() || !cfg.nzb_key.is_empty()
@@ -441,12 +452,12 @@ pub fn validate_early_request_auth(
     if matches!(mode.as_str(), "version" | "auth" | "login" | "logout") {
         return Ok(false);
     }
+    if !has_usable_credentials(cfg) {
+        return Err((StatusCode::UNAUTHORIZED, NO_CREDENTIALS_CONFIGURED_MSG));
+    }
     let Some(provided) = extract_provided_key(params, headers) else {
         return Ok(false);
     };
-    if !is_auth_enabled(cfg) {
-        return Ok(false);
-    }
     let scope = evaluate_key(cfg, Some(provided));
     if scope == KeyScope::Invalid {
         return Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"));
@@ -482,6 +493,9 @@ pub fn authorize_file_upload(
     headers: &HeaderMap,
     client: &ClientAccess,
 ) -> Result<KeyScope, (StatusCode, &'static str)> {
+    if !has_usable_credentials(cfg) {
+        return Err((StatusCode::UNAUTHORIZED, NO_CREDENTIALS_CONFIGURED_MSG));
+    }
     let mode = params
         .get("mode")
         .map(|s| s.to_ascii_lowercase())
@@ -522,6 +536,11 @@ pub(crate) fn authorize_api_action(
     // Public endpoints
     if matches!(mode, "version" | "auth" | "login" | "logout") {
         return Ok(());
+    }
+
+    // Fail closed when no usable credentials are configured, even on loopback or via reverse proxy.
+    if !has_usable_credentials(cfg) {
+        return Err(NO_CREDENTIALS_CONFIGURED_MSG);
     }
 
     // External access level gate

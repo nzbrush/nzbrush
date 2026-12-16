@@ -1,0 +1,816 @@
+use super::tests::{sample_nzb, TestApiHarness};
+use crate::auth::{
+    has_usable_credentials, resolve_client_access, validate_early_request_auth,
+    NO_CREDENTIALS_CONFIGURED_MSG,
+};
+use crate::search_tokens::{SearchTokenEntry, TokenResourceRef, SEARCH_TOKEN_INVALID_MSG};
+use crate::ApiState;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::routing::any;
+use axum::Router;
+use nzbrush_core::config::{Config, InetExposure, SECRET_MASK};
+use nzbrush_engine::engine::NzbEngine;
+use parking_lot::Mutex;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+const SENTINEL_SECRET: &str = "S3nt/nel+Key Alpha=99";
+const SENTINEL_PCT_UPPER: &str = "S3nt%2Fnel%2BKey%20Alpha%3D99";
+const SENTINEL_PCT_LOWER: &str = "S3nt%2fnel%2bKey%20Alpha%3d99";
+const SENTINEL_FORM_UPPER: &str = "S3nt%2Fnel%2BKey+Alpha%3D99";
+
+#[derive(Clone)]
+struct EchoMockState {
+    requests: Arc<Mutex<Vec<String>>>,
+    nzb_requests: Arc<Mutex<Vec<String>>>,
+    echo_secret_in_fields: bool,
+    gate: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+struct EchoMockServer {
+    base_url: String,
+    state: EchoMockState,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EchoMockServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl EchoMockServer {
+    async fn spawn(echo_secret_in_fields: bool, gate: Option<(Arc<Notify>, Arc<Notify>)>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let state = EchoMockState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            nzb_requests: Arc::new(Mutex::new(Vec::new())),
+            echo_secret_in_fields,
+            gate,
+        };
+        let base_for_router = base_url.clone();
+        let router = Router::new()
+            .fallback(any(
+                move |State(st): State<EchoMockState>, uri: Uri| {
+                    let base = base_for_router.clone();
+                    async move {
+                        let full = uri.to_string();
+                        if full.contains("t=get") || full.contains(".nzb") {
+                            st.nzb_requests.lock().push(full);
+                            return (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                                sample_nzb(),
+                            );
+                        }
+                        st.requests.lock().push(full);
+                        if let Some((entered, release)) = &st.gate {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let (title, guid, enclosure) = if st.echo_secret_in_fields {
+                            (
+                                format!(
+                                    "Release raw={SENTINEL_SECRET} pct={SENTINEL_PCT_LOWER} form={SENTINEL_FORM_UPPER}"
+                                ),
+                                format!(
+                                    "{base}/details?id=77&x={SENTINEL_PCT_UPPER}&apikey={SENTINEL_FORM_UPPER}"
+                                ),
+                                format!(
+                                    "{base}/api?t=get&id=77&apikey={SENTINEL_FORM_UPPER}"
+                                ),
+                            )
+                        } else {
+                            (
+                                "Clean.Release.2026".to_string(),
+                                format!("{base}/details?id=42"),
+                                format!(
+                                    "{base}/api?t=get&id=42&apikey={SENTINEL_FORM_UPPER}"
+                                ),
+                            )
+                        };
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <title>Mock Indexer</title>
+    <item>
+      <title>{title}</title>
+      <guid isPermaLink="true">{guid}</guid>
+      <enclosure url="{enclosure}" length="2048" type="application/x-nzb"/>
+      <category>Movies</category>
+    </item>
+  </channel>
+</rss>"#
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                            xml,
+                        )
+                    }
+                },
+            ))
+            .with_state(state.clone());
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            base_url,
+            state,
+            handle,
+        }
+    }
+
+    fn api_url(&self) -> String {
+        format!("{}/api", self.base_url)
+    }
+
+    fn nzb_hits(&self) -> Vec<String> {
+        self.state.nzb_requests.lock().clone()
+    }
+}
+
+fn assert_no_sentinel_leak(haystack: &str, context: &str) {
+    for needle in [
+        SENTINEL_SECRET,
+        SENTINEL_PCT_UPPER,
+        SENTINEL_PCT_LOWER,
+        SENTINEL_FORM_UPPER,
+        "S3nt/nel",
+        "S3nt%2Fnel",
+        "S3nt%2fnel",
+    ] {
+        assert!(
+            !haystack.contains(needle),
+            "{context} leaked secret fragment {needle:?} in: {haystack}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_unconfigured_credentials_refused_even_on_loopback_and_proxy() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = String::new();
+    cfg.nzb_key = String::new();
+    cfg.web_username = String::new();
+    cfg.web_password = String::new();
+    cfg.xff_trusted_hosts = vec!["127.0.0.1".into()];
+    cfg.save_toml(&cfg_path).unwrap();
+
+    assert!(!has_usable_credentials(&cfg));
+
+    // Direct unit check on validate_early_request_auth: must NOT auto-allow when unconfigured.
+    let local_client = resolve_client_access(
+        &cfg,
+        Some(SocketAddr::from(([127, 0, 0, 1], 44444))),
+        &HeaderMap::new(),
+    );
+    let early_res =
+        validate_early_request_auth(&cfg, &HashMap::new(), &HeaderMap::new(), &local_client);
+    assert_eq!(
+        early_res,
+        Err((StatusCode::UNAUTHORIZED, NO_CREDENTIALS_CONFIGURED_MSG))
+    );
+
+    let engine = NzbEngine::with_config_path(cfg, cfg_path).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(engine)).await;
+
+    // Protected routes refused with 401 + local init guidance on loopback and via trusted proxy XFF.
+    for mode in [
+        "queue",
+        "history",
+        "get_config",
+        "search_indexers",
+        "status",
+        "get_logs",
+        "get_rss",
+        "notification_records",
+    ] {
+        let resp = api.raw_get(&format!("mode={mode}")).send().await.unwrap();
+        assert_eq!(resp.status(), 401, "loopback mode={mode} must return 401");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], false);
+        assert_eq!(body["error"], NO_CREDENTIALS_CONFIGURED_MSG);
+
+        let proxied = api
+            .raw_get(&format!("mode={mode}"))
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxied.status(), 401, "proxied mode={mode} must return 401");
+    }
+
+    // POST form must also be rejected early with 401.
+    let post_resp = api
+        .raw_post("mode=set_indexer")
+        .form(&[("name", "idx"), ("url", "http://127.0.0.1:9/api")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), 401);
+    let post_body: Value = post_resp.json().await.unwrap();
+    assert_eq!(post_body["error"], NO_CREDENTIALS_CONFIGURED_MSG);
+
+    // Public mode=auth returns minimal bootstrap with credentials_configured=false + init_hint.
+    let auth_resp = api.raw_get("mode=auth").send().await.unwrap();
+    assert_eq!(auth_resp.status(), 200);
+    let auth: Value = auth_resp.json().await.unwrap();
+    assert_eq!(auth["credentials_configured"], false);
+    assert_eq!(auth["auth_enabled"], false);
+    assert_eq!(auth["scope"], "none");
+    assert_eq!(auth["init_hint"], NO_CREDENTIALS_CONFIGURED_MSG);
+    for forbidden_field in [
+        "needs_setup",
+        "config_lock",
+        "inet_exposure",
+        "search_enabled",
+        "ui_refresh_secs",
+        "can_add_nzb",
+        "can_manage_queue",
+        "can_write_config",
+    ] {
+        assert!(
+            auth.get(forbidden_field).is_none(),
+            "unconfigured mode=auth must omit {forbidden_field}: {auth}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_auth_matrix_scopes_session_csrf_and_minimal_bootstrap() {
+    let api = TestApiHarness::with_custom_state(|st| {
+        st.engine.update_config(|cfg| {
+            cfg.web_username = "operator".into();
+            cfg.web_password = "web-password-123".into();
+            cfg.inet_exposure = InetExposure::FullWeb;
+        });
+    })
+    .await;
+
+    // 1. Unauthenticated & invalid-key mode=auth omit all business/config fields.
+    for (q, expected_scope) in [("mode=auth", "none"), ("mode=auth&apikey=wrong", "invalid")] {
+        let auth: Value = api.raw_get(q).send().await.unwrap().json().await.unwrap();
+        assert_eq!(auth["scope"], expected_scope);
+        assert_eq!(auth["credentials_configured"], true);
+        assert_eq!(auth["auth_enabled"], true);
+        assert_eq!(auth["has_web_login"], true);
+        assert!(auth.get("init_hint").is_none());
+        for forbidden_field in [
+            "needs_setup",
+            "config_lock",
+            "inet_exposure",
+            "search_enabled",
+            "ui_refresh_secs",
+            "can_add_nzb",
+            "can_manage_queue",
+            "can_write_config",
+            "client_local",
+            "via_trusted_proxy",
+            "username",
+            "csrf_token",
+        ] {
+            assert!(
+                auth.get(forbidden_field).is_none(),
+                "unauthenticated {q} must not leak {forbidden_field}: {auth}"
+            );
+        }
+    }
+
+    // 2. Authenticated mode=auth (full API key) returns full UI fields.
+    let full_auth = api.get_json("mode=auth").await;
+    assert_eq!(full_auth["scope"], "api");
+    assert_eq!(full_auth["credentials_configured"], true);
+    assert!(full_auth.get("needs_setup").is_some());
+    assert!(full_auth.get("config_lock").is_some());
+    assert!(full_auth.get("inet_exposure").is_some());
+    assert!(full_auth.get("search_enabled").is_some());
+    assert!(full_auth.get("ui_refresh_secs").is_some());
+    assert_eq!(full_auth["can_write_config"], true);
+
+    // 3. NZB key mode=auth omits admin config fields and cannot access search/config/queue.
+    let nzb_auth: Value = api
+        .raw_get("mode=auth&apikey=test-nzb-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nzb_auth["scope"], "nzb");
+    assert_eq!(nzb_auth["can_add_nzb"], true);
+    assert_eq!(nzb_auth["can_manage_queue"], false);
+    assert!(nzb_auth.get("needs_setup").is_none());
+    assert!(nzb_auth.get("config_lock").is_none());
+    assert!(nzb_auth.get("search_enabled").is_none());
+
+    for mode in [
+        "search_indexers",
+        "get_config",
+        "set_indexer",
+        "del_indexer",
+        "test_indexer",
+        "queue",
+        "history",
+        "status",
+        "get_logs",
+        "get_rss",
+        "backup_config",
+    ] {
+        // Anonymous -> 401
+        assert_eq!(
+            api.raw_get(&format!("mode={mode}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "anonymous mode={mode}"
+        );
+        // Wrong key -> 401
+        assert_eq!(
+            api.raw_get(&format!("mode={mode}&apikey=wrong"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "wrong key mode={mode}"
+        );
+        // NZB key -> 403
+        assert_eq!(
+            api.raw_get(&format!("mode={mode}&apikey=test-nzb-key"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "nzb key mode={mode}"
+        );
+    }
+
+    // 4. Web session login + CSRF enforcement.
+    let login_resp = api
+        .raw_post("mode=login")
+        .form(&[("username", "operator"), ("password", "web-password-123")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), 200);
+    let cookie_hdr = login_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_json: Value = login_resp.json().await.unwrap();
+    let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
+    assert!(!csrf.is_empty());
+
+    // Session GET on readonly mode succeeds.
+    let sess_get = api
+        .raw_get("mode=get_config&section=indexers")
+        .header(reqwest::header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_get.status(), 200);
+
+    // Session POST missing X-CSRF-Token is blocked (403).
+    let no_csrf = api
+        .raw_post("mode=pause")
+        .header(reqwest::header::COOKIE, &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), 403);
+
+    // Session POST with cross-site Sec-Fetch-Site is blocked (403).
+    let cross_site = api
+        .raw_post("mode=pause")
+        .header(reqwest::header::COOKIE, &cookie_hdr)
+        .header("x-csrf-token", &csrf)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), 403);
+
+    // Session POST with valid CSRF token + same-origin succeeds (200).
+    let ok_sess = api
+        .raw_post("mode=pause")
+        .header(reqwest::header::COOKIE, &cookie_hdr)
+        .header("x-csrf-token", &csrf)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sess.status(), 200);
+    assert!(api.engine.is_global_paused());
+
+    // 5. SabConnect++ endpoint still works with full API key and rejects unauthorized calls.
+    let ext = api.sabconnect();
+    assert_eq!(ext.get_status("mode=queue").await, 200);
+    assert_eq!(
+        ext.raw_get("mode=queue").send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        ext.raw_get("mode=queue&apikey=test-nzb-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // 6. Web-only login (no api_key/nzb_key): validate_early_request_auth still rejects invalid apikey.
+    let mut web_only_cfg = Config::with_base_dir(std::env::temp_dir());
+    web_only_cfg.api_key.clear();
+    web_only_cfg.nzb_key.clear();
+    web_only_cfg.web_username = "operator".into();
+    web_only_cfg.web_password = "web-password-123".into();
+    assert!(has_usable_credentials(&web_only_cfg));
+    let mut bad_key_params = HashMap::new();
+    bad_key_params.insert("mode".into(), "pause".into());
+    bad_key_params.insert("apikey".into(), "bogus-key".into());
+    let local = resolve_client_access(&web_only_cfg, None, &HeaderMap::new());
+    assert_eq!(
+        validate_early_request_auth(&web_only_cfg, &bad_key_params, &HeaderMap::new(), &local),
+        Err((StatusCode::UNAUTHORIZED, "API Key Incorrect"))
+    );
+}
+
+#[tokio::test]
+async fn test_sentinel_secret_absent_from_all_api_responses_and_public_ui() {
+    let mock = EchoMockServer::spawn(true, None).await;
+    let api = TestApiHarness::new(false).await;
+
+    // 1. Save indexer with sentinel secret containing /, +, space, =
+    let save_resp = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "echo-idx"),
+                ("url", &mock.api_url()),
+                ("api_key", SENTINEL_SECRET),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(save_resp["status"], true);
+    assert_eq!(save_resp["indexer"]["api_key"], SECRET_MASK);
+    assert_eq!(save_resp["indexer"]["api_key_configured"], true);
+    assert_no_sentinel_leak(&save_resp.to_string(), "set_indexer response");
+
+    // 2. get_config (both section=indexers and full config)
+    let cfg_idx = api.get_json("mode=get_config&section=indexers").await;
+    assert_eq!(cfg_idx["config"]["indexers"][0]["api_key"], SECRET_MASK);
+    assert_eq!(cfg_idx["config"]["indexers"][0]["api_key_configured"], true);
+    assert_no_sentinel_leak(&cfg_idx.to_string(), "get_config section=indexers");
+
+    let cfg_full = api.get_json("mode=get_config").await;
+    assert_no_sentinel_leak(&cfg_full.to_string(), "get_config full");
+
+    // 3. search_indexers (upstream echoes raw + percent-encoded + form-encoded secrets in guid/title/enclosure)
+    let search_resp = api.get_json("mode=search_indexers&q=test").await;
+    assert_eq!(search_resp["status"], true);
+    let items = search_resp["search"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let disp_url = items[0]["download_url"].as_str().unwrap();
+    assert!(
+        !disp_url.contains('?'),
+        "search display download_url must strip query string: {disp_url}"
+    );
+    assert_no_sentinel_leak(&search_resp.to_string(), "search_indexers response");
+
+    // Verify the minted token in RAM uses KeylessIndexerResource and does NOT store plaintext secret!
+    let tok = items[0]["download_token"].as_str().unwrap().to_string();
+    {
+        let store = api.state.search_tokens.lock();
+        let entry = store.peek(&tok).expect("minted token must exist in store");
+        match &entry.resource {
+            TokenResourceRef::KeylessIndexerResource {
+                base_url_without_key,
+                key_param,
+            } => {
+                assert_eq!(key_param.as_deref(), Some("apikey"));
+                assert_no_sentinel_leak(base_url_without_key, "in-RAM search token base_url");
+            }
+            other => panic!("expected KeylessIndexerResource in RAM, got {other:?}"),
+        }
+    }
+
+    // 4. test_indexer (success + failing draft echoing secret)
+    let test_ok = api
+        .post_form_json("mode=test_indexer", &[("name", "echo-idx")])
+        .await;
+    assert_eq!(test_ok["status"], true);
+    assert_no_sentinel_leak(&test_ok.to_string(), "test_indexer ok response");
+
+    let test_err = api
+        .post_form_json(
+            "mode=test_indexer",
+            &[
+                ("name", "bad-draft"),
+                ("url", "http://127.0.0.1:1/api"),
+                ("api_key", SENTINEL_SECRET),
+            ],
+        )
+        .await;
+    assert_eq!(test_err["status"], false);
+    assert_no_sentinel_leak(&test_err.to_string(), "test_indexer error response");
+
+    // 5. Public UI shell (GET /) contains zero configured indexer secrets or URLs.
+    let ui_html = api
+        .client
+        .get(format!("http://{}/", api.addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_no_sentinel_leak(&ui_html, "public GET / UI HTML");
+    assert!(!ui_html.contains("echo-idx"));
+}
+
+#[tokio::test]
+async fn test_search_tokens_invalidated_on_key_url_disable_delete_recreate_and_slow_race() {
+    let srv_a = EchoMockServer::spawn(false, None).await;
+    let srv_b = EchoMockServer::spawn(false, None).await;
+    let api = TestApiHarness::new(false).await;
+
+    let setup_a = |key: &str| {
+        vec![
+            ("name".to_string(), "idx-bound".to_string()),
+            ("url".to_string(), srv_a.api_url()),
+            ("api_key".to_string(), key.to_string()),
+            ("enabled".to_string(), "1".to_string()),
+        ]
+    };
+
+    fn save_pairs(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    // Helper: create/reset idx-bound on srv_a and mint a fresh search token.
+    let mint_token = || async {
+        let s = api.get_json("mode=search_indexers&q=item").await;
+        let items = s["search"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "expected 1 search item: {s}");
+        items[0]["download_token"].as_str().unwrap().to_string()
+    };
+
+    // Initial creation on srv_a
+    let p_init = setup_a(SENTINEL_SECRET);
+    api.post_form_json("mode=set_indexer", &save_pairs(&p_init))
+        .await;
+
+    // 1. Key changed -> old token rejected with unified message
+    let tok_before_key_change = mint_token().await;
+    let p_new_key = setup_a("OTHER-KEY-222");
+    api.post_form_json("mode=set_indexer", &save_pairs(&p_new_key))
+        .await;
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_before_key_change)])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+
+    // 2. URL changed to srv_b -> old token rejected, zero hits to srv_b
+    let tok_before_url_change = mint_token().await;
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-bound"), ("url", &srv_b.api_url())],
+    )
+    .await;
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_before_url_change)])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+    assert!(
+        srv_b.nzb_hits().is_empty(),
+        "srv_b must receive zero NZB fetches"
+    );
+
+    // Restore srv_a + SENTINEL_SECRET
+    api.post_form_json("mode=set_indexer", &save_pairs(&p_init))
+        .await;
+
+    // 3. Disabled -> old token rejected
+    let tok_before_disable = mint_token().await;
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-bound"), ("enabled", "0")],
+    )
+    .await;
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_before_disable)])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+
+    // Re-enable
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-bound"), ("enabled", "1")],
+    )
+    .await;
+
+    // 4. Deleted -> old token rejected
+    let tok_before_delete = mint_token().await;
+    api.post_form_json("mode=del_indexer", &[("name", "idx-bound")])
+        .await;
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_before_delete)])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+
+    // 5. Recreated with the EXACT same name/url/key -> old token minted prior to delete+recreate STILL rejected!
+    api.post_form_json("mode=set_indexer", &save_pairs(&p_init))
+        .await;
+    let tok_before_recreate = mint_token().await;
+    api.post_form_json("mode=del_indexer", &[("name", "idx-bound")])
+        .await;
+    api.post_form_json("mode=set_indexer", &save_pairs(&p_init))
+        .await;
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_before_recreate)])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+
+    // 6. Expired token -> rejected with unified message
+    let snap = api.engine.config_snapshot();
+    let live = &snap.indexers[0];
+    let now = jiff::Timestamp::now().as_second();
+    api.state.search_tokens.lock().insert_entry(
+        "st_expired_unit".into(),
+        SearchTokenEntry {
+            indexer_id: live.id.clone(),
+            credential_version: live.credential_version,
+            resource: TokenResourceRef::KeylessIndexerResource {
+                base_url_without_key: format!("{}/api?t=get&id=42", srv_a.base_url),
+                key_param: Some("apikey".into()),
+            },
+            created_at: now.saturating_sub(7200),
+        },
+        now,
+    );
+    let r = api
+        .post_form_resp("mode=addurl", &[("download_token", "st_expired_unit")])
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"],
+        SEARCH_TOKEN_INVALID_MSG
+    );
+
+    // 7. Slow search in-flight across URL change: must NOT mint a usable token!
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let slow_srv = EchoMockServer::spawn(false, Some((entered.clone(), release.clone()))).await;
+
+    api.post_form_json(
+        "mode=set_indexer",
+        &[
+            ("name", "idx-bound"),
+            ("url", &slow_srv.api_url()),
+            ("api_key", SENTINEL_SECRET),
+            ("enabled", "1"),
+        ],
+    )
+    .await;
+
+    let search_client = api.api_client();
+    let search_task =
+        tokio::spawn(async move { search_client.get_json("mode=search_indexers&q=slow").await });
+
+    // Wait until the slow search request actually reaches slow_srv.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("slow search should hit mock server");
+
+    // Mutate the indexer's URL to srv_b while the slow search is still in flight!
+    let mutated = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[("name", "idx-bound"), ("url", &srv_b.api_url())],
+        )
+        .await;
+    assert_eq!(mutated["status"], true);
+    assert_eq!(mutated["key_cleared"], true);
+
+    // Clear token store so we can verify the slow search mints ZERO tokens.
+    let tokens_before = api.state.search_tokens.lock().len();
+    release.notify_one();
+
+    let slow_result = search_task.await.unwrap();
+    assert_eq!(slow_result["status"], true);
+    assert!(
+        slow_result["search"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "slow search completing after URL change must drop stale items: {slow_result}"
+    );
+    assert_eq!(
+        api.state.search_tokens.lock().len(),
+        tokens_before,
+        "slow search completing after URL change must mint zero tokens"
+    );
+}
+
+#[test]
+fn test_ui_indexer_and_auth_hardening_invariants() {
+    let config_js = include_str!("../../ui/views-config.js");
+    let core_js = include_str!("../../ui/core.js");
+    let main_js = include_str!("../../ui/views-main.js");
+
+    // core.js never authenticates when credentials_configured === false or scope === "none".
+    assert!(core_js.contains("info.credentials_configured === false"));
+    assert!(core_js.contains(r#"if (info.scope === "none")"#));
+    assert!(!core_js.contains(r#"if (info.scope === "none" && info.auth_enabled)"#));
+
+    // views-main.js renders lock/init guidance when credentials_configured === false.
+    assert!(main_js.contains("info.credentials_configured === false"));
+    assert!(main_js.contains("Local Initialization Required"));
+
+    // views-config.js implements explicit Edit / Replace / Clear / Cancel + URL-change warning + optimistic concurrency.
+    for required in [
+        "let editingIndexer = null;",
+        "api_key_configured",
+        "expected_version",
+        "clear_api_key",
+        "btn-idx-cancel-edit",
+        "btn-idx-replace-key",
+        "idx-clear-key",
+        "idx-url-change-banner",
+        "clearIndexerSecretInput",
+        "editingIndexer.originalUrl",
+    ] {
+        assert!(
+            config_js.contains(required),
+            "views-config.js missing required indexer hardening symbol: {required}"
+        );
+    }
+
+    // Indexer section must never persist indexer credentials to browser storage, URL, or console.
+    let idx_section_start = config_js
+        .find("function renderIndexers")
+        .expect("renderIndexers must exist");
+    let idx_section_end = config_js[idx_section_start..]
+        .find("function renderSpecial")
+        .map(|off| idx_section_start + off)
+        .unwrap_or(config_js.len());
+    let idx_section = &config_js[idx_section_start..idx_section_end];
+    for forbidden in [
+        "localStorage",
+        "sessionStorage",
+        "console.",
+        "history.pushState",
+        "history.replaceState",
+        "window.location",
+    ] {
+        assert!(
+            !idx_section.contains(forbidden),
+            "renderIndexers must not use {forbidden}"
+        );
+    }
+}

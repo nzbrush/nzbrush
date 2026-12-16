@@ -1637,6 +1637,16 @@
       if (Object.keys(patch).length) window.NZB_PREFS.set(patch);
     }
 
+    if (info.credentials_configured === false) {
+      state.authStatus = "unauthenticated";
+      state.authError =
+        info.init_hint ||
+        tr("No credentials configured. Run 'nzbrush init' locally or configure api_key / web_username+web_password in nzbrush.toml.");
+      stopPolling();
+      renderAll();
+      return;
+    }
+
     if (info.scope === "invalid") {
       state.authStatus = "invalid_key";
       state.authError = tr("API key rejected by server (HTTP 401). Please check your key and try again.");
@@ -1645,7 +1655,7 @@
       return;
     }
 
-    if (info.scope === "none" && info.auth_enabled) {
+    if (info.scope === "none") {
       state.authStatus = "unauthenticated";
       state.authError = tr("Sign in with an API key or web session to view this NZBrush instance.");
       stopPolling();

@@ -1,0 +1,474 @@
+//! Version-bound search download tokens and upstream response secret scrubbing.
+//!
+//! Search results returned to clients never contain plaintext indexer API keys in URLs,
+//! GUIDs, titles, or upstream error messages. Download tokens are single-use, TTL-bounded,
+//! capacity-bounded, and strictly bound to an indexer's stable `id` and `credential_version`.
+
+use nzbrush_core::config::{
+    redact_url_secrets, redact_urls_in_text, Config, IndexerConfig, SECRET_MASK,
+};
+use std::collections::HashMap;
+use url::Url;
+use uuid::Uuid;
+
+/// Maximum lifetime of an issued search download token (1 hour).
+pub const SEARCH_TOKEN_TTL_SECS: i64 = 3600;
+
+/// Maximum number of active search download tokens retained in memory.
+pub const SEARCH_TOKEN_MAX_ENTRIES: usize = 4096;
+
+/// Unified error returned whenever a search download token is expired, replayed, unknown,
+/// or invalidated by an indexer mutation (URL change, key change, disable, delete, recreate).
+pub const SEARCH_TOKEN_INVALID_MSG: &str =
+    "Expired, used, or unknown search download_token; run search again";
+
+/// Resource reference stored inside a search token entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenResourceRef {
+    /// Same-origin indexer download URL with the indexer's API key stripped from RAM.
+    /// The live verified indexer's API key is re-attached only at redemption time.
+    KeylessIndexerResource {
+        base_url_without_key: String,
+        key_param: Option<String>,
+    },
+    /// Fallback when the download URL is on a different origin or did not carry the
+    /// indexer's API key in a query parameter. Still bound to `indexer_id` + `credential_version`.
+    ExternalUrl(String),
+}
+
+impl TokenResourceRef {
+    /// Derive a resource reference from a search item's `download_url` and its originating indexer.
+    ///
+    /// Whenever `download_url` shares the indexer's origin and carries `indexer.api_key` in a
+    /// query parameter, the key is stripped so the token table does not retain plaintext keys.
+    pub fn from_download_url(indexer: &IndexerConfig, download_url: &str) -> Self {
+        let Ok(idx_url) = Url::parse(indexer.url.trim()) else {
+            return Self::ExternalUrl(download_url.to_string());
+        };
+        let Ok(dl_url) = Url::parse(download_url.trim()) else {
+            return Self::ExternalUrl(download_url.to_string());
+        };
+        if idx_url.origin() != dl_url.origin() {
+            return Self::ExternalUrl(download_url.to_string());
+        }
+
+        if indexer.api_key.is_empty() {
+            return Self::KeylessIndexerResource {
+                base_url_without_key: dl_url.to_string(),
+                key_param: None,
+            };
+        }
+
+        let mut matched_param: Option<String> = None;
+        let mut kept_pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in dl_url.query_pairs() {
+            if v.as_ref() == indexer.api_key.as_str() {
+                if matched_param.is_none() {
+                    matched_param = Some(k.into_owned());
+                }
+            } else {
+                kept_pairs.push((k.into_owned(), v.into_owned()));
+            }
+        }
+
+        let Some(key_param) = matched_param else {
+            return Self::ExternalUrl(download_url.to_string());
+        };
+
+        let mut base = dl_url;
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
+        base.set_query(None);
+        if !kept_pairs.is_empty() {
+            let mut qp = base.query_pairs_mut();
+            for (k, v) in kept_pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+
+        Self::KeylessIndexerResource {
+            base_url_without_key: base.to_string(),
+            key_param: Some(key_param),
+        }
+    }
+
+    /// Materialize the final fetch URL using a live, version-verified indexer record.
+    pub fn materialize(&self, live_indexer: &IndexerConfig) -> Result<String, &'static str> {
+        match self {
+            Self::KeylessIndexerResource {
+                base_url_without_key,
+                key_param,
+            } => {
+                let mut url =
+                    Url::parse(base_url_without_key).map_err(|_| SEARCH_TOKEN_INVALID_MSG)?;
+                if let Some(param_name) = key_param {
+                    if live_indexer.api_key.is_empty() {
+                        return Err(SEARCH_TOKEN_INVALID_MSG);
+                    }
+                    url.query_pairs_mut()
+                        .append_pair(param_name, &live_indexer.api_key);
+                }
+                Ok(url.to_string())
+            }
+            Self::ExternalUrl(u) => Ok(u.clone()),
+        }
+    }
+}
+
+/// Version-bound, single-use search download token entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchTokenEntry {
+    pub indexer_id: String,
+    pub credential_version: u64,
+    pub resource: TokenResourceRef,
+    pub created_at: i64,
+}
+
+/// Bounded, TTL-enforced, single-use store for search download tokens.
+#[derive(Debug)]
+pub struct SearchTokenStore {
+    entries: HashMap<String, SearchTokenEntry>,
+    max_capacity: usize,
+    ttl_secs: i64,
+}
+
+impl Default for SearchTokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchTokenStore {
+    pub fn new() -> Self {
+        Self::with_limits(SEARCH_TOKEN_MAX_ENTRIES, SEARCH_TOKEN_TTL_SECS)
+    }
+
+    pub fn with_limits(max_capacity: usize, ttl_secs: i64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_capacity: max_capacity.max(1),
+            ttl_secs: ttl_secs.max(1),
+        }
+    }
+
+    /// Remove all entries whose age is at least `ttl_secs`.
+    pub fn prune_expired(&mut self, now_ts: i64) {
+        self.entries
+            .retain(|_, entry| now_ts.saturating_sub(entry.created_at) < self.ttl_secs);
+    }
+
+    /// Insert an explicit token entry, pruning expired items and evicting oldest entries if full.
+    pub fn insert_entry(&mut self, token: String, entry: SearchTokenEntry, now_ts: i64) {
+        self.prune_expired(now_ts);
+        if !self.entries.contains_key(&token) && self.entries.len() >= self.max_capacity {
+            let target_len = self.max_capacity.saturating_sub(1);
+            let mut by_age: Vec<(String, i64)> = self
+                .entries
+                .iter()
+                .map(|(k, e)| (k.clone(), e.created_at))
+                .collect();
+            by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let to_evict = self.entries.len().saturating_sub(target_len);
+            for (k, _) in by_age.into_iter().take(to_evict) {
+                self.entries.remove(&k);
+            }
+        }
+        self.entries.insert(token, entry);
+    }
+
+    /// Mint a fresh random token bound to `indexer.id` and `indexer.credential_version`.
+    pub fn mint(&mut self, indexer: &IndexerConfig, download_url: &str, now_ts: i64) -> String {
+        let token = format!("st_{}", Uuid::new_v4().simple());
+        let entry = SearchTokenEntry {
+            indexer_id: indexer.id.clone(),
+            credential_version: indexer.credential_version,
+            resource: TokenResourceRef::from_download_url(indexer, download_url),
+            created_at: now_ts,
+        };
+        self.insert_entry(token.clone(), entry, now_ts);
+        token
+    }
+
+    /// Consume `token` once and return its entry if it has not expired.
+    pub fn take_valid(&mut self, token: &str, now_ts: i64) -> Option<SearchTokenEntry> {
+        let entry = self.entries.remove(token)?;
+        if now_ts.saturating_sub(entry.created_at) < self.ttl_secs {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn peek(&self, token: &str) -> Option<&SearchTokenEntry> {
+        self.entries.get(token)
+    }
+}
+
+/// Find the live, enabled indexer that still matches `entry.indexer_id` and
+/// `entry.credential_version`.
+pub fn find_valid_indexer_for_entry<'a>(
+    entry: &SearchTokenEntry,
+    cfg: &'a Config,
+) -> Option<&'a IndexerConfig> {
+    if entry.indexer_id.is_empty() {
+        return None;
+    }
+    cfg.indexers.iter().find(|idx| {
+        idx.enabled
+            && !idx.id.is_empty()
+            && idx.id == entry.indexer_id
+            && idx.credential_version == entry.credential_version
+    })
+}
+
+/// Validate `entry` against the live configuration and materialize its download URL.
+pub fn resolve_token_against_config(entry: &SearchTokenEntry, cfg: &Config) -> Option<String> {
+    let live = find_valid_indexer_for_entry(entry, cfg)?;
+    entry.resource.materialize(live).ok()
+}
+
+/// Return true if `entry`'s bound indexer is still present, enabled, and at the exact same version.
+pub fn is_token_still_valid_in_config(entry: &SearchTokenEntry, cfg: &Config) -> bool {
+    find_valid_indexer_for_entry(entry, cfg).is_some()
+}
+
+/// Collect all non-empty indexer API keys from `indexers` for secret scrubbing.
+pub fn collect_indexer_secrets(indexers: &[IndexerConfig]) -> Vec<String> {
+    let mut secrets: Vec<String> = indexers
+        .iter()
+        .filter_map(|idx| {
+            let trimmed = idx.api_key.as_str();
+            if trimmed.is_empty() || trimmed == SECRET_MASK {
+                None
+            } else {
+                Some(idx.api_key.clone())
+            }
+        })
+        .collect();
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+fn percent_encode(raw: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
+    let hex: &[u8; 16] = if lowercase_hex {
+        b"0123456789abcdef"
+    } else {
+        b"0123456789ABCDEF"
+    };
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.')
+            || (!space_as_plus && b == b'~')
+            || (space_as_plus && b == b'*')
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Scrub URL credentials via [`redact_urls_in_text`] and replace every non-empty secret in
+/// `secrets` (raw, RFC 3986 percent-encoded upper/lower hex, and form-encoded `+` upper/lower hex)
+/// with [`SECRET_MASK`].
+pub fn scrub_secrets_in_text(text: &str, secrets: &[String]) -> String {
+    let mut out = redact_urls_in_text(text);
+    if secrets.is_empty() || out.is_empty() {
+        return out;
+    }
+
+    let mut patterns: Vec<String> = Vec::with_capacity(secrets.len() * 5);
+    for secret in secrets {
+        if secret.is_empty() || secret == SECRET_MASK {
+            continue;
+        }
+        patterns.push(secret.clone());
+        patterns.push(percent_encode(secret, false, false));
+        patterns.push(percent_encode(secret, false, true));
+        patterns.push(percent_encode(secret, true, false));
+        patterns.push(percent_encode(secret, true, true));
+    }
+    patterns.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    patterns.dedup();
+
+    for pat in patterns {
+        if !pat.is_empty() && pat != SECRET_MASK && out.contains(&pat) {
+            out = out.replace(&pat, SECRET_MASK);
+        }
+    }
+    out
+}
+
+/// Produce a non-secret display string for a search item's `download_url`:
+/// keeps only `scheme://host[:port]/redacted-path` with NO userinfo, NO query string,
+/// and NO fragment, then scrubs any remaining configured secrets.
+pub fn sanitize_search_display_url(
+    indexer_name: &str,
+    raw_url: &str,
+    secrets: &[String],
+) -> String {
+    if let Ok(parsed) = Url::parse(raw_url.trim()) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str() {
+                let host_port = match parsed.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+                let stripped = format!("{}://{}{}", parsed.scheme(), host_port, parsed.path());
+                let redacted = redact_url_secrets(&stripped);
+                return scrub_secrets_in_text(&redacted, secrets);
+            }
+        }
+    }
+    let safe_name = scrub_secrets_in_text(indexer_name.trim(), secrets);
+    if safe_name.is_empty() {
+        SECRET_MASK.to_string()
+    } else {
+        format!("{safe_name} /redacted")
+    }
+}
+
+/// Sanitize upstream-controlled fields (`guid`, `title`, `category`, error messages).
+///
+/// If `raw` parses as an `http(s)` URL, strips sensitive query parameters and userinfo via
+/// [`redact_url_secrets`] first, then scrubs any echoed raw/encoded secrets.
+pub fn sanitize_upstream_field(raw: &str, secrets: &[String]) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            let redacted = redact_url_secrets(trimmed);
+            return scrub_secrets_in_text(&redacted, secrets);
+        }
+    }
+    scrub_secrets_in_text(raw, secrets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_indexer(url: &str, key: &str, ver: u64) -> IndexerConfig {
+        IndexerConfig {
+            id: "idx-uuid-1".into(),
+            credential_version: ver,
+            name: "sample-idx".into(),
+            url: url.into(),
+            api_key: key.into(),
+            enabled: true,
+            categories: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn keyless_resource_strips_api_key_from_ram_and_materializes_with_live_key() {
+        let secret = "SENTINEL/KEY+a b=1";
+        let idx = sample_indexer("http://127.0.0.1:8080/api", secret, 3);
+        let dl = "http://127.0.0.1:8080/api?t=get&id=42&apikey=SENTINEL%2FKEY%2Ba+b%3D1&cat=2000";
+
+        let res = TokenResourceRef::from_download_url(&idx, dl);
+        match &res {
+            TokenResourceRef::KeylessIndexerResource {
+                base_url_without_key,
+                key_param,
+            } => {
+                assert_eq!(key_param.as_deref(), Some("apikey"));
+                assert!(!base_url_without_key.contains("SENTINEL"));
+                assert!(base_url_without_key.contains("t=get"));
+                assert!(base_url_without_key.contains("id=42"));
+                assert!(base_url_without_key.contains("cat=2000"));
+            }
+            other => panic!("expected KeylessIndexerResource, got {other:?}"),
+        }
+
+        let materialized = res.materialize(&idx).unwrap();
+        let parsed = Url::parse(&materialized).unwrap();
+        let pairs: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("apikey").map(String::as_str), Some(secret));
+        assert_eq!(pairs.get("id").map(String::as_str), Some("42"));
+    }
+
+    #[test]
+    fn cross_origin_download_url_falls_back_to_external_url() {
+        let idx = sample_indexer("http://127.0.0.1:8080/api", "KEY-A", 1);
+        let dl = "http://127.0.0.1:9090/dl/file.nzb?token=other";
+        let res = TokenResourceRef::from_download_url(&idx, dl);
+        assert_eq!(res, TokenResourceRef::ExternalUrl(dl.to_string()));
+    }
+
+    #[test]
+    fn store_enforces_ttl_single_use_and_capacity_eviction() {
+        let idx = sample_indexer("http://127.0.0.1:8080/api", "KEY-A", 1);
+        let mut store = SearchTokenStore::with_limits(2, 60);
+        let t1 = store.mint(
+            &idx,
+            "http://127.0.0.1:8080/api?t=get&id=1&apikey=KEY-A",
+            100,
+        );
+        let t2 = store.mint(
+            &idx,
+            "http://127.0.0.1:8080/api?t=get&id=2&apikey=KEY-A",
+            110,
+        );
+        let t3 = store.mint(
+            &idx,
+            "http://127.0.0.1:8080/api?t=get&id=3&apikey=KEY-A",
+            120,
+        );
+
+        assert_eq!(store.len(), 2);
+        assert!(store.take_valid(&t1, 125).is_none(), "oldest evicted");
+        assert!(store.take_valid(&t2, 125).is_some(), "valid once");
+        assert!(store.take_valid(&t2, 125).is_none(), "single-use");
+        assert!(store.take_valid(&t3, 180).is_none(), "expired after ttl");
+    }
+
+    #[test]
+    fn scrub_and_sanitize_remove_raw_percent_and_form_encoded_secrets() {
+        let secret = "S3nt/nel+Key 99";
+        let secrets = vec![secret.to_string()];
+
+        let raw_text = format!(
+            "err raw={secret} pct_up=S3nt%2Fnel%2BKey%2099 pct_lo=S3nt%2fnel%2bKey%2099 form=S3nt%2Fnel%2BKey+99"
+        );
+        let scrubbed = scrub_secrets_in_text(&raw_text, &secrets);
+        assert!(!scrubbed.contains("S3nt"), "scrubbed leaked: {scrubbed}");
+        assert!(!scrubbed.contains("99"), "scrubbed leaked: {scrubbed}");
+        assert!(scrubbed.contains(SECRET_MASK));
+
+        let disp = sanitize_search_display_url(
+            "idx-1",
+            "https://user:pw@idx.example:8443/get/S3nt%2Fnel%2BKey%2099/item.nzb?apikey=S3nt%2Fnel%2BKey+99&id=7",
+            &secrets,
+        );
+        assert!(!disp.contains('?'), "display URL must omit query: {disp}");
+        assert!(
+            !disp.contains("user"),
+            "display URL must omit userinfo: {disp}"
+        );
+        assert!(!disp.contains("S3nt"), "display URL leaked secret: {disp}");
+        assert!(disp.starts_with("https://idx.example:8443/get/"));
+
+        let guid = sanitize_upstream_field(
+            "https://idx.example/details?id=1&x=S3nt%2fnel%2bKey+99&apikey=OTHER",
+            &secrets,
+        );
+        assert!(!guid.contains("S3nt"), "guid leaked secret: {guid}");
+        assert!(!guid.contains("OTHER"), "guid leaked apikey: {guid}");
+    }
+}

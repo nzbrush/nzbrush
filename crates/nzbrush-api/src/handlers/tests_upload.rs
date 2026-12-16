@@ -1135,19 +1135,50 @@ async fn test_error_redaction_masked_url_rehydration_and_validation() {
 
 #[tokio::test]
 async fn test_search_download_token_scope_and_single_use() {
+    use crate::search_tokens::{SearchTokenEntry, TokenResourceRef};
+
     let api = TestApiHarness::with_custom_state(|_| {}).await;
+    let saved = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "tok-idx"),
+                ("url", "http://127.0.0.1:1/api"),
+                ("api_key", "SECRET-TOK-VAL"),
+                ("enabled", "1"),
+            ],
+        )
+        .await;
+    let idx_id = saved["indexer"]["id"].as_str().unwrap().to_string();
+    let idx_ver = saved["indexer"]["credential_version"].as_u64().unwrap();
+
     let now = jiff::Timestamp::now().as_second();
-    api.state.search_tokens.lock().insert(
-        "st_tok_1".into(),
-        ("http://127.0.0.1:1/file.nzb?apikey=SECRET".into(), now),
-    );
-    api.state.search_tokens.lock().insert(
-        "st_tok_expired".into(),
-        (
-            "http://127.0.0.1:1/old.nzb".into(),
-            now.saturating_sub(7200),
-        ),
-    );
+    {
+        let mut store = api.state.search_tokens.lock();
+        store.insert_entry(
+            "st_tok_1".into(),
+            SearchTokenEntry {
+                indexer_id: idx_id.clone(),
+                credential_version: idx_ver,
+                resource: TokenResourceRef::KeylessIndexerResource {
+                    base_url_without_key: "http://127.0.0.1:1/file.nzb".into(),
+                    key_param: Some("apikey".into()),
+                },
+                created_at: now,
+            },
+            now,
+        );
+        store.insert_entry(
+            "st_tok_expired".into(),
+            SearchTokenEntry {
+                indexer_id: idx_id,
+                credential_version: idx_ver,
+                resource: TokenResourceRef::ExternalUrl("http://127.0.0.1:1/old.nzb".into()),
+                created_at: now.saturating_sub(7200),
+            },
+            now,
+        );
+    }
 
     // NZB-only key cannot redeem download_token (403).
     let nzb_try = api

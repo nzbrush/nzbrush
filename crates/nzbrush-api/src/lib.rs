@@ -2,6 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod host;
+pub mod search_tokens;
 pub mod ui;
 pub(crate) mod web_api;
 
@@ -53,7 +54,7 @@ pub struct ApiState {
     pub upload_min_rate_window: Duration,
     pub upload_min_rate_bytes: usize,
     pub sessions: Arc<Mutex<HashMap<String, WebSession>>>,
-    pub search_tokens: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    pub search_tokens: Arc<Mutex<crate::search_tokens::SearchTokenStore>>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
     pub login_failures: Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>,
 }
@@ -74,7 +75,7 @@ impl ApiState {
             upload_min_rate_window: UPLOAD_MIN_RATE_WINDOW,
             upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            search_tokens: Arc::new(Mutex::new(HashMap::new())),
+            search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }

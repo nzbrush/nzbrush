@@ -267,11 +267,14 @@
 
     const isInvalid = st.authStatus === "invalid_key";
     const isNetErr = st.authStatus === "network_error";
-    const title = I18N.t(isInvalid ? "authInvalidTitle" : isNetErr ? "authNetworkTitle" : "authRequiredTitle");
-    const badgeClass = isInvalid || isNetErr ? "danger" : "warn";
+    const noCreds = info.credentials_configured === false;
+    const title = noCreds
+      ? I18N.t("Local Initialization Required")
+      : I18N.t(isInvalid ? "authInvalidTitle" : isNetErr ? "authNetworkTitle" : "authRequiredTitle");
+    const badgeClass = noCreds || isInvalid || isNetErr ? "danger" : "warn";
     const statusDetail = st.authError || I18N.t("HTTP 401 — credentials required before loading queue, history, or providers.");
 
-    const sig = `${I18N.getLang()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}`;
+    const sig = `${I18N.getLang()}|${st.authStatus}|${st.authError}|${info.has_web_login ? 1 : 0}|${noCreds ? 0 : 1}`;
     if (gate.dataset.sig === sig) return;
     gate.dataset.sig = sig;
 
@@ -283,9 +286,12 @@
         </div>
         <div class="banner ${badgeClass}" role="alert">
           <span>${esc(statusDetail)}</span>
-          ${isNetErr ? `<button type="button" id="auth-retry-net">${esc(I18N.t("Retry Connection"))}</button>` : ""}
+          ${isNetErr || noCreds ? `<button type="button" id="auth-retry-net">${esc(I18N.t("Retry Connection"))}</button>` : ""}
         </div>
-        <p class="muted">${esc(I18N.t("authHint"))}</p>
+        ${
+          noCreds
+            ? `<p class="muted">${esc(I18N.t("Credentials must be configured locally on the host before this Web UI can be unlocked. Once configured, reload or retry below."))}</p>`
+            : `<p class="muted">${esc(I18N.t("authHint"))}</p>
         <ul class="muted" style="margin:0.4rem 0 1rem;padding-inline-start:1.25rem;">
           <li><strong>${esc(I18N.t("Admin API Key"))}</strong>${esc(I18N.t(": Full access to Queue, History, Search, Status, and Configuration (respecting Config Lock & exposure rules)."))}</li>
           <li><strong>${esc(I18N.t("Add-Only NZB Key"))}</strong>${esc(I18N.t(": Can submit NZB files/URLs only; Queue, History, and Config return HTTP 403."))}</li>
@@ -311,6 +317,7 @@
                  <div class="row"><button type="submit" id="login-submit">${esc(I18N.t("Sign In with Web Session"))}</button></div>
                </form>`
             : ""
+        }`
         }
       </div>
     `;

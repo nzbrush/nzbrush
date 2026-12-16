@@ -13,6 +13,8 @@ mod status;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod tests_auth_and_tokens;
+#[cfg(test)]
 mod tests_indexer_hardening;
 #[cfg(test)]
 mod tests_retry;
@@ -43,11 +45,16 @@ use upload::{
 
 use crate::auth::{
     auth_failure_status, authorize_api_action, authorize_api_call, authorize_file_upload,
-    evaluate_key, extract_provided_key, extract_session_id, is_auth_enabled, is_config_pause,
-    is_session_readonly_mode, resolve_client_access, validate_early_request_auth,
-    verify_session_csrf, ClientAccess, KeyScope,
+    evaluate_key, extract_provided_key, extract_session_id, has_usable_credentials,
+    is_config_pause, is_session_readonly_mode, resolve_client_access, validate_early_request_auth,
+    verify_session_csrf, ClientAccess, KeyScope, NO_CREDENTIALS_CONFIGURED_MSG,
 };
 use crate::format::format_api_response;
+use crate::search_tokens::{
+    collect_indexer_secrets, is_token_still_valid_in_config, resolve_token_against_config,
+    sanitize_search_display_url, sanitize_upstream_field, scrub_secrets_in_text,
+    SEARCH_TOKEN_INVALID_MSG,
+};
 use crate::web_api;
 use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
 use axum::body::to_bytes;
@@ -55,7 +62,7 @@ use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config};
+use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config, IndexerConfig};
 use nzbrush_engine::engine::LogQuery;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -63,7 +70,6 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
@@ -917,7 +923,11 @@ async fn dispatch_api(
 
     let action_name = params.get("name").map(String::as_str);
     if let Err(err_msg) = authorize_api_action(&cfg, &mode, action_name, scope, &client) {
-        let code = auth_failure_status(scope);
+        let code = if !has_usable_credentials(&cfg) {
+            StatusCode::UNAUTHORIZED
+        } else {
+            auth_failure_status(scope)
+        };
         emit_api_audit_log(api_logging, &mode, code, req_start);
         return auth_error_response(&params, &client, code, err_msg);
     }
@@ -970,6 +980,7 @@ pub(crate) async fn route_api_mode(
     match mode.as_str() {
         "version" => (StatusCode::OK, json!({ "version": API_VERSION })),
         "auth" => {
+            let credentials_configured = has_usable_credentials(&cfg);
             let has_web_login = !cfg.web_username.trim().is_empty() && !cfg.web_password.is_empty();
             let scope_label = match scope {
                 KeyScope::ApiKey => "api",
@@ -977,14 +988,56 @@ pub(crate) async fn route_api_mode(
                 KeyScope::Invalid => "invalid",
                 KeyScope::None => "none",
             };
+            let auth_mode = if has_web_login { "login" } else { "apikey" };
+            let url_base = crate::ui::normalize_url_base(&cfg.url_base);
+            if matches!(scope, KeyScope::None | KeyScope::Invalid) {
+                let mut payload = json!({
+                    "auth": auth_mode,
+                    "auth_enabled": credentials_configured,
+                    "credentials_configured": credentials_configured,
+                    "has_web_login": has_web_login,
+                    "scope": scope_label,
+                    "url_base": url_base,
+                    "language": cfg.language,
+                    "color_scheme": cfg.ui_color_scheme,
+                    "ui_theme": cfg.ui_theme,
+                    "version": API_VERSION,
+                });
+                if !credentials_configured {
+                    payload["init_hint"] = json!(NO_CREDENTIALS_CONFIGURED_MSG);
+                }
+                return (StatusCode::OK, payload);
+            }
             let can_add_nzb = authorize_api_call(&cfg, "addfile", scope, &client).is_ok();
             let can_manage_queue = authorize_api_call(&cfg, "queue", scope, &client).is_ok();
             let can_write_config = authorize_api_call(&cfg, "set_config", scope, &client).is_ok();
+            if scope == KeyScope::NzbKey {
+                return (
+                    StatusCode::OK,
+                    json!({
+                        "auth": auth_mode,
+                        "auth_enabled": credentials_configured,
+                        "credentials_configured": credentials_configured,
+                        "has_web_login": has_web_login,
+                        "scope": scope_label,
+                        "authenticated_via": auth_via,
+                        "can_add_nzb": can_add_nzb,
+                        "can_manage_queue": can_manage_queue,
+                        "can_write_config": can_write_config,
+                        "url_base": url_base,
+                        "language": cfg.language,
+                        "color_scheme": cfg.ui_color_scheme,
+                        "ui_theme": cfg.ui_theme,
+                        "version": API_VERSION,
+                    }),
+                );
+            }
             (
                 StatusCode::OK,
                 json!({
-                    "auth": if has_web_login { "login" } else { "apikey" },
-                    "auth_enabled": is_auth_enabled(&cfg),
+                    "auth": auth_mode,
+                    "auth_enabled": credentials_configured,
+                    "credentials_configured": credentials_configured,
                     "has_web_login": has_web_login,
                     "scope": scope_label,
                     "authenticated_via": auth_via,
@@ -998,7 +1051,7 @@ pub(crate) async fn route_api_mode(
                     "can_manage_queue": can_manage_queue,
                     "can_write_config": can_write_config,
                     "needs_setup": cfg.servers.is_empty(),
-                    "url_base": crate::ui::normalize_url_base(&cfg.url_base),
+                    "url_base": url_base,
                     "language": cfg.language,
                     "color_scheme": cfg.ui_color_scheme,
                     "ui_theme": cfg.ui_theme,
@@ -1025,24 +1078,38 @@ pub(crate) async fn route_api_mode(
                     );
                 }
                 let now_ts = jiff::Timestamp::now().as_second();
-                let resolved = {
-                    let mut guard = state.search_tokens.lock();
-                    guard
-                        .remove(&tok)
-                        .filter(|(_, ts)| now_ts.saturating_sub(*ts) < 3600)
-                        .map(|(u, _)| u)
+                let entry = {
+                    let mut store = state.search_tokens.lock();
+                    store.take_valid(&tok, now_ts)
                 };
-                match resolved {
-                    Some(real_url) => {
-                        params.insert("name".into(), real_url);
-                    }
-                    None => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            json!({ "status": false, "error": "Expired, used, or unknown search download_token; run search again" }),
-                        );
-                    }
+                let Some(entry) = entry else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
+                    );
+                };
+                let live_cfg = engine.config_snapshot();
+                let Some(real_url) = resolve_token_against_config(&entry, &live_cfg) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
+                    );
+                };
+                // Re-verify indexer id, enabled state, and credential version immediately prior to enqueue.
+                let verify_cfg = engine.config_snapshot();
+                if !is_token_still_valid_in_config(&entry, &verify_cfg) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
+                    );
                 }
+                params.insert("name".into(), real_url);
+                let (status, mut body) = handle_addurl(&engine, &params);
+                if let Some(err_str) = body.get("error").and_then(|v| v.as_str()) {
+                    let secrets = collect_indexer_secrets(&verify_cfg.indexers);
+                    body["error"] = json!(scrub_secrets_in_text(err_str, &secrets));
+                }
+                return (status, body);
             }
             handle_addurl(&engine, &params)
         }
@@ -1343,55 +1410,77 @@ pub(crate) async fn route_api_mode(
                 .get("limit")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(50);
-            let enabled_count = cfg.indexers.iter().filter(|i| i.enabled).count();
+            let pre_indexers: HashMap<String, IndexerConfig> = cfg
+                .indexers
+                .iter()
+                .filter(|i| i.enabled)
+                .map(|i| (i.name.to_ascii_lowercase(), i.clone()))
+                .collect();
+            let mut all_secrets = collect_indexer_secrets(&cfg.indexers);
+            let enabled_count = pre_indexers.len();
+
             let res = engine.search_indexers(q, cat, offset, limit).await;
+
+            // Slow-search race guard: capture a fresh config snapshot after the network calls
+            // complete and only mint tokens for indexers whose id, enabled state, and
+            // credential_version remained unchanged throughout the search.
+            let post_cfg = engine.config_snapshot();
+            all_secrets.extend(collect_indexer_secrets(&post_cfg.indexers));
+            all_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            all_secrets.dedup();
+            let post_by_id: HashMap<&str, &IndexerConfig> = post_cfg
+                .indexers
+                .iter()
+                .filter(|i| i.enabled && !i.id.is_empty())
+                .map(|i| (i.id.as_str(), i))
+                .collect();
+
             let now_ts = jiff::Timestamp::now().as_second();
-            let mut token_map = state.search_tokens.lock();
-            // Prune stale tokens older than 1 hour and evict oldest FIFO if cap exceeded
-            token_map.retain(|_, (_, ts)| now_ts.saturating_sub(*ts) < 3600);
-            const MAX_SEARCH_TOKENS: usize = 2000;
-            if token_map.len().saturating_add(res.items.len()) > MAX_SEARCH_TOKENS {
-                let target_len = MAX_SEARCH_TOKENS.saturating_sub(res.items.len());
-                let mut by_age: Vec<(String, i64)> = token_map
-                    .iter()
-                    .map(|(k, (_, ts))| (k.clone(), *ts))
-                    .collect();
-                by_age.sort_by_key(|(_, ts)| *ts);
-                let to_evict = token_map.len().saturating_sub(target_len);
-                for (k, _) in by_age.into_iter().take(to_evict) {
-                    token_map.remove(&k);
-                }
-            }
-            let safe_items: Vec<Value> = res
-                .items
-                .into_iter()
-                .map(|it| {
-                    let tok = format!("st_{}", Uuid::new_v4().simple());
-                    let safe_url = redact_url_secrets(&it.download_url);
-                    token_map.insert(tok.clone(), (it.download_url, now_ts));
-                    json!({
-                        "indexer": it.indexer,
-                        "guid": it.guid,
-                        "title": it.title,
+            let mut safe_items: Vec<Value> = Vec::with_capacity(res.items.len());
+            {
+                let mut token_store = state.search_tokens.lock();
+                token_store.prune_expired(now_ts);
+                for it in res.items {
+                    let Some(pre_idx) = pre_indexers.get(&it.indexer.to_ascii_lowercase()) else {
+                        continue;
+                    };
+                    let Some(&live_idx) = post_by_id.get(pre_idx.id.as_str()) else {
+                        continue;
+                    };
+                    if live_idx.credential_version != pre_idx.credential_version {
+                        continue;
+                    }
+                    let tok = token_store.mint(live_idx, &it.download_url, now_ts);
+                    let safe_url =
+                        sanitize_search_display_url(&it.indexer, &it.download_url, &all_secrets);
+                    safe_items.push(json!({
+                        "indexer": sanitize_upstream_field(&it.indexer, &all_secrets),
+                        "guid": sanitize_upstream_field(&it.guid, &all_secrets),
+                        "title": sanitize_upstream_field(&it.title, &all_secrets),
                         "download_url": safe_url,
                         "download_token": tok,
-                        "category": it.category,
+                        "category": sanitize_upstream_field(&it.category, &all_secrets),
                         "size_bytes": it.size_bytes,
                         "pub_date": it.pub_date,
-                    })
-                })
-                .collect();
+                    }));
+                }
+            }
             let safe_errors: Vec<(String, String)> = res
                 .errors
                 .into_iter()
-                .map(|(n, e)| (n, redact_urls_in_text(&e)))
+                .map(|(n, e)| {
+                    (
+                        sanitize_upstream_field(&n, &all_secrets),
+                        scrub_secrets_in_text(&e, &all_secrets),
+                    )
+                })
                 .collect();
             (
                 StatusCode::OK,
                 json!({
                     "status": true,
                     "search": {
-                        "enabled": cfg.search_enabled,
+                        "enabled": post_cfg.search_enabled,
                         "enabled_indexers": enabled_count,
                         "items": safe_items,
                         "errors": safe_errors,

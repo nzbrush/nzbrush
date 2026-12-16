@@ -11,6 +11,7 @@
   let editingCatName = null;
   let editingRssName = null;
   let editingRssFilters = [];
+  let editingIndexer = null;
   let rssPreviewData = null;
   let lastRenderedSection = null;
   let lastConfigHash = null;
@@ -1307,84 +1308,268 @@
   }
 
   /* ==================== 10. INDEXERS ==================== */
+  function clearIndexerSecretInput() {
+    const el = document.getElementById("idx-key");
+    if (el) el.value = "";
+  }
+
   function renderIndexers(host, cfg, lockBanner) {
     const idxs = cfg.indexers || [];
     const m = cfg.misc || {};
+    const editingRecord = editingIndexer ? idxs.find((i) => i.name === editingIndexer.name) || null : null;
+    if (editingRecord) {
+      editingIndexer = {
+        name: editingRecord.name,
+        originalUrl: String(editingRecord.url || "").trim(),
+        credentialVersion: editingRecord.credential_version,
+        apiKeyConfigured: Boolean(editingRecord.api_key_configured),
+      };
+    } else if (editingIndexer) {
+      editingIndexer = null;
+    }
+    const editing = editingRecord;
+    const editingKeyConfigured = Boolean(editing && editing.api_key_configured);
+
     host.innerHTML = `
       ${lockBanner}
       <div class="card">
         <div class="row-between">
           <h2>${esc(I18N.t("Newznab Indexers"))} (${idxs.length})</h2>
-          ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
+          <div class="row">
+            <button type="button" class="secondary sm" id="btn-idx-new">${esc(I18N.t("New Indexer"))}</button>
+            ${uiCheck({ id: "idx-global-en", checked: m.search_enabled !== false, label: I18N.t("Enable Built-In Parallel Indexer Search") })}
+          </div>
         </div>
         <p class="muted">${esc(I18N.t("Enabled indexers are queried in parallel so a slow or failing indexer never blocks results from fast indexers. API keys are redacted on display and never exposed in browser download links."))}</p>
         ${uiTable({
           headers: [I18N.t("Name"), "URL", I18N.t("API Key"), I18N.t("metricStatus"), I18N.t("Actions")],
           emptyText: I18N.t("No indexers configured."),
-          rows: idxs.map(
-            (i) => `
+          rows: idxs.map((i) => {
+            const configured = Boolean(i.api_key_configured);
+            const iname = esc(i.name);
+            const ver = i.credential_version != null ? String(i.credential_version) : "";
+            return `
             <tr>
-              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${esc(i.name)}</td>
+              <td data-label="${esc(I18N.t("Name"))}" class="job-title">${iname}</td>
               <td data-label="URL" class="mono">${esc(i.url)}</td>
-              <td data-label="${esc(I18N.t("Key"))}" class="mono">${esc(i.api_key || "(none)")}</td>
+              <td data-label="${esc(I18N.t("API Key"))}"><span class="pill ${configured ? "ok" : ""}">${esc(configured ? I18N.t("Configured") : I18N.t("Not set"))}</span></td>
               <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${i.enabled ? "ok" : "warn"}">${i.enabled ? I18N.t("Enabled") : I18N.t("Disabled")}</span></td>
               <td data-label="${esc(I18N.t("Actions"))}">
                 <div class="action-group">
-                  <button type="button" class="secondary sm" data-idx-test="${esc(i.name)}">${esc(I18N.t("Test"))}</button>
-                  <button type="button" class="secondary sm" data-idx-toggle="${esc(i.name)}" data-en="${i.enabled ? "1" : "0"}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
-                  <button type="button" class="secondary danger sm" data-idx-del="${esc(i.name)}">${esc(I18N.t("delete"))}</button>
+                  <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
+                  <button type="button" class="secondary sm" data-idx-test="${iname}">${esc(I18N.t("Test"))}</button>
+                  <button type="button" class="secondary sm" data-idx-toggle="${iname}" data-en="${i.enabled ? "1" : "0"}" data-ver="${esc(ver)}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
+                  <button type="button" class="secondary danger sm" data-idx-del="${iname}">${esc(I18N.t("delete"))}</button>
                 </div>
               </td>
-            </tr>`
-          ),
+            </tr>`;
+          }),
         })}
       </div>
 
       <div class="card">
-        <h2>${esc(I18N.t("Add / Update Indexer"))}</h2>
+        <div class="row-between">
+          <div class="row">
+            <h2>${editing ? esc(I18N.t("Edit indexer: {name}", { name: editing.name })) : esc(I18N.t("Add Indexer"))}</h2>
+            ${
+              editing
+                ? `<span class="pill ${editingKeyConfigured ? "ok" : ""}">${esc(editingKeyConfigured ? I18N.t("Configured") : I18N.t("Not set"))}</span>`
+                : ""
+            }
+          </div>
+          ${editing ? `<button type="button" class="secondary sm" id="btn-idx-cancel-edit">${esc(I18N.t("Cancel Edit"))}</button>` : ""}
+        </div>
+        <p class="muted">${esc(
+          editing
+            ? I18N.t("Non-destructive edit: unchanged fields and existing API key are preserved when the URL is unchanged. Changing the URL automatically clears the stored key.")
+            : I18N.t("Configure a new generic Newznab indexer. Use Test Indexer to verify connectivity without saving.")
+        )}</p>
         <form id="cfg-idx-form" class="stack">
           <div class="grid-3">
-            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), placeholder: I18N.t("e.g. my-indexer"), required: true })}
-            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), placeholder: "https://indexer.example/api", required: true })}
-            ${uiField({ id: "idx-key", param: "api_key", type: "password", label: I18N.t("API Key"), placeholder: I18N.t("Optional API key") })}
+            ${uiField({ id: "idx-name", param: "name", trim: true, label: I18N.t("Name"), value: editing ? editing.name : "", readonly: !!editing, placeholder: I18N.t("e.g. my-indexer"), required: true })}
+            ${uiField({ id: "idx-url", param: "url", trim: true, type: "url", label: I18N.t("Newznab API URL"), value: editing ? editing.url : "", placeholder: "https://indexer.example/api", required: true })}
+            ${uiField({ id: "idx-key", type: "password", autocomplete: "new-password", label: editingKeyConfigured ? I18N.t("Replace API key") : I18N.t("API Key"), value: "", placeholder: editingKeyConfigured ? I18N.t("Configured — leave blank to keep") : I18N.t("Optional API key") })}
           </div>
-          ${uiCheck({ id: "idx-en", param: "enabled", checked: true, label: I18N.t("Enabled") })}
+          <div id="idx-url-change-banner" aria-live="polite" hidden></div>
+          <div class="row">
+            ${uiCheck({ id: "idx-en", param: "enabled", checked: !editing || editing.enabled, label: I18N.t("Enabled") })}
+            ${
+              editingKeyConfigured
+                ? `${uiCheck({ id: "idx-clear-key", label: I18N.t("Clear API key") })}<button type="button" class="secondary sm" id="btn-idx-replace-key">${esc(I18N.t("Replace API key"))}</button>`
+                : ""
+            }
+          </div>
           <div id="idx-test-out" aria-live="polite"></div>
           <div class="row">
-            <button type="submit">${esc(I18N.t("Save Indexer"))}</button>
-            <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer"))}</button>
+            <button type="submit" id="btn-idx-save">${esc(editing ? I18N.t("Save Indexer Changes") : I18N.t("Save Indexer"))}</button>
+            <button type="button" class="secondary" id="btn-idx-test-draft">${esc(I18N.t("Test Indexer (No Save)"))}</button>
           </div>
         </form>
       </div>
     `;
 
     const idxForm = document.getElementById("cfg-idx-form");
+    const urlInput = document.getElementById("idx-url");
+    const keyInput = document.getElementById("idx-key");
+    const clearChk = document.getElementById("idx-clear-key");
+    const urlBanner = document.getElementById("idx-url-change-banner");
+
+    let urlChangedPrev = false;
+    const syncUrlChangeNotice = () => {
+      if (!editingIndexer || !urlInput) return;
+      const changed = urlInput.value.trim() !== editingIndexer.originalUrl;
+      if (changed && !urlChangedPrev) {
+        if (keyInput) {
+          keyInput.value = "";
+          keyInput.disabled = false;
+        }
+        if (clearChk) clearChk.checked = false;
+      }
+      urlChangedPrev = changed;
+      if (urlBanner) {
+        if (changed) {
+          urlBanner.hidden = false;
+          urlBanner.innerHTML = `<div class="banner warn" role="status"><span>${esc(
+            editingIndexer.apiKeyConfigured
+              ? I18N.t("URL changed: saving will clear the previously stored API key. Enter a new API key below if the new endpoint requires one.")
+              : I18N.t("URL changed: enter an API key below if the new endpoint requires one.")
+          )}</span></div>`;
+        } else {
+          urlBanner.hidden = true;
+          urlBanner.innerHTML = "";
+        }
+      }
+    };
+    if (urlInput && editingIndexer) {
+      urlInput.addEventListener("input", syncUrlChangeNotice);
+    }
+    if (clearChk && keyInput) {
+      clearChk.addEventListener("change", () => {
+        if (clearChk.checked) {
+          keyInput.value = "";
+          keyInput.disabled = true;
+        } else {
+          keyInput.disabled = false;
+        }
+      });
+    }
+
+    const buildIndexerParams = () => {
+      const p = APP.collectFormParams(idxForm);
+      if (editingIndexer && editingIndexer.credentialVersion != null) {
+        p.expected_version = String(editingIndexer.credentialVersion);
+      }
+      const kVal = keyInput ? keyInput.value : "";
+      const clearChecked = Boolean(clearChk && clearChk.checked);
+      if (clearChecked) {
+        p.clear_api_key = "1";
+      } else if (kVal !== "") {
+        p.api_key = kVal;
+      }
+      return p;
+    };
+
     document.getElementById("idx-global-en").addEventListener("change", async (ev) => {
       await saveMiscPair("search_enabled", ev.target.checked ? "1" : "0");
       APP.showToast(ev.target.checked ? I18N.t("Indexer search enabled.") : I18N.t("Indexer search disabled."), "ok");
       await APP.refreshActiveView(true);
     });
-    bindPostForm(idxForm, "set_indexer", { okMsg: I18N.t("Indexer saved.") });
+
+    bindPostForm(idxForm, "set_indexer", {
+      params: buildIndexerParams,
+      refreshOnError: false,
+      okMsg: (r) => (r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved.")),
+      errMsg: (r) =>
+        r.httpStatus === 409
+          ? I18N.t("Indexer was modified elsewhere. Refresh and try again.")
+          : r.error || I18N.t("Failed to save indexer"),
+      onSuccess: () => {
+        clearIndexerSecretInput();
+        editingIndexer = null;
+        lastConfigHash = null;
+      },
+    });
 
     APP.bindActionButtons(host, [
       {
-        selector: "#btn-idx-test-draft",
-        onClick: async () => {
-          const r = await APP.apiRequest("test_indexer", APP.collectFormParams(idxForm), { method: "POST" });
-          document.getElementById("idx-test-out").innerHTML = r.ok
-            ? `<div class="banner ok"><span>${esc(r.data.message)}</span></div>`
-            : `<div class="banner danger"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)}</span></div>`;
+        selector: "#btn-idx-new, #btn-idx-cancel-edit",
+        onClick: () => {
+          clearIndexerSecretInput();
+          editingIndexer = null;
+          invalidateAndRender();
         },
       },
-      { selector: "[data-idx-test]", mode: "test_indexer", params: (b) => ({ name: b.dataset.idxTest }), refresh: false, okMsg: (r) => r.data.message, errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}` },
+      {
+        selector: "#btn-idx-replace-key",
+        onClick: () => {
+          if (clearChk) clearChk.checked = false;
+          if (keyInput) {
+            keyInput.value = "";
+            keyInput.disabled = false;
+            keyInput.focus();
+          }
+        },
+      },
+      {
+        selector: "[data-idx-edit]",
+        onClick: (b) => {
+          const rec = idxs.find((i) => i.name === b.dataset.idxEdit);
+          if (!rec) return;
+          clearIndexerSecretInput();
+          editingIndexer = {
+            name: rec.name,
+            originalUrl: String(rec.url || "").trim(),
+            credentialVersion: rec.credential_version,
+            apiKeyConfigured: Boolean(rec.api_key_configured),
+          };
+          invalidateAndRender();
+        },
+      },
+      {
+        selector: "#btn-idx-test-draft",
+        onClick: async (btn) => {
+          btn.disabled = true;
+          const out = document.getElementById("idx-test-out");
+          out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
+          const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
+          out.innerHTML = r.ok
+            ? `<div class="banner ok" role="status"><span>${esc(r.data.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
+            : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+          btn.disabled = false;
+        },
+      },
+      {
+        selector: "[data-idx-test]",
+        mode: "test_indexer",
+        params: (b) => ({ name: b.dataset.idxTest }),
+        refresh: false,
+        okMsg: (r) => r.data.message,
+        errMsg: (r) => `${I18N.t("Test failed")}: ${r.error}`,
+      },
       {
         selector: "[data-idx-toggle]",
         onClick: async (b) => {
-          await APP.apiRequest("set_indexer", { name: b.dataset.idxToggle, enabled: b.dataset.en === "1" ? "0" : "1" }, { method: "POST" });
+          const p = { name: b.dataset.idxToggle, enabled: b.dataset.en === "1" ? "0" : "1" };
+          if (b.dataset.ver) p.expected_version = b.dataset.ver;
+          const r = await APP.apiRequest("set_indexer", p, { method: "POST" });
+          if (!r.ok) {
+            APP.showToast(
+              r.httpStatus === 409 ? I18N.t("Indexer was modified elsewhere. Refresh and try again.") : r.error,
+              "danger",
+              true
+            );
+          }
           await APP.refreshActiveView(true);
         },
       },
-      delBinding("[data-idx-del]", "idxDel", I18N.t("indexer"), "del_indexer"),
+      delBinding("[data-idx-del]", "idxDel", I18N.t("indexer"), "del_indexer", {
+        onDeleted: (name) => {
+          if (editingIndexer && editingIndexer.name === name) {
+            clearIndexerSecretInput();
+            editingIndexer = null;
+          }
+        },
+      }),
     ]);
   }
 
@@ -1609,7 +1794,12 @@
         ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> <code>config_lock</code> ${esc(I18N.t("is enabled. Write operations will return HTTP 403 until unlocked in config."))}</span></div>`
         : "";
 
-    const curHash = `${I18N.getLang()}|${sec}|${JSON.stringify(cfg)}|${editingServerName}|${editingCatName}|${editingRssName}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}|${JSON.stringify(st.specialMeta || [])}|${(st.notificationsLog || []).length}|${(st.sessions || []).length}`;
+    if (lastRenderedSection === "nzbsearch" && sec !== "nzbsearch") {
+      editingIndexer = null;
+    }
+
+    const editingIdxSig = editingIndexer ? `${editingIndexer.name}|${editingIndexer.credentialVersion}` : "";
+    const curHash = `${I18N.getLang()}|${sec}|${JSON.stringify(cfg)}|${editingServerName}|${editingCatName}|${editingRssName}|${editingIdxSig}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}|${JSON.stringify(st.specialMeta || [])}|${(st.notificationsLog || []).length}|${(st.sessions || []).length}`;
     if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     lastRenderedSection = sec;
     lastConfigHash = curHash;

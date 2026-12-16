@@ -1,4 +1,5 @@
 use super::helpers::{parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list};
+use crate::search_tokens::{collect_indexer_secrets, scrub_secrets_in_text};
 use axum::http::StatusCode;
 use nzbrush_core::config::{
     mask_secret, redact_url_secrets, redact_urls_in_text, NotificationChannel,
@@ -1238,21 +1239,31 @@ pub(super) async fn handle_test_indexer(
             );
         }
     };
+    let mut secrets = collect_indexer_secrets(&cfg_snap.indexers);
+    if !idx.api_key.is_empty() && idx.api_key != SECRET_MASK {
+        secrets.push(idx.api_key.clone());
+    }
     match engine.test_indexer_config(&idx).await {
-        Ok((count, latency_ms)) => (
-            StatusCode::OK,
-            json!({
-                "status": true,
-                "items_found": count,
-                "latency_ms": latency_ms,
-                "message": format!("Indexer '{}' reachable ({count} sample items in {latency_ms} ms)", idx.name),
-            }),
-        ),
+        Ok((count, latency_ms)) => {
+            let msg = format!(
+                "Indexer '{}' reachable ({count} sample items in {latency_ms} ms)",
+                idx.name
+            );
+            (
+                StatusCode::OK,
+                json!({
+                    "status": true,
+                    "items_found": count,
+                    "latency_ms": latency_ms,
+                    "message": scrub_secrets_in_text(&msg, &secrets),
+                }),
+            )
+        }
         Err(err) => (
             StatusCode::OK,
             json!({
                 "status": false,
-                "error": redact_urls_in_text(&err),
+                "error": scrub_secrets_in_text(&err, &secrets),
             }),
         ),
     }
