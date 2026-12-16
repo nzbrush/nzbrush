@@ -4,7 +4,7 @@ use crate::http_client::{
 use crate::http_redirect::{
     url_has_credentials_or_signature, validate_credentialed_http_scheme, RedirectRequestConfig,
 };
-use crate::origin_rate_limit::{duration_ceil_secs, OriginHttpScheduler, OriginKey};
+use crate::origin_rate_limit::{duration_ceil_secs, AuthScopeKey, OriginHttpScheduler};
 use crate::rss::{
     detect_newznab_xml_error, parse_rss_xml, NewznabErrorKind, MAX_XML_RESPONSE_BYTES,
 };
@@ -76,6 +76,7 @@ pub async fn search_indexers_scheduled(
         let cancel_clone = cancel.cloned();
         join_set.spawn(async move {
             let name = idx.name.clone();
+            let auth_scope = AuthScopeKey::for_indexer(&idx.id, &idx.name, idx.credential_version);
             let result = query_single_indexer_scheduled(
                 &cfg_clone,
                 &idx,
@@ -85,6 +86,7 @@ pub async fn search_indexers_scheduled(
                 limit,
                 sched_clone.as_deref(),
                 cancel_clone.as_ref(),
+                Some(auth_scope),
             )
             .await;
             (order_idx, name, result)
@@ -124,6 +126,9 @@ pub async fn test_indexer(cfg: &Config, idx: &IndexerConfig) -> Result<(usize, u
 }
 
 /// Test a single indexer configuration through the shared per-origin HTTP scheduler.
+///
+/// Passes `auth_scope = None` so a failing draft test still shares per-origin rate limiting
+/// and 429 cooldowns, but never blocks saved indexers on the same origin.
 pub async fn test_indexer_scheduled(
     cfg: &Config,
     idx: &IndexerConfig,
@@ -132,7 +137,8 @@ pub async fn test_indexer_scheduled(
 ) -> Result<(usize, u64), String> {
     let started = std::time::Instant::now();
     let items =
-        query_single_indexer_scheduled(cfg, idx, "test", None, 0, 5, scheduler, cancel).await?;
+        query_single_indexer_scheduled(cfg, idx, "test", None, 0, 5, scheduler, cancel, None)
+            .await?;
     Ok((items.len(), started.elapsed().as_millis() as u64))
 }
 
@@ -146,6 +152,7 @@ async fn query_single_indexer_scheduled(
     limit: usize,
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
+    auth_scope: Option<AuthScopeKey>,
 ) -> Result<Vec<IndexerSearchItem>, String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
@@ -176,6 +183,7 @@ async fn query_single_indexer_scheduled(
     if !idx.api_key.is_empty() {
         redirect_cfg.extra_secrets.push(idx.api_key.clone());
     }
+    redirect_cfg.auth_scope = auth_scope.clone();
     let mut guarded =
         send_http_get_scheduled(&cfg.proxy, &url_str, &redirect_cfg, scheduler, cancel, true)
             .await
@@ -184,25 +192,26 @@ async fn query_single_indexer_scheduled(
                 other => redact_urls_in_text(&other.to_string()),
             })?;
 
-    let final_origin = OriginKey::from_url(&guarded.final_url);
     let status = guarded.response.status();
     let code = status.as_u16();
     let headers = guarded.response.headers().clone();
 
     if code == 429 {
         let retry_after = parse_retry_after_header(&headers, scheduler);
+        let permit = guarded.permit.take();
         drop(guarded);
-        let wait = match (scheduler, final_origin.as_ref()) {
-            (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
-            _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+        let wait = match permit {
+            Some(p) => p.finish_rate_limited(retry_after),
+            None => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
         };
         let secs = duration_ceil_secs(wait).max(1);
         return Err(format!("Rate limited; retry after {secs}s"));
     }
     if code == 401 || code == 403 {
+        let permit = guarded.permit.take();
         drop(guarded);
-        if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-            sched.record_auth_failure(origin, format!("HTTP {status}"));
+        if let Some(p) = permit {
+            p.finish_auth_failed(auth_scope.as_ref(), format!("HTTP {status}"));
         }
         return Err(format!("Authentication failed (HTTP {status})"));
     }
@@ -211,7 +220,7 @@ async fn query_single_indexer_scheduled(
         return Err(format!("HTTP {status}"));
     }
 
-    // Keep `guarded.permit` alive across the entire bounded streaming XML read.
+    // Keep `guarded.permit` alive across the entire bounded streaming XML read and settlement.
     let body = read_bounded_response_text(
         &mut guarded.response,
         MAX_XML_RESPONSE_BYTES,
@@ -220,33 +229,37 @@ async fn query_single_indexer_scheduled(
     )
     .await
     .map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    let permit = guarded.permit.take();
     drop(guarded);
 
     if let Some(api_err) = detect_newznab_xml_error(&body) {
         let msg = api_err.safe_message();
         match api_err.kind {
             NewznabErrorKind::Auth => {
-                if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-                    sched.record_auth_failure(origin, &msg);
+                if let Some(p) = permit {
+                    p.finish_auth_failed(auth_scope.as_ref(), msg.clone());
                 }
                 return Err(msg);
             }
             NewznabErrorKind::RateLimit => {
                 let retry_after = parse_retry_after_header(&headers, scheduler);
-                let wait = match (scheduler, final_origin.as_ref()) {
-                    (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
-                    _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+                let wait = match permit {
+                    Some(p) => p.finish_rate_limited(retry_after),
+                    None => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
                 };
                 let secs = duration_ceil_secs(wait).max(1);
                 return Err(format!("Rate limited; retry after {secs}s ({msg})"));
             }
-            NewznabErrorKind::Other => return Err(msg),
+            NewznabErrorKind::Other => {
+                drop(permit);
+                return Err(msg);
+            }
         }
     }
 
     let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
-    if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-        sched.record_success(origin);
+    if let Some(p) = permit {
+        p.finish_success();
     }
     Ok(parsed
         .into_iter()

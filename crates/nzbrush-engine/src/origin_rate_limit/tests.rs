@@ -337,7 +337,8 @@ async fn same_origin_enforces_concurrency_one_and_two_second_spacing_while_disti
         allow_duplicates: false,
     };
     let rss_task = tokio::spawn(async move {
-        fetch_rss_feed_detailed_scheduled(&cfg_rss, &feed_a, Some(&sched_rss), None, true).await
+        fetch_rss_feed_detailed_scheduled(&cfg_rss, &feed_a, Some(&sched_rss), None, true, true)
+            .await
     });
 
     let sched_test = Arc::clone(&scheduler);
@@ -687,7 +688,7 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
     }];
     let engine = NzbEngine::new_with_http_scheduler(cfg.clone(), Arc::clone(&scheduler)).unwrap();
 
-    // 1. HTTP 401 on NZB fetch stops auto-retry (hit count == 1, NOT 3!).
+    // 1. HTTP 401 on manual NZB fetch stops auto-retry (hit count == 1, NOT 3!).
     let err = engine
         .add_nzb_url(&srv.url("/get.nzb"), AddJobOptions::default())
         .await
@@ -695,7 +696,18 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
     assert!(err.to_string().contains("401"), "err={err}");
     assert_eq!(srv.hit_count(), 1, "401 must not trigger retries");
 
-    // Subsequent search is blocked immediately with ZERO outbound hits!
+    // 2. HTTP 401 on saved indexer search records a scoped auth block for that credential_version,
+    //    so subsequent searches are blocked immediately with ZERO outbound hits!
+    clock.advance(Duration::from_secs(5));
+    let first_401 = engine.search_indexers("q", None, 0, 10).await;
+    assert_eq!(first_401.errors.len(), 1);
+    assert!(first_401.errors[0].1.contains("401"));
+    assert_eq!(srv.hit_count(), 2);
+
+    let idx_v1 = engine.config_snapshot().indexers[0].clone();
+    let scope_v1 = AuthScopeKey::for_indexer(&idx_v1.id, &idx_v1.name, idx_v1.credential_version);
+    assert!(scheduler.auth_failure_reason(&scope_v1).is_some());
+
     clock.advance(Duration::from_secs(5));
     let blocked = engine.search_indexers("q", None, 0, 10).await;
     assert_eq!(blocked.errors.len(), 1);
@@ -703,9 +715,9 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
         .1
         .to_ascii_lowercase()
         .contains("authentication blocked"));
-    assert_eq!(srv.hit_count(), 1);
+    assert_eq!(srv.hit_count(), 2);
 
-    // 2. Updating indexer credentials clears auth block!
+    // 3. Updating indexer credentials clears auth block and increments credential_version!
     *mode.lock() = "xml_auth";
     engine
         .save_indexer_atomic(IndexerFormInput {
@@ -719,28 +731,29 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             submitted_masked_key: false,
         })
         .unwrap();
-    assert!(scheduler.auth_failure_reason(&srv.origin()).is_none());
+    assert!(scheduler.auth_failure_reason(&scope_v1).is_none());
 
-    // HTTP 200 Newznab XML auth error (code="100") triggers auth block and stops retries!
+    // HTTP 200 Newznab XML auth error (code="100") triggers scoped auth block and stops retries!
     let xml_auth_res = engine.search_indexers("q", None, 0, 10).await;
     assert_eq!(xml_auth_res.items.len(), 0);
     assert_eq!(xml_auth_res.errors.len(), 1);
     assert!(xml_auth_res.errors[0].1.contains("100"));
-    assert_eq!(srv.hit_count(), 2);
-    assert!(scheduler.auth_failure_reason(&srv.origin()).is_some());
+    assert_eq!(srv.hit_count(), 3);
+    let idx_v2 = engine.config_snapshot().indexers[0].clone();
+    let scope_v2 = AuthScopeKey::for_indexer(&idx_v2.id, &idx_v2.name, idx_v2.credential_version);
+    assert!(scheduler.auth_failure_reason(&scope_v2).is_some());
 
-    // Another attempt makes ZERO outbound requests while blocked.
+    // Another saved search makes ZERO outbound requests while blocked.
     clock.advance(Duration::from_secs(5));
-    let blocked2 = engine
-        .test_indexer_config(&engine.config_snapshot().indexers[0])
-        .await
-        .unwrap_err();
-    assert!(blocked2
+    let blocked2 = engine.search_indexers("q", None, 0, 10).await;
+    assert_eq!(blocked2.errors.len(), 1);
+    assert!(blocked2.errors[0]
+        .1
         .to_ascii_lowercase()
         .contains("authentication blocked"));
-    assert_eq!(srv.hit_count(), 2);
+    assert_eq!(srv.hit_count(), 3);
 
-    // 3. Updating credentials again clears block and succeeds!
+    // 4. Updating credentials again clears block and succeeds!
     *mode.lock() = "ok";
     engine
         .save_indexer_atomic(IndexerFormInput {
@@ -757,9 +770,9 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
     let ok = engine.search_indexers("q", None, 0, 10).await;
     assert!(ok.errors.is_empty(), "errors: {:?}", ok.errors);
     assert_eq!(ok.items.len(), 1);
-    assert_eq!(srv.hit_count(), 3);
+    assert_eq!(srv.hit_count(), 4);
 
-    // 4. HTTP 200 Newznab XML quota error (code="500") triggers cooldown and is NOT treated as empty!
+    // 5. HTTP 200 Newznab XML quota error (code="500") triggers cooldown and is NOT treated as empty!
     *mode.lock() = "xml_quota";
     clock.advance(Duration::from_secs(5));
     let quota_search = engine.search_indexers("q", None, 0, 10).await;
@@ -777,11 +790,13 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
     assert!(scheduler.remaining_cooldown(&srv.origin()).is_some());
 
     // RSS feed also clears auth block via upsert_rss_feed and restore_config_atomic.
-    scheduler.record_auth_failure(&srv.origin(), "HTTP 403");
-    assert!(scheduler.auth_failure_reason(&srv.origin()).is_some());
+    let rss_url = srv.url("/rss?apikey=new");
+    let rss_scope = AuthScopeKey::for_rss_feed("f1", &rss_url);
+    scheduler.record_auth_failure(&srv.origin(), &rss_scope, "HTTP 403");
+    assert!(scheduler.auth_failure_reason(&rss_scope).is_some());
     engine.upsert_rss_feed(RssFeedConfig {
         name: "f1".into(),
-        uri: srv.url("/rss?apikey=new"),
+        uri: rss_url,
         uris: Vec::new(),
         enabled: true,
         category: None,
@@ -800,13 +815,13 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
         is_cart: false,
         allow_duplicates: false,
     });
-    assert!(scheduler.auth_failure_reason(&srv.origin()).is_none());
+    assert!(scheduler.auth_failure_reason(&rss_scope).is_none());
 
-    scheduler.record_auth_failure(&srv.origin(), "HTTP 403");
+    scheduler.record_auth_failure(&srv.origin(), &rss_scope, "HTTP 403");
     engine
         .restore_config_atomic(engine.config_snapshot())
         .unwrap();
-    assert!(scheduler.auth_failure_reason(&srv.origin()).is_none());
+    assert!(scheduler.auth_failure_reason(&rss_scope).is_none());
 }
 
 #[tokio::test]
@@ -820,7 +835,7 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
 
     // 1. Hold permit, queue 2 waiters, cancel waiter 1 via cancel_notify, drop waiter 2 future!
     let p1 = scheduler
-        .acquire(&origin, Duration::from_secs(30), None, false)
+        .acquire(&origin, None, Duration::from_secs(30), None, false)
         .await
         .unwrap();
     assert_eq!(scheduler.active_permits_for(&origin), 1);
@@ -831,7 +846,13 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
     let cancel_w1 = Arc::clone(&cancel);
     let w1 = tokio::spawn(async move {
         sched_w1
-            .acquire(&origin_w1, Duration::from_secs(30), Some(&cancel_w1), false)
+            .acquire(
+                &origin_w1,
+                None,
+                Duration::from_secs(30),
+                Some(&cancel_w1),
+                false,
+            )
             .await
     });
 
@@ -839,7 +860,7 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
     let origin_w2 = origin.clone();
     let w2 = tokio::spawn(async move {
         sched_w2
-            .acquire(&origin_w2, Duration::from_secs(30), None, false)
+            .acquire(&origin_w2, None, Duration::from_secs(30), None, false)
             .await
     });
 
@@ -868,7 +889,7 @@ async fn cancellation_mid_flight_drop_and_cross_origin_redirect_never_leak_permi
     assert_eq!(scheduler.active_permits_for(&origin), 0);
     clock.advance(Duration::from_secs(2));
     let p2 = scheduler
-        .acquire(&origin, Duration::from_secs(30), None, false)
+        .acquire(&origin, None, Duration::from_secs(30), None, false)
         .await
         .unwrap();
     drop(p2);
@@ -931,18 +952,22 @@ async fn wait_queue_cap_and_bounded_origin_table_eviction() {
 
     let origin = OriginKey::from_url_str("http://127.0.0.1:5000").unwrap();
     let p = scheduler
-        .acquire(&origin, Duration::from_secs(30), None, false)
+        .acquire(&origin, None, Duration::from_secs(30), None, false)
         .await
         .unwrap();
 
     let s1 = Arc::clone(&scheduler);
     let o1 = origin.clone();
-    let t1 =
-        tokio::spawn(async move { s1.acquire(&o1, Duration::from_secs(30), None, false).await });
+    let t1 = tokio::spawn(async move {
+        s1.acquire(&o1, None, Duration::from_secs(30), None, false)
+            .await
+    });
     let s2 = Arc::clone(&scheduler);
     let o2 = origin.clone();
-    let t2 =
-        tokio::spawn(async move { s2.acquire(&o2, Duration::from_secs(30), None, false).await });
+    let t2 = tokio::spawn(async move {
+        s2.acquire(&o2, None, Duration::from_secs(30), None, false)
+            .await
+    });
     for _ in 0..100 {
         if scheduler.waiter_count_for(&origin) == 2 {
             break;
@@ -951,7 +976,7 @@ async fn wait_queue_cap_and_bounded_origin_table_eviction() {
     }
 
     let err = scheduler
-        .acquire(&origin, Duration::from_secs(30), None, false)
+        .acquire(&origin, None, Duration::from_secs(30), None, false)
         .await
         .err()
         .expect("expected WaitQueueFull");
@@ -970,7 +995,7 @@ async fn wait_queue_cap_and_bounded_origin_table_eviction() {
         clock.advance(Duration::from_secs(3));
         let o = OriginKey::from_url_str(&format!("http://127.0.0.1:{port}")).unwrap();
         let guard = scheduler
-            .acquire(&o, Duration::from_secs(10), None, false)
+            .acquire(&o, None, Duration::from_secs(10), None, false)
             .await
             .unwrap();
         drop(guard);
@@ -1077,14 +1102,14 @@ async fn nzb_fetch_handles_http_200_xml_quota_and_short_429_retry_and_same_origi
     // 4. Queue-wait timeout is measured independently of network timeout.
     let origin_to = OriginKey::from_url_str("http://127.0.0.1:7777").unwrap();
     let hold = scheduler
-        .acquire(&origin_to, Duration::from_secs(10), None, false)
+        .acquire(&origin_to, None, Duration::from_secs(10), None, false)
         .await
         .unwrap();
     let sched_to = Arc::clone(&scheduler);
     let origin_to_c = origin_to.clone();
     let to_task = tokio::spawn(async move {
         sched_to
-            .acquire(&origin_to_c, Duration::from_secs(5), None, false)
+            .acquire(&origin_to_c, None, Duration::from_secs(5), None, false)
             .await
     });
     wait_for_pending_sleeps(&clock, 1).await;
@@ -1114,4 +1139,334 @@ fn legacy_low_rss_rate_mins_is_preserved_by_engine() {
     cfg.rss_rate_secs = None;
     let engine = NzbEngine::new(cfg).unwrap();
     assert_eq!(engine.config_snapshot().rss_rate_mins, 5);
+}
+
+#[tokio::test]
+async fn draft_test_and_rss_preview_auth_failures_never_block_saved_indexer_or_feed() {
+    let clock = Arc::new(ManualRateLimitClock::new(1_700_000_000));
+    let scheduler = Arc::new(OriginHttpScheduler::with_clock(
+        OriginSchedulerConfig::default(),
+        clock.clone(),
+    ));
+
+    let srv = MockOriginServer::spawn(|req, _| async move {
+        if req.contains("apikey=bad-draft-401") {
+            http_response("401 Unauthorized", "", "bad draft key")
+        } else if req.contains("apikey=bad-draft-xml") {
+            http_response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#,
+            )
+        } else if req.contains("apikey=draft-429") {
+            http_response("429 Too Many Requests", "Retry-After: 8\r\n", "slow down")
+        } else {
+            http_response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                &sample_rss_xml("Saved.Release", "http://127.0.0.1:9/saved.nzb"),
+            )
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_base_dir(dir.path());
+    cfg.proxy = local_no_proxy();
+    cfg.indexers = vec![IndexerConfig {
+        name: "saved_idx".into(),
+        url: srv.url("/api"),
+        api_key: "good-saved-key".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    cfg.rss_feeds = vec![RssFeedConfig {
+        name: "saved_rss".into(),
+        uri: srv.url("/rss?apikey=good-saved-rss"),
+        uris: Vec::new(),
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: Vec::new(),
+        is_cart: false,
+        allow_duplicates: false,
+    }];
+    let engine = NzbEngine::new_with_http_scheduler(cfg, Arc::clone(&scheduler)).unwrap();
+
+    // 1. Draft indexer test fails with HTTP 401 -> MUST NOT write to auth_blocked or block saved search!
+    let draft_401 = IndexerConfig {
+        name: "saved_idx".into(),
+        url: srv.url("/api"),
+        api_key: "bad-draft-401".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let err1 = engine.test_indexer_config(&draft_401).await.unwrap_err();
+    assert!(err1.contains("401"), "err1={err1}");
+    assert_eq!(scheduler.tracked_auth_scope_count(), 0);
+
+    clock.advance(Duration::from_secs(3));
+    let search1 = engine.search_indexers("q", None, 0, 10).await;
+    assert!(search1.errors.is_empty(), "errors: {:?}", search1.errors);
+    assert_eq!(search1.items.len(), 1);
+    assert_eq!(srv.hit_count(), 2);
+
+    // 2. Draft indexer test fails with XML auth error (code=100) -> STILL MUST NOT block saved search!
+    clock.advance(Duration::from_secs(3));
+    let draft_xml = IndexerConfig {
+        name: "saved_idx".into(),
+        url: srv.url("/api"),
+        api_key: "bad-draft-xml".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let err2 = engine.test_indexer_config(&draft_xml).await.unwrap_err();
+    assert!(err2.contains("100"), "err2={err2}");
+    assert_eq!(scheduler.tracked_auth_scope_count(), 0);
+
+    clock.advance(Duration::from_secs(3));
+    let search2 = engine.search_indexers("q", None, 0, 10).await;
+    assert!(search2.errors.is_empty(), "errors: {:?}", search2.errors);
+    assert_eq!(search2.items.len(), 1);
+    assert_eq!(srv.hit_count(), 4);
+
+    // 3. Draft RSS preview failing with HTTP 401 -> MUST NOT block saved RSS poll!
+    clock.advance(Duration::from_secs(3));
+    let draft_rss = RssFeedConfig {
+        name: "saved_rss".into(),
+        uri: srv.url("/rss?apikey=bad-draft-401"),
+        uris: Vec::new(),
+        enabled: true,
+        category: None,
+        pp: None,
+        script: None,
+        priority: None,
+        filters: Vec::new(),
+        is_cart: false,
+        allow_duplicates: false,
+    };
+    let preview = engine.preview_rss_feed(&draft_rss).await.unwrap();
+    assert_eq!(preview.url_errors.len(), 1);
+    assert!(preview.url_errors[0].1.contains("401"));
+    assert_eq!(scheduler.tracked_auth_scope_count(), 0);
+
+    clock.advance(Duration::from_secs(3));
+    let poll = engine
+        .poll_single_rss_feed("saved_rss", false)
+        .await
+        .unwrap();
+    assert!(
+        poll.feeds_failed.is_empty(),
+        "failed: {:?}",
+        poll.feeds_failed
+    );
+    assert_eq!(poll.items_seen, 1);
+
+    // 4. Draft test still shares per-origin 429 cooldown!
+    clock.advance(Duration::from_secs(3));
+    let draft_429 = IndexerConfig {
+        name: "saved_idx".into(),
+        url: srv.url("/api"),
+        api_key: "draft-429".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let err429 = engine.test_indexer_config(&draft_429).await.unwrap_err();
+    assert!(err429.contains("Rate limited"), "err429={err429}");
+    assert!(scheduler.remaining_cooldown(&srv.origin()).is_some());
+}
+
+#[tokio::test]
+async fn saved_indexer_auth_block_is_scoped_by_credential_version() {
+    let clock = Arc::new(ManualRateLimitClock::new(1_700_000_000));
+    let scheduler = Arc::new(OriginHttpScheduler::with_clock(
+        OriginSchedulerConfig::default(),
+        clock.clone(),
+    ));
+
+    let srv = MockOriginServer::spawn(|req, _| async move {
+        if req.contains("apikey=bad-v1") {
+            http_response("401 Unauthorized", "", "bad v1")
+        } else {
+            http_response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                &sample_rss_xml("Version2.Release", "http://127.0.0.1:9/v2.nzb"),
+            )
+        }
+    })
+    .await;
+
+    let cfg_v1 = Config {
+        proxy: local_no_proxy(),
+        search_enabled: true,
+        indexers: vec![IndexerConfig {
+            id: "idx-stable-id".into(),
+            credential_version: 1,
+            name: "ver_idx".into(),
+            url: srv.url("/api"),
+            api_key: "bad-v1".into(),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // First search on version 1 hits upstream and records auth block for (idx-stable-id, v1).
+    let r1 = search_indexers_scheduled(&cfg_v1, "q", None, 0, 10, Some(&scheduler), None).await;
+    assert_eq!(r1.errors.len(), 1);
+    assert!(r1.errors[0].1.contains("401"));
+    assert_eq!(srv.hit_count(), 1);
+
+    // Retry on version 1 is blocked locally with ZERO outbound hits!
+    clock.advance(Duration::from_secs(5));
+    let r1_retry =
+        search_indexers_scheduled(&cfg_v1, "q", None, 0, 10, Some(&scheduler), None).await;
+    assert_eq!(r1_retry.errors.len(), 1);
+    assert!(r1_retry.errors[0]
+        .1
+        .to_ascii_lowercase()
+        .contains("authentication blocked"));
+    assert_eq!(srv.hit_count(), 1);
+
+    // Version 2 (updated key) immediately succeeds WITHOUT needing manual clear!
+    let mut cfg_v2 = cfg_v1.clone();
+    cfg_v2.indexers[0].credential_version = 2;
+    cfg_v2.indexers[0].api_key = "good-v2".into();
+    let r2 = search_indexers_scheduled(&cfg_v2, "q", None, 0, 10, Some(&scheduler), None).await;
+    assert!(r2.errors.is_empty(), "errors: {:?}", r2.errors);
+    assert_eq!(r2.items.len(), 1);
+    assert_eq!(srv.hit_count(), 2);
+
+    // Helper clears all versions for an indexer ID.
+    let scope_v1 = AuthScopeKey::ManagedIndexer {
+        indexer_id: "idx-stable-id".into(),
+        credential_version: 1,
+    };
+    assert!(scheduler.auth_failure_reason(&scope_v1).is_some());
+    scheduler.clear_all_auth_failures_for_indexer("idx-stable-id");
+    assert!(scheduler.auth_failure_reason(&scope_v1).is_none());
+}
+
+#[tokio::test]
+async fn finish_rate_limited_publishes_cooldown_atomically_before_waking_waiters() {
+    let clock = Arc::new(ManualRateLimitClock::new(1_700_000_000));
+    let scheduler = Arc::new(OriginHttpScheduler::with_clock(
+        OriginSchedulerConfig::default(),
+        clock.clone(),
+    ));
+    let origin = OriginKey::from_url_str("http://127.0.0.1:4455").unwrap();
+
+    // Acquire permit p1, then advance clock PAST min_start_interval (5s > 2s) so that if
+    // permit release happened before cooldown publication, a woken waiter WOULD sneak through!
+    let p1 = scheduler
+        .acquire(&origin, None, Duration::from_secs(30), None, false)
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(5));
+
+    // Queue waiter 1 (fail-fast) and waiter 2 (waits out cooldown).
+    let s_ff = Arc::clone(&scheduler);
+    let o_ff = origin.clone();
+    let w_ff = tokio::spawn(async move {
+        s_ff.acquire(&o_ff, None, Duration::from_secs(30), None, true)
+            .await
+    });
+
+    let s_wait = Arc::clone(&scheduler);
+    let o_wait = origin.clone();
+    let w_wait = tokio::spawn(async move {
+        s_wait
+            .acquire(&o_wait, None, Duration::from_secs(30), None, false)
+            .await
+    });
+
+    for _ in 0..100 {
+        if scheduler.waiter_count_for(&origin) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(scheduler.waiter_count_for(&origin), 2);
+
+    // Atomically publish 10s cooldown AND release p1 in one critical section.
+    let effective = p1.finish_rate_limited(Some(Duration::from_secs(10)));
+    assert_eq!(effective, Duration::from_secs(10));
+
+    // Fail-fast waiter MUST immediately observe RateLimited instead of sneaking a permit!
+    let ff_res = w_ff.await.unwrap();
+    assert!(
+        matches!(
+            ff_res,
+            Err(OriginSchedulerError::RateLimited {
+                retry_after_secs: 10
+            })
+        ),
+        "expected RateLimited(10), got: {:?}",
+        ff_res.err()
+    );
+
+    // Waiting waiter MUST remain parked on cooldown (active_permits == 0), NOT sneak through!
+    wait_for_pending_sleeps(&clock, 1).await;
+    assert_eq!(
+        scheduler.active_permits_for(&origin),
+        0,
+        "waiter must NOT acquire permit while cooldown is active"
+    );
+
+    // Advancing 9s is still inside cooldown; advancing 1 more second grants the permit!
+    clock.advance(Duration::from_secs(9));
+    tokio::task::yield_now().await;
+    assert_eq!(scheduler.active_permits_for(&origin), 0);
+
+    clock.advance(Duration::from_secs(1));
+    let p2 = w_wait.await.unwrap().unwrap();
+    assert_eq!(scheduler.active_permits_for(&origin), 1);
+
+    // Also verify finish_auth_failed atomically blocks a same-scope waiter while letting None-scope proceed.
+    let scope_a = AuthScopeKey::ManagedIndexer {
+        indexer_id: "atomic-auth".into(),
+        credential_version: 1,
+    };
+    clock.advance(Duration::from_secs(5));
+    let s_scoped = Arc::clone(&scheduler);
+    let o_scoped = origin.clone();
+    let sc_clone = scope_a.clone();
+    let w_scoped = tokio::spawn(async move {
+        s_scoped
+            .acquire(
+                &o_scoped,
+                Some(&sc_clone),
+                Duration::from_secs(30),
+                None,
+                false,
+            )
+            .await
+    });
+    let s_draft = Arc::clone(&scheduler);
+    let o_draft = origin.clone();
+    let w_draft = tokio::spawn(async move {
+        s_draft
+            .acquire(&o_draft, None, Duration::from_secs(30), None, false)
+            .await
+    });
+    for _ in 0..100 {
+        if scheduler.waiter_count_for(&origin) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    p2.finish_auth_failed(Some(&scope_a), "HTTP 401".into());
+    let scoped_res = w_scoped.await.unwrap();
+    assert!(matches!(
+        scoped_res,
+        Err(OriginSchedulerError::AuthBlocked(_))
+    ));
+
+    let draft_guard = w_draft.await.unwrap().unwrap();
+    draft_guard.finish_success();
+    assert_eq!(scheduler.active_permits_for(&origin), 0);
 }

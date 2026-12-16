@@ -8,7 +8,7 @@ pub use crate::origin_rate_limit::{
     classify_newznab_error, detect_newznab_xml_error, detect_newznab_xml_error_bytes,
     NewznabApiError, NewznabErrorKind, MAX_XML_RESPONSE_BYTES,
 };
-use crate::origin_rate_limit::{duration_ceil_secs, OriginHttpScheduler, OriginKey};
+use crate::origin_rate_limit::{duration_ceil_secs, AuthScopeKey, OriginHttpScheduler};
 use globset::Glob;
 use jiff::Timestamp;
 use nzbrush_core::config::{
@@ -583,16 +583,21 @@ pub async fn fetch_rss_feed_detailed(
     cfg: &Config,
     feed: &RssFeedConfig,
 ) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
-    fetch_rss_feed_detailed_scheduled(cfg, feed, None, None, false).await
+    fetch_rss_feed_detailed_scheduled(cfg, feed, None, None, false, false).await
 }
 
 /// Fetch one or more URLs configured on an RSS feed using the shared per-origin HTTP scheduler.
+///
+/// When `track_auth_failures` is `true` (saved RSS polling), auth failures are scoped to
+/// `(feed.name, uri_fingerprint)` so a broken feed stops hammering upstream until updated.
+/// When `false` (draft RSS preview), auth failures are never recorded and never block saved feeds.
 pub async fn fetch_rss_feed_detailed_scheduled(
     cfg: &Config,
     feed: &RssFeedConfig,
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
     fail_fast_on_cooldown: bool,
+    track_auth_failures: bool,
 ) -> (Vec<ParsedRssEntry>, Vec<(String, String)>) {
     let urls = feed.effective_uris();
     if urls.is_empty() {
@@ -607,6 +612,7 @@ pub async fn fetch_rss_feed_detailed_scheduled(
 
     for url in urls {
         let safe_url = nzbrush_core::config::redact_url_secrets(&url);
+        let auth_scope = track_auth_failures.then(|| AuthScopeKey::for_rss_feed(&feed.name, &url));
         match fetch_single_rss_url_scheduled(
             cfg,
             &feed.name,
@@ -614,6 +620,7 @@ pub async fn fetch_rss_feed_detailed_scheduled(
             scheduler,
             cancel,
             fail_fast_on_cooldown,
+            auth_scope,
         )
         .await
         {
@@ -644,6 +651,7 @@ async fn fetch_single_rss_url_scheduled(
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
     fail_fast_on_cooldown: bool,
+    auth_scope: Option<AuthScopeKey>,
 ) -> Result<Vec<ParsedRssEntry>> {
     let url = url.trim();
     let safe_url = nzbrush_core::config::redact_url_secrets(url);
@@ -654,7 +662,8 @@ async fn fetch_single_rss_url_scheduled(
         ))
     })?;
     validate_credentialed_http_scheme(&parsed_url, url_has_credentials_or_signature(&parsed_url))?;
-    let redirect_cfg = RedirectRequestConfig::cross_origin_guarded(20, true);
+    let mut redirect_cfg = RedirectRequestConfig::cross_origin_guarded(20, true);
+    redirect_cfg.auth_scope = auth_scope.clone();
     let mut guarded = send_http_get_scheduled(
         &cfg.proxy,
         url,
@@ -672,17 +681,17 @@ async fn fetch_single_rss_url_scheduled(
         other => other,
     })?;
 
-    let final_origin = OriginKey::from_url(&guarded.final_url);
     let status = guarded.response.status();
     let code = status.as_u16();
     let headers = guarded.response.headers().clone();
 
     if code == 429 {
         let retry_after = parse_retry_after_header(&headers, scheduler);
+        let permit = guarded.permit.take();
         drop(guarded);
-        let wait = match (scheduler, final_origin.as_ref()) {
-            (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
-            _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+        let wait = match permit {
+            Some(p) => p.finish_rate_limited(retry_after),
+            None => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
         };
         let secs = duration_ceil_secs(wait).max(1);
         return Err(NzbError::Storage(format!(
@@ -690,9 +699,10 @@ async fn fetch_single_rss_url_scheduled(
         )));
     }
     if code == 401 || code == 403 {
+        let permit = guarded.permit.take();
         drop(guarded);
-        if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-            sched.record_auth_failure(origin, format!("HTTP {status}"));
+        if let Some(p) = permit {
+            p.finish_auth_failed(auth_scope.as_ref(), format!("HTTP {status}"));
         }
         return Err(NzbError::Storage(format!(
             "RSS feed '{feed_name}' authentication failed (HTTP {status})"
@@ -705,7 +715,7 @@ async fn fetch_single_rss_url_scheduled(
         )));
     }
 
-    // Keep `guarded.permit` alive across the entire bounded streaming response read.
+    // Keep `guarded.permit` alive across the entire bounded streaming response read and settlement.
     let text = read_bounded_response_text(
         &mut guarded.response,
         MAX_XML_RESPONSE_BYTES,
@@ -720,14 +730,15 @@ async fn fetch_single_rss_url_scheduled(
         }
         other => other,
     })?;
+    let permit = guarded.permit.take();
     drop(guarded);
 
     if let Some(api_err) = detect_newznab_xml_error(&text) {
         let msg = api_err.safe_message();
         match api_err.kind {
             NewznabErrorKind::Auth => {
-                if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-                    sched.record_auth_failure(origin, &msg);
+                if let Some(p) = permit {
+                    p.finish_auth_failed(auth_scope.as_ref(), msg.clone());
                 }
                 return Err(NzbError::Storage(format!(
                     "RSS feed '{feed_name}' authentication failed: {msg}"
@@ -735,9 +746,9 @@ async fn fetch_single_rss_url_scheduled(
             }
             NewznabErrorKind::RateLimit => {
                 let retry_after = parse_retry_after_header(&headers, scheduler);
-                let wait = match (scheduler, final_origin.as_ref()) {
-                    (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
-                    _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+                let wait = match permit {
+                    Some(p) => p.finish_rate_limited(retry_after),
+                    None => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
                 };
                 let secs = duration_ceil_secs(wait).max(1);
                 return Err(NzbError::Storage(format!(
@@ -745,14 +756,15 @@ async fn fetch_single_rss_url_scheduled(
                 )));
             }
             NewznabErrorKind::Other => {
+                drop(permit);
                 return Err(NzbError::Parse(format!("RSS feed '{feed_name}': {msg}")));
             }
         }
     }
 
     let entries = parse_rss_xml(&text)?;
-    if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-        sched.record_success(origin);
+    if let Some(p) = permit {
+        p.finish_success();
     }
     Ok(entries)
 }

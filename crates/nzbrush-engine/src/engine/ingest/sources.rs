@@ -737,6 +737,7 @@ impl NzbEngine {
                 Some(self.http_scheduler.as_ref()),
                 Some(&self.shutdown_notify),
                 true,
+                true,
             )
             .await;
             let mut scrubbed_errors: Vec<(String, String)> = Vec::with_capacity(url_errors.len());

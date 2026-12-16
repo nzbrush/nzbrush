@@ -1,5 +1,5 @@
 use crate::origin_rate_limit::{
-    OriginHttpScheduler, OriginKey, OriginPermitGuard, OriginSchedulerError,
+    AuthScopeKey, OriginHttpScheduler, OriginKey, OriginPermitGuard, OriginSchedulerError,
 };
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
 use nzbrush_core::error::{NzbError, Result};
@@ -37,6 +37,7 @@ pub struct RedirectRequestConfig {
     pub enforce_https_for_credentials: bool,
     pub extra_secrets: Vec<String>,
     pub extra_headers: Option<HeaderMap>,
+    pub auth_scope: Option<AuthScopeKey>,
 }
 
 impl RedirectRequestConfig {
@@ -48,6 +49,7 @@ impl RedirectRequestConfig {
             enforce_https_for_credentials: true,
             extra_secrets: Vec::new(),
             extra_headers: None,
+            auth_scope: None,
         }
     }
 
@@ -59,6 +61,7 @@ impl RedirectRequestConfig {
             enforce_https_for_credentials,
             extra_secrets: Vec::new(),
             extra_headers: None,
+            auth_scope: None,
         }
     }
 }
@@ -631,12 +634,18 @@ where
     let mut current_origin = initial_origin.clone();
 
     loop {
+        let hop_auth_scope = if current_origin == initial_origin {
+            config.auth_scope.as_ref()
+        } else {
+            None
+        };
         let permit = if let Some(sched) = scheduler {
             let queue_timeout = sched.default_queue_wait_timeout();
             Some(
                 sched
                     .acquire(
                         &current_origin,
+                        hop_auth_scope,
                         queue_timeout,
                         cancel,
                         fail_fast_on_cooldown,

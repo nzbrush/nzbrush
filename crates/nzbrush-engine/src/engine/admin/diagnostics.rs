@@ -477,6 +477,7 @@ impl NzbEngine {
             Some(self.http_scheduler.as_ref()),
             Some(&self.shutdown_notify),
             true,
+            false,
         )
         .await;
         let url_errors: Vec<(String, String)> = raw_url_errors

@@ -6,7 +6,7 @@ use crate::http_redirect::{
 };
 use crate::origin_rate_limit::{
     detect_newznab_xml_error_bytes, duration_ceil_secs, parse_retry_after, NewznabErrorKind,
-    OriginHttpScheduler, OriginKey,
+    OriginHttpScheduler,
 };
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, ProxyConfig};
 use nzbrush_core::error::{NzbError, Result};
@@ -780,7 +780,6 @@ async fn fetch_nzb_url_with_limit_scheduled(
             .await
         {
             Ok(mut guarded) => 'response: {
-                let final_origin = OriginKey::from_url(&guarded.final_url);
                 let status = guarded.response.status();
                 let code = status.as_u16();
                 let headers = guarded.response.headers().clone();
@@ -802,7 +801,7 @@ async fn fetch_nzb_url_with_limit_scheduled(
                     if is_dnzb_error_header(dnzb_rcode.as_deref(), dnzb_rtext.as_deref()) {
                         tracing::warn!(component = "http", url = %safe_url, status = code, attempt, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "URL fetch response included indexer X-DNZB error header");
                     }
-                    // Keep `guarded.permit` alive until response body finishes reading.
+                    // Keep `guarded.permit` alive until response body finishes reading and settles.
                     let bytes = match read_bounded_response_bytes(
                         &mut guarded.response,
                         max_bytes,
@@ -820,16 +819,18 @@ async fn fetch_nzb_url_with_limit_scheduled(
                         }
                         Err(other) => return Err(other),
                     };
+                    let permit = guarded.permit.take();
                     drop(guarded);
 
                     if let Some(api_err) = detect_newznab_xml_error_bytes(&bytes) {
                         let msg = api_err.safe_message();
                         match api_err.kind {
                             NewznabErrorKind::Auth => {
-                                if let (Some(sched), Some(origin)) =
-                                    (scheduler, final_origin.as_ref())
-                                {
-                                    sched.record_auth_failure(origin, &msg);
+                                if let Some(p) = permit {
+                                    p.finish_auth_failed(
+                                        redirect_cfg.auth_scope.as_ref(),
+                                        msg.clone(),
+                                    );
                                 }
                                 tracing::warn!(component = "http", url = %safe_url, status = code, attempt, error_code = %api_err.raw_code, "NZB fetch returned Newznab XML authentication error; stopping retries");
                                 return Err(NzbError::Storage(format!(
@@ -838,11 +839,9 @@ async fn fetch_nzb_url_with_limit_scheduled(
                             }
                             NewznabErrorKind::RateLimit => {
                                 let retry_after = parse_retry_after_header(&headers, scheduler);
-                                let wait = match (scheduler, final_origin.as_ref()) {
-                                    (Some(sched), Some(origin)) => {
-                                        sched.record_rate_limit(origin, retry_after)
-                                    }
-                                    _ => retry_after.unwrap_or_else(|| Duration::from_secs(2)),
+                                let wait = match permit {
+                                    Some(p) => p.finish_rate_limited(retry_after),
+                                    None => retry_after.unwrap_or_else(|| Duration::from_secs(2)),
                                 };
                                 let secs = duration_ceil_secs(wait).max(1);
                                 tracing::warn!(component = "http", url = %safe_url, status = code, attempt, retry_after_secs = secs, error_code = %api_err.raw_code, "NZB fetch returned Newznab XML rate-limit/quota error");
@@ -857,6 +856,7 @@ async fn fetch_nzb_url_with_limit_scheduled(
                                 break 'response;
                             }
                             NewznabErrorKind::Other => {
+                                drop(permit);
                                 tracing::warn!(component = "http", url = %safe_url, status = code, attempt, error_code = %api_err.raw_code, "NZB fetch returned Newznab XML error");
                                 return Err(NzbError::Storage(format!(
                                     "URL fetch rejected ({msg}) from {safe_url}"
@@ -865,8 +865,8 @@ async fn fetch_nzb_url_with_limit_scheduled(
                         }
                     }
 
-                    if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-                        sched.record_success(origin);
+                    if let Some(p) = permit {
+                        p.finish_success();
                     }
                     tracing::debug!(
                         component = "http", url = %safe_url, status = code, attempt,
@@ -893,10 +893,11 @@ async fn fetch_nzb_url_with_limit_scheduled(
                     });
                 } else if code == 429 {
                     let retry_after = parse_retry_after_header(&headers, scheduler);
+                    let permit = guarded.permit.take();
                     drop(guarded);
-                    let wait = match (scheduler, final_origin.as_ref()) {
-                        (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
-                        _ => retry_after.unwrap_or_else(|| Duration::from_secs(2)),
+                    let wait = match permit {
+                        Some(p) => p.finish_rate_limited(retry_after),
+                        None => retry_after.unwrap_or_else(|| Duration::from_secs(2)),
                     };
                     let secs = duration_ceil_secs(wait).max(1);
                     tracing::warn!(component = "http", url = %safe_url, status = code, attempt, max_attempts, retry_after_secs = secs, proxy_mode = %route.mode, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "HTTP 429 rate limit fetching NZB URL");
@@ -909,9 +910,13 @@ async fn fetch_nzb_url_with_limit_scheduled(
                     }
                     skip_extra_backoff = scheduler.is_some();
                 } else if code == 401 || code == 403 {
+                    let permit = guarded.permit.take();
                     drop(guarded);
-                    if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
-                        sched.record_auth_failure(origin, format!("HTTP {status}"));
+                    if let Some(p) = permit {
+                        p.finish_auth_failed(
+                            redirect_cfg.auth_scope.as_ref(),
+                            format!("HTTP {status}"),
+                        );
                     }
                     tracing::warn!(component = "http", url = %safe_url, status = code, attempt, proxy_mode = %route.mode, dnzb_rcode = rcode_s, dnzb_rtext = rtext_s, "Authentication error fetching NZB URL; stopping retries");
                     return Err(NzbError::Storage(format!(

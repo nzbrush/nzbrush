@@ -19,6 +19,8 @@ pub const DEFAULT_MIN_START_INTERVAL: Duration = Duration::from_secs(2);
 pub const DEFAULT_MAX_WAITERS_PER_ORIGIN: usize = 64;
 /// Default maximum number of distinct origins tracked in memory at once.
 pub const DEFAULT_MAX_TRACKED_ORIGINS: usize = 512;
+/// Maximum number of auth-failure scopes tracked in memory at once.
+pub const MAX_TRACKED_AUTH_SCOPES: usize = 512;
 /// Default timeout for waiting in an origin's scheduling queue (separate from network timeout).
 pub const DEFAULT_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default base exponential backoff when HTTP 429 omits `Retry-After`.
@@ -79,6 +81,58 @@ impl fmt::Display for OriginKey {
             write!(f, "{}://[{}]:{}", self.scheme, self.host, self.port)
         } else {
             write!(f, "{}://{}:{}", self.scheme, self.host, self.port)
+        }
+    }
+}
+
+/// Scoped identity for auth-failure circuit breaking, completely separated from
+/// shared per-origin rate limiting.
+///
+/// Draft connection tests and RSS previews pass `None` so an invalid candidate key
+/// during editing can never poison a saved indexer or RSS feed on the same origin.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AuthScopeKey {
+    ManagedIndexer {
+        indexer_id: String,
+        credential_version: u64,
+    },
+    RssFeed {
+        feed_name: String,
+        uri_fingerprint: String,
+    },
+}
+
+fn fingerprint_uri(raw_url: &str) -> String {
+    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = FNV_OFFSET;
+    for &b in raw_url.trim().as_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+impl AuthScopeKey {
+    /// Build an auth scope for a saved indexer bound to its stable ID and credential version.
+    pub fn for_indexer(indexer_id: &str, indexer_name: &str, credential_version: u64) -> Self {
+        let trimmed_id = indexer_id.trim();
+        let key_id = if trimmed_id.is_empty() {
+            format!("name:{}", indexer_name.trim().to_ascii_lowercase())
+        } else {
+            trimmed_id.to_string()
+        };
+        Self::ManagedIndexer {
+            indexer_id: key_id,
+            credential_version,
+        }
+    }
+
+    /// Build an auth scope for a saved RSS feed URL using a non-reversible URL fingerprint.
+    pub fn for_rss_feed(feed_name: &str, raw_url: &str) -> Self {
+        Self::RssFeed {
+            feed_name: feed_name.trim().to_ascii_lowercase(),
+            uri_fingerprint: fingerprint_uri(raw_url),
         }
     }
 }
@@ -367,7 +421,6 @@ struct OriginBucket {
     next_allowed_start: Option<Instant>,
     cooldown_until: Option<Instant>,
     rate_limit_streak: u32,
-    auth_blocked: Option<String>,
     last_touched: Instant,
 }
 
@@ -379,7 +432,6 @@ impl OriginBucket {
             next_allowed_start: None,
             cooldown_until: None,
             rate_limit_streak: 0,
-            auth_blocked: None,
             last_touched: now,
         }
     }
@@ -390,7 +442,6 @@ impl OriginBucket {
 
     fn is_expired_idle(&self, now: Instant) -> bool {
         self.is_idle()
-            && self.auth_blocked.is_none()
             && self.cooldown_until.is_none_or(|t| t <= now)
             && self.next_allowed_start.is_none_or(|t| t <= now)
     }
@@ -408,10 +459,21 @@ impl OriginBucket {
     }
 }
 
+struct AuthBlockEntry {
+    origin: OriginKey,
+    reason: String,
+    recorded_at: Instant,
+}
+
+struct SchedulerState {
+    buckets: HashMap<OriginKey, OriginBucket>,
+    auth_blocked: HashMap<AuthScopeKey, AuthBlockEntry>,
+}
+
 struct SchedulerInner {
     config: OriginSchedulerConfig,
     clock: Arc<dyn RateLimitClock>,
-    buckets: Mutex<HashMap<OriginKey, OriginBucket>>,
+    state: Mutex<SchedulerState>,
     next_waiter_id: AtomicU64,
     jitter_counter: AtomicU64,
 }
@@ -436,15 +498,7 @@ impl SchedulerInner {
                 .filter(|(_, b)| b.is_expired_idle(now))
                 .min_by_key(|(_, b)| b.last_touched)
                 .map(|(k, _)| k.clone())
-                // 2. Next prefer oldest idle origin without an active auth block.
-                .or_else(|| {
-                    buckets
-                        .iter()
-                        .filter(|(_, b)| b.is_idle() && b.auth_blocked.is_none())
-                        .min_by_key(|(_, b)| b.last_touched)
-                        .map(|(k, _)| k.clone())
-                })
-                // 3. Finally any oldest idle origin.
+                // 2. Next any oldest idle origin.
                 .or_else(|| {
                     buckets
                         .iter()
@@ -461,6 +515,28 @@ impl SchedulerInner {
         }
     }
 
+    fn evict_auth_blocks_if_needed_locked(
+        auth_blocked: &mut HashMap<AuthScopeKey, AuthBlockEntry>,
+        reserve_slot: bool,
+    ) {
+        let cap = MAX_TRACKED_AUTH_SCOPES.max(1);
+        let limit = if reserve_slot {
+            cap.saturating_sub(1)
+        } else {
+            cap
+        };
+        while auth_blocked.len() > limit {
+            let Some(oldest) = auth_blocked
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            auth_blocked.remove(&oldest);
+        }
+    }
+
     fn get_or_insert_bucket_locked<'a>(
         &self,
         buckets: &'a mut HashMap<OriginKey, OriginBucket>,
@@ -474,6 +550,77 @@ impl SchedulerInner {
         let bucket = buckets.get_mut(origin).expect("bucket just inserted");
         bucket.last_touched = now;
         bucket
+    }
+
+    fn apply_rate_limit_locked(
+        &self,
+        buckets: &mut HashMap<OriginKey, OriginBucket>,
+        origin: &OriginKey,
+        retry_after: Option<Duration>,
+        now: Instant,
+        unix_now: i64,
+        release_active_permit: bool,
+    ) -> Duration {
+        let bucket = self.get_or_insert_bucket_locked(buckets, origin, now);
+        bucket.rate_limit_streak = bucket.rate_limit_streak.saturating_add(1);
+        let computed = match retry_after {
+            Some(d) if !d.is_zero() => d,
+            Some(_) => self.config.min_start_interval.max(Duration::from_secs(1)),
+            None => self.compute_jittered_backoff(origin, bucket.rate_limit_streak, unix_now),
+        };
+        let candidate = now + computed;
+        let effective = match bucket.cooldown_until {
+            Some(existing) if existing > candidate => existing,
+            _ => candidate,
+        };
+        bucket.cooldown_until = Some(effective);
+        if release_active_permit {
+            bucket.active = bucket.active.saturating_sub(1);
+        }
+        bucket.last_touched = now;
+        bucket.wake_all_waiters();
+        if release_active_permit {
+            self.evict_if_needed_locked(buckets, now, false);
+        }
+        effective.saturating_duration_since(now)
+    }
+
+    fn apply_auth_failure_locked(
+        &self,
+        st: &mut SchedulerState,
+        origin: &OriginKey,
+        auth_scope: Option<&AuthScopeKey>,
+        reason: String,
+        now: Instant,
+        release_active_permit: bool,
+    ) {
+        if let Some(scope) = auth_scope {
+            if !st.auth_blocked.contains_key(scope) {
+                Self::evict_auth_blocks_if_needed_locked(&mut st.auth_blocked, true);
+            }
+            st.auth_blocked.insert(
+                scope.clone(),
+                AuthBlockEntry {
+                    origin: origin.clone(),
+                    reason,
+                    recorded_at: now,
+                },
+            );
+        }
+        if let Some(bucket) = st.buckets.get_mut(origin) {
+            if release_active_permit {
+                bucket.active = bucket.active.saturating_sub(1);
+            }
+            bucket.last_touched = now;
+            if auth_scope.is_some() {
+                bucket.wake_all_waiters();
+            } else if release_active_permit {
+                bucket.wake_front_waiter();
+            }
+        }
+        if release_active_permit {
+            self.evict_if_needed_locked(&mut st.buckets, now, false);
+        }
     }
 
     fn compute_jittered_backoff(
@@ -518,28 +665,80 @@ impl SchedulerInner {
 
 /// RAII concurrency permit held across an HTTP request AND its entire response body read.
 ///
-/// Automatically releases the origin's active slot and wakes the next queued waiter on `Drop`.
+/// Callers should settle outcomes atomically with [`Self::finish_success`],
+/// [`Self::finish_rate_limited`], or [`Self::finish_auth_failed`] so cooldown/auth state is
+/// published in the exact same critical section that releases the slot and wakes waiters.
+/// If dropped without explicit settlement (e.g. on cancellation or transport error), `Drop`
+/// automatically releases the origin's active slot and wakes the next queued waiter.
 pub struct OriginPermitGuard {
     inner: Arc<SchedulerInner>,
     origin: OriginKey,
+    released: bool,
 }
 
 impl OriginPermitGuard {
     pub fn origin(&self) -> &OriginKey {
         &self.origin
     }
-}
 
-impl Drop for OriginPermitGuard {
-    fn drop(&mut self) {
+    /// Atomically reset the origin's 429 backoff streak, release the permit, and wake the next waiter.
+    pub fn finish_success(mut self) {
+        self.released = true;
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        if let Some(bucket) = buckets.get_mut(&self.origin) {
+        let mut st = self.inner.state.lock();
+        if let Some(bucket) = st.buckets.get_mut(&self.origin) {
+            bucket.rate_limit_streak = 0;
             bucket.active = bucket.active.saturating_sub(1);
             bucket.last_touched = now;
             bucket.wake_front_waiter();
         }
-        self.inner.evict_if_needed_locked(&mut buckets, now, false);
+        self.inner
+            .evict_if_needed_locked(&mut st.buckets, now, false);
+    }
+
+    /// Atomically publish a shared 429/quota cooldown, release the permit, and wake waiters in one
+    /// critical section so no woken waiter can sneak a request past the newly applied cooldown.
+    pub fn finish_rate_limited(mut self, retry_after: Option<Duration>) -> Duration {
+        self.released = true;
+        let now = self.inner.clock.now();
+        let unix_now = self.inner.clock.unix_now_secs();
+        let mut st = self.inner.state.lock();
+        self.inner.apply_rate_limit_locked(
+            &mut st.buckets,
+            &self.origin,
+            retry_after,
+            now,
+            unix_now,
+            true,
+        )
+    }
+
+    /// Atomically record a scoped auth failure (if `auth_scope` is `Some`), release the permit,
+    /// and wake waiters in one critical section.
+    pub fn finish_auth_failed(mut self, auth_scope: Option<&AuthScopeKey>, reason: String) {
+        self.released = true;
+        let now = self.inner.clock.now();
+        let mut st = self.inner.state.lock();
+        self.inner
+            .apply_auth_failure_locked(&mut st, &self.origin, auth_scope, reason, now, true);
+    }
+}
+
+impl Drop for OriginPermitGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let now = self.inner.clock.now();
+        let mut st = self.inner.state.lock();
+        if let Some(bucket) = st.buckets.get_mut(&self.origin) {
+            bucket.active = bucket.active.saturating_sub(1);
+            bucket.last_touched = now;
+            bucket.wake_front_waiter();
+        }
+        self.inner
+            .evict_if_needed_locked(&mut st.buckets, now, false);
     }
 }
 
@@ -556,15 +755,16 @@ impl Drop for WaiterRegistrationGuard {
             return;
         }
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        if let Some(bucket) = buckets.get_mut(&self.origin) {
+        let mut st = self.inner.state.lock();
+        if let Some(bucket) = st.buckets.get_mut(&self.origin) {
             if let Some(pos) = bucket.waiters.iter().position(|w| w.id == self.waiter_id) {
                 bucket.waiters.remove(pos);
             }
             bucket.last_touched = now;
             bucket.wake_front_waiter();
         }
-        self.inner.evict_if_needed_locked(&mut buckets, now, false);
+        self.inner
+            .evict_if_needed_locked(&mut st.buckets, now, false);
     }
 }
 
@@ -597,7 +797,10 @@ impl OriginHttpScheduler {
             inner: Arc::new(SchedulerInner {
                 config,
                 clock,
-                buckets: Mutex::new(HashMap::new()),
+                state: Mutex::new(SchedulerState {
+                    buckets: HashMap::new(),
+                    auth_blocked: HashMap::new(),
+                }),
                 next_waiter_id: AtomicU64::new(1),
                 jitter_counter: AtomicU64::new(1),
             }),
@@ -646,7 +849,7 @@ impl OriginHttpScheduler {
     }
 
     /// Acquire a per-origin request permit enforcing concurrency, minimum start spacing,
-    /// shared 429 cooldown, auth-failure blocking, wait-queue capacity, and cancellability.
+    /// shared 429 cooldown, scoped auth-failure blocking, wait-queue capacity, and cancellability.
     ///
     /// Queue wait time is bounded by `queue_wait_timeout` independently of HTTP network timeouts.
     /// Dropping the returned future or the granted [`OriginPermitGuard`] never leaks permits
@@ -654,6 +857,7 @@ impl OriginHttpScheduler {
     pub async fn acquire(
         &self,
         origin: &OriginKey,
+        auth_scope: Option<&AuthScopeKey>,
         queue_wait_timeout: Duration,
         cancel_notify: Option<&Arc<Notify>>,
         fail_fast_on_cooldown: bool,
@@ -673,14 +877,16 @@ impl OriginHttpScheduler {
 
         // Fast path / waiter registration under a single brief lock acquisition.
         let (waiter_id, waiter_notify) = {
-            let mut buckets = self.inner.buckets.lock();
+            let mut st = self.inner.state.lock();
+            if let Some(scope) = auth_scope {
+                if let Some(entry) = st.auth_blocked.get(scope) {
+                    return Err(OriginSchedulerError::AuthBlocked(entry.reason.clone()));
+                }
+            }
             let bucket = self
                 .inner
-                .get_or_insert_bucket_locked(&mut buckets, origin, start_now);
+                .get_or_insert_bucket_locked(&mut st.buckets, origin, start_now);
 
-            if let Some(ref reason) = bucket.auth_blocked {
-                return Err(OriginSchedulerError::AuthBlocked(reason.clone()));
-            }
             if let Some(cd) = bucket.cooldown_until.filter(|&cd| cd > start_now) {
                 let remaining_secs =
                     duration_ceil_secs(cd.saturating_duration_since(start_now)).max(1);
@@ -702,6 +908,7 @@ impl OriginHttpScheduler {
                 return Ok(OriginPermitGuard {
                     inner: Arc::clone(&self.inner),
                     origin: origin.clone(),
+                    released: false,
                 });
             }
 
@@ -736,14 +943,16 @@ impl OriginHttpScheduler {
 
             let sleep_dur = {
                 let now = self.inner.clock.now();
-                let mut buckets = self.inner.buckets.lock();
+                let mut st = self.inner.state.lock();
+                if let Some(scope) = auth_scope {
+                    if let Some(entry) = st.auth_blocked.get(scope) {
+                        return Err(OriginSchedulerError::AuthBlocked(entry.reason.clone()));
+                    }
+                }
                 let bucket = self
                     .inner
-                    .get_or_insert_bucket_locked(&mut buckets, origin, now);
+                    .get_or_insert_bucket_locked(&mut st.buckets, origin, now);
 
-                if let Some(ref reason) = bucket.auth_blocked {
-                    return Err(OriginSchedulerError::AuthBlocked(reason.clone()));
-                }
                 if let Some(cd) = bucket.cooldown_until.filter(|&cd| cd > now) {
                     let remaining_secs =
                         duration_ceil_secs(cd.saturating_duration_since(now)).max(1);
@@ -773,6 +982,7 @@ impl OriginHttpScheduler {
                         return Ok(OriginPermitGuard {
                             inner: Arc::clone(&self.inner),
                             origin: origin.clone(),
+                            released: false,
                         });
                     }
                     if now >= wait_deadline {
@@ -814,80 +1024,110 @@ impl OriginHttpScheduler {
     pub fn record_rate_limit(&self, origin: &OriginKey, retry_after: Option<Duration>) -> Duration {
         let now = self.inner.clock.now();
         let unix_now = self.inner.clock.unix_now_secs();
-        let mut buckets = self.inner.buckets.lock();
-        let bucket = self
-            .inner
-            .get_or_insert_bucket_locked(&mut buckets, origin, now);
-        bucket.rate_limit_streak = bucket.rate_limit_streak.saturating_add(1);
-        let computed = match retry_after {
-            Some(d) if !d.is_zero() => d,
-            Some(_) => self
-                .inner
-                .config
-                .min_start_interval
-                .max(Duration::from_secs(1)),
-            None => self
-                .inner
-                .compute_jittered_backoff(origin, bucket.rate_limit_streak, unix_now),
-        };
-        let candidate = now + computed;
-        let effective = match bucket.cooldown_until {
-            Some(existing) if existing > candidate => existing,
-            _ => candidate,
-        };
-        bucket.cooldown_until = Some(effective);
-        bucket.last_touched = now;
-        bucket.wake_all_waiters();
-        effective.saturating_duration_since(now)
+        let mut st = self.inner.state.lock();
+        self.inner.apply_rate_limit_locked(
+            &mut st.buckets,
+            origin,
+            retry_after,
+            now,
+            unix_now,
+            false,
+        )
     }
 
     /// Record a successful non-error HTTP response for `origin`, resetting exponential backoff streak.
     pub fn record_success(&self, origin: &OriginKey) {
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        if let Some(bucket) = buckets.get_mut(origin) {
+        let mut st = self.inner.state.lock();
+        if let Some(bucket) = st.buckets.get_mut(origin) {
             bucket.rate_limit_streak = 0;
-            bucket.auth_blocked = None;
             bucket.last_touched = now;
         }
     }
 
-    /// Block automatic requests to `origin` after an HTTP 401/403 or Newznab XML auth error.
-    pub fn record_auth_failure(&self, origin: &OriginKey, reason: impl Into<String>) {
+    /// Block automatic requests for `auth_scope` on `origin` after an HTTP 401/403 or Newznab XML
+    /// auth error. Does not affect other auth scopes or draft tests sharing `origin`.
+    pub fn record_auth_failure(
+        &self,
+        origin: &OriginKey,
+        auth_scope: &AuthScopeKey,
+        reason: impl Into<String>,
+    ) {
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        let bucket = self
-            .inner
-            .get_or_insert_bucket_locked(&mut buckets, origin, now);
-        bucket.auth_blocked = Some(reason.into());
-        bucket.last_touched = now;
-        bucket.wake_all_waiters();
+        let mut st = self.inner.state.lock();
+        self.inner.apply_auth_failure_locked(
+            &mut st,
+            origin,
+            Some(auth_scope),
+            reason.into(),
+            now,
+            false,
+        );
     }
 
-    /// Clear any auth-failure block on `origin` (called when credentials are updated).
+    /// Clear any scoped auth-failure blocks associated with `origin` (called when credentials
+    /// or feed URLs on that origin are updated).
     pub fn clear_origin_auth_failure(&self, origin: &OriginKey) {
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        if let Some(bucket) = buckets.get_mut(origin) {
-            bucket.auth_blocked = None;
-            bucket.last_touched = now;
-            bucket.wake_all_waiters();
+        let mut st = self.inner.state.lock();
+        let before = st.auth_blocked.len();
+        st.auth_blocked.retain(|_, entry| entry.origin != *origin);
+        if st.auth_blocked.len() != before {
+            if let Some(bucket) = st.buckets.get_mut(origin) {
+                bucket.last_touched = now;
+                bucket.wake_all_waiters();
+            }
         }
     }
 
-    /// Clear any auth-failure block for the origin of `raw_url`.
+    /// Clear any auth-failure blocks for the origin of `raw_url`.
     pub fn clear_auth_failure_for_url(&self, raw_url: &str) {
         if let Some(origin) = OriginKey::from_url_str(raw_url) {
             self.clear_origin_auth_failure(&origin);
         }
     }
 
-    /// Clear all origin auth-failure blocks (e.g., after atomic full-config restore).
+    /// Clear all auth-failure blocks recorded for a managed indexer across all versions.
+    pub fn clear_all_auth_failures_for_indexer(&self, indexer_id: &str) {
+        let trimmed = indexer_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = self.inner.clock.now();
+        let mut st = self.inner.state.lock();
+        let mut affected_origins = Vec::new();
+        st.auth_blocked.retain(|scope, entry| {
+            let matches = matches!(
+                scope,
+                AuthScopeKey::ManagedIndexer { indexer_id: id, .. } if id == trimmed
+            );
+            if matches {
+                affected_origins.push(entry.origin.clone());
+            }
+            !matches
+        });
+        for origin in affected_origins {
+            if let Some(bucket) = st.buckets.get_mut(&origin) {
+                bucket.last_touched = now;
+                bucket.wake_all_waiters();
+            }
+        }
+    }
+
+    /// Clear all auth-failure blocks (e.g., after atomic full-config restore).
     pub fn clear_all_auth_failures(&self) {
         let now = self.inner.clock.now();
-        let mut buckets = self.inner.buckets.lock();
-        for bucket in buckets.values_mut() {
-            if bucket.auth_blocked.take().is_some() {
+        let mut st = self.inner.state.lock();
+        if st.auth_blocked.is_empty() {
+            return;
+        }
+        let affected_origins: Vec<OriginKey> = st
+            .auth_blocked
+            .drain()
+            .map(|(_, entry)| entry.origin)
+            .collect();
+        for origin in affected_origins {
+            if let Some(bucket) = st.buckets.get_mut(&origin) {
                 bucket.last_touched = now;
                 bucket.wake_all_waiters();
             }
@@ -897,30 +1137,38 @@ impl OriginHttpScheduler {
     /// Inspect remaining cooldown duration on `origin`, if currently cooled down.
     pub fn remaining_cooldown(&self, origin: &OriginKey) -> Option<Duration> {
         let now = self.inner.clock.now();
-        let buckets = self.inner.buckets.lock();
-        buckets
+        let st = self.inner.state.lock();
+        st.buckets
             .get(origin)
             .and_then(|b| b.cooldown_until)
             .filter(|&cd| cd > now)
             .map(|cd| cd.saturating_duration_since(now))
     }
 
-    /// Inspect active auth-block reason on `origin`, if blocked.
-    pub fn auth_failure_reason(&self, origin: &OriginKey) -> Option<String> {
-        let buckets = self.inner.buckets.lock();
-        buckets.get(origin).and_then(|b| b.auth_blocked.clone())
+    /// Inspect active auth-block reason for a specific `auth_scope`, if blocked.
+    pub fn auth_failure_reason(&self, auth_scope: &AuthScopeKey) -> Option<String> {
+        let st = self.inner.state.lock();
+        st.auth_blocked
+            .get(auth_scope)
+            .map(|entry| entry.reason.clone())
+    }
+
+    /// Number of auth scopes currently blocked in the bounded auth table.
+    pub fn tracked_auth_scope_count(&self) -> usize {
+        self.inner.state.lock().auth_blocked.len()
     }
 
     /// Number of origins currently tracked in the bounded origin table.
     pub fn tracked_origin_count(&self) -> usize {
-        self.inner.buckets.lock().len()
+        self.inner.state.lock().buckets.len()
     }
 
     /// Number of active in-flight permits currently held on `origin`.
     pub fn active_permits_for(&self, origin: &OriginKey) -> usize {
         self.inner
-            .buckets
+            .state
             .lock()
+            .buckets
             .get(origin)
             .map(|b| b.active)
             .unwrap_or(0)
@@ -929,8 +1177,9 @@ impl OriginHttpScheduler {
     /// Number of queued waiters currently waiting on `origin`.
     pub fn waiter_count_for(&self, origin: &OriginKey) -> usize {
         self.inner
-            .buckets
+            .state
             .lock()
+            .buckets
             .get(origin)
             .map(|b| b.waiters.len())
             .unwrap_or(0)
