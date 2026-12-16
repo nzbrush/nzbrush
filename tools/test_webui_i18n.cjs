@@ -1541,4 +1541,32 @@ test("queue smooths speed and ETA separately and discards obsolete baselines", a
   assert.equal((await sample(28000, 10200, "b", true)).rate, undefined);
   assert.equal((await sample(30000, 11200, "b")).slots[0].rate.bps, undefined);
   assert.equal((await sample(32000, 500, "b")).rate.bps, undefined);
+  for (const ms of [35500, 50500, 65500]) {
+    const stalled = await sample(ms, 500, "b");
+    assert.equal(stalled.rate.bps, 0);
+    assert.equal(stalled.slots[0].rate.etaBps, 0);
+  }
+  assert.equal((await sample(86000, 500, "b")).rate.bps, undefined);
+});
+
+test("queue ETA distinguishes a baseline from measured zero throughput", () => {
+  const { window, getEl } = createWebUiHarness();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+  app.state.authStatus = "authenticated";
+  getEl("panel-queue").hidden = false;
+  getEl("topbar-alerts").children = [];
+  for (const key of ["disk", "quota", "pp", "eta"]) {
+    getEl("stat-" + key).closest = () => getEl("tile-" + key);
+  }
+  for (const [rate, eta] of [[{}, "—"], [{ bps: 0, etaBps: 0 }, "Unknown"]]) {
+    const transfer = { rate, status: "Downloading", bytes_total: 100, bytes_left: 90, bytes_downloaded: 10 };
+    app.state.queue = { ...transfer, sampledAtMs: 1, slots: [{ ...transfer, filename: "test", nzo_id: "a" }] };
+    views.renderHeaderAndAuth();
+    views.renderQueue();
+    assert.equal(getEl("tile-eta").hidden, false);
+    assert.equal(getEl("stat-eta").textContent, eta);
+    assert.ok(getEl("queue-body").innerHTML.includes('data-label="ETA">' + eta + '</td>') ||
+      (eta === "—" && getEl("queue-body").innerHTML.includes('data-label="ETA" class="cell-empty">')));
+  }
 });

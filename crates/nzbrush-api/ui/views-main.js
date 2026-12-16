@@ -132,7 +132,7 @@
         stateEl.textContent = q.pause_int && q.pause_int !== "0" ? `${qStatus} · ${q.pause_int}` : qStatus;
       }
       const bps = downloading ? (q.rate ? q.rate.bps ?? 0 : Number(q.bytespersec || 0)) : 0;
-      const etaBps = q.rate?.etaBps ?? bps;
+      const etaBps = q.rate ? q.rate.etaBps : bps;
       const limited = q.speedlimit && q.speedlimit !== "0" && q.speedlimit !== "";
       // Speed matters while data moves; a set limit is worth seeing even when idle.
       const limitTxt = limited ? ` · ${I18N.t("limitShort", { limit: q.speedlimit })}` : "";
@@ -141,12 +141,12 @@
 
       const estimate = q.download_estimate === undefined ? q : q.download_estimate;
       let etaText = "—";
-      if (estimate && estimate.bytes_total && downloading) {
+      if (estimate && estimate.bytes_total && downloading && etaBps != null) {
         if (etaBps < 1) etaText = I18N.t("etaUnknown");
         else if (!q.rate && q.eta_known && estimate.bytes_left === q.bytes_left) etaText = q.timeleft;
         else etaText = I18N.formatDuration(Math.ceil(estimate.bytes_left / etaBps));
       }
-      setMetric(etaEl, etaText, downloading && etaText !== "—");
+      setMetric(etaEl, etaText, downloading && !!estimate?.bytes_total);
       if (etaEl) etaEl.title = downloading && estimate && etaBps >= 1
         ? I18N.formatTimestamp(Math.floor(Date.now() / 1000) + Math.ceil(estimate.bytes_left / etaBps)) : "";
 
@@ -598,7 +598,7 @@
                 if (!unknownTotal && left <= 0) etaText = "0:00:00";
                 else if (!unknownTotal && s.rate?.etaBps >= 1) etaText = I18N.formatDuration(Math.ceil(left / s.rate.etaBps));
                 else if (!unknownTotal && !s.rate && !q.paused && !q.quota_paused && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
-                else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
+                else if (activity === "Downloading" && (!s.rate || s.rate.etaBps != null)) etaText = I18N.t("etaUnknown");
               }
               const prio = String(s.priority || "Normal");
               const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(I18N.priority(prio))}</span>` : "";

@@ -1855,6 +1855,9 @@
     }
   });
 
+  // Keep the baseline through the 15s SSE reconciliation gap during stalls.
+  const ETA_WINDOW_MS = 20000;
+
   // Samples belong to the current queue snapshot and die with it on logout.
   // Interpolate only the boundary interval so uneven polls don't bias averages.
   function sampleRate(previous, bytes, now, refreshSecs) {
@@ -1862,12 +1865,12 @@
     const points = previous?.points || [];
     const last = points[points.length - 1];
     if (!last || now < last.ms || bytes < last.bytes ||
-        now - last.ms > Math.max(10000, (refreshSecs || 2) * 3000)) {
+        now - last.ms > Math.max(ETA_WINDOW_MS, (refreshSecs || 2) * 3000)) {
       return { points: [{ ms: now, bytes }] };
     }
     if (now - last.ms < 500) return previous;
     points.push({ ms: now, bytes });
-    while (points.length > 2 && points[1].ms <= now - 20000) points.shift();
+    while (points.length > 2 && points[1].ms <= now - ETA_WINDOW_MS) points.shift();
     function average(windowMs) {
       const cutoff = Math.max(points[0].ms, now - windowMs);
       const i = points.findIndex((p) => p.ms > cutoff);
@@ -1875,7 +1878,7 @@
       const start = a.bytes + (b.bytes - a.bytes) * (cutoff - a.ms) / (b.ms - a.ms);
       return (bytes - start) * 1000 / (now - cutoff);
     }
-    return { points, bps: average(3000), etaBps: average(20000) };
+    return { points, bps: average(3000), etaBps: average(ETA_WINDOW_MS) };
   }
 
   function sampleJobRates(queue, previous, refreshSecs) {
