@@ -62,6 +62,12 @@ async fn worker(phase: &str) {
             history[0].fail_message
         );
         assert!(engine.list_active_jobs().unwrap().is_empty());
+        engine.request_shutdown();
+        engine.wait_for_active_flush(Duration::from_secs(5)).await;
+        assert!(
+            !job.work_dir.exists(),
+            "published scratch survived recovery"
+        );
         return;
     }
     let added = engine
@@ -90,7 +96,9 @@ async fn worker(phase: &str) {
             engine.run_until_idle().await.unwrap();
             assert!(root.join("complete/recovery/recovery.bin").is_file());
             if phase == "published" {
-                assert!(engine.get_job(id).unwrap().unwrap().published);
+                let job = engine.get_job(id).unwrap().unwrap();
+                assert!(job.published);
+                assert!(job.work_dir.join("__nzbrush_job.nzb").is_file());
                 assert!(engine.list_all_history().unwrap().is_empty());
             } else {
                 assert_eq!(engine.list_all_history().unwrap().len(), 1);
@@ -217,6 +225,7 @@ async fn exercise(phase: &str, seed: u64) {
     // Verify idempotence on a second cold start, without re-adding the NZB.
     for restart in 0..2 {
         OwnedChild::start(root, "recover").finish().await;
+        assert_eq!(fs::read_dir(root.join("incomplete")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(root.join("complete")).unwrap().count(), 1);
         assert!(
             fs::read(root.join("complete/recovery/recovery.bin")).unwrap() == bytes,

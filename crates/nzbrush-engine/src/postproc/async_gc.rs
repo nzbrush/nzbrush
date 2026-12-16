@@ -229,7 +229,7 @@ pub(crate) fn pending_async_gc_count() -> usize {
 /// - free space on `<parent>` is below `512 MiB`,
 /// - `fs::rename` fails (e.g. permissions or mountpoint boundary), or
 /// - the background GC worker thread could not be spawned.
-pub(super) fn retire_work_dir_after_publish(path: &Path, forbidden_target_dir: Option<&Path>) {
+pub(crate) fn retire_work_dir_after_publish(path: &Path, forbidden_target_dir: Option<&Path>) {
     retire_dir_with_min_free_bytes(path, forbidden_target_dir, MIN_ASYNC_GC_FREE_BYTES);
 }
 

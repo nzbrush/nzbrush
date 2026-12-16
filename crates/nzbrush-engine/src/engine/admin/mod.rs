@@ -1202,6 +1202,44 @@ impl NzbEngine {
         )
     }
 
+    // Only retire newly finalized, instance-owned scratch. Never infer
+    // ownership from a directory name alone, or sweep arbitrary orphan paths.
+    fn retire_recovered_scratch(&self, job: &JobRecord, cfg: &Config) {
+        let work = &job.work_dir;
+        let Some(name) = work.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let Some(uuid) = name.strip_prefix("NZBrush_nzo_") else {
+            return;
+        };
+        if uuid.len() != 32
+            || !uuid.bytes().all(|b| b.is_ascii_hexdigit())
+            || !job.published
+            || job.status != JobStatus::Completed
+            || work.parent() != Some(cfg.download_dir.as_path())
+            || work.is_symlink()
+            || !work.join("__nzbrush_job.nzb").is_file()
+            || self.store.is_work_dir_owned(work, None).unwrap_or(true)
+        {
+            return;
+        }
+        let (Ok(scratch), Some(dest), Ok(complete)) = (
+            work.canonicalize(),
+            job.final_dir.as_ref().and_then(|p| p.canonicalize().ok()),
+            cfg.complete_dir.canonicalize(),
+        ) else {
+            return;
+        };
+        if dest.starts_with(&scratch)
+            || scratch.starts_with(&dest)
+            || complete.starts_with(&scratch)
+            || scratch.starts_with(&complete)
+        {
+            return;
+        }
+        crate::postproc::retire_work_dir_after_publish(work, Some(&complete));
+    }
+
     pub fn queue_repair(&self) -> Result<QueueRepairReport> {
         let cfg = self.config_snapshot();
         let dl_dir = cfg.download_dir.clone();
@@ -1216,6 +1254,7 @@ impl NzbEngine {
             self.clear_clean_resume_cache_for_job(nzo_id);
             if let Ok(Some(job)) = self.store.get_job(nzo_id) {
                 let _ = self.record_history_entry(&job, 0, 0);
+                self.retire_recovered_scratch(&job, &cfg);
             }
         }
         // Only sweep orphaned target-FS staging dirs belonging to jobs known to THIS instance's
