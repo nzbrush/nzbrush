@@ -2627,6 +2627,9 @@ async fn test_indexer_caps_caching_refresh_test_warming_auth_and_structured_sear
     for bad in [
         "mode=search_indexers&search_type=movie&imdbid=notanid",
         "mode=search_indexers&search_type=movie&imdbid=tt",
+        "mode=search_indexers&search_type=movie&imdbid=%EF%BC%91%EF%BC%92%EF%BC%93%EF%BC%94%EF%BC%95%EF%BC%96%EF%BC%97",
+        "mode=search_indexers&search_type=movie&imdbid=%E7%94%B5%E5%BD%B10133093",
+        "mode=search_indexers&search_type=movie&imdbid=%F0%9F%8E%AC0133093",
         "mode=search_indexers&search_type=tvsearch&tvdbid=abc123",
         "mode=search_indexers&search_type=movie&tmdbid=12345678901234567",
         "mode=search_indexers&search_type=tvsearch&q=show&season=1%0a2",

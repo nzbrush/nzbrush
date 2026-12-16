@@ -452,7 +452,10 @@ fn normalize_imdb_id(raw: Option<&str>) -> Result<Option<String>, String> {
     if s.is_empty() {
         return Ok(None);
     }
-    let digits = if s.len() >= 2 && s[..2].eq_ignore_ascii_case("tt") {
+    let digits = if s
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tt"))
+    {
         &s[2..]
     } else {
         s
@@ -1973,6 +1976,45 @@ mod tests {
             None
         )
         .is_err());
+        // Non-ASCII multi-byte UTF-8 inputs (full-width digits, CJK, emoji) must return Err, never panic.
+        for bad_imdb in [
+            "１２３４５６７",
+            "编号0133093",
+            "映画0133093",
+            "🎬0133093",
+            "t１234567",
+            "ｔｔ0133093",
+        ] {
+            assert!(
+                IndexerSearchQuery::from_raw_params(
+                    Some("movie"),
+                    Some(""),
+                    None,
+                    None,
+                    None,
+                    Some(bad_imdb),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "expected Err for non-ASCII imdbid {bad_imdb:?}"
+            );
+        }
+        // Mixed-case ASCII 'Tt' / 'tT' prefix is accepted and normalized cleanly.
+        for good_imdb in ["tt0133093", "TT0133093", "Tt0133093", "tT0133093"] {
+            let q = IndexerSearchQuery::from_raw_params(
+                Some("movie"),
+                Some(""),
+                None,
+                None,
+                None,
+                Some(good_imdb),
+                None,
+                None,
+            )
+            .expect("mixed-case tt prefix should parse");
+            assert_eq!(q.imdbid.as_deref(), Some("0133093"));
+        }
         assert!(IndexerSearchQuery::from_raw_params(
             Some("tvsearch"),
             Some("x"),
