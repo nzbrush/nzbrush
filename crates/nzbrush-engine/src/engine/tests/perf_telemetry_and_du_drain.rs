@@ -264,7 +264,9 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     let tail = perf_a.tail.expect("download tail report");
     assert!(tail.article_latency_samples > 0);
     assert!(tail.session_bytes.unwrap() > 0);
-    assert!(tail.session_ms.unwrap() > 0);
+    let duration = tail.session_ms.unwrap();
+    assert!(duration > 0);
+    assert!(duration.abs_diff(perf_a.last_request_finished_ms.unwrap()) <= 1);
     assert!(tail.last_1pct_ms.is_some());
     assert!(tail.last_16_articles_ms.is_some());
     assert!(tail.article_latency_p99_ms <= tail.slowest_article_ms);

@@ -711,7 +711,11 @@ impl NzbEngine {
     ) {
         let elapsed = dl_start.elapsed();
         let elapsed_ms = elapsed.as_millis() as u64;
-        let elapsed_secs = elapsed.as_secs_f64();
+        let elapsed_secs = telemetry
+            .last_primary_request_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(dl_start)
+            .as_secs_f64();
         let bytes_session = telemetry.accepted_bytes;
         let avg_mb_s = if elapsed_secs > 0.0 && bytes_session > 0 {
             (bytes_session as f64 / (1024.0 * 1024.0)) / elapsed_secs
@@ -906,7 +910,7 @@ impl NzbEngine {
         };
         actions.push(format!(
             "Downloaded {} in {:.1}s ({:.1} MB/s) — {}",
-            NzbEngine::format_bytes_human(job.bytes_downloaded),
+            NzbEngine::format_bytes_human(bytes_session),
             elapsed_secs,
             avg_mb_s,
             seg_summary

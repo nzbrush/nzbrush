@@ -1101,7 +1101,10 @@ impl NzbEngine {
         let mut dl_perf = telemetry.build_perf_snapshot(dl_start, dl_done, &du_final);
         if telemetry.tail.samples > 0 {
             dl_perf.tail.session_ms = Some(us_to_ms_ceil_nonzero(duration_to_us(
-                dl_done.saturating_duration_since(dl_start),
+                telemetry
+                    .last_primary_request_at
+                    .unwrap_or(dl_done)
+                    .saturating_duration_since(dl_start),
             )));
             dl_perf.tail.session_bytes = Some(telemetry.accepted_bytes);
         }
