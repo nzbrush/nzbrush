@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "선택한 {failed}개 작업 재시도에 실패했습니다.",
   "Re-run Post-Processing": "후처리 다시 실행",
   "Keep downloaded files and re-run post-processing only": "다운로드한 파일을 유지하고 후처리만 다시 실행",
-  "Re-running post-processing for “{name}” (ID: {id})": "“{name}”의 후처리를 다시 실행 중 (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "“{name}”의 후처리를 다시 실행 중 (ID: {id})",
+  "Bypass cache and re-query indexers": "캐시를 우회하고 인덱서에 다시 요청",
+  "Cached ({secs}s ago)": "캐시됨 ({secs}초 전)",
+  "Enter a search query or structured ID.": "검색어 또는 구조화 ID를 입력하세요.",
+  "IMDb ID": "IMDb ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb ID (예: tt0944947)",
+  "Live": "실시간",
+  "Live results from indexers": "인덱서의 실시간 검색 결과",
+  "Search mode": "검색 모드",
+  "TMDb ID": "TMDb ID",
+  "TV": "TV",
+  "TVDb ID": "TVDb ID"
 }

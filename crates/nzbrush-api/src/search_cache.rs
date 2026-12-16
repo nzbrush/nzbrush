@@ -6,8 +6,9 @@
 //! On a cache hit, callers verify each item against the live enabled indexer configuration and
 //! mint fresh single-use download tokens via `SearchTokenStore::mint_from_resource`.
 
-use crate::search_tokens::TokenResourceRef;
+use crate::search_tokens::{sanitize_upstream_field, TokenResourceRef};
 use nzbrush_core::config::Config;
+use nzbrush_engine::indexer::{IndexerCaps, IndexerSearchQuery, NewznabSearchType};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -17,6 +18,12 @@ pub const SEARCH_CACHE_TTL_SECS: u64 = 300;
 
 /// Maximum number of cached search result pages retained in memory.
 pub const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Time-to-live for cached indexer `t=caps` capabilities (1 hour).
+pub const INDEXER_CAPS_CACHE_TTL_SECS: u64 = 3600;
+
+/// Maximum number of cached indexer `t=caps` entries retained in memory.
+pub const INDEXER_CAPS_CACHE_MAX_ENTRIES: usize = 64;
 
 /// Stable fingerprint of a single enabled indexer's search-relevant configuration.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -96,8 +103,14 @@ impl EnabledIndexersFingerprint {
 /// Normalized cache lookup key for `mode=search_indexers`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SearchCacheKey {
+    pub search_type: NewznabSearchType,
     pub query: String,
     pub category: String,
+    pub season: String,
+    pub ep: String,
+    pub imdbid: String,
+    pub tvdbid: String,
+    pub tmdbid: String,
     pub offset: usize,
     pub limit: usize,
     pub fingerprint: EnabledIndexersFingerprint,
@@ -111,9 +124,27 @@ impl SearchCacheKey {
         limit: usize,
         cfg: &Config,
     ) -> Self {
+        let req = IndexerSearchQuery::simple(query, category);
+        Self::from_structured_request(&req, offset, limit, cfg)
+    }
+
+    pub fn from_structured_request(
+        req: &IndexerSearchQuery,
+        offset: usize,
+        limit: usize,
+        cfg: &Config,
+    ) -> Self {
+        let norm_opt =
+            |opt: &Option<String>| opt.as_deref().unwrap_or("").trim().to_ascii_lowercase();
         Self {
-            query: query.trim().to_ascii_lowercase(),
-            category: category.unwrap_or("").trim().to_ascii_lowercase(),
+            search_type: req.search_type,
+            query: req.query.trim().to_ascii_lowercase(),
+            category: norm_opt(&req.category),
+            season: norm_opt(&req.season),
+            ep: norm_opt(&req.ep),
+            imdbid: norm_opt(&req.imdbid),
+            tvdbid: norm_opt(&req.tvdbid),
+            tmdbid: norm_opt(&req.tmdbid),
             offset,
             limit,
             fingerprint: EnabledIndexersFingerprint::from_config(cfg),
@@ -274,6 +305,187 @@ impl SearchResultCache {
             key,
             CachedSearchEntry {
                 items,
+                inserted_at: now,
+                last_accessed: now,
+                access_seq: seq,
+            },
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Scrub all upstream-supplied category and supported-parameter fields on [`IndexerCaps`]
+/// against known indexer secrets before caching or returning in API responses.
+pub fn scrub_indexer_caps(mut caps: IndexerCaps, secrets: &[String]) -> IndexerCaps {
+    let scrub_list = |items: Vec<String>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|p| sanitize_upstream_field(&p, secrets))
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    caps.supported_params = scrub_list(caps.supported_params);
+    caps.search_supported_params = scrub_list(caps.search_supported_params);
+    caps.tv_supported_params = scrub_list(caps.tv_supported_params);
+    caps.movie_supported_params = scrub_list(caps.movie_supported_params);
+    caps.music_supported_params = scrub_list(caps.music_supported_params);
+    caps.audio_supported_params = scrub_list(caps.audio_supported_params);
+    caps.book_supported_params = scrub_list(caps.book_supported_params);
+    caps.categories = caps
+        .categories
+        .into_iter()
+        .map(|mut c| {
+            c.id = sanitize_upstream_field(&c.id, secrets);
+            c.name = sanitize_upstream_field(&c.name, secrets);
+            c.parent_id = c
+                .parent_id
+                .map(|pid| sanitize_upstream_field(&pid, secrets))
+                .filter(|pid| !pid.is_empty());
+            c
+        })
+        .filter(|c| !c.id.is_empty() && !c.name.is_empty())
+        .collect();
+    caps
+}
+
+/// Cache key for a single saved indexer's `t=caps` response.
+///
+/// Keyed by `(indexer_id, revision, credential_version)` so any config edit or credential
+/// rotation automatically invalidates cached capabilities. Never stores plaintext API keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexerCapsCacheKey {
+    pub indexer_id: String,
+    pub revision: u64,
+    pub credential_version: u64,
+}
+
+/// Pre-scrubbed cached capabilities entry for a single saved indexer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedIndexerCaps {
+    /// `Some(caps)` when the indexer returned `<caps>` XML; `None` when it returned RSS only.
+    pub caps: Option<IndexerCaps>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedIndexerCapsEntry {
+    value: CachedIndexerCaps,
+    inserted_at: Instant,
+    last_accessed: Instant,
+    access_seq: u64,
+}
+
+/// Bounded, TTL-enforced LRU cache for per-indexer Newznab `t=caps` capabilities.
+pub struct IndexerCapsCache {
+    entries: HashMap<IndexerCapsCacheKey, CachedIndexerCapsEntry>,
+    max_capacity: usize,
+    ttl: Duration,
+    next_seq: u64,
+}
+
+impl std::fmt::Debug for IndexerCapsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexerCapsCache")
+            .field("entries_len", &self.entries.len())
+            .field("max_capacity", &self.max_capacity)
+            .field("ttl", &self.ttl)
+            .finish()
+    }
+}
+
+impl Default for IndexerCapsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IndexerCapsCache {
+    pub fn new() -> Self {
+        Self::with_limits(
+            INDEXER_CAPS_CACHE_MAX_ENTRIES,
+            Duration::from_secs(INDEXER_CAPS_CACHE_TTL_SECS),
+        )
+    }
+
+    pub fn with_limits(max_capacity: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_capacity: max_capacity.max(1),
+            ttl: ttl.max(Duration::from_secs(1)),
+            next_seq: 0,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    pub fn prune_expired_at(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
+    }
+
+    pub fn get(&mut self, key: &IndexerCapsCacheKey) -> Option<(CachedIndexerCaps, u64)> {
+        self.get_at(key, Instant::now())
+    }
+
+    pub fn get_at(
+        &mut self,
+        key: &IndexerCapsCacheKey,
+        now: Instant,
+    ) -> Option<(CachedIndexerCaps, u64)> {
+        let age = {
+            let entry = self.entries.get(key)?;
+            now.saturating_duration_since(entry.inserted_at)
+        };
+        if age >= self.ttl {
+            self.entries.remove(key);
+            return None;
+        }
+        let seq = self.alloc_seq();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_accessed = now;
+        entry.access_seq = seq;
+        Some((entry.value.clone(), age.as_secs()))
+    }
+
+    pub fn insert(&mut self, key: IndexerCapsCacheKey, value: CachedIndexerCaps) {
+        self.insert_at(key, value, Instant::now());
+    }
+
+    pub fn insert_at(&mut self, key: IndexerCapsCacheKey, value: CachedIndexerCaps, now: Instant) {
+        if key.indexer_id.is_empty() {
+            return;
+        }
+        self.prune_expired_at(now);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_capacity {
+            let target_len = self.max_capacity.saturating_sub(1);
+            while self.entries.len() > target_len {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| (e.last_accessed, e.access_seq))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    self.entries.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = self.alloc_seq();
+        self.entries.insert(
+            key,
+            CachedIndexerCapsEntry {
+                value,
                 inserted_at: now,
                 last_accessed: now,
                 access_seq: seq,
@@ -479,5 +691,171 @@ mod tests {
         assert!(!cache_dbg.contains("URL_SECRET_777"));
         assert!(!cache_dbg.contains("DL_SECRET_444"));
         assert!(!cache_dbg.contains("Ubuntu.24.04"));
+    }
+
+    #[test]
+    fn structured_search_cache_key_isolates_modes_and_ids() {
+        let idx = sample_indexer("id-1", "alpha", 1, 1);
+        let cfg = sample_cfg(vec![idx]);
+
+        let q_general = IndexerSearchQuery::from_raw_params(
+            Some("search"),
+            Some("Matrix"),
+            Some("2000"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let q_movie = IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("Matrix"),
+            Some("2000"),
+            None,
+            None,
+            Some("tt0133093"),
+            None,
+            Some("603"),
+        )
+        .unwrap();
+        let q_movie_alt = IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("  matrix "),
+            Some("2000"),
+            None,
+            None,
+            Some("0133093"),
+            None,
+            Some("603"),
+        )
+        .unwrap();
+        let q_movie_other_imdb = IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("Matrix"),
+            Some("2000"),
+            None,
+            None,
+            Some("tt0234215"),
+            None,
+            Some("603"),
+        )
+        .unwrap();
+        let q_tv_s1 = IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some("Matrix"),
+            Some("5000"),
+            Some("1"),
+            Some("01"),
+            None,
+            Some("121361"),
+            None,
+        )
+        .unwrap();
+        let q_tv_s2 = IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some("Matrix"),
+            Some("5000"),
+            Some("2"),
+            Some("01"),
+            None,
+            Some("121361"),
+            None,
+        )
+        .unwrap();
+
+        let k_gen = SearchCacheKey::from_structured_request(&q_general, 0, 25, &cfg);
+        let k_mov = SearchCacheKey::from_structured_request(&q_movie, 0, 25, &cfg);
+        let k_mov_alt = SearchCacheKey::from_structured_request(&q_movie_alt, 0, 25, &cfg);
+        let k_mov_other = SearchCacheKey::from_structured_request(&q_movie_other_imdb, 0, 25, &cfg);
+        let k_tv1 = SearchCacheKey::from_structured_request(&q_tv_s1, 0, 25, &cfg);
+        let k_tv2 = SearchCacheKey::from_structured_request(&q_tv_s2, 0, 25, &cfg);
+
+        assert_eq!(k_mov, k_mov_alt);
+        assert_ne!(k_gen, k_mov);
+        assert_ne!(k_mov, k_mov_other);
+        assert_ne!(k_mov, k_tv1);
+        assert_ne!(k_tv1, k_tv2);
+    }
+
+    #[test]
+    fn indexer_caps_cache_enforces_ttl_lru_key_versioning_and_scrubs_secrets() {
+        let mut cache = IndexerCapsCache::with_limits(2, Duration::from_secs(3600));
+        let t0 = Instant::now();
+
+        let k1 = IndexerCapsCacheKey {
+            indexer_id: "idx-1".into(),
+            revision: 1,
+            credential_version: 1,
+        };
+        let k1_rev2 = IndexerCapsCacheKey {
+            indexer_id: "idx-1".into(),
+            revision: 2,
+            credential_version: 1,
+        };
+        let k2 = IndexerCapsCacheKey {
+            indexer_id: "idx-2".into(),
+            revision: 1,
+            credential_version: 1,
+        };
+        let k3 = IndexerCapsCacheKey {
+            indexer_id: "idx-3".into(),
+            revision: 1,
+            credential_version: 1,
+        };
+        let k_empty = IndexerCapsCacheKey {
+            indexer_id: String::new(),
+            revision: 1,
+            credential_version: 1,
+        };
+
+        let mut raw_caps = IndexerCaps {
+            max_limit: Some(100),
+            search_available: true,
+            tv_search_available: true,
+            supported_params: vec!["q".into(), "SECRET_CAPS_999".into()],
+            tv_supported_params: vec!["season".into(), "SECRET_CAPS_999".into()],
+            categories: vec![nzbrush_engine::indexer::IndexerCategoryCap {
+                id: "5000".into(),
+                name: "TV SECRET_CAPS_999".into(),
+                parent_id: None,
+            }],
+            ..Default::default()
+        };
+        raw_caps = scrub_indexer_caps(raw_caps, &["SECRET_CAPS_999".into()]);
+        let caps_json = serde_json::to_string(&raw_caps).unwrap();
+        assert!(
+            !caps_json.contains("SECRET_CAPS_999"),
+            "caps leaked secret: {caps_json}"
+        );
+
+        let entry = CachedIndexerCaps {
+            caps: Some(raw_caps),
+        };
+        cache.insert_at(k_empty.clone(), entry.clone(), t0);
+        assert!(cache.is_empty(), "empty indexer_id must never be cached");
+
+        cache.insert_at(k1.clone(), entry.clone(), t0);
+        cache.insert_at(k2.clone(), entry.clone(), t0 + Duration::from_secs(1));
+        assert!(cache
+            .get_at(&k1_rev2, t0 + Duration::from_secs(2))
+            .is_none());
+
+        // Touch k1 so k2 is evicted on inserting k3
+        let (hit, age) = cache
+            .get_at(&k1, t0 + Duration::from_secs(10))
+            .expect("k1 hit");
+        assert_eq!(age, 10);
+        assert!(hit.caps.is_some());
+
+        cache.insert_at(k3.clone(), entry, t0 + Duration::from_secs(11));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_at(&k2, t0 + Duration::from_secs(12)).is_none());
+        assert!(cache.get_at(&k1, t0 + Duration::from_secs(12)).is_some());
+        assert!(cache.get_at(&k3, t0 + Duration::from_secs(12)).is_some());
+
+        // Expires after 1h TTL
+        assert!(cache.get_at(&k1, t0 + Duration::from_secs(3600)).is_none());
     }
 }

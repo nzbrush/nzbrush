@@ -290,12 +290,34 @@
                 <button type="button" id="search-empty-cta" data-i18n="searchNoIndexerCta">Add an indexer</button>
               </div>
               <div id="search-main" class="stack">
-              <form id="search-form" class="row">
-                <label class="sr-only" for="search-q" data-i18n="Search query">Search query</label>
-                <input id="search-q" type="search" data-role="search" placeholder="Search query across enabled indexers..." data-i18n-placeholder="Search query across enabled indexers..." style="flex:1;min-width:220px;" required />
-                <label class="sr-only" for="search-cat" data-i18n="Category">Category</label>
-                <input id="search-cat" type="text" placeholder="Category (optional)" data-i18n-placeholder="Category (optional)" style="width:150px;" />
-                <button type="submit" data-i18n="Search Indexers">Search Indexers</button>
+              <form id="search-form" class="stack">
+                <div class="row search-controls">
+                  <label class="sr-only" for="search-type" data-i18n="Search mode">Search mode</label>
+                  <select id="search-type" aria-label="Search mode" data-i18n-aria-label="Search mode">
+                    <option value="search" data-i18n="General">General</option>
+                    <option value="tvsearch" data-i18n="TV">TV</option>
+                    <option value="movie" data-i18n="Movie">Movie</option>
+                  </select>
+                  <label class="sr-only" for="search-q" data-i18n="Search query">Search query</label>
+                  <input id="search-q" type="search" data-role="search" placeholder="Search query across enabled indexers..." data-i18n-placeholder="Search query across enabled indexers..." style="flex:1 1 12rem;min-width:0;" required />
+                  <label class="sr-only" for="search-cat" data-i18n="Category">Category</label>
+                  <select id="search-cat" aria-label="Category" data-i18n-aria-label="Category">
+                    <option value="" data-i18n="All categories">All categories</option>
+                  </select>
+                  <button type="submit" data-i18n="Search Indexers">Search Indexers</button>
+                </div>
+                <div id="search-structured-row" class="row search-controls" hidden>
+                  <label class="sr-only" for="search-season" data-i18n="Season">Season</label>
+                  <input id="search-season" type="text" maxlength="16" placeholder="Season" data-i18n-placeholder="Season" aria-label="Season" data-i18n-aria-label="Season" style="flex:0 1 7rem;min-width:0;" />
+                  <label class="sr-only" for="search-ep" data-i18n="Episode">Episode</label>
+                  <input id="search-ep" type="text" maxlength="16" placeholder="Episode" data-i18n-placeholder="Episode" aria-label="Episode" data-i18n-aria-label="Episode" style="flex:0 1 7rem;min-width:0;" />
+                  <label class="sr-only" for="search-tvdbid" data-i18n="TVDb ID">TVDb ID</label>
+                  <input id="search-tvdbid" type="text" inputmode="numeric" maxlength="16" placeholder="TVDb ID" data-i18n-placeholder="TVDb ID" aria-label="TVDb ID" data-i18n-aria-label="TVDb ID" style="flex:0 1 9rem;min-width:0;" />
+                  <label class="sr-only" for="search-imdbid" data-i18n="IMDb ID">IMDb ID</label>
+                  <input id="search-imdbid" type="text" maxlength="18" placeholder="IMDb ID (e.g. tt0944947)" data-i18n-placeholder="IMDb ID (e.g. tt0944947)" aria-label="IMDb ID" data-i18n-aria-label="IMDb ID" style="flex:0 1 12rem;min-width:0;" />
+                  <label class="sr-only" for="search-tmdbid" data-i18n="TMDb ID">TMDb ID</label>
+                  <input id="search-tmdbid" type="text" inputmode="numeric" maxlength="16" placeholder="TMDb ID" data-i18n-placeholder="TMDb ID" aria-label="TMDb ID" data-i18n-aria-label="TMDb ID" style="flex:0 1 9rem;min-width:0;" />
+                </div>
               </form>
               <div id="search-status-box" aria-live="polite"></div>
               <div id="search-toolbar" class="search-toolbar row-between" hidden>

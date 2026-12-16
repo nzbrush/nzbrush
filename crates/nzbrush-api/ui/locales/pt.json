@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "Falha ao tentar novamente {failed} tarefa(s) selecionada(s).",
   "Re-run Post-Processing": "Reexecutar pós-processamento",
   "Keep downloaded files and re-run post-processing only": "Manter os ficheiros transferidos e executar novamente apenas o pós-processamento",
-  "Re-running post-processing for “{name}” (ID: {id})": "A reexecutar pós-processamento para “{name}” (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "A reexecutar pós-processamento para “{name}” (ID: {id})",
+  "Bypass cache and re-query indexers": "Ignorar cache e consultar novamente os indexadores",
+  "Cached ({secs}s ago)": "Em cache (há {secs} s)",
+  "Enter a search query or structured ID.": "Introduza uma pesquisa ou um ID estruturado.",
+  "IMDb ID": "ID IMDb",
+  "IMDb ID (e.g. tt0944947)": "ID IMDb (ex.: tt0944947)",
+  "Live": "Em direto",
+  "Live results from indexers": "Resultados em tempo real dos indexadores",
+  "Search mode": "Modo de pesquisa",
+  "TMDb ID": "ID TMDb",
+  "TV": "TV",
+  "TVDb ID": "ID TVDb"
 }

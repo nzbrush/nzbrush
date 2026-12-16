@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "Opnieuw proberen van {failed} geselecteerde taak/taken mislukt.",
   "Re-run Post-Processing": "Nabewerking opnieuw uitvoeren",
   "Keep downloaded files and re-run post-processing only": "Gedownloade bestanden behouden en alleen nabewerking opnieuw uitvoeren",
-  "Re-running post-processing for “{name}” (ID: {id})": "Nabewerking wordt opnieuw uitgevoerd voor “{name}” (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "Nabewerking wordt opnieuw uitgevoerd voor “{name}” (ID: {id})",
+  "Bypass cache and re-query indexers": "Cache omzeilen en indexers opnieuw bevragen",
+  "Cached ({secs}s ago)": "Uit cache ({secs} s geleden)",
+  "Enter a search query or structured ID.": "Voer een zoekopdracht of gestructureerde ID in.",
+  "IMDb ID": "IMDb-ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb-ID (bijv. tt0944947)",
+  "Live": "Live",
+  "Live results from indexers": "Live resultaten van indexers",
+  "Search mode": "Zoekmodus",
+  "TMDb ID": "TMDb-ID",
+  "TV": "TV",
+  "TVDb ID": "TVDb-ID"
 }

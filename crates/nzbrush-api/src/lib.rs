@@ -46,6 +46,13 @@ pub struct WebSession {
     pub user_agent: String,
 }
 
+/// Shared auxiliary runtime stores grouped behind one `Arc` to keep [`ApiState`] compact.
+pub struct ApiAuxState {
+    pub indexer_caps_cache: Mutex<crate::search_cache::IndexerCapsCache>,
+    /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
+    pub login_failures: Mutex<HashMap<IpAddr, (u32, i64)>>,
+}
+
 /// Shared state for an HTTP API server instance.
 #[derive(Clone)]
 pub struct ApiState {
@@ -63,8 +70,7 @@ pub struct ApiState {
     pub sessions: Arc<Mutex<HashMap<String, WebSession>>>,
     pub search_tokens: Arc<Mutex<crate::search_tokens::SearchTokenStore>>,
     pub search_cache: Arc<Mutex<crate::search_cache::SearchResultCache>>,
-    /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
-    pub login_failures: Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>,
+    pub aux: Arc<ApiAuxState>,
     /// Current count of active `/ui/events` SSE subscribers.
     pub sse_subscribers: Arc<AtomicUsize>,
     /// Maximum concurrent `/ui/events` SSE subscribers permitted before returning HTTP 429.
@@ -89,10 +95,23 @@ impl ApiState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
             search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
-            login_failures: Arc::new(Mutex::new(HashMap::new())),
+            aux: Arc::new(ApiAuxState {
+                indexer_caps_cache: Mutex::new(crate::search_cache::IndexerCapsCache::new()),
+                login_failures: Mutex::new(HashMap::new()),
+            }),
             sse_subscribers: Arc::new(AtomicUsize::new(0)),
             max_sse_subscribers: MAX_CONCURRENT_SSE_SUBSCRIBERS,
         }
+    }
+
+    /// Return the bounded TTL cache for per-indexer Newznab `t=caps` capabilities.
+    pub fn indexer_caps_cache(&self) -> &Mutex<crate::search_cache::IndexerCapsCache> {
+        &self.aux.indexer_caps_cache
+    }
+
+    /// Return the per-IP login failure tracking map.
+    pub fn login_failures(&self) -> &Mutex<HashMap<IpAddr, (u32, i64)>> {
+        &self.aux.login_failures
     }
 }
 

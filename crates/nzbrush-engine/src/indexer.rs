@@ -37,6 +37,8 @@ pub const MAX_CAPS_SUPPORTED_PARAMS: usize = 64;
 pub struct IndexerCategoryCap {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// Structured capabilities parsed from a Newznab `t=caps` XML response.
@@ -50,6 +52,30 @@ pub struct IndexerCaps {
     pub supported_params: Vec<String>,
     #[serde(default)]
     pub categories: Vec<IndexerCategoryCap>,
+    #[serde(default)]
+    pub search_available: bool,
+    #[serde(default)]
+    pub tv_search_available: bool,
+    #[serde(default)]
+    pub movie_search_available: bool,
+    #[serde(default)]
+    pub music_search_available: bool,
+    #[serde(default)]
+    pub audio_search_available: bool,
+    #[serde(default)]
+    pub book_search_available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_supported_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tv_supported_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movie_supported_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub music_supported_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_supported_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub book_supported_params: Vec<String>,
 }
 
 /// Outcome of testing an indexer configuration.
@@ -96,6 +122,7 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
     let mut depth: usize = 0;
     let mut in_searching = false;
     let mut in_categories = false;
+    let mut parent_category_id: Option<String> = None;
     let mut parent_category_name: Option<String> = None;
 
     let mut caps = IndexerCaps::default();
@@ -107,6 +134,7 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                           depth: usize,
                           in_searching: &mut bool,
                           in_categories: &mut bool,
+                          parent_category_id: &mut Option<String>,
                           parent_category_name: &mut Option<String>,
                           caps: &mut IndexerCaps,
                           seen_params: &mut HashSet<String>,
@@ -135,7 +163,10 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
             "searching" if depth == 2 && !is_empty => {
                 *in_searching = true;
             }
-            "search" | "tv-search" | "movie-search" if *in_searching => {
+            "search" | "tv-search" | "movie-search" | "music-search" | "audio-search"
+            | "book-search"
+                if *in_searching =>
+            {
                 let mut available = true;
                 let mut raw_params = String::new();
                 for_each_caps_attr(e, |k, v| match k {
@@ -143,6 +174,8 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                         let lv = v.trim().to_ascii_lowercase();
                         if matches!(lv.as_str(), "no" | "false" | "0") {
                             available = false;
+                        } else if matches!(lv.as_str(), "yes" | "true" | "1") {
+                            available = true;
                         }
                     }
                     "supportedparams" => {
@@ -150,16 +183,49 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     }
                     _ => {}
                 });
+                let mode_params_target = match name.as_str() {
+                    "search" => {
+                        caps.search_available = available;
+                        &mut caps.search_supported_params
+                    }
+                    "tv-search" => {
+                        caps.tv_search_available = available;
+                        &mut caps.tv_supported_params
+                    }
+                    "movie-search" => {
+                        caps.movie_search_available = available;
+                        &mut caps.movie_supported_params
+                    }
+                    "music-search" => {
+                        caps.music_search_available = available;
+                        &mut caps.music_supported_params
+                    }
+                    "audio-search" => {
+                        caps.audio_search_available = available;
+                        &mut caps.audio_supported_params
+                    }
+                    "book-search" => {
+                        caps.book_search_available = available;
+                        &mut caps.book_supported_params
+                    }
+                    _ => unreachable!(),
+                };
                 if available && !raw_params.is_empty() {
+                    let mut mode_seen: HashSet<String> =
+                        mode_params_target.iter().cloned().collect();
                     for p in raw_params.split(',') {
                         let norm = p.trim().to_ascii_lowercase();
                         if norm.is_empty() {
                             continue;
                         }
-                        if caps.supported_params.len() >= MAX_CAPS_SUPPORTED_PARAMS {
-                            break;
+                        if mode_params_target.len() < MAX_CAPS_SUPPORTED_PARAMS
+                            && mode_seen.insert(norm.clone())
+                        {
+                            mode_params_target.push(norm.clone());
                         }
-                        if seen_params.insert(norm.clone()) {
+                        if caps.supported_params.len() < MAX_CAPS_SUPPORTED_PARAMS
+                            && seen_params.insert(norm.clone())
+                        {
                             caps.supported_params.push(norm);
                         }
                     }
@@ -177,6 +243,11 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     _ => {}
                 });
                 if !is_empty {
+                    *parent_category_id = if id.is_empty() {
+                        None
+                    } else {
+                        Some(id.clone())
+                    };
                     *parent_category_name = if cat_name.is_empty() {
                         None
                     } else {
@@ -188,8 +259,11 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     && caps.categories.len() < MAX_CAPS_CATEGORIES
                     && seen_cat_ids.insert(id.clone())
                 {
-                    caps.categories
-                        .push(IndexerCategoryCap { id, name: cat_name });
+                    caps.categories.push(IndexerCategoryCap {
+                        id,
+                        name: cat_name,
+                        parent_id: None,
+                    });
                 }
             }
             "subcat" if *in_categories => {
@@ -219,6 +293,7 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     caps.categories.push(IndexerCategoryCap {
                         id,
                         name: display_name,
+                        parent_id: parent_category_id.clone(),
                     });
                 }
             }
@@ -244,6 +319,7 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     depth,
                     &mut in_searching,
                     &mut in_categories,
+                    &mut parent_category_id,
                     &mut parent_category_name,
                     &mut caps,
                     &mut seen_params,
@@ -263,6 +339,7 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     depth + 1,
                     &mut in_searching,
                     &mut in_categories,
+                    &mut parent_category_id,
                     &mut parent_category_name,
                     &mut caps,
                     &mut seen_params,
@@ -278,9 +355,13 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                     "searching" if depth == 2 => in_searching = false,
                     "categories" if depth == 2 => {
                         in_categories = false;
+                        parent_category_id = None;
                         parent_category_name = None;
                     }
-                    "category" if in_categories => parent_category_name = None,
+                    "category" if in_categories => {
+                        parent_category_id = None;
+                        parent_category_name = None;
+                    }
                     _ => {}
                 }
                 depth = depth.saturating_sub(1);
@@ -302,6 +383,242 @@ pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> 
                 return Err(format!("Invalid Newznab caps XML: {e}"));
             }
         }
+    }
+}
+
+/// Supported Newznab search modes (`t=search`, `t=tvsearch`, `t=movie`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewznabSearchType {
+    #[default]
+    Search,
+    TvSearch,
+    Movie,
+}
+
+impl NewznabSearchType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::TvSearch => "tvsearch",
+            Self::Movie => "movie",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let trimmed = raw.unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("search") {
+            Ok(Self::Search)
+        } else if trimmed.eq_ignore_ascii_case("tvsearch")
+            || trimmed.eq_ignore_ascii_case("tv-search")
+            || trimmed.eq_ignore_ascii_case("tv")
+        {
+            Ok(Self::TvSearch)
+        } else if trimmed.eq_ignore_ascii_case("movie")
+            || trimmed.eq_ignore_ascii_case("movie-search")
+        {
+            Ok(Self::Movie)
+        } else {
+            Err("Invalid search_type: expected 'search', 'tvsearch', or 'movie'".to_string())
+        }
+    }
+}
+
+/// Validated and normalized structured Newznab search query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IndexerSearchQuery {
+    pub search_type: NewznabSearchType,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ep: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imdbid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvdbid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdbid: Option<String>,
+}
+
+fn normalize_imdb_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let raw_s = raw.unwrap_or("");
+    if raw_s.chars().any(|c| c.is_control()) {
+        return Err("Invalid imdbid: control characters are not allowed".to_string());
+    }
+    let s = raw_s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let digits = if s.len() >= 2 && s[..2].eq_ignore_ascii_case("tt") {
+        &s[2..]
+    } else {
+        s
+    };
+    if digits.is_empty() || digits.len() > 16 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "Invalid imdbid: expected 1-16 ASCII digits (optional 'tt' prefix)".to_string(),
+        );
+    }
+    Ok(Some(digits.to_string()))
+}
+
+fn normalize_numeric_id(field: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    let raw_s = raw.unwrap_or("");
+    if raw_s.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Invalid {field}: control characters are not allowed"
+        ));
+    }
+    let s = raw_s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 16 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid {field}: expected 1-16 ASCII digits"));
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn normalize_season_or_ep(field: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    let raw_s = raw.unwrap_or("");
+    if raw_s.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Invalid {field}: control characters are not allowed"
+        ));
+    }
+    let s = raw_s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 16 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(format!(
+            "Invalid {field}: expected 1-16 ASCII alphanumeric or '-' characters"
+        ));
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn normalize_category_param(raw: Option<&str>) -> Result<Option<String>, String> {
+    let raw_s = raw.unwrap_or("");
+    if raw_s.chars().any(|c| c.is_control()) {
+        return Err(
+            "Invalid cat: contains control characters or exceeds maximum length".to_string(),
+        );
+    }
+    let s = raw_s.trim();
+    if s.is_empty() || s == "*" {
+        return Ok(None);
+    }
+    if s.len() > 128 {
+        return Err(
+            "Invalid cat: contains control characters or exceeds maximum length".to_string(),
+        );
+    }
+    let tokens: Vec<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && *tok != "*")
+        .collect();
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(tokens.join(",")))
+}
+
+impl IndexerSearchQuery {
+    /// Construct a simple `t=search` query while preserving backward compatibility for callers.
+    pub fn simple(query: &str, category: Option<&str>) -> Self {
+        let cat = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+            .map(ToString::to_string);
+        Self {
+            search_type: NewznabSearchType::Search,
+            query: query.trim().to_string(),
+            category: cat,
+            ..Default::default()
+        }
+    }
+
+    /// Parse, validate, and normalize raw HTTP/API search parameters into an [`IndexerSearchQuery`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw_params(
+        search_type: Option<&str>,
+        query: Option<&str>,
+        category: Option<&str>,
+        season: Option<&str>,
+        ep: Option<&str>,
+        imdbid: Option<&str>,
+        tvdbid: Option<&str>,
+        tmdbid: Option<&str>,
+    ) -> Result<Self, String> {
+        let search_type = NewznabSearchType::parse(search_type)?;
+        let query = query.unwrap_or("").trim().to_string();
+        let category = normalize_category_param(category)?;
+        let season = normalize_season_or_ep("season", season)?;
+        let ep = normalize_season_or_ep("ep", ep)?;
+        let imdbid = normalize_imdb_id(imdbid)?;
+        let tvdbid = normalize_numeric_id("tvdbid", tvdbid)?;
+        let tmdbid = normalize_numeric_id("tmdbid", tmdbid)?;
+
+        let normalized = match search_type {
+            NewznabSearchType::Search => Self {
+                search_type,
+                query,
+                category,
+                season: None,
+                ep: None,
+                imdbid: None,
+                tvdbid: None,
+                tmdbid: None,
+            },
+            NewznabSearchType::TvSearch => Self {
+                search_type,
+                query,
+                category,
+                season,
+                ep,
+                imdbid,
+                tvdbid,
+                tmdbid,
+            },
+            NewznabSearchType::Movie => Self {
+                search_type,
+                query,
+                category,
+                season: None,
+                ep: None,
+                imdbid,
+                tvdbid: None,
+                tmdbid,
+            },
+        };
+        Ok(normalized)
+    }
+
+    /// Return whether at least one structured media ID applicable to `search_type` is present.
+    pub fn has_active_structured_id(&self) -> bool {
+        match self.search_type {
+            NewznabSearchType::Search => false,
+            NewznabSearchType::TvSearch => {
+                self.imdbid.is_some() || self.tvdbid.is_some() || self.tmdbid.is_some()
+            }
+            NewznabSearchType::Movie => self.imdbid.is_some() || self.tmdbid.is_some(),
+        }
+    }
+
+    /// Ensure the query has either a non-empty `q` or an applicable structured ID for `tvsearch`/`movie`.
+    pub fn validate_executable(&self) -> Result<(), String> {
+        if self.query.is_empty() && !self.has_active_structured_id() {
+            return Err(
+                "Search query 'q' is required (or provide imdbid, tvdbid, or tmdbid for tvsearch/movie)"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -459,6 +776,27 @@ pub async fn search_indexers_scheduled_with_checks(
     .await
 }
 
+/// Query all enabled configured indexers concurrently using a structured [`IndexerSearchQuery`].
+pub async fn search_indexers_query(
+    cfg: &Config,
+    query: &IndexerSearchQuery,
+    offset: usize,
+    limit: usize,
+) -> IndexerSearchResponse {
+    search_indexers_query_scheduled_with_hooks(
+        cfg,
+        query,
+        offset,
+        limit,
+        None,
+        None,
+        DEFAULT_SEARCH_BUDGET,
+        None,
+        None,
+    )
+    .await
+}
+
 /// Query all enabled configured indexers concurrently through the shared per-origin scheduler
 /// within `search_budget`, supporting both an optional per-indexer [`PreSendCheck`] factory and
 /// an optional pre-dispatch quota hook (`quota_check_factory`) that can fast-skip over-quota
@@ -468,6 +806,35 @@ pub async fn search_indexers_scheduled_with_hooks(
     cfg: &Config,
     query: &str,
     category: Option<&str>,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&Arc<OriginHttpScheduler>>,
+    cancel: Option<&Arc<Notify>>,
+    search_budget: Duration,
+    pre_send_check_factory: Option<IndexerPreSendCheckFactory>,
+    quota_check_factory: Option<IndexerQuotaCheckFactory>,
+) -> IndexerSearchResponse {
+    let structured = IndexerSearchQuery::simple(query, category);
+    search_indexers_query_scheduled_with_hooks(
+        cfg,
+        &structured,
+        offset,
+        limit,
+        scheduler,
+        cancel,
+        search_budget,
+        pre_send_check_factory,
+        quota_check_factory,
+    )
+    .await
+}
+
+/// Structured equivalent of [`search_indexers_scheduled_with_hooks`] supporting `t=search`,
+/// `t=tvsearch`, and `t=movie` queries with optional structured media identifiers.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_indexers_query_scheduled_with_hooks(
+    cfg: &Config,
+    query: &IndexerSearchQuery,
     offset: usize,
     limit: usize,
     scheduler: Option<&Arc<OriginHttpScheduler>>,
@@ -503,8 +870,7 @@ pub async fn search_indexers_scheduled_with_hooks(
 
         pending.insert(order_idx, idx.name.clone());
         let cfg_clone = cfg.clone();
-        let q = query.to_string();
-        let cat = category.map(|s| s.to_string());
+        let query_clone = query.clone();
         let sched_clone = scheduler.cloned();
         let cancel_clone = cancel.cloned();
         let pre_send_check = pre_send_check_factory.as_ref().and_then(|f| f(&idx));
@@ -514,8 +880,7 @@ pub async fn search_indexers_scheduled_with_hooks(
             let result = query_single_indexer_scheduled(
                 &cfg_clone,
                 &idx,
-                &q,
-                cat.as_deref(),
+                &query_clone,
                 offset,
                 limit,
                 sched_clone.as_deref(),
@@ -816,8 +1181,7 @@ async fn fetch_indexer_xml_scheduled(
 async fn query_single_indexer_scheduled(
     cfg: &Config,
     idx: &IndexerConfig,
-    query: &str,
-    category: Option<&str>,
+    query: &IndexerSearchQuery,
     offset: usize,
     limit: usize,
     scheduler: Option<&OriginHttpScheduler>,
@@ -832,15 +1196,59 @@ async fn query_single_indexer_scheduled(
         .map_err(|e| redact_urls_in_text(&e.to_string()))?;
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("t", "search");
-        pairs.append_pair("q", query);
+        pairs.append_pair("t", query.search_type.as_str());
+        if !query.query.is_empty() {
+            pairs.append_pair("q", &query.query);
+        }
         if !idx.api_key.is_empty() {
             pairs.append_pair("apikey", &idx.api_key);
         }
-        if let Some(cat) = category {
+        if let Some(cat) = query.category.as_deref() {
             if !cat.is_empty() && cat != "*" {
                 pairs.append_pair("cat", cat);
             }
+        }
+        match query.search_type {
+            NewznabSearchType::TvSearch => {
+                if let Some(ref s) = query.season {
+                    if !s.is_empty() {
+                        pairs.append_pair("season", s);
+                    }
+                }
+                if let Some(ref ep) = query.ep {
+                    if !ep.is_empty() {
+                        pairs.append_pair("ep", ep);
+                    }
+                }
+                if let Some(ref tvdb) = query.tvdbid {
+                    if !tvdb.is_empty() {
+                        pairs.append_pair("tvdbid", tvdb);
+                    }
+                }
+                if let Some(ref imdb) = query.imdbid {
+                    if !imdb.is_empty() {
+                        pairs.append_pair("imdbid", imdb);
+                    }
+                }
+                if let Some(ref tmdb) = query.tmdbid {
+                    if !tmdb.is_empty() {
+                        pairs.append_pair("tmdbid", tmdb);
+                    }
+                }
+            }
+            NewznabSearchType::Movie => {
+                if let Some(ref imdb) = query.imdbid {
+                    if !imdb.is_empty() {
+                        pairs.append_pair("imdbid", imdb);
+                    }
+                }
+                if let Some(ref tmdb) = query.tmdbid {
+                    if !tmdb.is_empty() {
+                        pairs.append_pair("tmdbid", tmdb);
+                    }
+                }
+            }
+            NewznabSearchType::Search => {}
         }
         pairs.append_pair("extended", "1");
         pairs.append_pair("offset", &offset.to_string());
@@ -1337,6 +1745,17 @@ mod tests {
             .expect("caps detected");
         assert_eq!(caps.default_limit, Some(50));
         assert_eq!(caps.max_limit, Some(100));
+        assert!(caps.search_available);
+        assert!(caps.tv_search_available);
+        assert!(caps.movie_search_available);
+        assert!(!caps.music_search_available);
+        assert_eq!(caps.search_supported_params, vec!["q"]);
+        assert_eq!(
+            caps.tv_supported_params,
+            vec!["q", "season", "ep", "tvdbid"]
+        );
+        assert_eq!(caps.movie_supported_params, vec!["q", "imdbid", "tmdbid"]);
+        assert!(caps.music_supported_params.is_empty());
         assert_eq!(
             caps.supported_params,
             vec!["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"]
@@ -1347,6 +1766,7 @@ mod tests {
             IndexerCategoryCap {
                 id: "2000".into(),
                 name: "Movies".into(),
+                parent_id: None,
             }
         );
         assert_eq!(
@@ -1354,6 +1774,7 @@ mod tests {
             IndexerCategoryCap {
                 id: "2040".into(),
                 name: "Movies > HD".into(),
+                parent_id: Some("2000".into()),
             }
         );
         assert_eq!(
@@ -1361,6 +1782,7 @@ mod tests {
             IndexerCategoryCap {
                 id: "5000".into(),
                 name: "TV".into(),
+                parent_id: None,
             }
         );
         assert_eq!(
@@ -1368,6 +1790,7 @@ mod tests {
             IndexerCategoryCap {
                 id: "5040".into(),
                 name: "TV > HD".into(),
+                parent_id: Some("5000".into()),
             }
         );
 
@@ -1437,5 +1860,253 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn parse_newznab_caps_xml_records_all_searching_modes_and_per_mode_params() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits default="50" max="200"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q,tvdbid,season,ep,imdbid"/>
+    <movie-search available="no" supportedParams="q,imdbid,tmdbid"/>
+    <music-search available="yes" supportedParams="q,artist,album"/>
+    <audio-search available="yes" supportedParams="q,track"/>
+    <book-search available="yes" supportedParams="q,author,title"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies">
+      <subcat id="2040" name="HD"/>
+    </category>
+    <category id="5000" name="TV">
+      <subcat id="5040" name="TV > HD"/>
+    </category>
+  </categories>
+</caps>"#;
+        let caps = parse_newznab_caps_xml(xml)
+            .expect("valid caps")
+            .expect("caps present");
+        assert!(caps.search_available);
+        assert!(caps.tv_search_available);
+        assert!(!caps.movie_search_available);
+        assert!(caps.music_search_available);
+        assert!(caps.audio_search_available);
+        assert!(caps.book_search_available);
+        assert_eq!(caps.search_supported_params, vec!["q"]);
+        assert_eq!(
+            caps.tv_supported_params,
+            vec!["q", "tvdbid", "season", "ep", "imdbid"]
+        );
+        assert!(caps.movie_supported_params.is_empty());
+        assert_eq!(caps.music_supported_params, vec!["q", "artist", "album"]);
+        assert_eq!(caps.audio_supported_params, vec!["q", "track"]);
+        assert_eq!(caps.book_supported_params, vec!["q", "author", "title"]);
+        assert_eq!(caps.categories[0].parent_id, None);
+        assert_eq!(caps.categories[1].parent_id.as_deref(), Some("2000"));
+        assert_eq!(caps.categories[1].name, "Movies > HD");
+        assert_eq!(caps.categories[3].parent_id.as_deref(), Some("5000"));
+        assert_eq!(caps.categories[3].name, "TV > HD");
+    }
+
+    #[test]
+    fn structured_search_query_validates_and_normalizes_fields() {
+        let movie = IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("  "),
+            Some(" 2000 , 2040 "),
+            Some("1"),
+            Some("2"),
+            Some(" TT0944947 "),
+            Some("12345"),
+            Some(" 603 "),
+        )
+        .expect("valid movie query");
+        assert_eq!(movie.search_type, NewznabSearchType::Movie);
+        assert_eq!(movie.query, "");
+        assert_eq!(movie.category.as_deref(), Some("2000,2040"));
+        assert_eq!(movie.imdbid.as_deref(), Some("0944947"));
+        assert_eq!(movie.tmdbid.as_deref(), Some("603"));
+        // Movie mode clears TV-only fields after validating them.
+        assert_eq!(movie.season, None);
+        assert_eq!(movie.ep, None);
+        assert_eq!(movie.tvdbid, None);
+        assert!(movie.validate_executable().is_ok());
+
+        let tv = IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some(""),
+            None,
+            Some("2025"),
+            Some("E01-E02"),
+            None,
+            Some("121361"),
+            None,
+        )
+        .expect("valid tv query");
+        assert_eq!(tv.search_type, NewznabSearchType::TvSearch);
+        assert_eq!(tv.season.as_deref(), Some("2025"));
+        assert_eq!(tv.ep.as_deref(), Some("E01-E02"));
+        assert_eq!(tv.tvdbid.as_deref(), Some("121361"));
+        assert!(tv.validate_executable().is_ok());
+
+        // Reject invalid IDs and control chars
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("x"),
+            None,
+            None,
+            None,
+            Some("tt"),
+            None,
+            None
+        )
+        .is_err());
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("x"),
+            None,
+            None,
+            None,
+            Some("tt123abc"),
+            None,
+            None
+        )
+        .is_err());
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some("x"),
+            None,
+            None,
+            None,
+            None,
+            Some("abc"),
+            None
+        )
+        .is_err());
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some("x"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("12345678901234567")
+        )
+        .is_err());
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some("x"),
+            None,
+            Some("1\r\n"),
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(IndexerSearchQuery::from_raw_params(
+            Some("bogus"),
+            Some("x"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+
+        // Empty query without structured ID fails validate_executable
+        let empty_search = IndexerSearchQuery::from_raw_params(
+            Some("search"),
+            Some("  "),
+            None,
+            None,
+            None,
+            Some("tt0944947"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(empty_search.validate_executable().is_err());
+    }
+
+    #[tokio::test]
+    async fn structured_tvsearch_and_movie_send_expected_newznab_urls() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><item><title>Structured.Hit</title><guid>s-1</guid><enclosure url="http://127.0.0.1:9/s.nzb" length="1024" type="application/x-nzb"/></item></channel></rss>"#.to_string();
+        let (port, recorded, handle) = spawn_recording_mock(xml).await;
+
+        let cfg = Config {
+            search_enabled: true,
+            proxy: ProxyConfig {
+                no_proxy: vec!["127.0.0.1".into(), "localhost".into()],
+                ..Default::default()
+            },
+            indexers: vec![IndexerConfig {
+                id: "struct-id".into(),
+                credential_version: 1,
+                name: "struct_idx".into(),
+                url: format!("http://127.0.0.1:{port}/api"),
+                api_key: "StructKey1".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let tv_q = IndexerSearchQuery::from_raw_params(
+            Some("tvsearch"),
+            Some("Game of Thrones"),
+            Some("5040"),
+            Some("1"),
+            Some("02"),
+            Some("tt0944947"),
+            Some("121361"),
+            Some("1399"),
+        )
+        .unwrap();
+        let r_tv = search_indexers_query(&cfg, &tv_q, 0, 25).await;
+        assert!(r_tv.errors.is_empty());
+        assert_eq!(r_tv.items.len(), 1);
+
+        let movie_q = IndexerSearchQuery::from_raw_params(
+            Some("movie"),
+            Some(""),
+            Some("2040"),
+            None,
+            None,
+            Some("TT0133093"),
+            None,
+            Some("603"),
+        )
+        .unwrap();
+        let r_movie = search_indexers_query(&cfg, &movie_q, 0, 10).await;
+        assert!(r_movie.errors.is_empty());
+        assert_eq!(r_movie.items.len(), 1);
+
+        handle.abort();
+
+        let reqs = recorded.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "reqs={reqs:?}");
+        assert!(reqs[0].contains("t=tvsearch"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("q=Game+of+Thrones"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("cat=5040"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("season=1"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("ep=02"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("tvdbid=121361"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("imdbid=0944947"), "req0={}", reqs[0]);
+        assert!(reqs[0].contains("tmdbid=1399"), "req0={}", reqs[0]);
+
+        assert!(reqs[1].contains("t=movie"), "req1={}", reqs[1]);
+        assert!(
+            !reqs[1].contains("&q=") && !reqs[1].contains("?q="),
+            "empty q must be omitted: {}",
+            reqs[1]
+        );
+        assert!(reqs[1].contains("cat=2040"), "req1={}", reqs[1]);
+        assert!(reqs[1].contains("imdbid=0133093"), "req1={}", reqs[1]);
+        assert!(reqs[1].contains("tmdbid=603"), "req1={}", reqs[1]);
     }
 }

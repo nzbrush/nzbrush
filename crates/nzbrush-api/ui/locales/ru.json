@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "Не удалось повторить {failed} выбранных задач(и).",
   "Re-run Post-Processing": "Повторить постобработку",
   "Keep downloaded files and re-run post-processing only": "Сохранить загруженные файлы и перезапустить только постобработку",
-  "Re-running post-processing for “{name}” (ID: {id})": "Повторный запуск постобработки для «{name}» (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "Повторный запуск постобработки для «{name}» (ID: {id})",
+  "Bypass cache and re-query indexers": "Обойти кэш и повторно запросить индексаторы",
+  "Cached ({secs}s ago)": "Из кэша ({secs} с назад)",
+  "Enter a search query or structured ID.": "Введите поисковый запрос или структурированный ID.",
+  "IMDb ID": "IMDb ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb ID (напр., tt0944947)",
+  "Live": "Свежие",
+  "Live results from indexers": "Свежие результаты от индексаторов",
+  "Search mode": "Режим поиска",
+  "TMDb ID": "TMDb ID",
+  "TV": "Сериалы",
+  "TVDb ID": "TVDb ID"
 }

@@ -1452,12 +1452,103 @@
   /* ==================== INDEXER SEARCH ==================== */
   let lastSearchRender = null;
   let lastSearchDataRef = null;
+  let lastSearchCapsRef = null;
+  let lastSearchCapsLang = "";
   let searchSort = "default";
   let searchIndexerFilter = "";
   let searchMinSize = 0;
   let searchBatchAdding = false;
   const selectedSearchTokens = new Set();
   const queuedSearchTokens = new Map();
+
+  function hasActiveStructuredId(st) {
+    if (st.searchType === "tvsearch") {
+      return Boolean(
+        String(st.searchTvdbId || "").trim() ||
+        String(st.searchImdbId || "").trim() ||
+        String(st.searchTmdbId || "").trim()
+      );
+    }
+    if (st.searchType === "movie") {
+      return Boolean(
+        String(st.searchImdbId || "").trim() ||
+        String(st.searchTmdbId || "").trim()
+      );
+    }
+    return false;
+  }
+
+  function hasRunnableSearch(st) {
+    return Boolean(String(st.searchQuery || "").trim() || hasActiveStructuredId(st));
+  }
+
+  function syncSearchFormControls(st, lang) {
+    const mode = st.searchType || "search";
+    const typeEl = document.getElementById("search-type");
+    if (typeEl && typeEl.value !== mode) typeEl.value = mode;
+
+    const structuredRow = document.getElementById("search-structured-row");
+    const isTv = mode === "tvsearch";
+    const isMovie = mode === "movie";
+    if (structuredRow) structuredRow.hidden = !(isTv || isMovie);
+
+    const seasonEl = document.getElementById("search-season");
+    const epEl = document.getElementById("search-ep");
+    const tvdbEl = document.getElementById("search-tvdbid");
+    const imdbEl = document.getElementById("search-imdbid");
+    const tmdbEl = document.getElementById("search-tmdbid");
+    if (seasonEl) seasonEl.hidden = !isTv;
+    if (epEl) epEl.hidden = !isTv;
+    if (tvdbEl) tvdbEl.hidden = !isTv;
+    if (imdbEl) imdbEl.hidden = !(isTv || isMovie);
+    if (tmdbEl) tmdbEl.hidden = !(isTv || isMovie);
+
+    const qEl = document.getElementById("search-q");
+    if (qEl) {
+      qEl.required = !hasActiveStructuredId(st);
+    }
+
+    const catEl = document.getElementById("search-cat");
+    if (catEl && (st.searchCaps !== lastSearchCapsRef || lang !== lastSearchCapsLang)) {
+      lastSearchCapsRef = st.searchCaps;
+      lastSearchCapsLang = lang;
+      const cats = (st.searchCaps && Array.isArray(st.searchCaps.categories) && st.searchCaps.categories) || [];
+      const curCat = String(st.searchCat || "");
+      const opts = [`<option value="">${esc(I18N.t("All categories"))}</option>`];
+      let hasCur = curCat === "";
+      for (const c of cats) {
+        if (!c || !c.id || !c.name) continue;
+        const id = String(c.id);
+        if (id === curCat) hasCur = true;
+        const prefix = c.parent_id ? "\u00A0\u00A0" : "";
+        opts.push(`<option value="${esc(id)}">${esc(`${prefix}${id} — ${c.name}`)}</option>`);
+      }
+      if (!hasCur && curCat) {
+        opts.push(`<option value="${esc(curCat)}">${esc(curCat)}</option>`);
+      }
+      catEl.innerHTML = opts.join("");
+      catEl.value = curCat;
+    } else if (catEl && catEl.value !== String(st.searchCat || "")) {
+      catEl.value = String(st.searchCat || "");
+    }
+  }
+
+  async function loadIndexerCaps(opts = {}) {
+    const st = APP.state;
+    if (st.searchCapsLoading && !opts.refresh) return;
+    const startIdentity = APP.getIdentitySeq();
+    st.searchCapsLoading = true;
+    const params = opts && opts.refresh ? { refresh: "1" } : {};
+    const res = await APP.apiRequest("indexer_caps", params, { channel: "indexer_caps" });
+    if (APP.getIdentitySeq() !== startIdentity) return;
+    st.searchCapsLoading = false;
+    if (res.stale) return;
+    st.searchCapsLoaded = true;
+    if (res.ok && res.data) {
+      st.searchCaps = res.data;
+    }
+    renderSearch();
+  }
 
   function normalizeReleaseTitle(raw) {
     return String(raw || "")
@@ -1557,6 +1648,10 @@
       lastSearchRender.loading === st.searchLoading &&
       lastSearchRender.error === st.searchError &&
       lastSearchRender.data === st.searchData &&
+      lastSearchRender.searchType === st.searchType &&
+      lastSearchRender.searchCat === st.searchCat &&
+      lastSearchRender.capsRef === st.searchCaps &&
+      lastSearchRender.capsLoaded === st.searchCapsLoaded &&
       lastSearchRender.offset === st.searchOffset &&
       lastSearchRender.limit === st.searchLimit &&
       lastSearchRender.lang === lang &&
@@ -1576,6 +1671,10 @@
       loading: st.searchLoading,
       error: st.searchError,
       data: st.searchData,
+      searchType: st.searchType,
+      searchCat: st.searchCat,
+      capsRef: st.searchCaps,
+      capsLoaded: st.searchCapsLoaded,
       offset: st.searchOffset,
       limit: st.searchLimit,
       lang,
@@ -1594,6 +1693,11 @@
     if (emptyEl) emptyEl.hidden = !noIndexer;
     if (mainEl) mainEl.hidden = noIndexer;
     if (noIndexer) return;
+
+    if (!st.searchCapsLoaded && !st.searchCapsLoading) {
+      loadIndexerCaps();
+    }
+    syncSearchFormControls(st, lang);
 
     const selectAllEl = document.getElementById("search-select-all");
     const limitEl = document.getElementById("search-limit");
@@ -1629,9 +1733,10 @@
     const queriedCount = Math.max(0, enabledCount - quotaSkipped.length);
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
     const cacheAgeSecs = Number(d.cache_age_secs || 0);
-    const cachedControls = d.cached
-      ? `<span class="search-cache-meta"><span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached"))}</span><button type="button" class="secondary sm" id="btn-search-refresh">${esc(I18N.t("Refresh"))}</button></span>`
-      : "";
+    const cacheBadge = d.cached
+      ? `<span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached ({secs}s ago)", { secs: cacheAgeSecs }))}</span>`
+      : `<span class="pill ok" title="${esc(I18N.t("Live results from indexers"))}">${esc(I18N.t("Live"))}</span>`;
+    const cachedControls = `<span class="search-cache-meta">${cacheBadge}<button type="button" class="secondary sm" id="btn-search-refresh" title="${esc(I18N.t("Bypass cache and re-query indexers"))}">${esc(I18N.t("Refresh"))}</button></span>`;
     const banners = [];
     if (d.enabled === false) {
       banners.push(
@@ -1644,11 +1749,11 @@
     } else {
       if (errors.length && !items.length) {
         banners.push(
-          `<div class="banner danger" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span></div>`
+          `<div class="banner danger search-status-row" role="alert"><span>${esc(I18N.t("All queried indexers failed"))}: ${errText}</span>${cachedControls}</div>`
         );
       } else if (errors.length) {
         banners.push(
-          `<div class="banner warn"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span></div>`
+          `<div class="banner warn search-status-row"><span>${esc(I18N.t("Some indexers failed"))}: ${errText}</span>${cachedControls}</div>`
         );
       } else if (queriedCount === 0 && quotaSkipped.length > 0 && !items.length) {
         // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
@@ -1787,19 +1892,40 @@
 
   async function executeIndexerSearch(opts = {}) {
     const st = APP.state;
-    const q = st.searchQuery.trim();
-    if (!q) return;
+    const q = String(st.searchQuery || "").trim();
+    if (!hasRunnableSearch(st)) {
+      st.searchError = I18N.t("Enter a search query or structured ID.");
+      renderSearch();
+      return;
+    }
+    const startIdentity = APP.getIdentitySeq();
     st.searchLoading = true;
     st.searchError = "";
     renderSearch();
-    const params = { q, cat: st.searchCat.trim(), offset: st.searchOffset, limit: st.searchLimit };
+    const params = {
+      q,
+      search_type: st.searchType || "search",
+      cat: String(st.searchCat || "").trim(),
+      offset: st.searchOffset,
+      limit: st.searchLimit,
+    };
+    if (st.searchType === "tvsearch") {
+      if (String(st.searchSeason || "").trim()) params.season = String(st.searchSeason).trim();
+      if (String(st.searchEp || "").trim()) params.ep = String(st.searchEp).trim();
+      if (String(st.searchTvdbId || "").trim()) params.tvdbid = String(st.searchTvdbId).trim();
+      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
+      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
+    } else if (st.searchType === "movie") {
+      if (String(st.searchImdbId || "").trim()) params.imdbid = String(st.searchImdbId).trim();
+      if (String(st.searchTmdbId || "").trim()) params.tmdbid = String(st.searchTmdbId).trim();
+    }
     if (opts && opts.nocache) params.nocache = "1";
     const res = await APP.apiRequest(
       "search_indexers",
       params,
       { channel: "indexer_search" }
     );
-    if (res.stale) return;
+    if (res.stale || APP.getIdentitySeq() !== startIdentity) return;
     st.searchLoading = false;
     st.searchError = res.ok ? "" : res.error || I18N.t("Search failed");
     st.searchData = res.ok ? (res.data && res.data.search) || { items: [], errors: [] } : null;
@@ -1906,9 +2032,31 @@
     searchBatchAdding = false;
     lastSearchRender = null;
     lastSearchDataRef = null;
+    lastSearchCapsRef = null;
+    lastSearchCapsLang = "";
     searchSort = "default";
     searchIndexerFilter = "";
     searchMinSize = 0;
+    for (const id of [
+      "search-q",
+      "search-season",
+      "search-ep",
+      "search-tvdbid",
+      "search-imdbid",
+      "search-tmdbid",
+    ]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
+    const typeEl = document.getElementById("search-type");
+    if (typeEl) typeEl.value = "search";
+    const catEl = document.getElementById("search-cat");
+    if (catEl) {
+      catEl.innerHTML = `<option value="">${esc(I18N.t("All categories"))}</option>`;
+      catEl.value = "";
+    }
+    const structuredRow = document.getElementById("search-structured-row");
+    if (structuredRow) structuredRow.hidden = true;
     lastQueueBodyHtml = null;
     lastFilesBodyHtml = null;
     lastHistoryBodyHtml = null;
@@ -2991,12 +3139,48 @@
 
     // Indexer search controls
     document.getElementById("search-empty-cta").addEventListener("click", () => APP.navigate("config", "nzbsearch"));
+    document.getElementById("search-type").addEventListener("change", (ev) => {
+      APP.state.searchType = ev.target.value || "search";
+      syncSearchFormControls(APP.state, I18N.getLang());
+      renderSearch();
+    });
+    document.getElementById("search-cat").addEventListener("change", (ev) => {
+      APP.state.searchCat = ev.target.value || "";
+    });
+    document.getElementById("search-q").addEventListener("input", (ev) => {
+      APP.state.searchQuery = ev.target.value;
+    });
+    for (const [id, key] of [
+      ["search-season", "searchSeason"],
+      ["search-ep", "searchEp"],
+      ["search-tvdbid", "searchTvdbId"],
+      ["search-imdbid", "searchImdbId"],
+      ["search-tmdbid", "searchTmdbId"],
+    ]) {
+      document.getElementById(id).addEventListener("input", (ev) => {
+        APP.state[key] = ev.target.value;
+        const qEl = document.getElementById("search-q");
+        if (qEl) qEl.required = !hasActiveStructuredId(APP.state);
+      });
+    }
     document.getElementById("search-form").addEventListener("submit", (ev) => {
       ev.preventDefault();
+      APP.state.searchType = document.getElementById("search-type").value || "search";
       APP.state.searchQuery = document.getElementById("search-q").value;
       APP.state.searchCat = document.getElementById("search-cat").value;
+      APP.state.searchSeason = document.getElementById("search-season").value;
+      APP.state.searchEp = document.getElementById("search-ep").value;
+      APP.state.searchTvdbId = document.getElementById("search-tvdbid").value;
+      APP.state.searchImdbId = document.getElementById("search-imdbid").value;
+      APP.state.searchTmdbId = document.getElementById("search-tmdbid").value;
+      if (!hasRunnableSearch(APP.state)) {
+        APP.state.searchError = I18N.t("Enter a search query or structured ID.");
+        renderSearch();
+        document.getElementById("search-q")?.focus();
+        return;
+      }
       APP.state.searchOffset = 0;
-      executeIndexerSearch({ nocache: true });
+      executeIndexerSearch();
     });
     document.getElementById("search-status-box").addEventListener("click", (ev) => {
       if (ev.target.closest("#btn-search-refresh")) {
@@ -3020,7 +3204,7 @@
       if (APP.state.searchLimit === nextLimit) return;
       APP.state.searchLimit = nextLimit;
       APP.state.searchOffset = 0;
-      if (APP.state.searchQuery.trim()) {
+      if (hasRunnableSearch(APP.state)) {
         executeIndexerSearch();
       } else {
         renderSearch();

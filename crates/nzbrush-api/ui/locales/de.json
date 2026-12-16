@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "Wiederholung von {failed} ausgewählten Auftrag/Aufträgen fehlgeschlagen.",
   "Re-run Post-Processing": "Nachbearbeitung erneut ausführen",
   "Keep downloaded files and re-run post-processing only": "Heruntergeladene Dateien behalten und nur Nachbearbeitung erneut ausführen",
-  "Re-running post-processing for “{name}” (ID: {id})": "Nachbearbeitung für „{name}“ wird erneut ausgeführt (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "Nachbearbeitung für „{name}“ wird erneut ausgeführt (ID: {id})",
+  "Bypass cache and re-query indexers": "Cache umgehen und Indexer erneut abfragen",
+  "Cached ({secs}s ago)": "Zwischengespeichert (vor {secs} s)",
+  "Enter a search query or structured ID.": "Suchbegriff oder strukturierte ID eingeben.",
+  "IMDb ID": "IMDb-ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb-ID (z. B. tt0944947)",
+  "Live": "Live",
+  "Live results from indexers": "Live-Ergebnisse von Indexern",
+  "Search mode": "Suchmodus",
+  "TMDb ID": "TMDb-ID",
+  "TV": "Serien",
+  "TVDb ID": "TVDb-ID"
 }

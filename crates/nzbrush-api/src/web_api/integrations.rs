@@ -1,9 +1,11 @@
 use super::helpers::{
     parse_bool_opt, rehydrate_masked_url, rehydrate_masked_url_list, rehydrate_rss_urls_strict,
 };
+use crate::search_cache::{scrub_indexer_caps, CachedIndexerCaps, IndexerCapsCacheKey};
 use crate::search_tokens::{
     collect_indexer_secrets, sanitize_upstream_field, scrub_secrets_in_text,
 };
+use crate::ApiState;
 use axum::http::StatusCode;
 use nzbrush_core::config::{
     collect_config_secrets, collect_url_secret_values, mask_secret, redact_url_secrets,
@@ -1358,9 +1360,10 @@ pub(super) fn handle_del_indexer(
 }
 
 pub(super) async fn handle_test_indexer(
-    engine: &NzbEngine,
+    state: &ApiState,
     params: &HashMap<String, String>,
 ) -> (StatusCode, Value) {
+    let engine = &state.engine;
     let input = match parse_indexer_form_input(params) {
         Ok(i) => i,
         Err(msg) => {
@@ -1396,25 +1399,38 @@ pub(super) async fn handle_test_indexer(
     }
     match engine.test_indexer_config_detailed(&idx).await {
         Ok(res) => {
-            let scrubbed_caps = res.caps.map(|mut caps| {
-                caps.supported_params = caps
-                    .supported_params
-                    .into_iter()
-                    .map(|p| sanitize_upstream_field(&p, &secrets))
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                caps.categories = caps
-                    .categories
-                    .into_iter()
-                    .map(|mut c| {
-                        c.id = sanitize_upstream_field(&c.id, &secrets);
-                        c.name = sanitize_upstream_field(&c.name, &secrets);
-                        c
-                    })
-                    .filter(|c| !c.id.is_empty() && !c.name.is_empty())
-                    .collect();
-                caps
-            });
+            let post_cfg = engine.config_snapshot();
+            secrets.extend(collect_indexer_secrets(&post_cfg.indexers));
+            secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            secrets.dedup();
+            let scrubbed_caps = res.caps.map(|caps| scrub_indexer_caps(caps, &secrets));
+
+            // Warm IndexerCapsCache when testing a saved indexer whose identity, revision,
+            // credential_version, URL, and API key still match the live configuration.
+            if !idx.id.is_empty() {
+                let matches_live = post_cfg.indexers.iter().any(|cur| {
+                    cur.id == idx.id
+                        && cur.revision == idx.revision
+                        && cur.credential_version == idx.credential_version
+                        && cur.url == idx.url
+                        && cur.api_key == idx.api_key
+                });
+                if matches_live {
+                    let key = IndexerCapsCacheKey {
+                        indexer_id: idx.id.clone(),
+                        revision: idx.revision,
+                        credential_version: idx.credential_version,
+                    };
+                    let mut cache = state.indexer_caps_cache().lock();
+                    cache.insert(
+                        key,
+                        CachedIndexerCaps {
+                            caps: scrubbed_caps.clone(),
+                        },
+                    );
+                }
+            }
+
             let msg = if let Some(ref caps) = scrubbed_caps {
                 match (caps.max_limit, caps.categories.len()) {
                     (Some(max), n) if n > 0 => format!(

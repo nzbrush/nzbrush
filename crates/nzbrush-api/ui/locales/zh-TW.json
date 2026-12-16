@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "重試 {failed} 個選取任務失敗。",
   "Re-run Post-Processing": "重跑後處理",
   "Keep downloaded files and re-run post-processing only": "保留已下載檔案，僅重跑後處理",
-  "Re-running post-processing for “{name}” (ID: {id})": "正在為「{name}」重跑後處理（ID：{id}）"
+  "Re-running post-processing for “{name}” (ID: {id})": "正在為「{name}」重跑後處理（ID：{id}）",
+  "Bypass cache and re-query indexers": "略過快取並重新請求索引器",
+  "Cached ({secs}s ago)": "快取命中（{secs} 秒前）",
+  "Enter a search query or structured ID.": "請輸入搜尋關鍵字或結構化 ID。",
+  "IMDb ID": "IMDb ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb ID（例如 tt0944947）",
+  "Live": "即時",
+  "Live results from indexers": "來自索引器的即時結果",
+  "Search mode": "搜尋模式",
+  "TMDb ID": "TMDb ID",
+  "TV": "影集",
+  "TVDb ID": "TVDb ID"
 }

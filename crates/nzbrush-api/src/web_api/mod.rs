@@ -69,7 +69,7 @@ pub(crate) async fn dispatch_web_api(
         "rss_items" => handle_rss_items(engine, params),
         "set_indexer" => handle_set_indexer(engine, params),
         "del_indexer" => handle_del_indexer(engine, params),
-        "test_indexer" => handle_test_indexer(engine, params).await,
+        "test_indexer" => handle_test_indexer(state, params).await,
         "set_proxy" => handle_set_proxy(engine, params),
         "proxy_explain" => handle_proxy_explain(engine, params),
         "proxy_test" => handle_proxy_test(engine, params).await,
@@ -140,7 +140,7 @@ pub(crate) fn handle_login(
 
     let now = Timestamp::now().as_second();
     {
-        let mut failures = state.login_failures.lock();
+        let mut failures = state.login_failures().lock();
         if failures.len() > 1024 {
             failures.retain(|_, (_, ts)| now.saturating_sub(*ts) < LOGIN_LOCKOUT_SECS);
         }
@@ -174,7 +174,7 @@ pub(crate) fn handle_login(
     let ok = constant_time_eq(user.as_bytes(), cfg.web_username.trim().as_bytes())
         && constant_time_eq(pass.as_bytes(), cfg.web_password.as_bytes());
     if !ok {
-        let mut failures = state.login_failures.lock();
+        let mut failures = state.login_failures().lock();
         let entry = failures.entry(client.effective_ip).or_insert((0, now));
         if now.saturating_sub(entry.1) >= LOGIN_WINDOW_SECS {
             entry.0 = 1;
@@ -196,7 +196,7 @@ pub(crate) fn handle_login(
         );
     }
 
-    state.login_failures.lock().remove(&client.effective_ip);
+    state.login_failures().lock().remove(&client.effective_ip);
 
     let sid = format!("nzbs_{}", Uuid::new_v4().simple());
     let revoke_id = format!("sid_{}", &Uuid::new_v4().simple().to_string()[..16]);

@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "ลองใหม่ {failed} งานที่เลือกไม่สำเร็จ",
   "Re-run Post-Processing": "รันการประมวลผลหลังดาวน์โหลดใหม่",
   "Keep downloaded files and re-run post-processing only": "เก็บไฟล์ที่ดาวน์โหลดไว้และรันเฉพาะการประมวลผลหลังดาวน์โหลดใหม่",
-  "Re-running post-processing for “{name}” (ID: {id})": "กำลังรันการประมวลผลหลังดาวน์โหลดใหม่สำหรับ “{name}” (ID: {id})"
+  "Re-running post-processing for “{name}” (ID: {id})": "กำลังรันการประมวลผลหลังดาวน์โหลดใหม่สำหรับ “{name}” (ID: {id})",
+  "Bypass cache and re-query indexers": "ข้ามแคชและค้นหาจากตัวจัดทำดัชนีใหม่",
+  "Cached ({secs}s ago)": "จากแคช ({secs} วินาทีที่แล้ว)",
+  "Enter a search query or structured ID.": "กรอกคำค้นหาหรือรหัสแบบมีโครงสร้าง",
+  "IMDb ID": "รหัส IMDb",
+  "IMDb ID (e.g. tt0944947)": "รหัส IMDb (เช่น tt0944947)",
+  "Live": "สด",
+  "Live results from indexers": "ผลลัพธ์สดจากตัวจัดทำดัชนี",
+  "Search mode": "โหมดการค้นหา",
+  "TMDb ID": "รหัส TMDb",
+  "TV": "ทีวี",
+  "TVDb ID": "รหัส TVDb"
 }

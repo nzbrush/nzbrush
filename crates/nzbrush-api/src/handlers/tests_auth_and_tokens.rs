@@ -192,6 +192,7 @@ async fn test_unconfigured_credentials_refused_even_on_loopback_and_proxy() {
         "history",
         "get_config",
         "search_indexers",
+        "indexer_caps",
         "status",
         "get_logs",
         "get_rss",
@@ -317,6 +318,7 @@ async fn test_auth_matrix_scopes_session_csrf_and_minimal_bootstrap() {
 
     for mode in [
         "search_indexers",
+        "indexer_caps",
         "get_config",
         "set_indexer",
         "del_indexer",
@@ -2418,4 +2420,301 @@ async fn test_search_cache_skips_sensitive_resource_urls_and_caches_standard_url
 
     srv_handle.abort();
     ext_handle.abort();
+}
+
+#[tokio::test]
+async fn test_indexer_caps_caching_refresh_test_warming_auth_and_structured_search() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CAPS_SECRET: &str = "CAPS_SECRET_KEY_884422";
+
+    let caps_hits = Arc::new(AtomicUsize::new(0));
+    let search_hits = Arc::new(AtomicUsize::new(0));
+    let recorded_queries: Arc<parking_lot::Mutex<Vec<HashMap<String, String>>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let generation = Arc::new(AtomicUsize::new(1));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let caps_hits_srv = Arc::clone(&caps_hits);
+    let search_hits_srv = Arc::clone(&search_hits);
+    let recorded_srv = Arc::clone(&recorded_queries);
+    let gen_srv = Arc::clone(&generation);
+    let base_srv = base.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let caps_hits = Arc::clone(&caps_hits_srv);
+                let search_hits = Arc::clone(&search_hits_srv);
+                let recorded = Arc::clone(&recorded_srv);
+                let gen = Arc::clone(&gen_srv);
+                let base = base_srv.clone();
+                async move {
+                    let t = params.get("t").cloned().unwrap_or_default();
+                    if t == "caps" {
+                        caps_hits.fetch_add(1, Ordering::SeqCst);
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits default="50" max="100"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q,season,ep,tvdbid,imdbid,{CAPS_SECRET}"/>
+    <movie-search available="yes" supportedParams="q,imdbid,tmdbid"/>
+  </searching>
+  <categories>
+    <category id="5000" name="TV">
+      <subcat id="5040" name="HD {CAPS_SECRET}"/>
+    </category>
+    <category id="2000" name="Movies">
+      <subcat id="2040" name="HD"/>
+    </category>
+  </categories>
+</caps>"#
+                        );
+                        return (
+                            [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                            xml,
+                        );
+                    }
+                    search_hits.fetch_add(1, Ordering::SeqCst);
+                    recorded.lock().push(params.clone());
+                    let g = gen.load(Ordering::SeqCst);
+                    let title = format!(
+                        "Hit.{}.{}.Gen{g}",
+                        t,
+                        params
+                            .get("imdbid")
+                            .or_else(|| params.get("tvdbid"))
+                            .or_else(|| params.get("q"))
+                            .map(String::as_str)
+                            .unwrap_or("none")
+                    );
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><item>
+  <title>{title}</title>
+  <guid>guid-{t}-{g}</guid>
+  <enclosure url="{base}/api?t=get&amp;id={t}-{g}&amp;apikey={CAPS_SECRET}" length="4096" type="application/x-nzb"/>
+</item></channel></rss>"#
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                        xml,
+                    )
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    let set_res = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "caps-idx"),
+                ("url", &format!("{base}/api")),
+                ("api_key", CAPS_SECRET),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "10"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(set_res["status"], true, "set_res={set_res}");
+
+    let quota_used = || async {
+        let cfg_j = api.get_json("mode=get_config&section=indexers").await;
+        cfg_j["config"]["indexers"][0]["api_calls_used"]
+            .as_u64()
+            .unwrap()
+    };
+
+    // 1. Auth check: NZB key gets 403 on mode=indexer_caps.
+    let nzb_resp = api
+        .raw_get("mode=indexer_caps&apikey=test-nzb-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nzb_resp.status(), 403);
+
+    // 2. First mode=indexer_caps probes indexer, scrubs secret, and burns 0 search quota!
+    let caps1 = api.get_json("mode=indexer_caps").await;
+    assert_eq!(caps1["status"], true);
+    assert_eq!(caps1["enabled"], true);
+    assert_eq!(caps1["enabled_indexers"], 1);
+    assert_eq!(caps1["detected"], true);
+    assert_eq!(caps1["source"], "detected");
+    assert_eq!(caps1["modes"]["search"], true);
+    assert_eq!(caps1["modes"]["tvsearch"], true);
+    assert_eq!(caps1["modes"]["movie"], true);
+    assert_eq!(caps1["max_limit"], 100);
+    assert_eq!(caps1["categories"][0]["id"], "2000");
+    assert_eq!(caps1["categories"][1]["id"], "2040");
+    assert_eq!(caps1["categories"][2]["id"], "5000");
+    assert_eq!(caps1["categories"][3]["id"], "5040");
+    assert!(
+        !caps1.to_string().contains(CAPS_SECRET),
+        "indexer_caps must never leak secret: {caps1}"
+    );
+    assert_eq!(caps_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        quota_used().await,
+        0,
+        "mode=indexer_caps must NOT burn search quota"
+    );
+
+    // 3. Second mode=indexer_caps hits 1h cache with 0 extra HTTP requests.
+    let caps2 = api.get_json("mode=indexer_caps").await;
+    assert_eq!(caps2["status"], true);
+    assert_eq!(caps2["indexers"][0]["cached"], true);
+    assert_eq!(caps_hits.load(Ordering::SeqCst), 1);
+
+    // 4. refresh=1 bypasses cache and re-probes.
+    let caps_refreshed = api.get_json("mode=indexer_caps&refresh=1").await;
+    assert_eq!(caps_refreshed["status"], true);
+    assert_eq!(caps_refreshed["indexers"][0]["cached"], false);
+    assert_eq!(caps_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(quota_used().await, 0);
+
+    // 5. test_indexer warms IndexerCapsCache after revision bump so next indexer_caps hits cache.
+    let rev_bump = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "caps-idx"),
+                ("url", &format!("{base}/api")),
+                ("api_key", SECRET_MASK),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "20"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(rev_bump["status"], true);
+    let test_res = api
+        .post_form_json("mode=test_indexer", &[("name", "caps-idx")])
+        .await;
+    assert_eq!(test_res["status"], true);
+    assert_eq!(caps_hits.load(Ordering::SeqCst), 3);
+    let caps_after_test = api.get_json("mode=indexer_caps").await;
+    assert_eq!(caps_after_test["indexers"][0]["cached"], true);
+    assert_eq!(
+        caps_hits.load(Ordering::SeqCst),
+        3,
+        "test_indexer must warm IndexerCapsCache"
+    );
+
+    // 6. Structured tvsearch & movie queries + invalid ID 400 validation.
+    for bad in [
+        "mode=search_indexers&search_type=movie&imdbid=notanid",
+        "mode=search_indexers&search_type=movie&imdbid=tt",
+        "mode=search_indexers&search_type=tvsearch&tvdbid=abc123",
+        "mode=search_indexers&search_type=movie&tmdbid=12345678901234567",
+        "mode=search_indexers&search_type=tvsearch&q=show&season=1%0a2",
+        "mode=search_indexers&search_type=bogus&q=test",
+        "mode=search_indexers&search_type=search&q=",
+        "mode=search_indexers&search_type=movie&q=",
+    ] {
+        let resp = api
+            .raw_get(&format!("{bad}&apikey=test-api-key"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad}");
+    }
+
+    // Movie search with empty q and tt-prefixed IMDb ID succeeds and normalizes imdbid.
+    let m1 = api
+        .get_json("mode=search_indexers&search_type=movie&imdbid=tt0133093&tmdbid=603&cat=2040")
+        .await;
+    assert_eq!(m1["status"], true, "m1={m1}");
+    assert_eq!(m1["search"]["cached"], false);
+    assert_eq!(m1["search"]["cache_age_secs"], 0);
+    assert_eq!(m1["search"]["cache_ttl_secs"], 300);
+    assert_eq!(m1["search"]["items"][0]["title"], "Hit.movie.0133093.Gen1");
+    assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+
+    // Same movie search hits cache (bare digits match tt-prefixed).
+    let m1_cached = api
+        .get_json("mode=search_indexers&search_type=movie&imdbid=0133093&tmdbid=603&cat=2040")
+        .await;
+    assert_eq!(m1_cached["search"]["cached"], true);
+    assert_eq!(m1_cached["search"]["cache_ttl_secs"], 300);
+    assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+
+    // Different search_type (tvsearch) or different structured IDs do NOT collide in cache.
+    let tv1 = api
+        .get_json("mode=search_indexers&search_type=tvsearch&tvdbid=121361&season=1&ep=01&cat=5040")
+        .await;
+    assert_eq!(tv1["status"], true, "tv1={tv1}");
+    assert_eq!(tv1["search"]["cached"], false);
+    assert_eq!(
+        tv1["search"]["items"][0]["title"],
+        "Hit.tvsearch.121361.Gen1"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 2);
+
+    let tv2 = api
+        .get_json("mode=search_indexers&search_type=tvsearch&tvdbid=121361&season=2&ep=01&cat=5040")
+        .await;
+    assert_eq!(tv2["search"]["cached"], false);
+    assert_eq!(search_hits.load(Ordering::SeqCst), 3);
+
+    // bypass_cache=1 bypasses cache and refreshes cached result.
+    generation.store(2, Ordering::SeqCst);
+    let m1_bypass = api
+        .get_json(
+            "mode=search_indexers&search_type=movie&imdbid=tt0133093&tmdbid=603&cat=2040&bypass_cache=1",
+        )
+        .await;
+    assert_eq!(m1_bypass["search"]["cached"], false);
+    assert_eq!(m1_bypass["search"]["cache_age_secs"], 0);
+    assert_eq!(m1_bypass["search"]["cache_ttl_secs"], 300);
+    assert_eq!(
+        m1_bypass["search"]["items"][0]["title"],
+        "Hit.movie.0133093.Gen2"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 4);
+
+    let m1_after_bypass = api
+        .get_json("mode=search_indexers&search_type=movie&imdbid=tt0133093&tmdbid=603&cat=2040")
+        .await;
+    assert_eq!(m1_after_bypass["search"]["cached"], true);
+    assert_eq!(
+        m1_after_bypass["search"]["items"][0]["title"],
+        "Hit.movie.0133093.Gen2"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 4);
+
+    // Verify outbound Newznab parameters recorded on the mock server.
+    let reqs = recorded_queries.lock().clone();
+    assert_eq!(reqs[0].get("t").map(String::as_str), Some("movie"));
+    assert_eq!(reqs[0].get("imdbid").map(String::as_str), Some("0133093"));
+    assert_eq!(reqs[0].get("tmdbid").map(String::as_str), Some("603"));
+    assert!(!reqs[0].contains_key("q"));
+    assert_eq!(reqs[1].get("t").map(String::as_str), Some("tvsearch"));
+    assert_eq!(reqs[1].get("tvdbid").map(String::as_str), Some("121361"));
+    assert_eq!(reqs[1].get("season").map(String::as_str), Some("1"));
+    assert_eq!(reqs[1].get("ep").map(String::as_str), Some("01"));
+
+    srv_handle.abort();
 }

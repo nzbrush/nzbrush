@@ -423,7 +423,16 @@
     scriptLogCache: new Map(),
 
     searchQuery: "",
+    searchType: "search",
     searchCat: "",
+    searchSeason: "",
+    searchEp: "",
+    searchImdbId: "",
+    searchTvdbId: "",
+    searchTmdbId: "",
+    searchCaps: null,
+    searchCapsLoading: false,
+    searchCapsLoaded: false,
     searchOffset: 0,
     searchLimit: 25,
     searchData: null,
@@ -654,7 +663,20 @@
     state.selectedFileIds.clear();
     state.expandedHistoryIds.clear();
     state.scriptLogCache.clear();
+    state.searchQuery = "";
+    state.searchType = "search";
+    state.searchCat = "";
+    state.searchSeason = "";
+    state.searchEp = "";
+    state.searchImdbId = "";
+    state.searchTvdbId = "";
+    state.searchTmdbId = "";
+    state.searchCaps = null;
+    state.searchCapsLoading = false;
+    state.searchCapsLoaded = false;
+    state.searchOffset = 0;
     state.searchData = null;
+    state.searchLoading = false;
     state.searchError = "";
     state.lastSyncAt = null;
     state.lastSyncError = "";
@@ -1915,7 +1937,10 @@
       if (tab === "search" && configChanged) {
         tasks.push(
           apiRequest("get_config", {}, { channel: "config" }).then((r) => {
-            if (!r.stale && r.ok && r.data && r.data.config) state.config = r.data.config;
+            if (!r.stale && r.ok && r.data && r.data.config) {
+              state.config = r.data.config;
+              state.searchCapsLoaded = false;
+            }
           })
         );
       }

@@ -1194,5 +1194,16 @@
   "Failed to retry {failed} selected job(s).": "選択した {failed} 件のジョブの再試行に失敗しました。",
   "Re-run Post-Processing": "後処理を再実行",
   "Keep downloaded files and re-run post-processing only": "ダウンロード済みファイルを保持して後処理のみ再実行",
-  "Re-running post-processing for “{name}” (ID: {id})": "「{name}」の後処理を再実行中（ID: {id}）"
+  "Re-running post-processing for “{name}” (ID: {id})": "「{name}」の後処理を再実行中（ID: {id}）",
+  "Bypass cache and re-query indexers": "キャッシュを無視してインデクサーを再検索",
+  "Cached ({secs}s ago)": "キャッシュ（{secs} 秒前）",
+  "Enter a search query or structured ID.": "検索キーワードまたは構造化 ID を入力してください。",
+  "IMDb ID": "IMDb ID",
+  "IMDb ID (e.g. tt0944947)": "IMDb ID（例: tt0944947）",
+  "Live": "ライブ",
+  "Live results from indexers": "インデクサーからの最新結果",
+  "Search mode": "検索モード",
+  "TMDb ID": "TMDb ID",
+  "TV": "TV",
+  "TVDb ID": "TVDb ID"
 }

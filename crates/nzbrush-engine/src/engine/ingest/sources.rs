@@ -1,8 +1,9 @@
 use super::super::*;
 use super::{redact_braced_passwords, sanitize_log_filename};
 use crate::indexer::{
-    search_indexers_scheduled_with_hooks, IndexerQuotaCheckFactory, IndexerQuotaSkipped,
-    IndexerSearchQuotaDecision,
+    search_indexers_query_scheduled_with_hooks, test_indexer_detailed_scheduled_with_check,
+    IndexerQuotaCheckFactory, IndexerQuotaSkipped, IndexerSearchQuery, IndexerSearchQuotaDecision,
+    IndexerTestResult,
 };
 use crate::origin_rate_limit::OriginKey;
 use crate::rss::{fetch_rss_feed_detailed_scheduled_tracked, ParsedRssEntry};
@@ -1280,6 +1281,17 @@ impl NzbEngine {
         offset: usize,
         limit: usize,
     ) -> IndexerSearchResponse {
+        let structured = IndexerSearchQuery::simple(query, category);
+        self.search_indexers_query(&structured, offset, limit).await
+    }
+
+    /// Search configured Newznab indexers using a validated structured [`IndexerSearchQuery`].
+    pub async fn search_indexers_query(
+        &self,
+        query: &IndexerSearchQuery,
+        offset: usize,
+        limit: usize,
+    ) -> IndexerSearchResponse {
         let cfg = self.config_snapshot();
         let live_config = Arc::clone(&self.config);
         let shutdown_flag = Arc::clone(&self.shutdown_requested);
@@ -1370,10 +1382,9 @@ impl NzbEngine {
                 }
             }
         });
-        search_indexers_scheduled_with_hooks(
+        search_indexers_query_scheduled_with_hooks(
             &cfg,
             query,
-            category,
             offset,
             limit,
             Some(&self.http_scheduler),
@@ -1381,6 +1392,66 @@ impl NzbEngine {
             DEFAULT_SEARCH_BUDGET,
             Some(check_factory),
             Some(quota_factory),
+        )
+        .await
+    }
+
+    /// Probe a single enabled saved indexer's Newznab `t=caps` capabilities through the shared
+    /// per-origin HTTP scheduler with a live [`PreSendCheck`], without consuming search quota.
+    pub async fn probe_indexer_caps(
+        &self,
+        idx: &IndexerConfig,
+    ) -> std::result::Result<IndexerTestResult, String> {
+        let cfg = self.config_snapshot();
+        if !cfg.search_enabled {
+            return Err("Global indexer search is disabled".to_string());
+        }
+        let live_cfg = Arc::clone(&self.config);
+        let shutdown = Arc::clone(&self.shutdown_requested);
+        let expected_id = idx.id.clone();
+        let expected_name = idx.name.clone();
+        let expected_url = idx.url.clone();
+        let expected_key = idx.api_key.clone();
+        let expected_ver = idx.credential_version;
+        let expected_rev = idx.revision;
+        let pre_send_check: crate::http_redirect::PreSendCheck = Arc::new(move || {
+            if shutdown.load(Ordering::SeqCst) {
+                return Err("Caps probe cancelled".to_string());
+            }
+            let cfg_guard = live_cfg.lock();
+            if !cfg_guard.search_enabled {
+                return Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.to_string());
+            }
+            let live_idx = if !expected_id.is_empty() {
+                cfg_guard
+                    .indexers
+                    .iter()
+                    .find(|i| !i.id.is_empty() && i.id == expected_id)
+            } else {
+                cfg_guard
+                    .indexers
+                    .iter()
+                    .find(|i| i.name.eq_ignore_ascii_case(&expected_name))
+            };
+            match live_idx {
+                Some(cur)
+                    if cur.enabled
+                        && cur.credential_version == expected_ver
+                        && cur.revision == expected_rev
+                        && cur.url == expected_url
+                        && cur.api_key == expected_key =>
+                {
+                    Ok(())
+                }
+                _ => Err(crate::fetch_source::MANAGED_INDEXER_CHANGED_MSG.to_string()),
+            }
+        });
+        test_indexer_detailed_scheduled_with_check(
+            &cfg,
+            idx,
+            Some(self.http_scheduler.as_ref()),
+            Some(&self.shutdown_notify),
+            Some(pre_send_check),
         )
         .await
     }
