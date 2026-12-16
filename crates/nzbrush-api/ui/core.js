@@ -1324,6 +1324,7 @@
       if (pop.contains(ev.target)) return;
       const t = menuTrigger(activeMenu || { trigger, key });
       if (t && t.contains(ev.target)) return;
+      if (t && t._selectLabels && t._selectLabels.some((lab) => lab.contains(ev.target))) return;
       closeMenu(false);
     };
     const onScroll = (ev) => {
@@ -1414,6 +1415,7 @@
 
   function enhanceSelect(sel) {
     if (sel._selectTrigger || sel.multiple || sel.size > 1 || sel.hasAttribute("data-native")) return;
+    const labels = Array.from(sel.labels || []);
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "plain select-trigger";
@@ -1424,7 +1426,7 @@
     if (sel.id) trigger.dataset.menuKey = `select:${sel.id}`;
     // Name the trigger after the select's label (a wrapping label.field names it by its
     // <span>, so the option texts inside the label are not read as part of the name).
-    const nameIds = Array.from(sel.labels || []).map((lab) => {
+    const nameIds = labels.map((lab) => {
       const target = lab.contains(sel) ? lab.querySelector(":scope > span") || lab : lab;
       if (!target.id) target.id = `select-label-${++selectSeq}`;
       return target.id;
@@ -1433,10 +1435,14 @@
     else if (sel.getAttribute("aria-label")) trigger.setAttribute("aria-label", sel.getAttribute("aria-label"));
 
     sel._selectTrigger = trigger;
+    trigger._selectLabels = labels;
     sel.classList.add("select-native");
     sel.tabIndex = -1;
     sel.setAttribute("aria-hidden", "true");
-    sel.insertAdjacentElement("afterend", trigger);
+    // Insert the visible trigger BEFORE the hidden <select> so a wrapping <label>
+    // targets the custom button as its labeled control instead of popping up the
+    // native OS <select> menu when clicking the label title.
+    sel.insertAdjacentElement("beforebegin", trigger);
     syncSelectTrigger(sel);
 
     // Code that sets .value / .selectedIndex directly must still update the trigger.
@@ -1471,7 +1477,28 @@
         openSelectList(sel);
       }
     });
-    // A <label for> click focuses the hidden select; hand focus to what the user sees.
+    // Explicit <label for="sel-id"> still targets the hidden <select>; intercept so it
+    // opens the themed dropdown instead of triggering any native control behavior.
+    for (const lab of labels) {
+      if (lab.htmlFor && lab.htmlFor === sel.id) {
+        lab.addEventListener("click", (ev) => {
+          if (trigger.contains(ev.target)) return;
+          ev.preventDefault();
+          trigger.focus();
+          openSelectList(sel);
+        });
+      }
+    }
+    // Never allow programmatic focus or synthetic clicks on the hidden <select> to
+    // open a native OS dropdown; always route to the visible custom trigger.
+    sel.focus = () => trigger.focus();
+    sel.addEventListener("mousedown", (ev) => ev.preventDefault());
+    sel.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      trigger.focus();
+      openSelectList(sel);
+    });
     sel.addEventListener("focus", () => trigger.focus());
   }
 
@@ -1567,7 +1594,7 @@
       }
       if (ev.key === "Tab") {
         const focusables = dialog.querySelectorAll(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]):not(.select-native), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
         );
         if (!focusables.length) return;
         const first = focusables[0];
@@ -1590,7 +1617,7 @@
     activeModal = { backdrop, prevFocus, onKeyDown, onClose };
 
     // Move focus inside modal
-    const firstInput = dialog.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])");
+    const firstInput = dialog.querySelector("input:not([disabled]), select:not([disabled]):not(.select-native), textarea:not([disabled]), button:not([disabled])");
     if (firstInput) firstInput.focus();
     return dialog;
   }

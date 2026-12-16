@@ -2467,20 +2467,11 @@ pre.log-box {
 
 /* ------------------------------------------------------ custom select -- */
 
-/* The real <select> stays for ids, labels, values and change events, but is never
-   painted: .select-trigger (core.js enhanceSelect) is what the user sees. !important
-   beats the inline widths some selects carry, which the trigger copies instead. */
+/* The real <select> stays in the DOM for ids, values, FormData and change events,
+   but is never rendered (display:none prevents any browser from ever opening a native
+   OS popup via label activation or stray events). .select-trigger is what users see. */
 select.select-native {
-  position: absolute !important;
-  width: 1px !important;
-  height: 1px !important;
-  min-height: 0 !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  opacity: 0;
-  pointer-events: none;
-  clip-path: inset(50%);
+  display: none !important;
 }
 
 /* Field chrome comes from the shared input rules above; this adds the layout. The
