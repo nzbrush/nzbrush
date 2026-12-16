@@ -295,6 +295,7 @@ mod tests {
         IndexerConfig {
             id: "idx-uuid-1".into(),
             credential_version: ver,
+            revision: 1,
             name: "sample-idx".into(),
             url: url.into(),
             api_key: key.into(),

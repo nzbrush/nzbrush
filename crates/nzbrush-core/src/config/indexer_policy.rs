@@ -22,6 +22,8 @@ pub struct IndexerConfig {
     pub id: String,
     #[serde(default)]
     pub credential_version: u64,
+    #[serde(default)]
+    pub revision: u64,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -37,6 +39,7 @@ impl Default for IndexerConfig {
         Self {
             id: String::new(),
             credential_version: 0,
+            revision: 0,
             name: String::new(),
             url: String::new(),
             api_key: String::new(),
@@ -81,6 +84,8 @@ pub struct IndexerFormInput {
     pub categories: Option<Vec<String>>,
     /// Optimistic concurrency guard checked against `existing.credential_version`.
     pub expected_version: Option<u64>,
+    /// Optimistic concurrency guard checked against `existing.revision` across all fields.
+    pub expected_revision: Option<u64>,
     /// True when the caller submitted `SECRET_MASK` as the API key value.
     pub submitted_masked_key: bool,
 }
@@ -281,6 +286,27 @@ fn check_expected_version(
     Ok(())
 }
 
+fn check_expected_revision(
+    name: &str,
+    existing: Option<&IndexerConfig>,
+    expected_revision: Option<u64>,
+) -> std::result::Result<(), IndexerPolicyError> {
+    if let Some(expected) = expected_revision {
+        let actual = existing.map(|e| e.revision);
+        if actual != Some(expected) {
+            return Err(IndexerPolicyError::Conflict(match actual {
+                Some(cur) => format!(
+                    "Indexer '{name}' was modified concurrently (expected revision {expected}, current {cur})"
+                ),
+                None => format!(
+                    "Indexer '{name}' no longer exists (expected revision {expected})"
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve an indexer save mutation according to the unified 5-row credential binding table.
 pub fn resolve_indexer_save(
     existing: Option<&IndexerConfig>,
@@ -295,6 +321,7 @@ pub fn resolve_indexer_save(
     }
 
     check_expected_version(name, existing, input.expected_version)?;
+    check_expected_revision(name, existing, input.expected_revision)?;
 
     let Some(ex) = existing else {
         if input.submitted_masked_key {
@@ -315,6 +342,7 @@ pub fn resolve_indexer_save(
         let indexer = IndexerConfig {
             id: Uuid::new_v4().to_string(),
             credential_version: next_version(),
+            revision: 1,
             name: name.to_string(),
             url,
             api_key,
@@ -372,11 +400,13 @@ pub fn resolve_indexer_save(
     } else {
         ex.credential_version
     };
+    let revision = ex.revision.saturating_add(1).max(1);
 
     Ok(IndexerSaveResolution {
         indexer: IndexerConfig {
             id,
             credential_version,
+            revision,
             name: name.to_string(),
             url: new_url,
             api_key,
@@ -406,6 +436,7 @@ pub fn resolve_indexer_test_draft(
     }
 
     check_expected_version(name, existing, input.expected_version)?;
+    check_expected_revision(name, existing, input.expected_revision)?;
 
     let Some(ex) = existing else {
         if input.submitted_masked_key {
@@ -426,6 +457,7 @@ pub fn resolve_indexer_test_draft(
         return Ok(IndexerConfig {
             id: String::new(),
             credential_version: 0,
+            revision: 0,
             name: name.to_string(),
             url,
             api_key,
@@ -459,6 +491,7 @@ pub fn resolve_indexer_test_draft(
     Ok(IndexerConfig {
         id: ex.id.clone(),
         credential_version: ex.credential_version,
+        revision: ex.revision,
         name: name.to_string(),
         url: effective_url,
         api_key,
@@ -490,7 +523,8 @@ fn strip_url_userinfo(base: &str) -> String {
 }
 
 /// Normalize loaded indexers in-place:
-/// - Ensure every indexer has a unique non-empty UUID `id` and `credential_version >= 1`.
+/// - Ensure every indexer has a unique non-empty UUID `id`, `credential_version >= 1`,
+///   and `revision >= 1`.
 /// - Advance `version_counter` to at least the maximum assigned version.
 /// - Clear any literal `SECRET_MASK` stored in `api_key`.
 /// - Migrate legacy embedded sensitive query params (and strip userinfo/fragments) from `url`,
@@ -523,6 +557,10 @@ pub fn normalize_indexer_list(indexers: &mut [IndexerConfig], version_counter: &
         if idx.credential_version == 0 {
             *version_counter = (*version_counter).saturating_add(1).max(1);
             idx.credential_version = *version_counter;
+            changed = true;
+        }
+        if idx.revision == 0 {
+            idx.revision = 1;
             changed = true;
         }
 
@@ -605,6 +643,7 @@ mod tests {
         IndexerConfig {
             id: "11111111-1111-4111-8111-111111111111".into(),
             credential_version: version,
+            revision: 1,
             name: "idx-a".into(),
             url: url.into(),
             api_key: api_key.into(),
@@ -720,11 +759,13 @@ mod tests {
                 enabled: Some(false),
                 categories: None,
                 expected_version: Some(3),
+                expected_revision: Some(1),
                 submitted_masked_key: masked,
             };
             let saved = resolve_indexer_save(Some(&ex), &input, || 99).unwrap();
             assert_eq!(saved.indexer.api_key, "FAKE-KEY-A");
             assert_eq!(saved.indexer.credential_version, 3);
+            assert_eq!(saved.indexer.revision, 2);
             assert!(!saved.key_cleared);
             assert!(!saved.url_changed);
 
@@ -748,6 +789,7 @@ mod tests {
                 enabled: None,
                 categories: None,
                 expected_version: Some(3),
+                expected_revision: Some(1),
                 submitted_masked_key: false,
             };
             let saved = resolve_indexer_save(Some(&ex), &input_r2, || 4).unwrap();
@@ -799,24 +841,28 @@ mod tests {
             enabled: None,
             categories: None,
             expected_version: Some(3),
+            expected_revision: Some(1),
             submitted_masked_key: false,
         };
         let saved_r5 = resolve_indexer_save(Some(&ex), &input_r5, || 7).unwrap();
         assert_eq!(saved_r5.indexer.api_key, "");
         assert_eq!(saved_r5.indexer.credential_version, 7);
+        assert_eq!(saved_r5.indexer.revision, 2);
         assert!(saved_r5.key_cleared);
         let draft_r5 = resolve_indexer_test_draft(Some(&ex), &input_r5).unwrap();
         assert_eq!(draft_r5.api_key, "");
 
-        // Row 5 on already-empty key keeps version unchanged.
+        // Row 5 on already-empty key keeps version unchanged while bumping revision.
         let empty_ex = sample_existing("http://127.0.0.1:9001/api", "", 7);
         let input_r5_empty = IndexerFormInput {
             expected_version: Some(7),
+            expected_revision: Some(1),
             ..input_r5
         };
         let saved_empty = resolve_indexer_save(Some(&empty_ex), &input_r5_empty, || 8).unwrap();
         assert!(!saved_empty.key_cleared);
         assert_eq!(saved_empty.indexer.credential_version, 7);
+        assert_eq!(saved_empty.indexer.revision, 2);
     }
 
     #[test]
@@ -828,6 +874,7 @@ mod tests {
             enabled: None,
             categories: None,
             expected_version: None,
+            expected_revision: None,
             submitted_masked_key: true,
         };
         assert!(matches!(
@@ -847,10 +894,33 @@ mod tests {
             enabled: Some(false),
             categories: None,
             expected_version: Some(3),
+            expected_revision: None,
             submitted_masked_key: false,
         };
         assert!(matches!(
             resolve_indexer_save(Some(&ex), &stale, || 5),
+            Err(IndexerPolicyError::Conflict(_))
+        ));
+
+        // Pure non-credential edits bump revision without bumping credential_version,
+        // and stale expected_revision is rejected even when credential_version matches.
+        let toggle_input = IndexerFormInput {
+            name: "idx-a".into(),
+            url: None,
+            key_intent: IndexerKeyIntent::Keep,
+            enabled: Some(false),
+            categories: Some(vec!["5000".into()]),
+            expected_version: Some(4),
+            expected_revision: Some(1),
+            submitted_masked_key: false,
+        };
+        let toggled = resolve_indexer_save(Some(&ex), &toggle_input, || 99).unwrap();
+        assert_eq!(toggled.indexer.credential_version, 4);
+        assert_eq!(toggled.indexer.revision, 2);
+        assert!(!toggled.indexer.enabled);
+        assert_eq!(toggled.indexer.categories, vec!["5000".to_string()]);
+        assert!(matches!(
+            resolve_indexer_save(Some(&toggled.indexer), &toggle_input, || 100),
             Err(IndexerPolicyError::Conflict(_))
         ));
     }
@@ -862,6 +932,7 @@ mod tests {
             IndexerConfig {
                 id: String::new(),
                 credential_version: 0,
+                revision: 0,
                 name: "legacy1".into(),
                 url: "http://127.0.0.1:8080/api?z=1&apikey=LEGACY-1&a=2".into(),
                 api_key: String::new(),
@@ -872,6 +943,7 @@ mod tests {
             IndexerConfig {
                 id: String::new(),
                 credential_version: 0,
+                revision: 0,
                 name: "legacy2".into(),
                 url: "http://user:pw@127.0.0.1:8080/api?apikey=A&token=B&keep=ok#frag".into(),
                 api_key: String::new(),
@@ -882,6 +954,7 @@ mod tests {
             IndexerConfig {
                 id: String::new(),
                 credential_version: 5,
+                revision: 0,
                 name: "legacy3".into(),
                 url: "http://127.0.0.1:8080/api?apikey=**********".into(),
                 api_key: SECRET_MASK.into(),
@@ -896,13 +969,16 @@ mod tests {
         assert_eq!(indexers[0].api_key, "LEGACY-1");
         assert!(!indexers[0].id.is_empty());
         assert!(indexers[0].credential_version >= 1);
+        assert_eq!(indexers[0].revision, 1);
 
         assert_eq!(indexers[1].url, "http://127.0.0.1:8080/api?keep=ok");
         assert_eq!(indexers[1].api_key, "");
         assert!(!indexers[1].id.is_empty());
+        assert_eq!(indexers[1].revision, 1);
 
         assert_eq!(indexers[2].url, "http://127.0.0.1:8080/api");
         assert_eq!(indexers[2].api_key, "");
+        assert_eq!(indexers[2].revision, 1);
         assert!(counter >= indexers[0].credential_version);
         assert!(counter >= indexers[1].credential_version);
         assert!(counter >= indexers[2].credential_version);

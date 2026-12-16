@@ -715,6 +715,7 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             enabled: Some(true),
             categories: None,
             expected_version: None,
+            expected_revision: None,
             submitted_masked_key: false,
         })
         .unwrap();
@@ -749,6 +750,7 @@ async fn auth_errors_and_newznab_xml_quota_errors_behave_correctly_and_recover_o
             enabled: Some(true),
             categories: None,
             expected_version: None,
+            expected_revision: None,
             submitted_masked_key: false,
         })
         .unwrap();

@@ -829,6 +829,7 @@ mod tests {
         cfg.indexers.push(IndexerConfig {
             id: "idx-1".into(),
             credential_version: 1,
+            revision: 1,
             name: "main".into(),
             url: "https://idx.example/api".into(),
             api_key: "SentinelKey_9481!+Spec".into(),
@@ -906,6 +907,7 @@ mod tests {
         cfg.indexers.push(IndexerConfig {
             id: "idx-1".into(),
             credential_version: 2,
+            revision: 1,
             name: "idx1".into(),
             url: "https://idx.example/api".into(),
             api_key: "IdxSecretKey!".into(),
@@ -966,6 +968,7 @@ mod tests {
         cfg.indexers.push(IndexerConfig {
             id: "idx-a".into(),
             credential_version: 2,
+            revision: 1,
             name: "alpha".into(),
             url: "https://alpha.example/api".into(),
             api_key: "FakeKeyA_9001!".into(),
@@ -1004,6 +1007,7 @@ mod tests {
         copied_ref.indexers.push(IndexerConfig {
             id: "idx-b".into(),
             credential_version: 2,
+            revision: 1,
             name: "beta".into(),
             url: "https://beta.example/api".into(),
             api_key: sec_ref.clone(),

@@ -90,7 +90,7 @@
     });
   }
 
-  function confirmConfigDelete({ entityLabel, displayName, mode, params, triggerEl, onDeleted = null }) {
+  function confirmConfigDelete({ entityLabel, displayName, mode, params, triggerEl, onDeleted = null, conflictMsg = null }) {
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
@@ -110,10 +110,17 @@
           onClick: async () => {
             const r = await APP.apiRequest(mode, params, { method: "POST" });
             if (!r.ok) {
-              const msg = r.error || I18N.t("Failed to delete {name}", { name: displayName });
+              const msg =
+                r.httpStatus === 409 && conflictMsg
+                  ? conflictMsg
+                  : r.error || I18N.t("Failed to delete {name}", { name: displayName });
               const fb = document.getElementById("cfg-del-feedback");
               if (fb) fb.textContent = msg;
               APP.showToast(msg, "danger", true);
+              if (r.httpStatus === 409) {
+                await APP.refreshActiveView(true);
+                return false;
+              }
               return true;
             }
             if (typeof onDeleted === "function") await onDeleted();
@@ -1310,7 +1317,12 @@
   /* ==================== 10. INDEXERS ==================== */
   function clearIndexerSecretInput() {
     const el = document.getElementById("idx-key");
-    if (el) el.value = "";
+    if (el) {
+      el.value = "";
+      el.disabled = false;
+    }
+    const chk = document.getElementById("idx-clear-key");
+    if (chk) chk.checked = false;
   }
 
   function renderIndexers(host, cfg, lockBanner) {
@@ -1322,6 +1334,7 @@
         name: editingRecord.name,
         originalUrl: String(editingRecord.url || "").trim(),
         credentialVersion: editingRecord.credential_version,
+        revision: editingRecord.revision,
         apiKeyConfigured: Boolean(editingRecord.api_key_configured),
       };
     } else if (editingIndexer) {
@@ -1348,6 +1361,7 @@
             const configured = Boolean(i.api_key_configured);
             const iname = esc(i.name);
             const ver = i.credential_version != null ? String(i.credential_version) : "";
+            const rev = i.revision != null ? String(i.revision) : "";
             return `
             <tr>
               <td data-label="${esc(I18N.t("Name"))}" class="job-title">${iname}</td>
@@ -1358,8 +1372,8 @@
                 <div class="action-group">
                   <button type="button" class="secondary sm" data-idx-edit="${iname}">${esc(I18N.t("editJob"))}</button>
                   <button type="button" class="secondary sm" data-idx-test="${iname}">${esc(I18N.t("Test"))}</button>
-                  <button type="button" class="secondary sm" data-idx-toggle="${iname}" data-en="${i.enabled ? "1" : "0"}" data-ver="${esc(ver)}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
-                  <button type="button" class="secondary danger sm" data-idx-del="${iname}">${esc(I18N.t("delete"))}</button>
+                  <button type="button" class="secondary sm" data-idx-toggle="${iname}" data-en="${i.enabled ? "1" : "0"}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${i.enabled ? I18N.t("Disable") : I18N.t("Enable")}</button>
+                  <button type="button" class="secondary danger sm" data-idx-del="${iname}" data-ver="${esc(ver)}" data-rev="${esc(rev)}">${esc(I18N.t("delete"))}</button>
                 </div>
               </td>
             </tr>`;
@@ -1414,19 +1428,16 @@
     const clearChk = document.getElementById("idx-clear-key");
     const urlBanner = document.getElementById("idx-url-change-banner");
 
-    let urlChangedPrev = false;
+    let lastObservedUrl = editingIndexer ? editingIndexer.originalUrl : "";
     const syncUrlChangeNotice = () => {
-      if (!editingIndexer || !urlInput) return;
-      const changed = urlInput.value.trim() !== editingIndexer.originalUrl;
-      if (changed && !urlChangedPrev) {
-        if (keyInput) {
-          keyInput.value = "";
-          keyInput.disabled = false;
-        }
-        if (clearChk) clearChk.checked = false;
+      if (!urlInput) return;
+      const currentUrl = String(urlInput.value || "").trim();
+      if (currentUrl !== lastObservedUrl) {
+        clearIndexerSecretInput();
+        lastObservedUrl = currentUrl;
       }
-      urlChangedPrev = changed;
-      if (urlBanner) {
+      if (editingIndexer && urlBanner) {
+        const changed = currentUrl !== editingIndexer.originalUrl;
         if (changed) {
           urlBanner.hidden = false;
           urlBanner.innerHTML = `<div class="banner warn" role="status"><span>${esc(
@@ -1440,8 +1451,9 @@
         }
       }
     };
-    if (urlInput && editingIndexer) {
+    if (urlInput) {
       urlInput.addEventListener("input", syncUrlChangeNotice);
+      urlInput.addEventListener("change", syncUrlChangeNotice);
     }
     if (clearChk && keyInput) {
       clearChk.addEventListener("change", () => {
@@ -1459,6 +1471,9 @@
       if (editingIndexer && editingIndexer.credentialVersion != null) {
         p.expected_version = String(editingIndexer.credentialVersion);
       }
+      if (editingIndexer && editingIndexer.revision != null) {
+        p.expected_revision = String(editingIndexer.revision);
+      }
       const kVal = keyInput ? keyInput.value : "";
       const clearChecked = Boolean(clearChk && clearChk.checked);
       if (clearChecked) {
@@ -1475,20 +1490,27 @@
       await APP.refreshActiveView(true);
     });
 
-    bindPostForm(idxForm, "set_indexer", {
-      params: buildIndexerParams,
-      refreshOnError: false,
-      okMsg: (r) => (r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved.")),
-      errMsg: (r) =>
-        r.httpStatus === 409
-          ? I18N.t("Indexer was modified elsewhere. Refresh and try again.")
-          : r.error || I18N.t("Failed to save indexer"),
-      onSuccess: () => {
+    if (idxForm) {
+      idxForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const r = await APP.apiRequest("set_indexer", buildIndexerParams(), { method: "POST" });
+        if (!r.ok) {
+          if (r.httpStatus === 409) {
+            clearIndexerSecretInput();
+            APP.showToast(I18N.t("Indexer was modified elsewhere. Refresh and try again."), "danger", true);
+            await APP.refreshActiveView(true);
+          } else {
+            APP.showToast(r.error || I18N.t("Failed to save indexer"), "danger", true);
+          }
+          return;
+        }
         clearIndexerSecretInput();
         editingIndexer = null;
         lastConfigHash = null;
-      },
-    });
+        APP.showToast(r.data && r.data.notice ? r.data.notice : I18N.t("Indexer saved."), "ok");
+        await APP.refreshActiveView(true);
+      });
+    }
 
     APP.bindActionButtons(host, [
       {
@@ -1520,6 +1542,7 @@
             name: rec.name,
             originalUrl: String(rec.url || "").trim(),
             credentialVersion: rec.credential_version,
+            revision: rec.revision,
             apiKeyConfigured: Boolean(rec.api_key_configured),
           };
           invalidateAndRender();
@@ -1532,9 +1555,16 @@
           const out = document.getElementById("idx-test-out");
           out.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Testing indexer draft (configuration will NOT be modified)..."))}</span></div>`;
           const r = await APP.apiRequest("test_indexer", buildIndexerParams(), { method: "POST" });
-          out.innerHTML = r.ok
-            ? `<div class="banner ok" role="status"><span>${esc(r.data.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
-            : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+          if (!r.ok && r.httpStatus === 409) {
+            const msg = I18N.t("Indexer was modified elsewhere. Refresh and try again.");
+            out.innerHTML = `<div class="banner danger" role="alert"><span>${esc(msg)}</span></div>`;
+            APP.showToast(msg, "danger", true);
+            await APP.refreshActiveView(true);
+          } else {
+            out.innerHTML = r.ok
+              ? `<div class="banner ok" role="status"><span>${esc(r.data.message)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`
+              : `<div class="banner danger" role="alert"><span>${esc(I18N.t("Test failed"))}: ${esc(r.error)} (${esc(I18N.t("Configuration unchanged"))})</span></div>`;
+          }
           btn.disabled = false;
         },
       },
@@ -1551,6 +1581,7 @@
         onClick: async (b) => {
           const p = { name: b.dataset.idxToggle, enabled: b.dataset.en === "1" ? "0" : "1" };
           if (b.dataset.ver) p.expected_version = b.dataset.ver;
+          if (b.dataset.rev) p.expected_revision = b.dataset.rev;
           const r = await APP.apiRequest("set_indexer", p, { method: "POST" });
           if (!r.ok) {
             APP.showToast(
@@ -1562,14 +1593,29 @@
           await APP.refreshActiveView(true);
         },
       },
-      delBinding("[data-idx-del]", "idxDel", I18N.t("indexer"), "del_indexer", {
-        onDeleted: (name) => {
-          if (editingIndexer && editingIndexer.name === name) {
-            clearIndexerSecretInput();
-            editingIndexer = null;
-          }
+      {
+        selector: "[data-idx-del]",
+        onClick: (btn) => {
+          const val = btn.dataset.idxDel;
+          const params = { name: val };
+          if (btn.dataset.ver) params.expected_version = btn.dataset.ver;
+          if (btn.dataset.rev) params.expected_revision = btn.dataset.rev;
+          confirmConfigDelete({
+            entityLabel: I18N.t("indexer"),
+            displayName: val,
+            mode: "del_indexer",
+            params,
+            triggerEl: btn,
+            conflictMsg: I18N.t("Indexer was modified elsewhere. Refresh and try again."),
+            onDeleted: () => {
+              if (editingIndexer && editingIndexer.name === val) {
+                clearIndexerSecretInput();
+                editingIndexer = null;
+              }
+            },
+          });
         },
-      }),
+      },
     ]);
   }
 
@@ -1798,7 +1844,9 @@
       editingIndexer = null;
     }
 
-    const editingIdxSig = editingIndexer ? `${editingIndexer.name}|${editingIndexer.credentialVersion}` : "";
+    const editingIdxSig = editingIndexer
+      ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
+      : "";
     const curHash = `${I18N.getLang()}|${sec}|${JSON.stringify(cfg)}|${editingServerName}|${editingCatName}|${editingRssName}|${editingIdxSig}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}|${JSON.stringify(st.specialMeta || [])}|${(st.notificationsLog || []).length}|${(st.sessions || []).length}`;
     if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     lastRenderedSection = sec;

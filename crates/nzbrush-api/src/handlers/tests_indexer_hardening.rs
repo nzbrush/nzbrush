@@ -589,6 +589,7 @@ async fn test_indexer_concurrency_stale_version_delete_recreate_and_restore() {
     legacy_cfg.indexers = vec![IndexerConfig {
         id: id1.clone(),
         credential_version: 1,
+        revision: 9,
         name: "race-idx".into(),
         url: format!(
             "{}?foo=1&apikey=RESTORED-LEGACY-KEY&bar=2",
@@ -619,12 +620,148 @@ async fn test_indexer_concurrency_stale_version_delete_recreate_and_restore() {
     assert_eq!(restored_idx.api_key, "RESTORED-LEGACY-KEY");
     assert_ne!(restored_idx.id, id1);
     assert_ne!(restored_idx.id, id2);
+    assert_eq!(
+        restored_idx.revision, 1,
+        "restored indexers must start with a clean revision = 1"
+    );
     assert!(
         restored_idx.credential_version > v_recreated,
         "restored version {} must be strictly above pre-restore version {}",
         restored_idx.credential_version,
         v_recreated
     );
+}
+
+#[tokio::test]
+async fn test_indexer_revision_optimistic_concurrency_covers_non_credential_fields_and_delete() {
+    let srv_a = MockIndexerServer::spawn("A").await;
+    let api = TestApiHarness::new(false).await;
+    let url_a = srv_a.url("/api");
+
+    // Create indexer -> starts at revision 1 and exposes revision in set_indexer & get_config.
+    let created = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("url", &url_a),
+                ("api_key", FAKE_KEY_A),
+                ("categories", "2000"),
+            ],
+        )
+        .await;
+    assert_eq!(created["status"], true);
+    let initial_cred_ver = created["indexer"]["credential_version"].as_u64().unwrap();
+    assert_eq!(created["indexer"]["revision"], 1);
+
+    let cfg_json = api.get_json("mode=get_config&section=indexers").await;
+    let cfg_idx = &cfg_json["config"]["indexers"][0];
+    assert_eq!(cfg_idx["revision"], 1);
+    assert_eq!(cfg_idx["credential_version"], initial_cred_ver);
+
+    // Client 1 toggles enabled=false with expected_revision=1 -> 200 OK, revision=2,
+    // while credential_version stays unchanged!
+    let toggled = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("enabled", "0"),
+                ("expected_revision", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(toggled["status"], true);
+    assert_eq!(toggled["indexer"]["enabled"], false);
+    assert_eq!(toggled["indexer"]["revision"], 2);
+    assert_eq!(
+        toggled["indexer"]["credential_version"], initial_cred_ver,
+        "pure enable/disable toggle must NOT bump credential_version"
+    );
+
+    // Client 2 (still on stale revision=1, even with current credential_version) attempts:
+    // 1) Toggle enabled=true -> HTTP 409 Conflict
+    let stale_toggle = api
+        .post_form_resp(
+            "mode=set_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("enabled", "1"),
+                ("expected_version", &initial_cred_ver.to_string()),
+                ("expected_revision", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(stale_toggle.status(), reqwest::StatusCode::CONFLICT);
+    assert!(!api.engine.config_snapshot().indexers[0].enabled);
+
+    // 2) Edit categories -> HTTP 409 Conflict
+    let stale_cats = api
+        .post_form_resp(
+            "mode=set_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("categories", "5000,5040"),
+                ("expected_revision", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(stale_cats.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        api.engine.config_snapshot().indexers[0].categories,
+        vec!["2000".to_string()]
+    );
+
+    // 3) Delete with stale expected_revision=1 -> HTTP 409 Conflict
+    let stale_del = api
+        .post_form_resp(
+            "mode=del_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("expected_version", &initial_cred_ver.to_string()),
+                ("expected_revision", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(stale_del.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(api.engine.config_snapshot().indexers.len(), 1);
+    assert!(!api.engine.config_snapshot().indexers[0].enabled);
+
+    // Category edit with fresh expected_revision=2 succeeds -> revision=3, credential_version unchanged.
+    let updated_cats = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "rev-idx"),
+                ("categories", "5000,5040"),
+                ("expected_revision", "2"),
+            ],
+        )
+        .await;
+    assert_eq!(updated_cats["status"], true);
+    assert_eq!(updated_cats["indexer"]["revision"], 3);
+    assert_eq!(
+        updated_cats["indexer"]["credential_version"],
+        initial_cred_ver
+    );
+
+    // Delete with stale expected_revision=2 fails -> 409, fresh expected_revision=3 succeeds -> 200.
+    let stale_del_2 = api
+        .post_form_resp(
+            "mode=del_indexer",
+            &[("name", "rev-idx"), ("expected_revision", "2")],
+        )
+        .await;
+    assert_eq!(stale_del_2.status(), reqwest::StatusCode::CONFLICT);
+
+    let ok_del = api
+        .post_form_json(
+            "mode=del_indexer",
+            &[("name", "rev-idx"), ("expected_revision", "3")],
+        )
+        .await;
+    assert_eq!(ok_del["status"], true);
+    assert!(api.engine.config_snapshot().indexers.is_empty());
 }
 
 #[tokio::test]

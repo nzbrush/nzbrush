@@ -777,6 +777,8 @@ fn test_ui_indexer_and_auth_hardening_invariants() {
         "let editingIndexer = null;",
         "api_key_configured",
         "expected_version",
+        "expected_revision",
+        "lastObservedUrl",
         "clear_api_key",
         "btn-idx-cancel-edit",
         "btn-idx-replace-key",

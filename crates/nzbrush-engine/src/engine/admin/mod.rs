@@ -812,11 +812,13 @@ impl NzbEngine {
     }
 
     /// Atomically remove an indexer by name (case-insensitive), verifying `expected_version`
-    /// if supplied, bumping `indexer_version_counter`, persisting to disk first, then publishing.
+    /// and `expected_revision` if supplied, bumping `indexer_version_counter`, persisting to disk
+    /// first, then publishing.
     pub fn remove_indexer_atomic(
         &self,
         name: &str,
         expected_version: Option<u64>,
+        expected_revision: Option<u64>,
     ) -> std::result::Result<bool, IndexerMutationError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -836,6 +838,11 @@ impl NzbEngine {
                         "Indexer '{trimmed}' no longer exists (expected credential_version {expected})"
                     )));
                 }
+                if let Some(expected) = expected_revision {
+                    return Err(IndexerMutationError::Conflict(format!(
+                        "Indexer '{trimmed}' no longer exists (expected revision {expected})"
+                    )));
+                }
                 return Ok(false);
             };
             if let Some(expected) = expected_version {
@@ -843,6 +850,14 @@ impl NzbEngine {
                 if actual != expected {
                     return Err(IndexerMutationError::Conflict(format!(
                         "Indexer '{trimmed}' was modified concurrently (expected credential_version {expected}, current {actual})"
+                    )));
+                }
+            }
+            if let Some(expected) = expected_revision {
+                let actual = cfg.indexers[pos].revision;
+                if actual != expected {
+                    return Err(IndexerMutationError::Conflict(format!(
+                        "Indexer '{trimmed}' was modified concurrently (expected revision {expected}, current {actual})"
                     )));
                 }
             }
@@ -909,6 +924,7 @@ impl NzbEngine {
                 loaded.indexers[i].url = valid_url;
                 loaded.indexers[i].id = uuid::Uuid::new_v4().to_string();
                 loaded.indexers[i].credential_version = next_ver;
+                loaded.indexers[i].revision = 1;
             }
             if loaded.indexers.is_empty() {
                 let _ = loaded.next_indexer_credential_version();
@@ -950,13 +966,15 @@ impl NzbEngine {
             enabled: Some(idx.enabled),
             categories: Some(idx.categories),
             expected_version: None,
+            expected_revision: None,
             submitted_masked_key,
         };
         let _ = self.save_indexer_atomic(input);
     }
 
     pub fn remove_indexer(&self, name: &str) -> bool {
-        self.remove_indexer_atomic(name, None).unwrap_or(false)
+        self.remove_indexer_atomic(name, None, None)
+            .unwrap_or(false)
     }
 
     pub fn delete_job_file(&self, nzo_id: &str, file_index: usize) -> Result<bool> {

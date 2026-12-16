@@ -1106,22 +1106,26 @@ fn parse_optional_bool_strict(
     }
 }
 
+fn parse_optional_u64_param(
+    params: &HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<u64>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("Invalid integer value for '{key}'")),
+    }
+}
+
 fn parse_expected_version_param(
     params: &HashMap<String, String>,
 ) -> std::result::Result<Option<u64>, String> {
-    let parse_one = |key: &str| -> std::result::Result<Option<u64>, String> {
-        match params.get(key) {
-            None => Ok(None),
-            Some(raw) if raw.trim().is_empty() => Ok(None),
-            Some(raw) => raw
-                .trim()
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| format!("Invalid integer value for '{key}'")),
-        }
-    };
-    let ev = parse_one("expected_version")?;
-    let cv = parse_one("credential_version")?;
+    let ev = parse_optional_u64_param(params, "expected_version")?;
+    let cv = parse_optional_u64_param(params, "credential_version")?;
     match (ev, cv) {
         (Some(a), Some(b)) if a != b => Err(
             "Conflicting version parameters: 'expected_version' and 'credential_version' differ"
@@ -1131,6 +1135,12 @@ fn parse_expected_version_param(
         (None, Some(b)) => Ok(Some(b)),
         (None, None) => Ok(None),
     }
+}
+
+fn parse_expected_revision_param(
+    params: &HashMap<String, String>,
+) -> std::result::Result<Option<u64>, String> {
+    parse_optional_u64_param(params, "expected_revision")
 }
 
 fn parse_indexer_form_input(
@@ -1157,6 +1167,7 @@ fn parse_indexer_form_input(
             .collect()
     });
     let expected_version = parse_expected_version_param(params)?;
+    let expected_revision = parse_expected_revision_param(params)?;
 
     Ok(IndexerFormInput {
         name,
@@ -1165,6 +1176,7 @@ fn parse_indexer_form_input(
         enabled,
         categories,
         expected_version,
+        expected_revision,
         submitted_masked_key,
     })
 }
@@ -1217,6 +1229,7 @@ pub(super) fn handle_set_indexer(
                 "indexer": {
                     "id": idx.id,
                     "credential_version": idx.credential_version,
+                    "revision": idx.revision,
                     "name": idx.name,
                     "url": redact_url_secrets(&idx.url),
                     "api_key": mask_secret(&idx.api_key),
@@ -1252,7 +1265,16 @@ pub(super) fn handle_del_indexer(
             );
         }
     };
-    match engine.remove_indexer_atomic(name, expected_version) {
+    let expected_revision = match parse_expected_revision_param(params) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": msg }),
+            );
+        }
+    };
+    match engine.remove_indexer_atomic(name, expected_version, expected_revision) {
         Ok(ok) => (StatusCode::OK, json!({ "status": ok })),
         Err(err) => indexer_mutation_error_response(err),
     }

@@ -274,6 +274,7 @@ fn indexer_to_config_json(idx: &IndexerConfig) -> Value {
     json!({
         "id": idx.id,
         "credential_version": idx.credential_version,
+        "revision": idx.revision,
         "name": idx.name,
         "url": redact_url_secrets(&idx.url),
         "api_key": mask_secret(&idx.api_key),

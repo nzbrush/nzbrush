@@ -901,6 +901,7 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
     crafted.indexers = vec![IndexerConfig {
         id: "old".into(),
         credential_version: 1,
+        revision: 1,
         name: "mask-idx".into(),
         url: srv.url("/api"),
         api_key: SECRET_MASK.into(),
@@ -910,6 +911,7 @@ async fn test_restore_redacted_config_lists_missing_credentials_and_never_reuses
     crafted.indexers.push(IndexerConfig {
         id: "old2".into(),
         credential_version: 1,
+        revision: 1,
         name: "secref-idx".into(),
         url: srv.url("/api"),
         api_key: "sec:deadbeef".into(),
@@ -1170,6 +1172,7 @@ async fn test_cross_admin_dir_config_restore_preserves_live_admin_dir_and_keeps_
         backup_cfg.indexers.push(IndexerConfig {
             id: "old-id".into(),
             credential_version: 1,
+            revision: 1,
             name: "restored-idx".into(),
             url: srv.url("/api"),
             api_key: String::new(),
