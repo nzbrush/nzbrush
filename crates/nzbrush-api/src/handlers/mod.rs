@@ -1710,6 +1710,7 @@ pub(crate) async fn route_api_mode(
             let now_ts = jiff::Timestamp::now().as_second();
             let mut safe_items: Vec<Value> = Vec::with_capacity(res.items.len());
             let mut cacheable_items: Vec<CachedSearchItem> = Vec::with_capacity(res.items.len());
+            let mut all_items_cache_safe = true;
             {
                 let mut token_store = state.search_tokens.lock();
                 token_store.prune_expired(now_ts);
@@ -1724,14 +1725,17 @@ pub(crate) async fn route_api_mode(
                         continue;
                     }
                     let resource = TokenResourceRef::from_download_url(live_idx, &it.download_url);
+                    let mut item_secrets = all_secrets.clone();
+                    item_secrets.extend(collect_url_secret_values(&it.download_url));
+                    if !resource.is_cache_safe(&item_secrets) {
+                        all_items_cache_safe = false;
+                    }
                     let tok = token_store.mint_from_resource(
                         &live_idx.id,
                         live_idx.credential_version,
                         resource.clone(),
                         now_ts,
                     );
-                    let mut item_secrets = all_secrets.clone();
-                    item_secrets.extend(collect_url_secret_values(&it.download_url));
                     let safe_indexer = sanitize_upstream_field(&it.indexer, &item_secrets);
                     let safe_guid = sanitize_search_guid(&it.guid, &item_secrets);
                     let safe_title = sanitize_upstream_field(&it.title, &item_secrets);
@@ -1756,19 +1760,21 @@ pub(crate) async fn route_api_mode(
                         "size_bytes": it.size_bytes,
                         "pub_date": it.pub_date,
                     }));
-                    cacheable_items.push(CachedSearchItem {
-                        indexer_id: live_idx.id.clone(),
-                        credential_version: live_idx.credential_version,
-                        resource,
-                        indexer: safe_indexer,
-                        guid: safe_guid,
-                        title: safe_title,
-                        download_url: safe_url,
-                        thumbnail_url: thumb,
-                        category: safe_category,
-                        size_bytes: it.size_bytes,
-                        pub_date: it.pub_date,
-                    });
+                    if all_items_cache_safe {
+                        cacheable_items.push(CachedSearchItem {
+                            indexer_id: live_idx.id.clone(),
+                            credential_version: live_idx.credential_version,
+                            resource,
+                            indexer: safe_indexer,
+                            guid: safe_guid,
+                            title: safe_title,
+                            download_url: safe_url,
+                            thumbnail_url: thumb,
+                            category: safe_category,
+                            size_bytes: it.size_bytes,
+                            pub_date: it.pub_date,
+                        });
+                    }
                 }
             }
             let safe_errors: Vec<(String, String)> = res
@@ -1795,7 +1801,8 @@ pub(crate) async fn route_api_mode(
                 })
                 .collect();
 
-            if safe_errors.is_empty()
+            if all_items_cache_safe
+                && safe_errors.is_empty()
                 && safe_quota_skipped.is_empty()
                 && enabled_count > 0
                 && post_cfg.search_enabled

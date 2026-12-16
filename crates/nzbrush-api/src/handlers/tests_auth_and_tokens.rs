@@ -2093,3 +2093,329 @@ async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detec
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn test_search_cache_skips_sensitive_resource_urls_and_caches_standard_urls() {
+    use nzbrush_core::state::JobStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const SECRET_KEY: &str = "SENSITIVE_CACHE_GUARD_KEY_8842";
+    const SAMPLE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="a@b.c" date="1700000000" subject="Ubuntu.Guard.ISO (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="128" number="1">seg1@guard.test</segment></segments>
+  </file>
+</nzb>"#;
+
+    let ext_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_base = format!(
+        "http://127.0.0.1:{}",
+        ext_listener.local_addr().unwrap().port()
+    );
+    let ext_nzb_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ext_nzb_hits_srv = Arc::clone(&ext_nzb_hits);
+    let ext_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let ext_nzb_hits = Arc::clone(&ext_nzb_hits_srv);
+            async move {
+                ext_nzb_hits.lock().push(uri.to_string());
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                    SAMPLE_NZB.to_string(),
+                )
+            }
+        }));
+        let _ = axum::serve(ext_listener, app).await;
+    });
+
+    let search_hits = Arc::new(AtomicUsize::new(0));
+    let nzb_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+    let search_hits_srv = Arc::clone(&search_hits);
+    let nzb_hits_srv = Arc::clone(&nzb_hits);
+    let base_srv = base.clone();
+    let ext_base_srv = ext_base.clone();
+    let srv_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let search_hits = Arc::clone(&search_hits_srv);
+            let nzb_hits = Arc::clone(&nzb_hits_srv);
+            let b = base_srv.clone();
+            let ext_b = ext_base_srv.clone();
+            async move {
+                let raw = uri.to_string();
+                let path = uri.path();
+                let q_str = uri.query().unwrap_or("");
+                if path.starts_with("/dl/") || q_str.contains("t=get") {
+                    nzb_hits.lock().push(raw);
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                        SAMPLE_NZB.to_string(),
+                    );
+                }
+
+                search_hits.fetch_add(1, Ordering::SeqCst);
+                let enclosure_url = if q_str.contains("q=path_key_only") {
+                    format!("{b}/dl/{SECRET_KEY}/path_only.nzb")
+                } else if q_str.contains("q=path_key_plus_query") {
+                    format!(
+                        "{b}/dl/{SECRET_KEY}/path_and_query.nzb?t=get&amp;id=2&amp;apikey={SECRET_KEY}"
+                    )
+                } else if q_str.contains("q=signed_param") {
+                    format!("{b}/api?t=get&amp;id=3&amp;apikey={SECRET_KEY}&amp;token=signed123")
+                } else if q_str.contains("q=cross_origin") {
+                    format!("{ext_b}/cdn/ext.nzb?t=get&amp;id=4&amp;apikey={SECRET_KEY}")
+                } else {
+                    let page = if q_str.contains("offset=25") {
+                        "page2"
+                    } else {
+                        "page1"
+                    };
+                    format!("{b}/api?t=get&amp;id={page}&amp;apikey={SECRET_KEY}")
+                };
+
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Release.{q_str}</title>
+      <guid>guid-{q_str}</guid>
+      <enclosure url="{enclosure_url}" length="4096" type="application/x-nzb"/>
+      <category>Apps</category>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let state = ApiState::new(Arc::clone(&engine));
+    let api = TestApiHarness::from_state(tmp, state.clone()).await;
+
+    let set_res = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "guard-idx"),
+                ("url", &format!("{base}/api")),
+                ("api_key", SECRET_KEY),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "50"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(set_res["status"], true, "set_res={set_res}");
+
+    let quota_used = || async {
+        let cfg_j = api.get_json("mode=get_config&section=indexers").await;
+        cfg_j["config"]["indexers"][0]["api_calls_used"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let redeem_and_wait = |token: String| {
+        let api_ref = &api;
+        let engine_ref = &engine;
+        async move {
+            let add = api_ref
+                .post_form_json("mode=addurl", &[("download_token", token.as_str())])
+                .await;
+            assert_eq!(add["status"], true, "addurl failed: {add}");
+            let nzo_id = add["nzo_ids"][0].as_str().unwrap().to_string();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(job)) = engine_ref.get_job(&nzo_id) {
+                    if job.status == JobStatus::Queued {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("job {nzo_id} did not reach Queued");
+        }
+    };
+
+    // 1a. Path-embedded API key download URL (no query apikey -> ExternalUrl): works, NOT cached.
+    let before = search_hits.load(Ordering::SeqCst);
+    let r1 = api
+        .get_json("mode=search_indexers&q=path_key_only&offset=0&limit=25")
+        .await;
+    assert_eq!(r1["status"], true);
+    assert_eq!(r1["search"]["cached"], false);
+    assert!(!r1.to_string().contains(SECRET_KEY));
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 1);
+    let tok = r1["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    redeem_and_wait(tok).await;
+    assert!(nzb_hits
+        .lock()
+        .iter()
+        .any(|u| u.contains(&format!("/dl/{SECRET_KEY}/path_only.nzb"))));
+
+    let r1_repeat = api
+        .get_json("mode=search_indexers&q=path_key_only&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        r1_repeat["search"]["cached"], false,
+        "path-embedded API key page must NOT be cached"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 2);
+
+    // 1b. Path-embedded API key WITH query apikey (KeylessIndexerResource rejected by is_cache_safe):
+    // search succeeds and download token works, NOT cached.
+    let before = search_hits.load(Ordering::SeqCst);
+    let r2 = api
+        .get_json("mode=search_indexers&q=path_key_plus_query&offset=0&limit=25")
+        .await;
+    assert_eq!(r2["status"], true);
+    assert_eq!(r2["search"]["cached"], false);
+    assert!(!r2.to_string().contains(SECRET_KEY));
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 1);
+    let tok = r2["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    redeem_and_wait(tok).await;
+    assert!(nzb_hits
+        .lock()
+        .iter()
+        .any(|u| u.contains(&format!("/dl/{SECRET_KEY}/path_and_query.nzb"))));
+
+    let r2_repeat = api
+        .get_json("mode=search_indexers&q=path_key_plus_query&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        r2_repeat["search"]["cached"], false,
+        "path-embedded API key (with query apikey) page must NOT be cached"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 2);
+
+    // 2. Signed query param download URL (&token=signed123): works, NOT cached.
+    let before = search_hits.load(Ordering::SeqCst);
+    let r3 = api
+        .get_json("mode=search_indexers&q=signed_param&offset=0&limit=25")
+        .await;
+    assert_eq!(r3["status"], true);
+    assert_eq!(r3["search"]["cached"], false);
+    assert!(!r3.to_string().contains(SECRET_KEY));
+    assert!(!r3.to_string().contains("signed123"));
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 1);
+    let tok = r3["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    redeem_and_wait(tok).await;
+    assert!(nzb_hits
+        .lock()
+        .iter()
+        .any(|u| u.contains("token=signed123")));
+
+    let r3_repeat = api
+        .get_json("mode=search_indexers&q=signed_param&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        r3_repeat["search"]["cached"], false,
+        "signed query param page must NOT be cached"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 2);
+
+    // 3. Cross-origin ExternalUrl: works, NOT cached.
+    let before = search_hits.load(Ordering::SeqCst);
+    let r4 = api
+        .get_json("mode=search_indexers&q=cross_origin&offset=0&limit=25")
+        .await;
+    assert_eq!(r4["status"], true);
+    assert_eq!(r4["search"]["cached"], false);
+    assert!(!r4.to_string().contains(SECRET_KEY));
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 1);
+    let tok = r4["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    redeem_and_wait(tok).await;
+    assert!(ext_nzb_hits
+        .lock()
+        .iter()
+        .any(|u| u.contains("/cdn/ext.nzb")));
+
+    let r4_repeat = api
+        .get_json("mode=search_indexers&q=cross_origin&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        r4_repeat["search"]["cached"], false,
+        "cross-origin ExternalUrl page must NOT be cached"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), before + 2);
+    assert_eq!(
+        state.search_cache.lock().len(),
+        0,
+        "no sensitive/external pages may enter search_cache"
+    );
+
+    // 4. Standard same-origin `?t=get&id=...&apikey=...`: STILL cached (Page 1 -> Page 2 -> Page 1).
+    let hits_before_std = search_hits.load(Ordering::SeqCst);
+    let quota_before_std = quota_used().await;
+
+    let std_p1 = api
+        .get_json("mode=search_indexers&q=standard_safe&offset=0&limit=25")
+        .await;
+    assert_eq!(std_p1["status"], true);
+    assert_eq!(std_p1["search"]["cached"], false);
+    assert_eq!(search_hits.load(Ordering::SeqCst), hits_before_std + 1);
+    assert_eq!(quota_used().await, quota_before_std + 1);
+
+    let std_p2 = api
+        .get_json("mode=search_indexers&q=standard_safe&offset=25&limit=25")
+        .await;
+    assert_eq!(std_p2["status"], true);
+    assert_eq!(std_p2["search"]["cached"], false);
+    assert_eq!(search_hits.load(Ordering::SeqCst), hits_before_std + 2);
+    assert_eq!(quota_used().await, quota_before_std + 2);
+
+    let std_p1_cached = api
+        .get_json("mode=search_indexers&q=standard_safe&offset=0&limit=25")
+        .await;
+    assert_eq!(std_p1_cached["status"], true);
+    assert_eq!(
+        std_p1_cached["search"]["cached"], true,
+        "standard same-origin page must still hit search_cache"
+    );
+    assert_eq!(
+        search_hits.load(Ordering::SeqCst),
+        hits_before_std + 2,
+        "cached Page 1 hit must make 0 extra upstream requests"
+    );
+    assert_eq!(
+        quota_used().await,
+        quota_before_std + 2,
+        "cached Page 1 hit must consume 0 extra quota"
+    );
+    assert_eq!(state.search_cache.lock().len(), 2);
+
+    srv_handle.abort();
+    ext_handle.abort();
+}

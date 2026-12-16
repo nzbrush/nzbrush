@@ -10,6 +10,7 @@ use crate::search_tokens::TokenResourceRef;
 use nzbrush_core::config::Config;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use url::Url;
 
 /// Time-to-live for cached search result pages (5 minutes).
 pub const SEARCH_CACHE_TTL_SECS: u64 = 300;
@@ -18,7 +19,7 @@ pub const SEARCH_CACHE_TTL_SECS: u64 = 300;
 pub const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 
 /// Stable fingerprint of a single enabled indexer's search-relevant configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EnabledIndexerFingerprint {
     pub id: String,
     pub name: String,
@@ -29,6 +30,31 @@ pub struct EnabledIndexerFingerprint {
     pub api_limit_enabled: bool,
     pub api_limit_count: Option<u32>,
     pub api_limit_window_hours: Option<u32>,
+}
+
+impl std::fmt::Debug for EnabledIndexerFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url_origin = Url::parse(self.url.trim())
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|host| match u.port() {
+                    Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                    None => format!("{}://{host}", u.scheme()),
+                })
+            })
+            .unwrap_or_else(|| "<redacted>".to_string());
+        f.debug_struct("EnabledIndexerFingerprint")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url_origin", &url_origin)
+            .field("credential_version", &self.credential_version)
+            .field("revision", &self.revision)
+            .field("use_proxy", &self.use_proxy)
+            .field("api_limit_enabled", &self.api_limit_enabled)
+            .field("api_limit_count", &self.api_limit_count)
+            .field("api_limit_window_hours", &self.api_limit_window_hours)
+            .finish()
+    }
 }
 
 /// Stable fingerprint of global search enablement plus all currently enabled indexers.
@@ -97,9 +123,10 @@ impl SearchCacheKey {
 
 /// Pre-scrubbed search result item stored in the in-memory search cache.
 ///
-/// Never holds plaintext indexer API keys; `resource` uses [`TokenResourceRef`] which strips
-/// same-origin API keys from RAM and re-attaches them only upon single-use token redemption.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Never holds plaintext indexer API keys or sensitive/external resource URLs; `resource`
+/// must satisfy `TokenResourceRef::is_cache_safe` (stripping same-origin API keys from RAM
+/// and re-attaching them only upon single-use token redemption).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CachedSearchItem {
     pub indexer_id: String,
     pub credential_version: u64,
@@ -114,6 +141,24 @@ pub struct CachedSearchItem {
     pub pub_date: i64,
 }
 
+impl std::fmt::Debug for CachedSearchItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSearchItem")
+            .field("indexer_id", &self.indexer_id)
+            .field("credential_version", &self.credential_version)
+            .field("resource", &self.resource)
+            .field("indexer", &self.indexer)
+            .field("guid", &"<redacted>")
+            .field("title", &self.title)
+            .field("download_url", &"<redacted>")
+            .field("has_thumbnail_url", &self.thumbnail_url.is_some())
+            .field("category", &self.category)
+            .field("size_bytes", &self.size_bytes)
+            .field("pub_date", &self.pub_date)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedSearchEntry {
     items: Vec<CachedSearchItem>,
@@ -123,12 +168,21 @@ struct CachedSearchEntry {
 }
 
 /// Bounded, TTL-enforced LRU cache for search result pages.
-#[derive(Debug)]
 pub struct SearchResultCache {
     entries: HashMap<SearchCacheKey, CachedSearchEntry>,
     max_capacity: usize,
     ttl: Duration,
     next_seq: u64,
+}
+
+impl std::fmt::Debug for SearchResultCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchResultCache")
+            .field("entries_len", &self.entries.len())
+            .field("max_capacity", &self.max_capacity)
+            .field("ttl", &self.ttl)
+            .finish()
+    }
 }
 
 impl Default for SearchResultCache {
@@ -368,5 +422,62 @@ mod tests {
 
         // After TTL elapses (300s), k1 expires.
         assert!(cache.get_at(&k1, t0 + Duration::from_secs(300)).is_none());
+    }
+
+    #[test]
+    fn debug_impls_redact_urls_and_secrets_on_cached_items_and_cache() {
+        let mut idx = sample_indexer("id-1", "alpha", 1, 1);
+        idx.url = "https://user:pw@idx.example:8443/api?apikey=URL_SECRET_777".into();
+        let cfg = sample_cfg(vec![idx.clone()]);
+
+        let item = CachedSearchItem {
+            indexer_id: idx.id.clone(),
+            credential_version: idx.credential_version,
+            resource: TokenResourceRef::ExternalUrl(
+                "https://cdn.example/dl/EXT_SECRET_111/file.nzb?token=SIGNED_222".into(),
+            ),
+            indexer: idx.name.clone(),
+            guid: "https://idx.example/details/GUID_SECRET_333".into(),
+            title: "Ubuntu.24.04".into(),
+            download_url: "https://idx.example/dl/DL_SECRET_444/file.nzb?sig=SIG_555".into(),
+            thumbnail_url: Some("https://img.example/cover/THUMB_666.jpg".into()),
+            category: "Apps".into(),
+            size_bytes: 1024,
+            pub_date: 1_700_000_000,
+        };
+
+        let item_dbg = format!("{item:?}");
+        for forbidden in [
+            "EXT_SECRET_111",
+            "SIGNED_222",
+            "GUID_SECRET_333",
+            "DL_SECRET_444",
+            "SIG_555",
+            "THUMB_666",
+            "cdn.example",
+            "img.example",
+        ] {
+            assert!(
+                !item_dbg.contains(forbidden),
+                "CachedSearchItem Debug leaked `{forbidden}`: {item_dbg}"
+            );
+        }
+        assert!(item_dbg.contains("has_thumbnail_url: true"));
+
+        let key = SearchCacheKey::from_request("ubuntu", None, 0, 25, &cfg);
+        let key_dbg = format!("{key:?}");
+        assert!(!key_dbg.contains("URL_SECRET_777"));
+        assert!(!key_dbg.contains("user"));
+        assert!(!key_dbg.contains("pw"));
+        assert!(key_dbg.contains("https://idx.example:8443"));
+
+        let mut cache = SearchResultCache::new();
+        cache.insert(key, vec![item]);
+        let cache_dbg = format!("{cache:?}");
+        assert!(cache_dbg.contains("entries_len: 1"));
+        assert!(!cache_dbg.contains("EXT_SECRET_111"));
+        assert!(!cache_dbg.contains("URL_SECRET_777"));
+        assert!(!cache_dbg.contains("DL_SECRET_444"));
+        assert!(!cache_dbg.contains("Ubuntu.24.04"));
     }
 }

@@ -25,7 +25,7 @@ pub const SEARCH_TOKEN_INVALID_MSG: &str =
     "Expired, used, or unknown search download_token; run search again";
 
 /// Resource reference stored inside a search token entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TokenResourceRef {
     /// Same-origin indexer download URL with the indexer's API key stripped from RAM.
     /// The live verified indexer's API key is re-attached only at redemption time.
@@ -36,6 +36,32 @@ pub enum TokenResourceRef {
     /// Fallback when the download URL is on a different origin or did not carry the
     /// indexer's API key in a query parameter. Still bound to `indexer_id` + `credential_version`.
     ExternalUrl(String),
+}
+
+impl std::fmt::Debug for TokenResourceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeylessIndexerResource {
+                base_url_without_key,
+                key_param,
+            } => {
+                let origin = Url::parse(base_url_without_key)
+                    .ok()
+                    .and_then(|u| {
+                        u.host_str().map(|host| match u.port() {
+                            Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                            None => format!("{}://{host}", u.scheme()),
+                        })
+                    })
+                    .unwrap_or_else(|| "<redacted>".to_string());
+                f.debug_struct("KeylessIndexerResource")
+                    .field("origin", &origin)
+                    .field("has_key_param", &key_param.is_some())
+                    .finish()
+            }
+            Self::ExternalUrl(_) => f.debug_tuple("ExternalUrl").field(&"<redacted>").finish(),
+        }
+    }
 }
 
 impl TokenResourceRef {
@@ -114,6 +140,70 @@ impl TokenResourceRef {
             }
             Self::ExternalUrl(u) => Ok(u.clone()),
         }
+    }
+
+    /// Returns `true` only when this resource reference is safe to store in a reusable
+    /// in-memory search result cache.
+    ///
+    /// Rejects `ExternalUrl` (cross-origin or unstripped URLs may carry embedded credentials
+    /// or third-party signed download tokens), invalid/non-HTTP(S) URLs, embedded userinfo,
+    /// sensitive or signed query parameter keys, and any URL containing a known secret
+    /// (raw, percent-encoded, or form-encoded).
+    pub fn is_cache_safe(&self, known_secrets: &[String]) -> bool {
+        let Self::KeylessIndexerResource {
+            base_url_without_key,
+            ..
+        } = self
+        else {
+            return false;
+        };
+
+        let Ok(parsed) = Url::parse(base_url_without_key) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return false;
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return false;
+        }
+        for (k, _) in parsed.query_pairs() {
+            if is_sensitive_or_signed_query_key(&k) {
+                return false;
+            }
+        }
+        if let Some(raw_q) = parsed.query() {
+            for pair in raw_q.split('&') {
+                let raw_k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+                if !raw_k.is_empty() && is_sensitive_or_signed_query_key(raw_k) {
+                    return false;
+                }
+            }
+        }
+
+        let normalized = parsed.as_str();
+        let pct_decoded = percent_decode_lossy(base_url_without_key);
+        let norm_pct_decoded = percent_decode_lossy(normalized);
+        let form_decoded = percent_decode_lossy(&base_url_without_key.replace('+', " "));
+        let norm_form_decoded = percent_decode_lossy(&normalized.replace('+', " "));
+
+        for secret in known_secrets {
+            if secret.is_empty() || secret == SECRET_MASK {
+                continue;
+            }
+            let s = secret.as_str();
+            if base_url_without_key.contains(s)
+                || normalized.contains(s)
+                || pct_decoded.contains(s)
+                || norm_pct_decoded.contains(s)
+                || form_decoded.contains(s)
+                || norm_form_decoded.contains(s)
+            {
+                return false;
+            }
+        }
+
+        true
     }
 }
 
@@ -618,5 +708,143 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn token_resource_ref_debug_redacts_urls_queries_and_secrets() {
+        let ext = TokenResourceRef::ExternalUrl(
+            "https://user:pass@cdn.example:9443/dl/SUPER_SECRET_999/file.nzb?token=SIGNED_TOK"
+                .to_string(),
+        );
+        let ext_dbg = format!("{ext:?}");
+        assert_eq!(ext_dbg, "ExternalUrl(\"<redacted>\")");
+        assert!(!ext_dbg.contains("SUPER_SECRET_999"));
+        assert!(!ext_dbg.contains("SIGNED_TOK"));
+        assert!(!ext_dbg.contains("user"));
+        assert!(!ext_dbg.contains("cdn.example"));
+
+        let keyless = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key:
+                "https://user:pass@idx.example:8443/dl/PATH_SECRET_888/file.nzb?t=get&id=42&sig=SIG_VAL"
+                    .to_string(),
+            key_param: Some("apikey".to_string()),
+        };
+        let keyless_dbg = format!("{keyless:?}");
+        assert!(
+            keyless_dbg.contains("https://idx.example:8443"),
+            "expected origin in debug output: {keyless_dbg}"
+        );
+        assert!(keyless_dbg.contains("has_key_param: true"));
+        assert!(!keyless_dbg.contains("PATH_SECRET_888"));
+        assert!(!keyless_dbg.contains("SIG_VAL"));
+        assert!(!keyless_dbg.contains("user"));
+        assert!(!keyless_dbg.contains("pass"));
+        assert!(!keyless_dbg.contains("t=get"));
+        assert!(!keyless_dbg.contains("apikey"));
+
+        let invalid = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "not a valid url with SECRET_BAD".to_string(),
+            key_param: None,
+        };
+        let invalid_dbg = format!("{invalid:?}");
+        assert!(invalid_dbg.contains("<redacted>"));
+        assert!(invalid_dbg.contains("has_key_param: false"));
+        assert!(!invalid_dbg.contains("SECRET_BAD"));
+    }
+
+    #[test]
+    fn is_cache_safe_accepts_clean_keyless_and_rejects_sensitive_or_external_resources() {
+        let secret = "IDX_SECRET/Key+99";
+        let secrets = vec![secret.to_string()];
+        let idx = sample_indexer("https://idx.example:8443/api", secret, 1);
+
+        // Standard same-origin KeylessIndexerResource with stripped API key -> safe.
+        let clean = TokenResourceRef::from_download_url(
+            &idx,
+            "https://idx.example:8443/api?t=get&id=42&apikey=IDX_SECRET%2FKey%2B99&cat=2000",
+        );
+        assert!(clean.is_cache_safe(&secrets));
+
+        // ExternalUrl (cross-origin or unstripped) -> always false.
+        let cross_origin = TokenResourceRef::from_download_url(
+            &idx,
+            "https://cdn.other:9090/api?t=get&id=42&apikey=IDX_SECRET%2FKey%2B99",
+        );
+        assert!(matches!(cross_origin, TokenResourceRef::ExternalUrl(_)));
+        assert!(!cross_origin.is_cache_safe(&secrets));
+        assert!(!cross_origin.is_cache_safe(&[]));
+
+        // Path-embedded API key (raw, percent-encoded, and form-encoded) -> false.
+        let path_raw = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: format!(
+                "https://idx.example:8443/dl/{secret}/42.nzb?t=get&id=42"
+            ),
+            key_param: Some("apikey".into()),
+        };
+        assert!(!path_raw.is_cache_safe(&secrets));
+
+        let path_pct = TokenResourceRef::from_download_url(
+            &idx,
+            "https://idx.example:8443/dl/IDX_SECRET%2FKey%2B99/42.nzb?t=get&id=42&apikey=IDX_SECRET%2FKey%2B99",
+        );
+        assert!(matches!(
+            path_pct,
+            TokenResourceRef::KeylessIndexerResource { .. }
+        ));
+        assert!(!path_pct.is_cache_safe(&secrets));
+
+        let space_secret = "KEY WITH SPACE+1";
+        let form_encoded = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "https://idx.example:8443/api?t=get&id=42&x=KEY+WITH+SPACE%2B1"
+                .into(),
+            key_param: Some("apikey".into()),
+        };
+        assert!(!form_encoded.is_cache_safe(&[space_secret.to_string()]));
+
+        // Signed / credential query params (`sig`, `token`, `hash`, `x-amz-signature`, etc.) -> false.
+        for param in [
+            "sig=deadbeef",
+            "token=signed123",
+            "hash=abcdef123456",
+            "x-amz-signature=abc",
+            "%73ig=encodedkey",
+        ] {
+            let signed = TokenResourceRef::from_download_url(
+                &idx,
+                &format!(
+                    "https://idx.example:8443/api?t=get&id=42&apikey=IDX_SECRET%2FKey%2B99&{param}"
+                ),
+            );
+            assert!(
+                !signed.is_cache_safe(&secrets),
+                "expected signed param `{param}` to be rejected"
+            );
+        }
+
+        // Embedded userinfo -> false.
+        let with_userinfo = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "https://user:pass@idx.example:8443/api?t=get&id=42".into(),
+            key_param: None,
+        };
+        assert!(!with_userinfo.is_cache_safe(&secrets));
+
+        let with_user_only = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "https://user@idx.example:8443/api?t=get&id=42".into(),
+            key_param: None,
+        };
+        assert!(!with_user_only.is_cache_safe(&secrets));
+
+        // Invalid or non-HTTP(S) URL -> false.
+        let invalid = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "not-a-url".into(),
+            key_param: None,
+        };
+        assert!(!invalid.is_cache_safe(&secrets));
+
+        let ftp_url = TokenResourceRef::KeylessIndexerResource {
+            base_url_without_key: "ftp://idx.example/file.nzb".into(),
+            key_param: None,
+        };
+        assert!(!ftp_url.is_cache_safe(&secrets));
     }
 }
