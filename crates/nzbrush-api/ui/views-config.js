@@ -888,18 +888,21 @@
     `;
 
     const updateHretPreview = () => {
-      const v = (document.getElementById("sw-hret").value || "all").trim();
-      const el = document.getElementById("sw-hret-preview");
-      el.textContent =
-        v === "all"
+      const input = document.getElementById("sw-hret");
+      const v = input.value.trim().toLowerCase() || "all";
+      const match = /^(keep|days):([0-9]+)$/.exec(v);
+      const count = Number(match?.[2]);
+      const valid = v === "all" || v === "archive" || (count > 0 && count <= 4294967295);
+      const error = valid ? "" : I18N.t("Use all, archive, keep:N or days:N (1 ≤ N ≤ 4294967295).");
+      input.setCustomValidity(error);
+      document.getElementById("sw-hret-preview").textContent =
+        error || (v === "all"
           ? I18N.t("Preview: Keep all history entries indefinitely (no automatic archive/deletion).")
           : v === "archive"
           ? I18N.t("Preview: Completed entries are marked archived rather than permanently deleted.")
-          : v.startsWith("keep:")
-          ? `Preview: Keep the most recent ${v.slice(5)} entries; older entries are eligible for cleanup.`
-          : v.startsWith("days:")
-          ? `Preview: Entries older than ${v.slice(5)} day(s) are eligible for cleanup.`
-          : `Preview: Custom policy "${v}".`;
+          : match[1] === "keep"
+          ? I18N.t("Recent entries to keep: {count}. Older entries will be deleted.", { count })
+          : I18N.t("Days to keep: {count}. Older entries will be deleted.", { count }));
     };
     updateHretPreview();
     document.getElementById("sw-hret").addEventListener("input", updateHretPreview);
