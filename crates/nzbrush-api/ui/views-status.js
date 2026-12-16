@@ -39,7 +39,7 @@
         ? I18N.t("{hits}/{total} samples in {secs} s", { hits: r.matching_samples, total: r.samples, secs: Math.ceil(r.observation_ms / 1000) })
         : "";
       const cells = [
-        '<span class="job-title">' + esc(names.get(r.nzo_id) || r.nzo_id) + '</span>',
+        '<span class="job-title">' + esc(r.filename || names.get(r.nzo_id) || r.nzo_id) + '</span>',
         esc(signal) + (evidence ? '<div class="muted">' + esc(evidence) + '</div>' : ""),
         esc(r.inflight + " / " + r.request_limit) + '<div class="muted">' + esc(I18N.t("Articles left: {n}", { n: r.remaining })) + '</div>',
         esc(I18N.formatBytes(r.decode_bytes) + " / " + I18N.formatBytes(r.decode_limit)),

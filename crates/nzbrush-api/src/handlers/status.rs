@@ -67,7 +67,10 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     let active_config_path = engine
         .config_path()
         .unwrap_or_else(|| cfg.admin_dir.join("nzbrush.toml"));
-    let folders: Vec<String> = active_jobs.iter().map(|j| j.name.clone()).collect();
+    let folders: Vec<String> = active_jobs
+        .iter()
+        .map(|j| scrub_secrets_in_text(&j.name, &secrets))
+        .collect();
     let admin_str = cfg.admin_dir.to_string_lossy();
     let local_tz = nzbrush_core::schedule::local_timezone();
     let pending_restart_fields = engine.pending_restart_fields();
@@ -135,10 +138,19 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     });
 
     if full {
-        obj.insert(
-            "download_pressure".into(),
-            json!(engine.download_pressure()),
-        );
+        // The status tab fetches just one queue slot for the header.
+        let mut pressure = json!(engine.download_pressure());
+        if let Some(rows) = pressure.as_array_mut() {
+            for row in rows {
+                if let Some(index) = active_jobs
+                    .iter()
+                    .position(|job| row["nzo_id"].as_str() == Some(job.nzo_id.as_str()))
+                {
+                    row["filename"] = json!(folders[index]);
+                }
+            }
+        }
+        obj.insert("download_pressure".into(), pressure);
         obj.insert(
             "diagnostics".into(),
             serde_json::to_value(&diag).unwrap_or(Value::Null),

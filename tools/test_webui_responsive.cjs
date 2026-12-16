@@ -284,7 +284,9 @@ test("views-status.js renders responsive cards with translated data-labels acros
       cache_art: 120,
       active_connections: 14,
       download_pressure: [{ nzo_id: "<test>", signal: "request_limit", inflight: 256, request_limit: 256, remaining: 1234,
-        decode_bytes: 1024, decode_limit: 8192, matching_samples: 34, samples: 60, observation_ms: 29500, disk_p95_ms: 7, response_gap_ms: null }],
+        decode_bytes: 1024, decode_limit: 8192, matching_samples: 34, samples: 60, observation_ms: 29500, disk_p95_ms: 7, response_gap_ms: null },
+        { nzo_id: "off-page-job", filename: "Movie <2>", signal: "tail", inflight: 1, request_limit: 32,
+          remaining: 1, decode_bytes: 0, decode_limit: 8192, samples: 1 }],
       warnings: [{ type: "WARN", time: 1700000050, text: "Provider timeout" }],
       servers: [
         {
@@ -319,6 +321,8 @@ test("views-status.js renders responsive cards with translated data-labels acros
     assert.ok(pressure.includes(win.NZB_I18N.t("Request window full")));
     assert.ok(pressure.includes("34/60"));
     assert.ok(pressure.includes("&lt;test&gt;"));
+    assert.ok(pressure.includes("Movie &lt;2&gt;"));
+    assert.doesNotMatch(pressure, /off-page-job/);
     assert.doesNotMatch(pressure, /undefined|NaN|<test>/);
     app.state.status.download_pressure = [];
     win.NZB_VIEWS_STATUS.renderStatus();
