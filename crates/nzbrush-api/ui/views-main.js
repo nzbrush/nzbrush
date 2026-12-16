@@ -742,7 +742,7 @@
         focusInlinePasswordInput(pwKey);
         return;
       }
-      inlinePwEditors.delete(pwKey);
+      forgetHistoryItem(id);
       const targetName = item ? item.name : id;
       const targetId = (res.data && res.data.nzo_id) || id;
       APP.showToast(
@@ -1600,15 +1600,29 @@
     </details>`;
   }
 
+  function forgetHistoryItem(id) {
+    APP.state.selectedHistoryIds.delete(id);
+    selectedHistoryMeta.delete(id);
+    inlinePwEditors.delete(`h:${id}`);
+    APP.state.expandedHistoryIds.delete(id);
+    if (APP.state.selectedHistoryIds.size !== 2) updateComparison([]);
+  }
+
   let lastComparisonHtml = "";
+  let lastComparisonPair = "";
   function updateComparison(items) {
     const el = document.getElementById("history-comparison");
     if (!el) return;
     const html = items.length === 2 && items.every(Boolean) ? historyPerformance(items) : "";
     el.hidden = !html;
-    if (html !== lastComparisonHtml) {
+    const pair = html ? JSON.stringify(items.map(item => item.nzo_id)) : "";
+    if (html !== lastComparisonHtml || pair !== lastComparisonPair) {
+      const wasOpen = pair === lastComparisonPair ? el.querySelector("details")?.open : true;
       lastComparisonHtml = html;
+      lastComparisonPair = pair;
       el.innerHTML = html;
+      const report = html && el.querySelector("details");
+      if (report) report.open = wasOpen ?? true;
     }
   }
 
@@ -1903,6 +1917,7 @@
               document.getElementById("retry-err").textContent = res.error || I18N.t("Retry failed");
               return true;
             }
+            forgetHistoryItem(item.nzo_id);
             APP.showToast(
               postprocOnly
                 ? I18N.t("Re-running post-processing for “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id })
@@ -3209,6 +3224,12 @@
       if (r.httpStatus === 401 || r.status === 401) return;
       APP.showToast(r.error, "danger", true);
     } else {
+      // retry_all returns new IDs only, so retire selected failed attempts.
+      if (Array.isArray(r.data.status) && r.data.status.length) {
+        for (const [id, meta] of selectedHistoryMeta) {
+          if (meta.status === "Failed" && meta.retry) forgetHistoryItem(id);
+        }
+      }
       APP.showToast(I18N.t("Requeued {n} failed jobs.", { n: Array.isArray(r.data.status) ? r.data.status.length : 0 }), "ok");
     }
     if (APP.getIdentitySeq() !== reqIdentitySeq) return;
@@ -3253,8 +3274,7 @@
           break;
         }
         if (res.ok) {
-          st.selectedHistoryIds.delete(id);
-          selectedHistoryMeta.delete(id);
+          forgetHistoryItem(id);
           retried++;
         } else {
           failed++;
@@ -3364,6 +3384,7 @@
         if (r.httpStatus === 401 || r.status === 401) return;
         APP.showToast(r.error, "danger", true);
       } else {
+        forgetHistoryItem(id);
         APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item ? item.name : id, id: (r.data && r.data.nzo_id) || id }), "ok");
       }
       if (APP.getIdentitySeq() !== reqIdentitySeq) return;
@@ -3376,6 +3397,7 @@
         if (r.httpStatus === 401 || r.status === 401) return;
         APP.showToast(r.error, "danger", true);
       } else {
+        forgetHistoryItem(id);
         APP.showToast(
           I18N.t("Re-running post-processing for “{name}” (ID: {id})", {
             name: item ? item.name : id,
@@ -3393,7 +3415,12 @@
     } else if (act === "retry-opts" && item) {
       openRetryWithOptsModal(item, trigger);
     } else if (act === "archive" || act === "unarchive") {
-      await postAndRefresh("history", { name: act, value: id });
+      const seq = APP.getIdentitySeq();
+      const result = await APP.apiRequest("history", { name: act, value: id }, { method: "POST" });
+      if (result.stale || APP.getIdentitySeq() !== seq) return;
+      if (result.ok) forgetHistoryItem(id);
+      else APP.showToast(result.error, "danger", true);
+      await APP.refreshActiveView(true);
     } else if (act === "delete") {
       confirmHistoryDelete({
         scopeLabel: I18N.t("Single history entry"),

@@ -1853,6 +1853,10 @@ test("inline password remediation unlocks paused queue and failed history jobs w
   assert.ok(hBody.innerHTML.includes("Enter Password &amp; Unpack"));
   assert.ok(hBody.innerHTML.includes("Enter Password &amp; Retry"));
 
+  app.state.selectedHistoryIds.add("h-pp");
+  app.state.selectedHistoryIds.add("h-full");
+  views.renderHistory();
+  assert.equal(getEl("history-comparison").hidden, false);
   const openH1 = { dataset: { hAct: "inline-pw", id: "h-pp" }, closest: (s) => (s === "button[data-h-act]" ? openH1 : null) };
   await hBody.dispatch("click", { target: openH1 });
   const hInput1 = {
@@ -1866,6 +1870,9 @@ test("inline password remediation unlocks paused queue and failed history jobs w
   const submitH1 = { dataset: { pwAct: "submit", pwScope: "h", id: "h-pp" }, closest: (s) => (s === "button[data-pw-act]" ? submitH1 : null) };
   await hBody.dispatch("click", { target: submitH1 });
   assert.deepEqual(calls.pop(), ["retry", { value: "h-pp", password: " ArchivePw1 ", postproc_only: 1 }, "POST"]);
+
+  assert.deepEqual(Array.from(app.state.selectedHistoryIds), ["h-full"]);
+  assert.equal(getEl("history-comparison").hidden, true);
 
   // Open h-full draft and verify `resetSensitiveViewState()` wipes draft passwords immediately.
   const openH2 = { dataset: { hAct: "inline-pw", id: "h-full" }, closest: (s) => (s === "button[data-h-act]" ? openH2 : null) };
@@ -1894,8 +1901,15 @@ test("history performance shows optional tail metrics and compares two selection
   assert.doesNotMatch(getEl("history-body").innerHTML, /Article latency/);
   assert.equal(report.hidden, true);
   st.history.slots = [{ nzo_id: "b", name: "B", status: "Completed", bytes: 600, completed: 200 }];
+  const details = { open: false };
+  report.querySelector = () => details;
   st.selectedHistoryIds.add("b");
   render();
+  assert.equal(details.open, true);
+  details.open = false;
+  st.history.slots[0].name = "Updated";
+  render();
+  assert.equal(details.open, false);
   assert.equal(report.hidden, false);
   assert.match(report.innerHTML, /A &lt;img&gt;/);
   assert.match(report.innerHTML, /<dd>987 ms<\/dd><dd>—<\/dd>/);
