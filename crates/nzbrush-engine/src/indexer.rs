@@ -1,11 +1,18 @@
-use crate::http_client::send_http_get_with_redirects;
+use crate::http_client::{
+    parse_retry_after_header, read_bounded_response_text, send_http_get_scheduled,
+};
 use crate::http_redirect::{
     url_has_credentials, validate_credentialed_http_scheme, RedirectRequestConfig,
 };
-use crate::rss::parse_rss_xml;
-use nzbrush_core::config::{Config, IndexerConfig};
+use crate::origin_rate_limit::{duration_ceil_secs, OriginHttpScheduler, OriginKey};
+use crate::rss::{
+    detect_newznab_xml_error, parse_rss_xml, NewznabErrorKind, MAX_XML_RESPONSE_BYTES,
+};
+use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config, IndexerConfig};
 use nzbrush_core::error::NzbError;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::Notify;
 use url::Url;
 
 /// Single normalized search hit from a built-in Newznab indexer.
@@ -34,6 +41,22 @@ pub async fn search_indexers(
     offset: usize,
     limit: usize,
 ) -> IndexerSearchResponse {
+    search_indexers_scheduled(cfg, query, category, offset, limit, None, None).await
+}
+
+/// Query all enabled configured indexers concurrently through the shared per-origin scheduler.
+///
+/// Uses `fail_fast_on_cooldown = true` so a cooled-down/rate-limited origin immediately returns
+/// its remaining retry seconds without delaying other origins' completed search results.
+pub async fn search_indexers_scheduled(
+    cfg: &Config,
+    query: &str,
+    category: Option<&str>,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&Arc<OriginHttpScheduler>>,
+    cancel: Option<&Arc<Notify>>,
+) -> IndexerSearchResponse {
     let mut resp = IndexerSearchResponse::default();
     if !cfg.search_enabled {
         return resp;
@@ -49,10 +72,21 @@ pub async fn search_indexers(
         let cfg_clone = cfg.clone();
         let q = query.to_string();
         let cat = category.map(|s| s.to_string());
+        let sched_clone = scheduler.cloned();
+        let cancel_clone = cancel.cloned();
         join_set.spawn(async move {
             let name = idx.name.clone();
-            let result =
-                query_single_indexer(&cfg_clone, &idx, &q, cat.as_deref(), offset, limit).await;
+            let result = query_single_indexer_scheduled(
+                &cfg_clone,
+                &idx,
+                &q,
+                cat.as_deref(),
+                offset,
+                limit,
+                sched_clone.as_deref(),
+                cancel_clone.as_ref(),
+            )
+            .await;
             (order_idx, name, result)
         });
     }
@@ -86,23 +120,37 @@ pub async fn search_indexers(
 
 /// Test a single indexer configuration without modifying saved config.
 pub async fn test_indexer(cfg: &Config, idx: &IndexerConfig) -> Result<(usize, u64), String> {
+    test_indexer_scheduled(cfg, idx, None, None).await
+}
+
+/// Test a single indexer configuration through the shared per-origin HTTP scheduler.
+pub async fn test_indexer_scheduled(
+    cfg: &Config,
+    idx: &IndexerConfig,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+) -> Result<(usize, u64), String> {
     let started = std::time::Instant::now();
-    let items = query_single_indexer(cfg, idx, "test", None, 0, 5).await?;
+    let items =
+        query_single_indexer_scheduled(cfg, idx, "test", None, 0, 5, scheduler, cancel).await?;
     Ok((items.len(), started.elapsed().as_millis() as u64))
 }
 
-async fn query_single_indexer(
+#[allow(clippy::too_many_arguments)]
+async fn query_single_indexer_scheduled(
     cfg: &Config,
     idx: &IndexerConfig,
     query: &str,
     category: Option<&str>,
     offset: usize,
     limit: usize,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
 ) -> Result<Vec<IndexerSearchItem>, String> {
     let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
     let has_credentials = !idx.api_key.is_empty() || url_has_credentials(&url);
     validate_credentialed_http_scheme(&url, has_credentials)
-        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
+        .map_err(|e| redact_urls_in_text(&e.to_string()))?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("t", "search");
@@ -119,6 +167,7 @@ async fn query_single_indexer(
         pairs.append_pair("limit", &limit.to_string());
     }
     let url_str = url.to_string();
+    let safe_url = redact_url_secrets(&url_str);
     let mut redirect_cfg = if has_credentials {
         RedirectRequestConfig::same_origin_strict(20)
     } else {
@@ -127,27 +176,78 @@ async fn query_single_indexer(
     if !idx.api_key.is_empty() {
         redirect_cfg.extra_secrets.push(idx.api_key.clone());
     }
-    let http_resp = send_http_get_with_redirects(&cfg.proxy, &url_str, &redirect_cfg)
-        .await
-        .map_err(|e| match e {
-            NzbError::Storage(msg) => {
-                format!(
-                    "Request failed: {}",
-                    nzbrush_core::config::redact_urls_in_text(&msg)
-                )
-            }
-            other => nzbrush_core::config::redact_urls_in_text(&other.to_string()),
-        })?
-        .response;
-    if !http_resp.status().is_success() {
-        return Err(format!("HTTP {}", http_resp.status()));
+    let mut guarded =
+        send_http_get_scheduled(&cfg.proxy, &url_str, &redirect_cfg, scheduler, cancel, true)
+            .await
+            .map_err(|e| match e {
+                NzbError::Storage(msg) => redact_urls_in_text(&msg),
+                other => redact_urls_in_text(&other.to_string()),
+            })?;
+
+    let final_origin = OriginKey::from_url(&guarded.final_url);
+    let status = guarded.response.status();
+    let code = status.as_u16();
+    let headers = guarded.response.headers().clone();
+
+    if code == 429 {
+        let retry_after = parse_retry_after_header(&headers, scheduler);
+        drop(guarded);
+        let wait = match (scheduler, final_origin.as_ref()) {
+            (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
+            _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+        };
+        let secs = duration_ceil_secs(wait).max(1);
+        return Err(format!("Rate limited; retry after {secs}s"));
     }
-    let body = http_resp
-        .text()
-        .await
-        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.without_url().to_string()))?;
-    let parsed = parse_rss_xml(&body)
-        .map_err(|e| nzbrush_core::config::redact_urls_in_text(&e.to_string()))?;
+    if code == 401 || code == 403 {
+        drop(guarded);
+        if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
+            sched.record_auth_failure(origin, format!("HTTP {status}"));
+        }
+        return Err(format!("Authentication failed (HTTP {status})"));
+    }
+    if !status.is_success() {
+        drop(guarded);
+        return Err(format!("HTTP {status}"));
+    }
+
+    // Keep `guarded.permit` alive across the entire bounded streaming XML read.
+    let body = read_bounded_response_text(
+        &mut guarded.response,
+        MAX_XML_RESPONSE_BYTES,
+        &url_str,
+        &safe_url,
+    )
+    .await
+    .map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    drop(guarded);
+
+    if let Some(api_err) = detect_newznab_xml_error(&body) {
+        let msg = api_err.safe_message();
+        match api_err.kind {
+            NewznabErrorKind::Auth => {
+                if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
+                    sched.record_auth_failure(origin, &msg);
+                }
+                return Err(msg);
+            }
+            NewznabErrorKind::RateLimit => {
+                let retry_after = parse_retry_after_header(&headers, scheduler);
+                let wait = match (scheduler, final_origin.as_ref()) {
+                    (Some(sched), Some(origin)) => sched.record_rate_limit(origin, retry_after),
+                    _ => retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2)),
+                };
+                let secs = duration_ceil_secs(wait).max(1);
+                return Err(format!("Rate limited; retry after {secs}s ({msg})"));
+            }
+            NewznabErrorKind::Other => return Err(msg),
+        }
+    }
+
+    let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    if let (Some(sched), Some(origin)) = (scheduler, final_origin.as_ref()) {
+        sched.record_success(origin);
+    }
     Ok(parsed
         .into_iter()
         .map(|e| IndexerSearchItem {

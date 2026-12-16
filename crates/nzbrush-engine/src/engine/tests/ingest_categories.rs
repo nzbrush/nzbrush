@@ -2,7 +2,7 @@ use super::*;
 use nzbrush_core::config::{RssFilterAction, RssFilterRule};
 
 async fn wait_for_history_item(engine: &NzbEngine, nzo_id: &str) -> HistoryRecord {
-    for _ in 0..100 {
+    for _ in 0..400 {
         if let Some(h) = engine.store.get_history_item(nzo_id).unwrap() {
             return h;
         }
@@ -16,7 +16,7 @@ async fn wait_for_job_where(
     nzo_id: &str,
     pred: impl Fn(&JobRecord) -> bool,
 ) -> JobRecord {
-    for _ in 0..100 {
+    for _ in 0..400 {
         if let Some(j) = engine.store.get_job(nzo_id).unwrap().filter(&pred) {
             return j;
         }

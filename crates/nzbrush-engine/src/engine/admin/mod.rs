@@ -728,17 +728,22 @@ impl NzbEngine {
     }
 
     pub fn upsert_rss_feed(&self, feed: RssFeedConfig) {
+        let mut urls_to_clear = feed.effective_uris();
         self.update_config(|cfg| {
             if let Some(existing) = cfg
                 .rss_feeds
                 .iter_mut()
                 .find(|f| f.name.eq_ignore_ascii_case(&feed.name))
             {
+                urls_to_clear.extend(existing.effective_uris());
                 *existing = feed;
             } else {
                 cfg.rss_feeds.push(feed);
             }
         });
+        for url in urls_to_clear {
+            self.http_scheduler.clear_auth_failure_for_url(&url);
+        }
     }
 
     pub fn remove_rss_feed(&self, name: &str) -> bool {
@@ -756,7 +761,8 @@ impl NzbEngine {
         &self,
         input: IndexerFormInput,
     ) -> std::result::Result<IndexerSaveOutcome, IndexerMutationError> {
-        self.try_update_config_with(|cfg| {
+        let mut prev_url: Option<String> = None;
+        let outcome = self.try_update_config_with::<_, IndexerMutationError, _>(|cfg| {
             normalize_loaded_indexers(cfg);
             let name = input.name.trim();
             let existing_pos = cfg
@@ -764,6 +770,7 @@ impl NzbEngine {
                 .iter()
                 .position(|i| i.name.eq_ignore_ascii_case(name));
             let existing_snapshot = existing_pos.map(|pos| cfg.indexers[pos].clone());
+            prev_url = existing_snapshot.as_ref().map(|i| i.url.clone());
             let resolution = resolve_indexer_save(existing_snapshot.as_ref(), &input, || {
                 cfg.next_indexer_credential_version()
             })?;
@@ -779,7 +786,13 @@ impl NzbEngine {
                 key_cleared: resolution.key_cleared,
                 created: resolution.created,
             })
-        })
+        })?;
+        self.http_scheduler
+            .clear_auth_failure_for_url(&outcome.indexer.url);
+        if let Some(old_url) = prev_url {
+            self.http_scheduler.clear_auth_failure_for_url(&old_url);
+        }
+        Ok(outcome)
     }
 
     /// Atomically remove an indexer by name (case-insensitive), verifying `expected_version`
@@ -827,7 +840,7 @@ impl NzbEngine {
     /// assigning fresh IDs and strictly higher credential versions above the current counter,
     /// persisting to disk first, and publishing only on persistence success.
     pub fn restore_config_atomic(&self, mut loaded: Config) -> Result<()> {
-        self.try_update_config_with(|cfg| {
+        self.try_update_config_with::<_, NzbError, _>(|cfg| {
             let floor = cfg
                 .indexer_version_counter
                 .max(
@@ -863,7 +876,9 @@ impl NzbEngine {
 
             *cfg = loaded;
             Ok(())
-        })
+        })?;
+        self.http_scheduler.clear_all_auth_failures();
+        Ok(())
     }
 
     pub fn upsert_indexer(&self, idx: IndexerConfig) {

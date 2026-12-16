@@ -723,7 +723,14 @@ impl NzbEngine {
 
         for feed in feeds {
             report.feeds_polled += 1;
-            let (entries, url_errors) = fetch_rss_feed_detailed(cfg, feed).await;
+            let (entries, url_errors) = fetch_rss_feed_detailed_scheduled(
+                cfg,
+                feed,
+                Some(self.http_scheduler.as_ref()),
+                Some(&self.shutdown_notify),
+                true,
+            )
+            .await;
             for (bad_url, err_msg) in &url_errors {
                 let safe_bad_url = redact_braced_passwords(&redact_url_secrets(bad_url));
                 let safe_err = sanitize_log_filename(err_msg);
@@ -1011,7 +1018,16 @@ impl NzbEngine {
         limit: usize,
     ) -> IndexerSearchResponse {
         let cfg = self.config_snapshot();
-        search_indexers(&cfg, query, category, offset, limit).await
+        search_indexers_scheduled(
+            &cfg,
+            query,
+            category,
+            offset,
+            limit,
+            Some(&self.http_scheduler),
+            Some(&self.shutdown_notify),
+        )
+        .await
     }
 
     /// Execute any schedule rules due at `now`.

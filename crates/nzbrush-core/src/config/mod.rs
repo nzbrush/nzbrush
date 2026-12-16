@@ -1490,6 +1490,10 @@ pub struct Config {
 
 /// Default filename for the active rotating log file.
 pub const LOG_FILE_NAME: &str = "nzbrush.log";
+/// Default automatic RSS refresh interval in minutes.
+pub const DEFAULT_RSS_RATE_MINS: u64 = 30;
+/// Minimum recommended RSS refresh interval in minutes for new feeds.
+pub const MIN_RECOMMENDED_RSS_RATE_MINS: u64 = 15;
 
 impl Default for Config {
     fn default() -> Self {
@@ -1543,7 +1547,7 @@ impl Default for Config {
             quota_resume: false,
             disconnect_on_empty_queue: true,
             watch_dir_scan_secs: 5,
-            rss_rate_mins: 60,
+            rss_rate_mins: DEFAULT_RSS_RATE_MINS,
             rss_rate_secs: None,
             schedule_poll_ms: 1000,
             min_free_space_bytes: 0,

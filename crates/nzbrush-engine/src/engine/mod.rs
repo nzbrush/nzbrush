@@ -20,16 +20,18 @@ mod tests;
 mod tests_resume;
 
 use crate::fault::FaultInjector;
-use crate::http_client::{explain_http_proxy_route, fetch_nzb_url};
-use crate::indexer::{search_indexers, test_indexer, IndexerSearchResponse};
+use crate::http_client::{explain_http_proxy_route, fetch_nzb_url_scheduled};
+use crate::indexer::{search_indexers_scheduled, test_indexer_scheduled, IndexerSearchResponse};
 use crate::notify::{Notice, NotificationDeliveryRecord, Notifier};
+use crate::origin_rate_limit::OriginHttpScheduler;
 use crate::postproc::{
     extract_braced_password_after_cat_prefix, run_post_processing_for_lane,
     sanitize_error_paths_for_config, split_leading_category_prefix, Par2RecoveryFetchReport,
     Par2VolumeFetcher, PostProcResult,
 };
 use crate::rss::{
-    evaluate_rss_rules, fetch_rss_feed_detailed, reevaluate_stored_feed_items, RssPollReport,
+    evaluate_rss_rules, fetch_rss_feed_detailed_scheduled, reevaluate_stored_feed_items,
+    RssPollReport,
 };
 use crate::scripts::{run_end_of_queue_script, run_pre_queue_script};
 use crate::watch::{WatchScanReport, WatchScanner};
@@ -439,6 +441,7 @@ pub struct NzbEngine {
     pub limiter: Arc<ResourceLimiter>,
     pub faults: Arc<FaultInjector>,
     pub notifier: Arc<Notifier>,
+    http_scheduler: Arc<OriginHttpScheduler>,
     watch_scanner: WatchScanner,
 
     /// Real async semaphore enforcing `max_open_file_handles`.
@@ -567,6 +570,11 @@ impl NzbEngine {
     /// Return the bound configuration file path if explicitly set.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.clone()
+    }
+
+    /// Return the shared per-origin HTTP rate limiter / backoff scheduler.
+    pub fn http_scheduler(&self) -> &Arc<OriginHttpScheduler> {
+        &self.http_scheduler
     }
 
     /// Grace period allowed for already-sent NNTP `BODY` commands to drain cleanly on user/queue

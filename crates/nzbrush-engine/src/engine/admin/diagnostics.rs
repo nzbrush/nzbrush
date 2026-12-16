@@ -464,7 +464,14 @@ impl NzbEngine {
     /// Preview RSS rule evaluation against live fetched feed items without enqueueing anything.
     pub async fn preview_rss_feed(&self, feed: &RssFeedConfig) -> Result<RssPreviewReport> {
         let cfg = self.config_snapshot();
-        let (entries, url_errors) = fetch_rss_feed_detailed(&cfg, feed).await;
+        let (entries, url_errors) = fetch_rss_feed_detailed_scheduled(
+            &cfg,
+            feed,
+            Some(self.http_scheduler.as_ref()),
+            Some(&self.shutdown_notify),
+            true,
+        )
+        .await;
         let existing = self.store.list_rss_items(&feed.name)?;
         let is_first_poll =
             !(self.store.is_rss_feed_initialized(&feed.name)? || !existing.is_empty());
@@ -772,7 +779,13 @@ impl NzbEngine {
         idx: &IndexerConfig,
     ) -> std::result::Result<(usize, u64), String> {
         let cfg = self.config_snapshot();
-        test_indexer(&cfg, idx).await
+        test_indexer_scheduled(
+            &cfg,
+            idx,
+            Some(self.http_scheduler.as_ref()),
+            Some(&self.shutdown_notify),
+        )
+        .await
     }
 }
 

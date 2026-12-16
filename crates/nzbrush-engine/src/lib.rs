@@ -4,6 +4,7 @@ pub mod http_client;
 pub mod http_redirect;
 pub mod indexer;
 pub mod notify;
+pub mod origin_rate_limit;
 pub mod postproc;
 pub mod rss;
 pub mod scripts;

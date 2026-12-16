@@ -1,3 +1,6 @@
+use crate::origin_rate_limit::{
+    OriginHttpScheduler, OriginKey, OriginPermitGuard, OriginSchedulerError,
+};
 use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text};
 use nzbrush_core::error::{NzbError, Result};
 use reqwest::header::{
@@ -6,6 +9,8 @@ use reqwest::header::{
 };
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use tokio::sync::Notify;
 use url::{Host, Url};
 
 /// Maximum number of HTTP redirects followed for a single request.
@@ -58,44 +63,35 @@ impl RedirectRequestConfig {
     }
 }
 
+/// Error returned by scheduled guarded HTTP GET execution, distinguishing
+/// rate-limiter / circuit-breaker rejections from transport/policy errors.
+#[derive(Debug)]
+pub enum ScheduledHttpError {
+    Scheduler(OriginSchedulerError),
+    Http(NzbError),
+}
+
+impl From<ScheduledHttpError> for NzbError {
+    fn from(err: ScheduledHttpError) -> Self {
+        match err {
+            ScheduledHttpError::Scheduler(e) => NzbError::from(e),
+            ScheduledHttpError::Http(e) => e,
+        }
+    }
+}
+
 /// Result of a guarded HTTP GET request after following any permitted redirects.
+///
+/// Holds the final hop's [`OriginPermitGuard`] so the origin concurrency slot remains
+/// acquired until the caller finishes reading the response body and drops this value.
 pub struct GuardedHttpResponse {
     pub response: reqwest::Response,
     pub final_url: Url,
     pub redirect_count: usize,
+    pub permit: Option<OriginPermitGuard>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NormalizedOrigin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-impl NormalizedOrigin {
-    fn from_url(url: &Url) -> Option<Self> {
-        let scheme = url.scheme().to_ascii_lowercase();
-        if !matches!(scheme.as_str(), "http" | "https") {
-            return None;
-        }
-        if url.port() == Some(0) {
-            return None;
-        }
-        let port = url.port_or_known_default()?;
-        let host = match url.host()? {
-            Host::Domain(domain) => {
-                let norm = domain.trim_end_matches('.').to_ascii_lowercase();
-                if norm.is_empty() {
-                    return None;
-                }
-                norm
-            }
-            Host::Ipv4(ip) => ip.to_string(),
-            Host::Ipv6(ip) => ip.to_string(),
-        };
-        Some(Self { scheme, host, port })
-    }
-}
+type NormalizedOrigin = OriginKey;
 
 /// Returns true when a URL query parameter key typically carries a credential or secret.
 pub fn is_sensitive_query_key(key: &str) -> bool {
@@ -526,15 +522,48 @@ pub async fn execute_guarded_get_with_redirects<F>(
 where
     F: Fn(&str, u64) -> Result<reqwest::Client>,
 {
+    execute_guarded_get_with_redirects_scheduled(
+        initial_url,
+        config,
+        fixed_user_agent,
+        None,
+        None,
+        false,
+        build_hop_client,
+    )
+    .await
+    .map_err(NzbError::from)
+}
+
+/// Execute an HTTP GET request with per-hop origin rate limiting, manual redirect validation,
+/// pinned `User-Agent`, disabled `Referer`, per-hop client selection, and RAII permit ownership.
+///
+/// Acquires a permit for each hop's normalized origin before sending and explicitly releases the
+/// previous hop's permit before moving to the next redirect hop (preventing same-origin
+/// deadlocks and cross-origin permit leaks). Returns the final hop's permit inside
+/// [`GuardedHttpResponse`] so the caller keeps it alive across response body reads.
+pub async fn execute_guarded_get_with_redirects_scheduled<F>(
+    initial_url: &str,
+    config: &RedirectRequestConfig,
+    fixed_user_agent: &'static str,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    fail_fast_on_cooldown: bool,
+    build_hop_client: F,
+) -> std::result::Result<GuardedHttpResponse, ScheduledHttpError>
+where
+    F: Fn(&str, u64) -> Result<reqwest::Client>,
+{
     let raw_initial = initial_url.trim();
     let safe_initial = redact_url_secrets(raw_initial);
     let mut current_url = Url::parse(raw_initial).map_err(|e| {
-        NzbError::Config(format!(
+        ScheduledHttpError::Http(NzbError::Config(format!(
             "Invalid HTTP URL {safe_initial}: {}",
             redact_urls_in_text(&e.to_string())
-        ))
+        )))
     })?;
-    let initial_origin = validate_basic_http_url(&current_url, "HTTP request")?;
+    let initial_origin =
+        validate_basic_http_url(&current_url, "HTTP request").map_err(ScheduledHttpError::Http)?;
     let initial_was_https = current_url.scheme() == "https";
 
     let (headers_have_creds, header_secrets) =
@@ -551,7 +580,8 @@ where
         url_has_credentials(&current_url) || !config.extra_secrets.is_empty() || headers_have_creds;
 
     if config.enforce_https_for_credentials {
-        validate_credentialed_http_scheme(&current_url, has_credentials)?;
+        validate_credentialed_http_scheme(&current_url, has_credentials)
+            .map_err(ScheduledHttpError::Http)?;
     }
 
     current_url.set_fragment(None);
@@ -566,7 +596,25 @@ where
     let mut current_origin = initial_origin.clone();
 
     loop {
-        let client = build_hop_client(current_url.as_str(), config.timeout_secs)?;
+        let permit = if let Some(sched) = scheduler {
+            let queue_timeout = sched.default_queue_wait_timeout();
+            Some(
+                sched
+                    .acquire(
+                        &current_origin,
+                        queue_timeout,
+                        cancel,
+                        fail_fast_on_cooldown,
+                    )
+                    .await
+                    .map_err(ScheduledHttpError::Scheduler)?,
+            )
+        } else {
+            None
+        };
+
+        let client = build_hop_client(current_url.as_str(), config.timeout_secs)
+            .map_err(ScheduledHttpError::Http)?;
         let allow_cred_headers = current_origin == initial_origin;
         let hop_headers = build_hop_headers(
             config.extra_headers.as_ref(),
@@ -574,23 +622,35 @@ where
             fixed_user_agent,
         );
 
-        let resp = client
-            .get(current_url.as_str())
-            .headers(hop_headers)
-            .send()
-            .await
-            .map_err(|e| {
-                let safe_cur = redact_url_secrets(current_url.as_str());
-                let clean = sanitize_reqwest_error(e, current_url.as_str(), &safe_cur);
-                let clean = clean.replace(raw_initial, &safe_initial);
-                NzbError::Storage(redact_urls_in_text(&clean))
-            })?;
+        let send_fut = client.get(current_url.as_str()).headers(hop_headers).send();
+        let resp = match cancel {
+            Some(c) => {
+                let notified = c.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = notified => {
+                        return Err(ScheduledHttpError::Scheduler(OriginSchedulerError::Cancelled));
+                    }
+                    res = send_fut => res,
+                }
+            }
+            None => send_fut.await,
+        }
+        .map_err(|e| {
+            let safe_cur = redact_url_secrets(current_url.as_str());
+            let clean = sanitize_reqwest_error(e, current_url.as_str(), &safe_cur);
+            let clean = clean.replace(raw_initial, &safe_initial);
+            ScheduledHttpError::Http(NzbError::Storage(redact_urls_in_text(&clean)))
+        })?;
 
         if !is_redirect_status(resp.status()) {
             return Ok(GuardedHttpResponse {
                 response: resp,
                 final_url: current_url,
                 redirect_count,
+                permit,
             });
         }
 
@@ -599,12 +659,13 @@ where
                 response: resp,
                 final_url: current_url,
                 redirect_count,
+                permit,
             });
         };
         let raw_location = raw_loc_val.to_str().map_err(|_| {
-            NzbError::SecurityBoundary(
+            ScheduledHttpError::Http(NzbError::SecurityBoundary(
                 "Redirect response contained non-UTF8 Location header".into(),
-            )
+            ))
         })?;
 
         let hop_ctx = RedirectGuardContext {
@@ -615,18 +676,20 @@ where
             enforce_https_for_credentials: config.enforce_https_for_credentials,
             secrets_by_origin: &secrets_by_origin,
         };
-        let (next_url, next_origin) = validate_redirect_hop(&current_url, raw_location, &hop_ctx)?;
+        let (next_url, next_origin) = validate_redirect_hop(&current_url, raw_location, &hop_ctx)
+            .map_err(ScheduledHttpError::Http)?;
 
         let norm_next = normalize_url_for_cycle(&next_url);
         if !visited.insert(norm_next) {
-            return Err(NzbError::SecurityBoundary("Redirect loop detected".into()));
+            return Err(ScheduledHttpError::Http(NzbError::SecurityBoundary(
+                "Redirect loop detected".into(),
+            )));
         }
 
         redirect_count += 1;
         if redirect_count > config.max_hops {
-            return Err(NzbError::SecurityBoundary(format!(
-                "Redirect limit exceeded (max {} hops)",
-                config.max_hops
+            return Err(ScheduledHttpError::Http(NzbError::SecurityBoundary(
+                format!("Redirect limit exceeded (max {} hops)", config.max_hops),
             )));
         }
 
@@ -634,6 +697,10 @@ where
         if !hop_secrets.is_empty() {
             secrets_by_origin.push((next_origin.clone(), hop_secrets));
         }
+
+        // Release this hop's response and permit BEFORE acquiring the next hop's permit.
+        drop(resp);
+        drop(permit);
 
         current_url = next_url;
         current_origin = next_origin;

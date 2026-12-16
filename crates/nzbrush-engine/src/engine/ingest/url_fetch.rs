@@ -105,7 +105,15 @@ impl NzbEngine {
     /// Fetch and add an NZB from a URL (handling gzip, retries, and `X-DNZB-*` headers).
     pub async fn add_nzb_url(&self, url: &str, mut opts: AddJobOptions) -> Result<AddJobOutcome> {
         let proxy = self.config.lock().proxy.clone();
-        let fetched = fetch_nzb_url(url, &proxy, 3, 50).await?;
+        let fetched = fetch_nzb_url_scheduled(
+            url,
+            &proxy,
+            3,
+            50,
+            Some(self.http_scheduler.as_ref()),
+            Some(&self.shutdown_notify),
+        )
+        .await?;
 
         let fname = fetched
             .filename
@@ -308,7 +316,14 @@ impl NzbEngine {
                     return;
                 }
                 tokio::select! {
-                    res = fetch_nzb_url(&url, &proxy, 3, 50) => res,
+                    res = fetch_nzb_url_scheduled(
+                        &url,
+                        &proxy,
+                        3,
+                        50,
+                        Some(eng.http_scheduler.as_ref()),
+                        Some(&eng.shutdown_notify),
+                    ) => res,
                     _ = shutdown => return,
                 }
             };

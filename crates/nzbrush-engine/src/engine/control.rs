@@ -1365,17 +1365,43 @@ impl NzbEngine {
     // Ingestion Entrypoints
 
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, None)
+        Self::new_inner(cfg, None, Arc::new(OriginHttpScheduler::default()))
     }
 
     /// Construct an engine bound to a TOML configuration path so runtime config mutations persist
     /// across restarts.
     pub fn with_config_path(cfg: Config, config_path: PathBuf) -> Result<Arc<Self>> {
-        Self::new_inner(cfg, Some(config_path))
+        Self::new_inner(
+            cfg,
+            Some(config_path),
+            Arc::new(OriginHttpScheduler::default()),
+        )
     }
 
-    fn new_inner(mut cfg: Config, config_path: Option<PathBuf>) -> Result<Arc<Self>> {
+    #[cfg(test)]
+    pub fn new_with_http_scheduler(
+        cfg: Config,
+        http_scheduler: Arc<OriginHttpScheduler>,
+    ) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, None, http_scheduler)
+    }
+
+    fn new_inner(
+        mut cfg: Config,
+        config_path: Option<PathBuf>,
+        http_scheduler: Arc<OriginHttpScheduler>,
+    ) -> Result<Arc<Self>> {
         normalize_loaded_indexers(&mut cfg);
+        if cfg.rss_rate_secs.is_none()
+            && cfg.rss_rate_mins < nzbrush_core::config::MIN_RECOMMENDED_RSS_RATE_MINS
+        {
+            tracing::warn!(
+                component = "rss",
+                rss_rate_mins = cfg.rss_rate_mins,
+                recommended_min_mins = nzbrush_core::config::MIN_RECOMMENDED_RSS_RATE_MINS,
+                "Configured rss_rate_mins is below the recommended minimum interval; preserving legacy setting"
+            );
+        }
         cfg.ensure_dirs()?;
         // Clean up any leftover upload temp files from an abrupt previous shutdown.
         let _ = std::fs::remove_dir_all(cfg.admin_dir.join("upload_tmp"));
@@ -1412,6 +1438,7 @@ impl NzbEngine {
             limiter,
             faults: Arc::new(FaultInjector::new()),
             notifier: Arc::new(Notifier::new()),
+            http_scheduler,
             watch_scanner: WatchScanner::new(),
             open_handles_sem,
             open_handles_capacity: AtomicUsize::new(initial_open_handles),

@@ -467,7 +467,7 @@ async fn test_addurl_failure_redacts_secrets_in_response_history_and_warnings() 
         );
     }
 
-    for _ in 0..150 {
+    for _ in 0..500 {
         if engine.list_history(false, false, None, None).unwrap().len() >= 2 {
             break;
         }
