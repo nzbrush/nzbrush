@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "„{name}“ – eingereihte Treffer: {n}",
   "“{name}” — RSS history entries cleared: {n}": "„{name}“ – entfernte RSS-Verlaufseinträge: {n}",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "Indexer erreichbar. Testergebnisse: {count} ({ms} ms)",
-  "Restored default for {key}": "Standardwert für {key} wiederhergestellt"
+  "Restored default for {key}": "Standardwert für {key} wiederhergestellt",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "Neustart ausstehend: Änderungen an {fields} werden nach einem Neustart von NZBrush wirksam.",
+  "Daemon restart requested.": "Neustart des Daemons angefordert."
 }

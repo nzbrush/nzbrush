@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "“{name}” 대기열에 추가한 일치 항목: {n}개",
   "“{name}” — RSS history entries cleared: {n}": "“{name}” RSS 기록 {n}개를 지웠습니다",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "인덱서 연결 성공. 테스트 결과: {count}개 ({ms}ms)",
-  "Restored default for {key}": "{key} 기본값을 복원했습니다"
+  "Restored default for {key}": "{key} 기본값을 복원했습니다",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "재시작 대기 중: {fields} 변경 사항은 NZBrush를 재시작한 후 적용됩니다.",
+  "Daemon restart requested.": "데몬 재시작을 요청했습니다."
 }

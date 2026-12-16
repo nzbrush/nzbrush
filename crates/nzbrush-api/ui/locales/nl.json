@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "‘{name}’ — overeenkomsten in wachtrij geplaatst: {n}",
   "“{name}” — RSS history entries cleared: {n}": "‘{name}’ — gewiste RSS-geschiedenisitems: {n}",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "Indexer bereikbaar. Testresultaten: {count} ({ms} ms)",
-  "Restored default for {key}": "Standaardwaarde voor {key} hersteld"
+  "Restored default for {key}": "Standaardwaarde voor {key} hersteld",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "Herstart vereist: wijzigingen in {fields} worden van kracht na het herstarten van NZBrush.",
+  "Daemon restart requested.": "Herstart van daemon aangevraagd."
 }

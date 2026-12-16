@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "“{name}”已将 {n} 条匹配项加入队列",
   "“{name}” — RSS history entries cleared: {n}": "已清除“{name}”的 {n} 条 RSS 记录",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "索引器连接成功，测试返回 {count} 条结果（{ms} 毫秒）",
-  "Restored default for {key}": "已恢复 {key} 的默认值"
+  "Restored default for {key}": "已恢复 {key} 的默认值",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "待重启生效：对 {fields} 的修改将在重启 NZBrush 后生效。",
+  "Daemon restart requested.": "已请求重启守护进程。"
 }

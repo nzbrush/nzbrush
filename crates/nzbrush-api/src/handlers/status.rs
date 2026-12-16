@@ -65,6 +65,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     let folders: Vec<String> = active_jobs.iter().map(|j| j.name.clone()).collect();
     let admin_str = cfg.admin_dir.to_string_lossy();
     let local_tz = nzbrush_core::schedule::local_timezone();
+    let pending_restart_fields = engine.pending_restart_fields();
 
     obj.extend(json_map! {
         "uptime": process_uptime(),
@@ -121,6 +122,8 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "last_pause_reason": diag.last_pause_reason,
         "speed": format_speed(diag.current_bytes_per_sec),
         "expiry_warnings": diag.expiry_warnings,
+        "pending_restart": !pending_restart_fields.is_empty(),
+        "pending_restart_fields": pending_restart_fields,
     });
 
     if full {

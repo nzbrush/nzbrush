@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "«{name}» — совпадений добавлено в очередь: {n}",
   "“{name}” — RSS history entries cleared: {n}": "«{name}» — удалено записей истории RSS: {n}",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "Индексатор доступен. Тестовых результатов: {count} ({ms} мс)",
-  "Restored default for {key}": "Восстановлено значение по умолчанию для {key}"
+  "Restored default for {key}": "Восстановлено значение по умолчанию для {key}",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "Ожидается перезапуск: изменения {fields} вступят в силу после перезапуска NZBrush.",
+  "Daemon restart requested.": "Запрошен перезапуск службы."
 }

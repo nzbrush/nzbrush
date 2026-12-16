@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "“{name}” — เพิ่มรายการที่ตรงกันในคิวแล้ว {n} รายการ",
   "“{name}” — RSS history entries cleared: {n}": "“{name}” — ล้างประวัติ RSS แล้ว {n} รายการ",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "เชื่อมต่อกับตัวทำดัชนีแล้ว ผลการทดสอบ: {count} รายการ ({ms} มิลลิวินาที)",
-  "Restored default for {key}": "คืนค่าเริ่มต้นของ {key} แล้ว"
+  "Restored default for {key}": "คืนค่าเริ่มต้นของ {key} แล้ว",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "รอการรีสตาร์ต: การเปลี่ยนแปลงของ {fields} จะมีผลหลังจากรีสตาร์ต NZBrush",
+  "Daemon restart requested.": "ส่งคำขอรีสตาร์ตเซอร์วิสแล้ว"
 }

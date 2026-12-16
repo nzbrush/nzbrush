@@ -2173,10 +2173,19 @@
       else el.removeAttribute("aria-current");
     });
 
+    const configLocked = !!((st.authInfo && st.authInfo.config_lock) || cfg.misc?.config_lock);
     const lockBanner =
       st.authInfo && st.authInfo.config_lock
         ? `<div class="banner warn"><span><strong>${esc(I18N.t("Configuration Locked:"))}</strong> <code>config_lock</code> ${esc(I18N.t("is enabled. Write operations will return HTTP 403 until unlocked in config."))}</span></div>`
         : "";
+    const pendingRestart = !!cfg.misc?.pending_restart;
+    const pendingRestartFields = Array.isArray(cfg.misc?.pending_restart_fields)
+      ? cfg.misc.pending_restart_fields
+      : [];
+    const restartBanner = pendingRestart
+      ? `<div class="banner warn" id="cfg-pending-restart-banner" role="status"><span>${esc(I18N.t("Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.", { fields: pendingRestartFields.join(", ") }))}</span><button type="button" class="secondary caution sm" id="btn-cfg-pending-restart"${configLocked ? " disabled" : ""}>${esc(I18N.t("Restart Daemon"))}</button></div>`
+      : "";
+    const topBanners = lockBanner + restartBanner;
 
     if (lastRenderedSection && lastRenderedSection !== sec) {
       creatingSection = null;
@@ -2205,12 +2214,48 @@
         : sec === "general"
         ? String((st.sessions || []).length)
         : "";
-    const curHash = `${I18N.getLang()}|${sec}|${lockBanner ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
+    const curHash = `${I18N.getLang()}|${sec}|${lockBanner ? 1 : 0}|${pendingRestart ? 1 : 0}|${pendingRestartFields.join(",")}|${configLocked ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
     if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     lastRenderedSection = sec;
     lastConfigHash = curHash;
 
-    (SECTION_RENDERERS[sec] || renderGeneral)(host, cfg, lockBanner);
+    (SECTION_RENDERERS[sec] || renderGeneral)(host, cfg, topBanners);
+
+    const restartBtn = document.getElementById("btn-cfg-pending-restart");
+    if (restartBtn) {
+      restartBtn.addEventListener("click", () => {
+        if (restartBtn.disabled) return;
+        APP.openModal({
+          title: I18N.t("Restart NZBrush Daemon"),
+          bodyEl: I18N.t("Request daemon restart? Active downloads will flush cleanly and the UI will poll until the daemon reconnects."),
+          triggerEl: restartBtn,
+          actions: [
+            { label: I18N.t("cancel"), className: "secondary" },
+            {
+              label: I18N.t("Restart Now"),
+              className: "secondary caution",
+              onClick: async () => {
+                const r = await APP.apiRequest("restart", {}, { method: "POST" });
+                if (!r.ok) {
+                  APP.showToast(r.error, "danger", true);
+                  return true;
+                }
+                APP.showToast(I18N.t("Daemon restart requested."), "warn", true);
+                for (let i = 0; i < 20; i++) {
+                  await new Promise((res) => setTimeout(res, 600));
+                  const probe = await APP.apiRequest("version", {}, { allowErrorStatus: true });
+                  if (probe.ok) {
+                    APP.showToast(I18N.t("Reconnected to NZBrush (v{version}).", { version: probe.data.version }), "ok");
+                    await APP.refreshActiveView(true);
+                    break;
+                  }
+                }
+              },
+            },
+          ],
+        });
+      });
+    }
   }
 
   window.NZB_VIEWS_CONFIG = {

@@ -1029,3 +1029,136 @@ async fn listener_restart_only_when_settings_change() {
         .await;
     assert_eq!(reply["restart_required"], true);
 }
+
+#[tokio::test]
+async fn pending_restart_tracks_listener_and_open_handle_changes_and_clears_on_revert() {
+    let api = TestApiHarness::new(false).await;
+    let initial = api.engine.config_snapshot();
+    let initial_host = initial.host.clone();
+    let initial_port = initial.port;
+    let initial_handles = initial.max_open_file_handles.max(4);
+
+    // 1. Fresh engine has no pending restart in get_config, status, or fullstatus.
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["pending_restart"], false);
+    assert_eq!(cfg_body["pending_restart_fields"], json!([]));
+    assert_eq!(cfg_body["config"]["misc"]["pending_restart"], false);
+    assert_eq!(
+        cfg_body["config"]["misc"]["pending_restart_fields"],
+        json!([])
+    );
+
+    for mode in ["mode=status", "mode=fullstatus"] {
+        let st_body = api.get_json(mode).await;
+        assert_eq!(st_body["status"]["pending_restart"], false, "{mode}");
+        assert_eq!(
+            st_body["status"]["pending_restart_fields"],
+            json!([]),
+            "{mode}"
+        );
+    }
+
+    // 2. Increasing max_open_file_handles takes effect live without requiring a restart.
+    let raised_handles = initial_handles + 16;
+    let res = api
+        .post_json(&format!(
+            "mode=set_config&section=misc&keyword=max_open_file_handles&value={raised_handles}"
+        ))
+        .await;
+    assert_eq!(res["status"], true);
+    assert_eq!(api.engine.live_open_handles_capacity(), raised_handles);
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["config"]["misc"]["pending_restart"], false);
+    assert_eq!(
+        cfg_body["config"]["misc"]["pending_restart_fields"],
+        json!([])
+    );
+
+    // 3. Changing host, port, url_base, and decreasing max_open_file_handles populates all 4 fields
+    // in deterministic order across get_config and status/fullstatus.
+    let alt_host = if initial_host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    };
+    let alt_port = if initial_port == 18080 { 18081 } else { 18080 };
+    let form = json!([
+        ["host", alt_host],
+        ["port", alt_port.to_string()],
+        ["url_base", "/nzbrush/"],
+        ["max_open_file_handles", (raised_handles - 8).to_string()],
+    ])
+    .to_string();
+    let batch = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", &form)],
+        )
+        .await;
+    assert_eq!(batch["status"], true);
+    assert_eq!(batch["restart_required"], true);
+
+    let expected_all = json!(["host", "port", "url_base", "max_open_file_handles"]);
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["pending_restart"], true);
+    assert_eq!(cfg_body["pending_restart_fields"], expected_all);
+    assert_eq!(cfg_body["config"]["misc"]["pending_restart"], true);
+    assert_eq!(
+        cfg_body["config"]["misc"]["pending_restart_fields"],
+        expected_all
+    );
+
+    for mode in ["mode=status", "mode=fullstatus"] {
+        let st_body = api.get_json(mode).await;
+        assert_eq!(st_body["status"]["pending_restart"], true, "{mode}");
+        assert_eq!(
+            st_body["status"]["pending_restart_fields"], expected_all,
+            "{mode}"
+        );
+    }
+
+    // 4. Reverting port and url_base ("/" normalizes equal to startup "") clears those two fields.
+    let revert_partial =
+        json!([["port", initial_port.to_string()], ["url_base", "/"],]).to_string();
+    let res = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", &revert_partial)],
+        )
+        .await;
+    assert_eq!(res["status"], true);
+
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["config"]["misc"]["pending_restart"], true);
+    assert_eq!(
+        cfg_body["config"]["misc"]["pending_restart_fields"],
+        json!(["host", "max_open_file_handles"])
+    );
+
+    // 5. Reverting host and raising max_open_file_handles back to live capacity clears pending_restart.
+    let revert_rest = json!([
+        ["host", initial_host],
+        ["max_open_file_handles", raised_handles.to_string()],
+    ])
+    .to_string();
+    let res = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", &revert_rest)],
+        )
+        .await;
+    assert_eq!(res["status"], true);
+
+    let cfg_body = api.get_json("mode=get_config").await;
+    assert_eq!(cfg_body["pending_restart"], false);
+    assert_eq!(cfg_body["pending_restart_fields"], json!([]));
+    assert_eq!(cfg_body["config"]["misc"]["pending_restart"], false);
+    assert_eq!(
+        cfg_body["config"]["misc"]["pending_restart_fields"],
+        json!([])
+    );
+
+    let st_body = api.get_json("mode=status").await;
+    assert_eq!(st_body["status"]["pending_restart"], false);
+    assert_eq!(st_body["status"]["pending_restart_fields"], json!([]));
+}

@@ -464,6 +464,11 @@ pub struct NzbEngine {
     /// Current total permit capacity added to `open_handles_sem` so live config increases add
     /// permits and `stream_loop` never requests more concurrent handles than exist.
     open_handles_capacity: AtomicUsize,
+    /// Listener configuration captured at engine startup so config changes requiring a daemon
+    /// restart can be detected dynamically.
+    startup_host: String,
+    startup_port: u16,
+    startup_url_base: String,
     /// Handoff map between Download worker and concurrent Post-Processing worker.
     pending_postproc: Mutex<HashMap<String, PendingPostProcData>>,
     /// In-flight post-processing jobs' streaming PAR2 verifiers so pre-publish shutdown can still
@@ -940,6 +945,26 @@ impl NzbEngine {
 
     pub fn live_open_handles_capacity(&self) -> usize {
         self.open_handles_capacity.load(Ordering::Acquire)
+    }
+
+    /// Return config field names whose current values differ from the active startup/live
+    /// runtime state and therefore require a daemon restart to take effect, in deterministic order.
+    pub fn pending_restart_fields(&self) -> Vec<&'static str> {
+        let cfg = self.config.lock();
+        let mut fields = Vec::new();
+        if cfg.host.trim() != self.startup_host {
+            fields.push("host");
+        }
+        if cfg.port != self.startup_port {
+            fields.push("port");
+        }
+        if normalize_url_base_str(&cfg.url_base) != self.startup_url_base {
+            fields.push("url_base");
+        }
+        if cfg.max_open_file_handles.max(4) < self.live_open_handles_capacity() {
+            fields.push("max_open_file_handles");
+        }
+        fields
     }
 
     fn reset_provider_state_after_proxy_change(&self) {
@@ -1652,6 +1677,17 @@ impl Drop for TrackedStringSetGuard<'_> {
         if self.mutated {
             self.len.store(self.guard.len(), Ordering::Release);
         }
+    }
+}
+
+fn normalize_url_base_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
     }
 }
 

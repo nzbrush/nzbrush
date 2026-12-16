@@ -1438,6 +1438,9 @@ impl NzbEngine {
         let initial_open_handles = cfg.max_open_file_handles.max(4);
         let open_handles_sem = Arc::new(Semaphore::new(initial_open_handles));
         let initial_log_level = cfg.logging.clamped_log_level();
+        let startup_host = cfg.host.trim().to_string();
+        let startup_port = cfg.port;
+        let startup_url_base = normalize_url_base_str(&cfg.url_base);
 
         let should_repersist_config = (resolved_secrets.had_plaintext_secrets
             || resolved_secrets.config_needs_repersist)
@@ -1460,6 +1463,9 @@ impl NzbEngine {
             watch_scanner: WatchScanner::new(),
             open_handles_sem,
             open_handles_capacity: AtomicUsize::new(initial_open_handles),
+            startup_host,
+            startup_port,
+            startup_url_base,
             pending_postproc: Mutex::new(HashMap::new()),
             active_postproc_par2: Mutex::new(HashMap::new()),
             clean_resume_cache: Mutex::new(HashMap::new()),

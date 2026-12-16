@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "「{name}」で一致してキューに追加した項目：{n} 件",
   "“{name}” — RSS history entries cleared: {n}": "「{name}」の RSS 履歴を {n} 件消去しました",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "インデクサーに接続しました。テスト結果：{count} 件（{ms} ミリ秒）",
-  "Restored default for {key}": "{key} を既定値に戻しました"
+  "Restored default for {key}": "{key} を既定値に戻しました",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "再起動待ち：{fields} の変更は NZBrush の再起動後に反映されます。",
+  "Daemon restart requested.": "デーモンの再起動をリクエストしました。"
 }

@@ -1089,5 +1089,7 @@
   "“{name}” — matching items queued: {n}": "「{name}」已將 {n} 筆符合的項目加入佇列",
   "“{name}” — RSS history entries cleared: {n}": "已清除「{name}」的 {n} 筆 RSS 記錄",
   "Indexer reachable. Sample results: {count} ({ms} ms)": "索引器連線成功，測試傳回 {count} 筆結果（{ms} 毫秒）",
-  "Restored default for {key}": "已還原 {key} 的預設值"
+  "Restored default for {key}": "已還原 {key} 的預設值",
+  "Pending daemon restart: changes to {fields} will take effect after restarting NZBrush.": "待重新啟動生效：對 {fields} 的修改將在重新啟動 NZBrush 後生效。",
+  "Daemon restart requested.": "已請求重新啟動背景服務。"
 }
