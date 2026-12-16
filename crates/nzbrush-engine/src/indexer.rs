@@ -13,8 +13,10 @@ use nzbrush_core::config::{
     redact_url_secrets, redact_urls_in_text, Config, IndexerConfig, ProxyConfig,
 };
 use nzbrush_core::error::NzbError;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +25,285 @@ use url::Url;
 
 /// Default wall-clock budget for multi-indexer searches before returning partial fast results.
 pub const DEFAULT_SEARCH_BUDGET: Duration = Duration::from_secs(12);
+
+/// Maximum number of categories retained when parsing a Newznab `t=caps` response.
+pub const MAX_CAPS_CATEGORIES: usize = 100;
+
+/// Maximum number of deduplicated search parameters retained from a Newznab `t=caps` response.
+pub const MAX_CAPS_SUPPORTED_PARAMS: usize = 64;
+
+/// Single category or subcategory entry parsed from a Newznab `t=caps` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexerCategoryCap {
+    pub id: String,
+    pub name: String,
+}
+
+/// Structured capabilities parsed from a Newznab `t=caps` XML response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexerCaps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_limit: Option<usize>,
+    #[serde(default)]
+    pub supported_params: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<IndexerCategoryCap>,
+}
+
+/// Outcome of testing an indexer configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexerTestResult {
+    pub items_found: usize,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<IndexerCaps>,
+}
+
+fn xml_local_name_lower(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    let local = s.rsplit(':').next().unwrap_or(s.as_ref());
+    local.to_ascii_lowercase()
+}
+
+fn for_each_caps_attr(e: &BytesStart<'_>, mut visit: impl FnMut(&str, String)) {
+    for attr in e.attributes().flatten() {
+        let key = xml_local_name_lower(attr.key.as_ref());
+        let val = attr
+            .unescape_value()
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned());
+        visit(&key, val);
+    }
+}
+
+/// Parse a Newznab `t=caps` XML document into [`IndexerCaps`].
+///
+/// Returns `Ok(None)` when the document's root element is not `<caps>` (e.g. an RSS/Atom feed),
+/// allowing callers to fall back to RSS parsing without issuing another HTTP request.
+pub fn parse_newznab_caps_xml(xml: &str) -> Result<Option<IndexerCaps>, String> {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut reader = Reader::from_str(trimmed);
+    reader.config_mut().trim_text(true);
+    reader.config_mut().check_end_names = false;
+
+    let mut saw_caps_root = false;
+    let mut depth: usize = 0;
+    let mut in_searching = false;
+    let mut in_categories = false;
+    let mut parent_category_name: Option<String> = None;
+
+    let mut caps = IndexerCaps::default();
+    let mut seen_params: HashSet<String> = HashSet::new();
+    let mut seen_cat_ids: HashSet<String> = HashSet::new();
+
+    let handle_element = |e: &BytesStart<'_>,
+                          is_empty: bool,
+                          depth: usize,
+                          in_searching: &mut bool,
+                          in_categories: &mut bool,
+                          parent_category_name: &mut Option<String>,
+                          caps: &mut IndexerCaps,
+                          seen_params: &mut HashSet<String>,
+                          seen_cat_ids: &mut HashSet<String>| {
+        let name = xml_local_name_lower(e.name().as_ref());
+        match name.as_str() {
+            "limits" if depth == 2 => {
+                for_each_caps_attr(e, |k, v| match k {
+                    "default" => {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            if n > 0 {
+                                caps.default_limit = Some(n);
+                            }
+                        }
+                    }
+                    "max" => {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            if n > 0 {
+                                caps.max_limit = Some(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            "searching" if depth == 2 && !is_empty => {
+                *in_searching = true;
+            }
+            "search" | "tv-search" | "movie-search" if *in_searching => {
+                let mut available = true;
+                let mut raw_params = String::new();
+                for_each_caps_attr(e, |k, v| match k {
+                    "available" => {
+                        let lv = v.trim().to_ascii_lowercase();
+                        if matches!(lv.as_str(), "no" | "false" | "0") {
+                            available = false;
+                        }
+                    }
+                    "supportedparams" => {
+                        raw_params = v;
+                    }
+                    _ => {}
+                });
+                if available && !raw_params.is_empty() {
+                    for p in raw_params.split(',') {
+                        let norm = p.trim().to_ascii_lowercase();
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        if caps.supported_params.len() >= MAX_CAPS_SUPPORTED_PARAMS {
+                            break;
+                        }
+                        if seen_params.insert(norm.clone()) {
+                            caps.supported_params.push(norm);
+                        }
+                    }
+                }
+            }
+            "categories" if depth == 2 && !is_empty => {
+                *in_categories = true;
+            }
+            "category" if *in_categories => {
+                let mut id = String::new();
+                let mut cat_name = String::new();
+                for_each_caps_attr(e, |k, v| match k {
+                    "id" => id = v.trim().to_string(),
+                    "name" => cat_name = v.trim().to_string(),
+                    _ => {}
+                });
+                if !is_empty {
+                    *parent_category_name = if cat_name.is_empty() {
+                        None
+                    } else {
+                        Some(cat_name.clone())
+                    };
+                }
+                if !id.is_empty()
+                    && !cat_name.is_empty()
+                    && caps.categories.len() < MAX_CAPS_CATEGORIES
+                    && seen_cat_ids.insert(id.clone())
+                {
+                    caps.categories
+                        .push(IndexerCategoryCap { id, name: cat_name });
+                }
+            }
+            "subcat" if *in_categories => {
+                let mut id = String::new();
+                let mut sub_name = String::new();
+                for_each_caps_attr(e, |k, v| match k {
+                    "id" => id = v.trim().to_string(),
+                    "name" => sub_name = v.trim().to_string(),
+                    _ => {}
+                });
+                if !id.is_empty()
+                    && !sub_name.is_empty()
+                    && caps.categories.len() < MAX_CAPS_CATEGORIES
+                    && seen_cat_ids.insert(id.clone())
+                {
+                    let display_name = match parent_category_name.as_deref() {
+                        Some(parent)
+                            if !parent.is_empty()
+                                && !sub_name
+                                    .to_ascii_lowercase()
+                                    .starts_with(&parent.to_ascii_lowercase()) =>
+                        {
+                            format!("{parent} > {sub_name}")
+                        }
+                        _ => sub_name,
+                    };
+                    caps.categories.push(IndexerCategoryCap {
+                        id,
+                        name: display_name,
+                    });
+                }
+            }
+            _ => {}
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if !saw_caps_root {
+                    if xml_local_name_lower(e.name().as_ref()) != "caps" {
+                        return Ok(None);
+                    }
+                    saw_caps_root = true;
+                    depth = 1;
+                    continue;
+                }
+                depth += 1;
+                handle_element(
+                    &e,
+                    false,
+                    depth,
+                    &mut in_searching,
+                    &mut in_categories,
+                    &mut parent_category_name,
+                    &mut caps,
+                    &mut seen_params,
+                    &mut seen_cat_ids,
+                );
+            }
+            Ok(Event::Empty(e)) => {
+                if !saw_caps_root {
+                    if xml_local_name_lower(e.name().as_ref()) != "caps" {
+                        return Ok(None);
+                    }
+                    return Ok(Some(caps));
+                }
+                handle_element(
+                    &e,
+                    true,
+                    depth + 1,
+                    &mut in_searching,
+                    &mut in_categories,
+                    &mut parent_category_name,
+                    &mut caps,
+                    &mut seen_params,
+                    &mut seen_cat_ids,
+                );
+            }
+            Ok(Event::End(e)) => {
+                if !saw_caps_root {
+                    continue;
+                }
+                let name = xml_local_name_lower(e.name().as_ref());
+                match name.as_str() {
+                    "searching" if depth == 2 => in_searching = false,
+                    "categories" if depth == 2 => {
+                        in_categories = false;
+                        parent_category_name = None;
+                    }
+                    "category" if in_categories => parent_category_name = None,
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(Some(caps));
+                }
+            }
+            Ok(Event::Eof) => {
+                if !saw_caps_root {
+                    return Ok(None);
+                }
+                return Err("Truncated Newznab caps XML".to_string());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if !saw_caps_root {
+                    return Ok(None);
+                }
+                return Err(format!("Invalid Newznab caps XML: {e}"));
+            }
+        }
+    }
+}
 
 /// Single normalized search hit from a built-in Newznab indexer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,14 +601,39 @@ pub async fn test_indexer_scheduled_with_check(
     cancel: Option<&Arc<Notify>>,
     pre_send_check: Option<PreSendCheck>,
 ) -> Result<(usize, u64), String> {
+    let res =
+        test_indexer_detailed_scheduled_with_check(cfg, idx, scheduler, cancel, pre_send_check)
+            .await?;
+    Ok((res.items_found, res.latency_ms))
+}
+
+/// Test a single indexer configuration via a single Newznab `t=caps` request (with fallback RSS
+/// parsing for endpoints/mocks that return RSS XML), returning latency, sample count, and any
+/// detected [`IndexerCaps`].
+pub async fn test_indexer_detailed_scheduled_with_check(
+    cfg: &Config,
+    idx: &IndexerConfig,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    pre_send_check: Option<PreSendCheck>,
+) -> Result<IndexerTestResult, String> {
     let started = std::time::Instant::now();
-    let items = query_single_indexer_scheduled(
+    let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
+    let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
+    validate_credentialed_http_scheme(&url, has_credentials)
+        .map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("t", "caps");
+        if !idx.api_key.is_empty() {
+            pairs.append_pair("apikey", &idx.api_key);
+        }
+    }
+    let (body, permit) = fetch_indexer_xml_scheduled(
         cfg,
         idx,
-        "test",
-        None,
-        0,
-        5,
+        url,
+        has_credentials,
         scheduler,
         cancel,
         None,
@@ -335,7 +641,27 @@ pub async fn test_indexer_scheduled_with_check(
         None,
     )
     .await?;
-    Ok((items.len(), started.elapsed().as_millis() as u64))
+
+    if let Some(caps) = parse_newznab_caps_xml(&body).map_err(|e| redact_urls_in_text(&e))? {
+        if let Some(p) = permit {
+            p.finish_success();
+        }
+        return Ok(IndexerTestResult {
+            items_found: 0,
+            latency_ms: started.elapsed().as_millis() as u64,
+            caps: Some(caps),
+        });
+    }
+
+    let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    if let Some(p) = permit {
+        p.finish_success();
+    }
+    Ok(IndexerTestResult {
+        items_found: parsed.len(),
+        latency_ms: started.elapsed().as_millis() as u64,
+        caps: None,
+    })
 }
 
 struct LocalAbortGuard {
@@ -354,45 +680,23 @@ impl Drop for LocalAbortGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn query_single_indexer_scheduled(
+async fn fetch_indexer_xml_scheduled(
     cfg: &Config,
     idx: &IndexerConfig,
-    query: &str,
-    category: Option<&str>,
-    offset: usize,
-    limit: usize,
+    url: Url,
+    has_credentials: bool,
     scheduler: Option<&OriginHttpScheduler>,
     cancel: Option<&Arc<Notify>>,
     auth_scope: Option<AuthScopeKey>,
     pre_send_check: Option<PreSendCheck>,
     on_abort: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<Vec<IndexerSearchItem>, String> {
+) -> Result<(String, Option<crate::origin_rate_limit::OriginPermitGuard>), String> {
     let request_dispatched = Arc::new(AtomicBool::new(false));
     let _abort_guard = LocalAbortGuard {
         on_abort,
         request_dispatched: Arc::clone(&request_dispatched),
     };
 
-    let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
-    let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
-    validate_credentialed_http_scheme(&url, has_credentials)
-        .map_err(|e| redact_urls_in_text(&e.to_string()))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("t", "search");
-        pairs.append_pair("q", query);
-        if !idx.api_key.is_empty() {
-            pairs.append_pair("apikey", &idx.api_key);
-        }
-        if let Some(cat) = category {
-            if !cat.is_empty() && cat != "*" {
-                pairs.append_pair("cat", cat);
-            }
-        }
-        pairs.append_pair("extended", "1");
-        pairs.append_pair("offset", &offset.to_string());
-        pairs.append_pair("limit", &limit.to_string());
-    }
     let url_str = url.to_string();
     let safe_url = redact_url_secrets(&url_str);
     let mut redirect_cfg = if has_credentials {
@@ -504,6 +808,56 @@ async fn query_single_indexer_scheduled(
             }
         }
     }
+
+    Ok((body, permit))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_single_indexer_scheduled(
+    cfg: &Config,
+    idx: &IndexerConfig,
+    query: &str,
+    category: Option<&str>,
+    offset: usize,
+    limit: usize,
+    scheduler: Option<&OriginHttpScheduler>,
+    cancel: Option<&Arc<Notify>>,
+    auth_scope: Option<AuthScopeKey>,
+    pre_send_check: Option<PreSendCheck>,
+    on_abort: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Vec<IndexerSearchItem>, String> {
+    let mut url = Url::parse(&idx.url).map_err(|e| format!("Invalid indexer URL: {e}"))?;
+    let has_credentials = !idx.api_key.is_empty() || url_has_credentials_or_signature(&url);
+    validate_credentialed_http_scheme(&url, has_credentials)
+        .map_err(|e| redact_urls_in_text(&e.to_string()))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("t", "search");
+        pairs.append_pair("q", query);
+        if !idx.api_key.is_empty() {
+            pairs.append_pair("apikey", &idx.api_key);
+        }
+        if let Some(cat) = category {
+            if !cat.is_empty() && cat != "*" {
+                pairs.append_pair("cat", cat);
+            }
+        }
+        pairs.append_pair("extended", "1");
+        pairs.append_pair("offset", &offset.to_string());
+        pairs.append_pair("limit", &limit.to_string());
+    }
+    let (body, permit) = fetch_indexer_xml_scheduled(
+        cfg,
+        idx,
+        url,
+        has_credentials,
+        scheduler,
+        cancel,
+        auth_scope,
+        pre_send_check,
+        on_abort,
+    )
+    .await?;
 
     let parsed = parse_rss_xml(&body).map_err(|e| redact_urls_in_text(&e.to_string()))?;
     if let Some(p) = permit {
@@ -946,5 +1300,142 @@ mod tests {
         );
 
         mock_handle.abort();
+    }
+
+    #[test]
+    fn parse_newznab_caps_xml_extracts_limits_params_and_categories_with_cap() {
+        let mut extra_cats = String::new();
+        for i in 0..120 {
+            extra_cats.push_str(&format!(r#"<subcat id="{}" name="Sub{i}"/>"#, 9000 + i));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server version="0.1" title="TestIdx"/>
+  <limits max="100" default="50"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q, season, ep, tvdbid"/>
+    <movie-search available="yes" supportedParams="q, imdbid, tmdbid"/>
+    <music-search available="no" supportedParams="artist,album"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies">
+      <subcat id="2040" name="HD"/>
+      <subcat id="2045" name="UHD"/>
+    </category>
+    <category id="5000" name="TV">
+      <subcat id="5040" name="HD"/>
+      {extra_cats}
+    </category>
+  </categories>
+</caps>"#
+        );
+
+        let caps = parse_newznab_caps_xml(&xml)
+            .expect("valid caps XML")
+            .expect("caps detected");
+        assert_eq!(caps.default_limit, Some(50));
+        assert_eq!(caps.max_limit, Some(100));
+        assert_eq!(
+            caps.supported_params,
+            vec!["q", "season", "ep", "tvdbid", "imdbid", "tmdbid"]
+        );
+        assert_eq!(caps.categories.len(), MAX_CAPS_CATEGORIES);
+        assert_eq!(
+            caps.categories[0],
+            IndexerCategoryCap {
+                id: "2000".into(),
+                name: "Movies".into(),
+            }
+        );
+        assert_eq!(
+            caps.categories[1],
+            IndexerCategoryCap {
+                id: "2040".into(),
+                name: "Movies > HD".into(),
+            }
+        );
+        assert_eq!(
+            caps.categories[3],
+            IndexerCategoryCap {
+                id: "5000".into(),
+                name: "TV".into(),
+            }
+        );
+        assert_eq!(
+            caps.categories[4],
+            IndexerCategoryCap {
+                id: "5040".into(),
+                name: "TV > HD".into(),
+            }
+        );
+
+        // Non-caps RSS document returns Ok(None) for clean RSS fallback.
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>"#;
+        assert!(parse_newznab_caps_xml(rss).unwrap().is_none());
+
+        // Truncated <caps> XML returns Err.
+        assert!(parse_newznab_caps_xml("<caps><limits max=\"100\"/>").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_indexer_detailed_fetches_caps_in_single_request() {
+        let caps_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits default="25" max="100"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q,season,ep"/>
+    <movie-search available="yes" supportedParams="q,imdbid"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies">
+      <subcat id="2040" name="HD"/>
+    </category>
+  </categories>
+</caps>"#;
+        let (port, recorded, handle) = spawn_recording_mock(caps_xml.to_string()).await;
+        let idx = IndexerConfig {
+            id: "caps-idx".into(),
+            credential_version: 1,
+            name: "caps_idx".into(),
+            url: format!("http://127.0.0.1:{port}/api"),
+            api_key: "CapsKey123".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let cfg = Config {
+            proxy: ProxyConfig {
+                no_proxy: vec!["*".into()],
+                ..Default::default()
+            },
+            indexers: vec![idx.clone()],
+            ..Default::default()
+        };
+
+        let res = test_indexer_detailed_scheduled_with_check(&cfg, &idx, None, None, None)
+            .await
+            .expect("caps test should succeed");
+        assert_eq!(res.items_found, 0);
+        let caps = res.caps.expect("caps should be populated");
+        assert_eq!(caps.default_limit, Some(25));
+        assert_eq!(caps.max_limit, Some(100));
+        assert_eq!(caps.supported_params, vec!["q", "season", "ep", "imdbid"]);
+        assert_eq!(caps.categories.len(), 2);
+
+        let reqs = recorded.lock().unwrap().clone();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "expected exactly 1 outbound request: {reqs:?}"
+        );
+        assert!(reqs[0].contains("t=caps"), "expected t=caps: {reqs:?}");
+        assert!(
+            reqs[0].contains("apikey=CapsKey123"),
+            "expected apikey: {reqs:?}"
+        );
+
+        handle.abort();
     }
 }

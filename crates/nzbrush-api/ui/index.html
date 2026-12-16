@@ -293,9 +293,45 @@
                 <button type="submit" data-i18n="Search Indexers">Search Indexers</button>
               </form>
               <div id="search-status-box" aria-live="polite"></div>
+              <div id="search-toolbar" class="search-toolbar row-between" hidden>
+                <div class="row search-controls">
+                  <label class="sr-only" for="search-sort" data-i18n="Sort results">Sort results</label>
+                  <select id="search-sort" aria-label="Sort results" data-i18n-aria-label="Sort results">
+                    <option value="default" data-i18n="Relevance (Default)">Relevance (Default)</option>
+                    <option value="pub_desc" data-i18n="Published (Newest first)">Published (Newest first)</option>
+                    <option value="pub_asc" data-i18n="Published (Oldest first)">Published (Oldest first)</option>
+                    <option value="size_desc" data-i18n="Size (Largest first)">Size (Largest first)</option>
+                    <option value="size_asc" data-i18n="Size (Smallest first)">Size (Smallest first)</option>
+                    <option value="indexer_asc" data-i18n="Indexer (A → Z)">Indexer (A → Z)</option>
+                    <option value="title_asc" data-i18n="Title (A → Z)">Title (A → Z)</option>
+                  </select>
+                  <label class="sr-only" for="search-filter-indexer" data-i18n="Filter by indexer">Filter by indexer</label>
+                  <select id="search-filter-indexer" aria-label="Filter by indexer" data-i18n-aria-label="Filter by indexer">
+                    <option value="" data-i18n="All indexers">All indexers</option>
+                  </select>
+                  <label class="sr-only" for="search-filter-min-size" data-i18n="Minimum size">Minimum size</label>
+                  <select id="search-filter-min-size" aria-label="Minimum size" data-i18n-aria-label="Minimum size">
+                    <option value="0" data-i18n="Any size">Any size</option>
+                    <option value="104857600" data-i18n="≥ 100 MiB">≥ 100 MiB</option>
+                    <option value="1073741824" data-i18n="≥ 1 GiB">≥ 1 GiB</option>
+                    <option value="5368709120" data-i18n="≥ 5 GiB">≥ 5 GiB</option>
+                    <option value="10737418240" data-i18n="≥ 10 GiB">≥ 10 GiB</option>
+                  </select>
+                  <label class="sr-only" for="search-limit" data-i18n="Results per page">Results per page</label>
+                  <select id="search-limit" aria-label="Results per page" data-i18n-aria-label="Results per page">
+                    <option value="25" data-i18n="25 / page">25 / page</option>
+                    <option value="50" data-i18n="50 / page">50 / page</option>
+                    <option value="100" data-i18n="100 / page">100 / page</option>
+                  </select>
+                </div>
+                <div class="row search-batch-actions">
+                  <span id="search-filter-count" class="muted" hidden></span>
+                  <button type="button" class="ok sm" id="btn-search-add-selected" disabled></button>
+                </div>
+              </div>
               <div class="table-wrap">
                 <table class="responsive-cards">
-                  <thead><tr><th data-i18n="Title">Title</th><th data-i18n="Indexer">Indexer</th><th data-i18n="Size">Size</th><th data-i18n="Category">Category</th><th class="col-hide-sm" data-i18n="Published">Published</th><th data-i18n="Action">Action</th></tr></thead>
+                  <thead><tr><th class="col-check"><input type="checkbox" id="search-select-all" aria-label="Select all search results" data-i18n-aria-label="Select all search results" /></th><th data-i18n="Title">Title</th><th data-i18n="Indexer">Indexer</th><th data-i18n="Size">Size</th><th data-i18n="Category">Category</th><th class="col-hide-sm" data-i18n="Published">Published</th><th data-i18n="Action">Action</th></tr></thead>
                   <tbody id="search-body"></tbody>
                 </table>
               </div>

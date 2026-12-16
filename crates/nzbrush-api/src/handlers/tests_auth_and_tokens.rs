@@ -1328,9 +1328,19 @@ async fn test_search_indexer_quota_enforced_returns_quota_skipped_and_direct_thu
     assert_eq!(idx_a_cfg["api_limit_exceeded"], true);
     assert!(idx_a_cfg["api_limit_retry_after_secs"].as_u64().unwrap() > 0);
 
-    // Search #2: Indexer A receives 0 additional HTTP hits and appears in quota_skipped; B still runs.
-    let s2 = api.get_json("mode=search_indexers&q=sample").await;
+    // Repeating the exact same query without nocache=1 hits the TTL search cache with 0 extra HTTP hits.
+    let s1_cached = api.get_json("mode=search_indexers&q=sample").await;
+    assert_eq!(s1_cached["status"], true, "s1_cached={s1_cached}");
+    assert_eq!(s1_cached["search"]["cached"], true);
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(count_b.load(Ordering::SeqCst), 1);
+
+    // Search #2 (nocache=1): Indexer A receives 0 additional HTTP hits and appears in quota_skipped; B still runs.
+    let s2 = api
+        .get_json("mode=search_indexers&q=sample&nocache=1")
+        .await;
     assert_eq!(s2["status"], true, "s2={s2}");
+    assert_eq!(s2["search"]["cached"], false);
     assert_eq!(
         count_a.load(Ordering::SeqCst),
         1,
@@ -1670,6 +1680,416 @@ async fn test_indexer_use_proxy_false_bypasses_unreachable_global_proxy_for_sear
         "use_proxy=1 NZB download must NOT bypass global proxy directly: {:?}",
         *nzb_hits.lock()
     );
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn test_search_cache_pagination_nocache_invalidation_errors_and_caps_detection() {
+    use nzbrush_core::state::JobStatus;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const CACHE_KEY_1: &str = "CACHE_TEST_SECRET_KEY_V1_991";
+    const CACHE_KEY_2: &str = "CACHE_TEST_SECRET_KEY_V2_992";
+
+    let search_hits = Arc::new(AtomicUsize::new(0));
+    let caps_hits = Arc::new(AtomicUsize::new(0));
+    let nzb_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let generation = Arc::new(AtomicUsize::new(1));
+    let fail_search = Arc::new(AtomicBool::new(false));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+    let search_hits_srv = Arc::clone(&search_hits);
+    let caps_hits_srv = Arc::clone(&caps_hits);
+    let nzb_hits_srv = Arc::clone(&nzb_hits);
+    let gen_srv = Arc::clone(&generation);
+    let fail_srv = Arc::clone(&fail_search);
+    let base_srv = base.clone();
+    let srv_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let search_hits = Arc::clone(&search_hits_srv);
+            let caps_hits = Arc::clone(&caps_hits_srv);
+            let nzb_hits = Arc::clone(&nzb_hits_srv);
+            let gen_srv = Arc::clone(&gen_srv);
+            let fail_srv = Arc::clone(&fail_srv);
+            let b = base_srv.clone();
+            async move {
+                let raw = uri.to_string();
+                let q_str = uri.query().unwrap_or("");
+                if q_str.contains("t=get") {
+                    nzb_hits.lock().push(raw);
+                    let nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="a@b.c" date="1700000000" subject="Ubuntu.Cached.ISO (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="128" number="1">seg1@cached.test</segment></segments>
+  </file>
+</nzb>"#;
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                        nzb.to_string(),
+                    );
+                }
+                if q_str.contains("t=caps") {
+                    caps_hits.fetch_add(1, Ordering::SeqCst);
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <limits default="50" max="100"/>
+  <searching>
+    <search available="yes" supportedParams="q"/>
+    <tv-search available="yes" supportedParams="q,season,ep,tvdbid"/>
+    <movie-search available="yes" supportedParams="q,imdbid"/>
+  </searching>
+  <categories>
+    <category id="2000" name="Movies">
+      <subcat id="2040" name="HD"/>
+    </category>
+    <category id="5000" name="TV {CACHE_KEY_2}">
+      <subcat id="5040" name="HD"/>
+    </category>
+  </categories>
+</caps>"#
+                    );
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                        xml,
+                    );
+                }
+
+                search_hits.fetch_add(1, Ordering::SeqCst);
+                if fail_srv.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                        format!("Upstream 500 leaking {CACHE_KEY_2}"),
+                    );
+                }
+                let g = gen_srv.load(Ordering::SeqCst);
+                let offset_tag = if q_str.contains("offset=25") {
+                    "Page2"
+                } else {
+                    "Page1"
+                };
+                let active_key = if q_str.contains(CACHE_KEY_2) {
+                    CACHE_KEY_2
+                } else {
+                    CACHE_KEY_1
+                };
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Ubuntu.{offset_tag}.Gen{g}</title>
+      <guid>guid-{offset_tag}-gen{g}</guid>
+      <enclosure url="{b}/api?t=get&amp;id={offset_tag}-{g}&amp;apikey={active_key}" length="4096" type="application/x-nzb"/>
+      <category>Apps</category>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    let set_res = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "cache-idx"),
+                ("url", &format!("{base}/api")),
+                ("api_key", CACHE_KEY_1),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "10"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(set_res["status"], true, "set_res={set_res}");
+
+    let quota_used = || async {
+        let cfg_j = api.get_json("mode=get_config&section=indexers").await;
+        cfg_j["config"]["indexers"][0]["api_calls_used"]
+            .as_u64()
+            .unwrap()
+    };
+
+    // 1. Page 1 -> Page 2 -> Page 1: only 2 upstream HTTP calls & 2 quota calls!
+    let p1 = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25")
+        .await;
+    assert_eq!(p1["status"], true);
+    assert_eq!(p1["search"]["cached"], false);
+    assert_eq!(p1["search"]["items"][0]["title"], "Ubuntu.Page1.Gen1");
+    let tok_p1_first = p1["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(quota_used().await, 1);
+
+    let p2 = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=25&limit=25")
+        .await;
+    assert_eq!(p2["status"], true);
+    assert_eq!(p2["search"]["cached"], false);
+    assert_eq!(p2["search"]["items"][0]["title"], "Ubuntu.Page2.Gen1");
+    assert_eq!(search_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(quota_used().await, 2);
+
+    // Return to Page 1 (normalized whitespace/case hits the exact same cache key!).
+    let p1_again = api
+        .get_json("mode=search_indexers&q=%20UBUNTU%20&offset=0&limit=25")
+        .await;
+    assert_eq!(p1_again["status"], true);
+    assert_eq!(p1_again["search"]["cached"], true);
+    assert!(p1_again["search"]["cache_age_secs"].as_u64().is_some());
+    assert_eq!(p1_again["search"]["items"][0]["title"], "Ubuntu.Page1.Gen1");
+    assert_eq!(
+        search_hits.load(Ordering::SeqCst),
+        2,
+        "returning to Page 1 must hit cache with 0 extra upstream HTTP requests"
+    );
+    assert_eq!(
+        quota_used().await,
+        2,
+        "cache hit must consume 0 rolling-window API quota calls"
+    );
+    assert!(
+        !p1_again.to_string().contains(CACHE_KEY_1),
+        "cached response must never leak API key: {p1_again}"
+    );
+
+    // Cached hit still mints a fresh single-use download_token that redeems cleanly via addurl!
+    let tok_p1_cached = p1_again["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        tok_p1_first, tok_p1_cached,
+        "cached search must mint a fresh download_token"
+    );
+    let add_cached = api
+        .post_form_json("mode=addurl", &[("download_token", &tok_p1_cached)])
+        .await;
+    assert_eq!(add_cached["status"], true, "add_cached={add_cached}");
+    let cached_nzo = add_cached["nzo_ids"][0].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut queued = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(job)) = engine.get_job(&cached_nzo) {
+            if job.status == JobStatus::Queued {
+                queued = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        queued,
+        "fresh token minted from cache must fetch NZB cleanly"
+    );
+    assert!(
+        nzb_hits
+            .lock()
+            .iter()
+            .any(|u| u.contains("id=Page1-1") && u.contains(CACHE_KEY_1)),
+        "expected NZB fetch re-attaching live API key, got {:?}",
+        *nzb_hits.lock()
+    );
+
+    // Verify single-use: replaying tok_p1_cached is rejected with HTTP 400.
+    let replay = api
+        .post_form_resp("mode=addurl", &[("download_token", &tok_p1_cached)])
+        .await;
+    assert_eq!(replay.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. nocache=1 bypasses cache and refreshes the cached entry.
+    generation.store(2, Ordering::SeqCst);
+    let p1_fresh = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25&nocache=1")
+        .await;
+    assert_eq!(p1_fresh["status"], true);
+    assert_eq!(p1_fresh["search"]["cached"], false);
+    assert_eq!(p1_fresh["search"]["items"][0]["title"], "Ubuntu.Page1.Gen2");
+    assert_eq!(search_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(quota_used().await, 3);
+
+    // Subsequent cached request sees the refreshed Gen2 result with 0 extra upstream hits.
+    let p1_refreshed_hit = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25")
+        .await;
+    assert_eq!(p1_refreshed_hit["search"]["cached"], true);
+    assert_eq!(
+        p1_refreshed_hit["search"]["items"][0]["title"],
+        "Ubuntu.Page1.Gen2"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 3);
+
+    // 3. Mutating/re-keying/disabling an indexer invalidates cache immediately.
+    let rekey = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "cache-idx"),
+                ("url", &format!("{base}/api")),
+                ("api_key", CACHE_KEY_2),
+                ("enabled", "1"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "10"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(rekey["status"], true, "rekey={rekey}");
+    generation.store(3, Ordering::SeqCst);
+    let after_rekey = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        after_rekey["search"]["cached"], false,
+        "rotating API key must immediately miss cache"
+    );
+    assert_eq!(
+        after_rekey["search"]["items"][0]["title"],
+        "Ubuntu.Page1.Gen3"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 4);
+    assert!(!after_rekey.to_string().contains(CACHE_KEY_2));
+
+    // Disabling then re-enabling bumps revision and misses cache.
+    let _ = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[("name", "cache-idx"), ("enabled", "0")],
+        )
+        .await;
+    let disabled_search = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25")
+        .await;
+    assert_eq!(disabled_search["search"]["cached"], false);
+    assert_eq!(disabled_search["search"]["enabled_indexers"], 0);
+    assert_eq!(search_hits.load(Ordering::SeqCst), 4);
+
+    let _ = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[("name", "cache-idx"), ("enabled", "1")],
+        )
+        .await;
+    let after_reenable = api
+        .get_json("mode=search_indexers&q=ubuntu&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        after_reenable["search"]["cached"], false,
+        "disable + re-enable bumps revision and must miss cache"
+    );
+    assert_eq!(search_hits.load(Ordering::SeqCst), 5);
+
+    // 4. Upstream errors are NOT cached.
+    fail_search.store(true, Ordering::SeqCst);
+    let err_1 = api
+        .get_json("mode=search_indexers&q=failing_query&offset=0&limit=25")
+        .await;
+    assert_eq!(err_1["status"], true);
+    assert_eq!(err_1["search"]["cached"], false);
+    assert_eq!(err_1["search"]["errors"].as_array().unwrap().len(), 1);
+    assert!(!err_1.to_string().contains(CACHE_KEY_2));
+    assert_eq!(search_hits.load(Ordering::SeqCst), 6);
+
+    let err_2 = api
+        .get_json("mode=search_indexers&q=failing_query&offset=0&limit=25")
+        .await;
+    assert_eq!(err_2["search"]["cached"], false);
+    assert_eq!(
+        search_hits.load(Ordering::SeqCst),
+        7,
+        "error responses must NEVER be cached"
+    );
+    fail_search.store(false, Ordering::SeqCst);
+
+    // 5. mode=test_indexer returns parsed Newznab caps without extra outbound calls and scrubs secrets.
+    let caps_before = caps_hits.load(Ordering::SeqCst);
+    let search_before = search_hits.load(Ordering::SeqCst);
+    let test_resp = api
+        .post_form_json("mode=test_indexer", &[("name", "cache-idx")])
+        .await;
+    assert_eq!(test_resp["status"], true, "test_resp={test_resp}");
+    assert_eq!(
+        caps_hits.load(Ordering::SeqCst),
+        caps_before + 1,
+        "test_indexer must make exactly 1 outbound t=caps request"
+    );
+    assert_eq!(
+        search_hits.load(Ordering::SeqCst),
+        search_before,
+        "test_indexer must make 0 extra search requests"
+    );
+    assert!(
+        !test_resp.to_string().contains(CACHE_KEY_2),
+        "test_indexer caps response must scrub secrets: {test_resp}"
+    );
+    assert_eq!(test_resp["caps"]["default_limit"], 50);
+    assert_eq!(test_resp["caps"]["max_limit"], 100);
+    assert_eq!(
+        test_resp["caps"]["supported_params"],
+        serde_json::json!(["q", "season", "ep", "tvdbid", "imdbid"])
+    );
+    let cats = test_resp["caps"]["categories"].as_array().unwrap();
+    assert_eq!(cats.len(), 4, "cats={cats:?}");
+    assert_eq!(cats[0]["id"], "2000");
+    assert_eq!(cats[0]["name"], "Movies");
+    assert_eq!(cats[1]["id"], "2040");
+    assert_eq!(cats[1]["name"], "Movies > HD");
+
+    // 6. Quota-skipped responses are NOT cached (exhaust quota to limit=10, then repeat query).
+    let tighten = api
+        .post_form_json(
+            "mode=set_indexer",
+            &[
+                ("name", "cache-idx"),
+                ("api_limit_enabled", "1"),
+                ("api_limit_count", "1"),
+                ("api_limit_window_hours", "24"),
+            ],
+        )
+        .await;
+    assert_eq!(tighten["status"], true);
+    let qs1 = api
+        .get_json("mode=search_indexers&q=quota_skip_check&offset=0&limit=25")
+        .await;
+    assert_eq!(qs1["search"]["cached"], false);
+    assert_eq!(qs1["search"]["quota_skipped"].as_array().unwrap().len(), 1);
+    let qs2 = api
+        .get_json("mode=search_indexers&q=quota_skip_check&offset=0&limit=25")
+        .await;
+    assert_eq!(
+        qs2["search"]["cached"], false,
+        "quota_skipped responses must NEVER be cached"
+    );
+    assert_eq!(qs2["search"]["quota_skipped"].as_array().unwrap().len(), 1);
 
     srv_handle.abort();
 }

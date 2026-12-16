@@ -1525,6 +1525,30 @@
   }
 
   function indexerTestSummary(data) {
+    if (data && data.caps) {
+      const maxLimit = data.caps.max_limit;
+      const catCount = Array.isArray(data.caps.categories) ? data.caps.categories.length : 0;
+      if (maxLimit != null && catCount > 0) {
+        return I18N.t("Indexer reachable. Max limit: {max}, {cats} categories ({ms} ms)", {
+          max: maxLimit,
+          cats: catCount,
+          ms: data.latency_ms,
+        });
+      }
+      if (maxLimit != null) {
+        return I18N.t("Indexer reachable. Max limit: {max} ({ms} ms)", {
+          max: maxLimit,
+          ms: data.latency_ms,
+        });
+      }
+      if (catCount > 0) {
+        return I18N.t("Indexer reachable. {cats} categories detected ({ms} ms)", {
+          cats: catCount,
+          ms: data.latency_ms,
+        });
+      }
+      return I18N.t("Indexer reachable ({ms} ms)", { ms: data.latency_ms });
+    }
     return I18N.t("Indexer reachable. Sample results: {count} ({ms} ms)", {
       count: data.items_found,
       ms: data.latency_ms,

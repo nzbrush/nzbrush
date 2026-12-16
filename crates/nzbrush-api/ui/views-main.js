@@ -1344,15 +1344,82 @@
 
   /* ==================== INDEXER SEARCH ==================== */
   let lastSearchRender = null;
+  let lastSearchDataRef = null;
+  let searchSort = "default";
+  let searchIndexerFilter = "";
+  let searchMinSize = 0;
+  let searchBatchAdding = false;
+  const selectedSearchTokens = new Set();
+  const queuedSearchTokens = new Map();
+
+  function normalizeReleaseTitle(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/\.nzb$/i, "")
+      .replace(/[._\-\[\]()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function buildPresenceLookup(st) {
+    const inQueue = new Set();
+    const inHistory = new Set();
+    const qSlots = (st.queue && Array.isArray(st.queue.slots) && st.queue.slots) || [];
+    for (const s of qSlots) {
+      const k = normalizeReleaseTitle(s && (s.filename || s.name));
+      if (k) inQueue.add(k);
+    }
+    const hSlots = (st.history && Array.isArray(st.history.slots) && st.history.slots) || [];
+    for (const s of hSlots) {
+      const k = normalizeReleaseTitle(s && (s.name || s.filename));
+      if (k) inHistory.add(k);
+    }
+    return { inQueue, inHistory };
+  }
+
+  function filterAndSortSearchItems(items) {
+    const indexed = items.map((item, idx) => ({ item, idx }));
+    const filtered = indexed.filter(({ item }) => {
+      if (searchIndexerFilter && item.indexer !== searchIndexerFilter) return false;
+      if (searchMinSize > 0 && Number(item.size_bytes || 0) < searchMinSize) return false;
+      return true;
+    });
+    if (searchSort !== "default") {
+      filtered.sort((a, b) => {
+        const ia = a.item;
+        const ib = b.item;
+        let cmp = 0;
+        if (searchSort === "pub_desc") cmp = Number(ib.pub_date || 0) - Number(ia.pub_date || 0);
+        else if (searchSort === "pub_asc") cmp = Number(ia.pub_date || 0) - Number(ib.pub_date || 0);
+        else if (searchSort === "size_desc") cmp = Number(ib.size_bytes || 0) - Number(ia.size_bytes || 0);
+        else if (searchSort === "size_asc") cmp = Number(ia.size_bytes || 0) - Number(ib.size_bytes || 0);
+        else if (searchSort === "indexer_asc") cmp = String(ia.indexer || "").localeCompare(String(ib.indexer || ""));
+        else if (searchSort === "title_asc") cmp = String(ia.title || "").localeCompare(String(ib.title || ""));
+        return cmp !== 0 ? cmp : a.idx - b.idx;
+      });
+    }
+    return filtered.map((x) => x.item);
+  }
 
   function renderSearch() {
     const st = APP.state;
     const panel = document.getElementById("panel-search");
     if (!panel || panel.hidden || st.authStatus === "scoped_nzb_only") return;
     const statusBox = document.getElementById("search-status-box");
+    const toolbar = document.getElementById("search-toolbar");
     const tbody = document.getElementById("search-body");
     const pager = document.getElementById("search-pager");
     if (!tbody || !statusBox) return;
+
+    if (st.searchData !== lastSearchDataRef) {
+      lastSearchDataRef = st.searchData;
+      selectedSearchTokens.clear();
+      queuedSearchTokens.clear();
+      const newItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+      if (searchIndexerFilter && !newItems.some((it) => it.indexer === searchIndexerFilter)) {
+        searchIndexerFilter = "";
+      }
+    }
 
     // With no indexer there is nothing to search: point at the setup instead of a box
     // that can only fail. An unloaded config keeps the search box (never guess "none").
@@ -1360,6 +1427,23 @@
     const noIndexer = !!indexers && indexers.length === 0;
     const isHttpsPage = !!(window.location && window.location.protocol === "https:");
     const lang = I18N.getLang();
+    const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+    const presence = buildPresenceLookup(st);
+    const dupKey = rawItems
+      .map((it) => {
+        const norm = normalizeReleaseTitle(it.title);
+        if (!norm) return "";
+        if (presence.inQueue.has(norm)) return "q";
+        if (presence.inHistory.has(norm)) return "h";
+        return "";
+      })
+      .join(",");
+    const selectionKey = Array.from(selectedSearchTokens).sort().join("|");
+    const queuedKey = Array.from(queuedSearchTokens.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join("|");
+
     if (
       lastSearchRender &&
       lastSearchRender.noIndexer === noIndexer &&
@@ -1369,7 +1453,14 @@
       lastSearchRender.offset === st.searchOffset &&
       lastSearchRender.limit === st.searchLimit &&
       lastSearchRender.lang === lang &&
-      lastSearchRender.isHttpsPage === isHttpsPage
+      lastSearchRender.isHttpsPage === isHttpsPage &&
+      lastSearchRender.sort === searchSort &&
+      lastSearchRender.indexerFilter === searchIndexerFilter &&
+      lastSearchRender.minSize === searchMinSize &&
+      lastSearchRender.selectionKey === selectionKey &&
+      lastSearchRender.queuedKey === queuedKey &&
+      lastSearchRender.batchAdding === searchBatchAdding &&
+      lastSearchRender.dupKey === dupKey
     ) {
       return;
     }
@@ -1382,6 +1473,13 @@
       limit: st.searchLimit,
       lang,
       isHttpsPage,
+      sort: searchSort,
+      indexerFilter: searchIndexerFilter,
+      minSize: searchMinSize,
+      selectionKey,
+      queuedKey,
+      batchAdding: searchBatchAdding,
+      dupKey,
     };
 
     const emptyEl = document.getElementById("search-empty");
@@ -1389,6 +1487,12 @@
     if (emptyEl) emptyEl.hidden = !noIndexer;
     if (mainEl) mainEl.hidden = noIndexer;
     if (noIndexer) return;
+
+    const selectAllEl = document.getElementById("search-select-all");
+    const limitEl = document.getElementById("search-limit");
+    if (limitEl && String(limitEl.value) !== String(st.searchLimit)) {
+      limitEl.value = String(st.searchLimit);
+    }
 
     if (st.searchLoading) {
       statusBox.innerHTML = `<div class="banner info"><span>${esc(I18N.t("Querying enabled indexers in parallel..."))}</span></div>`;
@@ -1399,18 +1503,28 @@
       return;
     }
     if (!st.searchData) {
+      if (toolbar) toolbar.hidden = true;
+      if (selectAllEl) {
+        selectAllEl.checked = false;
+        selectAllEl.indeterminate = false;
+        selectAllEl.disabled = true;
+      }
       statusBox.innerHTML = `<div class="muted">${esc(I18N.t("Enter a search query to search all enabled indexers concurrently. Download links use opaque server-side tokens so indexer API keys are never exposed in the browser."))}</div>`;
-      tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("No search executed yet."))}</td></tr>`;
       return;
     }
 
     const d = st.searchData;
-    const items = d.items || [];
+    const items = rawItems;
     const errors = d.errors || [];
     const quotaSkipped = Array.isArray(d.quota_skipped) ? d.quota_skipped : [];
     const enabledCount = Number(d.enabled_indexers || 0);
     const queriedCount = Math.max(0, enabledCount - quotaSkipped.length);
     const errText = errors.map(([n, e]) => `${esc(n)}: ${esc(e)}`).join(" | ");
+    const cacheAgeSecs = Number(d.cache_age_secs || 0);
+    const cachedControls = d.cached
+      ? `<span class="search-cache-meta"><span class="pill info" title="${esc(I18N.t("Served from cache ({secs}s ago)", { secs: cacheAgeSecs }))}">${esc(I18N.t("Cached"))}</span><button type="button" class="secondary sm" id="btn-search-refresh">${esc(I18N.t("Refresh"))}</button></span>`
+      : "";
     const banners = [];
     if (d.enabled === false) {
       banners.push(
@@ -1433,11 +1547,11 @@
         // All enabled indexers were skipped due to quota; the dedicated quota banner below is shown alone.
       } else if (!items.length) {
         banners.push(
-          `<div class="banner info"><span>${esc(I18N.t("No results. Indexers queried: {n}.", { n: queriedCount }))}</span></div>`
+          `<div class="banner info search-status-row"><span>${esc(I18N.t("No results. Indexers queried: {n}.", { n: queriedCount }))}</span>${cachedControls}</div>`
         );
       } else {
         banners.push(
-          `<div class="banner ok"><span>${esc(I18N.t("Results: {count}. Indexers queried: {n}.", { count: items.length, n: queriedCount }))}</span></div>`
+          `<div class="banner ok search-status-row"><span>${esc(I18N.t("Results: {count}. Indexers queried: {n}.", { count: items.length, n: queriedCount }))}</span>${cachedControls}</div>`
         );
       }
       if (quotaSkipped.length > 0) {
@@ -1460,29 +1574,88 @@
     statusBox.innerHTML =
       banners.length > 1 ? `<div class="search-status-stack">${banners.join("")}</div>` : banners.join("");
 
+    // Sync toolbar controls
+    if (toolbar) toolbar.hidden = items.length === 0;
+    const sortEl = document.getElementById("search-sort");
+    if (sortEl) sortEl.value = searchSort;
+    const minSizeEl = document.getElementById("search-filter-min-size");
+    if (minSizeEl) minSizeEl.value = String(searchMinSize);
+    const idxFilterEl = document.getElementById("search-filter-indexer");
+    if (idxFilterEl) {
+      const uniqueIndexers = Array.from(new Set(items.map((it) => it.indexer).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      idxFilterEl.innerHTML =
+        `<option value="">${esc(I18N.t("All indexers"))}</option>` +
+        uniqueIndexers.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+      idxFilterEl.value = uniqueIndexers.includes(searchIndexerFilter) ? searchIndexerFilter : "";
+    }
+
+    const visibleItems = filterAndSortSearchItems(items);
+    const filterCountEl = document.getElementById("search-filter-count");
+    if (filterCountEl) {
+      const isFiltered = Boolean(searchIndexerFilter || searchMinSize > 0);
+      filterCountEl.hidden = !isFiltered;
+      if (isFiltered) {
+        filterCountEl.textContent = I18N.t("Showing {shown} of {total}", {
+          shown: visibleItems.length,
+          total: items.length,
+        });
+      }
+    }
+
+    const selectableVisible = visibleItems.filter((it) => !queuedSearchTokens.has(it.download_token));
+    const selectedVisibleCount = selectableVisible.filter((it) => selectedSearchTokens.has(it.download_token)).length;
+    if (selectAllEl) {
+      selectAllEl.disabled = selectableVisible.length === 0 || searchBatchAdding;
+      selectAllEl.checked = selectableVisible.length > 0 && selectedVisibleCount === selectableVisible.length;
+      selectAllEl.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length;
+    }
+    const batchAddBtn = document.getElementById("btn-search-add-selected");
+    if (batchAddBtn) {
+      batchAddBtn.textContent = I18N.t("Add Selected ({n})", { n: selectedVisibleCount });
+      batchAddBtn.disabled = selectedVisibleCount === 0 || searchBatchAdding;
+    }
+
     const thumbSchemeRe = isHttpsPage ? /^https:\/\//i : /^https?:\/\//i;
-    tbody.innerHTML = items.length
-      ? items
+    tbody.innerHTML = visibleItems.length
+      ? visibleItems
           .map((it) => {
+            const tok = it.download_token;
+            const queuedId = queuedSearchTokens.get(tok);
+            const isQueued = queuedId !== undefined;
+            const isSelected = !isQueued && selectedSearchTokens.has(tok);
+            const normTitle = normalizeReleaseTitle(it.title);
+            const dupBadge =
+              normTitle && presence.inQueue.has(normTitle)
+                ? `<span class="pill ok search-dup-pill">${esc(I18N.t("In Queue"))}</span>`
+                : normTitle && presence.inHistory.has(normTitle)
+                  ? `<span class="pill search-dup-pill">${esc(I18N.t("In History"))}</span>`
+                  : "";
             const thumb =
               typeof it.thumbnail_url === "string" && thumbSchemeRe.test(it.thumbnail_url)
                 ? it.thumbnail_url
                 : "";
+            const titleBody = `<span class="search-title-wrap"><span class="search-title-text">${esc(it.title)}</span>${dupBadge}</span>`;
             const titleCell = thumb
-              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" /><span class="search-title-text">${esc(it.title)}</span></div>`
-              : `<span class="search-title-text">${esc(it.title)}</span>`;
+              ? `<div class="search-title-cell"><img class="search-thumb" src="${esc(thumb)}" draggable="false" referrerpolicy="no-referrer" loading="lazy" decoding="async" alt="" />${titleBody}</div>`
+              : titleBody;
+            const actionBtn = isQueued
+              ? `<button type="button" class="sm ok" disabled>${esc(`${I18N.stageLabel("Queued")}${queuedId ? ` (${queuedId.slice(-6)})` : ""}`)}</button>`
+              : `<button type="button" class="sm ok" data-search-add="${esc(tok)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}" ${searchBatchAdding ? "disabled" : ""}>${esc(I18N.t("Add to Queue"))}</button>`;
             return `
           <tr>
+            <td data-label="${esc(I18N.t("Select"))}" class="col-check"><input type="checkbox" class="search-sel" data-search-sel="${esc(tok)}" aria-label="${esc(I18N.t("Select"))} ${esc(it.title)}" ${isSelected ? "checked" : ""} ${isQueued || searchBatchAdding ? "disabled" : ""} /></td>
             <td data-label="${esc(I18N.t("Title"))}" class="job-title">${titleCell}</td>
             <td data-label="${esc(I18N.t("Indexer"))}"><span class="pill">${esc(it.indexer)}</span></td>
             <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(it.size_bytes))}</td>
             <td data-label="${esc(I18N.t("Category"))}">${esc(it.category || "—")}</td>
             <td data-label="${esc(I18N.t("Published"))}" class="col-hide-sm">${esc(I18N.formatTimestamp(it.pub_date))}</td>
-            <td data-label="${esc(I18N.t("Action"))}"><button type="button" class="sm ok" data-search-add="${esc(it.download_token)}" data-search-title="${esc(it.title)}" data-search-cat="${esc(it.category || "")}">${esc(I18N.t("Add to Queue"))}</button></td>
+            <td data-label="${esc(I18N.t("Action"))}">${actionBtn}</td>
           </tr>`;
           })
           .join("")
-      : `<tr><td colspan="6" class="muted">${esc(I18N.t("No items to display."))}</td></tr>`;
+      : `<tr><td colspan="7" class="muted">${esc(items.length ? I18N.t("No results match the active filters.") : I18N.t("No items to display."))}</td></tr>`;
 
     tbody.querySelectorAll("img.search-thumb").forEach((img) => {
       img.addEventListener(
@@ -1505,16 +1678,18 @@
     });
   }
 
-  async function executeIndexerSearch() {
+  async function executeIndexerSearch(opts = {}) {
     const st = APP.state;
     const q = st.searchQuery.trim();
     if (!q) return;
     st.searchLoading = true;
     st.searchError = "";
     renderSearch();
+    const params = { q, cat: st.searchCat.trim(), offset: st.searchOffset, limit: st.searchLimit };
+    if (opts && opts.nocache) params.nocache = "1";
     const res = await APP.apiRequest(
       "search_indexers",
-      { q, cat: st.searchCat.trim(), offset: st.searchOffset, limit: st.searchLimit },
+      params,
       { channel: "indexer_search" }
     );
     if (res.stale) return;
@@ -1522,6 +1697,45 @@
     st.searchError = res.ok ? "" : res.error || I18N.t("Search failed");
     st.searchData = res.ok ? (res.data && res.data.search) || { items: [], errors: [] } : null;
     renderSearch();
+  }
+
+  async function addSelectedSearchItems() {
+    if (searchBatchAdding) return;
+    const st = APP.state;
+    const rawItems = (st.searchData && Array.isArray(st.searchData.items) && st.searchData.items) || [];
+    const visible = filterAndSortSearchItems(rawItems);
+    const targets = visible.filter(
+      (it) => selectedSearchTokens.has(it.download_token) && !queuedSearchTokens.has(it.download_token)
+    );
+    if (!targets.length) return;
+    searchBatchAdding = true;
+    renderSearch();
+    let added = 0;
+    let failed = 0;
+    for (const it of targets) {
+      const res = await APP.apiRequest(
+        "addurl",
+        { download_token: it.download_token, nzbname: it.title, cat: it.category || "" },
+        { method: "POST" }
+      );
+      if (res.ok) {
+        const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
+        queuedSearchTokens.set(it.download_token, id);
+        selectedSearchTokens.delete(it.download_token);
+        added++;
+      } else {
+        failed++;
+      }
+    }
+    searchBatchAdding = false;
+    renderSearch();
+    if (failed === 0 && added > 0) {
+      APP.showToast(I18N.t("Added {added} item(s) to the queue.", { added }), "ok");
+    } else if (added > 0 && failed > 0) {
+      APP.showToast(I18N.t("Added {added} item(s); {failed} failed.", { added, failed }), "warn", true);
+    } else if (failed > 0) {
+      APP.showToast(I18N.t("Failed to add {failed} selected item(s).", { failed }), "danger", true);
+    }
   }
 
   /* ==================== FIRST-RUN WIZARD ==================== */
@@ -2114,7 +2328,58 @@
       APP.state.searchQuery = document.getElementById("search-q").value;
       APP.state.searchCat = document.getElementById("search-cat").value;
       APP.state.searchOffset = 0;
-      executeIndexerSearch();
+      executeIndexerSearch({ nocache: true });
+    });
+    document.getElementById("search-status-box").addEventListener("click", (ev) => {
+      if (ev.target.closest("#btn-search-refresh")) {
+        executeIndexerSearch({ nocache: true });
+      }
+    });
+    document.getElementById("search-sort").addEventListener("change", (ev) => {
+      searchSort = ev.target.value || "default";
+      renderSearch();
+    });
+    document.getElementById("search-filter-indexer").addEventListener("change", (ev) => {
+      searchIndexerFilter = ev.target.value || "";
+      renderSearch();
+    });
+    document.getElementById("search-filter-min-size").addEventListener("change", (ev) => {
+      searchMinSize = Number(ev.target.value) || 0;
+      renderSearch();
+    });
+    document.getElementById("search-limit").addEventListener("change", (ev) => {
+      const nextLimit = Number(ev.target.value) || 25;
+      if (APP.state.searchLimit === nextLimit) return;
+      APP.state.searchLimit = nextLimit;
+      APP.state.searchOffset = 0;
+      if (APP.state.searchQuery.trim()) {
+        executeIndexerSearch();
+      } else {
+        renderSearch();
+      }
+    });
+    document.getElementById("search-select-all").addEventListener("change", (ev) => {
+      const rawItems = (APP.state.searchData && Array.isArray(APP.state.searchData.items) && APP.state.searchData.items) || [];
+      const visible = filterAndSortSearchItems(rawItems);
+      const checked = Boolean(ev.target.checked);
+      for (const it of visible) {
+        if (queuedSearchTokens.has(it.download_token)) continue;
+        if (checked) selectedSearchTokens.add(it.download_token);
+        else selectedSearchTokens.delete(it.download_token);
+      }
+      renderSearch();
+    });
+    document.getElementById("btn-search-add-selected").addEventListener("click", () => {
+      addSelectedSearchItems();
+    });
+    document.getElementById("search-body").addEventListener("change", (ev) => {
+      const chk = ev.target.closest("input[data-search-sel]");
+      if (!chk) return;
+      const tok = chk.dataset.searchSel;
+      if (!tok || queuedSearchTokens.has(tok)) return;
+      if (chk.checked) selectedSearchTokens.add(tok);
+      else selectedSearchTokens.delete(tok);
+      renderSearch();
     });
     document.getElementById("search-body").addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button[data-search-add]");
@@ -2133,7 +2398,9 @@
         btn.disabled = false;
       } else {
         const id = ((res.data && res.data.nzo_ids) || [])[0] || "";
-        btn.textContent = `${I18N.stageLabel("Queued")} (${id.slice(-6)})`;
+        queuedSearchTokens.set(tok, id);
+        selectedSearchTokens.delete(tok);
+        renderSearch();
         APP.showToast(I18N.t("Added “{name}” to the queue (ID: {id})", { name: title, id }), "ok");
       }
     });

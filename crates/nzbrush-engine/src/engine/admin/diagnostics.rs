@@ -833,6 +833,16 @@ impl NzbEngine {
         &self,
         idx: &IndexerConfig,
     ) -> std::result::Result<(usize, u64), String> {
+        let res = self.test_indexer_config_detailed(idx).await?;
+        Ok((res.items_found, res.latency_ms))
+    }
+
+    /// Test an indexer configuration without mutating saved config, returning detected Newznab
+    /// capabilities (`t=caps`) when supported by the endpoint.
+    pub async fn test_indexer_config_detailed(
+        &self,
+        idx: &IndexerConfig,
+    ) -> std::result::Result<IndexerTestResult, String> {
         let cfg = self.config_snapshot();
         let saved_match = if !idx.id.is_empty() {
             cfg.indexers.iter().find(|saved| saved.id == idx.id)
@@ -932,7 +942,7 @@ impl NzbEngine {
         } else {
             base_pre_send_check
         };
-        test_indexer_scheduled_with_check(
+        test_indexer_detailed_scheduled_with_check(
             &cfg,
             idx,
             Some(self.http_scheduler.as_ref()),

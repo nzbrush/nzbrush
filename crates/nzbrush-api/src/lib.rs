@@ -2,6 +2,7 @@ pub mod auth;
 pub mod format;
 pub mod handlers;
 pub mod host;
+pub mod search_cache;
 pub mod search_tokens;
 pub mod sse;
 pub mod ui;
@@ -60,6 +61,7 @@ pub struct ApiState {
     pub upload_min_rate_bytes: usize,
     pub sessions: Arc<Mutex<HashMap<String, WebSession>>>,
     pub search_tokens: Arc<Mutex<crate::search_tokens::SearchTokenStore>>,
+    pub search_cache: Arc<Mutex<crate::search_cache::SearchResultCache>>,
     /// Per-client-IP login failure tracking `(consecutive_failures, last_failure_unix_ts)`.
     pub login_failures: Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>,
     /// Current count of active `/ui/events` SSE subscribers.
@@ -85,6 +87,7 @@ impl ApiState {
             upload_min_rate_bytes: UPLOAD_MIN_RATE_BYTES,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             search_tokens: Arc::new(Mutex::new(crate::search_tokens::SearchTokenStore::new())),
+            search_cache: Arc::new(Mutex::new(crate::search_cache::SearchResultCache::new())),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             sse_subscribers: Arc::new(AtomicUsize::new(0)),
             max_sse_subscribers: MAX_CONCURRENT_SSE_SUBSCRIBERS,

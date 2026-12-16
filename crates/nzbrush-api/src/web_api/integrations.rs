@@ -1394,21 +1394,59 @@ pub(super) async fn handle_test_indexer(
     if !idx.api_key.is_empty() && idx.api_key != SECRET_MASK {
         secrets.push(idx.api_key.clone());
     }
-    match engine.test_indexer_config(&idx).await {
-        Ok((count, latency_ms)) => {
-            let msg = format!(
-                "Indexer '{}' reachable ({count} sample items in {latency_ms} ms)",
-                idx.name
-            );
-            (
-                StatusCode::OK,
-                json!({
-                    "status": true,
-                    "items_found": count,
-                    "latency_ms": latency_ms,
-                    "message": scrub_secrets_in_text(&msg, &secrets),
-                }),
-            )
+    match engine.test_indexer_config_detailed(&idx).await {
+        Ok(res) => {
+            let scrubbed_caps = res.caps.map(|mut caps| {
+                caps.supported_params = caps
+                    .supported_params
+                    .into_iter()
+                    .map(|p| sanitize_upstream_field(&p, &secrets))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                caps.categories = caps
+                    .categories
+                    .into_iter()
+                    .map(|mut c| {
+                        c.id = sanitize_upstream_field(&c.id, &secrets);
+                        c.name = sanitize_upstream_field(&c.name, &secrets);
+                        c
+                    })
+                    .filter(|c| !c.id.is_empty() && !c.name.is_empty())
+                    .collect();
+                caps
+            });
+            let msg = if let Some(ref caps) = scrubbed_caps {
+                match (caps.max_limit, caps.categories.len()) {
+                    (Some(max), n) if n > 0 => format!(
+                        "Indexer '{}' reachable (max limit {max}, {n} categories in {} ms)",
+                        idx.name, res.latency_ms
+                    ),
+                    (Some(max), _) => format!(
+                        "Indexer '{}' reachable (max limit {max} in {} ms)",
+                        idx.name, res.latency_ms
+                    ),
+                    (None, n) if n > 0 => format!(
+                        "Indexer '{}' reachable ({n} categories in {} ms)",
+                        idx.name, res.latency_ms
+                    ),
+                    _ => format!("Indexer '{}' reachable ({} ms)", idx.name, res.latency_ms),
+                }
+            } else {
+                format!(
+                    "Indexer '{}' reachable ({} sample items in {} ms)",
+                    idx.name, res.items_found, res.latency_ms
+                )
+            };
+            let mut payload = json!({
+                "status": true,
+                "items_found": res.items_found,
+                "latency_ms": res.latency_ms,
+                "message": scrub_secrets_in_text(&msg, &secrets),
+            });
+            if let Some(caps) = scrubbed_caps {
+                payload["caps"] = serde_json::to_value(caps).unwrap_or(Value::Null);
+            }
+            (StatusCode::OK, payload)
         }
         Err(err) => (
             StatusCode::OK,

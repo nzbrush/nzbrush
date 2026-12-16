@@ -178,17 +178,30 @@ impl SearchTokenStore {
         self.entries.insert(token, entry);
     }
 
-    /// Mint a fresh random token bound to `indexer.id` and `indexer.credential_version`.
-    pub fn mint(&mut self, indexer: &IndexerConfig, download_url: &str, now_ts: i64) -> String {
+    /// Mint a fresh random token from a pre-stripped [`TokenResourceRef`] bound to
+    /// `indexer_id` and `credential_version`.
+    pub fn mint_from_resource(
+        &mut self,
+        indexer_id: &str,
+        credential_version: u64,
+        resource: TokenResourceRef,
+        now_ts: i64,
+    ) -> String {
         let token = format!("st_{}", Uuid::new_v4().simple());
         let entry = SearchTokenEntry {
-            indexer_id: indexer.id.clone(),
-            credential_version: indexer.credential_version,
-            resource: TokenResourceRef::from_download_url(indexer, download_url),
+            indexer_id: indexer_id.to_string(),
+            credential_version,
+            resource,
             created_at: now_ts,
         };
         self.insert_entry(token.clone(), entry, now_ts);
         token
+    }
+
+    /// Mint a fresh random token bound to `indexer.id` and `indexer.credential_version`.
+    pub fn mint(&mut self, indexer: &IndexerConfig, download_url: &str, now_ts: i64) -> String {
+        let resource = TokenResourceRef::from_download_url(indexer, download_url);
+        self.mint_from_resource(&indexer.id, indexer.credential_version, resource, now_ts)
     }
 
     /// Consume `token` once and return its entry if it has not expired.
