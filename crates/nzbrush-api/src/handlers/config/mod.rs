@@ -348,7 +348,6 @@ pub(super) fn handle_set_config(
         "password_file" => misc_opt_path!(password_file),
         "unrar_bin" => misc_opt_path!(unrar_bin),
         "sevenz_bin" => misc_opt_path!(sevenz_bin),
-        "par2_bin" => misc_opt_path!(par2_bin),
         "download_dir" => misc_req_path!(download_dir),
         "complete_dir" => misc_req_path!(complete_dir),
         "admin_dir" => misc_req_path!(admin_dir),

@@ -1474,6 +1474,7 @@ pub struct Config {
     pub script_timeout_secs: u64,
     pub unrar_bin: Option<PathBuf>,
     pub sevenz_bin: Option<PathBuf>,
+    /// Legacy TOML field retained for round trips. PAR2 repair always runs internally.
     pub par2_bin: Option<PathBuf>,
 
     // Categories, Sorting, Dedup, RSS, Indexers, Notifications, Schedules

@@ -760,9 +760,8 @@ const SPECIAL_SETTINGS: &[SpecialSettingSpec] = &[
     special_spec!("watch_dir_scan_secs", "integer", "hot", "Watch directory scan cadence in seconds", watch_dir_scan_secs),
     special_spec!("script_timeout_secs", "integer", "hot", "Maximum runtime in seconds for pre-queue, post-processing, and notification scripts", script_timeout_secs),
     special_spec!(csv "script_env_prefixes", "hot", "Comma-separated environment variable prefixes exported to scripts", script_env_prefixes),
-    special_spec!("unrar_bin", "optional_path", "hot", "Optional external unrar binary path override (built-in native RAR4/RAR5 used by default)", unrar_bin),
-    special_spec!("sevenz_bin", "optional_path", "hot", "Optional external 7z binary path override (built-in native 7z used by default)", sevenz_bin),
-    special_spec!("par2_bin", "optional_path", "hot", "Optional external par2 binary path override (built-in native PAR2 used by default)", par2_bin),
+    special_spec!("unrar_bin", "optional_path", "hot", "unrar path for script environment variables only (*RAR_COMMAND). Extraction stays built in.", unrar_bin),
+    special_spec!("sevenz_bin", "optional_path", "hot", "7z path for script environment variables only (*7ZIP_COMMAND). Extraction stays built in.", sevenz_bin),
     SpecialSettingSpec {
         key: "allowed_root_dirs",
         value_type: "csv",

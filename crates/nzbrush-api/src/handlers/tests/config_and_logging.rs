@@ -287,6 +287,22 @@ async fn test_nscript_parameters_config_roundtrip() {
 }
 
 #[tokio::test]
+async fn special_meta_only_offers_script_tool_paths() {
+    let api = TestApiHarness::new(false).await;
+    let meta = api.get_json("mode=special_meta").await;
+    let items = meta["items"].as_array().unwrap();
+    assert!(!items.iter().any(|item| item["key"] == "par2_bin"));
+    let resp = api
+        .post_resp("mode=set_config&section=misc&keyword=par2_bin&value=par2")
+        .await;
+    assert_eq!(resp.status(), 400);
+    for (key, variable) in [("unrar_bin", "RAR_COMMAND"), ("sevenz_bin", "7ZIP_COMMAND")] {
+        let item = items.iter().find(|item| item["key"] == key).unwrap();
+        assert!(item["description"].as_str().unwrap().contains(variable));
+    }
+}
+
+#[tokio::test]
 async fn test_quick_check_ext_ignore_config_api_and_special_reset() {
     let api = TestApiHarness::new(false).await;
     let engine = &api.engine;
