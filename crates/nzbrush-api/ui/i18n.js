@@ -4,7 +4,6 @@
     skipToContent: "Skip to main content",
     appearance: "Appearance",
     appearanceTitle: "Appearance — this browser",
-    appearanceServerTitle: "Appearance (server default)",
     appearanceScopeBrowser: "Pick a design for this browser only. Each design has its own light and dark palette.",
     appearanceScopeServer: "Default design and colour mode for every browser that has not picked its own.",
     appearanceBrowserOverride: "This browser uses {name}; the server default is {server}.",

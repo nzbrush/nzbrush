@@ -205,10 +205,6 @@
 
     host.innerHTML = `
       ${lockBanner}
-      <div class="card stack" id="cfg-appearance-card">
-        <h2>${esc(I18N.t("appearanceServerTitle"))}</h2>
-        <div id="cfg-appearance-host"></div>
-      </div>
       <div class="card">
         <h2>${esc(I18N.t("General, Network & Access"))}</h2>
         <form id="cfg-general-form" class="stack">
@@ -333,8 +329,6 @@
         <div id="bk-result" aria-live="polite"></div>
       </div>
     `;
-
-    mountServerAppearance(cfg);
 
     const followLanguage = () => {
       APP.setServerUiDefaults({ language: m.language });
@@ -2292,6 +2286,10 @@
     ];
 
     host.innerHTML = `${banners}
+      <div class="card stack" id="cfg-appearance-card">
+        <h2>${esc(I18N.t("Theme"))}</h2>
+        <div id="cfg-appearance-host"></div>
+      </div>
       <div class="card stack">
         <h2>${esc(I18N.t("Interface Preferences"))}</h2>
         <p class="muted">${esc(I18N.t("Changes apply immediately in this browser. You can also save or load shared preferences on the server."))} <code>admin_dir/ui_prefs.json</code></p>
@@ -2308,6 +2306,7 @@
         </div>
       </div>
     `;
+    mountServerAppearance(cfg);
     APP.bindActionButtons(host, [
       { selector: "#pref-save-global", mode: "set_ui_prefs", params: () => ({ prefs: JSON.stringify(window.NZB_PREFS.get()) }), refresh: false, okMsg: I18N.t("Saved UI preferences to server (admin_dir/ui_prefs.json).") },
       {
