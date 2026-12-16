@@ -667,6 +667,11 @@ impl NzbEngine {
                     .queue_budget(awaiting_fail_fast_finalize)
                     .can_dispatch_work;
                 if let Some(ref tx) = work_tx {
+                    control.set_remaining_articles(
+                        segments_total
+                            .saturating_sub(segments_ok)
+                            .saturating_sub(segments_missing),
+                    );
                     let mut dispatched_this_step = 0usize;
                     let mut stopped_reasons = BudgetBlockReasons::NONE;
                     while let Some(&(_, next_budget)) = ready_to_send.front() {

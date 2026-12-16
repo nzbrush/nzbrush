@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 /// gauges exact across normal checkins, reconnect drops, high-priority yields, and cancellations.
 struct TrackedWorkerConn<'a> {
     conn: Option<NntpConnection>,
+    tier_connections: &'a AtomicUsize,
     provider: &'a ProviderRuntime,
     stream_telemetry: Option<&'a StreamPipelineTelemetry>,
 }
@@ -33,15 +34,18 @@ struct TrackedWorkerConn<'a> {
 impl<'a> TrackedWorkerConn<'a> {
     fn new(
         conn: NntpConnection,
+        tier_connections: &'a AtomicUsize,
         provider: &'a ProviderRuntime,
         stream_telemetry: Option<&'a StreamPipelineTelemetry>,
     ) -> Self {
+        tier_connections.fetch_add(1, Ordering::Relaxed);
         provider.on_worker_conn_active();
         if let Some(tel) = stream_telemetry {
             tel.on_worker_conn_active();
         }
         Self {
             conn: Some(conn),
+            tier_connections,
             provider,
             stream_telemetry,
         }
@@ -72,6 +76,7 @@ impl DerefMut for TrackedWorkerConn<'_> {
 
 impl Drop for TrackedWorkerConn<'_> {
     fn drop(&mut self) {
+        self.tier_connections.fetch_sub(1, Ordering::Relaxed);
         self.provider.on_worker_conn_inactive();
         if let Some(tel) = self.stream_telemetry {
             tel.on_worker_conn_inactive();
@@ -172,6 +177,7 @@ impl ProviderPool {
             None,
             None,
             None,
+            Arc::default(),
         )
         .await;
     }
@@ -196,6 +202,7 @@ impl ProviderPool {
         decode_budget: Option<AsyncDecodeBudget>,
         max_inflight_hint: Option<usize>,
         stream_telemetry: Option<Arc<StreamPipelineTelemetry>>,
+        tier_connections: Arc<AtomicUsize>,
     ) {
         struct DynamicLiveWorkerGuard<'a> {
             shared: &'a Mutex<DynamicGroupState>,
@@ -244,6 +251,19 @@ impl ProviderPool {
             && control.tail_stop.is_some()
             && !self.is_backup_priority_provider(&provider);
         let initial_depth = provider.target_pipeline_depth().max(1);
+        // A temporary feeder gap is not a tail. Use the job-wide remainder
+        // and only sockets currently held by this stream in this priority tier.
+        let refill_depth = |fair_cap| {
+            let depth = self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+            if depth <= 1 || !provider.adaptive_pipeline_controller().is_adaptive() {
+                return depth;
+            }
+            tail_depth(
+                depth,
+                control.remaining_articles.load(Ordering::Relaxed),
+                tier_connections.load(Ordering::Relaxed),
+            )
+        };
 
         let mut permit = WorkerPermit::new(&provider);
         let mut conn: Option<TrackedWorkerConn<'_>> = None;
@@ -436,7 +456,7 @@ impl ProviderPool {
                     let live = shared.lock().live_workers_by_provider[p_idx];
                     let fair_cap =
                         fair_share_depth_cap(max_inflight_hint, live, provider.max_connections());
-                    let target_depth = self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+                    let target_depth = refill_depth(fair_cap);
                     if let Some(ref tel) = stream_telemetry {
                         tel.record_effective_depth(target_depth);
                     }
@@ -605,6 +625,7 @@ impl ProviderPool {
                             prev_reply_done_at = None;
                             conn = Some(TrackedWorkerConn::new(
                                 c,
+                                &tier_connections,
                                 &provider,
                                 stream_telemetry.as_deref(),
                             ));
@@ -1094,8 +1115,7 @@ impl ProviderPool {
                                 st.live_workers_by_provider[p_idx],
                                 provider.max_connections(),
                             );
-                            let post_target_depth =
-                                self.pipeline_depth_for_capped(&provider, fair_cap).max(1);
+                            let post_target_depth = refill_depth(fair_cap);
                             if let Some(ref tel) = stream_telemetry {
                                 tel.record_effective_depth(post_target_depth);
                             }
@@ -1368,6 +1388,24 @@ impl ProviderPool {
     }
 }
 
+/// Limit new commands only. Already pipelined replies always drain in order.
+#[inline]
+fn tail_depth(depth: usize, remaining: u64, active: usize) -> usize {
+    if active == 0 || remaining == u64::MAX {
+        return depth;
+    }
+    let n = active as u64;
+    if remaining < n.saturating_mul(2) {
+        1
+    } else if remaining <= n.saturating_mul(4) {
+        depth.min(2)
+    } else if remaining <= n.saturating_mul(8) {
+        depth.min(4)
+    } else {
+        depth
+    }
+}
+
 #[inline]
 fn fair_share_depth_cap(
     max_inflight_hint: Option<usize>,
@@ -1412,4 +1450,17 @@ fn compute_article_budget_reservation(
     } else {
         unknown_fallback
     }
+}
+
+#[test]
+fn adaptive_tail_depth_never_raises_the_existing_cap() {
+    // 32 active sockets. Unknown work and a cold start leave the cap alone.
+    assert_eq!(tail_depth(8, u64::MAX, 32), 8);
+    assert_eq!(tail_depth(8, 12, 0), 8);
+    for (remaining, expected) in [(257, 8), (256, 4), (129, 4), (128, 2), (64, 2), (63, 1)] {
+        assert_eq!(tail_depth(8, remaining, 32), expected);
+        assert_eq!(tail_depth(1, remaining, 32), 1);
+        assert_eq!(tail_depth(3, remaining, 32), expected.min(3));
+    }
+    assert_eq!(tail_depth(8, 128, 8), 8);
 }

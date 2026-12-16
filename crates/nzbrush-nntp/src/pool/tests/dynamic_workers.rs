@@ -975,3 +975,43 @@ async fn test_requeue_dynamic_unsent_routes_immediately_when_group_dead() {
         .await
         .expect("downstream backup tier must be notified");
 }
+
+#[tokio::test]
+async fn adaptive_tail_depth_distinguishes_last_wave_from_feeder_gap() {
+    // Identical four-command waves on one warmed socket, open input throughout.
+    for (adaptive, remaining, expected_peak) in [(true, 100, 4), (true, 4, 2), (false, 4, 4)] {
+        let (ids, bodies) = make_numbered_bodies(
+            5,
+            |i| format!("<tail-{i}@test>"),
+            |i| format!("article-{i}\r\n"),
+        );
+        let state = MockServerState::raw(bodies)
+            .with_delay(Duration::from_millis(80))
+            .into_arc();
+        let (port, _server) = spawn_mock_nntp(state.clone()).await;
+        let mut cfg = make_server_cfg("tail", port, 0, 1, 4);
+        cfg.adaptive_pipeline = adaptive;
+        let pool = Arc::new(ProviderPool::new(
+            vec![cfg],
+            ProxyConfig::default(),
+            4,
+            1,
+            0,
+            &[],
+        ));
+        let mut stream = DynamicStreamHarness::spawn(&pool, FetchStreamOptions::default(), 8);
+        let timeout = Duration::from_secs(5);
+        stream.send(make_dyn_item(0, ids[0].clone())).await;
+        stream.recv_exact(1, timeout, "warmup").await;
+        stream.control.set_remaining_articles(remaining);
+        stream.send_all(make_dyn_items(&ids[1..], 64)).await;
+        let replies = stream.recv_exact(4, timeout, "tail").await;
+        assert!(replies.iter().all(|r| r.outcome.is_ok()));
+        stream.close_and_finish(timeout, "tail").await;
+        let peak = state.in_flight_on_arrival.lock().iter().max().unwrap() + 1;
+        assert_eq!(
+            peak, expected_peak,
+            "adaptive={adaptive} remaining={remaining}"
+        );
+    }
+}

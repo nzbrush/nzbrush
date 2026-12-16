@@ -117,6 +117,7 @@ pub struct StreamControl {
     retrying_tracker: Arc<RetryingWorkTracker>,
     idle_primary: Arc<hedge::IdlePrimary>,
     tail_stop: Option<Arc<AtomicBool>>,
+    remaining_articles: Arc<AtomicU64>,
 }
 
 impl Default for StreamControl {
@@ -135,6 +136,15 @@ impl StreamControl {
             retrying_tracker: Arc::new(RetryingWorkTracker::new()),
             idle_primary: Arc::default(),
             tail_stop: None,
+            remaining_articles: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// Outstanding logical articles across all files, including undispatched work.
+    /// Streams without a job-level count retain their normal pipeline depth.
+    pub fn set_remaining_articles(&self, count: u64) {
+        if self.remaining_articles.load(Ordering::Relaxed) != count {
+            self.remaining_articles.store(count, Ordering::Relaxed);
         }
     }
 

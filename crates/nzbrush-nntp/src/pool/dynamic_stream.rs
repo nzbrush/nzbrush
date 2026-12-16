@@ -1032,6 +1032,7 @@ impl ProviderPool {
                 }
 
                 let mut worker_handles = Vec::new();
+                let tier_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 for (p_idx, provider) in prio_group.into_iter().enumerate() {
                     let conns = conns_per_provider[p_idx];
 
@@ -1048,6 +1049,7 @@ impl ProviderPool {
                         let article_ctx = article_ctx.clone();
                         let decode_budget = decode_budget.clone();
                         let stream_telemetry = Arc::clone(&stream_telemetry);
+                        let tier_connections = Arc::clone(&tier_connections);
                         worker_handles.push(tokio::spawn(async move {
                             pool.run_dynamic_stream_worker_with_budget(
                                 provider,
@@ -1067,6 +1069,7 @@ impl ProviderPool {
                                 decode_budget,
                                 max_inflight_hint,
                                 Some(stream_telemetry),
+                                tier_connections,
                             )
                             .await;
                         }));
