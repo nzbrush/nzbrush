@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownloadTailTelemetry {
-    /// Net new bytes and elapsed time for this stream, excluding prior sessions.
+    /// Newly accepted payload bytes and elapsed time, including refetched missing data.
     pub session_bytes: Option<u64>,
     pub session_ms: Option<u64>,
     pub last_1pct_ms: Option<u64>,

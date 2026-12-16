@@ -74,10 +74,7 @@ impl NzbEngine {
             wire_byte_ceiling,
             pipeline_limits,
             mut telemetry,
-        } = match self
-            .prepare_download_phase(job, &cfg, dl_start, bytes_downloaded_at_start)
-            .await?
-        {
+        } = match self.prepare_download_phase(job, &cfg, dl_start).await? {
             DownloadPrepOutcome::Early(outcome) => return Ok(outcome),
             DownloadPrepOutcome::Ready(prep) => *prep,
         };
@@ -1871,6 +1868,7 @@ impl NzbEngine {
                                             received_at,
                                         );
                                         job.bytes_downloaded += decoded_len;
+                                        telemetry.accepted_bytes += decoded_len;
                                         af.accepted_unflushed_bytes += decoded_len;
                                         quota_exceeded = self.charge_quota(decoded_len);
                                     } else if af

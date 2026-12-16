@@ -210,7 +210,6 @@ impl NzbEngine {
         job: &mut JobRecord,
         cfg: &Config,
         dl_start: Instant,
-        bytes_downloaded_at_start: u64,
     ) -> Result<DownloadPrepOutcome<'a>> {
         self.await_direct_unpack_worker_exit(&job.nzo_id).await;
         std::fs::create_dir_all(&job.work_dir)?;
@@ -868,7 +867,6 @@ impl NzbEngine {
                         job,
                         cfg,
                         dl_start,
-                        bytes_downloaded_at_start,
                         segments_ok,
                         segments_missing,
                         segments_total,

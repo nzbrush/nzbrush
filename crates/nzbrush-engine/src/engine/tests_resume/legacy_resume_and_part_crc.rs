@@ -115,6 +115,15 @@ async fn legacy_resume_does_not_skip_missing_unprotected_nzb_file() {
         fetches_before + 1,
         "must re-fetch ONLY the 1 missing unprotected file (extras.txt), not the intact PAR2-renamed 7z volumes"
     );
+    let perf = eng2
+        .assert_history_completed(&nzo_id)
+        .perf_telemetry
+        .unwrap();
+    assert_eq!(
+        perf.tail.unwrap().session_bytes,
+        Some(extras_bytes.len() as u64),
+        "replacing a missing file is a real transfer even when net progress is zero"
+    );
     for (fname, expected) in [
         ("video.mkv", payload_a.as_slice()),
         ("audio.flac", payload_b.as_slice()),

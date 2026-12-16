@@ -677,7 +677,6 @@ impl NzbEngine {
                         job,
                         &cfg,
                         dl_start,
-                        bytes_downloaded_at_start,
                         segments_ok,
                         segments_missing,
                         segments_total,
@@ -777,7 +776,6 @@ impl NzbEngine {
                             job,
                             &cfg,
                             dl_start,
-                            bytes_downloaded_at_start,
                             segments_ok,
                             segments_missing,
                             segments_total,
@@ -936,7 +934,6 @@ impl NzbEngine {
                     job,
                     &cfg,
                     dl_start,
-                    bytes_downloaded_at_start,
                     segments_ok,
                     segments_missing,
                     segments_total,
@@ -976,7 +973,6 @@ impl NzbEngine {
                 job,
                 &cfg,
                 dl_start,
-                bytes_downloaded_at_start,
                 segments_ok,
                 segments_missing,
                 segments_total,
@@ -1085,7 +1081,6 @@ impl NzbEngine {
             job,
             &cfg,
             dl_start,
-            bytes_downloaded_at_start,
             segments_ok,
             segments_missing,
             segments_total,
@@ -1108,8 +1103,7 @@ impl NzbEngine {
             dl_perf.tail.session_ms = Some(us_to_ms_ceil_nonzero(duration_to_us(
                 dl_done.saturating_duration_since(dl_start),
             )));
-            dl_perf.tail.session_bytes =
-                job.bytes_downloaded.checked_sub(bytes_downloaded_at_start);
+            dl_perf.tail.session_bytes = Some(telemetry.accepted_bytes);
         }
 
         Ok(DownloadPhaseOutcome::ReadyForPostProc {

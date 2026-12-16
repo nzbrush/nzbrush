@@ -223,6 +223,8 @@ impl DiskWriteHistogram {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct DownloadPipelineTelemetry {
+    // Progress can move backwards when resume invalidates a missing file.
+    accepted_bytes: u64,
     effective_max_conns: usize,
     effective_depth: usize,
     wire_max_inflight: usize,
@@ -694,7 +696,6 @@ impl NzbEngine {
         job: &mut JobRecord,
         cfg: &Config,
         dl_start: Instant,
-        bytes_downloaded_at_start: u64,
         segments_ok: u64,
         segments_missing: u64,
         segments_total: u64,
@@ -711,9 +712,7 @@ impl NzbEngine {
         let elapsed = dl_start.elapsed();
         let elapsed_ms = elapsed.as_millis() as u64;
         let elapsed_secs = elapsed.as_secs_f64();
-        let bytes_session = job
-            .bytes_downloaded
-            .saturating_sub(bytes_downloaded_at_start);
+        let bytes_session = telemetry.accepted_bytes;
         let avg_mb_s = if elapsed_secs > 0.0 && bytes_session > 0 {
             (bytes_session as f64 / (1024.0 * 1024.0)) / elapsed_secs
         } else {
