@@ -576,13 +576,11 @@ fn apply_misc_setting(
         "url_base" => misc_str_default!(url_base, ""),
         "language" => misc_str_default!(language, "en"),
         "history_retention" => {
-            if nzbrush_core::config::HistoryRetention::parse(value.trim()).is_none() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    json!({"status":false, "error":"Expected all, archive, keep:N or days:N with positive N"}),
-                );
-            }
-            misc_str_default!(history_retention, "all")
+            let Some(policy) = nzbrush_core::config::HistoryRetention::parse(value) else {
+                return bad_request("Expected all, archive, keep:N or days:N with positive N");
+            };
+            c.history_retention = policy.to_string();
+            return misc_ok(keyword, &c.history_retention);
         }
 
         // --- Bandwidth, cache, quota & timers ---

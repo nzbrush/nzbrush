@@ -1358,6 +1358,17 @@ pub enum HistoryRetention {
     Days(std::num::NonZeroU32),
 }
 
+impl std::fmt::Display for HistoryRetention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Archive => f.write_str("archive"),
+            Self::Keep(n) => write!(f, "keep:{n}"),
+            Self::Days(n) => write!(f, "days:{n}"),
+        }
+    }
+}
+
 impl HistoryRetention {
     pub fn parse(raw: &str) -> Option<Self> {
         let value = raw.trim().to_ascii_lowercase();
@@ -1385,10 +1396,9 @@ fn deserialize_history_retention<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     // Older releases accepted arbitrary strings. Never delete on an invalid legacy value.
     let raw = String::deserialize(d)?;
-    if raw.trim().is_empty() || HistoryRetention::parse(&raw).is_none() {
-        return Ok("all".into());
-    }
-    Ok(raw.trim().to_ascii_lowercase())
+    Ok(HistoryRetention::parse(&raw)
+        .unwrap_or(HistoryRetention::All)
+        .to_string())
 }
 
 /// Main NZBrush configuration.

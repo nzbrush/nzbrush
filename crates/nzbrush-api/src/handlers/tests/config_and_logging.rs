@@ -908,6 +908,11 @@ async fn misc_batch_special_save_and_reset_keep_live_config_on_disk_error() {
 #[tokio::test]
 async fn history_retention_rejects_invalid_policies() {
     let api = TestApiHarness::new(false).await;
+    let body = api
+        .post_json("mode=set_config&section=misc&keyword=history_retention&value=KEEP:001")
+        .await;
+    assert_eq!(body["config"]["misc"]["history_retention"], "keep:1");
+    assert_eq!(api.engine.config_snapshot().history_retention, "keep:1");
     for value in [
         "keep:100",
         "days:30",
