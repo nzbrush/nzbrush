@@ -18,6 +18,77 @@ use super::sql::{
 use super::*;
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueMoveTarget<'a> {
+    Top,
+    Bottom,
+    Up,
+    Down,
+    Before(&'a str),
+    After(&'a str),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueMoveReport {
+    pub updated: usize,
+    pub moved: usize,
+    pub total: usize,
+    pub failed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct QueueOrderRow {
+    nzo_id: String,
+    priority: Priority,
+    status: JobStatus,
+}
+
+fn load_active_order_rows_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(Vec<QueueOrderRow>, Vec<QueueOrderRow>)> {
+    let rows = query_rows(
+        tx,
+        "SELECT nzo_id, priority, status FROM jobs
+          WHERE status NOT IN ('Completed', 'Failed', 'Deleted')
+          ORDER BY priority DESC, queue_order ASC",
+        [],
+        |r| {
+            let prio_i32: i32 = r.get(1)?;
+            let status_s: String = r.get(2)?;
+            Ok(QueueOrderRow {
+                nzo_id: r.get(0)?,
+                priority: Priority::from_i32(prio_i32).unwrap_or(Priority::Normal),
+                status: JobStatus::parse(&status_s),
+            })
+        },
+    )?;
+    let mut movable = Vec::with_capacity(rows.len());
+    let mut postproc = Vec::new();
+    for row in rows {
+        if row.status.is_postproc() {
+            postproc.push(row);
+        } else {
+            movable.push(row);
+        }
+    }
+    Ok((movable, postproc))
+}
+
+fn persist_order_rows_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    movable: &[QueueOrderRow],
+    postproc: &[QueueOrderRow],
+) -> Result<()> {
+    let mut stmt = tx
+        .prepare_cached("UPDATE jobs SET queue_order = ?2 WHERE nzo_id = ?1")
+        .map_err(db_err)?;
+    for (idx, row) in movable.iter().chain(postproc.iter()).enumerate() {
+        stmt.execute(params![row.nzo_id, (idx + 1) as i64])
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 fn has_active_content_hash(conn: &Connection, hash: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('Completed','Failed','Deleted')
@@ -1031,6 +1102,246 @@ impl StateStore {
             }
         }
         tx.commit().map_err(db_err)
+    }
+
+    /// Atomically reorder one movable (`!status.is_postproc()`) queue job inside a single SQLite
+    /// transaction. Accepts either a 0-based numeric index into movable jobs or another movable
+    /// `nzo_id`. Preserves `(priority DESC, queue_order ASC)` without mutating any job's priority,
+    /// and returns `Ok(Some((actual_movable_position, priority_i32)))` or `Ok(None)` if either
+    /// source or target is missing, terminal, or in post-processing.
+    pub fn switch_movable_job_tx(
+        &self,
+        nzo_id: &str,
+        target: &str,
+    ) -> Result<Option<(usize, i32)>> {
+        let src_id = nzo_id.trim();
+        let tgt = target.trim();
+        if src_id.is_empty() || tgt.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let (mut movable, postproc) = load_active_order_rows_in_tx(&tx)?;
+        let Some(cur_pos) = movable.iter().position(|j| j.nzo_id == src_id) else {
+            return Ok(None);
+        };
+        let target_index = if let Ok(idx) = tgt.parse::<usize>() {
+            idx
+        } else if let Some(other_pos) = movable.iter().position(|j| j.nzo_id == tgt) {
+            other_pos
+        } else {
+            return Ok(None);
+        };
+        let item = movable.remove(cur_pos);
+        let prio_i32 = item.priority.as_i32();
+        let moved_id = item.nzo_id.clone();
+        let insert_at = target_index.min(movable.len());
+        movable.insert(insert_at, item);
+        movable.sort_by_key(|a| std::cmp::Reverse(a.priority.as_i32()));
+        let actual_pos = movable
+            .iter()
+            .position(|j| j.nzo_id == moved_id)
+            .unwrap_or(insert_at);
+        persist_order_rows_in_tx(&tx, &movable, &postproc)?;
+        tx.commit().map_err(db_err)?;
+        Ok(Some((actual_pos, prio_i32)))
+    }
+
+    /// Atomically move one or more movable (`!status.is_postproc()`) queue jobs within their
+    /// priority tier(s) inside a single SQLite transaction, preserving relative queue order for
+    /// multi-select operations and never mutating any job's priority.
+    pub fn move_movable_jobs_tx(
+        &self,
+        ids: &[&str],
+        target: QueueMoveTarget<'_>,
+    ) -> Result<std::result::Result<QueueMoveReport, String>> {
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen_req: HashSet<&str> = HashSet::with_capacity(ids.len());
+        for &raw_id in ids {
+            let id = raw_id.trim();
+            if !id.is_empty() && seen_req.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+        let total = unique_ids.len();
+        if total == 0 {
+            return Ok(Ok(QueueMoveReport::default()));
+        }
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let (mut movable, postproc) = load_active_order_rows_in_tx(&tx)?;
+        let before_pos: HashMap<String, usize> = movable
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (r.nzo_id.clone(), idx))
+            .collect();
+        let prio_by_id: HashMap<&str, Priority> = movable
+            .iter()
+            .map(|r| (r.nzo_id.as_str(), r.priority))
+            .collect();
+
+        let mut updated = 0usize;
+        let mut failed_ids: Vec<String> = Vec::new();
+        let mut valid_set: HashSet<&str> = HashSet::with_capacity(total);
+
+        match target {
+            QueueMoveTarget::Before(raw_anchor) | QueueMoveTarget::After(raw_anchor) => {
+                let anchor_id = raw_anchor.trim();
+                let Some(&anchor_prio) = prio_by_id.get(anchor_id) else {
+                    return Ok(Err(
+                        "Target queue job is unavailable or in post-processing".to_string()
+                    ));
+                };
+                let mut prio_mismatch_count = 0usize;
+                for &id in &unique_ids {
+                    match prio_by_id.get(id) {
+                        Some(&p) if p == anchor_prio => {
+                            valid_set.insert(id);
+                            updated += 1;
+                        }
+                        Some(_) => {
+                            prio_mismatch_count += 1;
+                            failed_ids.push(id.to_string());
+                        }
+                        None => {
+                            failed_ids.push(id.to_string());
+                        }
+                    }
+                }
+                drop(prio_by_id);
+                if updated == 0 && prio_mismatch_count > 0 {
+                    return Ok(Err(
+                        "Cannot reorder across different priority tiers; change priority first"
+                            .to_string(),
+                    ));
+                }
+                let mut moving_excluding_anchor = valid_set.clone();
+                moving_excluding_anchor.remove(anchor_id);
+                if !moving_excluding_anchor.is_empty() {
+                    let mut extracted = Vec::with_capacity(moving_excluding_anchor.len());
+                    let mut remaining = Vec::with_capacity(movable.len());
+                    for row in movable {
+                        if moving_excluding_anchor.contains(row.nzo_id.as_str()) {
+                            extracted.push(row);
+                        } else {
+                            remaining.push(row);
+                        }
+                    }
+                    let anchor_pos = remaining
+                        .iter()
+                        .position(|r| r.nzo_id == anchor_id)
+                        .expect("anchor_id remains in remaining");
+                    let insert_pos = match target {
+                        QueueMoveTarget::Before(_) => anchor_pos,
+                        QueueMoveTarget::After(_) => anchor_pos + 1,
+                        _ => unreachable!(),
+                    };
+                    remaining.splice(insert_pos..insert_pos, extracted);
+                    movable = remaining;
+                }
+            }
+            QueueMoveTarget::Top
+            | QueueMoveTarget::Bottom
+            | QueueMoveTarget::Up
+            | QueueMoveTarget::Down => {
+                for &id in &unique_ids {
+                    if prio_by_id.contains_key(id) {
+                        valid_set.insert(id);
+                        updated += 1;
+                    } else {
+                        failed_ids.push(id.to_string());
+                    }
+                }
+                drop(prio_by_id);
+                if !valid_set.is_empty() {
+                    let mut tier_start = 0usize;
+                    while tier_start < movable.len() {
+                        let tier_prio = movable[tier_start].priority.as_i32();
+                        let mut tier_end = tier_start + 1;
+                        while tier_end < movable.len()
+                            && movable[tier_end].priority.as_i32() == tier_prio
+                        {
+                            tier_end += 1;
+                        }
+                        let tier = &mut movable[tier_start..tier_end];
+                        match target {
+                            QueueMoveTarget::Top => {
+                                let mut selected = Vec::new();
+                                let mut unselected = Vec::with_capacity(tier.len());
+                                for row in tier.iter().cloned() {
+                                    if valid_set.contains(row.nzo_id.as_str()) {
+                                        selected.push(row);
+                                    } else {
+                                        unselected.push(row);
+                                    }
+                                }
+                                if !selected.is_empty() && !unselected.is_empty() {
+                                    selected.extend(unselected);
+                                    tier.clone_from_slice(&selected);
+                                }
+                            }
+                            QueueMoveTarget::Bottom => {
+                                let mut unselected = Vec::with_capacity(tier.len());
+                                let mut selected = Vec::new();
+                                for row in tier.iter().cloned() {
+                                    if valid_set.contains(row.nzo_id.as_str()) {
+                                        selected.push(row);
+                                    } else {
+                                        unselected.push(row);
+                                    }
+                                }
+                                if !selected.is_empty() && !unselected.is_empty() {
+                                    unselected.extend(selected);
+                                    tier.clone_from_slice(&unselected);
+                                }
+                            }
+                            QueueMoveTarget::Up => {
+                                for i in 1..tier.len() {
+                                    if valid_set.contains(tier[i].nzo_id.as_str())
+                                        && !valid_set.contains(tier[i - 1].nzo_id.as_str())
+                                    {
+                                        tier.swap(i, i - 1);
+                                    }
+                                }
+                            }
+                            QueueMoveTarget::Down => {
+                                for i in (0..tier.len().saturating_sub(1)).rev() {
+                                    if valid_set.contains(tier[i].nzo_id.as_str())
+                                        && !valid_set.contains(tier[i + 1].nzo_id.as_str())
+                                    {
+                                        tier.swap(i, i + 1);
+                                    }
+                                }
+                            }
+                            QueueMoveTarget::Before(_) | QueueMoveTarget::After(_) => {
+                                unreachable!()
+                            }
+                        }
+                        tier_start = tier_end;
+                    }
+                }
+            }
+        }
+
+        let moved = movable
+            .iter()
+            .enumerate()
+            .filter(|&(new_idx, row)| {
+                valid_set.contains(row.nzo_id.as_str())
+                    && before_pos.get(&row.nzo_id).copied() != Some(new_idx)
+            })
+            .count();
+        if moved > 0 {
+            persist_order_rows_in_tx(&tx, &movable, &postproc)?;
+            tx.commit().map_err(db_err)?;
+        }
+        Ok(Ok(QueueMoveReport {
+            updated,
+            moved,
+            total,
+            failed_ids,
+        }))
     }
 
     pub fn get_file_segments(
@@ -2066,5 +2377,165 @@ impl StateStore {
         Self::clear_paused_priority(&tx, nzo_id)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_helpers::empty_nzb;
+    use super::*;
+
+    fn seed_job(
+        store: &StateStore,
+        work_root: &Path,
+        id: &str,
+        priority: Priority,
+        status: JobStatus,
+        order: i64,
+    ) {
+        let mut job = JobRecord::test_new(id, work_root.join(id));
+        job.priority = priority;
+        job.status = status;
+        job.paused = status == JobStatus::Paused;
+        job.queue_order = order;
+        store.insert_job(&job, &empty_nzb()).unwrap();
+        // `insert_job` assigns `next_queue_order`; override `queue_order` & `status` explicitly.
+        job.queue_order = order;
+        store.update_job(&job).unwrap();
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE jobs SET queue_order = ?2 WHERE nzo_id = ?1",
+                params![id, order],
+            )
+            .unwrap();
+    }
+
+    fn movable_ids(store: &StateStore) -> Vec<String> {
+        store
+            .list_active_jobs()
+            .unwrap()
+            .into_iter()
+            .filter(|j| !j.status.is_postproc())
+            .map(|j| j.nzo_id)
+            .collect()
+    }
+
+    #[test]
+    fn switch_and_move_exclude_postproc_and_preserve_priority_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        seed_job(
+            &store,
+            dir.path(),
+            "pp-high",
+            Priority::High,
+            JobStatus::Verifying,
+            1,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "h1",
+            Priority::High,
+            JobStatus::Queued,
+            2,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "h2",
+            Priority::High,
+            JobStatus::Queued,
+            3,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "n1",
+            Priority::Normal,
+            JobStatus::Queued,
+            4,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "n2",
+            Priority::Normal,
+            JobStatus::Paused,
+            5,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "n3",
+            Priority::Normal,
+            JobStatus::Queued,
+            6,
+        );
+        seed_job(
+            &store,
+            dir.path(),
+            "pp-norm",
+            Priority::Normal,
+            JobStatus::Unpacking,
+            7,
+        );
+
+        // Moving or targeting a post-processing job is rejected.
+        assert_eq!(store.switch_movable_job_tx("pp-high", "0").unwrap(), None);
+        assert_eq!(store.switch_movable_job_tx("h1", "pp-norm").unwrap(), None);
+
+        // Switching `h2` to index 0 places it ahead of `h1` without `pp-high` shifting indices.
+        assert_eq!(
+            store.switch_movable_job_tx("h2", "0").unwrap(),
+            Some((0, Priority::High.as_i32()))
+        );
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n1", "n2", "n3"]);
+
+        // Switching `n3` to numeric index 0 clamps it to the top of its Normal priority tier (pos 2)
+        // without mutating `n3`'s priority.
+        assert_eq!(
+            store.switch_movable_job_tx("n3", "0").unwrap(),
+            Some((2, Priority::Normal.as_i32()))
+        );
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n3", "n1", "n2"]);
+        assert_eq!(
+            store.get_job("n3").unwrap().unwrap().priority,
+            Priority::Normal
+        );
+
+        // Multi-select Up/Down/Top/Bottom preserve relative queue order regardless of call order.
+        let rep_up = store
+            .move_movable_jobs_tx(&["n2", "n1"], QueueMoveTarget::Up)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rep_up,
+            QueueMoveReport {
+                updated: 2,
+                moved: 2,
+                total: 2,
+                failed_ids: Vec::new(),
+            }
+        );
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n1", "n2", "n3"]);
+
+        // Cross-priority Before/After is rejected with a clear error and mutates nothing.
+        let cross_err = store
+            .move_movable_jobs_tx(&["n1"], QueueMoveTarget::Before("h2"))
+            .unwrap()
+            .unwrap_err();
+        assert!(cross_err.contains("priority"));
+        assert_eq!(movable_ids(&store), vec!["h2", "h1", "n1", "n2", "n3"]);
+
+        // Targeting a postproc job in Before/After is rejected.
+        let pp_err = store
+            .move_movable_jobs_tx(&["n1"], QueueMoveTarget::After("pp-norm"))
+            .unwrap()
+            .unwrap_err();
+        assert!(pp_err.contains("post-processing"));
     }
 }

@@ -1029,3 +1029,585 @@ async fn test_history_combined_status_cat_archive_search_pagination() {
     assert_eq!(both["history"]["noofslots"], 0);
     assert_eq!(both["history"]["slots"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn test_queue_switch_and_batch_move_across_tiers_postproc_and_filters() {
+    use nzbrush_core::config::{CategoryConfig, Priority};
+    use nzbrush_core::state::JobStatus;
+
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    engine.pause_pp();
+    engine.update_config(|c| {
+        c.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..Default::default()
+        });
+        c.categories.push(CategoryConfig {
+            name: "tv".into(),
+            ..Default::default()
+        });
+    });
+
+    async fn add_unique_job(
+        engine: &NzbEngine,
+        tag: &str,
+        name: &str,
+        cat: &str,
+        prio: Priority,
+    ) -> String {
+        let nzb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.invalid" date="1700000000" subject="{tag} - &quot;{tag}.bin&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="4096" number="1">{tag}-seg@example.invalid</segment></segments>
+  </file>
+</nzb>"#
+        );
+        let id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(name.into()),
+                    category: Some(cat.into()),
+                    priority: Some(prio),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        id
+    }
+
+    // Hidden PP job placed first in Force tier so its SQLite queue_order precedes movable jobs.
+    let pp_verifying = add_unique_job(
+        engine,
+        "pp_ver",
+        "Hidden Verifying",
+        "movies",
+        Priority::Force,
+    )
+    .await;
+    let mut j_ver = engine.get_job(&pp_verifying).unwrap().unwrap();
+    j_ver.status = JobStatus::Verifying;
+    engine.update_job_record(&j_ver).unwrap();
+
+    // Force tier movable jobs
+    let f1 = add_unique_job(engine, "f1", "Alpha Force 1", "movies", Priority::Force).await;
+    let f2 = add_unique_job(engine, "f2", "Beta Force 2", "tv", Priority::Force).await;
+
+    // High tier movable jobs + hidden Unpacking job
+    let h1 = add_unique_job(engine, "h1", "Alpha High 1", "movies", Priority::High).await;
+    let pp_unpacking =
+        add_unique_job(engine, "pp_unp", "Hidden Unpacking", "tv", Priority::High).await;
+    let mut j_unp = engine.get_job(&pp_unpacking).unwrap().unwrap();
+    j_unp.status = JobStatus::Unpacking;
+    engine.update_job_record(&j_unp).unwrap();
+    let h2 = add_unique_job(engine, "h2", "Beta High 2", "tv", Priority::High).await;
+    let h3 = add_unique_job(engine, "h3", "Gamma High 3", "tv", Priority::High).await;
+
+    // Normal tier movable jobs + visible PAR2 recovery-fetching PP job in the middle
+    let n1 = add_unique_job(engine, "n1", "Alpha Norm 1", "movies", Priority::Normal).await;
+    let pp_fetching = add_unique_job(
+        engine,
+        "pp_fetch",
+        "Beta Fetching PP",
+        "tv",
+        Priority::Normal,
+    )
+    .await;
+    let mut j_fetch = engine.get_job(&pp_fetching).unwrap().unwrap();
+    j_fetch.status = JobStatus::Repairing;
+    j_fetch.fail_message = "Unpacking failed, archive requires a password".into();
+    engine.update_job_record(&j_fetch).unwrap();
+    engine.set_par2_fetch_for_test(&pp_fetching, Some((524_288, 2_097_152)));
+
+    let n2 = add_unique_job(engine, "n2", "Beta Norm 2", "tv", Priority::Normal).await;
+    let n3 = add_unique_job(engine, "n3", "Gamma Norm 3", "movies", Priority::Normal).await;
+    let n4 = add_unique_job(engine, "n4", "Delta Norm 4", "tv", Priority::Normal).await;
+
+    // Low tier singleton
+    let l1 = add_unique_job(engine, "l1", "Solo Low 1", "tv", Priority::Low).await;
+
+    // Paused priority tier (`Priority::Paused` stays in its own -2 tier when set via set_job_priority)
+    let p1 = add_unique_job(engine, "p1", "Alpha Paused 1", "movies", Priority::Normal).await;
+    let p2 = add_unique_job(engine, "p2", "Beta Paused 2", "tv", Priority::Normal).await;
+    engine
+        .state_store()
+        .set_job_priority(&p1, Priority::Paused)
+        .unwrap();
+    engine
+        .state_store()
+        .set_job_priority(&p2, Priority::Paused)
+        .unwrap();
+
+    // 1. Unfiltered `mode=queue`: hidden PP jobs excluded, PAR2 `Fetching` included as immovable,
+    //    and `can_move_up` / `can_move_down` strictly respect priority tier boundaries.
+    let q = api.get_json("mode=queue").await;
+    let slots = q["queue"]["slots"].as_array().unwrap();
+    let slot_ids: Vec<&str> = slots
+        .iter()
+        .map(|s| s["nzo_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        slot_ids,
+        vec![
+            f1.as_str(),
+            f2.as_str(),
+            h1.as_str(),
+            h2.as_str(),
+            h3.as_str(),
+            n1.as_str(),
+            pp_fetching.as_str(),
+            n2.as_str(),
+            n3.as_str(),
+            n4.as_str(),
+            l1.as_str(),
+            p1.as_str(),
+            p2.as_str(),
+        ]
+    );
+    let find_slot = |arr: &[Value], id: &str| -> Value {
+        arr.iter()
+            .find(|s| s["nzo_id"] == id)
+            .unwrap_or_else(|| panic!("missing slot {id}"))
+            .clone()
+    };
+
+    for (idx, id, up, down) in [
+        (0usize, f1.as_str(), false, true),
+        (1, f2.as_str(), true, false),
+        (2, h1.as_str(), false, true),
+        (3, h2.as_str(), true, true),
+        (4, h3.as_str(), true, false),
+        (5, n1.as_str(), false, true),
+        (6, pp_fetching.as_str(), false, false),
+        (7, n2.as_str(), true, true),
+        (8, n3.as_str(), true, true),
+        (9, n4.as_str(), true, false),
+        (10, l1.as_str(), false, false),
+        (11, p1.as_str(), false, true),
+        (12, p2.as_str(), true, false),
+    ] {
+        let s = find_slot(slots, id);
+        assert_eq!(s["index"], idx, "slot {id} index");
+        assert_eq!(s["can_move_up"], up, "slot {id} can_move_up");
+        assert_eq!(s["can_move_down"], down, "slot {id} can_move_down");
+    }
+    let fetch_slot = find_slot(slots, &pp_fetching);
+    assert_eq!(fetch_slot["status"], "Fetching");
+    assert_eq!(fetch_slot["activity"], "Fetching");
+    assert_eq!(fetch_slot["needs_password"], false);
+
+    // 2. Filtered `mode=queue` (`cat=tv` and `search=Beta`) preserves true unfiltered `index`
+    //    and unfiltered tier-wide `can_move_up` / `can_move_down`.
+    let q_tv = api.get_json("mode=queue&cat=tv").await;
+    let tv_slots = q_tv["queue"]["slots"].as_array().unwrap();
+    let tv_f2 = find_slot(tv_slots, &f2);
+    assert_eq!(tv_f2["index"], 1);
+    assert_eq!(tv_f2["can_move_up"], true); // `f1` is in `movies`, above `f2` in Force tier
+    assert_eq!(tv_f2["can_move_down"], false);
+    let tv_n2 = find_slot(tv_slots, &n2);
+    assert_eq!(tv_n2["index"], 7);
+    assert_eq!(tv_n2["can_move_up"], true); // `n1` is in `movies`, above `n2` in Normal tier
+    assert_eq!(tv_n2["can_move_down"], true);
+
+    let q_beta = api.get_json("mode=queue&search=Beta").await;
+    let beta_slots = q_beta["queue"]["slots"].as_array().unwrap();
+    let beta_p2 = find_slot(beta_slots, &p2);
+    assert_eq!(beta_p2["index"], 12);
+    assert_eq!(beta_p2["can_move_up"], true);
+    assert_eq!(beta_p2["can_move_down"], false);
+
+    // 3. `mode=switch`: hidden PP and PAR2 `Fetching` jobs do not shift movable indices,
+    //    cannot be moved or targeted, and cross-tier numeric targets clamp to tier without mutating priority.
+    for (bad_src, bad_tgt) in [
+        (pp_verifying.as_str(), "0"),
+        (pp_unpacking.as_str(), "0"),
+        (pp_fetching.as_str(), "0"),
+        (f2.as_str(), pp_verifying.as_str()),
+        (n2.as_str(), pp_fetching.as_str()),
+    ] {
+        let rej = api
+            .post_json(&format!("mode=switch&value={bad_src}&value2={bad_tgt}"))
+            .await;
+        assert_eq!(
+            rej["status"], false,
+            "expected rejection for {bad_src} -> {bad_tgt}"
+        );
+        assert_eq!(rej["result"]["position"], -1);
+    }
+
+    // `pp_verifying` sits at SQLite queue_order=1 in Force tier, yet `switch(f2, 0)` places `f2`
+    // at movable position 0 ahead of `f1`.
+    let sw_force = api
+        .post_json(&format!("mode=switch&value={f2}&value2=0"))
+        .await;
+    assert_eq!(sw_force["status"], true);
+    assert_eq!(sw_force["result"]["position"], 0);
+    assert_eq!(sw_force["result"]["priority"], Priority::Force.as_i32());
+
+    // `switch(n4, 0)` never mutates `n4`'s priority and reports its true movable position (5,
+    // at the top of the Normal tier after `[f2, f1, h1, h2, h3]`).
+    let sw_cross = api
+        .post_json(&format!("mode=switch&value={n4}&value2=0"))
+        .await;
+    assert_eq!(sw_cross["status"], true);
+    assert_eq!(sw_cross["result"]["position"], 5);
+    assert_eq!(sw_cross["result"]["priority"], Priority::Normal.as_i32());
+    assert_eq!(
+        engine.get_job(&n4).unwrap().unwrap().priority,
+        Priority::Normal
+    );
+
+    // Helper returning movable Normal-tier IDs in current queue order.
+    let normal_movable_order = || -> Vec<String> {
+        engine
+            .list_active_jobs()
+            .unwrap()
+            .into_iter()
+            .filter(|j| !j.status.is_postproc() && j.priority == Priority::Normal)
+            .map(|j| j.nzo_id)
+            .collect()
+    };
+    assert_eq!(
+        normal_movable_order(),
+        vec![n4.clone(), n1.clone(), n2.clone(), n3.clone()]
+    );
+
+    // 4. `mode=queue&name=move` validation errors & postproc rejection.
+    assert_eq!(
+        api.post_resp("mode=queue&name=move&value=&value2=top")
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        api.post_resp(&format!("mode=queue&name=move&value={n1}&value2="))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        api.post_resp(&format!("mode=queue&name=move&value={n1}&value2=sideways"))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        api.post_resp(&format!("mode=queue&name=move&value={n1}&value2=before:"))
+            .await
+            .status(),
+        400
+    );
+
+    let move_pp_src = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={pp_fetching}&value2=top"
+        ))
+        .await;
+    assert_eq!(move_pp_src["status"], false);
+    assert_eq!(move_pp_src["updated"], 0);
+    assert_eq!(move_pp_src["moved"], 0);
+    assert_eq!(move_pp_src["failed_ids"], json!([pp_fetching]));
+
+    let move_pp_tgt = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={n1}&value2=before:{pp_fetching}"
+        ))
+        .await;
+    assert_eq!(move_pp_tgt["status"], false);
+    assert!(move_pp_tgt["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("post-processing"));
+
+    // 5. Multi-select `bottom`, `up`, `down`, `top` preserve relative queue order regardless of
+    //    selection click order and never cross priority tiers.
+    // Start: [n4, n1, n2, n3]. Move {n1, n4} (reverse click order) to bottom -> [n2, n3, n4, n1].
+    let mv_bot = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={n1},{n4}&value2=bottom"
+        ))
+        .await;
+    assert_eq!(mv_bot["status"], true);
+    assert_eq!(mv_bot["updated"], 2);
+    assert_eq!(mv_bot["moved"], 2);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n2.clone(), n3.clone(), n4.clone(), n1.clone()]
+    );
+
+    // Move non-adjacent {n1, n3} `up` -> [n3, n2, n1, n4].
+    let mv_up1 = api
+        .post_json(&format!("mode=queue&name=move&value={n1},{n3}&value2=up"))
+        .await;
+    assert_eq!(mv_up1["status"], true);
+    assert_eq!(mv_up1["moved"], 2);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n3.clone(), n2.clone(), n1.clone(), n4.clone()]
+    );
+
+    // Move {n3, n1} `up` again when `n3` is already at top of Normal tier -> `n3` stays pinned in
+    // Normal tier (does not jump into High tier) while `n1` steps above `n2` -> [n3, n1, n2, n4].
+    let mv_up2 = api
+        .post_json(&format!("mode=queue&name=move&value={n3},{n1}&value2=up"))
+        .await;
+    assert_eq!(mv_up2["status"], true);
+    assert_eq!(mv_up2["updated"], 2);
+    assert_eq!(mv_up2["moved"], 1);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n3.clone(), n1.clone(), n2.clone(), n4.clone()]
+    );
+    assert_eq!(
+        engine.get_job(&n3).unwrap().unwrap().priority,
+        Priority::Normal
+    );
+
+    // Move adjacent {n3, n1} `down` -> [n2, n3, n1, n4].
+    let mv_down = api
+        .post_json(&format!("mode=queue&name=move&value={n1},{n3}&value2=down"))
+        .await;
+    assert_eq!(mv_down["status"], true);
+    assert_eq!(mv_down["moved"], 2);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n2.clone(), n3.clone(), n1.clone(), n4.clone()]
+    );
+
+    // Move {n4, n3} `top` -> [n3, n4, n2, n1].
+    let mv_top = api
+        .post_json(&format!("mode=queue&name=move&value={n4},{n3}&value2=top"))
+        .await;
+    assert_eq!(mv_top["status"], true);
+    assert_eq!(mv_top["moved"], 2);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n3.clone(), n4.clone(), n2.clone(), n1.clone()]
+    );
+
+    // 6. Same-tier `BEFORE:<id>` and `After:<id>` preserve relative order and exact ID case.
+    let mv_before = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={n1},{n2}&value2=BEFORE:{n4}"
+        ))
+        .await;
+    assert_eq!(mv_before["status"], true);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n3.clone(), n2.clone(), n1.clone(), n4.clone()]
+    );
+
+    let mv_after = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={n2},{n3}&value2=After:{n4}"
+        ))
+        .await;
+    assert_eq!(mv_after["status"], true);
+    assert_eq!(
+        normal_movable_order(),
+        vec![n1.clone(), n4.clone(), n3.clone(), n2.clone()]
+    );
+
+    // 7. Cross-priority `before:<id>` / `after:<id>` returns a clear error without mutating
+    //    any job's priority or queue_order.
+    let cross_before = api
+        .post_json(&format!(
+            "mode=queue&name=move&value={n1}&value2=before:{h1}"
+        ))
+        .await;
+    assert_eq!(cross_before["status"], false);
+    assert_eq!(cross_before["updated"], 0);
+    assert_eq!(cross_before["moved"], 0);
+    assert_eq!(cross_before["failed_ids"], json!([n1]));
+    assert!(cross_before["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("priority"));
+    assert_eq!(
+        engine.get_job(&n1).unwrap().unwrap().priority,
+        Priority::Normal
+    );
+    assert_eq!(
+        normal_movable_order(),
+        vec![n1.clone(), n4.clone(), n3.clone(), n2.clone()]
+    );
+
+    engine.set_par2_fetch_for_test(&pp_fetching, None);
+}
+
+#[tokio::test]
+async fn test_needs_password_flag_on_queue_and_history_slots() {
+    use nzbrush_core::state::JobStatus;
+
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    engine.pause_pp();
+
+    async fn add_job_with_state(
+        engine: &NzbEngine,
+        tag: &str,
+        status: JobStatus,
+        fail_msg: &str,
+    ) -> String {
+        let nzb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.invalid" date="1700000000" subject="{tag} - &quot;{tag}.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="2048" number="1">{tag}-pwseg@example.invalid</segment></segments>
+  </file>
+</nzb>"#
+        );
+        let id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb.as_bytes(),
+                AddJobOptions::default(),
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        let mut job = engine.get_job(&id).unwrap().unwrap();
+        job.status = status;
+        job.paused = status == JobStatus::Paused;
+        job.fail_message = fail_msg.into();
+        engine.update_job_record(&job).unwrap();
+        id
+    }
+
+    let q_missing_pw = add_job_with_state(
+        engine,
+        "q_missing_pw",
+        JobStatus::Paused,
+        "Unpacking failed, archive requires a password",
+    )
+    .await;
+    let q_rejected_pw = add_job_with_state(
+        engine,
+        "q_rejected_pw",
+        JobStatus::Paused,
+        "Recursive unpack depth 1 failed: decryption or integrity check failed (tried password sources: manual)",
+    )
+    .await;
+    let q_manual_pause = add_job_with_state(engine, "q_manual", JobStatus::Paused, "").await;
+    let q_disk_full = add_job_with_state(
+        engine,
+        "q_disk_full",
+        JobStatus::Paused,
+        "Low disk space in incomplete folder (96 MB remaining)",
+    )
+    .await;
+    let q_unwanted_ext = add_job_with_state(
+        engine,
+        "q_unwanted_ext",
+        JobStatus::Paused,
+        "Paused: unwanted file extension .exe detected",
+    )
+    .await;
+    let pp_active = add_job_with_state(
+        engine,
+        "pp_active_row",
+        JobStatus::Verifying,
+        "Unpacking failed, archive requires a password",
+    )
+    .await;
+
+    let q = api.get_json("mode=queue").await;
+    let q_slots = q["queue"]["slots"].as_array().unwrap();
+    let q_flag = |id: &str| -> bool {
+        q_slots.iter().find(|s| s["nzo_id"] == id).unwrap()["needs_password"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(q_flag(&q_missing_pw));
+    assert!(q_flag(&q_rejected_pw));
+    assert!(!q_flag(&q_manual_pause));
+    assert!(!q_flag(&q_disk_full));
+    assert!(!q_flag(&q_unwanted_ext));
+
+    // History cases:
+    let now = jiff::Timestamp::now().as_second();
+
+    // 1. Failed history with backing `jobs` row (retry=true) + missing password -> needs_password=true.
+    let h_retry_pw = add_job_with_state(
+        engine,
+        "h_retry_pw",
+        JobStatus::Failed,
+        "Unpacking failed, archive requires a password",
+    )
+    .await;
+    let mut rec1 = test_history_record(&h_retry_pw, "HistRetryPw", "Failed", now - 5);
+    rec1.fail_message = "Unpacking failed, archive requires a password".into();
+    engine.upsert_history_record(&rec1).unwrap();
+
+    // 2. Failed history with payload on disk (can_repostprocess=true) + rejected password -> needs_password=true.
+    let h_repost_pw = add_job_with_state(
+        engine,
+        "h_repost_pw",
+        JobStatus::Failed,
+        "Recursive unpack depth 1 failed: decryption or integrity check failed (tried password sources: manual)",
+    )
+    .await;
+    let job_repost = engine.get_job(&h_repost_pw).unwrap().unwrap();
+    std::fs::create_dir_all(&job_repost.work_dir).unwrap();
+    std::fs::write(
+        job_repost.work_dir.join("h_repost_pw.rar"),
+        b"encrypted-bytes",
+    )
+    .unwrap();
+    let mut rec2 = test_history_record(&h_repost_pw, "HistRepostPw", "Failed", now - 10);
+    rec2.fail_message = job_repost.fail_message.clone();
+    engine.upsert_history_record(&rec2).unwrap();
+
+    // 3. Orphaned failed history row (neither retry nor can_repostprocess available) -> needs_password=false.
+    let mut rec_orphan = test_history_record("hist-orphan-pw", "HistOrphanPw", "Failed", now - 15);
+    rec_orphan.fail_message = "Unpacking failed, archive requires a password".into();
+    engine.upsert_history_record(&rec_orphan).unwrap();
+
+    // 4. Failed history row with retry available, but non-password error -> needs_password=false.
+    let h_par2_fail = add_job_with_state(
+        engine,
+        "h_par2_fail",
+        JobStatus::Failed,
+        "PAR2 verification failed: need 8 more blocks",
+    )
+    .await;
+    let mut rec_par2 = test_history_record(&h_par2_fail, "HistPar2Fail", "Failed", now - 20);
+    rec_par2.fail_message = "PAR2 verification failed: need 8 more blocks".into();
+    engine.upsert_history_record(&rec_par2).unwrap();
+
+    // 5. Completed history row -> needs_password=false.
+    let rec_done = test_history_record("hist-done-ok", "HistDoneOk", "Completed", now - 25);
+    engine.upsert_history_record(&rec_done).unwrap();
+
+    let h = api.get_json("mode=history").await;
+    let h_slots = h["history"]["slots"].as_array().unwrap();
+    let h_slot = |id: &str| -> &Value {
+        h_slots
+            .iter()
+            .find(|s| s["nzo_id"] == id)
+            .unwrap_or_else(|| panic!("missing history slot {id}"))
+    };
+
+    assert_eq!(h_slot(&pp_active)["needs_password"], false);
+    assert_eq!(h_slot(&h_retry_pw)["retry"], true);
+    assert_eq!(h_slot(&h_retry_pw)["needs_password"], true);
+    assert_eq!(h_slot(&h_repost_pw)["can_repostprocess"], true);
+    assert_eq!(h_slot(&h_repost_pw)["needs_password"], true);
+    assert_eq!(h_slot("hist-orphan-pw")["retry"], false);
+    assert_eq!(h_slot("hist-orphan-pw")["can_repostprocess"], false);
+    assert_eq!(h_slot("hist-orphan-pw")["needs_password"], false);
+    assert_eq!(h_slot(&h_par2_fail)["retry"], true);
+    assert_eq!(h_slot(&h_par2_fail)["needs_password"], false);
+    assert_eq!(h_slot("hist-done-ok")["needs_password"], false);
+}

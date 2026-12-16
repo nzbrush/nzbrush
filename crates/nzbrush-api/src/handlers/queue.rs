@@ -12,6 +12,11 @@ use nzbrush_engine::engine::NzbEngine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub(super) fn is_password_failure_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("archive requires a password") || lower.contains("tried password sources:")
+}
+
 pub(super) fn queue_speed(bps: f64, sabconnect: bool) -> String {
     if sabconnect && bps < 1024.0 {
         // The popup appends "B/s" to this label.
@@ -317,6 +322,82 @@ pub(super) async fn handle_queue(
                     json!({ "status": ok, "sort": sort_by, "dir": if ascending { "asc" } else { "desc" } }),
                 );
             }
+            "move" => {
+                let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                let unique_ids: Vec<&str> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+                if unique_ids.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": false,
+                            "error": "No queue job IDs specified",
+                            "updated": 0,
+                            "total": 0,
+                            "failed_ids": [],
+                        }),
+                    );
+                }
+                let target_spec = if !value2.trim().is_empty() {
+                    value2.trim()
+                } else {
+                    params
+                        .get("dir")
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| params.get("target").filter(|s| !s.trim().is_empty()))
+                        .map(|s| s.trim())
+                        .unwrap_or("")
+                };
+                if target_spec.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": false,
+                            "error": "Missing queue move target",
+                            "updated": 0,
+                            "total": unique_ids.len(),
+                            "failed_ids": unique_ids,
+                        }),
+                    );
+                }
+                return match engine.move_queue_jobs(&unique_ids, target_spec) {
+                    Ok(Ok(rep)) => (
+                        StatusCode::OK,
+                        json!({
+                            "status": rep.updated == rep.total,
+                            "updated": rep.updated,
+                            "moved": rep.moved,
+                            "total": rep.total,
+                            "failed_ids": rep.failed_ids,
+                        }),
+                    ),
+                    Ok(Err(msg)) if msg.starts_with("Invalid queue move target") => (
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": false,
+                            "error": msg,
+                            "updated": 0,
+                            "moved": 0,
+                            "total": unique_ids.len(),
+                            "failed_ids": unique_ids,
+                        }),
+                    ),
+                    Ok(Err(msg)) => (
+                        StatusCode::OK,
+                        json!({
+                            "status": false,
+                            "error": msg,
+                            "updated": 0,
+                            "moved": 0,
+                            "total": unique_ids.len(),
+                            "failed_ids": unique_ids,
+                        }),
+                    ),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "status": false, "error": e.to_string() }),
+                    ),
+                };
+            }
             "speedlimit" => {
                 let cfg_snap = engine.config_snapshot();
                 if let Some((bps, pct)) =
@@ -409,28 +490,60 @@ pub(super) async fn handle_queue(
         transfer_ids.hash(&mut hasher);
         format!("{:016x}", hasher.finish())
     };
-    let mut jobs = all_jobs;
+    #[derive(Clone, Copy)]
+    struct QueueSlotMoveMeta {
+        unfiltered_idx: usize,
+        can_move_up: bool,
+        can_move_down: bool,
+    }
+
+    let mut slot_meta: Vec<QueueSlotMoveMeta> = (0..all_jobs.len())
+        .map(|idx| QueueSlotMoveMeta {
+            unfiltered_idx: idx,
+            can_move_up: false,
+            can_move_down: false,
+        })
+        .collect();
+    {
+        let mut seen_prio_before: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        for (idx, j) in all_jobs.iter().enumerate() {
+            let is_movable = !fetching.contains_key(&j.nzo_id) && !j.status.is_postproc();
+            if is_movable {
+                slot_meta[idx].can_move_up = !seen_prio_before.insert(j.priority.as_i32());
+            }
+        }
+        let mut seen_prio_after: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        for (idx, j) in all_jobs.iter().enumerate().rev() {
+            let is_movable = !fetching.contains_key(&j.nzo_id) && !j.status.is_postproc();
+            if is_movable {
+                slot_meta[idx].can_move_down = !seen_prio_after.insert(j.priority.as_i32());
+            }
+        }
+    }
+
+    let mut jobs: Vec<(QueueSlotMoveMeta, JobRecord)> =
+        slot_meta.into_iter().zip(all_jobs).collect();
     if let Some(cat) = params.get("cat").filter(|s| !s.is_empty() && *s != "*") {
         let cats: Vec<String> = cat
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        jobs.retain(|j| cats.iter().any(|c| j.category.eq_ignore_ascii_case(c)));
+        jobs.retain(|(_, j)| cats.iter().any(|c| j.category.eq_ignore_ascii_case(c)));
     }
     if let Some(q) = params.get("search").filter(|s| !s.trim().is_empty()) {
-        jobs.retain(|j| web_api::matches_queue_search(j, q));
+        jobs.retain(|(_, j)| web_api::matches_queue_search(j, q));
     }
     if let Some(filter_ids) = params.get("nzo_ids").filter(|s| !s.is_empty()) {
         let set: std::collections::HashSet<&str> = filter_ids.split(',').collect();
-        jobs.retain(|j| set.contains(j.nzo_id.as_str()));
+        jobs.retain(|(_, j)| set.contains(j.nzo_id.as_str()));
     }
 
     let total_slots = jobs.len();
-    let total_bytes: u64 = jobs.iter().map(|j| j.bytes_total).sum();
+    let total_bytes: u64 = jobs.iter().map(|(_, j)| j.bytes_total).sum();
     let left_bytes: u64 = jobs
         .iter()
-        .map(|j| j.bytes_total.saturating_sub(j.bytes_downloaded))
+        .map(|(_, j)| j.bytes_total.saturating_sub(j.bytes_downloaded))
         .sum();
 
     let start: usize = params
@@ -442,13 +555,11 @@ pub(super) async fn handle_queue(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
-    let (effective_start, paged_jobs): (usize, Vec<(usize, &JobRecord)>) = if limit > 0 {
-        (
-            start,
-            jobs.iter().enumerate().skip(start).take(limit).collect(),
-        )
+    let (effective_start, paged_jobs): (usize, Vec<&(QueueSlotMoveMeta, JobRecord)>) = if limit > 0
+    {
+        (start, jobs.iter().skip(start).take(limit).collect())
     } else {
-        (0, jobs.iter().enumerate().collect())
+        (0, jobs.iter().collect())
     };
     let page_bytes_total: u64 = paged_jobs.iter().map(|(_, j)| j.bytes_total).sum();
     let page_bytes_left: u64 = paged_jobs
@@ -457,11 +568,19 @@ pub(super) async fn handle_queue(
         .sum();
     let paged: Vec<Value> = paged_jobs
         .into_iter()
-        .map(|(idx, j)| {
-            let mut slot = job_to_queue_slot(idx, j, engine, is_local_unpack(j));
+        .map(|(meta, j)| {
+            let mut slot = job_to_queue_slot(
+                meta.unfiltered_idx,
+                meta.can_move_up,
+                meta.can_move_down,
+                j,
+                engine,
+                is_local_unpack(j),
+            );
             if let Some(p) = fetching.get(&j.nzo_id) {
                 slot["status"] = json!("Fetching");
                 slot["activity"] = json!("Fetching");
+                slot["needs_password"] = json!(false);
                 slot["mbmissing"] = json!(format!("{:.2}", p.missing_bytes as f64 / 1_048_576.0));
             }
             slot
@@ -554,7 +673,14 @@ pub(super) fn api_status_label(status: JobStatus) -> &'static str {
     }
 }
 
-fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpack: bool) -> Value {
+fn job_to_queue_slot(
+    index: usize,
+    can_move_up: bool,
+    can_move_down: bool,
+    j: &JobRecord,
+    engine: &NzbEngine,
+    local_unpack: bool,
+) -> Value {
     let left = j.bytes_total.saturating_sub(j.bytes_downloaded);
     let pct = (j.bytes_downloaded * 100)
         .checked_div(j.bytes_total)
@@ -568,10 +694,15 @@ fn job_to_queue_slot(index: usize, j: &JobRecord, engine: &NzbEngine, local_unpa
     if j.duplicate_of.is_some() {
         labels.push("DUPLICATE".to_string());
     }
+    let needs_password =
+        j.status == JobStatus::Paused && is_password_failure_message(&j.fail_message);
     let secrets = collect_config_secrets(&engine.config_snapshot());
     let status_label = api_status_label(j.status);
     json!({
         "index": index,
+        "can_move_up": can_move_up,
+        "can_move_down": can_move_down,
+        "needs_password": needs_password,
         "nzo_id": j.nzo_id,
         "unpackopts": j.pp_level.as_i32().to_string(),
         "filename": scrub_secrets_in_text(&j.name, &secrets),

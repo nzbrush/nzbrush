@@ -636,3 +636,193 @@ async fn history_rerun_preserves_literal_braces_after_rename() {
     assert_eq!(new.password, None);
     assert_eq!(new.source.original_filename.as_deref(), Some("demo.nzb"));
 }
+
+#[tokio::test]
+async fn test_retry_space_padded_password_unlocks_paused_queue_and_failed_history_end_to_end() {
+    use nzbrush_core::archive::create_rar5_volumes;
+    use nzbrush_core::config::EncryptedArchivePolicy;
+
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+
+    let space_pw = " SpaceSecret ";
+    let expected_payload = b"space-padded-password-end-to-end-payload-bytes";
+    let archive_build_dir = tempfile::tempdir().unwrap();
+    let rar_paths = create_rar5_volumes(
+        &[("secret_note.txt", expected_payload.as_slice())],
+        archive_build_dir.path(),
+        &["encrypted_bundle.rar".to_string()],
+        false,
+        Some(space_pw),
+    )
+    .unwrap();
+    let rar_bytes = std::fs::read(&rar_paths[0]).unwrap();
+
+    async fn seed_downloaded_encrypted_rar_job(
+        engine: &nzbrush_engine::engine::NzbEngine,
+        tag: &str,
+        rar_bytes: &[u8],
+        initial_wrong_pw: Option<&str>,
+    ) -> String {
+        let len = rar_bytes.len();
+        let nzb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.invalid" date="1700000000" subject="{tag} - &quot;encrypted_bundle.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="{len}" number="1">{tag}-encseg@example.invalid</segment></segments>
+  </file>
+</nzb>"#
+        );
+        let id = engine
+            .add_nzb_bytes(
+                &format!("{tag}.nzb"),
+                nzb.as_bytes(),
+                AddJobOptions {
+                    name: Some(format!("Encrypted_{tag}")),
+                    password: initial_wrong_pw.map(ToOwned::to_owned),
+                    pp: Some(PostProcessLevel::Delete),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .nzo_ids[0]
+            .clone();
+        let mut job = engine.get_job(&id).unwrap().unwrap();
+        std::fs::create_dir_all(&job.work_dir).unwrap();
+        std::fs::write(job.work_dir.join("encrypted_bundle.rar"), rar_bytes).unwrap();
+        engine
+            .state_store()
+            .mark_segment_verified(&id, 0, 1, 0, len as u64, 0)
+            .unwrap();
+        engine
+            .state_store()
+            .update_job_file_meta(&id, 0, Some(len as u64), None, true)
+            .unwrap();
+        job.bytes_total = len as u64;
+        job.bytes_downloaded = len as u64;
+        job.status = JobStatus::Verifying;
+        engine.update_job_record(&job).unwrap();
+        id
+    }
+
+    // --- Part A: Password-paused Queue job unlocked in-place via `POST mode=retry` ---
+    engine.update_config(|c| {
+        c.pause_on_pwrar = EncryptedArchivePolicy::Pause;
+    });
+    let queue_id = seed_downloaded_encrypted_rar_job(engine, "q_pw", &rar_bytes, None).await;
+    assert!(engine.postproc_next_job().await.unwrap());
+
+    let paused_job = engine.get_job(&queue_id).unwrap().unwrap();
+    assert_eq!(paused_job.status, JobStatus::Paused);
+    assert!(
+        paused_job
+            .fail_message
+            .contains("archive requires a password"),
+        "unexpected fail_message: {}",
+        paused_job.fail_message
+    );
+
+    let q_before = api.get_json("mode=queue").await;
+    let q_slot = q_before["queue"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["nzo_id"] == queue_id)
+        .expect("paused job must appear in queue");
+    assert_eq!(q_slot["status"], "Paused");
+    assert_eq!(q_slot["needs_password"], true);
+
+    let q_retry = api
+        .post_form_json(
+            "mode=retry",
+            &[("value", queue_id.as_str()), ("password", space_pw)],
+        )
+        .await;
+    assert_eq!(q_retry["status"], true, "{q_retry}");
+    assert_eq!(
+        q_retry["nzo_id"], queue_id,
+        "in-place retry keeps same nzo_id"
+    );
+
+    let resumed_job = engine.get_job(&queue_id).unwrap().unwrap();
+    assert_eq!(resumed_job.status, JobStatus::Verifying);
+    assert_eq!(resumed_job.password.as_deref(), Some(space_pw));
+
+    let read_published = |storage: &str| -> Vec<u8> {
+        let p = std::path::Path::new(storage);
+        let file_path = if p.is_file() {
+            p.to_path_buf()
+        } else {
+            p.join("secret_note.txt")
+        };
+        std::fs::read(&file_path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", file_path.display()))
+    };
+
+    assert!(engine.postproc_next_job().await.unwrap());
+    let done_q_hist = engine.get_history_item(&queue_id).unwrap().unwrap();
+    assert_eq!(
+        done_q_hist.status, "Completed",
+        "{}",
+        done_q_hist.fail_message
+    );
+    assert_eq!(read_published(&done_q_hist.storage), expected_payload);
+
+    // --- Part B: Password-failed History job unlocked via `POST mode=retry` (`postproc_only=1`) ---
+    engine.update_config(|c| {
+        c.pause_on_pwrar = EncryptedArchivePolicy::Abort;
+    });
+    let failed_id =
+        seed_downloaded_encrypted_rar_job(engine, "h_pw", &rar_bytes, Some("WrongPw")).await;
+    assert!(engine.postproc_next_job().await.unwrap());
+
+    let h_before = api.get_json("mode=history").await;
+    let h_slot = h_before["history"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["nzo_id"] == failed_id)
+        .expect("failed job must appear in history");
+    assert_eq!(h_slot["status"], "Failed");
+    assert_eq!(h_slot["can_repostprocess"], true);
+    assert_eq!(h_slot["needs_password"], true);
+    assert!(h_slot["fail_message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("tried password sources:"));
+
+    let h_retry = api
+        .post_form_json(
+            "mode=retry",
+            &[
+                ("value", failed_id.as_str()),
+                ("postproc_only", "1"),
+                ("password", space_pw),
+            ],
+        )
+        .await;
+    assert_eq!(h_retry["status"], true, "{h_retry}");
+    let new_id = h_retry["nzo_id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, failed_id);
+
+    let rekeyed_job = engine.get_job(&new_id).unwrap().unwrap();
+    assert_eq!(rekeyed_job.status, JobStatus::Verifying);
+    assert_eq!(rekeyed_job.password.as_deref(), Some(space_pw));
+
+    assert!(engine.postproc_next_job().await.unwrap());
+    let done_h_hist = engine.get_history_item(&new_id).unwrap().unwrap();
+    assert_eq!(
+        done_h_hist.status, "Completed",
+        "{}",
+        done_h_hist.fail_message
+    );
+    assert_eq!(read_published(&done_h_hist.storage), expected_payload);
+
+    let h_after = api.get_json("mode=history").await;
+    for slot in h_after["history"]["slots"].as_array().unwrap() {
+        assert_eq!(slot["needs_password"], false, "completed slot: {slot}");
+    }
+}

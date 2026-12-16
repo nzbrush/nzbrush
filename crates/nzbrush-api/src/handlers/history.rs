@@ -1,3 +1,4 @@
+use super::queue::is_password_failure_message;
 use super::{format_mb, format_short_bytes, run_batch_delete, API_VERSION};
 use crate::web_api;
 use axum::http::StatusCode;
@@ -233,6 +234,7 @@ pub(super) fn handle_history(
             slot["loaded"] = json!(row.running);
             slot["retry"] = json!(false);
             slot["can_repostprocess"] = json!(false);
+            slot["needs_password"] = json!(false);
             slot["action_line"] = json!(row.action_line);
             slot["time_added"] = json!(row.time_added);
             slot["time_added_estimated"] = json!(false);
@@ -290,6 +292,11 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         .as_deref()
         .filter(|u| !is_secret_ref(u))
         .map(|u| scrub_secrets_in_text(&redact_url_secrets(u), &secrets));
+    let retry_avail = h.status == "Failed" && engine.history_retry_available(&h.nzo_id);
+    let repostproc_avail = h.status == "Failed" && engine.can_repostprocess_failed_job(&h.nzo_id);
+    let needs_password = h.status == "Failed"
+        && (repostproc_avail || retry_avail)
+        && is_password_failure_message(&h.fail_message);
     let mut slot = json!({
         "nzo_id": h.nzo_id,
         "name": scrub_secrets_in_text(&h.name, &secrets),
@@ -319,8 +326,9 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "duplicate_key": Value::Null,
         "archive": h.archived,
         "loaded": false,
-        "retry": h.status == "Failed" && engine.history_retry_available(&h.nzo_id),
-        "can_repostprocess": h.status == "Failed" && engine.can_repostprocess_failed_job(&h.nzo_id),
+        "retry": retry_avail,
+        "can_repostprocess": repostproc_avail,
+        "needs_password": needs_password,
         "stage_log": safe_stage_log,
     });
     if let Some(ref perf) = h.perf_telemetry {

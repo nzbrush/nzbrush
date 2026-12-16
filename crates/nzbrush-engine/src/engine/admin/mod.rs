@@ -1069,39 +1069,97 @@ impl NzbEngine {
 
     /// Reorder job in queue (`switch` API: move `nzo_id` to 0-based `target_index`).
     pub fn switch_job_position(&self, nzo_id: &str, target_index: usize) -> Result<bool> {
-        let mut jobs = self.store.list_active_jobs()?;
-        let Some(cur_pos) = jobs.iter().position(|j| j.nzo_id == nzo_id) else {
-            return Ok(false);
-        };
-        let item = jobs.remove(cur_pos);
-        let insert_at = target_index.min(jobs.len());
-        jobs.insert(insert_at, item);
-        self.store.persist_queue_order(&jobs)?;
-        self.notify_queue();
-        Ok(true)
+        Ok(self
+            .switch_job_by_target(nzo_id, &target_index.to_string())?
+            .is_some())
     }
 
     /// Reorder job in queue accepting EITHER a numeric 0-based target index OR another `nzo_id`.
-    /// Returns `Ok(Some((new_position, priority_i32)))` when moved, or `Ok(None)` if not found.
+    /// Returns `Ok(Some((new_position, priority_i32)))` when moved, or `Ok(None)` if not found
+    /// or if either source or target is in post-processing.
     pub fn switch_job_by_target(&self, nzo_id: &str, target: &str) -> Result<Option<(usize, i32)>> {
-        let mut jobs = self.store.list_active_jobs()?;
-        let Some(cur_pos) = jobs.iter().position(|j| j.nzo_id == nzo_id) else {
-            return Ok(None);
-        };
-        let target_index = if let Ok(idx) = target.trim().parse::<usize>() {
-            idx
-        } else if let Some(other_pos) = jobs.iter().position(|j| j.nzo_id == target.trim()) {
-            other_pos
+        let res = self.store.switch_movable_job_tx(nzo_id, target)?;
+        if res.is_some() {
+            self.notify_queue();
+        }
+        Ok(res)
+    }
+
+    /// Atomically move one or more movable queue jobs within their priority tier(s).
+    /// Supports `top`, `bottom`, `up`, `down`, `before:<nzo_id>`, and `after:<nzo_id>`.
+    pub fn move_queue_jobs(
+        &self,
+        ids: &[&str],
+        target_spec: &str,
+    ) -> Result<std::result::Result<nzbrush_core::state::QueueMoveReport, String>> {
+        use nzbrush_core::state::QueueMoveTarget;
+
+        let trimmed = target_spec.trim();
+        let parsed = if trimmed.eq_ignore_ascii_case("top") {
+            QueueMoveTarget::Top
+        } else if trimmed.eq_ignore_ascii_case("bottom") {
+            QueueMoveTarget::Bottom
+        } else if trimmed.eq_ignore_ascii_case("up") {
+            QueueMoveTarget::Up
+        } else if trimmed.eq_ignore_ascii_case("down") {
+            QueueMoveTarget::Down
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("before:"))
+        {
+            let anchor = trimmed[7..].trim();
+            if anchor.is_empty() {
+                return Ok(Err(format!("Invalid queue move target '{target_spec}'")));
+            }
+            QueueMoveTarget::Before(anchor)
+        } else if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("after:"))
+        {
+            let anchor = trimmed[6..].trim();
+            if anchor.is_empty() {
+                return Ok(Err(format!("Invalid queue move target '{target_spec}'")));
+            }
+            QueueMoveTarget::After(anchor)
         } else {
-            return Ok(None);
+            return Ok(Err(format!("Invalid queue move target '{target_spec}'")));
         };
-        let item = jobs.remove(cur_pos);
-        let prio = item.priority.as_i32();
-        let insert_at = target_index.min(jobs.len());
-        jobs.insert(insert_at, item);
-        self.store.persist_queue_order(&jobs)?;
-        self.notify_queue();
-        Ok(Some((insert_at, prio)))
+
+        let res = self.store.move_movable_jobs_tx(ids, parsed)?;
+        if let Ok(ref rep) = res {
+            if rep.moved > 0 {
+                self.notify_queue();
+            }
+        }
+        Ok(res)
+    }
+
+    #[doc(hidden)]
+    pub fn set_par2_fetch_for_test(
+        &self,
+        nzo_id: &str,
+        missing_and_selected_bytes: Option<(u64, u64)>,
+    ) {
+        match missing_and_selected_bytes {
+            Some((missing_bytes, selected_bytes)) => {
+                let cancel = PostProcCancel::default();
+                cancel
+                    .fetch
+                    .selected_bytes
+                    .store(selected_bytes, Ordering::Release);
+                cancel
+                    .fetch
+                    .missing_bytes
+                    .store(missing_bytes, Ordering::Release);
+                cancel.fetch.active.store(true, Ordering::Release);
+                self.postproc_cancel
+                    .lock()
+                    .insert(nzo_id.to_string(), (1, cancel));
+            }
+            None => {
+                self.postproc_cancel.lock().remove(nzo_id);
+            }
+        }
     }
 
     fn claim_target_fs_staging_for_trash(
