@@ -66,6 +66,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
     let admin_str = cfg.admin_dir.to_string_lossy();
     let local_tz = nzbrush_core::schedule::local_timezone();
     let pending_restart_fields = engine.pending_restart_fields();
+    let cli_overridden_fields = engine.cli_overridden_fields();
 
     obj.extend(json_map! {
         "uptime": process_uptime(),
@@ -113,6 +114,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "active_socks5_proxy": cfg.proxy.socks5_url.as_deref().map(redact_url_secrets),
         "proxy": web_api::proxy_to_safe_json(&cfg.proxy),
         "localipv4": engine.effective_host(),
+        "port": engine.effective_port(),
         "publicipv4": Value::Null,
         "ipv6": Value::Null,
         "dnslookup": false,
@@ -124,6 +126,7 @@ pub(super) fn handle_status(engine: &NzbEngine, full: bool) -> (StatusCode, Valu
         "expiry_warnings": diag.expiry_warnings,
         "pending_restart": !pending_restart_fields.is_empty(),
         "pending_restart_fields": pending_restart_fields,
+        "cli_overridden_fields": cli_overridden_fields,
     });
 
     if full {

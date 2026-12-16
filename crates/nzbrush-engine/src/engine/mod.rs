@@ -1094,27 +1094,26 @@ impl NzbEngine {
 
     /// Effective runtime listen host (CLI/env override if active, otherwise persisted config host).
     pub fn effective_host(&self) -> String {
-        self.cli_host_override
-            .lock()
-            .clone()
-            .unwrap_or_else(|| self.config.lock().host.clone())
+        let overridden = self.cli_host_override.lock().clone();
+        overridden.unwrap_or_else(|| self.config.lock().host.clone())
     }
 
     /// Effective runtime listen port (CLI/env override if active, otherwise persisted config port).
     pub fn effective_port(&self) -> u16 {
-        self.cli_port_override
-            .lock()
-            .unwrap_or_else(|| self.config.lock().port)
+        let overridden = *self.cli_port_override.lock();
+        overridden.unwrap_or_else(|| self.config.lock().port)
     }
 
     /// Return listener config field names currently pinned by external CLI/environment overrides,
     /// in deterministic order.
     pub fn cli_overridden_fields(&self) -> Vec<&'static str> {
+        let host_overridden = self.cli_host_override.lock().is_some();
+        let port_overridden = self.cli_port_override.lock().is_some();
         let mut fields = Vec::new();
-        if self.cli_host_override.lock().is_some() {
+        if host_overridden {
             fields.push("host");
         }
-        if self.cli_port_override.lock().is_some() {
+        if port_overridden {
             fields.push("port");
         }
         fields
@@ -1125,12 +1124,14 @@ impl NzbEngine {
     /// Fields pinned by external CLI/environment overrides are excluded because restarting with the
     /// same launch arguments keeps the external override active.
     pub fn pending_restart_fields(&self) -> Vec<&'static str> {
+        let host_overridden = self.cli_host_override.lock().is_some();
+        let port_overridden = self.cli_port_override.lock().is_some();
         let cfg = self.config.lock();
         let mut fields = Vec::new();
-        if self.cli_host_override.lock().is_none() && cfg.host.trim() != self.startup_host {
+        if !host_overridden && cfg.host.trim() != self.startup_host {
             fields.push("host");
         }
-        if self.cli_port_override.lock().is_none() && cfg.port != self.startup_port {
+        if !port_overridden && cfg.port != self.startup_port {
             fields.push("port");
         }
         if normalize_url_base_str(&cfg.url_base) != self.startup_url_base {

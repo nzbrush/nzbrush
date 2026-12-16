@@ -448,6 +448,14 @@ mod tests {
             .await;
             assert_eq!(st.status, 200);
             assert_eq!(st.body["status"]["localipv4"], "0.0.0.0");
+            assert_eq!(st.body["status"]["port"], active_port);
+            let st_overridden: Vec<&str> = st.body["status"]["cli_overridden_fields"]
+                .as_array()
+                .expect("status cli_overridden_fields array")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(st_overridden, vec!["host", "port"]);
 
             // Save an unrelated setting through the API and trigger a restart (which calls persist_config).
             let save_resp = call_api(
@@ -514,6 +522,42 @@ mod tests {
             assert_eq!(bound.ip().to_string(), "127.0.0.1");
             assert_eq!(bound.port(), original_port);
             assert!(running.engine.cli_overridden_fields().is_empty());
+
+            let st2 = call_api(
+                &running.api,
+                HashMap::from([("mode".to_string(), "status".to_string())]),
+                None,
+            )
+            .await;
+            assert_eq!(st2.status, 200);
+            assert_eq!(st2.body["status"]["localipv4"], "127.0.0.1");
+            assert_eq!(st2.body["status"]["port"], original_port);
+            assert_eq!(
+                st2.body["status"]["cli_overridden_fields"]
+                    .as_array()
+                    .expect("status cli_overridden_fields array")
+                    .len(),
+                0
+            );
+
+            // Stress concurrent effective_* and pending_restart_fields reads without overrides
+            // to ensure no lock-order inversion exists.
+            let eng_a = Arc::clone(&running.engine);
+            let eng_b = Arc::clone(&running.engine);
+            let t_a = std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    assert_eq!(eng_a.effective_host(), "127.0.0.1");
+                    assert_eq!(eng_a.effective_port(), original_port);
+                }
+            });
+            let t_b = std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    assert!(eng_b.pending_restart_fields().is_empty());
+                    assert!(eng_b.cli_overridden_fields().is_empty());
+                }
+            });
+            t_a.join().unwrap();
+            t_b.join().unwrap();
 
             stop_tx2.send(()).unwrap();
             assert!(matches!(next_step(&mut steps2).await, Lifecycle::Stopping));
