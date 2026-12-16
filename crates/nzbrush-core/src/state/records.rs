@@ -253,6 +253,15 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
                 tx.execute(
+                    "DELETE FROM job_payload_secret_refs
+                     WHERE nzo_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM job_payloads WHERE job_payloads.nzo_id = ?1
+                       )",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
+                tx.execute(
                     "UPDATE jobs
                      SET password = NULL,
                          indexer_password = NULL,
@@ -295,6 +304,15 @@ impl StateStore {
                      )
                  ) OR NOT EXISTS (
                      SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
+                 )",
+                [],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM job_payload_secret_refs
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM job_payloads
+                     WHERE job_payloads.nzo_id = job_payload_secret_refs.nzo_id
                  )",
                 [],
             )

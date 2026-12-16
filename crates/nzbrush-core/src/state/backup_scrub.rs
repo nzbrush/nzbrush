@@ -303,6 +303,8 @@ pub(super) fn scrub_backup_database(dst: &mut Connection, extra_secrets: &[Strin
                 upd.execute(params![safe_xml, nzo_id]).map_err(db_err)?;
             }
         }
+        tx.execute("DELETE FROM job_payload_secret_refs", [])
+            .map_err(db_err)?;
     }
 
     // Scrub `history`: clear failure_url/password and redact text/stage_log columns.

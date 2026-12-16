@@ -1,12 +1,65 @@
 //! SecretStore protection, reference reuse, and post-commit reclamation helpers for `StateStore`.
 
-use super::sql::db_err;
+use super::sql::{db_err, extract_nzb_head_secret_refs};
 use super::StateStore;
 use crate::config::secret_store::{extract_secret_refs_from_text, is_secret_ref, SecretStore};
 use crate::error::Result;
 use crate::nzb::{rewrite_nzb_meta_passwords, NzbMetaRewriteAction};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+
+pub(super) const JOB_PAYLOAD_SECRET_REFS_META_KEY: &str = "job_payload_secret_refs_v1";
+
+/// One-time backfill of `job_payload_secret_refs` for pre-upgrade databases (or restored legacy
+/// backups) using fast `<head>`-only scanning. Subsequent opens short-circuit on `state_meta`
+/// without touching `job_payloads`.
+pub(super) fn backfill_job_payload_secret_refs_if_needed(conn: &Connection) -> Result<()> {
+    let done: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![JOB_PAYLOAD_SECRET_REFS_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if done == Some(1) {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    tx.execute("DELETE FROM job_payload_secret_refs", [])
+        .map_err(db_err)?;
+    {
+        let mut select = tx
+            .prepare("SELECT nzo_id, nzb_xml FROM job_payloads")
+            .map_err(db_err)?;
+        let mut insert = tx
+            .prepare(
+                "INSERT OR IGNORE INTO job_payload_secret_refs (nzo_id, secret_ref)
+                 VALUES (?1, ?2)",
+            )
+            .map_err(db_err)?;
+        let mut rows = select.query([]).map_err(db_err)?;
+        let mut refs = HashSet::new();
+        while let Some(r) = rows.next().map_err(db_err)? {
+            let nzo_id: String = r.get(0).map_err(db_err)?;
+            let nzb_xml: String = r.get(1).map_err(db_err)?;
+            refs.clear();
+            extract_nzb_head_secret_refs(&nzb_xml, &mut refs);
+            for secret_ref in &refs {
+                insert
+                    .execute(params![&nzo_id, secret_ref])
+                    .map_err(db_err)?;
+            }
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, 1)",
+        params![JOB_PAYLOAD_SECRET_REFS_META_KEY],
+    )
+    .map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
+    Ok(())
+}
 
 /// Protect any non-empty, non-`sec:` password metadata values inside `nzb_xml`
 /// (`<meta type="password">`, `<meta type="retry_password">`, `<meta type="retry_password_*">`)
@@ -76,7 +129,7 @@ pub(super) fn protect_nzb_xml_reusing(
     let mut old_xml_refs: HashSet<String> = HashSet::new();
     let mut by_key_existing: HashMap<String, String> = HashMap::new();
     if let Some(raw_old) = existing_raw_xml.filter(|s| !s.is_empty()) {
-        extract_secret_refs_from_text(raw_old, &mut old_xml_refs);
+        extract_nzb_head_secret_refs(raw_old, &mut old_xml_refs);
         let _ = rewrite_nzb_meta_passwords(raw_old, |meta_type, value| {
             if let Some(v) = value.filter(|s| is_secret_ref(s)) {
                 by_key_existing.insert(meta_type.to_ascii_lowercase(), v.to_string());
@@ -158,7 +211,30 @@ fn push_opt_refs(val: Option<String>, out: &mut Vec<String>) {
     }
 }
 
-/// Collect all `sec:<id>` refs associated with a job row across `jobs`, `job_payloads`,
+fn push_opt_nzb_head_refs(val: Option<String>, out: &mut Vec<String>) {
+    if let Some(s) = val {
+        let mut set = HashSet::new();
+        extract_nzb_head_secret_refs(&s, &mut set);
+        out.extend(set);
+    }
+}
+
+fn collect_payload_index_refs_for_nzo(
+    conn: &Connection,
+    nzo_id: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare_cached("SELECT secret_ref FROM job_payload_secret_refs WHERE nzo_id = ?1")
+        .map_err(db_err)?;
+    let mut rows = stmt.query(params![nzo_id]).map_err(db_err)?;
+    while let Some(r) = rows.next().map_err(db_err)? {
+        out.push(r.get::<_, String>(0).map_err(db_err)?);
+    }
+    Ok(())
+}
+
+/// Collect all `sec:<id>` refs associated with a job row across `jobs`, `job_payload_secret_refs`,
 /// `pending_fetches`, and `retry_sources` BEFORE deletion or replacement.
 pub(super) fn collect_job_secret_refs_on_conn(
     conn: &Connection,
@@ -184,19 +260,9 @@ pub(super) fn collect_job_secret_refs_on_conn(
         push_opt_refs(pw, out);
         push_opt_refs(idx_pw, out);
         push_opt_refs(fail_url, out);
-        push_opt_refs(inline_xml, out);
+        push_opt_nzb_head_refs(inline_xml, out);
     }
-    if let Some(xml) = conn
-        .query_row(
-            "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
-            params![nzo_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(db_err)?
-    {
-        push_opt_refs(Some(xml), out);
-    }
+    collect_payload_index_refs_for_nzo(conn, nzo_id, out)?;
     for table in ["pending_fetches", "retry_sources"] {
         let sql = format!("SELECT raw_url, opts_json FROM {table} WHERE nzo_id = ?1");
         if let Some((raw_url, opts_json)) = conn
@@ -214,8 +280,8 @@ pub(super) fn collect_job_secret_refs_on_conn(
 }
 
 /// Collect all `sec:<id>` refs associated with a `history` row (plus its terminal `jobs`
-/// secret columns, `retry_sources`, `pending_fetches`, and potentially-deleted `job_payloads`
-/// row) BEFORE deleting that history row.
+/// secret columns, `retry_sources`, `pending_fetches`, and indexed `job_payload_secret_refs`
+/// rows) BEFORE deleting that history row.
 pub(super) fn collect_history_secret_refs_on_conn(
     conn: &Connection,
     nzo_id: &str,
@@ -260,7 +326,7 @@ pub(super) fn collect_history_secret_refs_on_conn(
         push_opt_refs(pw, out);
         push_opt_refs(idx_pw, out);
         push_opt_refs(fail_url, out);
-        push_opt_refs(inline_xml, out);
+        push_opt_nzb_head_refs(inline_xml, out);
     }
     for table in ["retry_sources", "pending_fetches"] {
         let sql = format!("SELECT raw_url, opts_json FROM {table} WHERE nzo_id = ?1");
@@ -275,17 +341,7 @@ pub(super) fn collect_history_secret_refs_on_conn(
             push_opt_refs(Some(opts_json), out);
         }
     }
-    if let Some(xml) = conn
-        .query_row(
-            "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
-            params![nzo_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(db_err)?
-    {
-        push_opt_refs(Some(xml), out);
-    }
+    collect_payload_index_refs_for_nzo(conn, nzo_id, out)?;
     Ok(())
 }
 
@@ -318,7 +374,7 @@ pub(super) fn collect_purge_history_secret_refs_on_conn(
             push_opt_refs(r.get(0).map_err(db_err)?, out);
             push_opt_refs(r.get(1).map_err(db_err)?, out);
             push_opt_refs(r.get(2).map_err(db_err)?, out);
-            push_opt_refs(r.get(3).map_err(db_err)?, out);
+            push_opt_nzb_head_refs(r.get(3).map_err(db_err)?, out);
         }
     }
     for table in ["retry_sources", "pending_fetches"] {
@@ -336,22 +392,22 @@ pub(super) fn collect_purge_history_secret_refs_on_conn(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT nzb_xml FROM job_payloads
+                "SELECT secret_ref FROM job_payload_secret_refs
                  WHERE (
                      nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
                      AND NOT EXISTS (
                          SELECT 1 FROM jobs
-                         WHERE jobs.nzo_id = job_payloads.nzo_id
+                         WHERE jobs.nzo_id = job_payload_secret_refs.nzo_id
                            AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
                      )
                  ) OR NOT EXISTS (
-                     SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
+                     SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payload_secret_refs.nzo_id
                  )",
             )
             .map_err(db_err)?;
         let mut rows = stmt.query([]).map_err(db_err)?;
         while let Some(r) = rows.next().map_err(db_err)? {
-            push_opt_refs(r.get(0).map_err(db_err)?, out);
+            out.push(r.get::<_, String>(0).map_err(db_err)?);
         }
     }
     Ok(())
@@ -415,44 +471,97 @@ fn scan_column_refs(
     Ok(())
 }
 
+const SECRET_REF_EXISTS_QUERIES: [&str; 7] = [
+    "SELECT 1 FROM job_payload_secret_refs WHERE secret_ref = ?1 LIMIT 1",
+    "SELECT 1 FROM jobs WHERE password = ?1 OR indexer_password = ?1 OR failure_url = ?1 LIMIT 1",
+    "SELECT 1 FROM history WHERE password = ?1 OR failure_url = ?1 LIMIT 1",
+    "SELECT 1 FROM rss_items WHERE url_secret_ref = ?1 LIMIT 1",
+    "SELECT 1 FROM pending_fetches WHERE instr(raw_url, ?1) > 0 OR instr(opts_json, ?1) > 0 LIMIT 1",
+    "SELECT 1 FROM retry_sources WHERE instr(raw_url, ?1) > 0 OR instr(opts_json, ?1) > 0 LIMIT 1",
+    "SELECT 1 FROM jobs WHERE nzb_xml IS NOT NULL AND instr(nzb_xml, ?1) > 0 LIMIT 1",
+];
+
+/// Fast targeted check for whether a single `sec:<id>` reference is still referenced anywhere
+/// in SQLite. Uses `idx_job_payload_secret_refs_ref` and never reads `job_payloads.nzb_xml`.
+pub(super) fn is_secret_ref_referenced_in_conn(
+    conn: &Connection,
+    secret_ref: &str,
+) -> Result<bool> {
+    for sql in SECRET_REF_EXISTS_QUERIES {
+        let mut stmt = conn.prepare_cached(sql).map_err(db_err)?;
+        let found: Option<i64> = stmt
+            .query_row(params![secret_ref], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_all_referenced_secret_refs_on_conn(conn: &Connection) -> Result<HashSet<String>> {
+    let mut live = HashSet::new();
+    scan_column_refs(
+        conn,
+        "SELECT password, indexer_password, failure_url FROM jobs",
+        3,
+        &mut live,
+    )?;
+    {
+        let mut stmt = conn
+            .prepare("SELECT nzb_xml FROM jobs WHERE nzb_xml IS NOT NULL")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            if let Some(xml) = r.get::<_, Option<String>>(0).map_err(db_err)? {
+                extract_nzb_head_secret_refs(&xml, &mut live);
+            }
+        }
+    }
+    scan_column_refs(
+        conn,
+        "SELECT password, failure_url FROM history",
+        2,
+        &mut live,
+    )?;
+    scan_column_refs(
+        conn,
+        "SELECT raw_url, opts_json FROM pending_fetches",
+        2,
+        &mut live,
+    )?;
+    scan_column_refs(
+        conn,
+        "SELECT raw_url, opts_json FROM retry_sources",
+        2,
+        &mut live,
+    )?;
+    scan_column_refs(
+        conn,
+        "SELECT url_secret_ref FROM rss_items WHERE url_secret_ref IS NOT NULL",
+        1,
+        &mut live,
+    )?;
+    {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT secret_ref FROM job_payload_secret_refs")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            live.insert(r.get::<_, String>(0).map_err(db_err)?);
+        }
+    }
+    Ok(live)
+}
+
 impl StateStore {
-    /// Scan every SQLite table capable of holding `sec:<id>` references and return the full set
-    /// of currently referenced secret keys.
+    /// Scan every SQLite table capable of holding `sec:<id>` references (using the indexed
+    /// `job_payload_secret_refs` table rather than reading `job_payloads.nzb_xml`) and return
+    /// the full set of currently referenced secret keys.
     pub fn collect_all_referenced_secret_refs(&self) -> Result<HashSet<String>> {
         let conn = self.conn.lock();
-        let mut live = HashSet::new();
-        scan_column_refs(
-            &conn,
-            "SELECT password, indexer_password, failure_url, nzb_xml FROM jobs",
-            4,
-            &mut live,
-        )?;
-        scan_column_refs(
-            &conn,
-            "SELECT password, failure_url FROM history",
-            2,
-            &mut live,
-        )?;
-        scan_column_refs(
-            &conn,
-            "SELECT raw_url, opts_json FROM pending_fetches",
-            2,
-            &mut live,
-        )?;
-        scan_column_refs(
-            &conn,
-            "SELECT raw_url, opts_json FROM retry_sources",
-            2,
-            &mut live,
-        )?;
-        scan_column_refs(
-            &conn,
-            "SELECT url_secret_ref FROM rss_items WHERE url_secret_ref IS NOT NULL",
-            1,
-            &mut live,
-        )?;
-        scan_column_refs(&conn, "SELECT nzb_xml FROM job_payloads", 1, &mut live)?;
-        Ok(live)
+        collect_all_referenced_secret_refs_on_conn(&conn)
     }
 
     /// Reclaim any candidate `sec:<id>` references that are no longer referenced by ANY row in
@@ -475,10 +584,25 @@ impl StateStore {
         if unique.is_empty() {
             return;
         }
-        let Ok(live) = self.collect_all_referenced_secret_refs() else {
-            return;
+        let to_remove: Vec<String> = {
+            let conn = self.conn.lock();
+            if unique.len() <= 8 {
+                let mut unreferenced = Vec::new();
+                for candidate in unique {
+                    match is_secret_ref_referenced_in_conn(&conn, &candidate) {
+                        Ok(false) => unreferenced.push(candidate),
+                        Ok(true) => {}
+                        Err(_) => return,
+                    }
+                }
+                unreferenced
+            } else {
+                let Ok(live) = collect_all_referenced_secret_refs_on_conn(&conn) else {
+                    return;
+                };
+                unique.into_iter().filter(|r| !live.contains(r)).collect()
+            }
         };
-        let to_remove: Vec<String> = unique.into_iter().filter(|r| !live.contains(r)).collect();
         if !to_remove.is_empty() {
             let _ = ss.remove_secrets_batch(&to_remove);
         }
@@ -1210,6 +1334,292 @@ mod tests {
         assert_eq!(
             secret_store.get_secret(&shared_pw_ref).unwrap().as_deref(),
             Some(pw_shared)
+        );
+    }
+
+    fn list_indexed_payload_refs(db_path: &std::path::Path) -> Vec<(String, String)> {
+        let conn = Connection::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT nzo_id, secret_ref FROM job_payload_secret_refs ORDER BY nzo_id, secret_ref")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn p3_01_job_payload_secret_refs_stays_consistent_across_insert_retry_merge_rekey_and_delete() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let pw_old = "SENTINEL_P301_IDX_OLD_111";
+        let pw_new = "SENTINEL_P301_IDX_NEW_222";
+
+        // Plain NZB with no password produces 0 index rows.
+        let plain_nzb = crate::state::test_helpers::nzb_doc(
+            "hash_plain_idx",
+            vec![nzb_file("plain.bin", "m-plain", 1, 100, 1_700_000_000)],
+        );
+        store
+            .insert_job(
+                &JobRecord::test_new("plain_1", dir.path().join("p1")),
+                &plain_nzb,
+            )
+            .unwrap();
+        assert!(list_indexed_payload_refs(&db_path).is_empty());
+
+        // Encrypted NZB inserts 1 index row matching the protected `<meta type="password">`.
+        let nzb_old = nzb_doc_with_pw(
+            "hash_old_idx",
+            pw_old,
+            vec![nzb_file("arc.part01.rar", "m-old", 1, 100, 1_700_000_000)],
+        );
+        let mut job = JobRecord::test_new("enc_1", dir.path().join("enc_1"));
+        job.status = JobStatus::Failed;
+        job.password = Some(pw_old.into());
+        store.insert_job(&job, &nzb_old).unwrap();
+
+        let refs_after_insert = list_indexed_payload_refs(&db_path);
+        assert_eq!(refs_after_insert.len(), 1);
+        assert_eq!(refs_after_insert[0].0, "enc_1");
+        let old_ref = refs_after_insert[0].1.clone();
+        assert_eq!(
+            secret_store.get_secret(&old_ref).unwrap().as_deref(),
+            Some(pw_old)
+        );
+
+        // Full replacement via retry merge with a new password updates index & reclaims old ref.
+        let nzb_new = nzb_doc_with_pw(
+            "hash_new_idx",
+            pw_new,
+            vec![nzb_file("arc.part01.rar", "m-new", 1, 100, 1_700_000_001)],
+        );
+        store.merge_retry_nzb("enc_1", &nzb_new).unwrap();
+        let refs_after_merge = list_indexed_payload_refs(&db_path);
+        assert_eq!(refs_after_merge.len(), 1);
+        assert_eq!(refs_after_merge[0].0, "enc_1");
+        let new_ref = refs_after_merge[0].1.clone();
+        assert_ne!(new_ref, old_ref);
+        assert_eq!(
+            secret_store.get_secret(&new_ref).unwrap().as_deref(),
+            Some(pw_new)
+        );
+        assert_eq!(secret_store.get_secret(&old_ref).unwrap(), None);
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw_old), 0);
+
+        // Mark the retried job Failed again, then rekey: index row moves to the new `nzo_id`.
+        let mut failed_again = store.get_job("enc_1").unwrap().unwrap();
+        failed_again.status = JobStatus::Failed;
+        store.update_job(&failed_again).unwrap();
+        let mut hist = crate::state::HistoryRecord::test_new("enc_1", "enc_1", "Failed");
+        hist.password = Some(pw_new.into());
+        store.upsert_history(&hist).unwrap();
+        assert!(store.rekey_failed_job_for_retry("enc_1", "enc_2").unwrap());
+        let refs_after_rekey = list_indexed_payload_refs(&db_path);
+        assert_eq!(
+            refs_after_rekey,
+            vec![("enc_2".to_string(), new_ref.clone())]
+        );
+
+        // Exported backup scrubs `job_payload_secret_refs` completely.
+        let backup_path = dir.path().join("backup_p301.db");
+        store.backup_to(&backup_path).unwrap();
+        assert!(list_indexed_payload_refs(&backup_path).is_empty());
+
+        // Deleting history of terminal `enc_2` clears index + reclaims secret.
+        let mut hist2 = crate::state::HistoryRecord::test_new("enc_2", "enc_2", "Failed");
+        hist2.password = Some(pw_new.into());
+        store.upsert_history(&hist2).unwrap();
+        assert!(store.delete_history_item("enc_2").unwrap());
+        assert!(list_indexed_payload_refs(&db_path).is_empty());
+        assert_eq!(secret_store.get_secret(&new_ref).unwrap(), None);
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw_new), 0);
+    }
+
+    #[test]
+    fn p3_01_legacy_job_payloads_backfill_populates_index_once_and_protects_startup_gc() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let pw_legacy = "SENTINEL_P301_LEGACY_BACKFILL_PW";
+        let legacy_ref = secret_store.put_secret(pw_legacy).unwrap();
+        let plain_nzb = crate::state::test_helpers::nzb_doc(
+            "hash_legacy_bf",
+            vec![nzb_file("leg.rar", "m-leg", 1, 100, 1_700_000_000)],
+        );
+        store
+            .insert_job(
+                &JobRecord::test_new("leg_1", dir.path().join("leg_1")),
+                &plain_nzb,
+            )
+            .unwrap();
+        drop(store);
+
+        // Simulate a pre-upgrade DB: raw XML in `job_payloads` has `<meta type="password">sec:...`,
+        // `job_payload_secret_refs` is empty, and the backfill flag is absent from `state_meta`.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            let raw_xml = format!(
+                "<?xml version=\"1.0\"?><nzb><head><meta type=\"password\">{legacy_ref}</meta></head><file poster=\"p\" date=\"1\" subject=\"a.rar\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m1@test</segment></segments></file></nzb>"
+            );
+            raw.execute(
+                "UPDATE job_payloads SET nzb_xml = ?1 WHERE nzo_id = 'leg_1'",
+                params![raw_xml],
+            )
+            .unwrap();
+            raw.execute("DELETE FROM job_payload_secret_refs", [])
+                .unwrap();
+            raw.execute(
+                "DELETE FROM state_meta WHERE key = ?1",
+                params![JOB_PAYLOAD_SECRET_REFS_META_KEY],
+            )
+            .unwrap();
+        }
+
+        // Reopen triggers one-time backfill -> index populated and startup orphan GC protects secret!
+        let reopened =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+        assert_eq!(
+            list_indexed_payload_refs(&db_path),
+            vec![("leg_1".to_string(), legacy_ref.clone())]
+        );
+        let live = reopened.collect_all_referenced_secret_refs().unwrap();
+        assert!(live.contains(&legacy_ref));
+        assert_eq!(secret_store.prune_unreferenced_secrets(&live).unwrap(), 0);
+        assert_eq!(
+            secret_store.get_secret(&legacy_ref).unwrap().as_deref(),
+            Some(pw_legacy)
+        );
+        drop(reopened);
+
+        // Second open must NOT rescan `job_payloads` once the `state_meta` flag is set.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            let flag: i64 = raw
+                .query_row(
+                    "SELECT value FROM state_meta WHERE key = ?1",
+                    params![JOB_PAYLOAD_SECRET_REFS_META_KEY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(flag, 1);
+            // Manually clear index without clearing flag: reopening must short-circuit cleanly.
+            raw.execute("DELETE FROM job_payload_secret_refs", [])
+                .unwrap();
+        }
+        let _second_open =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+        assert!(
+            list_indexed_payload_refs(&db_path).is_empty(),
+            "subsequent opens must short-circuit on state_meta flag without rescanning job_payloads"
+        );
+    }
+
+    #[test]
+    fn p3_01_replace_placeholder_reclaim_uses_index_without_scanning_large_payloads() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        // Populate 20 historical jobs with large synthetic NZB payloads (~6 MB total XML).
+        let mut large_xml = String::with_capacity(310_000);
+        large_xml.push_str("<?xml version=\"1.0\"?><nzb><head><meta type=\"title\">Big</meta></head><file poster=\"p\" date=\"1\" subject=\"big.bin\"><groups><group>alt.test</group></groups><segments>");
+        for seg in 1..=3500 {
+            large_xml.push_str(&format!(
+                "<segment bytes=\"750000\" number=\"{seg}\">big-seg-{seg:05}-padding-for-payload-size@example.net</segment>"
+            ));
+        }
+        large_xml.push_str("</segments></file></nzb>");
+        assert!(large_xml.len() > 250_000);
+
+        let tiny_nzb = crate::state::test_helpers::nzb_doc(
+            "hash_tiny",
+            vec![nzb_file("t.bin", "mt1", 1, 100, 1_700_000_000)],
+        );
+        for i in 0..20 {
+            let id = format!("hist_big_{i}");
+            let mut j = JobRecord::test_new(&id, dir.path().join(&id));
+            j.status = JobStatus::Completed;
+            store.insert_job(&j, &tiny_nzb).unwrap();
+        }
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            let mut stmt = raw
+                .prepare("UPDATE job_payloads SET nzb_xml = ?1 WHERE nzo_id = ?2")
+                .unwrap();
+            for i in 0..20 {
+                stmt.execute(params![&large_xml, format!("hist_big_{i}")])
+                    .unwrap();
+            }
+        }
+
+        // Verify SQLite query plan uses `idx_job_payload_secret_refs_ref` and never touches `job_payloads`.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            let plan_details: Vec<String> = raw
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM job_payload_secret_refs WHERE secret_ref = ?1 LIMIT 1",
+                )
+                .unwrap()
+                .query_map(params!["sec:00000000-0000-0000-0000-000000000000"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan_details
+                    .iter()
+                    .any(|d| d.contains("idx_job_payload_secret_refs_ref")),
+                "expected index seek on idx_job_payload_secret_refs_ref, got {plan_details:?}"
+            );
+            assert!(
+                SECRET_REF_EXISTS_QUERIES
+                    .iter()
+                    .all(|q| !q.contains("job_payloads")),
+                "reclamation queries must never touch job_payloads"
+            );
+        }
+
+        // Insert a Fetching placeholder with a protected pending_fetches URL, then replace it.
+        let url_secret = "https://idx.example/get?apikey=SENTINEL_P301_FETCH_URL";
+        let url_ref = secret_store.put_secret(url_secret).unwrap();
+        let mut ph = JobRecord::test_new("fetch_ph_1", dir.path().join("fetch_ph_1"));
+        ph.status = JobStatus::Fetching;
+        store
+            .insert_placeholder_job_with_fetch(&ph, &url_ref, "{}")
+            .unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, url_secret),
+            1
+        );
+
+        let mut ready = ph.clone();
+        ready.status = JobStatus::Queued;
+        let started = std::time::Instant::now();
+        assert!(store
+            .replace_placeholder_job_with_nzb(&ready, &tiny_nzb)
+            .unwrap());
+        let elapsed = started.elapsed();
+
+        // Protected URL ref must be reclaimed cleanly, and hot-path latency stays tiny.
+        assert_eq!(secret_store.get_secret(&url_ref).unwrap(), None);
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, url_secret),
+            0
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "replace_placeholder_job_with_nzb took {elapsed:?} (must not scan large job_payloads)"
         );
     }
 }

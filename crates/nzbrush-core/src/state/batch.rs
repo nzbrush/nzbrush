@@ -140,6 +140,9 @@ impl StateStore {
                 .map_err(db_err)?;
             let mut deleted = 0usize;
             {
+                let mut del_payload_refs = tx
+                    .prepare_cached("DELETE FROM job_payload_secret_refs WHERE nzo_id = ?1")
+                    .map_err(db_err)?;
                 let mut del_payload = tx
                     .prepare_cached("DELETE FROM job_payloads WHERE nzo_id = ?1")
                     .map_err(db_err)?;
@@ -155,6 +158,7 @@ impl StateStore {
                             &mut reclaim_candidates,
                         )?;
                     }
+                    del_payload_refs.execute(params![id]).map_err(db_err)?;
                     del_payload.execute(params![id]).map_err(db_err)?;
                     deleted += del_job.execute(params![id]).map_err(db_err)?;
                 }

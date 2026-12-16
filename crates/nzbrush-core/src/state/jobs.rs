@@ -185,6 +185,11 @@ impl StateStore {
                     .map_err(db_err)?;
                 }
                 tx.execute(
+                    "DELETE FROM job_payload_secret_refs WHERE nzo_id = ?1",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
+                tx.execute(
                     "DELETE FROM job_payloads WHERE nzo_id = ?1",
                     params![nzo_id],
                 )
@@ -287,6 +292,7 @@ impl StateStore {
             for table in [
                 "jobs",
                 "job_payloads",
+                "job_payload_secret_refs",
                 "job_files",
                 "job_segments",
                 "clean_restart_files",
@@ -521,6 +527,11 @@ impl StateStore {
             if self.secret_store.is_some() {
                 secret_lifecycle::collect_job_secret_refs_on_conn(&tx, nzo_id, reclaim)?;
             }
+            tx.execute(
+                "DELETE FROM job_payload_secret_refs WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
+            .map_err(db_err)?;
             tx.execute(
                 "DELETE FROM job_payloads WHERE nzo_id = ?1",
                 params![nzo_id],

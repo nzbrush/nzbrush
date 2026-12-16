@@ -588,6 +588,16 @@ impl StateStore {
                 FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS job_payload_secret_refs (
+                nzo_id TEXT NOT NULL,
+                secret_ref TEXT NOT NULL,
+                PRIMARY KEY (nzo_id, secret_ref),
+                FOREIGN KEY (nzo_id) REFERENCES jobs(nzo_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_job_payload_secret_refs_ref
+                ON job_payload_secret_refs(secret_ref);
+
             CREATE TABLE IF NOT EXISTS job_files (
                 nzo_id TEXT NOT NULL,
                 file_index INTEGER NOT NULL,
@@ -886,8 +896,14 @@ impl StateStore {
                 [],
             )
             .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM state_meta WHERE key = ?1",
+                params![secret_lifecycle::JOB_PAYLOAD_SECRET_REFS_META_KEY],
+            )
+            .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
         }
+        secret_lifecycle::backfill_job_payload_secret_refs_if_needed(conn)?;
         Ok(())
     }
 }

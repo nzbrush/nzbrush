@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::secret_store::extract_secret_refs_from_text;
 use crate::nzb::NzbFile;
 use rusqlite::{Params, Row, Transaction};
 use std::borrow::Cow;
@@ -488,10 +489,102 @@ pub(super) fn replace_fetching_job_row(conn: &Connection, enc: &EncodedJob<'_>) 
     Ok(())
 }
 
+/// Return the leading header slice of `nzb_xml` up to `</head>` or the opening `<file` tag,
+/// skipping XML comments and CDATA sections so multi-MB `<segments>` bodies are never scanned.
+fn nzb_head_prefix(nzb_xml: &str) -> &str {
+    let bytes = nzb_xml.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = nzb_xml[pos..].find('<') {
+        let i = pos + rel;
+        let rest = &nzb_xml[i..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            match after_comment.find("-->") {
+                Some(end) => {
+                    pos = i + 4 + end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            match after_cdata.find("]]>") {
+                Some(end) => {
+                    pos = i + 9 + end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if bytes.len() >= i + 6
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"/head")
+            && bytes
+                .get(i + 6)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+        {
+            if let Some(gt) = rest.find('>') {
+                return &nzb_xml[..=i + gt];
+            }
+            return nzb_xml;
+        }
+        if bytes.len() >= i + 5
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"file")
+            && bytes
+                .get(i + 5)
+                .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            return &nzb_xml[..i];
+        }
+        pos = i + 1;
+    }
+    nzb_xml
+}
+
+/// Extract all `sec:<id>` references appearing in the `<head>` / pre-`<file>` prefix of `nzb_xml`.
+pub(super) fn extract_nzb_head_secret_refs(nzb_xml: &str, out: &mut HashSet<String>) {
+    if nzb_xml.is_empty() {
+        return;
+    }
+    extract_secret_refs_from_text(nzb_head_prefix(nzb_xml), out);
+}
+
+/// Keep `job_payload_secret_refs` atomically synchronized with `job_payloads` for `nzo_id`.
+fn sync_job_payload_secret_refs_on_conn(
+    conn: &Connection,
+    nzo_id: &str,
+    nzb_xml: &str,
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM job_payload_secret_refs WHERE nzo_id = ?1")
+        .map_err(db_err)?
+        .execute(params![nzo_id])
+        .map_err(db_err)?;
+    if nzb_xml.is_empty() {
+        return Ok(());
+    }
+    let mut refs = HashSet::new();
+    extract_nzb_head_secret_refs(nzb_xml, &mut refs);
+    if !refs.is_empty() {
+        let mut ins = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO job_payload_secret_refs (nzo_id, secret_ref)
+                 VALUES (?1, ?2)",
+            )
+            .map_err(db_err)?;
+        for secret_ref in refs {
+            ins.execute(params![nzo_id, secret_ref]).map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn upsert_job_payload(conn: &Connection, nzo_id: &str, nzb_xml: &str) -> Result<()> {
     if nzb_xml.is_empty() {
         conn.execute(
             "DELETE FROM job_payloads WHERE nzo_id = ?1",
+            params![nzo_id],
+        )
+        .map_err(db_err)?;
+        conn.execute(
+            "DELETE FROM job_payload_secret_refs WHERE nzo_id = ?1",
             params![nzo_id],
         )
         .map_err(db_err)?;
@@ -501,6 +594,7 @@ pub(super) fn upsert_job_payload(conn: &Connection, nzo_id: &str, nzb_xml: &str)
             params![nzo_id, nzb_xml],
         )
         .map_err(db_err)?;
+        sync_job_payload_secret_refs_on_conn(conn, nzo_id, nzb_xml)?;
     }
     Ok(())
 }
