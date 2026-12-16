@@ -44,8 +44,10 @@ impl NzbEngine {
         let pause_remaining_secs = pause_until_ts
             .map(|u| u.saturating_sub(now_s).max(0) as u64)
             .unwrap_or(0);
+        let quota_bytes_used = self.download_quota.lock().bytes();
         EngineDiagnostics {
-            global_paused: self.global_paused.load(Ordering::Relaxed),
+            global_paused: self.is_global_paused(),
+            quota_bytes_used,
             pp_paused: self.pp_paused.load(Ordering::Relaxed),
             paused_categories: self.paused_categories.lock().iter().cloned().collect(),
             bandwidth_limit_bps: self.pool.speed_limit_bps(),
@@ -59,7 +61,11 @@ impl NzbEngine {
             disk_bytes_read: m.total_bytes_read.load(Ordering::Relaxed),
             disk_read_ops: m.total_read_ops.load(Ordering::Relaxed),
             quota_paused: self.quota_paused.load(Ordering::Relaxed),
-            last_pause_reason: self.last_pause_reason.lock().clone(),
+            last_pause_reason: self.last_pause_reason.lock().clone().or_else(|| {
+                self.quota_paused
+                    .load(Ordering::Relaxed)
+                    .then(|| "Global download quota reached".into())
+            }),
             pause_until_ts,
             pause_remaining_secs,
             current_bytes_per_sec: self.pool.current_bytes_per_sec(),

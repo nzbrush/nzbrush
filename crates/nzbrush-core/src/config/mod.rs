@@ -1601,6 +1601,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn download_quota_limit(&self) -> u64 {
+        if self.quota_period == QuotaPeriod::None {
+            0
+        } else {
+            self.quota_size_bytes
+        }
+    }
+
     pub fn with_base_dir(base: impl AsRef<Path>) -> Self {
         let base = base.as_ref();
         Self {

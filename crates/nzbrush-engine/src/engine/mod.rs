@@ -14,6 +14,7 @@ mod control;
 mod download;
 mod ingest;
 mod pipeline;
+mod quota;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -284,6 +285,7 @@ pub struct EngineDiagnostics {
     pub disk_bytes_read: u64,
     pub disk_read_ops: u64,
     pub quota_paused: bool,
+    pub quota_bytes_used: u64,
     pub last_pause_reason: Option<String>,
     pub pause_until_ts: Option<i64>,
     pub pause_remaining_secs: u64,
@@ -548,7 +550,7 @@ pub struct NzbEngine {
     queue_was_active: AtomicBool,
     completed_since_idle: AtomicUsize,
     processed_since_idle: AtomicUsize,
-    quota_bytes_used: AtomicU64,
+    download_quota: Mutex<quota::Usage>,
     restart_requested: AtomicBool,
     restart_notify: Arc<tokio::sync::Notify>,
     shutdown_requested: Arc<AtomicBool>,

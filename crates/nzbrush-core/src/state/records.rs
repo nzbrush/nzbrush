@@ -7,6 +7,29 @@ use super::sql::{
 use super::*;
 
 impl StateStore {
+    pub fn download_quota(&self) -> Result<(i64, u64)> {
+        self.read_conn()
+            .query_row(
+                "SELECT COALESCE((SELECT value FROM state_meta WHERE key='download_window'),0),
+                        COALESCE((SELECT value FROM state_meta WHERE key='download_bytes'),0)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_err)
+    }
+
+    pub fn save_download_quota(&self, window: i64, used: u64) -> Result<()> {
+        self.conn
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO state_meta(key,value)
+             VALUES ('download_window',?1),('download_bytes',?2)",
+                params![window, used],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Current `last_history_update` value (see the `state_meta` triggers).
     pub fn history_update_seq(&self) -> Result<i64> {
         let conn = self.read_conn();

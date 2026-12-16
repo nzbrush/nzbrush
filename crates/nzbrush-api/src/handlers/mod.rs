@@ -1675,10 +1675,10 @@ pub(super) fn build_shared_runtime_fields(
     };
     let effective_limit_bps = effective_speedlimit_bps(cfg, diag.bandwidth_limit_bps);
     let speedlimit_display = compute_speedlimit_display(cfg, effective_limit_bps);
-    let have_quota = cfg.quota_size_bytes > 0;
+    let have_quota = cfg.download_quota_limit() > 0;
     let left_quota_bytes = if have_quota {
-        cfg.quota_size_bytes
-            .saturating_sub(diag.total_bytes_downloaded)
+        cfg.download_quota_limit()
+            .saturating_sub(diag.quota_bytes_used)
     } else {
         0
     };
@@ -1701,7 +1701,7 @@ pub(super) fn build_shared_runtime_fields(
         "speedlimit_abs": effective_limit_bps.to_string(),
         "have_warnings": warnings_count.to_string(),
         "finishaction": Value::Null,
-        "quota": format_short_bytes(cfg.quota_size_bytes),
+        "quota": format_short_bytes(cfg.download_quota_limit()),
         "have_quota": have_quota,
         "left_quota": format_short_bytes(left_quota_bytes),
         "cache_art": estimate_cache_art(diag.current_cache_bytes),

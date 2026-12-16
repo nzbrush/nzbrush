@@ -348,7 +348,7 @@ impl NzbEngine {
         } else {
             self.prune_propagation_post_date_state(&jobs);
         }
-        let global_paused = self.global_paused.load(Ordering::SeqCst);
+        let global_paused = self.is_global_paused();
         let paused_cats = self.paused_categories.lock().clone();
         let active_dl = self.active_download_ids.lock().clone();
         let active_pp = self.active_postproc_ids.lock().clone();
@@ -571,11 +571,15 @@ impl NzbEngine {
     /// the concurrent post-processing queue (`JobStatus::Verifying`).
     /// Returns `Ok(true)` if a job was downloaded/handled, `Ok(false)` if none was runnable.
     pub async fn download_next_job(&self) -> Result<bool> {
+        if self.update_quota(Timestamp::now, 0, false, false) {
+            return Ok(false);
+        }
         let Some(mut job) = self.select_next_downloadable_job()? else {
             self.check_idle_and_end_of_queue().await?;
             return Ok(false);
         };
 
+        let _quota_checkpoint = quota::Checkpoint(self);
         // Atomically claim job for download
         {
             let mut active = self.active_download_ids.lock();
@@ -858,7 +862,7 @@ impl NzbEngine {
                     && self.should_pause_download(&job)
                     && self.active_streams.lock().is_empty()
                     && self.par2_fetch_progress().is_empty()
-                    && (self.global_paused.load(Ordering::SeqCst)
+                    && (self.is_global_paused()
                         || self.select_next_downloadable_job().ok().flatten().is_none())
                 {
                     self.pool.disconnect_idle().await;
@@ -919,8 +923,10 @@ impl NzbEngine {
                 );
                 job.status = JobStatus::Queued;
                 self.store.update_job_progress(&job)?;
-                self.quota_paused.store(true, Ordering::SeqCst);
-                self.pause_global(Some(reason.clone())).await;
+                if !self.update_quota(Timestamp::now, 0, false, true) {
+                    return Ok(true);
+                }
+                self.stop_active_streams_global();
                 self.notifier
                     .dispatch(
                         &cfg,
@@ -1835,6 +1841,7 @@ impl NzbEngine {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let now = Timestamp::now();
+                sch_eng.update_quota(Timestamp::now, 0, false, false);
                 let zdt = Offset::UTC.to_datetime(now);
                 let key = (zdt.year(), zdt.day_of_year(), zdt.hour(), zdt.minute());
                 let (has_schedules, poll_ms) = {

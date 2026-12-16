@@ -5,7 +5,7 @@ impl NzbEngine {
     // Queue & Control Operations
     // =========================================================================
 
-    fn stop_active_streams_global(&self) {
+    pub(super) fn stop_active_streams_global(&self) {
         let streams = self.active_streams.lock();
         for entry in streams.iter() {
             if !entry.is_force {
@@ -47,7 +47,7 @@ impl NzbEngine {
     ) {
         let is_force = new_priority == Priority::Force;
         let new_cat_lower = new_category.map(str::to_ascii_lowercase);
-        let global_paused = self.global_paused.load(Ordering::Acquire);
+        let global_paused = self.is_global_paused();
         let has_paused_cats = !self.paused_categories.is_empty();
         let should_stop = new_priority == Priority::Paused
             || (!is_force
@@ -685,7 +685,7 @@ impl NzbEngine {
         if self.provider_auth_paused.load(Ordering::SeqCst) {
             return true;
         }
-        self.provider_backoff_active() || self.global_paused.load(Ordering::SeqCst)
+        self.provider_backoff_active() || self.is_global_paused()
     }
 
     pub(super) fn provider_backoff_active(&self) -> bool {
@@ -724,7 +724,13 @@ impl NzbEngine {
         provider_until: Option<Timestamp>,
     ) -> bool {
         *timer = provider_until;
-        if provider_until.is_some() || self.quota_or_auth_paused() {
+        if provider_until.is_some() || self.provider_auth_paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        // A quota hold is independent. Expire the user timer even while the
+        // quota still blocks downloads, without announcing an early resume.
+        if self.quota_paused.load(Ordering::SeqCst) {
+            self.global_paused.store(false, Ordering::SeqCst);
             return false;
         }
         let resumed = self.global_paused.swap(false, Ordering::SeqCst);
@@ -847,15 +853,18 @@ impl NzbEngine {
     }
 
     pub async fn resume_global(&self) {
-        let (cleared_quota, cleared_auth) = {
+        let cleared_quota = self.quota_paused.load(Ordering::SeqCst);
+        if self.update_quota(Timestamp::now, 0, false, false) {
+            return;
+        }
+        let cleared_auth = {
             let mut timer = self.pause_until.lock();
             *timer = None;
             self.global_paused.store(false, Ordering::SeqCst);
-            let q = self.quota_paused.swap(false, Ordering::SeqCst);
             let a = self.provider_auth_paused.swap(false, Ordering::SeqCst);
             *self.provider_limit_backoff_until.lock() = None;
             *self.last_pause_reason.lock() = None;
-            (q, a)
+            a
         };
         *self.last_provider_pause_key.lock() = None;
         self.recorded_provider_warnings.lock().clear();
@@ -911,7 +920,7 @@ impl NzbEngine {
     }
 
     pub fn is_global_paused(&self) -> bool {
-        self.global_paused.load(Ordering::SeqCst)
+        self.global_paused.load(Ordering::SeqCst) || self.quota_paused.load(Ordering::SeqCst)
     }
 
     pub fn pause_pp(&self) {
@@ -1009,26 +1018,12 @@ impl NzbEngine {
     }
 
     pub fn reset_quota(&self) {
-        let prev_bytes_used = self.quota_bytes_used.swap(0, Ordering::SeqCst);
+        self.update_quota(Timestamp::now, 0, true, true);
         self.pool.reset_quotas();
         for st in self.pool.all_stats() {
             let _ = self.store.upsert_server_stats(&st);
         }
-        let auto_resume = self.config.lock().quota_resume;
-        let was_quota_paused = self.quota_paused.swap(false, Ordering::SeqCst);
-        let auto_resumed = was_quota_paused && auto_resume;
-        if auto_resumed {
-            self.global_paused.store(false, Ordering::SeqCst);
-            self.notify_queue();
-        }
-        tracing::info!(
-            component = "queue",
-            scope = "quota",
-            prev_bytes_used,
-            was_quota_paused,
-            auto_resumed,
-            "Quota counters reset"
-        );
+        tracing::info!(component = "queue", scope = "quota", "Quota counters reset");
     }
 
     pub fn pause_job(&self, nzo_id: &str) -> Result<bool> {
@@ -1147,7 +1142,7 @@ impl NzbEngine {
         if self.paused_jobs.contains(&job.nzo_id) {
             return true;
         }
-        let global_paused = self.global_paused.load(Ordering::Acquire);
+        let global_paused = self.is_global_paused();
         let has_paused_cats = !self.paused_categories.is_empty();
         if !global_paused && !has_paused_cats {
             return false;
@@ -1449,6 +1444,7 @@ impl NzbEngine {
             config_path,
             secret_store,
             config_secret_refs: Mutex::new(resolved_secrets.tracked),
+            download_quota: Mutex::new(quota::Usage::load(&store)?),
             store,
             pool,
             limiter,
@@ -1502,7 +1498,6 @@ impl NzbEngine {
             queue_was_active: AtomicBool::new(false),
             completed_since_idle: AtomicUsize::new(0),
             processed_since_idle: AtomicUsize::new(0),
-            quota_bytes_used: AtomicU64::new(0),
             restart_requested: AtomicBool::new(false),
             restart_notify: Arc::new(tokio::sync::Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -1532,6 +1527,7 @@ impl NzbEngine {
             #[cfg(test)]
             pause_drain_grace: Mutex::new(None),
         });
+        engine.update_quota(Timestamp::now, 0, false, true);
 
         let mut config_repersist_ok = true;
         if should_repersist_config {

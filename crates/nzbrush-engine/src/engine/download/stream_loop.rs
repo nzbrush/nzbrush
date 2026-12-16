@@ -1689,14 +1689,12 @@ impl NzbEngine {
                                         segments_ok = segments_ok.saturating_add(1);
                                         job.bytes_downloaded += decoded_len;
                                         af.accepted_unflushed_bytes += decoded_len;
-                                        let used = self
-                                            .quota_bytes_used
-                                            .fetch_add(decoded_len, Ordering::SeqCst)
-                                            + decoded_len;
-                                        if cfg.quota_size_bytes > 0 && used >= cfg.quota_size_bytes
-                                        {
-                                            quota_exceeded = true;
-                                        }
+                                        quota_exceeded = self.update_quota(
+                                            Timestamp::now,
+                                            decoded_len,
+                                            false,
+                                            false,
+                                        );
                                     } else if af
                                         .assembler
                                         .is_range_written(frame_offset, decoded_len)
@@ -1887,7 +1885,7 @@ impl NzbEngine {
                     control.request_abort();
                     early_outcome = Some(DownloadPhaseOutcome::PausedByQuota(format!(
                         "Global download quota ({} bytes) reached",
-                        cfg.quota_size_bytes
+                        self.config.lock().download_quota_limit()
                     )));
                     break;
                 }

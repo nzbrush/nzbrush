@@ -1136,7 +1136,10 @@ async fn review_followups_benign_overlap_unprotected_companion_and_quota() {
             .connections(1)
             .direct_write(true)
             .pp(PostProcessLevel::Repair)
-            .configure(move |cfg| cfg.quota_size_bytes = valid_job1_bytes + 350_000)
+            .configure(move |cfg| {
+                cfg.quota_period = nzbrush_core::config::QuotaPeriod::Day;
+                cfg.quota_size_bytes = valid_job1_bytes + 350_000;
+            })
             .build()
             .await;
         let (_, j1) = h.run_nzb("quota1.nzb", &job1_xml).await;
