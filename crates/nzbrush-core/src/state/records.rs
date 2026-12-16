@@ -32,53 +32,96 @@ impl StateStore {
     }
 
     pub fn upsert_history(&self, rec: &HistoryRecord) -> Result<()> {
-        let protected_pw = self.protect_password_for_db(rec.password.as_deref())?;
-        let conn = self.conn.lock();
-        let stage_log_json = serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
-        let perf_json = rec
-            .perf_telemetry
-            .as_ref()
-            .and_then(|p| serde_json::to_string(p).ok())
-            .unwrap_or_default();
-        conn.execute(
-            r#"
-            INSERT OR REPLACE INTO history (
-                nzo_id, name, nzb_name, category, pp, script, status, fail_message,
-                bytes, storage, path, completed, download_time, postproc_time,
-                archived, stage_log_json, retry_count, password, failure_url, content_hash,
-                perf_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21
+        let mut reclaim_candidates = Vec::new();
+        {
+            let conn = self.conn.lock();
+            let existing_hist: Option<(Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT password, failure_url FROM history WHERE nzo_id = ?1",
+                    params![rec.nzo_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let existing_hist_pw = existing_hist.as_ref().and_then(|(pw, _)| pw.as_deref());
+            if let Some(old_fu) = existing_hist.as_ref().and_then(|(_, fu)| fu.as_deref()) {
+                if is_secret_ref(old_fu) && rec.failure_url.as_deref() != Some(old_fu) {
+                    reclaim_candidates.push(old_fu.to_string());
+                }
+            }
+            let job_pw: Option<String> = if existing_hist_pw.is_none() {
+                conn.query_row(
+                    "SELECT password FROM jobs WHERE nzo_id = ?1",
+                    params![rec.nzo_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten()
+            } else {
+                None
+            };
+            let reuse_ref = existing_hist_pw.or(job_pw.as_deref());
+            let mut ignored_reclaim = Vec::new();
+            let protected_pw = secret_lifecycle::protect_password_reusing(
+                self.secret_store.as_deref(),
+                reuse_ref,
+                rec.password.as_deref(),
+                &mut ignored_reclaim,
+            )?;
+            if let Some(old_hpw) = existing_hist_pw {
+                if is_secret_ref(old_hpw) && protected_pw.as_deref() != Some(old_hpw) {
+                    reclaim_candidates.push(old_hpw.to_string());
+                }
+            }
+            let stage_log_json =
+                serde_json::to_string(&rec.stage_log).unwrap_or_else(|_| "[]".into());
+            let perf_json = rec
+                .perf_telemetry
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok())
+                .unwrap_or_default();
+            conn.execute(
+                r#"
+                INSERT OR REPLACE INTO history (
+                    nzo_id, name, nzb_name, category, pp, script, status, fail_message,
+                    bytes, storage, path, completed, download_time, postproc_time,
+                    archived, stage_log_json, retry_count, password, failure_url, content_hash,
+                    perf_json
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21
+                )
+                "#,
+                params![
+                    rec.nzo_id,
+                    rec.name,
+                    rec.nzb_name,
+                    rec.category,
+                    rec.pp,
+                    rec.script,
+                    rec.status,
+                    rec.fail_message,
+                    rec.bytes as i64,
+                    rec.storage,
+                    rec.path,
+                    rec.completed,
+                    rec.download_time as i64,
+                    rec.postproc_time as i64,
+                    rec.archived as i32,
+                    stage_log_json,
+                    rec.retry_count as i64,
+                    protected_pw,
+                    rec.failure_url,
+                    rec.content_hash,
+                    perf_json,
+                ],
             )
-            "#,
-            params![
-                rec.nzo_id,
-                rec.name,
-                rec.nzb_name,
-                rec.category,
-                rec.pp,
-                rec.script,
-                rec.status,
-                rec.fail_message,
-                rec.bytes as i64,
-                rec.storage,
-                rec.path,
-                rec.completed,
-                rec.download_time as i64,
-                rec.postproc_time as i64,
-                rec.archived as i32,
-                stage_log_json,
-                rec.retry_count as i64,
-                protected_pw,
-                rec.failure_url,
-                rec.content_hash,
-                perf_json,
-            ],
-        )
-        .map_err(db_err)?;
+            .map_err(db_err)?;
+        }
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(())
     }
 
@@ -183,50 +226,75 @@ impl StateStore {
     }
 
     pub fn delete_history_item(&self, nzo_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let n = tx
-            .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
-            .map_err(db_err)?;
-        if n > 0 {
-            tx.execute(
-                "DELETE FROM job_payloads
-                 WHERE nzo_id = ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs
-                       WHERE jobs.nzo_id = ?1
-                         AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
-                   )",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
+        let mut reclaim_candidates = Vec::new();
+        let deleted = {
+            let conn = self.conn.lock();
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_history_secret_refs_on_conn(
+                    &tx,
+                    nzo_id,
+                    &mut reclaim_candidates,
+                )?;
+            }
+            let n = tx
+                .execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
+                .map_err(db_err)?;
+            if n > 0 {
+                tx.execute(
+                    "DELETE FROM job_payloads
+                     WHERE nzo_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs
+                           WHERE jobs.nzo_id = ?1
+                             AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                       )",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            n > 0
+        };
+        if deleted {
+            self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         }
-        tx.commit().map_err(db_err)?;
-        Ok(n > 0)
+        Ok(deleted)
     }
 
     pub fn purge_history(&self) -> Result<usize> {
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM job_payloads
-             WHERE (
-                 nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM jobs
-                     WHERE jobs.nzo_id = job_payloads.nzo_id
-                       AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
-                 )
-             ) OR NOT EXISTS (
-                 SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
-             )",
-            [],
-        )
-        .map_err(db_err)?;
-        let n = tx
-            .execute("DELETE FROM history WHERE archived = 0", [])
+        let mut reclaim_candidates = Vec::new();
+        let n = {
+            let conn = self.conn.lock();
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_purge_history_secret_refs_on_conn(
+                    &tx,
+                    &mut reclaim_candidates,
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM job_payloads
+                 WHERE (
+                     nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM jobs
+                         WHERE jobs.nzo_id = job_payloads.nzo_id
+                           AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                     )
+                 ) OR NOT EXISTS (
+                     SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
+                 )",
+                [],
+            )
             .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+            let n = tx
+                .execute("DELETE FROM history WHERE archived = 0", [])
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            n
+        };
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(n)
     }
 
@@ -344,27 +412,46 @@ impl StateStore {
     }
 
     pub fn upsert_rss_item(&self, item: &RssItemRecord) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            r#"
-            INSERT OR REPLACE INTO rss_items (
-                feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            "#,
-            params![
-                item.feed_name,
-                item.guid,
-                item.title,
-                item.url,
-                item.pub_date,
-                item.size_bytes as i64,
-                item.category,
-                item.status,
-                item.nzo_id,
-                item.url_secret_ref,
-            ],
-        )
-        .map_err(db_err)?;
+        let mut reclaim_candidates = Vec::new();
+        {
+            let conn = self.conn.lock();
+            if self.secret_store.is_some() {
+                let old_ref: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT url_secret_ref FROM rss_items WHERE feed_name = ?1 AND guid = ?2",
+                        params![item.feed_name, item.guid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some(old) = old_ref.flatten().filter(|s| is_secret_ref(s)) {
+                    if item.url_secret_ref.as_deref() != Some(old.as_str()) {
+                        reclaim_candidates.push(old);
+                    }
+                }
+            }
+            conn.execute(
+                r#"
+                INSERT OR REPLACE INTO rss_items (
+                    feed_name, guid, title, url, pub_date, size_bytes, category, status, nzo_id, url_secret_ref
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    item.feed_name,
+                    item.guid,
+                    item.title,
+                    item.url,
+                    item.pub_date,
+                    item.size_bytes as i64,
+                    item.category,
+                    item.status,
+                    item.nzo_id,
+                    item.url_secret_ref,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(())
     }
 
@@ -380,17 +467,28 @@ impl StateStore {
     }
 
     pub fn clear_rss_items(&self, feed_name: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM rss_items WHERE feed_name = ?1",
-            params![feed_name],
-        )
-        .map_err(db_err)?;
-        conn.execute(
-            "DELETE FROM rss_feed_state WHERE feed_name = ?1",
-            params![feed_name],
-        )
-        .map_err(db_err)?;
+        let mut reclaim_candidates = Vec::new();
+        {
+            let conn = self.conn.lock();
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_rss_feed_secret_refs_on_conn(
+                    &conn,
+                    feed_name,
+                    &mut reclaim_candidates,
+                )?;
+            }
+            conn.execute(
+                "DELETE FROM rss_items WHERE feed_name = ?1",
+                params![feed_name],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "DELETE FROM rss_feed_state WHERE feed_name = ?1",
+                params![feed_name],
+            )
+            .map_err(db_err)?;
+        }
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(())
     }
 

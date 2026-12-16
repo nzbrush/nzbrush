@@ -1,11 +1,11 @@
-use super::secret_lifecycle::{protect_nzb_xml, resolve_nzb_xml};
+use super::secret_lifecycle::{protect_nzb_xml_reusing, protect_password_reusing, resolve_nzb_xml};
 use super::sql::{
     db_err, leaf_has_ext_in, normalize_message_id, normalized_filename_key, query_rows,
     row_to_job_file, trimmed_filename_leaf, upsert_job_payload, ExistingSegmentInfo,
     JOB_FILE_SELECT_COLS,
 };
-use super::{protect_password_opt, resolve_password_opt, JobFileRecord, JobSource, SegmentState};
-use crate::config::secret_store::SecretStore;
+use super::{resolve_password_opt, JobFileRecord, JobSource, SegmentState};
+use crate::config::secret_store::{is_secret_ref, SecretStore};
 use crate::error::Result;
 use crate::nzb::{NzbDocument, NzbFile, NzbSegment};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -944,9 +944,12 @@ pub(super) fn evict_planned_files_in_tx(
 
 pub(super) struct PreRetryJobMeta {
     pub(super) old_password: Option<String>,
+    pub(super) old_password_raw: Option<String>,
     pub(super) old_nzb_xml: Option<String>,
+    pub(super) old_nzb_xml_raw: Option<String>,
     pub(super) old_original_filename: Option<String>,
     pub(super) old_indexer_password: Option<String>,
+    pub(super) old_indexer_password_raw: Option<String>,
 }
 
 pub(super) fn load_pre_retry_job_meta(
@@ -973,27 +976,35 @@ pub(super) fn load_pre_retry_job_meta(
         .optional()
         .map_err(db_err)?;
 
-    let Some((old_password, old_nzb_xml, source_json, old_indexer_password)) = row else {
+    let Some((old_password_raw, old_nzb_xml_raw, source_json, old_indexer_password_raw)) = row
+    else {
         return Ok(PreRetryJobMeta {
             old_password: None,
+            old_password_raw: None,
             old_nzb_xml: None,
+            old_nzb_xml_raw: None,
             old_original_filename: None,
             old_indexer_password: None,
+            old_indexer_password_raw: None,
         });
     };
-    let old_password = resolve_password_opt(secret_store, old_password);
-    let old_indexer_password = resolve_password_opt(secret_store, old_indexer_password);
-    let old_nzb_xml = old_nzb_xml
-        .map(|xml| resolve_nzb_xml(secret_store, &xml))
+    let old_password = resolve_password_opt(secret_store, old_password_raw.clone());
+    let old_indexer_password = resolve_password_opt(secret_store, old_indexer_password_raw.clone());
+    let old_nzb_xml = old_nzb_xml_raw
+        .as_deref()
+        .map(|xml| resolve_nzb_xml(secret_store, xml))
         .filter(|s| !s.is_empty());
     let old_original_filename = serde_json::from_str::<JobSource>(&source_json)
         .ok()
         .and_then(|s| s.original_filename);
     Ok(PreRetryJobMeta {
         old_password,
+        old_password_raw,
         old_nzb_xml,
+        old_nzb_xml_raw,
         old_original_filename,
         old_indexer_password,
+        old_indexer_password_raw,
     })
 }
 
@@ -1183,6 +1194,7 @@ pub(super) struct RetryPasswordReconcileCtx<'a> {
 pub(super) fn reconcile_retry_password_and_nzb_in_tx(
     tx: &Transaction<'_>,
     ctx: &RetryPasswordReconcileCtx<'_>,
+    reclaim_candidates: &mut Vec<String>,
 ) -> Result<()> {
     let RetryPasswordReconcileCtx {
         nzo_id,
@@ -1254,8 +1266,15 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
                 .and_then(extract_braced_password_after_cat_prefix)
         });
 
+    let mut active_pw_ref = pre_meta.old_password_raw.clone();
     if let Some(pw) = explicit_password {
-        let protected = protect_password_opt(secret_store, Some(pw))?;
+        let protected = protect_password_reusing(
+            secret_store,
+            pre_meta.old_password_raw.as_deref(),
+            Some(pw),
+            reclaim_candidates,
+        )?;
+        active_pw_ref = protected.clone();
         tx.execute(
             "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
             params![nzo_id, protected],
@@ -1263,7 +1282,13 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
         .map_err(db_err)?;
     } else if plan.all_archive_groups_replaced {
         if old_pw_is_empty || old_pw_is_auto {
-            let protected = protect_password_opt(secret_store, new_auto_pw.as_deref())?;
+            let protected = protect_password_reusing(
+                secret_store,
+                pre_meta.old_password_raw.as_deref(),
+                new_auto_pw.as_deref(),
+                reclaim_candidates,
+            )?;
+            active_pw_ref = protected.clone();
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
                 params![nzo_id, protected],
@@ -1272,7 +1297,13 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
         }
     } else if old_pw_is_empty {
         if let Some(ref npw) = new_auto_pw {
-            let protected = protect_password_opt(secret_store, Some(npw.as_str()))?;
+            let protected = protect_password_reusing(
+                secret_store,
+                pre_meta.old_password_raw.as_deref(),
+                Some(npw.as_str()),
+                reclaim_candidates,
+            )?;
+            active_pw_ref = protected.clone();
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
                 params![nzo_id, protected],
@@ -1282,6 +1313,11 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
     }
 
     if plan.all_archive_groups_replaced {
+        if let Some(ref old_idx) = pre_meta.old_indexer_password_raw {
+            if is_secret_ref(old_idx) {
+                reclaim_candidates.push(old_idx.clone());
+            }
+        }
         tx.execute(
             "UPDATE jobs SET indexer_password = NULL WHERE nzo_id = ?1",
             params![nzo_id],
@@ -1308,8 +1344,19 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
                 && !existing_meta_passwords.iter().any(|p| p == v)
         });
 
+    let hint_refs: Vec<&str> = active_pw_ref
+        .as_deref()
+        .filter(|s| is_secret_ref(s))
+        .into_iter()
+        .collect();
     if plan.all_active_existing_replaced {
-        let xml = protect_nzb_xml(secret_store, &new_nzb.to_xml())?;
+        let xml = protect_nzb_xml_reusing(
+            secret_store,
+            pre_meta.old_nzb_xml_raw.as_deref(),
+            &hint_refs,
+            &new_nzb.to_xml(),
+            reclaim_candidates,
+        )?;
         upsert_job_payload(tx, nzo_id, &xml)?;
         tx.execute(
             "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",
@@ -1326,7 +1373,13 @@ pub(super) fn reconcile_retry_password_and_nzb_in_tx(
             new_auto_pw.as_deref(),
             plan.all_archive_groups_replaced,
         )?;
-        let protected_xml = protect_nzb_xml(secret_store, &rebuilt_xml)?;
+        let protected_xml = protect_nzb_xml_reusing(
+            secret_store,
+            pre_meta.old_nzb_xml_raw.as_deref(),
+            &hint_refs,
+            &rebuilt_xml,
+            reclaim_candidates,
+        )?;
         upsert_job_payload(tx, nzo_id, &protected_xml)?;
         tx.execute(
             "UPDATE jobs SET nzb_xml = NULL WHERE nzo_id = ?1 AND nzb_xml IS NOT NULL",

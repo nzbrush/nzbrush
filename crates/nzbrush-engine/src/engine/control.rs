@@ -1533,8 +1533,10 @@ impl NzbEngine {
             pause_drain_grace: Mutex::new(None),
         });
 
+        let mut config_repersist_ok = true;
         if should_repersist_config {
             if let Err(e) = engine.persist_config() {
+                config_repersist_ok = false;
                 tracing::warn!(
                     component = "config",
                     error = %e,
@@ -1551,6 +1553,9 @@ impl NzbEngine {
                 );
             }
         }
+        if config_repersist_ok {
+            engine.prune_orphaned_secrets_on_startup();
+        }
 
         // Apply startup schedule recomputation
         let startup_actions = {
@@ -1562,6 +1567,50 @@ impl NzbEngine {
         }
 
         Ok(engine)
+    }
+
+    /// Conservatively prune `SecretStore` entries that are referenced by neither persisted
+    /// `nzbrush.toml` (nor sibling `.bak` copies / live `config_secret_refs`) nor any SQLite table.
+    /// Aborts without touching `SecretStore` if config or SQLite cannot be read cleanly.
+    fn prune_orphaned_secrets_on_startup(&self) {
+        let Some(ref cfg_path) = self.config_path else {
+            return;
+        };
+        let mut live_refs: HashSet<String> = self.config_secret_refs.lock().all_refs().clone();
+        if cfg_path.exists() {
+            let Ok(raw_toml) = std::fs::read_to_string(cfg_path) else {
+                return;
+            };
+            live_refs.extend(collect_config_secret_refs(&raw_toml));
+        }
+        let bak_path = PathBuf::from(format!("{}.bak", cfg_path.display()));
+        if bak_path.exists() {
+            let Ok(bak_toml) = std::fs::read_to_string(&bak_path) else {
+                return;
+            };
+            live_refs.extend(collect_config_secret_refs(&bak_toml));
+        }
+        let Ok(db_refs) = self.store.collect_all_referenced_secret_refs() else {
+            return;
+        };
+        live_refs.extend(db_refs);
+        match self.secret_store.prune_unreferenced_secrets(&live_refs) {
+            Ok(pruned) if pruned > 0 => {
+                tracing::info!(
+                    component = "security",
+                    pruned,
+                    "Pruned orphaned SecretStore entries on startup"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    component = "security",
+                    error = %e,
+                    "Failed pruning orphaned SecretStore entries on startup"
+                );
+            }
+        }
     }
 
     pub(super) fn apply_sync_schedule_action(&self, action: &ScheduleAction) {

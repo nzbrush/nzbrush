@@ -20,8 +20,14 @@ use std::collections::HashSet;
 
 impl StateStore {
     pub fn insert_job(&self, job: &JobRecord, nzb: &NzbDocument) -> Result<()> {
-        let nzb_xml = self.protect_nzb_xml_for_db(&nzb.to_xml())?;
         let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        let mut ignored = Vec::new();
+        let nzb_xml = self.protect_nzb_xml_with_pw_hint(
+            None,
+            protected_pw.as_deref(),
+            &nzb.to_xml(),
+            &mut ignored,
+        )?;
         let enc = EncodedJob::new(job, protected_pw);
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
@@ -92,116 +98,118 @@ impl StateStore {
         job: &JobRecord,
         nzb: &NzbDocument,
     ) -> Result<bool> {
-        let nzb_xml = self.protect_nzb_xml_for_db(&nzb.to_xml())?;
-        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
-        let enc = EncodedJob::new(job, protected_pw);
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let current: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, password FROM jobs WHERE nzo_id = ?1",
+                    params![job.nzo_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((status, existing_pw)) = current else {
+                return Ok(false);
+            };
+            if status != JobStatus::Fetching.as_str() {
+                return Ok(false);
+            }
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_pending_fetch_refs_on_conn(&tx, &job.nzo_id, reclaim)?;
+            }
+            let existing_xml = secret_lifecycle::query_job_opt_col(
+                &tx,
+                "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
+                &job.nzo_id,
+            )?
+            .flatten();
+            let protected_pw = secret_lifecycle::protect_password_reusing(
+                self.secret_store.as_deref(),
+                existing_pw.as_deref(),
+                job.password.as_deref(),
+                reclaim,
+            )?;
+            let nzb_xml = self.protect_nzb_xml_with_pw_hint(
+                existing_xml.as_deref(),
+                protected_pw.as_deref(),
+                &nzb.to_xml(),
+                reclaim,
+            )?;
+            let enc = EncodedJob::new(job, protected_pw);
+            replace_fetching_job_row(&tx, &enc)?;
+            upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
+            for tbl in ["pending_fetches", "job_segments", "job_files"] {
+                tx.execute(&format!("DELETE FROM {tbl} WHERE nzo_id = ?1"), params![job.nzo_id])
+                    .map_err(db_err)?;
+            }
+            let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
+            if stats.dropped_duplicate_files > 0 {
+                tx.execute(
+                    "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",
+                    params![job.nzo_id, stats.kept_bytes as i64],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(true)
+        })
+    }
 
-        let current_status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM jobs WHERE nzo_id = ?1",
-                params![job.nzo_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-
-        if current_status.as_deref() != Some(JobStatus::Fetching.as_str()) {
-            return Ok(false);
-        }
-
-        replace_fetching_job_row(&tx, &enc)?;
-        upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;
-
-        tx.execute(
-            "DELETE FROM pending_fetches WHERE nzo_id = ?1",
-            params![job.nzo_id],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM job_segments WHERE nzo_id = ?1",
-            params![job.nzo_id],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM job_files WHERE nzo_id = ?1",
-            params![job.nzo_id],
-        )
-        .map_err(db_err)?;
-
-        let stats = insert_nzb_files_and_segments(&tx, &job.nzo_id, nzb)?;
-        if stats.dropped_duplicate_files > 0 {
-            tx.execute(
-                "UPDATE jobs SET bytes_total = ?2, bytes_downloaded = MIN(bytes_downloaded, ?2) WHERE nzo_id = ?1",
-                params![job.nzo_id, stats.kept_bytes as i64],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+    fn take_placeholder_job_inner(
+        &self,
+        nzo_id: &str,
+        archive_to_retry_sources: bool,
+    ) -> Result<Option<JobRecord>> {
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let sql = format!(
+                "SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'"
+            );
+            let resolved = tx
+                .query_row(&sql, params![nzo_id], row_to_job)
+                .optional()
+                .map_err(db_err)?
+                .map(|j| self.resolve_job(j));
+            if resolved.is_some() {
+                if self.secret_store.is_some() {
+                    secret_lifecycle::collect_job_secret_refs_on_conn(&tx, nzo_id, reclaim)?;
+                }
+                if archive_to_retry_sources {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO retry_sources (nzo_id, raw_url, opts_json)
+                         SELECT nzo_id, raw_url, opts_json FROM pending_fetches WHERE nzo_id = ?1",
+                        params![nzo_id],
+                    )
+                    .map_err(db_err)?;
+                }
+                tx.execute(
+                    "DELETE FROM job_payloads WHERE nzo_id = ?1",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
+                    params![nzo_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(resolved)
+        })
     }
 
     /// Atomically remove and return a placeholder job only if it still exists in `Fetching` state.
     pub fn take_fetching_placeholder_job(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        let sql =
-            format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'");
-        let existing = tx
-            .query_row(&sql, params![nzo_id], row_to_job)
-            .optional()
-            .map_err(db_err)?;
-
-        if existing.is_some() {
-            tx.execute(
-                "DELETE FROM job_payloads WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-        }
-
-        tx.commit().map_err(db_err)?;
-        Ok(existing.map(|j| self.resolve_job(j)))
+        self.take_placeholder_job_inner(nzo_id, false)
     }
 
     /// Like [`Self::take_fetching_placeholder_job`] for a fetch that failed: in the same
     /// transaction the placeholder's replayable request moves to `retry_sources`, so the
     /// History row written next can be retried with the original URL and options.
     pub fn take_failed_fetch_placeholder(&self, nzo_id: &str) -> Result<Option<JobRecord>> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        let sql =
-            format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'");
-        let existing = tx
-            .query_row(&sql, params![nzo_id], row_to_job)
-            .optional()
-            .map_err(db_err)?;
-        if existing.is_some() {
-            tx.execute(
-                "INSERT OR REPLACE INTO retry_sources (nzo_id, raw_url, opts_json)
-                 SELECT nzo_id, raw_url, opts_json FROM pending_fetches WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "DELETE FROM job_payloads WHERE nzo_id = ?1",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "DELETE FROM jobs WHERE nzo_id = ?1 AND status = 'Fetching'",
-                params![nzo_id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(existing.map(|j| self.resolve_job(j)))
+        self.take_placeholder_job_inner(nzo_id, true)
     }
 
     /// The replayable request saved for a failed URL attempt, if any.
@@ -243,51 +251,62 @@ impl StateStore {
     /// verified segments stay where they are. Returns `false` (and changes nothing) unless
     /// `old_id` is an unpublished `Failed` job and `new_id` is unused.
     pub fn rekey_failed_job_for_retry(&self, old_id: &str, new_id: &str) -> Result<bool> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM jobs WHERE nzo_id = ?1 AND published = 0",
-                params![old_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        let taken: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1)
-                     OR EXISTS (SELECT 1 FROM history WHERE nzo_id = ?1)",
-                params![new_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if status.as_deref() != Some("Failed") || taken {
-            return Ok(false);
+        let mut reclaim_candidates = Vec::new();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM jobs WHERE nzo_id = ?1 AND published = 0",
+                    params![old_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1)
+                         OR EXISTS (SELECT 1 FROM history WHERE nzo_id = ?1)",
+                    params![new_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if status.as_deref() != Some("Failed") || taken {
+                return Ok(false);
+            }
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_history_secret_refs_on_conn(
+                    &tx,
+                    old_id,
+                    &mut reclaim_candidates,
+                )?;
+            }
+            // Children reference `jobs(nzo_id)`; check the keys once every table has moved.
+            tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+                .map_err(db_err)?;
+            for table in [
+                "jobs",
+                "job_payloads",
+                "job_files",
+                "job_segments",
+                "clean_restart_files",
+                "clean_restart_par2",
+                "postproc_checkpoints",
+                "pending_fetches",
+                "script_logs",
+                "rss_items",
+            ] {
+                tx.execute(
+                    &format!("UPDATE {table} SET nzo_id = ?2 WHERE nzo_id = ?1"),
+                    params![old_id, new_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![old_id])
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
         }
-        // Children reference `jobs(nzo_id)`; check the keys once every table has moved.
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON")
-            .map_err(db_err)?;
-        for table in [
-            "jobs",
-            "job_payloads",
-            "job_files",
-            "job_segments",
-            "clean_restart_files",
-            "clean_restart_par2",
-            "postproc_checkpoints",
-            "pending_fetches",
-            "script_logs",
-            "rss_items",
-        ] {
-            tx.execute(
-                &format!("UPDATE {table} SET nzo_id = ?2 WHERE nzo_id = ?1"),
-                params![old_id, new_id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![old_id])
-            .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(true)
     }
 
@@ -437,58 +456,110 @@ impl StateStore {
         script: Option<&str>,
         password: Option<&str>,
     ) -> Result<bool> {
-        let protected_pw = self.protect_password_for_db(password)?;
-        let changed = self
-            .conn
-            .lock()
-            .execute(
-                "UPDATE jobs SET name = COALESCE(?2, name), pp_level = COALESCE(?3, pp_level),
-                script = COALESCE(?4, script), password = COALESCE(?5, password)
-             WHERE nzo_id = ?1",
-                params![
+        self.with_secret_reclaim(|reclaim| {
+            let conn = self.conn.lock();
+            let protected_pw = if let Some(pw) = password {
+                let Some(existing_pw) = secret_lifecycle::query_job_opt_col(
+                    &conn,
+                    "SELECT password FROM jobs WHERE nzo_id = ?1",
                     nzo_id,
-                    name,
-                    pp.map(PostProcessLevel::as_i32),
-                    script,
-                    protected_pw.as_deref()
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(changed > 0)
+                )?
+                else {
+                    return Ok(false);
+                };
+                secret_lifecycle::protect_password_reusing(
+                    self.secret_store.as_deref(),
+                    existing_pw.as_deref(),
+                    Some(pw),
+                    reclaim,
+                )?
+            } else {
+                None
+            };
+            let changed = conn
+                .execute(
+                    "UPDATE jobs SET name = COALESCE(?2, name), pp_level = COALESCE(?3, pp_level),
+                    script = COALESCE(?4, script), password = COALESCE(?5, password)
+                 WHERE nzo_id = ?1",
+                    params![
+                        nzo_id,
+                        name,
+                        pp.map(PostProcessLevel::as_i32),
+                        script,
+                        protected_pw.as_deref()
+                    ],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
     }
 
     pub fn update_job(&self, job: &JobRecord) -> Result<()> {
-        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
-        let enc = EncodedJobProgress::new(job, protected_pw);
-        update_job_row(&self.conn.lock(), &enc)
+        self.with_secret_reclaim(|reclaim| {
+            let conn = self.conn.lock();
+            let existing_pw = secret_lifecycle::query_job_opt_col(
+                &conn,
+                "SELECT password FROM jobs WHERE nzo_id = ?1",
+                &job.nzo_id,
+            )?
+            .flatten();
+            let protected_pw = secret_lifecycle::protect_password_reusing(
+                self.secret_store.as_deref(),
+                existing_pw.as_deref(),
+                job.password.as_deref(),
+                reclaim,
+            )?;
+            let enc = EncodedJobProgress::new(job, protected_pw);
+            update_job_row(&conn, &enc)
+        })
     }
 
     pub fn delete_job(&self, nzo_id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM job_payloads WHERE nzo_id = ?1",
-            params![nzo_id],
-        )
-        .map_err(db_err)?;
-        let changed = tx
-            .execute("DELETE FROM jobs WHERE nzo_id = ?1", params![nzo_id])
+        self.with_secret_reclaim(|reclaim| {
+            let conn = self.conn.lock();
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_job_secret_refs_on_conn(&tx, nzo_id, reclaim)?;
+            }
+            tx.execute(
+                "DELETE FROM job_payloads WHERE nzo_id = ?1",
+                params![nzo_id],
+            )
             .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(changed > 0)
+            let changed = tx
+                .execute("DELETE FROM jobs WHERE nzo_id = ?1", params![nzo_id])
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(changed > 0)
+        })
     }
 
     /// Persist the indexer HTTP header password (`X-DNZB-Password`) for a job so it remains
     /// available as a fallback candidate across restarts and retries.
     pub fn set_job_indexer_password(&self, nzo_id: &str, password: &str) -> Result<()> {
-        let protected = self.protect_password_for_db(Some(password))?;
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE jobs SET indexer_password = ?2 WHERE nzo_id = ?1",
-            params![nzo_id, protected],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_secret_reclaim(|reclaim| {
+            let conn = self.conn.lock();
+            let Some(existing_idx_pw) = secret_lifecycle::query_job_opt_col(
+                &conn,
+                "SELECT indexer_password FROM jobs WHERE nzo_id = ?1",
+                nzo_id,
+            )?
+            else {
+                return Ok(());
+            };
+            let protected = secret_lifecycle::protect_password_reusing(
+                self.secret_store.as_deref(),
+                existing_idx_pw.as_deref(),
+                Some(password),
+                reclaim,
+            )?;
+            conn.execute(
+                "UPDATE jobs SET indexer_password = ?2 WHERE nzo_id = ?1",
+                params![nzo_id, protected],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Retrieve the persisted indexer HTTP header password for a job, if any.
@@ -1023,14 +1094,16 @@ impl StateStore {
     }
 
     fn merge_retry_nzb_in_tx(
+        &self,
         tx: &rusqlite::Transaction<'_>,
         nzo_id: &str,
         new_nzb: &NzbDocument,
         new_password: Option<&str>,
         clear_postproc_checkpoint: bool,
         disk_ctx: &DiskRetryContext,
-        secret_store: Option<&SecretStore>,
-    ) -> Result<(usize, Vec<String>)> {
+    ) -> Result<(usize, Vec<String>, Vec<String>)> {
+        let secret_store = self.secret_store.as_deref();
+        let mut reclaim_candidates = Vec::new();
         let files_sql = format!(
             "SELECT {JOB_FILE_SELECT_COLS} FROM job_files
              WHERE nzo_id = ?1 ORDER BY file_order ASC, file_index ASC"
@@ -1543,6 +1616,7 @@ impl StateStore {
                 any_replaced_or_evicted: !replaced_filenames.is_empty() || added_segments > 0,
                 secret_store,
             },
+            &mut reclaim_candidates,
         )?;
 
         tx.execute(
@@ -1553,9 +1627,16 @@ impl StateStore {
         )
         .map_err(db_err)?;
 
-        Self::finalize_retry_queue_reset_in_tx(tx, nzo_id, None, "Queued", secret_store)?;
+        Self::finalize_retry_queue_reset_in_tx(
+            tx,
+            nzo_id,
+            None,
+            "Queued",
+            secret_store,
+            &mut reclaim_candidates,
+        )?;
 
-        Ok((added_segments, replaced_filenames))
+        Ok((added_segments, replaced_filenames, reclaim_candidates))
     }
 
     /// Reconcile PAR2 recovery flags, reset non-verified segments back to `pending`, and
@@ -1591,9 +1672,21 @@ impl StateStore {
         new_password: Option<&str>,
         target_status: &str,
         secret_store: Option<&SecretStore>,
+        reclaim_candidates: &mut Vec<String>,
     ) -> Result<()> {
         if let Some(pw) = new_password {
-            let protected = protect_password_opt(secret_store, Some(pw))?;
+            let existing_pw = secret_lifecycle::query_job_opt_col(
+                tx,
+                "SELECT password FROM jobs WHERE nzo_id = ?1",
+                nzo_id,
+            )?
+            .flatten();
+            let protected = secret_lifecycle::protect_password_reusing(
+                secret_store,
+                existing_pw.as_deref(),
+                Some(pw),
+                reclaim_candidates,
+            )?;
             tx.execute(
                 "UPDATE jobs SET password = ?2 WHERE nzo_id = ?1",
                 params![nzo_id, protected],
@@ -1608,6 +1701,9 @@ impl StateStore {
         )
         .map_err(db_err)?;
         Self::clear_paused_priority(tx, nzo_id)?;
+        if secret_store.is_some() {
+            secret_lifecycle::collect_history_secret_refs_on_conn(tx, nzo_id, reclaim_candidates)?;
+        }
         tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![nzo_id])
             .map_err(db_err)?;
         Ok(())
@@ -1641,24 +1737,20 @@ impl StateStore {
         new_nzb: &NzbDocument,
     ) -> Result<(usize, Vec<String>)> {
         let disk_ctx = self.load_retry_disk_context(nzo_id)?;
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        if let Err(reason) =
-            Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
-        {
-            return Err(NzbError::Database(reason));
-        }
-        let outcome = Self::merge_retry_nzb_in_tx(
-            &tx,
-            nzo_id,
-            new_nzb,
-            None,
-            false,
-            &disk_ctx,
-            self.secret_store.as_deref(),
-        )?;
-        tx.commit().map_err(db_err)?;
-        Ok(outcome)
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            if let Err(reason) =
+                Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
+            {
+                return Err(NzbError::Database(reason));
+            }
+            let (added, replaced, candidates) =
+                self.merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, None, false, &disk_ctx)?;
+            reclaim.extend(candidates);
+            tx.commit().map_err(db_err)?;
+            Ok((added, replaced))
+        })
     }
 
     /// Atomically validate that `nzo_id` is still in `Queued` or `Paused` (and unpublished)
@@ -1683,22 +1775,20 @@ impl StateStore {
         new_password: Option<&str>,
     ) -> Result<std::result::Result<(usize, Vec<String>), String>> {
         let disk_ctx = self.load_retry_disk_context(nzo_id)?;
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        if let Err(reason) = Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
-            return Ok(Err(reason));
-        }
-        let outcome = Self::merge_retry_nzb_in_tx(
-            &tx,
-            nzo_id,
-            new_nzb,
-            new_password,
-            true,
-            &disk_ctx,
-            self.secret_store.as_deref(),
-        )?;
-        tx.commit().map_err(db_err)?;
-        Ok(Ok(outcome))
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            if let Err(reason) =
+                Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])?
+            {
+                return Ok(Err(reason));
+            }
+            let (added, replaced, candidates) =
+                self.merge_retry_nzb_in_tx(&tx, nzo_id, new_nzb, new_password, true, &disk_ctx)?;
+            reclaim.extend(candidates);
+            tx.commit().map_err(db_err)?;
+            Ok(Ok((added, replaced)))
+        })
     }
 
     /// Reset only missing/failed segments back to pending for missing-only retry.
@@ -1708,26 +1798,26 @@ impl StateStore {
         nzo_id: &str,
         new_password: Option<String>,
     ) -> Result<usize> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-
-        if let Err(reason) =
-            Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
-        {
-            return Err(NzbError::Database(reason));
-        }
-
-        let reset_count = Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, false)?;
-        Self::finalize_retry_queue_reset_in_tx(
-            &tx,
-            nzo_id,
-            new_password.as_deref(),
-            "Queued",
-            self.secret_store.as_deref(),
-        )?;
-
-        tx.commit().map_err(db_err)?;
-        Ok(reset_count)
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            if let Err(reason) =
+                Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Failed", "Queued", "Paused"])?
+            {
+                return Err(NzbError::Database(reason));
+            }
+            let reset_count = Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, false)?;
+            Self::finalize_retry_queue_reset_in_tx(
+                &tx,
+                nzo_id,
+                new_password.as_deref(),
+                "Queued",
+                self.secret_store.as_deref(),
+                reclaim,
+            )?;
+            tx.commit().map_err(db_err)?;
+            Ok(reset_count)
+        })
     }
 
     /// Atomically validate inside one SQLite transaction that `nzo_id` is still `Queued` or
@@ -1740,31 +1830,31 @@ impl StateStore {
         new_password: Option<String>,
         resume_in_postproc: bool,
     ) -> Result<std::result::Result<(), String>> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-
-        let current_status =
-            match Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
-                Ok(st) => st,
-                Err(reason) => return Ok(Err(reason)),
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let current_status =
+                match Self::check_retry_eligible_in_tx(&tx, nzo_id, &["Queued", "Paused"])? {
+                    Ok(st) => st,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+            let target_status = if resume_in_postproc && current_status == "Paused" {
+                "Verifying"
+            } else {
+                Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, true)?;
+                "Queued"
             };
-
-        let target_status = if resume_in_postproc && current_status == "Paused" {
-            "Verifying"
-        } else {
-            Self::reconcile_and_reset_retry_segments_in_tx(&tx, nzo_id, true)?;
-            "Queued"
-        };
-        Self::finalize_retry_queue_reset_in_tx(
-            &tx,
-            nzo_id,
-            new_password.as_deref(),
-            target_status,
-            self.secret_store.as_deref(),
-        )?;
-
-        tx.commit().map_err(db_err)?;
-        Ok(Ok(()))
+            Self::finalize_retry_queue_reset_in_tx(
+                &tx,
+                nzo_id,
+                new_password.as_deref(),
+                target_status,
+                self.secret_store.as_deref(),
+                reclaim,
+            )?;
+            tx.commit().map_err(db_err)?;
+            Ok(Ok(()))
+        })
     }
 
     /// Atomically resume a non-terminal job inside one SQLite transaction. Leaves `Completed`,

@@ -133,24 +133,36 @@ impl StateStore {
         if nzo_ids.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock();
-        let tx =
-            Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).map_err(db_err)?;
-        let mut deleted = 0usize;
-        {
-            let mut del_payload = tx
-                .prepare_cached("DELETE FROM job_payloads WHERE nzo_id = ?1")
+        let mut reclaim_candidates = Vec::new();
+        let deleted = {
+            let conn = self.conn.lock();
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
                 .map_err(db_err)?;
-            let mut del_job = tx
-                .prepare_cached("DELETE FROM jobs WHERE nzo_id = ?1")
-                .map_err(db_err)?;
-            for id in nzo_ids {
-                let id = id.as_ref();
-                del_payload.execute(params![id]).map_err(db_err)?;
-                deleted += del_job.execute(params![id]).map_err(db_err)?;
+            let mut deleted = 0usize;
+            {
+                let mut del_payload = tx
+                    .prepare_cached("DELETE FROM job_payloads WHERE nzo_id = ?1")
+                    .map_err(db_err)?;
+                let mut del_job = tx
+                    .prepare_cached("DELETE FROM jobs WHERE nzo_id = ?1")
+                    .map_err(db_err)?;
+                for id in nzo_ids {
+                    let id = id.as_ref();
+                    if self.secret_store.is_some() {
+                        super::secret_lifecycle::collect_job_secret_refs_on_conn(
+                            &tx,
+                            id,
+                            &mut reclaim_candidates,
+                        )?;
+                    }
+                    del_payload.execute(params![id]).map_err(db_err)?;
+                    deleted += del_job.execute(params![id]).map_err(db_err)?;
+                }
             }
-        }
-        tx.commit().map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            deleted
+        };
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
         Ok(deleted)
     }
 

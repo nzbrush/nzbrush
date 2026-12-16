@@ -493,10 +493,6 @@ impl StateStore {
         resolve_password_opt(self.secret_store.as_deref(), stored)
     }
 
-    pub(super) fn protect_nzb_xml_for_db(&self, nzb_xml: &str) -> Result<String> {
-        secret_lifecycle::protect_nzb_xml(self.secret_store.as_deref(), nzb_xml)
-    }
-
     pub(super) fn resolve_nzb_xml_from_db(&self, stored_xml: &str) -> String {
         secret_lifecycle::resolve_nzb_xml(self.secret_store.as_deref(), stored_xml)
     }

@@ -1,24 +1,484 @@
-//! SecretStore protection and resolution helpers for `StateStore` payloads.
+//! SecretStore protection, reference reuse, and post-commit reclamation helpers for `StateStore`.
 
-use crate::config::secret_store::{is_secret_ref, SecretStore};
+use super::sql::db_err;
+use super::StateStore;
+use crate::config::secret_store::{extract_secret_refs_from_text, is_secret_ref, SecretStore};
 use crate::error::Result;
 use crate::nzb::{rewrite_nzb_meta_passwords, NzbMetaRewriteAction};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 
 /// Protect any non-empty, non-`sec:` password metadata values inside `nzb_xml`
 /// (`<meta type="password">`, `<meta type="retry_password">`, `<meta type="retry_password_*">`)
 /// into `SecretStore` before writing to SQLite.
 pub(super) fn protect_nzb_xml(secret_store: Option<&SecretStore>, nzb_xml: &str) -> Result<String> {
+    let mut ignored = Vec::new();
+    protect_nzb_xml_reusing(secret_store, None, &[], nzb_xml, &mut ignored)
+}
+
+/// Protect an optional password column for SQLite while reusing `existing_ref` when unchanged.
+///
+/// Any replaced or cleared `sec:<id>` reference from `existing_ref` is appended to
+/// `reclaim_candidates` so the caller can reclaim it AFTER the SQLite write commits.
+pub(super) fn protect_password_reusing(
+    secret_store: Option<&SecretStore>,
+    existing_ref: Option<&str>,
+    new_pw: Option<&str>,
+    reclaim_candidates: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let existing_sec = existing_ref.map(str::trim).filter(|r| is_secret_ref(r));
+    match new_pw {
+        None => {
+            if let Some(old) = existing_sec {
+                reclaim_candidates.push(old.to_string());
+            }
+            Ok(None)
+        }
+        Some("") => {
+            if let Some(old) = existing_sec {
+                reclaim_candidates.push(old.to_string());
+            }
+            Ok(Some(String::new()))
+        }
+        Some(s) if is_secret_ref(s) => {
+            if let Some(old) = existing_sec {
+                if old != s {
+                    reclaim_candidates.push(old.to_string());
+                }
+            }
+            Ok(Some(s.to_string()))
+        }
+        Some(s) => match secret_store {
+            Some(ss) => {
+                let (new_ref, old_ref) = ss.reuse_or_put_secret(existing_sec, s)?;
+                if let Some(old) = old_ref {
+                    reclaim_candidates.push(old);
+                }
+                Ok(Some(new_ref))
+            }
+            None => Ok(Some(s.to_string())),
+        },
+    }
+}
+
+/// Protect password-bearing `<meta>` elements in `nzb_xml`, reusing any existing `sec:<id>`
+/// references from `existing_raw_xml` or `extra_reuse_refs` whose stored plaintext matches.
+///
+/// Any `sec:<id>` reference present in `existing_raw_xml` that is no longer referenced in the
+/// resulting XML is pushed onto `reclaim_candidates` for post-commit reclamation.
+pub(super) fn protect_nzb_xml_reusing(
+    secret_store: Option<&SecretStore>,
+    existing_raw_xml: Option<&str>,
+    extra_reuse_refs: &[&str],
+    nzb_xml: &str,
+    reclaim_candidates: &mut Vec<String>,
+) -> Result<String> {
+    let mut old_xml_refs: HashSet<String> = HashSet::new();
+    let mut by_key_existing: HashMap<String, String> = HashMap::new();
+    if let Some(raw_old) = existing_raw_xml.filter(|s| !s.is_empty()) {
+        extract_secret_refs_from_text(raw_old, &mut old_xml_refs);
+        let _ = rewrite_nzb_meta_passwords(raw_old, |meta_type, value| {
+            if let Some(v) = value.filter(|s| is_secret_ref(s)) {
+                by_key_existing.insert(meta_type.to_ascii_lowercase(), v.to_string());
+            }
+            Ok(NzbMetaRewriteAction::Keep)
+        });
+    }
+
     let Some(ss) = secret_store else {
         return Ok(nzb_xml.to_string());
     };
     if nzb_xml.is_empty() {
+        reclaim_candidates.extend(old_xml_refs);
         return Ok(String::new());
     }
-    rewrite_nzb_meta_passwords(nzb_xml, |_meta_type, value| match value {
+
+    // Build candidate pool of reusable refs (existing XML refs + caller hints, e.g. jobs.password).
+    let mut reuse_pool: Vec<String> = Vec::new();
+    for &hint in extra_reuse_refs {
+        let trimmed = hint.trim();
+        if is_secret_ref(trimmed) && !reuse_pool.iter().any(|r| r == trimmed) {
+            reuse_pool.push(trimmed.to_string());
+        }
+    }
+    for r in &old_xml_refs {
+        if !reuse_pool.iter().any(|existing| existing == r) {
+            reuse_pool.push(r.clone());
+        }
+    }
+
+    let mut used_refs: HashSet<String> = HashSet::new();
+    let rewritten = rewrite_nzb_meta_passwords(nzb_xml, |meta_type, value| match value {
         None => Ok(NzbMetaRewriteAction::Keep),
-        Some(s) if is_secret_ref(s) => Ok(NzbMetaRewriteAction::Keep),
-        Some(s) => Ok(NzbMetaRewriteAction::Replace(ss.put_secret(s)?)),
-    })
+        Some(s) if is_secret_ref(s) => {
+            used_refs.insert(s.to_string());
+            Ok(NzbMetaRewriteAction::Keep)
+        }
+        Some(s) => {
+            let key_lower = meta_type.to_ascii_lowercase();
+            // Prefer exact-key match first, then any matching ref in the reuse pool (so moving a
+            // password between `<meta type="password">`, `retry_password`, and `jobs.password`
+            // creates zero duplicate entries).
+            let mut matched_existing: Option<String> = None;
+            if let Some(key_ref) = by_key_existing.get(&key_lower) {
+                if ss.get_secret(key_ref)?.as_deref() == Some(s) {
+                    matched_existing = Some(key_ref.clone());
+                }
+            }
+            if matched_existing.is_none() {
+                for cand in &reuse_pool {
+                    if ss.get_secret(cand)?.as_deref() == Some(s) {
+                        matched_existing = Some(cand.clone());
+                        break;
+                    }
+                }
+            }
+            let (chosen_ref, _) = ss.reuse_or_put_secret(matched_existing.as_deref(), s)?;
+            if !reuse_pool.iter().any(|r| r == &chosen_ref) {
+                reuse_pool.push(chosen_ref.clone());
+            }
+            used_refs.insert(chosen_ref.clone());
+            Ok(NzbMetaRewriteAction::Replace(chosen_ref))
+        }
+    })?;
+
+    for old in old_xml_refs {
+        if !used_refs.contains(&old) {
+            reclaim_candidates.push(old);
+        }
+    }
+    Ok(rewritten)
+}
+
+fn push_opt_refs(val: Option<String>, out: &mut Vec<String>) {
+    if let Some(s) = val {
+        let mut set = HashSet::new();
+        extract_secret_refs_from_text(&s, &mut set);
+        out.extend(set);
+    }
+}
+
+/// Collect all `sec:<id>` refs associated with a job row across `jobs`, `job_payloads`,
+/// `pending_fetches`, and `retry_sources` BEFORE deletion or replacement.
+pub(super) fn collect_job_secret_refs_on_conn(
+    conn: &Connection,
+    nzo_id: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    if let Some((pw, idx_pw, fail_url, inline_xml)) = conn
+        .query_row(
+            "SELECT password, indexer_password, failure_url, nzb_xml FROM jobs WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(pw, out);
+        push_opt_refs(idx_pw, out);
+        push_opt_refs(fail_url, out);
+        push_opt_refs(inline_xml, out);
+    }
+    if let Some(xml) = conn
+        .query_row(
+            "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(Some(xml), out);
+    }
+    for table in ["pending_fetches", "retry_sources"] {
+        let sql = format!("SELECT raw_url, opts_json FROM {table} WHERE nzo_id = ?1");
+        if let Some((raw_url, opts_json)) = conn
+            .query_row(&sql, params![nzo_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+            .map_err(db_err)?
+        {
+            push_opt_refs(Some(raw_url), out);
+            push_opt_refs(Some(opts_json), out);
+        }
+    }
+    Ok(())
+}
+
+/// Collect all `sec:<id>` refs associated with a `history` row (plus its `retry_sources` and
+/// potentially-deleted `job_payloads` row) BEFORE deleting that history row.
+pub(super) fn collect_history_secret_refs_on_conn(
+    conn: &Connection,
+    nzo_id: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    if let Some((pw, fail_url)) = conn
+        .query_row(
+            "SELECT password, failure_url FROM history WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(pw, out);
+        push_opt_refs(fail_url, out);
+    }
+    if let Some((raw_url, opts_json)) = conn
+        .query_row(
+            "SELECT raw_url, opts_json FROM retry_sources WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(Some(raw_url), out);
+        push_opt_refs(Some(opts_json), out);
+    }
+    if let Some(xml) = conn
+        .query_row(
+            "SELECT nzb_xml FROM job_payloads WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(Some(xml), out);
+    }
+    Ok(())
+}
+
+/// Collect candidate `sec:<id>` refs that `purge_history` is about to remove.
+pub(super) fn collect_purge_history_secret_refs_on_conn(
+    conn: &Connection,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    {
+        let mut stmt = conn
+            .prepare("SELECT password, failure_url FROM history WHERE archived = 0")
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            push_opt_refs(r.get(0).map_err(db_err)?, out);
+            push_opt_refs(r.get(1).map_err(db_err)?, out);
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT raw_url, opts_json FROM retry_sources
+                 WHERE nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            push_opt_refs(r.get(0).map_err(db_err)?, out);
+            push_opt_refs(r.get(1).map_err(db_err)?, out);
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT nzb_xml FROM job_payloads
+                 WHERE (
+                     nzo_id IN (SELECT nzo_id FROM history WHERE archived = 0)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM jobs
+                         WHERE jobs.nzo_id = job_payloads.nzo_id
+                           AND jobs.status NOT IN ('Completed', 'Failed', 'Deleted')
+                     )
+                 ) OR NOT EXISTS (
+                     SELECT 1 FROM jobs WHERE jobs.nzo_id = job_payloads.nzo_id
+                 )",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        while let Some(r) = rows.next().map_err(db_err)? {
+            push_opt_refs(r.get(0).map_err(db_err)?, out);
+        }
+    }
+    Ok(())
+}
+
+/// Collect `pending_fetches` refs for `nzo_id` before deleting that row.
+pub(super) fn collect_pending_fetch_refs_on_conn(
+    conn: &Connection,
+    nzo_id: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    if let Some((raw_url, opts_json)) = conn
+        .query_row(
+            "SELECT raw_url, opts_json FROM pending_fetches WHERE nzo_id = ?1",
+            params![nzo_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(db_err)?
+    {
+        push_opt_refs(Some(raw_url), out);
+        push_opt_refs(Some(opts_json), out);
+    }
+    Ok(())
+}
+
+/// Collect `rss_items.url_secret_ref` values for `feed_name` before clearing that feed's items.
+pub(super) fn collect_rss_feed_secret_refs_on_conn(
+    conn: &Connection,
+    feed_name: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT url_secret_ref FROM rss_items
+             WHERE feed_name = ?1 AND url_secret_ref IS NOT NULL",
+        )
+        .map_err(db_err)?;
+    let mut rows = stmt.query(params![feed_name]).map_err(db_err)?;
+    while let Some(r) = rows.next().map_err(db_err)? {
+        push_opt_refs(r.get(0).map_err(db_err)?, out);
+    }
+    Ok(())
+}
+
+fn scan_column_refs(
+    conn: &Connection,
+    sql: &str,
+    col_count: usize,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let mut rows = stmt.query([]).map_err(db_err)?;
+    while let Some(r) = rows.next().map_err(db_err)? {
+        for idx in 0..col_count {
+            if let Some(val) = r.get::<_, Option<String>>(idx).map_err(db_err)? {
+                extract_secret_refs_from_text(&val, out);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl StateStore {
+    /// Scan every SQLite table capable of holding `sec:<id>` references and return the full set
+    /// of currently referenced secret keys.
+    pub fn collect_all_referenced_secret_refs(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut live = HashSet::new();
+        scan_column_refs(
+            &conn,
+            "SELECT password, indexer_password, failure_url, nzb_xml FROM jobs",
+            4,
+            &mut live,
+        )?;
+        scan_column_refs(
+            &conn,
+            "SELECT password, failure_url FROM history",
+            2,
+            &mut live,
+        )?;
+        scan_column_refs(
+            &conn,
+            "SELECT raw_url, opts_json FROM pending_fetches",
+            2,
+            &mut live,
+        )?;
+        scan_column_refs(
+            &conn,
+            "SELECT raw_url, opts_json FROM retry_sources",
+            2,
+            &mut live,
+        )?;
+        scan_column_refs(
+            &conn,
+            "SELECT url_secret_ref FROM rss_items WHERE url_secret_ref IS NOT NULL",
+            1,
+            &mut live,
+        )?;
+        scan_column_refs(&conn, "SELECT nzb_xml FROM job_payloads", 1, &mut live)?;
+        Ok(live)
+    }
+
+    /// Reclaim any candidate `sec:<id>` references that are no longer referenced by ANY row in
+    /// SQLite. Always invoke AFTER the mutating SQLite transaction has committed and released
+    /// `self.conn`.
+    pub(super) fn reclaim_unreferenced_secret_refs(&self, candidates: &[String]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(ref ss) = self.secret_store else {
+            return;
+        };
+        let mut unique: Vec<String> = Vec::new();
+        for c in candidates {
+            let trimmed = c.trim();
+            if is_secret_ref(trimmed) && !unique.iter().any(|u| u == trimmed) {
+                unique.push(trimmed.to_string());
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        let Ok(live) = self.collect_all_referenced_secret_refs() else {
+            return;
+        };
+        let to_remove: Vec<String> = unique.into_iter().filter(|r| !live.contains(r)).collect();
+        if !to_remove.is_empty() {
+            let _ = ss.remove_secrets_batch(&to_remove);
+        }
+    }
+
+    /// Execute `f` and reclaim any unreferenced candidate `sec:<id>` refs ONLY if `f` returns `Ok`.
+    pub(super) fn with_secret_reclaim<T>(
+        &self,
+        f: impl FnOnce(&mut Vec<String>) -> Result<T>,
+    ) -> Result<T> {
+        let mut reclaim_candidates = Vec::new();
+        let res = f(&mut reclaim_candidates)?;
+        self.reclaim_unreferenced_secret_refs(&reclaim_candidates);
+        Ok(res)
+    }
+
+    pub(super) fn protect_nzb_xml_with_pw_hint(
+        &self,
+        existing_raw_xml: Option<&str>,
+        pw_ref: Option<&str>,
+        nzb_xml: &str,
+        reclaim_candidates: &mut Vec<String>,
+    ) -> Result<String> {
+        let hints: Vec<&str> = pw_ref.filter(|s| is_secret_ref(s)).into_iter().collect();
+        protect_nzb_xml_reusing(
+            self.secret_store.as_deref(),
+            existing_raw_xml,
+            &hints,
+            nzb_xml,
+            reclaim_candidates,
+        )
+    }
+}
+
+pub(super) fn query_job_opt_col(
+    conn: &Connection,
+    sql: &str,
+    nzo_id: &str,
+) -> Result<Option<Option<String>>> {
+    conn.query_row(sql, params![nzo_id], |r| r.get::<_, Option<String>>(0))
+        .optional()
+        .map_err(db_err)
 }
 
 /// Resolve any `sec:<uuid>` password metadata values inside `nzb_xml` back to plaintext in memory.
@@ -226,5 +686,232 @@ mod tests {
         let parsed = parse_nzb(stripped.as_bytes(), false).unwrap();
         assert_eq!(parsed.document.files.len(), 1);
         assert_eq!(parsed.document.meta.title.as_deref(), Some("Demo"));
+    }
+
+    fn count_occurrences_in_credentials(secret_store: &SecretStore, needle: &str) -> usize {
+        std::fs::read_to_string(secret_store.file_path())
+            .map(|text| text.matches(needle).count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn p2_02_update_job_reuses_secret_ref_and_delete_reclaims_all_copies() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let pw1 = "SENTINEL_P2_02_PW_ONE_554433";
+        let pw2 = "SENTINEL_P2_02_PW_TWO_998877";
+        let nzb = nzb_doc_with_pw(
+            "hash_p202",
+            pw1,
+            vec![nzb_file("a.rar", "m1", 1, 100, 1_700_000_000)],
+        );
+        let mut job = JobRecord::test_new("job_p202", dir.path().join("work"));
+        job.password = Some(pw1.into());
+        store.insert_job(&job, &nzb).unwrap();
+
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw1),
+            1,
+            "insert_job must reuse one ref across jobs.password and job_payloads.nzb_xml"
+        );
+        let raw_ref_initial: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT password FROM jobs WHERE nzo_id = 'job_p202'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(is_secret_ref(&raw_ref_initial));
+
+        // Codex probe: call update_job 10 times with unchanged password -> exact same ref, 1 copy!
+        for step in 0..10u64 {
+            job.bytes_downloaded = step * 10;
+            store.update_job(&job).unwrap();
+        }
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw1), 1);
+        let raw_ref_after_10: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT password FROM jobs WHERE nzo_id = 'job_p202'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            raw_ref_after_10, raw_ref_initial,
+            "update_job with unchanged password must reuse the existing sec:<uuid> reference"
+        );
+
+        // Also test a job WITHOUT nzb meta password: updating password reclaims old sentinel immediately.
+        let plain_nzb = crate::state::test_helpers::nzb_doc(
+            "hash_plain",
+            vec![nzb_file("b.rar", "m2", 1, 100, 1_700_000_000)],
+        );
+        let pw_solo_1 = "SENTINEL_SOLO_PW_A_111";
+        let pw_solo_2 = "SENTINEL_SOLO_PW_B_222";
+        let mut solo = JobRecord::test_new("job_solo", dir.path().join("work2"));
+        solo.password = Some(pw_solo_1.into());
+        store.insert_job(&solo, &plain_nzb).unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_solo_1),
+            1
+        );
+        for _ in 0..10 {
+            store.update_job(&solo).unwrap();
+        }
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_solo_1),
+            1
+        );
+        solo.password = Some(pw_solo_2.into());
+        store.update_job(&solo).unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_solo_1),
+            0,
+            "replaced job password ref must be reclaimed from credentials.json"
+        );
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_solo_2),
+            1
+        );
+        assert!(store.delete_job("job_solo").unwrap());
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_solo_2),
+            0
+        );
+
+        // Changing job_p202 password to pw2 and then deleting job_p202 reclaims BOTH pw1 and pw2.
+        assert!(store
+            .edit_job_options("job_p202", None, None, None, Some(pw2))
+            .unwrap());
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw2), 1);
+        assert!(store.delete_job("job_p202").unwrap());
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw1), 0);
+        assert_eq!(count_occurrences_in_credentials(&secret_store, pw2), 0);
+    }
+
+    #[test]
+    fn p2_02_shared_ref_survives_job_delete_and_reclaims_on_history_delete() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let pw_shared = "SENTINEL_SHARED_JOB_HIST_771122";
+        let nzb = crate::state::test_helpers::nzb_doc(
+            "hash_shared",
+            vec![nzb_file("s.rar", "ms1", 1, 100, 1_700_000_000)],
+        );
+        let mut job = JobRecord::test_new("shared_1", dir.path().join("work"));
+        job.password = Some(pw_shared.into());
+        store.insert_job(&job, &nzb).unwrap();
+
+        let mut hist = crate::state::HistoryRecord::test_new("shared_1", "shared_1", "Completed");
+        hist.password = Some(pw_shared.into());
+        store.upsert_history(&hist).unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_shared),
+            1,
+            "history row must reuse the job's sec:<uuid> reference"
+        );
+
+        // Deleting job MUST keep history's password resolvable!
+        assert!(store.delete_job("shared_1").unwrap());
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_shared),
+            1
+        );
+        assert_eq!(
+            store
+                .get_history_item("shared_1")
+                .unwrap()
+                .unwrap()
+                .password
+                .as_deref(),
+            Some(pw_shared)
+        );
+
+        // Deleting history MUST reclaim the final reference!
+        assert!(store.delete_history_item("shared_1").unwrap());
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, pw_shared),
+            0
+        );
+    }
+
+    #[test]
+    fn p2_02_rss_upsert_replace_clear_and_purge_history_reclaim_secrets() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let secret_store = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(&db_path, Arc::clone(&secret_store)).unwrap();
+
+        let url_a = "https://idx.example/get?apikey=SENTINEL_RSS_A";
+        let url_b = "https://idx.example/get?apikey=SENTINEL_RSS_B";
+        let ref_a = secret_store.put_secret(url_a).unwrap();
+        let ref_b = secret_store.put_secret(url_b).unwrap();
+
+        let mut item = crate::state::RssItemRecord {
+            feed_name: "feed1".into(),
+            guid: "guid1".into(),
+            title: "Show.S01E01".into(),
+            url: "https://idx.example/get?apikey=[REDACTED]".into(),
+            pub_date: 1_700_000_000,
+            size_bytes: 1024,
+            category: "tv".into(),
+            status: "matched".into(),
+            nzo_id: None,
+            url_secret_ref: Some(ref_a),
+        };
+        store.upsert_rss_item(&item).unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_RSS_A"),
+            1
+        );
+
+        // Replacing url_secret_ref on the same RSS item reclaims ref_a.
+        item.url_secret_ref = Some(ref_b);
+        store.upsert_rss_item(&item).unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_RSS_A"),
+            0
+        );
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_RSS_B"),
+            1
+        );
+
+        // Clearing RSS feed items reclaims ref_b.
+        store.clear_rss_items("feed1").unwrap();
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_RSS_B"),
+            0
+        );
+
+        // Unarchived history purged via purge_history reclaims its password; archived stays intact.
+        let mut h_unarch = crate::state::HistoryRecord::test_new("h_u", "h_u", "Completed");
+        h_unarch.password = Some("SENTINEL_PURGE_UNARCH".into());
+        store.upsert_history(&h_unarch).unwrap();
+        let mut h_arch = crate::state::HistoryRecord::test_new("h_a", "h_a", "Completed");
+        h_arch.archived = true;
+        h_arch.password = Some("SENTINEL_PURGE_ARCH".into());
+        store.upsert_history(&h_arch).unwrap();
+
+        assert_eq!(store.purge_history().unwrap(), 1);
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_PURGE_UNARCH"),
+            0
+        );
+        assert_eq!(
+            count_occurrences_in_credentials(&secret_store, "SENTINEL_PURGE_ARCH"),
+            1
+        );
     }
 }

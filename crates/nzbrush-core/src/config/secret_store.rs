@@ -8,7 +8,7 @@
 use crate::error::{NzbError, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -22,6 +22,30 @@ pub fn is_secret_ref(value: &str) -> bool {
     trimmed
         .strip_prefix(SECRET_REF_PREFIX)
         .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+}
+
+/// Extract all `sec:<id>` references embedded anywhere in `s` (plain columns, TOML, JSON, or XML)
+/// into `out`.
+pub fn extract_secret_refs_from_text(s: &str, out: &mut HashSet<String>) {
+    let bytes = s.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(SECRET_REF_PREFIX) {
+        let start = search_from + rel;
+        let preceded_by_ident = start > 0 && {
+            let b = bytes[start - 1];
+            b.is_ascii_alphanumeric() || b == b'_'
+        };
+        let mut end = start + SECRET_REF_PREFIX.len();
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        if !preceded_by_ident && end > start + SECRET_REF_PREFIX.len() {
+            out.insert(s[start..end].to_string());
+        }
+        search_from = end;
+    }
 }
 
 /// Binding metadata tying a stored indexer API key secret to a specific indexer ID,
@@ -130,6 +154,45 @@ impl SecretStore {
         Ok(secret_ref)
     }
 
+    /// Reuse `existing_ref` without any disk writes when it is a valid `sec:<id>` whose stored
+    /// plaintext already equals `value`. Otherwise persist `value` under a fresh `sec:<uuid>`
+    /// reference and return `(new_ref, old_ref_if_sec)` so the caller can reclaim `old_ref`
+    /// after its durable metadata update commits.
+    pub fn reuse_or_put_secret(
+        &self,
+        existing_ref: Option<&str>,
+        value: &str,
+    ) -> Result<(String, Option<String>)> {
+        let old_sec = existing_ref
+            .map(str::trim)
+            .filter(|r| is_secret_ref(r))
+            .map(str::to_string);
+        let mut guard = self.cache.lock();
+        if let Some(ref existing) = old_sec {
+            let cached_match = guard.get(existing).map(|entry| entry.value() == value);
+            if cached_match == Some(true) {
+                return Ok((existing.clone(), None));
+            }
+            if cached_match.is_none() && self.file_path.exists() {
+                let reloaded = load_credentials_file(&self.file_path)?;
+                let disk_match = reloaded
+                    .get(existing)
+                    .is_some_and(|entry| entry.value() == value);
+                *guard = reloaded;
+                if disk_match {
+                    return Ok((existing.clone(), None));
+                }
+            }
+        }
+        let new_ref = format!("{SECRET_REF_PREFIX}{}", Uuid::new_v4().simple());
+        let entry = SecretEntry::Plain(value.to_string());
+        let mut candidate = self.load_latest_locked(&guard)?;
+        candidate.insert(new_ref.clone(), entry.clone());
+        self.write_and_verify_locked(&candidate, Some((&new_ref, &entry)))?;
+        *guard = candidate;
+        Ok((new_ref, old_sec))
+    }
+
     /// Store `value` at an explicit `sec:<id>` reference, verifying disk read-back before returning.
     pub fn put_secret_at(&self, secret_ref: &str, value: &str) -> Result<()> {
         self.put_entry_at(secret_ref, SecretEntry::Plain(value.to_string()))
@@ -228,6 +291,52 @@ impl SecretStore {
             self.write_and_verify_locked(&candidate, None)?;
             *guard = candidate;
         }
+        Ok(removed)
+    }
+
+    /// Remove all valid `sec:<id>` references in `secret_refs` in a single atomic disk write.
+    /// Performs zero disk writes when none of the candidate keys exist.
+    pub fn remove_secrets_batch(&self, secret_refs: &[String]) -> Result<usize> {
+        let mut unique: HashSet<&str> = HashSet::new();
+        for r in secret_refs {
+            let trimmed = r.trim();
+            if is_secret_ref(trimmed) {
+                unique.insert(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.cache.lock();
+        let mut candidate = self.load_latest_locked(&guard)?;
+        let mut removed = 0usize;
+        for key in unique {
+            if candidate.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.write_and_verify_locked(&candidate, None)?;
+            *guard = candidate;
+        }
+        Ok(removed)
+    }
+
+    /// Remove every entry whose key is NOT in `live_refs` in a single atomic disk write.
+    /// Performs zero disk writes when no orphaned keys exist.
+    pub fn prune_unreferenced_secrets(&self, live_refs: &HashSet<String>) -> Result<usize> {
+        let mut guard = self.cache.lock();
+        if !self.file_path.exists() && guard.is_empty() {
+            return Ok(0);
+        }
+        let mut candidate = self.load_latest_locked(&guard)?;
+        let before = candidate.len();
+        candidate.retain(|k, _| live_refs.contains(k));
+        let removed = before.saturating_sub(candidate.len());
+        if removed > 0 {
+            self.write_and_verify_locked(&candidate, None)?;
+        }
+        *guard = candidate;
         Ok(removed)
     }
 

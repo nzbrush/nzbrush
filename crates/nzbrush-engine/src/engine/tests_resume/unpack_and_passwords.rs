@@ -783,3 +783,71 @@ async fn test_7z_wrong_password_delete_mode_does_not_publish_or_delete_archives(
         }
     }
 }
+
+#[tokio::test]
+async fn startup_orphan_secret_gc_prunes_unreferenced_while_keeping_config_and_db_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.indexers.push(nzbrush_core::config::IndexerConfig {
+        id: "idx_live".into(),
+        name: "LiveIdx".into(),
+        url: "https://indexer.example/api".into(),
+        api_key: "SENTINEL_LIVE_IDX_KEY_9911".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let (live_job_id, orphan_ref) = {
+        let eng = NzbEngine::with_config_path(cfg, cfg_path.clone()).unwrap();
+        let nzb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head><meta type="password">SENTINEL_LIVE_JOB_PW_8822</meta></head>
+  <file poster="p" date="1700000000" subject="&quot;payload.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">orphan-gc-seg@example.com</segment></segments>
+  </file>
+</nzb>"#;
+        let outcome = eng
+            .add_nzb_bytes(
+                "live_job.nzb",
+                nzb_xml.as_bytes(),
+                AddJobOptions {
+                    password: Some("SENTINEL_LIVE_JOB_PW_8822".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let live_job_id = outcome.nzo_ids[0].clone();
+        let orphan_ref = eng
+            .secret_store()
+            .put_secret("SENTINEL_ORPHAN_SECRET_7733")
+            .unwrap();
+        eng.request_shutdown();
+        (live_job_id, orphan_ref)
+    };
+
+    // Restart NzbEngine from persisted config + state.db -> orphan must be pruned, live kept.
+    let reloaded = Config::load_toml(&cfg_path).unwrap();
+    let eng2 = NzbEngine::with_config_path(reloaded, cfg_path).unwrap();
+    assert_eq!(eng2.secret_store().get_secret(&orphan_ref).unwrap(), None);
+    let creds_text = std::fs::read_to_string(eng2.secret_store().file_path()).unwrap();
+    assert!(!creds_text.contains("SENTINEL_ORPHAN_SECRET_7733"));
+    assert!(creds_text.contains("SENTINEL_LIVE_IDX_KEY_9911"));
+    assert!(creds_text.contains("SENTINEL_LIVE_JOB_PW_8822"));
+    assert_eq!(
+        eng2.config_snapshot().indexers[0].api_key,
+        "SENTINEL_LIVE_IDX_KEY_9911"
+    );
+    assert_eq!(
+        eng2.get_job(&live_job_id)
+            .unwrap()
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("SENTINEL_LIVE_JOB_PW_8822")
+    );
+}

@@ -1,7 +1,9 @@
 //! Secret extraction, scrubbing, backup redaction, safe restore sanitization,
 //! and idempotent `nzbrush.toml` <-> `SecretStore` secret migration helpers.
 
-use super::secret_store::{is_secret_ref, IndexerSecretBinding, SecretStore};
+use super::secret_store::{
+    extract_secret_refs_from_text, is_secret_ref, IndexerSecretBinding, SecretStore,
+};
 use super::{
     redact_url_secrets, redact_urls_in_text, Config, NotificationChannelKind, SECRET_MASK,
 };
@@ -415,6 +417,20 @@ pub struct ConfigSecretRefs {
     indexer_refs: HashMap<String, String>,
     rss_refs: HashMap<(String, String), String>,
     all_refs: HashSet<String>,
+}
+
+impl ConfigSecretRefs {
+    /// All `sec:<id>` references currently tracked as active in configuration.
+    pub fn all_refs(&self) -> &HashSet<String> {
+        &self.all_refs
+    }
+}
+
+/// Extract every `sec:<id>` reference present in raw persisted `nzbrush.toml` text.
+pub fn collect_config_secret_refs(cfg_raw_toml: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    extract_secret_refs_from_text(cfg_raw_toml, &mut out);
+    out
 }
 
 /// Outcome of resolving `sec:<uuid>` references from `SecretStore` into an in-memory `Config`.
