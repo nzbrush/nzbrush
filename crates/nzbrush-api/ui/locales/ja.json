@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "自動バックアップはまだありません。",
   "Failed to load auto-backup status.": "自動バックアップ状態の読み込みに失敗しました。",
   "Automatic backup completed:": "自動バックアップ完了：",
-  "Auto-backup failed": "自動バックアップに失敗しました"
+  "Auto-backup failed": "自動バックアップに失敗しました",
+  "Batch category": "一括カテゴリ",
+  "Set Category": "カテゴリを設定",
+  "Batch priority": "一括優先度",
+  "Set Priority": "優先度を設定",
+  "Retry Selected": "選択項目を再試行",
+  "Updated category for {n} job(s).": "{n} 件のジョブのカテゴリを更新しました。",
+  "Updated priority for {n} job(s).": "{n} 件のジョブの優先度を更新しました。",
+  "Retried {retried} failed job(s).": "失敗した {retried} 件のジョブを再試行しました。",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "{retried} 件を再試行しました（スキップ {skipped} 件、失敗 {failed} 件）。",
+  "Failed to retry {failed} selected job(s).": "選択した {failed} 件のジョブの再試行に失敗しました。",
+  "Re-run Post-Processing": "後処理を再実行",
+  "Keep downloaded files and re-run post-processing only": "ダウンロード済みファイルを保持して後処理のみ再実行",
+  "Re-running post-processing for “{name}” (ID: {id})": "「{name}」の後処理を再実行中（ID: {id}）"
 }

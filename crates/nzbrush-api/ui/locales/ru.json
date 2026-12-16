@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Автоматических резервных копий пока нет.",
   "Failed to load auto-backup status.": "Не удалось загрузить статус автобэкапа.",
   "Automatic backup completed:": "Автоматическое резервное копирование завершено:",
-  "Auto-backup failed": "Ошибка автобэкапа"
+  "Auto-backup failed": "Ошибка автобэкапа",
+  "Batch category": "Массовая категория",
+  "Set Category": "Задать категорию",
+  "Batch priority": "Массовый приоритет",
+  "Set Priority": "Задать приоритет",
+  "Retry Selected": "Повторить выбранные",
+  "Updated category for {n} job(s).": "Категория обновлена для {n} задач(и).",
+  "Updated priority for {n} job(s).": "Приоритет обновлён для {n} задач(и).",
+  "Retried {retried} failed job(s).": "Повторено {retried} неудавшихся задач(и).",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "Повторено: {retried}; пропущено: {skipped}, ошибок: {failed}.",
+  "Failed to retry {failed} selected job(s).": "Не удалось повторить {failed} выбранных задач(и).",
+  "Re-run Post-Processing": "Повторить постобработку",
+  "Keep downloaded files and re-run post-processing only": "Сохранить загруженные файлы и перезапустить только постобработку",
+  "Re-running post-processing for “{name}” (ID: {id})": "Повторный запуск постобработки для «{name}» (ID: {id})"
 }

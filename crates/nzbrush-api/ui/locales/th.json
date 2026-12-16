@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "ยังไม่มีไฟล์สำรองข้อมูลอัตโนมัติ",
   "Failed to load auto-backup status.": "โหลดสถานะการสำรองข้อมูลอัตโนมัติไม่สำเร็จ",
   "Automatic backup completed:": "สำรองข้อมูลอัตโนมัติเสร็จสมบูรณ์:",
-  "Auto-backup failed": "การสำรองข้อมูลอัตโนมัติล้มเหลว"
+  "Auto-backup failed": "การสำรองข้อมูลอัตโนมัติล้มเหลว",
+  "Batch category": "หมวดหมู่แบบกลุ่ม",
+  "Set Category": "ตั้งค่าหมวดหมู่",
+  "Batch priority": "ลำดับความสำคัญแบบกลุ่ม",
+  "Set Priority": "ตั้งค่าลำดับความสำคัญ",
+  "Retry Selected": "ลองใหม่ที่เลือก",
+  "Updated category for {n} job(s).": "อัปเดตหมวดหมู่สำหรับ {n} งานแล้ว",
+  "Updated priority for {n} job(s).": "อัปเดตลำดับความสำคัญสำหรับ {n} งานแล้ว",
+  "Retried {retried} failed job(s).": "ลองใหม่ {retried} งานที่ล้มเหลวแล้ว",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "ลองใหม่ {retried} งาน; ข้าม {skipped} งาน, ล้มเหลว {failed} งาน",
+  "Failed to retry {failed} selected job(s).": "ลองใหม่ {failed} งานที่เลือกไม่สำเร็จ",
+  "Re-run Post-Processing": "รันการประมวลผลหลังดาวน์โหลดใหม่",
+  "Keep downloaded files and re-run post-processing only": "เก็บไฟล์ที่ดาวน์โหลดไว้และรันเฉพาะการประมวลผลหลังดาวน์โหลดใหม่",
+  "Re-running post-processing for “{name}” (ID: {id})": "กำลังรันการประมวลผลหลังดาวน์โหลดใหม่สำหรับ “{name}” (ID: {id})"
 }

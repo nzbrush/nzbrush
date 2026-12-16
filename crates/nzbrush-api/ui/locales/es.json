@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Aún no hay copias de seguridad automáticas.",
   "Failed to load auto-backup status.": "Error al cargar el estado de las copias automáticas.",
   "Automatic backup completed:": "Copia de seguridad automática completada:",
-  "Auto-backup failed": "Error en la copia automática"
+  "Auto-backup failed": "Error en la copia automática",
+  "Batch category": "Categoría por lotes",
+  "Set Category": "Establecer categoría",
+  "Batch priority": "Prioridad por lotes",
+  "Set Priority": "Establecer prioridad",
+  "Retry Selected": "Reintentar seleccionados",
+  "Updated category for {n} job(s).": "Categoría actualizada para {n} tarea(s).",
+  "Updated priority for {n} job(s).": "Prioridad actualizada para {n} tarea(s).",
+  "Retried {retried} failed job(s).": "Se reintentaron {retried} tarea(s) fallida(s).",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "Se reintentaron {retried} tarea(s); {skipped} omitidas, {failed} fallidas.",
+  "Failed to retry {failed} selected job(s).": "Error al reintentar {failed} tarea(s) seleccionada(s).",
+  "Re-run Post-Processing": "Reejecutar posprocesado",
+  "Keep downloaded files and re-run post-processing only": "Conservar los archivos descargados y volver a ejecutar solo el posprocesado",
+  "Re-running post-processing for “{name}” (ID: {id})": "Reejecutando posprocesado para «{name}» (ID: {id})"
 }

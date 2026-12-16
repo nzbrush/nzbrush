@@ -824,3 +824,208 @@ async fn test_addfile_zip_container_preserves_outer_category_prefix_and_password
         Some("{{movies}}Release{{ContainerPw}}.zip")
     );
 }
+
+#[tokio::test]
+async fn test_queue_batch_change_cat_priority_pause_resume() {
+    use nzbrush_core::config::{CategoryConfig, Priority};
+
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    engine.update_config(|c| {
+        c.categories.push(CategoryConfig {
+            name: "movies".into(),
+            ..Default::default()
+        });
+        c.categories.push(CategoryConfig {
+            name: "tv".into(),
+            ..Default::default()
+        });
+    });
+
+    let id1 = api
+        .upload_nzb("mode=addfile", "name", "job1.nzb", sample_nzb())
+        .await["nzo_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id2 = api
+        .upload_nzb("mode=addfile", "name", "job2.nzb", sample_nzb())
+        .await["nzo_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Empty IDs on change_cat and priority return HTTP 400 Bad Request.
+    let empty_cat = api
+        .post_resp("mode=queue&name=change_cat&value=&value2=movies")
+        .await;
+    assert_eq!(empty_cat.status(), 400);
+    let empty_cat_body: Value = empty_cat.json().await.unwrap();
+    assert_eq!(empty_cat_body["status"], false);
+    assert_eq!(empty_cat_body["updated"], 0);
+    assert_eq!(empty_cat_body["total"], 0);
+
+    let empty_prio = api
+        .post_resp("mode=queue&name=priority&value=&value2=1")
+        .await;
+    assert_eq!(empty_prio.status(), 400);
+    let empty_prio_body: Value = empty_prio.json().await.unwrap();
+    assert_eq!(empty_prio_body["status"], false);
+    assert_eq!(empty_prio_body["updated"], 0);
+    assert_eq!(empty_prio_body["total"], 0);
+
+    // Batch change_cat across multiple job IDs.
+    let cat_resp = api
+        .post_json(&format!(
+            "mode=queue&name=change_cat&value={id1},{id2}&value2=movies"
+        ))
+        .await;
+    assert_eq!(cat_resp["status"], true);
+    assert_eq!(cat_resp["updated"], 2);
+    assert_eq!(cat_resp["total"], 2);
+    assert_eq!(engine.get_job(&id1).unwrap().unwrap().category, "movies");
+    assert_eq!(engine.get_job(&id2).unwrap().unwrap().category, "movies");
+
+    // Batch priority across multiple job IDs.
+    let prio_resp = api
+        .post_json(&format!(
+            "mode=queue&name=priority&value={id1},{id2}&value2=1"
+        ))
+        .await;
+    assert_eq!(prio_resp["status"], true);
+    assert_eq!(prio_resp["updated"], 2);
+    assert_eq!(prio_resp["total"], 2);
+    assert_eq!(
+        engine.get_job(&id1).unwrap().unwrap().priority,
+        Priority::High
+    );
+    assert_eq!(
+        engine.get_job(&id2).unwrap().unwrap().priority,
+        Priority::High
+    );
+
+    // Partial batch reports accurate updated/total counts and status=false.
+    let partial_resp = api
+        .post_json(&format!(
+            "mode=queue&name=change_cat&value={id1},NZBrush_nzo_missing&value2=tv"
+        ))
+        .await;
+    assert_eq!(partial_resp["status"], false);
+    assert_eq!(partial_resp["updated"], 1);
+    assert_eq!(partial_resp["total"], 2);
+    assert_eq!(engine.get_job(&id1).unwrap().unwrap().category, "tv");
+
+    // Batch pause & resume report updated/total counts.
+    let pause_resp = api
+        .post_json(&format!("mode=queue&name=pause&value={id1},{id2}"))
+        .await;
+    assert_eq!(pause_resp["status"], true);
+    assert_eq!(pause_resp["updated"], 2);
+    assert_eq!(pause_resp["total"], 2);
+
+    let resume_resp = api
+        .post_json(&format!("mode=queue&name=resume&value={id1},{id2}"))
+        .await;
+    assert_eq!(resume_resp["status"], true);
+    assert_eq!(resume_resp["updated"], 2);
+    assert_eq!(resume_resp["total"], 2);
+}
+
+#[tokio::test]
+async fn test_history_combined_status_cat_archive_search_pagination() {
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    let now = jiff::Timestamp::now().as_second();
+
+    let rows = [
+        (
+            "h-tv-fail-1",
+            "Alpha Show S01E01",
+            "tv",
+            "Failed",
+            false,
+            now - 10,
+        ),
+        (
+            "h-tv-fail-2",
+            "Alpha Show S01E02",
+            "tv",
+            "Failed",
+            false,
+            now - 20,
+        ),
+        (
+            "h-tv-done-1",
+            "Alpha Show S01E03",
+            "tv",
+            "Completed",
+            false,
+            now - 30,
+        ),
+        (
+            "h-mov-fail-1",
+            "Alpha Movie",
+            "movies",
+            "Failed",
+            false,
+            now - 40,
+        ),
+        (
+            "h-tv-fail-arch",
+            "Alpha Archived",
+            "tv",
+            "Failed",
+            true,
+            now - 50,
+        ),
+    ];
+    for (id, name, cat, status, archived, completed) in rows {
+        let mut rec = test_history_record(id, name, status, completed);
+        rec.category = cat.into();
+        rec.archived = archived;
+        rec.bytes = 2048;
+        engine.upsert_history_record(&rec).unwrap();
+    }
+
+    // Combined status=failed + cat=TV (case-insensitive) + search=alpha with pagination.
+    let page1 = api
+        .get_json("mode=history&status=failed&cat=TV&search=alpha&start=0&limit=1")
+        .await;
+    assert_eq!(page1["history"]["noofslots"], 2);
+    assert_eq!(page1["history"]["noofslots_total"], 4);
+    assert_eq!(page1["history"]["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["history"]["slots"][0]["nzo_id"], "h-tv-fail-1");
+
+    let page2 = api
+        .get_json("mode=history&status=failed&cat=TV&search=alpha&start=1&limit=1")
+        .await;
+    assert_eq!(page2["history"]["noofslots"], 2);
+    assert_eq!(page2["history"]["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["history"]["slots"][0]["nzo_id"], "h-tv-fail-2");
+
+    // Archived view combined with status=failed + cat=tv.
+    let arch = api
+        .get_json("mode=history&archive=1&status=failed&cat=tv&search=alpha")
+        .await;
+    assert_eq!(arch["history"]["noofslots"], 1);
+    assert_eq!(arch["history"]["noofslots_total"], 1);
+    assert_eq!(arch["history"]["slots"][0]["nzo_id"], "h-tv-fail-arch");
+
+    // Wildcard/blank cat should not filter out rows.
+    let wildcard_cat = api.get_json("mode=history&status=completed&cat=*").await;
+    assert_eq!(wildcard_cat["history"]["noofslots"], 1);
+    assert_eq!(wildcard_cat["history"]["slots"][0]["nzo_id"], "h-tv-done-1");
+
+    let blank_cat = api
+        .get_json("mode=history&status=completed&cat=%20,%20")
+        .await;
+    assert_eq!(blank_cat["history"]["noofslots"], 1);
+
+    // Mutually exclusive failed_only=1 & completed_only=1 yields 0 matches.
+    let both = api
+        .get_json("mode=history&failed_only=1&completed_only=1")
+        .await;
+    assert_eq!(both["history"]["noofslots"], 0);
+    assert_eq!(both["history"]["slots"].as_array().unwrap().len(), 0);
+}

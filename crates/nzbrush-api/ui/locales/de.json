@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Noch keine automatischen Sicherungen vorhanden.",
   "Failed to load auto-backup status.": "Auto-Backup-Status konnte nicht geladen werden.",
   "Automatic backup completed:": "Automatische Sicherung abgeschlossen:",
-  "Auto-backup failed": "Automatische Sicherung fehlgeschlagen"
+  "Auto-backup failed": "Automatische Sicherung fehlgeschlagen",
+  "Batch category": "Kategorie für Auswahl",
+  "Set Category": "Kategorie setzen",
+  "Batch priority": "Priorität für Auswahl",
+  "Set Priority": "Priorität setzen",
+  "Retry Selected": "Auswahl wiederholen",
+  "Updated category for {n} job(s).": "Kategorie für {n} Auftrag/Aufträge aktualisiert.",
+  "Updated priority for {n} job(s).": "Priorität für {n} Auftrag/Aufträge aktualisiert.",
+  "Retried {retried} failed job(s).": "{retried} fehlgeschlagene(r) Auftrag/Aufträge wiederholt.",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "{retried} Auftrag/Aufträge wiederholt; {skipped} übersprungen, {failed} fehlgeschlagen.",
+  "Failed to retry {failed} selected job(s).": "Wiederholung von {failed} ausgewählten Auftrag/Aufträgen fehlgeschlagen.",
+  "Re-run Post-Processing": "Nachbearbeitung erneut ausführen",
+  "Keep downloaded files and re-run post-processing only": "Heruntergeladene Dateien behalten und nur Nachbearbeitung erneut ausführen",
+  "Re-running post-processing for “{name}” (ID: {id})": "Nachbearbeitung für „{name}“ wird erneut ausgeführt (ID: {id})"
 }

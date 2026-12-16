@@ -282,3 +282,148 @@ async fn test_retry_supplemental_zip_and_replacement_category_password_preservat
     assert_eq!(repl_job.category, "movies");
     assert_eq!(repl_job.password.as_deref(), Some("SavedHistPw"));
 }
+
+#[tokio::test]
+async fn test_retry_postproc_only_api_and_can_repostprocess_flag() {
+    let api = TestApiHarness::new(false).await;
+    let engine = &api.engine;
+    engine.pause_global(None).await;
+    engine.pause_pp();
+
+    let now = jiff::Timestamp::now().as_second();
+
+    // 1. Failed job WITH downloaded payload file on disk -> can_repostprocess = true.
+    let with_files_id = engine
+        .add_nzb_bytes(
+            "with_files.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut job_with_files = engine.get_job(&with_files_id).unwrap().unwrap();
+    std::fs::create_dir_all(&job_with_files.work_dir).unwrap();
+    let payload_file = job_with_files.work_dir.join("part1.dat");
+    std::fs::write(&payload_file, b"already-downloaded-bytes").unwrap();
+    job_with_files.status = JobStatus::Failed;
+    job_with_files.fail_message = "Wrong archive password".into();
+    engine.update_job_record(&job_with_files).unwrap();
+    let mut rec_with_files =
+        test_history_record(&with_files_id, "WithFilesJob", "Failed", now - 10);
+    rec_with_files.fail_message = "Wrong archive password".into();
+    engine.upsert_history_record(&rec_with_files).unwrap();
+
+    // 2. Failed job WITHOUT downloaded payload files -> can_repostprocess = false.
+    let no_files_id = engine
+        .add_nzb_bytes(
+            "no_files.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut job_no_files = engine.get_job(&no_files_id).unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&job_no_files.work_dir);
+    job_no_files.status = JobStatus::Failed;
+    job_no_files.fail_message = "Missing articles".into();
+    engine.update_job_record(&job_no_files).unwrap();
+    let mut rec_no_files = test_history_record(&no_files_id, "NoFilesJob", "Failed", now - 20);
+    rec_no_files.fail_message = "Missing articles".into();
+    engine.upsert_history_record(&rec_no_files).unwrap();
+
+    // 3. Completed history entry -> can_repostprocess = false.
+    let rec_done = test_history_record("hist-completed", "DoneJob", "Completed", now - 30);
+    engine.upsert_history_record(&rec_done).unwrap();
+
+    // Verify `can_repostprocess` in `mode=history`.
+    let hist = api.get_json("mode=history").await;
+    let slots = hist["history"]["slots"].as_array().unwrap();
+    let slot_with = slots.iter().find(|s| s["nzo_id"] == with_files_id).unwrap();
+    let slot_without = slots.iter().find(|s| s["nzo_id"] == no_files_id).unwrap();
+    let slot_done = slots
+        .iter()
+        .find(|s| s["nzo_id"] == "hist-completed")
+        .unwrap();
+    assert_eq!(slot_with["retry"], true);
+    assert_eq!(slot_with["can_repostprocess"], true);
+    assert_eq!(slot_without["retry"], true);
+    assert_eq!(slot_without["can_repostprocess"], false);
+    assert_eq!(slot_done["retry"], false);
+    assert_eq!(slot_done["can_repostprocess"], false);
+
+    // Reject combining `postproc_only=1` with a supplemental NZB file (HTTP 400).
+    let bad_form = multipart::Form::new()
+        .text("value", with_files_id.clone())
+        .text("postproc_only", "1")
+        .part(
+            "nzbfile",
+            multipart::Part::bytes(sample_nzb().into_bytes()).file_name("extra.nzb"),
+        );
+    let bad_resp = api
+        .post_multipart_resp(&format!("mode=retry&value={with_files_id}"), bad_form)
+        .await;
+    assert_eq!(bad_resp.status(), 400);
+    let bad_body: Value = bad_resp.json().await.unwrap();
+    assert_eq!(bad_body["status"], false);
+
+    // Refuses cleanly when downloaded files are missing.
+    let refused = api
+        .post_json(&format!("mode=retry&value={no_files_id}&postproc_only=1"))
+        .await;
+    assert_eq!(refused["status"], false);
+    assert!(refused["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no longer present"));
+
+    // Succeeds for the failed job with payload files, updates password, and skips download into Verifying.
+    let ok_resp = api
+        .post_json(&format!(
+            "mode=retry&value={with_files_id}&postproc_only=1&password=FixedPw"
+        ))
+        .await;
+    assert_eq!(ok_resp["status"], true, "{ok_resp}");
+    let new_id = ok_resp["nzo_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_id, with_files_id);
+    assert!(engine.get_history_item(&with_files_id).unwrap().is_none());
+    let updated_job = engine.get_job(&new_id).unwrap().unwrap();
+    assert_eq!(updated_job.status, JobStatus::Verifying);
+    assert_eq!(updated_job.password.as_deref(), Some("FixedPw"));
+    assert_eq!(
+        std::fs::read(&payload_file).unwrap(),
+        b"already-downloaded-bytes"
+    );
+
+    // Also verify `repostprocess=1` alias on a second failed job.
+    let alias_id = engine
+        .add_nzb_bytes(
+            "alias.nzb",
+            sample_nzb().as_bytes(),
+            AddJobOptions::default(),
+        )
+        .await
+        .unwrap()
+        .nzo_ids[0]
+        .clone();
+    let mut alias_job = engine.get_job(&alias_id).unwrap().unwrap();
+    std::fs::create_dir_all(&alias_job.work_dir).unwrap();
+    std::fs::write(alias_job.work_dir.join("part1.dat"), b"payload").unwrap();
+    alias_job.status = JobStatus::Failed;
+    engine.update_job_record(&alias_job).unwrap();
+    engine
+        .upsert_history_record(&test_history_record(&alias_id, "AliasJob", "Failed", now))
+        .unwrap();
+    let alias_resp = api
+        .post_json(&format!("mode=retry&value={alias_id}&repostprocess=1"))
+        .await;
+    assert_eq!(alias_resp["status"], true, "{alias_resp}");
+    let alias_new_id = alias_resp["nzo_id"].as_str().unwrap();
+    assert_eq!(
+        engine.get_job(alias_new_id).unwrap().unwrap().status,
+        JobStatus::Verifying
+    );
+}

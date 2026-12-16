@@ -316,6 +316,89 @@ impl StateStore {
         Ok(true)
     }
 
+    /// Hand an unpublished `Failed` job over to a fresh attempt ID directly in `Verifying`
+    /// (the post-processing queue) without resetting download segments. In one transaction
+    /// the job and its child rows move to `new_id`, stale post-processing checkpoints and
+    /// clean-restart snapshots are cleared, the optional password override is applied,
+    /// `retry_count` is bumped, and the old History row is removed.
+    pub fn rekey_failed_job_for_postproc_retry(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        new_password: Option<&str>,
+    ) -> Result<bool> {
+        self.with_secret_reclaim(|reclaim| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM jobs WHERE nzo_id = ?1 AND published = 0",
+                    params![old_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE nzo_id = ?1)
+                         OR EXISTS (SELECT 1 FROM history WHERE nzo_id = ?1)",
+                    params![new_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if status.as_deref() != Some("Failed") || taken {
+                return Ok(false);
+            }
+            if self.secret_store.is_some() {
+                secret_lifecycle::collect_history_secret_refs_on_conn(&tx, old_id, reclaim)?;
+            }
+            tx.execute_batch("PRAGMA defer_foreign_keys = ON")
+                .map_err(db_err)?;
+            for table in [
+                "jobs",
+                "job_payloads",
+                "job_payload_secret_refs",
+                "job_files",
+                "job_segments",
+                "clean_restart_files",
+                "clean_restart_par2",
+                "postproc_checkpoints",
+                "pending_fetches",
+                "script_logs",
+                "rss_items",
+            ] {
+                tx.execute(
+                    &format!("UPDATE {table} SET nzo_id = ?2 WHERE nzo_id = ?1"),
+                    params![old_id, new_id],
+                )
+                .map_err(db_err)?;
+            }
+            for table in [
+                "postproc_checkpoints",
+                "clean_restart_files",
+                "clean_restart_par2",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE nzo_id = ?1"),
+                    params![new_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute("DELETE FROM history WHERE nzo_id = ?1", params![old_id])
+                .map_err(db_err)?;
+            Self::finalize_retry_queue_reset_in_tx(
+                &tx,
+                new_id,
+                new_password,
+                "Verifying",
+                self.secret_store.as_deref(),
+                reclaim,
+            )?;
+            tx.commit().map_err(db_err)?;
+            Ok(true)
+        })
+    }
+
     pub fn next_queue_order(&self) -> Result<i64> {
         let conn = self.read_conn();
         let max: Option<i64> = conn

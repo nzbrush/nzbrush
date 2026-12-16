@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "尚無自動備份紀錄。",
   "Failed to load auto-backup status.": "載入自動備份狀態失敗。",
   "Automatic backup completed:": "自動備份已完成：",
-  "Auto-backup failed": "自動備份失敗"
+  "Auto-backup failed": "自動備份失敗",
+  "Batch category": "批次分類",
+  "Set Category": "設定分類",
+  "Batch priority": "批次優先順序",
+  "Set Priority": "設定優先順序",
+  "Retry Selected": "重試選取項目",
+  "Updated category for {n} job(s).": "已更新 {n} 個任務的分類。",
+  "Updated priority for {n} job(s).": "已更新 {n} 個任務的優先順序。",
+  "Retried {retried} failed job(s).": "已重試 {retried} 個失敗任務。",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "已重試 {retried} 個任務；略過 {skipped} 個，失敗 {failed} 個。",
+  "Failed to retry {failed} selected job(s).": "重試 {failed} 個選取任務失敗。",
+  "Re-run Post-Processing": "重跑後處理",
+  "Keep downloaded files and re-run post-processing only": "保留已下載檔案，僅重跑後處理",
+  "Re-running post-processing for “{name}” (ID: {id})": "正在為「{name}」重跑後處理（ID：{id}）"
 }

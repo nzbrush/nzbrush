@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Aucune sauvegarde automatique pour le moment.",
   "Failed to load auto-backup status.": "Échec du chargement de l'état des sauvegardes automatiques.",
   "Automatic backup completed:": "Sauvegarde automatique terminée :",
-  "Auto-backup failed": "Échec de la sauvegarde automatique"
+  "Auto-backup failed": "Échec de la sauvegarde automatique",
+  "Batch category": "Catégorie par lot",
+  "Set Category": "Définir la catégorie",
+  "Batch priority": "Priorité par lot",
+  "Set Priority": "Définir la priorité",
+  "Retry Selected": "Réessayer la sélection",
+  "Updated category for {n} job(s).": "Catégorie mise à jour pour {n} tâche(s).",
+  "Updated priority for {n} job(s).": "Priorité mise à jour pour {n} tâche(s).",
+  "Retried {retried} failed job(s).": "{retried} tâche(s) échouée(s) relancée(s).",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "{retried} tâche(s) relancée(s) ; {skipped} ignorée(s), {failed} échouée(s).",
+  "Failed to retry {failed} selected job(s).": "Échec de la relance de {failed} tâche(s) sélectionnée(s).",
+  "Re-run Post-Processing": "Relancer le post-traitement",
+  "Keep downloaded files and re-run post-processing only": "Conserver les fichiers téléchargés et relancer uniquement le post-traitement",
+  "Re-running post-processing for “{name}” (ID: {id})": "Relance du post-traitement pour « {name} » (ID : {id})"
 }

@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Nessun backup automatico ancora.",
   "Failed to load auto-backup status.": "Impossibile caricare lo stato dei backup automatici.",
   "Automatic backup completed:": "Backup automatico completato:",
-  "Auto-backup failed": "Backup automatico non riuscito"
+  "Auto-backup failed": "Backup automatico non riuscito",
+  "Batch category": "Categoria in blocco",
+  "Set Category": "Imposta categoria",
+  "Batch priority": "Priorità in blocco",
+  "Set Priority": "Imposta priorità",
+  "Retry Selected": "Riprova selezionati",
+  "Updated category for {n} job(s).": "Categoria aggiornata per {n} attività.",
+  "Updated priority for {n} job(s).": "Priorità aggiornata per {n} attività.",
+  "Retried {retried} failed job(s).": "Riprovate {retried} attività non riuscite.",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "Riprovate {retried} attività; {skipped} saltate, {failed} non riuscite.",
+  "Failed to retry {failed} selected job(s).": "Impossibile riprovare {failed} attività selezionate.",
+  "Re-run Post-Processing": "Riesegui post-elaborazione",
+  "Keep downloaded files and re-run post-processing only": "Mantieni i file scaricati e riesegui solo la post-elaborazione",
+  "Re-running post-processing for “{name}” (ID: {id})": "Riesecuzione post-elaborazione per “{name}” (ID: {id})"
 }

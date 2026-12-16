@@ -417,20 +417,22 @@
   // Category filter: a funnel icon at rest that grows the chosen category's name while
   // a filter is on, and disappears when no categories are configured. Runs on every
   // render, so it only touches the DOM when something changed.
-  function syncCatFilter(btn, cats, current, onReset) {
+  function syncCatFilter(btn, cats, current, onReset, opts = {}) {
     if (!btn) return;
-    const real = cats.filter((c) => c !== "*");
+    const allCats = Array.isArray(cats) ? cats : [];
+    const real = allCats.filter((c) => c !== "*");
     if (current !== "*" && !real.includes(current)) {
       // The category was removed from the config while it was the active filter.
       onReset();
       current = "*";
     }
+    const visible = opts.showWhenAny ? allCats.length > 0 : real.length > 0;
     const active = current !== "*";
     const label = active ? I18N.t("categoryFilterOn", { cat: current }) : I18N.t("filterByCategory");
-    const sig = `${real.length > 0}|${current}|${label}`;
+    const sig = `${visible}|${current}|${label}`;
     if (btn.dataset.sig === sig) return;
     btn.dataset.sig = sig;
-    btn.hidden = real.length === 0;
+    btn.hidden = !visible;
     btn.classList.toggle("is-active", active);
     btn.classList.toggle("icon-btn", !active);
     btn.querySelector(".filter-cat-label").textContent = active ? current : "";
@@ -439,14 +441,15 @@
   }
 
   function openCatFilterMenu(trigger, current, onPick) {
-    const cats = APP.state.cats.filter((c) => c !== "*");
+    const cats = (APP.state.cats || []).filter((c) => c !== "*");
     APP.openMenu(
       trigger,
       [
         { heading: I18N.t("filterByCategory") },
         { label: I18N.t("allCategories"), selected: current === "*", onSelect: () => onPick("*") },
-        { sep: true },
-        ...cats.map((c) => ({ label: c, selected: current === c, onSelect: () => onPick(c) })),
+        ...(cats.length
+          ? [{ sep: true }, ...cats.map((c) => ({ label: c, selected: current === c, onSelect: () => onPick(c) }))]
+          : []),
       ],
       { listbox: true, label: I18N.t("filterByCategory") }
     );
@@ -456,6 +459,37 @@
   let lastFilesBodyHtml = null;
   let lastHistoryBodyHtml = null;
   let lastWizardRenderKey = null;
+  let historyBatchRetrying = false;
+  const selectedHistoryMeta = new Map();
+
+  function syncQueueBatchControls(cats) {
+    const catSel = document.getElementById("q-batch-cat");
+    if (catSel) {
+      const catList = Array.isArray(cats) && cats.length ? cats : ["*"];
+      const lang = I18N.getLang();
+      const sig = `${lang}|${catList.join("\0")}`;
+      if (catSel.dataset.sig !== sig) {
+        const prev = catSel.value;
+        const selected = catList.includes(prev) ? prev : catList[0];
+        catSel.dataset.sig = sig;
+        catSel.innerHTML = uiOptions(
+          catList.map((c) => [c, c === "*" ? I18N.t("Default (*)") : c]),
+          selected
+        );
+        catSel.value = selected;
+      }
+    }
+    const prioSel = document.getElementById("q-batch-prio");
+    if (prioSel) {
+      const lang = I18N.getLang();
+      if (prioSel.dataset.sig !== lang) {
+        const prev = prioSel.value !== "" && prioSel.value != null ? String(prioSel.value) : "0";
+        prioSel.dataset.sig = lang;
+        prioSel.innerHTML = APP.priorityOptions({ selected: prev, withCode: false });
+        prioSel.value = prev;
+      }
+    }
+  }
 
   function renderQueue() {
     const st = APP.state;
@@ -508,6 +542,7 @@
       selBar.hidden = n === 0;
       const cnt = document.getElementById("queue-sel-count");
       if (cnt) cnt.textContent = I18N.t("{n} jobs selected", { n });
+      syncQueueBatchControls(st.cats);
     }
 
     // Update table header extra columns
@@ -1094,11 +1129,17 @@
       btn.setAttribute("aria-pressed", btn.dataset.hView === st.historyView ? "true" : "false");
     });
 
-    syncCatFilter(document.getElementById("history-cat-filter"), st.cats, st.historyCat, () => {
-      st.historyCat = "*";
-      st.historyPage = 0;
-      APP.refreshActiveView(true);
-    });
+    syncCatFilter(
+      document.getElementById("history-cat-filter"),
+      st.cats,
+      st.historyCat,
+      () => {
+        st.historyCat = "*";
+        st.historyPage = 0;
+        APP.refreshActiveView(true);
+      },
+      { showWhenAny: true }
+    );
 
     if (!h) {
       const loadingHtml = `<tr><td colspan="7" class="muted">${esc(I18N.t("Loading history..."))}</td></tr>`;
@@ -1128,11 +1169,27 @@
     const retryAll = document.getElementById("btn-h-retry-all");
     if (retryAll) retryAll.hidden = !(st.historyView === "failed" && totalCount > 0);
 
+    const slotById = new Map(slots.map((s) => [s.nzo_id, s]));
+    for (const id of Array.from(selectedHistoryMeta.keys())) {
+      if (!st.selectedHistoryIds.has(id)) selectedHistoryMeta.delete(id);
+    }
+    let retryableSelected = 0;
+    for (const id of st.selectedHistoryIds) {
+      const cur = slotById.get(id);
+      if (cur) selectedHistoryMeta.set(id, { status: cur.status, retry: !!cur.retry, name: cur.name });
+      const meta = cur || selectedHistoryMeta.get(id);
+      if (meta && String(meta.status || "").toLowerCase() === "failed" && meta.retry) {
+        retryableSelected++;
+      }
+    }
+
     if (selBar) {
       const n = st.selectedHistoryIds.size;
       selBar.hidden = n === 0;
       const cnt = document.getElementById("history-sel-count");
       if (cnt) cnt.textContent = I18N.t("{n} entries selected", { n });
+      const retrySelBtn = document.getElementById("btn-h-batch-retry");
+      if (retrySelBtn) retrySelBtn.disabled = retryableSelected === 0 || historyBatchRetrying;
     }
 
     if (tbody) {
@@ -1275,10 +1332,12 @@
   }
 
   function openRetryWithOptsModal(item, triggerEl) {
+    const canRepostproc = !!item.can_repostprocess;
     const wrap = document.createElement("div");
     wrap.className = "stack";
     wrap.innerHTML = `
       <p>${esc(I18N.t("Retry failed job"))} <strong>${esc(item.name)}</strong> ${esc(I18N.t("with an archive password and/or replacement NZB file."))}</p>
+      ${canRepostproc ? uiCheck({ id: "retry-postproc-only", labelHtml: `<strong>${esc(I18N.t("Keep downloaded files and re-run post-processing only"))}</strong>` }) : ""}
       ${uiField({ id: "retry-pw-input", type: "password", autocomplete: "new-password", label: I18N.t("Archive Password (optional — leave blank to keep existing)"), placeholder: item.password ? I18N.t("Existing password set (leave blank to keep)") : I18N.t("Enter decryption password") })}
       ${uiField({ id: "retry-nzb-file", type: "file", accept: ".nzb,.gz,.bz2,.zip,.rar", label: I18N.t("Replacement NZB File (optional)") })}
       <div id="retry-err" class="field-error" role="alert"></div>
@@ -1295,7 +1354,9 @@
           id: "modal-confirm-retry",
           onClick: async () => {
             const pw = document.getElementById("retry-pw-input").value.trim();
-            const file = document.getElementById("retry-nzb-file")?.files?.[0];
+            const postprocOnly = !!(canRepostproc && document.getElementById("retry-postproc-only")?.checked);
+            const file = postprocOnly ? null : document.getElementById("retry-nzb-file")?.files?.[0];
+            const reqIdentitySeq = APP.getIdentitySeq();
             let res;
             if (file) {
               const fd = new FormData();
@@ -1306,18 +1367,44 @@
             } else {
               const p = { value: item.nzo_id };
               if (pw) p.password = pw;
+              if (postprocOnly) p.postproc_only = 1;
               res = await APP.apiRequest("retry", p, { method: "POST" });
             }
+            if (APP.getIdentitySeq() !== reqIdentitySeq) return;
             if (!res.ok) {
               document.getElementById("retry-err").textContent = res.error || I18N.t("Retry failed");
               return true;
             }
-            APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id }), "ok");
+            APP.showToast(
+              postprocOnly
+                ? I18N.t("Re-running post-processing for “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id })
+                : I18N.t("Retrying “{name}” (ID: {id})", { name: item.name, id: (res.data && res.data.nzo_id) || item.nzo_id }),
+              "ok"
+            );
             await APP.refreshActiveView(true);
           },
         },
       ],
     });
+    if (canRepostproc) {
+      const ppOnlyEl = document.getElementById("retry-postproc-only");
+      const nzbFileEl = document.getElementById("retry-nzb-file");
+      if (ppOnlyEl && nzbFileEl) {
+        const syncFileState = () => {
+          nzbFileEl.disabled = !!ppOnlyEl.checked;
+          if (ppOnlyEl.checked) {
+            nzbFileEl.value = "";
+            if ("files" in nzbFileEl) {
+              try {
+                nzbFileEl.files = [];
+              } catch {}
+            }
+          }
+        };
+        ppOnlyEl.addEventListener("change", syncFileState);
+        syncFileState();
+      }
+    }
   }
 
   /* History Delete / Purge Confirmation Modal */
@@ -1825,6 +1912,14 @@
     lastQueueBodyHtml = null;
     lastFilesBodyHtml = null;
     lastHistoryBodyHtml = null;
+    historyBatchRetrying = false;
+    selectedHistoryMeta.clear();
+    if (APP.state && APP.state.selectedQueueIds) APP.state.selectedQueueIds.clear();
+    if (APP.state && APP.state.selectedHistoryIds) APP.state.selectedHistoryIds.clear();
+    for (const id of ["q-batch-cat", "q-batch-prio", "queue-cat-filter", "history-cat-filter"]) {
+      const el = document.getElementById(id);
+      if (el && el.dataset) delete el.dataset.sig;
+    }
   }
 
   function renderWizardMigrateCard() {
@@ -2380,9 +2475,83 @@
 
   /* ==================== HISTORY ROW ACTIONS ==================== */
   async function retryAllFailed() {
+    const reqIdentitySeq = APP.getIdentitySeq();
     const r = await APP.apiRequest("retry_all", {}, { method: "POST" });
-    if (!r.ok) APP.showToast(r.error, "danger", true);
-    else APP.showToast(I18N.t("Requeued {n} failed jobs.", { n: Array.isArray(r.data.status) ? r.data.status.length : 0 }), "ok");
+    if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+    if (!r.ok) {
+      if (r.httpStatus === 401 || r.status === 401) return;
+      APP.showToast(r.error, "danger", true);
+    } else {
+      APP.showToast(I18N.t("Requeued {n} failed jobs.", { n: Array.isArray(r.data.status) ? r.data.status.length : 0 }), "ok");
+    }
+    if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+    await APP.refreshActiveView(true);
+  }
+
+  async function retrySelectedHistory() {
+    if (historyBatchRetrying) return;
+    const st = APP.state;
+    const ids = Array.from(st.selectedHistoryIds);
+    if (!ids.length) return;
+    const slots = (st.history && st.history.slots) || [];
+    const slotById = new Map(slots.map((s) => [s.nzo_id, s]));
+    const retryable = [];
+    let skipped = 0;
+    for (const id of ids) {
+      const item = slotById.get(id) || selectedHistoryMeta.get(id);
+      const isFailed = item && String(item.status || "").toLowerCase() === "failed";
+      if (isFailed && item.retry) {
+        retryable.push(id);
+      } else {
+        skipped++;
+      }
+    }
+    if (!retryable.length) return;
+
+    const startIdentity = APP.getIdentitySeq();
+    historyBatchRetrying = true;
+    renderHistory();
+    let retried = 0;
+    let failed = 0;
+    let stopped = false;
+    try {
+      for (const id of retryable) {
+        if (APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        const res = await APP.apiRequest("retry", { value: id }, { method: "POST" });
+        if (res.stale || res.status === 401 || res.httpStatus === 401 || APP.getIdentitySeq() !== startIdentity) {
+          stopped = true;
+          break;
+        }
+        if (res.ok) {
+          st.selectedHistoryIds.delete(id);
+          selectedHistoryMeta.delete(id);
+          retried++;
+        } else {
+          failed++;
+        }
+      }
+    } finally {
+      historyBatchRetrying = false;
+      if (APP.getIdentitySeq() === startIdentity) {
+        renderHistory();
+      }
+    }
+    if (stopped || APP.getIdentitySeq() !== startIdentity) return;
+    if (failed === 0 && skipped === 0 && retried > 0) {
+      APP.showToast(I18N.t("Retried {retried} failed job(s).", { retried }), "ok");
+    } else if (retried > 0) {
+      APP.showToast(
+        I18N.t("Retried {retried} job(s); {skipped} skipped, {failed} failed.", { retried, skipped, failed }),
+        failed > 0 ? "warn" : "ok",
+        failed > 0
+      );
+    } else if (failed > 0) {
+      APP.showToast(I18N.t("Failed to retry {failed} selected job(s).", { failed }), "danger", true);
+    }
+    if (APP.getIdentitySeq() !== startIdentity) return;
     await APP.refreshActiveView(true);
   }
 
@@ -2407,9 +2576,34 @@
       const again = document.querySelector(`button.job-toggle[data-id="${CSS.escape(id)}"]`);
       if (again && trigger && trigger.classList.contains("job-toggle")) again.focus();
     } else if (act === "retry") {
+      const reqIdentitySeq = APP.getIdentitySeq();
       const r = await APP.apiRequest("retry", { value: id }, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
-      else APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item ? item.name : id, id: (r.data && r.data.nzo_id) || id }), "ok");
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      if (!r.ok) {
+        if (r.httpStatus === 401 || r.status === 401) return;
+        APP.showToast(r.error, "danger", true);
+      } else {
+        APP.showToast(I18N.t("Retrying “{name}” (ID: {id})", { name: item ? item.name : id, id: (r.data && r.data.nzo_id) || id }), "ok");
+      }
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      await APP.refreshActiveView(true);
+    } else if (act === "repostprocess") {
+      const reqIdentitySeq = APP.getIdentitySeq();
+      const r = await APP.apiRequest("retry", { value: id, postproc_only: 1 }, { method: "POST" });
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      if (!r.ok) {
+        if (r.httpStatus === 401 || r.status === 401) return;
+        APP.showToast(r.error, "danger", true);
+      } else {
+        APP.showToast(
+          I18N.t("Re-running post-processing for “{name}” (ID: {id})", {
+            name: item ? item.name : id,
+            id: (r.data && r.data.nzo_id) || id,
+          }),
+          "ok"
+        );
+      }
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
     } else if (act === "cancel-pp") {
       await postAndRefresh("cancel_pp", { value: id }, I18N.t("abortPostProcSent"));
@@ -2439,6 +2633,7 @@
     const expanded = APP.state.expandedHistoryIds.has(id);
     APP.openMenu(trigger, [
       { label: expanded ? I18N.t("hideDetails") : I18N.t("showDetails"), onSelect: run("toggle") },
+      isFailed && item.can_repostprocess && { label: I18N.t("Re-run Post-Processing"), onSelect: run("repostprocess") },
       isFailed && { label: `${I18N.t("retryWithOptions")}…`, onSelect: run("retry-opts") },
       !isActive && (item.archive
         ? { label: I18N.t("unarchive"), onSelect: run("unarchive") }
@@ -2537,20 +2732,49 @@
       anchorKey: "lastQueueAnchorId",
       rerender: renderQueue,
     });
-    document.getElementById("btn-q-batch-pause").addEventListener("click", async () => {
+    async function runQueueBatchMutation(params, okToastFn) {
       const ids = Array.from(APP.state.selectedQueueIds);
       if (!ids.length) return;
-      const r = await APP.apiRequest("queue", { name: "pause", value: ids.join(",") }, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
+      const reqIdentitySeq = APP.getIdentitySeq();
+      const r = await APP.apiRequest("queue", { ...params, value: ids.join(",") }, { method: "POST" });
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      if (!r.ok) {
+        if (r.httpStatus === 401 || r.status === 401) return;
+        APP.showToast(r.error, "danger", true);
+      } else if (okToastFn) {
+        const updated = Number(r.data && r.data.updated != null ? r.data.updated : ids.length);
+        const total = Number(r.data && r.data.total != null ? r.data.total : ids.length);
+        APP.showToast(okToastFn(updated, total), "ok");
+      }
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
-    });
-    document.getElementById("btn-q-batch-resume").addEventListener("click", async () => {
-      const ids = Array.from(APP.state.selectedQueueIds);
-      if (!ids.length) return;
-      const r = await APP.apiRequest("queue", { name: "resume", value: ids.join(",") }, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
-      await APP.refreshActiveView(true);
-    });
+    }
+    document.getElementById("btn-q-batch-pause").addEventListener("click", () =>
+      runQueueBatchMutation({ name: "pause" })
+    );
+    document.getElementById("btn-q-batch-resume").addEventListener("click", () =>
+      runQueueBatchMutation({ name: "resume" })
+    );
+    const btnQBatchCat = document.getElementById("btn-q-batch-cat");
+    if (btnQBatchCat) {
+      btnQBatchCat.addEventListener("click", () => {
+        const catSel = document.getElementById("q-batch-cat");
+        const cat = catSel ? catSel.value : "*";
+        return runQueueBatchMutation({ name: "change_cat", value2: cat }, (updated) =>
+          I18N.t("Updated category for {n} job(s).", { n: updated })
+        );
+      });
+    }
+    const btnQBatchPrio = document.getElementById("btn-q-batch-prio");
+    if (btnQBatchPrio) {
+      btnQBatchPrio.addEventListener("click", () => {
+        const prioSel = document.getElementById("q-batch-prio");
+        const prio = prioSel && prioSel.value !== "" ? prioSel.value : "0";
+        return runQueueBatchMutation({ name: "priority", value2: prio }, (updated) =>
+          I18N.t("Updated priority for {n} job(s).", { n: updated })
+        );
+      });
+    }
     document.getElementById("btn-q-batch-delete").addEventListener("click", (ev) => {
       const ids = Array.from(APP.state.selectedQueueIds);
       const slots = (APP.state.queue && APP.state.queue.slots) || [];
@@ -2716,12 +2940,24 @@
         triggerEl: ev.currentTarget,
       });
     });
+    const btnHBatchRetry = document.getElementById("btn-h-batch-retry");
+    if (btnHBatchRetry) {
+      btnHBatchRetry.addEventListener("click", retrySelectedHistory);
+    }
     document.getElementById("btn-h-batch-archive").addEventListener("click", async () => {
       const ids = Array.from(APP.state.selectedHistoryIds);
       if (!ids.length) return;
+      const reqIdentitySeq = APP.getIdentitySeq();
       const r = await APP.apiRequest("history", { name: "archive", value: ids.join(",") }, { method: "POST" });
-      if (!r.ok) APP.showToast(r.error, "danger", true);
-      else APP.state.selectedHistoryIds.clear();
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
+      if (!r.ok) {
+        if (r.httpStatus === 401 || r.status === 401) return;
+        APP.showToast(r.error, "danger", true);
+      } else {
+        APP.state.selectedHistoryIds.clear();
+        selectedHistoryMeta.clear();
+      }
+      if (APP.getIdentitySeq() !== reqIdentitySeq) return;
       await APP.refreshActiveView(true);
     });
     document.getElementById("history-body").addEventListener("click", async (ev) => {

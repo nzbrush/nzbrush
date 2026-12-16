@@ -41,11 +41,18 @@ pub(super) async fn handle_queue(
                     engine.pause_global(Some("Queue API pause".into())).await;
                     return (StatusCode::OK, json!({ "status": true }));
                 }
-                let mut ok = true;
+                let total = ids.len();
+                let mut updated = 0usize;
                 for id in ids {
-                    ok &= engine.pause_job(id).unwrap_or(false);
+                    if engine.pause_job(id).unwrap_or(false) {
+                        updated += 1;
+                    }
                 }
-                return (StatusCode::OK, json!({ "status": ok }));
+                let ok = updated == total;
+                return (
+                    StatusCode::OK,
+                    json!({ "status": ok, "updated": updated, "total": total }),
+                );
             }
             "resume" => {
                 if ids.is_empty() {
@@ -55,11 +62,18 @@ pub(super) async fn handle_queue(
                         json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
                     );
                 }
-                let mut ok = true;
+                let total = ids.len();
+                let mut updated = 0usize;
                 for id in ids {
-                    ok &= engine.resume_job_async(id).await.unwrap_or(false);
+                    if engine.resume_job_async(id).await.unwrap_or(false) {
+                        updated += 1;
+                    }
                 }
-                return (StatusCode::OK, json!({ "status": ok }));
+                let ok = updated == total;
+                return (
+                    StatusCode::OK,
+                    json!({ "status": ok, "updated": updated, "total": total }),
+                );
             }
             "delete" => {
                 let del_files = params
@@ -97,11 +111,29 @@ pub(super) async fn handle_queue(
                 );
             }
             "change_cat" => {
-                let mut ok = !ids.is_empty();
-                for id in ids {
-                    ok &= engine.change_job_category(id, value2).unwrap_or(false);
+                if ids.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": false,
+                            "error": "No queue job IDs specified",
+                            "updated": 0,
+                            "total": 0,
+                        }),
+                    );
                 }
-                return (StatusCode::OK, json!({ "status": ok }));
+                let total = ids.len();
+                let mut updated = 0usize;
+                for id in ids {
+                    if engine.change_job_category(id, value2).unwrap_or(false) {
+                        updated += 1;
+                    }
+                }
+                let ok = updated == total;
+                return (
+                    StatusCode::OK,
+                    json!({ "status": ok, "updated": updated, "total": total }),
+                );
             }
             "priority" => {
                 let Some(prio) = value2.parse::<i32>().ok().and_then(Priority::from_i32) else {
@@ -110,11 +142,29 @@ pub(super) async fn handle_queue(
                         json!({ "status": false, "error": "Invalid priority value2" }),
                     );
                 };
-                let mut ok = !ids.is_empty();
-                for id in ids {
-                    ok &= engine.change_job_priority(id, prio).unwrap_or(false);
+                if ids.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": false,
+                            "error": "No queue job IDs specified",
+                            "updated": 0,
+                            "total": 0,
+                        }),
+                    );
                 }
-                return (StatusCode::OK, json!({ "status": ok }));
+                let total = ids.len();
+                let mut updated = 0usize;
+                for id in ids {
+                    if engine.change_job_priority(id, prio).unwrap_or(false) {
+                        updated += 1;
+                    }
+                }
+                let ok = updated == total;
+                return (
+                    StatusCode::OK,
+                    json!({ "status": ok, "updated": updated, "total": total }),
+                );
             }
             "change_opts" => {
                 let Some(pp) = value2

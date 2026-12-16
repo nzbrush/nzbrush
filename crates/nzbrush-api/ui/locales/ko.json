@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "아직 자동 백업이 없습니다.",
   "Failed to load auto-backup status.": "자동 백업 상태를 불러오지 못했습니다.",
   "Automatic backup completed:": "자동 백업 완료:",
-  "Auto-backup failed": "자동 백업 실패"
+  "Auto-backup failed": "자동 백업 실패",
+  "Batch category": "일괄 카테고리",
+  "Set Category": "카테고리 설정",
+  "Batch priority": "일괄 우선순위",
+  "Set Priority": "우선순위 설정",
+  "Retry Selected": "선택 항목 재시도",
+  "Updated category for {n} job(s).": "{n}개 작업의 카테고리를 업데이트했습니다.",
+  "Updated priority for {n} job(s).": "{n}개 작업의 우선순위를 업데이트했습니다.",
+  "Retried {retried} failed job(s).": "실패한 작업 {retried}개를 재시도했습니다.",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "{retried}개 재시도됨 (건너뜀 {skipped}개, 실패 {failed}개).",
+  "Failed to retry {failed} selected job(s).": "선택한 {failed}개 작업 재시도에 실패했습니다.",
+  "Re-run Post-Processing": "후처리 다시 실행",
+  "Keep downloaded files and re-run post-processing only": "다운로드한 파일을 유지하고 후처리만 다시 실행",
+  "Re-running post-processing for “{name}” (ID: {id})": "“{name}”의 후처리를 다시 실행 중 (ID: {id})"
 }

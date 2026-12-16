@@ -47,6 +47,79 @@ enum RetryDispatch<'a> {
     NeedsInPlace(RetryGateGuard<'a>),
 }
 
+/// Safely checks whether `work_dir` exists as a real directory (not a symlink, no `..`
+/// traversal) and contains at least one non-hidden, non-metadata, non-symlink regular
+/// payload file with non-zero length.
+fn work_dir_has_repostprocess_payload(work_dir: &Path) -> bool {
+    use std::path::Component;
+
+    if work_dir.as_os_str().is_empty()
+        || work_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(work_dir) else {
+        return false;
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return false;
+    }
+
+    const MAX_DIRS: usize = 64;
+    const MAX_ENTRIES: usize = 4096;
+    let mut dirs_visited = 0usize;
+    let mut entries_visited = 0usize;
+    let mut stack = vec![work_dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        dirs_visited += 1;
+        if dirs_visited > MAX_DIRS {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            entries_visited += 1;
+            if entries_visited > MAX_ENTRIES {
+                return false;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if name.starts_with('.')
+                || name.starts_with("__nzbrush_")
+                || name.starts_with("._nzbrush_")
+                || name.starts_with("_UNPACK_")
+                || name.starts_with("_PUBLISH_")
+            {
+                continue;
+            }
+            if ft.is_dir() {
+                if dirs_visited + stack.len() < MAX_DIRS {
+                    stack.push(entry.path());
+                }
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl NzbEngine {
     #[cfg(test)]
     pub(crate) fn set_retry_pre_cleanup_hook(nzo_id: &str, hook: impl FnOnce() + Send + 'static) {
@@ -780,6 +853,183 @@ impl NzbEngine {
                 Ok(RetryOutcome::Refused(reason))
             }
         }
+    }
+
+    /// Whether a failed job can skip downloading and re-run post-processing directly over
+    /// its retained on-disk payload files in `work_dir`.
+    pub fn can_repostprocess_failed_job(&self, nzo_id: &str) -> bool {
+        if self.active_download_ids.lock().contains(nzo_id)
+            || self.active_postproc_ids.lock().contains(nzo_id)
+        {
+            return false;
+        }
+        let Ok(Some(job)) = self.store.get_job(nzo_id) else {
+            return false;
+        };
+        job.status == JobStatus::Failed
+            && !job.published
+            && work_dir_has_repostprocess_payload(&job.work_dir)
+    }
+
+    /// Re-run post-processing for a failed job keeping its already-downloaded files in
+    /// `work_dir`, without re-downloading NNTP segments. Re-keys the attempt under a fresh
+    /// ID directly into `JobStatus::Verifying` (the post-processing queue), clears stale
+    /// checkpoints / failed `_UNPACK_<old_id>` staging, and applies an optional new password.
+    pub fn retry_failed_job_postproc_only(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let Some(_gate) = self.try_acquire_retry_gate(nzo_id) else {
+            let reason = "A retry of this job is already starting";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "postproc_only",
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
+        };
+
+        let Some(job) = self.store.get_job(nzo_id)? else {
+            let reason = match self.store.get_history_item(nzo_id)? {
+                None => "No such failed job",
+                Some(h) if h.status != "Failed" => "Only failed jobs can be retried",
+                Some(_) => "Downloaded files are no longer present; use full Retry instead",
+            };
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "postproc_only",
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
+        };
+
+        if job.status != JobStatus::Failed {
+            let reason = format!("Job is {}, not a failed attempt", job.status.as_str());
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "postproc_only",
+                status = %job.status.as_str(),
+                reason = %reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason));
+        }
+
+        if self.active_download_ids.lock().contains(nzo_id)
+            || self.active_postproc_ids.lock().contains(nzo_id)
+        {
+            let reason = "The failed attempt is still shutting down";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "postproc_only",
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
+        }
+
+        if job.published || !work_dir_has_repostprocess_payload(&job.work_dir) {
+            let reason = "Downloaded files are no longer present; use full Retry instead";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %nzo_id,
+                mode = "postproc_only",
+                published = job.published,
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
+        }
+
+        let old_id = job.nzo_id.as_str();
+        let has_new_password = new_password.is_some();
+        let new_id = format!("NZBrush_nzo_{}", uuid::Uuid::new_v4().simple());
+        // Hold `new_id` in `active_download_ids` until runtime cleanup finishes so the
+        // post-processing worker cannot claim `new_id` mid-transition.
+        let dl_claim = {
+            self.active_download_ids.lock().insert(new_id.clone());
+            RetryDownloadClaimGuard {
+                active_downloads: &self.active_download_ids,
+                nzo_id: new_id.clone(),
+            }
+        };
+
+        self.pending_postproc.lock().remove(old_id);
+        self.clear_clean_resume_cache_for_job(old_id);
+        let dropped_du = self.paused_direct_unpack_cache.lock().remove(old_id);
+        drop(dropped_du);
+
+        if !self.store.rekey_failed_job_for_postproc_retry(
+            old_id,
+            &new_id,
+            new_password.as_deref(),
+        )? {
+            let reason = "No such failed job";
+            tracing::warn!(
+                component = "admin",
+                nzo_id = %old_id,
+                mode = "postproc_only",
+                reason,
+                "Retry refused"
+            );
+            return Ok(RetryOutcome::Refused(reason.into()));
+        }
+
+        self.cancelled_jobs.lock().remove(old_id);
+        self.clear_resume_pause_state(old_id);
+        self.pp_provider_paused_jobs.lock().remove(old_id);
+        {
+            let mut pws = self.indexer_passwords.lock();
+            if let Some(pw) = pws.remove(old_id) {
+                pws.insert(new_id.clone(), pw);
+            }
+        }
+
+        // Remove any stale `_UNPACK_<old_id>` staging left behind by a failed unpack attempt
+        // so post-processing extracts cleanly from the preserved downloaded archives.
+        let old_staging = job.work_dir.join(format!("_UNPACK_{old_id}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&old_staging) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(&old_staging);
+            }
+        }
+
+        tracing::info!(
+            component = "admin",
+            nzo_id = %old_id,
+            mode = "postproc_only",
+            new_nzo_id = %new_id,
+            has_new_password,
+            retry_count = job.retry_count + 1,
+            "Retry accepted"
+        );
+        self.queue_was_active.store(true, Ordering::SeqCst);
+        drop(dl_claim);
+        self.notify_queue();
+        Ok(RetryOutcome::Started(new_id))
+    }
+
+    /// Async wrapper for [`Self::retry_failed_job_postproc_only`] that offloads filesystem
+    /// payload checks and stale staging cleanup onto a blocking worker thread.
+    pub async fn retry_failed_job_postproc_only_async(
+        self: &Arc<Self>,
+        nzo_id: &str,
+        new_password: Option<String>,
+    ) -> Result<RetryOutcome> {
+        let engine = Arc::clone(self);
+        let id = nzo_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            engine.retry_failed_job_postproc_only(&id, new_password)
+        })
+        .await
+        .map_err(|e| NzbError::Storage(format!("Post-processing retry task failed: {e}")))?
     }
 
     /// Whether a History row can be retried right now (see [`Self::retry_job`]).

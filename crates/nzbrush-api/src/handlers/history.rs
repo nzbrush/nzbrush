@@ -122,10 +122,6 @@ pub(super) fn handle_history(
     let archived = flag("archive");
     let failed_only = flag("failed_only");
     let completed_only = flag("completed_only");
-    let cat = params
-        .get("cat")
-        .map(|s| s.as_str())
-        .filter(|s| !s.is_empty() && *s != "*");
     let search = params
         .get("search")
         .map(|s| s.as_str())
@@ -143,20 +139,31 @@ pub(super) fn handle_history(
     };
     let nzo_ids = list_param("nzo_ids");
     let mut statuses = list_param("status");
-    let cats: Option<Vec<String>> = cat.map(|c| {
-        c.split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
-    if failed_only || completed_only {
-        let required = if failed_only { "failed" } else { "completed" };
+    let cats: Option<Vec<String>> = params
+        .get("cat")
+        .map(|c| {
+            c.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != "*")
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    if failed_only {
         statuses = Some(match statuses {
             Some(mut values) => {
-                values.retain(|v| v.eq_ignore_ascii_case(required));
+                values.retain(|v| v.eq_ignore_ascii_case("failed"));
                 values
             }
-            None => vec![required.to_owned()],
+            None => vec!["failed".to_owned()],
+        });
+    }
+    if completed_only {
+        statuses = Some(match statuses {
+            Some(mut values) => {
+                values.retain(|v| v.eq_ignore_ascii_case("completed"));
+                values
+            }
+            None => vec!["completed".to_owned()],
         });
     }
     let mut filter = HistoryFilter {
@@ -225,6 +232,7 @@ pub(super) fn handle_history(
             let mut slot = history_to_slot(engine, &row.record);
             slot["loaded"] = json!(row.running);
             slot["retry"] = json!(false);
+            slot["can_repostprocess"] = json!(false);
             slot["action_line"] = json!(row.action_line);
             slot["time_added"] = json!(row.time_added);
             slot["time_added_estimated"] = json!(false);
@@ -308,6 +316,7 @@ fn history_to_slot(engine: &NzbEngine, h: &HistoryRecord) -> Value {
         "archive": h.archived,
         "loaded": false,
         "retry": h.status == "Failed" && engine.history_retry_available(&h.nzo_id),
+        "can_repostprocess": h.status == "Failed" && engine.can_repostprocess_failed_job(&h.nzo_id),
         "stage_log": safe_stage_log,
     });
     if let Some(ref perf) = h.perf_telemetry {
@@ -369,6 +378,34 @@ pub(super) async fn handle_retry(
         );
     };
     let password = params.get("password").cloned().filter(|s| !s.is_empty());
+    let postproc_only = web_api::parse_bool_param(params.get("postproc_only"), false)
+        || web_api::parse_bool_param(params.get("repostprocess"), false);
+    if postproc_only {
+        if uploaded.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "status": false,
+                    "error": "Cannot combine postproc_only with an uploaded NZB file"
+                }),
+            );
+        }
+        return match engine
+            .retry_failed_job_postproc_only_async(nzo_id, password)
+            .await
+        {
+            Ok(RetryOutcome::Started(id)) => {
+                (StatusCode::OK, json!({ "status": true, "nzo_id": id }))
+            }
+            Ok(RetryOutcome::Refused(reason)) => {
+                (StatusCode::OK, json!({ "status": false, "error": reason }))
+            }
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "status": false, "error": e.to_string() }),
+            ),
+        };
+    }
     let sup_with_name = uploaded
         .as_ref()
         .map(|(name, b)| (name.as_str(), b.as_slice()));

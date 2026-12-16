@@ -1021,3 +1021,282 @@ test("SSE bursts refresh only affected views and throttle expensive status reque
   assert.deepEqual(modes, ["queue"]);
   app.stopPolling();
 });
+
+/* ==================== WORKSTREAM 2: QUEUE & HISTORY BATCH / REPOSTPROC TESTS ==================== */
+
+test("queue batch category and priority actions send comma-separated IDs and discard stale completions on identity change", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const calls = [];
+  const toasts = [];
+  let refreshCalls = 0;
+  app.showToast = (...args) => toasts.push(args);
+  app.refreshActiveView = async () => {
+    refreshCalls += 1;
+  };
+  app.apiRequest = async (mode, params, opts) => {
+    calls.push({ mode, params, opts });
+    return { ok: true, data: { status: true, updated: 2, total: 2 } };
+  };
+
+  app.state.authStatus = "authenticated";
+  app.state.cats = ["*", "tv", "movies"];
+  app.state.queue = {
+    noofslots: 2,
+    noofslots_total: 2,
+    bytes_total: 4096,
+    slots: [
+      { nzo_id: "q-1", filename: "Job One", status: "Queued", cat: "*", priority: "Normal", bytes_total: 2048, bytes_downloaded: 0, bytes_left: 2048 },
+      { nzo_id: "q-2", filename: "Job Two", status: "Paused", cat: "tv", priority: "Low", bytes_total: 2048, bytes_downloaded: 0, bytes_left: 2048 },
+    ],
+  };
+  app.state.selectedQueueIds.add("q-1");
+  app.state.selectedQueueIds.add("q-2");
+  getEl("panel-queue").hidden = false;
+  views.renderQueue();
+
+  assert.equal(getEl("queue-selection-bar").hidden, false);
+  assert.match(getEl("q-batch-cat").innerHTML, /value="movies"/);
+  assert.match(getEl("q-batch-prio").innerHTML, /value="1"/);
+
+  // Batch Set Category
+  getEl("q-batch-cat").value = "movies";
+  getEl("btn-q-batch-cat").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].mode, "queue");
+  assert.deepEqual({ ...calls[0].params }, { name: "change_cat", value: "q-1,q-2", value2: "movies" });
+  assert.equal(toasts.length, 1);
+  assert.equal(refreshCalls, 1);
+
+  // Batch Set Priority
+  getEl("q-batch-prio").value = "1";
+  getEl("btn-q-batch-prio").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 2);
+  assert.deepEqual({ ...calls[1].params }, { name: "priority", value: "q-1,q-2", value2: "1" });
+  assert.equal(toasts.length, 2);
+  assert.equal(refreshCalls, 2);
+
+  // Stale mid-flight batch mutation must be discarded on identity change
+  let deferredResolve = null;
+  app.apiRequest = (mode, params, opts) => {
+    calls.push({ mode, params, opts });
+    return new Promise((resolve) => {
+      deferredResolve = resolve;
+    });
+  };
+  getEl("q-batch-prio").value = "2";
+  getEl("btn-q-batch-prio").dispatch("click");
+  assert.ok(deferredResolve);
+  app.clearAllSensitiveState();
+  assert.equal(app.state.selectedQueueIds.size, 0);
+  deferredResolve({ ok: true, data: { status: true, updated: 2, total: 2 } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(toasts.length, 2);
+  assert.equal(refreshCalls, 2);
+});
+
+test("history category filter stays visible and batch retry stops on identity change or HTTP 401", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const toasts = [];
+  const retryCalls = [];
+  let refreshCalls = 0;
+  app.showToast = (...args) => toasts.push(args);
+  app.refreshActiveView = async () => {
+    refreshCalls += 1;
+  };
+
+  getEl("panel-history").hidden = false;
+  app.state.authStatus = "authenticated";
+  app.state.cats = ["*"];
+  app.state.history = {
+    noofslots: 3,
+    noofslots_total: 3,
+    slots: [
+      { nzo_id: "h-done", name: "Done Job", status: "Completed", retry: false, can_repostprocess: false, category: "*", bytes: 100, completed: 1 },
+      { nzo_id: "h-fail-1", name: "Fail One", status: "Failed", retry: true, can_repostprocess: true, category: "tv", bytes: 200, completed: 2 },
+      { nzo_id: "h-fail-2", name: "Fail Two", status: "Failed", retry: true, can_repostprocess: false, category: "tv", bytes: 300, completed: 3 },
+    ],
+  };
+
+  // Only completed entry selected -> Retry Selected is disabled, and category filter stays visible.
+  app.state.selectedHistoryIds.add("h-done");
+  views.renderHistory();
+  assert.equal(getEl("history-cat-filter").hidden, false);
+  assert.equal(getEl("btn-h-batch-retry").disabled, true);
+
+  // Add retryable failed entries -> Retry Selected becomes enabled and retries failed ones while skipping completed.
+  app.state.cats = ["*", "tv"];
+  app.state.selectedHistoryIds.add("h-fail-1");
+  app.state.selectedHistoryIds.add("h-fail-2");
+  views.renderHistory();
+  assert.equal(getEl("history-cat-filter").hidden, false);
+  assert.equal(getEl("btn-h-batch-retry").disabled, false);
+
+  app.apiRequest = async (mode, params) => {
+    if (mode === "retry") {
+      retryCalls.push(params.value);
+      if (params.value === "h-fail-2") return { ok: false, status: 200, error: "Refused" };
+      return { ok: true, data: { status: true, nzo_id: `${params.value}-new` } };
+    }
+    return { ok: true, data: {} };
+  };
+
+  getEl("btn-h-batch-retry").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(retryCalls, ["h-fail-1", "h-fail-2"]);
+  assert.equal(app.state.selectedHistoryIds.has("h-fail-1"), false);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0][0], /1.*1.*1/);
+  assert.equal(refreshCalls, 1);
+
+  // Mid-batch identity change stops immediately without retrying remaining items or toasting.
+  retryCalls.length = 0;
+  app.state.selectedHistoryIds.clear();
+  app.state.selectedHistoryIds.add("h-fail-1");
+  app.state.selectedHistoryIds.add("h-fail-2");
+  views.renderHistory();
+  app.apiRequest = async (mode, params) => {
+    if (mode === "retry") {
+      retryCalls.push(params.value);
+      if (params.value === "h-fail-1") app.clearAllSensitiveState();
+      return { ok: true, data: { status: true, nzo_id: "new" } };
+    }
+    return { ok: true, data: {} };
+  };
+  getEl("btn-h-batch-retry").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(retryCalls, ["h-fail-1"]);
+  assert.equal(toasts.length, 1);
+  assert.equal(refreshCalls, 1);
+
+  // Mid-batch HTTP 401 also stops immediately without retrying remaining items or toasting.
+  retryCalls.length = 0;
+  app.state.authStatus = "authenticated";
+  app.state.history = {
+    noofslots: 2,
+    noofslots_total: 2,
+    slots: [
+      { nzo_id: "h-401-a", name: "Auth A", status: "Failed", retry: true, category: "tv", bytes: 100, completed: 1 },
+      { nzo_id: "h-401-b", name: "Auth B", status: "Failed", retry: true, category: "tv", bytes: 100, completed: 2 },
+    ],
+  };
+  app.state.selectedHistoryIds.add("h-401-a");
+  app.state.selectedHistoryIds.add("h-401-b");
+  views.renderHistory();
+  app.apiRequest = async (mode, params) => {
+    if (mode === "retry") {
+      retryCalls.push(params.value);
+      return { ok: false, status: 401, httpStatus: 401, error: "Unauthorized" };
+    }
+    return { ok: true, data: {} };
+  };
+  getEl("btn-h-batch-retry").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(retryCalls, ["h-401-a"]);
+  assert.equal(getEl("btn-h-batch-retry").disabled, false);
+  assert.equal(toasts.length, 1);
+});
+
+test("postproc-only retry menu action and modal checkbox disable NZB upload and send postproc_only=1", async () => {
+  const { window, getEl, fireDomReady } = createWebUiHarness();
+  fireDomReady();
+  const app = window.NZB_APP;
+  const views = window.NZB_VIEWS_MAIN;
+
+  const apiCalls = [];
+  const toasts = [];
+  let openedMenuItems = null;
+  let openedModalOpts = null;
+
+  app.showToast = (...args) => toasts.push(args);
+  app.refreshActiveView = async () => {};
+  app.openMenu = (_trigger, items) => {
+    openedMenuItems = items.filter(Boolean);
+  };
+  app.openModal = (opts) => {
+    openedModalOpts = opts;
+  };
+  app.apiRequest = async (mode, params, opts) => {
+    apiCalls.push({ mode, params, opts });
+    return { ok: true, data: { status: true, nzo_id: "new-pp-id" } };
+  };
+
+  getEl("panel-history").hidden = false;
+  app.state.authStatus = "authenticated";
+  app.state.history = {
+    noofslots: 2,
+    noofslots_total: 2,
+    slots: [
+      { nzo_id: "h-repp", name: "Archive Job", status: "Failed", retry: true, can_repostprocess: true, category: "*", bytes: 500, completed: 10 },
+      { nzo_id: "h-norepp", name: "Gone Files Job", status: "Failed", retry: true, can_repostprocess: false, category: "*", bytes: 500, completed: 5 },
+    ],
+  };
+  views.renderHistory();
+
+  // Clicking row menu button on can_repostprocess=true exposes "Re-run Post-Processing".
+  const triggerRePP = {
+    dataset: { hAct: "menu", id: "h-repp" },
+    closest(sel) {
+      return sel === "button[data-h-act]" ? this : null;
+    },
+  };
+  getEl("history-body").dispatch("click", { target: triggerRePP });
+  const reppMenuItem = openedMenuItems.find((m) => m.label === "Re-run Post-Processing");
+  assert.ok(reppMenuItem, "expected Re-run Post-Processing menu action");
+  await reppMenuItem.onSelect(triggerRePP);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].mode, "retry");
+  assert.deepEqual({ ...apiCalls[0].params }, { value: "h-repp", postproc_only: 1 });
+
+  // Open Retry with options modal via menu -> checkbox exists, disables NZB file input, sends postproc_only=1 + password.
+  const optsMenuItem = openedMenuItems.find((m) => String(m.label || "").includes("Retry with password"));
+  assert.ok(optsMenuItem);
+  optsMenuItem.onSelect(triggerRePP);
+  assert.ok(openedModalOpts);
+  assert.match(openedModalOpts.bodyEl.innerHTML, /id="retry-postproc-only"/);
+
+  const ppCheck = getEl("retry-postproc-only");
+  const nzbFile = getEl("retry-nzb-file");
+  const pwInput = getEl("retry-pw-input");
+  nzbFile.files = [{ name: "should-be-ignored.nzb", size: 12 }];
+  ppCheck.checked = true;
+  ppCheck.dispatch("change");
+  assert.equal(nzbFile.disabled, true);
+  assert.deepEqual([...nzbFile.files], []);
+
+  pwInput.value = "SecretPass";
+  const confirmAction = openedModalOpts.actions.find((a) => a.id === "modal-confirm-retry");
+  await confirmAction.onClick();
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[1].mode, "retry");
+  assert.deepEqual({ ...apiCalls[1].params }, { value: "h-repp", password: "SecretPass", postproc_only: 1 });
+  assert.equal(apiCalls[1].opts.body, undefined);
+
+  // Clicking row menu on can_repostprocess=false omits "Re-run Post-Processing" and omits modal checkbox.
+  const triggerNoRePP = {
+    dataset: { hAct: "menu", id: "h-norepp" },
+    closest(sel) {
+      return sel === "button[data-h-act]" ? this : null;
+    },
+  };
+  getEl("history-body").dispatch("click", { target: triggerNoRePP });
+  assert.equal(
+    openedMenuItems.some((m) => m.label === "Re-run Post-Processing"),
+    false
+  );
+  const optsNoRePP = openedMenuItems.find((m) => String(m.label || "").includes("Retry with password"));
+  optsNoRePP.onSelect(triggerNoRePP);
+  assert.doesNotMatch(openedModalOpts.bodyEl.innerHTML, /id="retry-postproc-only"/);
+});

@@ -1286,3 +1286,154 @@ async fn propagation_delay_caches_post_dates_refreshes_on_retry_and_prunes_remov
     assert!(eng.select_next_downloadable_job().unwrap().is_none());
     assert!(eng.propagation_post_date_cache.lock().is_empty());
 }
+
+#[tokio::test]
+async fn test_retry_failed_job_postproc_only_preserves_files_and_skips_download() {
+    let eng = TestEngine::new_default();
+    eng.pause_global(None).await;
+    eng.pause_pp();
+
+    let nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;archive.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">pp-only-1@test</segment></segments>
+  </file>
+</nzb>"#;
+    let old_id = eng
+        .add_nzb("pp_only.nzb", nzb.as_bytes(), AddJobOptions::default())
+        .await;
+
+    let mut job = eng.job(&old_id);
+    std::fs::create_dir_all(&job.work_dir).unwrap();
+    let payload_path = job.work_dir.join("archive.rar");
+    std::fs::write(&payload_path, b"downloaded-archive-payload").unwrap();
+    let stale_unpack = job.work_dir.join(format!("_UNPACK_{old_id}"));
+    std::fs::create_dir_all(&stale_unpack).unwrap();
+    std::fs::write(stale_unpack.join("corrupt.bin"), b"bad-extract").unwrap();
+
+    job.status = JobStatus::Failed;
+    job.fail_message = "Wrong password".into();
+    eng.update_job_record(&job).unwrap();
+
+    let hist = HistoryRecord {
+        nzo_id: old_id.clone(),
+        name: job.name.clone(),
+        nzb_name: "pp_only.nzb".into(),
+        category: job.category.clone(),
+        pp: "U".into(),
+        script: String::new(),
+        status: "Failed".into(),
+        fail_message: "Wrong password".into(),
+        bytes: 1024,
+        storage: String::new(),
+        path: job.work_dir.to_string_lossy().into_owned(),
+        completed: 1_700_000_100,
+        download_time: 2,
+        postproc_time: 1,
+        archived: false,
+        stage_log: Vec::new(),
+        retry_count: 0,
+        password: None,
+        failure_url: None,
+        content_hash: String::new(),
+        perf_telemetry: None,
+        stage_timings: None,
+    };
+    eng.upsert_history_record(&hist).unwrap();
+
+    assert!(eng.can_repostprocess_failed_job(&old_id));
+
+    let outcome = eng
+        .retry_failed_job_postproc_only(&old_id, Some("CorrectPw".into()))
+        .unwrap();
+    let new_id = match outcome {
+        RetryOutcome::Started(id) => id,
+        RetryOutcome::Refused(r) => panic!("expected Started, got Refused({r})"),
+    };
+    assert_ne!(new_id, old_id);
+    assert!(eng.get_history_item(&old_id).unwrap().is_none());
+
+    let retried = eng.job(&new_id);
+    assert_eq!(retried.status, JobStatus::Verifying);
+    assert!(!retried.paused);
+    assert_eq!(retried.retry_count, 1);
+    assert_eq!(retried.password.as_deref(), Some("CorrectPw"));
+    assert_eq!(
+        std::fs::read(&payload_path).unwrap(),
+        b"downloaded-archive-payload"
+    );
+    assert!(
+        !stale_unpack.exists(),
+        "stale _UNPACK_<old_id> staging must be cleared"
+    );
+
+    // Must skip download queue and be selectable directly by the post-processing lane.
+    eng.resume_global().await;
+    assert!(eng.select_next_downloadable_job().unwrap().is_none());
+    eng.resume_pp();
+    let (next_pp, _, _) = eng
+        .claim_next_postproc_job(false)
+        .unwrap()
+        .expect("repostprocessed job must be queued for post-processing");
+    assert_eq!(next_pp.nzo_id, new_id);
+}
+
+#[tokio::test]
+async fn test_retry_failed_job_postproc_only_refuses_when_payload_missing_or_symlink_only() {
+    let eng = TestEngine::new_default();
+    eng.pause_global(None).await;
+
+    let nzb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="t@test" date="1700000000" subject="&quot;movie.rar&quot; yEnc (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">pp-miss-1@test</segment></segments>
+  </file>
+</nzb>"#;
+    let old_id = eng
+        .add_nzb("pp_missing.nzb", nzb.as_bytes(), AddJobOptions::default())
+        .await;
+
+    let mut job = eng.job(&old_id);
+    std::fs::create_dir_all(&job.work_dir).unwrap();
+    // Only meta/hidden/zero-byte/stale-unpack files exist -> NOT valid payload.
+    std::fs::write(job.work_dir.join("__nzbrush_job.nzb"), b"<nzb/>").unwrap();
+    std::fs::write(job.work_dir.join(".hidden"), b"hidden").unwrap();
+    std::fs::write(job.work_dir.join("empty.rar"), b"").unwrap();
+    let stale_unpack = job.work_dir.join(format!("_UNPACK_{old_id}"));
+    std::fs::create_dir_all(&stale_unpack).unwrap();
+    std::fs::write(stale_unpack.join("leftover.mkv"), b"stale").unwrap();
+
+    #[cfg(unix)]
+    {
+        let external = eng.base_dir.join("external_secret.bin");
+        std::fs::write(&external, b"do-not-follow").unwrap();
+        std::os::unix::fs::symlink(&external, job.work_dir.join("link.rar")).unwrap();
+    }
+
+    job.status = JobStatus::Failed;
+    job.fail_message = "Unpack failed".into();
+    eng.update_job_record(&job).unwrap();
+
+    assert!(!eng.can_repostprocess_failed_job(&old_id));
+    let refused = eng.retry_failed_job_postproc_only(&old_id, None).unwrap();
+    assert_eq!(
+        refused,
+        RetryOutcome::Refused(
+            "Downloaded files are no longer present; use full Retry instead".into()
+        )
+    );
+    assert_eq!(eng.job(&old_id).status, JobStatus::Failed);
+
+    // Removing work_dir completely also refuses cleanly.
+    std::fs::remove_dir_all(&job.work_dir).unwrap();
+    assert!(!eng.can_repostprocess_failed_job(&old_id));
+    let refused_missing = eng.retry_failed_job_postproc_only(&old_id, None).unwrap();
+    assert_eq!(
+        refused_missing,
+        RetryOutcome::Refused(
+            "Downloaded files are no longer present; use full Retry instead".into()
+        )
+    );
+}

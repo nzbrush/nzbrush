@@ -1181,5 +1181,18 @@
   "No automatic backups yet.": "Nog geen automatische back-ups.",
   "Failed to load auto-backup status.": "Kan status van automatische back-ups niet laden.",
   "Automatic backup completed:": "Automatische back-up voltooid:",
-  "Auto-backup failed": "Automatische back-up mislukt"
+  "Auto-backup failed": "Automatische back-up mislukt",
+  "Batch category": "Batchcategorie",
+  "Set Category": "Categorie instellen",
+  "Batch priority": "Batchprioriteit",
+  "Set Priority": "Prioriteit instellen",
+  "Retry Selected": "Selectie opnieuw proberen",
+  "Updated category for {n} job(s).": "Categorie bijgewerkt voor {n} taak/taken.",
+  "Updated priority for {n} job(s).": "Prioriteit bijgewerkt voor {n} taak/taken.",
+  "Retried {retried} failed job(s).": "{retried} mislukte taak/taken opnieuw gestart.",
+  "Retried {retried} job(s); {skipped} skipped, {failed} failed.": "{retried} taak/taken opnieuw gestart; {skipped} overgeslagen, {failed} mislukt.",
+  "Failed to retry {failed} selected job(s).": "Opnieuw proberen van {failed} geselecteerde taak/taken mislukt.",
+  "Re-run Post-Processing": "Nabewerking opnieuw uitvoeren",
+  "Keep downloaded files and re-run post-processing only": "Gedownloade bestanden behouden en alleen nabewerking opnieuw uitvoeren",
+  "Re-running post-processing for “{name}” (ID: {id})": "Nabewerking wordt opnieuw uitgevoerd voor “{name}” (ID: {id})"
 }
