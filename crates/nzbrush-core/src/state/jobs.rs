@@ -39,9 +39,41 @@ impl StateStore {
         nzb: &NzbDocument,
         source: Option<&str>,
     ) -> Result<bool> {
-        // Ordinary ingestion still performs secret storage outside the writer lock.
-        let locked = if let Some(id) = source {
-            let conn = self.conn.lock();
+        let mut created = Vec::new();
+        let result = self.prepare_and_insert_job(job, nzb, source, &mut created);
+        // The transaction and writer guard have both been dropped here.
+        if !matches!(result, Ok(true)) {
+            self.reclaim_unreferenced_secret_refs(&created);
+        }
+        result
+    }
+
+    fn prepare_and_insert_job(
+        &self,
+        job: &JobRecord,
+        nzb: &NzbDocument,
+        source: Option<&str>,
+        created: &mut Vec<String>,
+    ) -> Result<bool> {
+        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
+        if let Some(pw) = protected_pw
+            .as_ref()
+            .filter(|pw| Some(pw.as_str()) != job.password.as_deref())
+        {
+            created.push(pw.clone());
+        }
+        let hints: Vec<_> = protected_pw.as_deref().into_iter().collect();
+        let nzb_xml = secret_lifecycle::protect_nzb_xml_tracking(
+            self.secret_store.as_deref(),
+            None,
+            &hints,
+            &nzb.to_xml(),
+            &mut Vec::new(),
+            Some(created),
+        )?;
+        let enc = EncodedJob::new(job, protected_pw);
+        let mut conn = self.conn.lock();
+        if let Some(id) = source {
             let allowed:bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM history h JOIN jobs j USING(nzo_id)
                    JOIN job_payloads p USING(nzo_id) WHERE h.nzo_id=?1 AND h.status IN ('Completed','Failed')
@@ -51,20 +83,7 @@ impl StateStore {
             if !allowed {
                 return Ok(false);
             }
-            Some(conn)
-        } else {
-            None
-        };
-        let protected_pw = self.protect_password_for_db(job.password.as_deref())?;
-        let mut ignored = Vec::new();
-        let nzb_xml = self.protect_nzb_xml_with_pw_hint(
-            None,
-            protected_pw.as_deref(),
-            &nzb.to_xml(),
-            &mut ignored,
-        )?;
-        let enc = EncodedJob::new(job, protected_pw);
-        let mut conn = locked.unwrap_or_else(|| self.conn.lock());
+        }
         let tx = conn.transaction().map_err(db_err)?;
         insert_job_row(&tx, &enc)?;
         upsert_job_payload(&tx, &job.nzo_id, &nzb_xml)?;

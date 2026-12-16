@@ -126,6 +126,26 @@ pub(super) fn protect_nzb_xml_reusing(
     nzb_xml: &str,
     reclaim_candidates: &mut Vec<String>,
 ) -> Result<String> {
+    protect_nzb_xml_tracking(
+        secret_store,
+        existing_raw_xml,
+        extra_reuse_refs,
+        nzb_xml,
+        reclaim_candidates,
+        None,
+    )
+}
+
+// Track only freshly allocated references, including partial work if a later
+// metadata write fails. Caller-owned and reused references must survive rollback.
+pub(super) fn protect_nzb_xml_tracking(
+    secret_store: Option<&SecretStore>,
+    existing_raw_xml: Option<&str>,
+    extra_reuse_refs: &[&str],
+    nzb_xml: &str,
+    reclaim_candidates: &mut Vec<String>,
+    mut created: Option<&mut Vec<String>>,
+) -> Result<String> {
     let mut old_xml_refs: HashSet<String> = HashSet::new();
     let mut by_key_existing: HashMap<String, String> = HashMap::new();
     if let Some(raw_old) = existing_raw_xml.filter(|s| !s.is_empty()) {
@@ -187,6 +207,11 @@ pub(super) fn protect_nzb_xml_reusing(
                 }
             }
             let (chosen_ref, _) = ss.reuse_or_put_secret(matched_existing.as_deref(), s)?;
+            if matched_existing.as_ref() != Some(&chosen_ref) {
+                if let Some(refs) = created.as_deref_mut() {
+                    refs.push(chosen_ref.clone());
+                }
+            }
             if !reuse_pool.iter().any(|r| r == &chosen_ref) {
                 reuse_pool.push(chosen_ref.clone());
             }
@@ -858,6 +883,49 @@ mod tests {
         std::fs::read_to_string(secret_store.file_path())
             .map(|text| text.matches(needle).count())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn history_rerun_reclaims_new_secrets_on_conflict_and_insert_failure() {
+        let dir = tempdir().unwrap();
+        let ss = Arc::new(SecretStore::open(dir.path()).unwrap());
+        let store =
+            StateStore::open_with_secret_store(dir.path().join("state.db"), Arc::clone(&ss))
+                .unwrap();
+        let doc = nzb_doc_with_pw(
+            "hash",
+            "meta_secret_8520",
+            vec![nzb_file("a.rar", "mid", 1, 100, 1_700_000_000)],
+        );
+        let mut source = JobRecord::test_new("source", dir.path().join("source"));
+        source.status = JobStatus::Completed;
+        source.password = Some("job_secret_8520".into());
+        store.insert_job(&source, &doc).unwrap();
+        store
+            .upsert_history(&crate::state::HistoryRecord::test_new(
+                "source",
+                "source",
+                "Completed",
+            ))
+            .unwrap();
+
+        // Force a primary key conflict after the eligibility check.
+        assert!(store.insert_history_rerun("source", &source, &doc).is_err());
+        assert!(!store
+            .insert_history_rerun("missing", &source, &doc)
+            .unwrap());
+        for pw in ["meta_secret_8520", "job_secret_8520"] {
+            assert_eq!(count_occurrences_in_credentials(&ss, pw), 1);
+        }
+        assert_eq!(
+            store.get_job("source").unwrap().unwrap().password,
+            source.password
+        );
+        assert!(store
+            .get_job_nzb_xml("source")
+            .unwrap()
+            .unwrap()
+            .contains("meta_secret_8520"));
     }
 
     #[test]
