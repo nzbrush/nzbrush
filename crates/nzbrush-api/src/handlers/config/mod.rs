@@ -31,13 +31,6 @@ fn misc_ok(key: &str, val: impl Serialize) -> (StatusCode, Value) {
     )
 }
 
-fn misc_restart_ok(key: &str, val: impl Serialize) -> (StatusCode, Value) {
-    (
-        StatusCode::OK,
-        json!({ "status": true, "restart_required": true, "config": { "misc": { key: val } } }),
-    )
-}
-
 fn bad_request(msg: impl Into<String>) -> (StatusCode, Value) {
     (
         StatusCode::BAD_REQUEST,
@@ -245,6 +238,11 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
         vec![(keyword.to_owned(), value.to_owned())]
     };
     let result = engine.try_update_config_with(|candidate| {
+        let original_listener = (
+            candidate.host.clone(),
+            candidate.port,
+            candidate.url_base.clone(),
+        );
         let mut reply = json!({"status": true});
         for (key, raw) in &settings {
             let (status, mut body) = apply_misc_setting(candidate, key, raw);
@@ -257,11 +255,21 @@ fn save_misc(engine: &NzbEngine, keyword: &str, value: &str) -> (StatusCode, Val
                 body["restart_required"] = json!(effect == "restart");
             }
             if !batch {
-                return Ok(body);
+                reply = body;
+                break;
             }
             if body["restart_required"] == true {
                 reply["restart_required"] = json!(true);
             }
+        }
+        if original_listener
+            != (
+                candidate.host.clone(),
+                candidate.port,
+                candidate.url_base.clone(),
+            )
+        {
+            reply["restart_required"] = json!(true);
         }
         Ok(reply)
     });
@@ -652,13 +660,13 @@ fn apply_misc_setting(
                 return bad_request("Listen host cannot be empty");
             }
             c.host = h.clone();
-            return misc_restart_ok("host", h);
+            return misc_ok("host", h);
         }
         "port" => {
             if let Ok(p) = value.trim().parse::<u16>() {
                 if p > 0 {
                     c.port = p;
-                    return misc_restart_ok("port", p);
+                    return misc_ok("port", p);
                 }
             }
         }

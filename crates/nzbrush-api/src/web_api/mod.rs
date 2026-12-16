@@ -71,7 +71,7 @@ pub(crate) async fn dispatch_web_api(
         "set_proxy" => handle_set_proxy(engine, params),
         "proxy_explain" => handle_proxy_explain(engine, params),
         "proxy_test" => handle_proxy_test(engine, params).await,
-        "special_meta" => handle_special_meta(cfg),
+        "special_meta" => handle_special_meta(cfg, engine),
         "reset_special" => handle_reset_special(engine, params),
         "browse_dir" => handle_browse_dir(engine, params),
         "get_ui_prefs" => handle_get_ui_prefs(engine),
@@ -804,7 +804,7 @@ pub(crate) fn setting_effect(key: &str, cfg: &Config, engine: &NzbEngine) -> Opt
 }
 
 /// Real Special configuration metadata derived from `Config` defaults and live snapshot.
-fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
+fn handle_special_meta(cfg: &Config, engine: &NzbEngine) -> (StatusCode, Value) {
     let def = Config::with_base_dir(&cfg.admin_dir);
     let items: Vec<Value> = SPECIAL_SETTINGS
         .iter()
@@ -818,7 +818,9 @@ fn handle_special_meta(cfg: &Config) -> (StatusCode, Value) {
                 "default": default,
                 "current": current,
                 "is_default": is_default,
-                "effect": spec.effect,
+                "effect": if spec.effect == "restart_on_decrease" && cfg.max_open_file_handles < engine.live_open_handles_capacity() {
+                    "restart"
+                } else { spec.effect },
                 "description": spec.description,
                 "support": "supported",
             })

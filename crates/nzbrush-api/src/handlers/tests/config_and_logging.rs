@@ -958,6 +958,14 @@ async fn special_timing_matches_live_capacity_and_reset() {
         assert_eq!(body["effect"], effect, "{key}: {body}");
         assert_eq!(body["restart_required"], effect == "restart");
     }
+    let meta = api.get_json("mode=special_meta").await;
+    let item = meta["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "max_open_file_handles")
+        .unwrap();
+    assert_eq!(item["effect"], "restart");
     let reset = api
         .post_json("mode=reset_special&key=max_open_file_handles")
         .await;
@@ -987,4 +995,32 @@ async fn batch_line_speed_survives_restart_without_temporary_percentage() {
     assert_eq!(saved.speedlimit_percent, None);
     let restarted = NzbEngine::new(saved).unwrap();
     assert_eq!(restarted.diagnostics().bandwidth_limit_bps, 4 << 20);
+}
+
+#[tokio::test]
+async fn listener_restart_only_when_settings_change() {
+    let api = TestApiHarness::new(false).await;
+    let cfg = api.engine.config_snapshot();
+    let form = json!([
+        ["host", cfg.host],
+        ["port", cfg.port.to_string()],
+        ["url_base", cfg.url_base],
+        ["language", "ja"]
+    ])
+    .to_string();
+    let reply = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=batch",
+            &[("value", &form)],
+        )
+        .await;
+    assert_eq!(reply["status"], true);
+    assert_ne!(reply["restart_required"], true);
+    let reply = api
+        .post_form_json(
+            "mode=set_config&section=misc&keyword=url_base",
+            &[("value", "/new-base")],
+        )
+        .await;
+    assert_eq!(reply["restart_required"], true);
 }
