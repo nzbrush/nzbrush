@@ -244,7 +244,10 @@ pub struct PoolPipelineTelemetry {
     pub backpressure_active_us: u64,
     pub max_first_byte_rtt_ewma_us: u64,
     pub max_sojourn_ewma_us: u64,
-    /// Response bytes read by speculative copies, including interrupted reads.
+    /// Logged as `hedge_copy_wire_bytes`. Counts NNTP response bytes read by
+    /// speculative copies, including winners and interrupted reads. Excludes
+    /// original requests even when they lose. Kept under its original Rust
+    /// field name for compatibility. This does not measure wasted bandwidth.
     pub hedge_extra_wire_bytes: u64,
 }
 

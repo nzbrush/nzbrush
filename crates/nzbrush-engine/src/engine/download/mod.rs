@@ -850,7 +850,7 @@ impl NzbEngine {
             hedges_won = telemetry.hedges_won,
             hedge_estimated_bytes = telemetry.hedge_estimated_bytes,
             hedge_first_win_ms = telemetry.hedge_first_win_ms,
-            hedge_extra_wire_bytes = nntp_tel.hedge_extra_wire_bytes,
+            hedge_copy_wire_bytes = nntp_tel.hedge_extra_wire_bytes,
             last_1pct_ms = telemetry.tail.last_1pct_ms,
             last_16_articles_ms = telemetry.tail.last_16_articles_ms,
             article_latency_samples = telemetry.tail.samples,
