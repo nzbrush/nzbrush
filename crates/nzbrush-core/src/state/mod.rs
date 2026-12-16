@@ -588,6 +588,9 @@ impl StateStore {
                 indexer_password TEXT
             );
 
+            CREATE INDEX IF NOT EXISTS idx_published_work_dir ON jobs(work_dir)
+                WHERE published=1 AND status='Completed';
+
             CREATE TABLE IF NOT EXISTS job_payloads (
                 nzo_id TEXT PRIMARY KEY,
                 nzb_xml TEXT NOT NULL,

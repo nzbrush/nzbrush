@@ -672,26 +672,27 @@ impl StateStore {
             if fname.starts_with('.') || fname.starts_with("_UNPACK_") {
                 continue;
             }
-            let is_owned = owned_dirs.contains(&path)
-                || owned_dirs.contains(&sql::normalize_work_dir_path(&path));
-            if is_owned {
+            if owned_dirs.contains(&path) {
                 continue;
             }
-            // A crash after publication but before scratch cleanup leaves an
-            // intact __nzbrush_job.nzb. queue_repair may already have moved
-            // that job to Completed. Match both its ID and its directory,
-            // without loading terminal payloads or deleting any files.
-            let published_dir = self
-                .read_conn()
-                .query_row(
-                    "SELECT work_dir FROM jobs WHERE nzo_id=?1 AND published=1 AND status='Completed'",
-                    params![fname],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            if published_dir.is_some_and(|dir| {
-                sql::normalize_work_dir_path(Path::new(&dir)) == sql::normalize_work_dir_path(&path)
+            let normalized = sql::normalize_work_dir_path(&path);
+            if owned_dirs.contains(&normalized) {
+                continue;
+            }
+            // Retry rekeys the job but keeps its original scratch directory.
+            // Check the published path directly, retaining the ID lookup for
+            // aliases (e.g. the download root changed from a symlink).
+            let published_dirs = query_rows(
+                &self.read_conn(),
+                "SELECT work_dir FROM jobs WHERE published=1 AND status='Completed'
+                 AND work_dir IN (?1, ?2)
+                 UNION ALL
+                 SELECT work_dir FROM jobs WHERE nzo_id=?3 AND published=1 AND status='Completed'",
+                params![path.to_string_lossy(), normalized.to_string_lossy(), fname],
+                |row| row.get::<_, String>(0),
+            )?;
+            if published_dirs.iter().any(|dir| {
+                Path::new(dir) == path || sql::normalize_work_dir_path(Path::new(dir)) == normalized
             }) {
                 continue;
             }

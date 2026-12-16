@@ -1702,6 +1702,42 @@ fn auto_backup_last_run_persists_in_state_meta_across_reopen() {
 }
 
 #[test]
+fn queue_repair_does_not_reimport_published_retry_under_original_id() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let downloads = dir.path().join("downloads");
+    let work = downloads.join("NZBrush_nzo_old");
+    std::fs::create_dir_all(&work).unwrap();
+    let xml = br#"<nzb><file poster="p" date="1700000000" subject="a.bin yEnc (1/1)">
+      <groups><group>alt.test</group></groups><segments>
+      <segment bytes="100" number="1">a@test.invalid</segment></segments></file></nzb>"#;
+    let doc = crate::nzb::parse_nzb(xml, true).unwrap().document;
+    let marker = work.join("__nzbrush_job.nzb");
+    std::fs::write(&marker, xml).unwrap();
+    let job = JobRecord {
+        status: JobStatus::Failed,
+        content_hash: doc.content_hash.clone(),
+        ..JobRecord::test_new("NZBrush_nzo_old", work)
+    };
+    store.insert_job(&job, &doc).unwrap();
+    let id = "NZBrush_nzo_retry";
+    assert!(store.rekey_failed_job_for_retry(&job.nzo_id, id).unwrap());
+    let mut retry = store.get_job(id).unwrap().unwrap();
+    retry.status = JobStatus::RunningScript;
+    retry.published = true;
+    store.update_job(&retry).unwrap();
+    let report = store.queue_repair(&downloads).unwrap();
+    assert_eq!(report.finalized_published_jobs, 1);
+    assert!(report.recovered_orphans.is_empty());
+    assert!(store
+        .queue_repair(&downloads)
+        .unwrap()
+        .recovered_orphans
+        .is_empty());
+    assert_eq!(std::fs::read(marker).unwrap(), xml);
+}
+
+#[test]
 fn orphan_scan_skips_only_matching_published_scratch_after_recovery() {
     let dir = tempdir().unwrap();
     let store = StateStore::open(dir.path().join("state.db")).unwrap();
