@@ -188,8 +188,14 @@
     ["ko", "한국어"],
     ["ru", "Русский"],
     ["es", "Español"],
+    ["de", "Deutsch"],
+    ["fr", "Français"],
+    ["nl", "Nederlands"],
+    ["pt", "Português"],
+    ["it", "Italiano"],
+    ["th", "ไทย"],
   ];
-  const locales = { en: "en-US", zh: "zh-CN", "zh-TW": "zh-TW", ja: "ja-JP", ko: "ko-KR", ru: "ru-RU", es: "es-ES" };
+  const locales = { en: "en-US", zh: "zh-CN", "zh-TW": "zh-TW", ja: "ja-JP", ko: "ko-KR", ru: "ru-RU", es: "es-ES", de: "de-DE", fr: "fr-FR", nl: "nl-NL", pt: "pt-BR", it: "it-IT", th: "th-TH" };
 
   function normalize(value) {
     const tag = String(value || "").trim().replaceAll("_", "-").toLowerCase();

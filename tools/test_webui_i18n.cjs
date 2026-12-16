@@ -38,6 +38,12 @@ test("locale aliases, interpolation and user data", () => {
   assert.equal(i18n.normalize("zh_CN"), "zh");
   assert.equal(i18n.normalize("zh-Hant-HK"), "zh-TW");
   assert.equal(i18n.normalize("es-MX"), "es");
+  assert.equal(i18n.normalize("de-AT"), "de");
+  assert.equal(i18n.normalize("fr-CA"), "fr");
+  assert.equal(i18n.normalize("nl-BE"), "nl");
+  assert.equal(i18n.normalize("pt-BR"), "pt");
+  assert.equal(i18n.normalize("it-CH"), "it");
+  assert.equal(i18n.normalize("th-TH"), "th");
   assert.equal(i18n.normalize("unsupported"), "en");
   for (const [lang] of i18n.languages) {
     window.NZB_PREFS = { get: () => ({ lang }) };

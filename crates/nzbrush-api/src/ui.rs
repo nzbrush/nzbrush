@@ -101,6 +101,18 @@ const LOCALES: &str = concat!(
     include_str!("../ui/locales/ru.json"),
     ",es:",
     include_str!("../ui/locales/es.json"),
+    ",de:",
+    include_str!("../ui/locales/de.json"),
+    ",fr:",
+    include_str!("../ui/locales/fr.json"),
+    ",nl:",
+    include_str!("../ui/locales/nl.json"),
+    ",pt:",
+    include_str!("../ui/locales/pt.json"),
+    ",it:",
+    include_str!("../ui/locales/it.json"),
+    ",th:",
+    include_str!("../ui/locales/th.json"),
     "};"
 );
 
@@ -133,6 +145,12 @@ fn html_language(value: &str) -> &'static str {
         Some("ko") => "ko",
         Some("ru") => "ru",
         Some("es") => "es",
+        Some("de") => "de",
+        Some("fr") => "fr",
+        Some("nl") => "nl",
+        Some("pt") => "pt",
+        Some("it") => "it",
+        Some("th") => "th",
         _ => "en",
     }
 }
@@ -238,6 +256,12 @@ mod tests {
             ("ko", "ko"),
             ("ru", "ru"),
             ("es-MX", "es"),
+            ("de-AT", "de"),
+            ("fr-CA", "fr"),
+            ("nl-BE", "nl"),
+            ("pt-BR", "pt"),
+            ("it-CH", "it"),
+            ("th-TH", "th"),
             (r#"x" onclick="x"#, "en"),
         ] {
             assert_eq!(html_language(input), expected);
@@ -266,6 +290,12 @@ mod tests {
             ("ko", include_str!("../ui/locales/ko.json")),
             ("ru", include_str!("../ui/locales/ru.json")),
             ("es", include_str!("../ui/locales/es.json")),
+            ("de", include_str!("../ui/locales/de.json")),
+            ("fr", include_str!("../ui/locales/fr.json")),
+            ("nl", include_str!("../ui/locales/nl.json")),
+            ("pt", include_str!("../ui/locales/pt.json")),
+            ("it", include_str!("../ui/locales/it.json")),
+            ("th", include_str!("../ui/locales/th.json")),
         ] {
             let catalog: Catalog = serde_json::from_str(json).unwrap();
             assert!(LOCALES.contains(json), "missing bundle for {lang}");
