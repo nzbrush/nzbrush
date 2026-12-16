@@ -494,6 +494,19 @@ impl DownloadPipelineTelemetry {
             };
 
         DownloadPerfSnapshot {
+            tail: nzbrush_core::state::DownloadTailTelemetry {
+                last_1pct_ms: self.tail.last_1pct_ms,
+                last_16_articles_ms: self.tail.last_16_articles_ms,
+                article_latency_samples: self.tail.samples,
+                article_latency_p50_ms: self.tail.p50_ms,
+                article_latency_p95_ms: self.tail.p95_ms,
+                article_latency_p99_ms: self.tail.p99_ms,
+                slowest_article_ms: self.tail.slowest_ms,
+                hedges_sent: self.hedges_sent,
+                hedges_won: self.hedges_won,
+                hedge_first_win_ms: self.hedge_first_win_ms,
+                hedge_copy_wire_bytes: self.nntp_pipeline.hedge_extra_wire_bytes,
+            },
             last_article_received_ms,
             last_request_finished_ms,
             network_drain_ms,

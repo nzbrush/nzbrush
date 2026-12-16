@@ -1,8 +1,27 @@
 use serde::{Deserialize, Serialize};
 
+/// Final download stream only. Older history entries have no tail report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadTailTelemetry {
+    pub last_1pct_ms: Option<u64>,
+    pub last_16_articles_ms: Option<u64>,
+    pub article_latency_samples: u64,
+    pub article_latency_p50_ms: u64,
+    pub article_latency_p95_ms: u64,
+    pub article_latency_p99_ms: u64,
+    pub slowest_article_ms: u64,
+    pub hedges_sent: usize,
+    pub hedges_won: usize,
+    pub hedge_first_win_ms: Option<u64>,
+    pub hedge_copy_wire_bytes: u64,
+}
+
 /// Millisecond-resolution job performance telemetry persisted on [`super::HistoryRecord`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobPerfTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<DownloadTailTelemetry>,
     #[serde(default)]
     pub last_article_received_ms: Option<u64>,
     #[serde(default)]

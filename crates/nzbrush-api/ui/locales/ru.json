@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "Скрипт перед добавлением в очередь отклонил это задание.",
   "The pre-queue script marked this job as failed. See History.": "Скрипт перед добавлением в очередь отметил это задание как неудавшееся. См. историю.",
   "Already queued or history entry unavailable.": "Задание уже в очереди или запись истории недоступна.",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "Скачать «{name}» ещё раз как новое задание? Исходная запись останется в истории."
+  "Download “{name}” again as a new job? The original history entry will be kept.": "Скачать «{name}» ещё раз как новое задание? Исходная запись останется в истории.",
+  "Performance": "Производительность",
+  "Compare performance": "Сравнить производительность",
+  "Last valid article to completion": "От последнего корректного сегмента до завершения",
+  "Last 1%": "Последний 1 %",
+  "Last 16 articles": "Последние 16 сегментов",
+  "Article latency": "Задержка сегментов",
+  "Slowest article": "Самый медленный сегмент",
+  "Hedges won / sent": "Дублирующие запросы выиграно / отправлено",
+  "Hedge response bytes": "Получено дубликатами",
+  "First winning copy latency": "Задержка первой выигравшей копии",
+  "Disk write P95": "Запись на диск P95",
+  "Direct Unpack drain": "Завершение прямой распаковки",
+  "PAR2 reread": "Повторное чтение PAR2",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "Этапы могут пересекаться. Метрики конца загрузки и задержки относятся к последнему сеансу загрузки."
 }

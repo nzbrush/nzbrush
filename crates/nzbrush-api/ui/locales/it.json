@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "Lo script di pre-accodamento ha rifiutato questa attività.",
   "The pre-queue script marked this job as failed. See History.": "Lo script di pre-accodamento ha contrassegnato questa attività come non riuscita. Consulta la cronologia.",
   "Already queued or history entry unavailable.": "Già in coda o voce della cronologia non disponibile.",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "Scaricare di nuovo «{name}» come nuova attività? La voce originale resterà nella cronologia."
+  "Download “{name}” again as a new job? The original history entry will be kept.": "Scaricare di nuovo «{name}» come nuova attività? La voce originale resterà nella cronologia.",
+  "Performance": "Prestazioni",
+  "Compare performance": "Confronta prestazioni",
+  "Last valid article to completion": "Dall’ultimo articolo valido al completamento",
+  "Last 1%": "Ultimo 1%",
+  "Last 16 articles": "Ultimi 16 articoli",
+  "Article latency": "Latenza articoli",
+  "Slowest article": "Articolo più lento",
+  "Hedges won / sent": "Richieste duplicate vincenti / inviate",
+  "Hedge response bytes": "Dati ricevuti dalle copie",
+  "First winning copy latency": "Latenza della prima copia vincente",
+  "Disk write P95": "Scrittura su disco P95",
+  "Direct Unpack drain": "Fine estrazione diretta",
+  "PAR2 reread": "Rilettura PAR2",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "Le fasi possono sovrapporsi. Le misure finali e di latenza riguardano l’ultima sessione di download."
 }

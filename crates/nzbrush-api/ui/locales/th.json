@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "สคริปต์ก่อนเข้าคิวปฏิเสธงานนี้",
   "The pre-queue script marked this job as failed. See History.": "สคริปต์ก่อนเข้าคิวระบุว่างานนี้ล้มเหลว โปรดดูประวัติ",
   "Already queued or history entry unavailable.": "อยู่ในคิวแล้วหรือไม่พบรายการในประวัติ",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "ดาวน์โหลด “{name}” อีกครั้งเป็นงานใหม่หรือไม่ รายการเดิมจะยังอยู่ในประวัติ"
+  "Download “{name}” again as a new job? The original history entry will be kept.": "ดาวน์โหลด “{name}” อีกครั้งเป็นงานใหม่หรือไม่ รายการเดิมจะยังอยู่ในประวัติ",
+  "Performance": "ประสิทธิภาพ",
+  "Compare performance": "เปรียบเทียบประสิทธิภาพ",
+  "Last valid article to completion": "จากส่วนสุดท้ายที่ถูกต้องจนเสร็จ",
+  "Last 1%": "1% สุดท้าย",
+  "Last 16 articles": "16 ส่วนสุดท้าย",
+  "Article latency": "เวลาแฝงของส่วน",
+  "Slowest article": "ส่วนที่ช้าที่สุด",
+  "Hedges won / sent": "คำขอซ้ำที่ชนะ / ส่ง",
+  "Hedge response bytes": "ข้อมูลที่ได้รับจากคำขอซ้ำ",
+  "First winning copy latency": "เวลาแฝงของคำขอซ้ำแรกที่ชนะ",
+  "Disk write P95": "การเขียนดิสก์ P95",
+  "Direct Unpack drain": "ขั้นตอนจบการแตกไฟล์โดยตรง",
+  "PAR2 reread": "การอ่าน PAR2 ซ้ำ",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "แต่ละขั้นตอนอาจซ้อนกัน ข้อมูลช่วงท้ายและเวลาแฝงมาจากเซสชันดาวน์โหลดล่าสุด"
 }

@@ -261,6 +261,11 @@ async fn e2e_perf_telemetry_persists_all_ms_metrics_and_emits_structured_complet
     assert!(perf_a.time_to_complete_wall_ms.unwrap() >= perf_a.time_to_complete_ms.unwrap());
     assert_eq!(perf_a.supplemental_par2_download_ms, 0);
     assert!(perf_a.direct_unpack_ms >= 1);
+    let tail = perf_a.tail.expect("download tail report");
+    assert!(tail.article_latency_samples > 0);
+    assert!(tail.last_1pct_ms.is_some());
+    assert!(tail.last_16_articles_ms.is_some());
+    assert!(tail.article_latency_p99_ms <= tail.slowest_article_ms);
     assert!(perf_a.direct_unpack_bytes_per_sec > 0);
     assert!(perf_a.direct_unpack_queued_peak_vols >= 2);
     assert!(perf_a.direct_unpack_queued_peak_bytes > 0);

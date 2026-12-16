@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "入队前脚本拒绝了此任务。",
   "The pre-queue script marked this job as failed. See History.": "入队前脚本已将此任务标记为失败，请查看历史记录。",
   "Already queued or history entry unavailable.": "相同任务已在队列中，或原历史记录已不可用。",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "要新建任务重新下载“{name}”吗？原历史记录将保留。"
+  "Download “{name}” again as a new job? The original history entry will be kept.": "要新建任务重新下载“{name}”吗？原历史记录将保留。",
+  "Performance": "性能详情",
+  "Compare performance": "性能对比",
+  "Last valid article to completion": "最后一个有效分段至完成",
+  "Last 1%": "最后 1%",
+  "Last 16 articles": "最后 16 个分段",
+  "Article latency": "分段延迟",
+  "Slowest article": "最慢分段",
+  "Hedges won / sent": "推测请求获胜数 / 发出数",
+  "Hedge response bytes": "推测请求接收量",
+  "First winning copy latency": "首个获胜副本耗时",
+  "Disk write P95": "磁盘写入 P95",
+  "Direct Unpack drain": "流式解压收尾",
+  "PAR2 reread": "PAR2 重读量",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "各阶段可能重叠。尾段和延迟指标仅统计最后一次下载会话。"
 }

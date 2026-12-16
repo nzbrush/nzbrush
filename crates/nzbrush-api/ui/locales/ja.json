@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "キュー追加前のスクリプトがこのジョブを拒否しました。",
   "The pre-queue script marked this job as failed. See History.": "キュー追加前のスクリプトがこのジョブを失敗として記録しました。履歴を確認してください。",
   "Already queued or history entry unavailable.": "すでにキューにあるか、履歴が利用できません。",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "「{name}」を新しいジョブとして再ダウンロードしますか？元の履歴は残ります。"
+  "Download “{name}” again as a new job? The original history entry will be kept.": "「{name}」を新しいジョブとして再ダウンロードしますか？元の履歴は残ります。",
+  "Performance": "パフォーマンス詳細",
+  "Compare performance": "パフォーマンスの比較",
+  "Last valid article to completion": "最後の有効な記事から完了まで",
+  "Last 1%": "最後の 1%",
+  "Last 16 articles": "最後の 16 記事",
+  "Article latency": "記事の応答時間",
+  "Slowest article": "最も遅い記事",
+  "Hedges won / sent": "先に成功した複製要求 / 送信数",
+  "Hedge response bytes": "複製要求の受信量",
+  "First winning copy latency": "最初に成功した複製の応答時間",
+  "Disk write P95": "ディスク書き込み P95",
+  "Direct Unpack drain": "直接展開の終了処理",
+  "PAR2 reread": "PAR2 再読み込み量",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "各段階は重なる場合があります。終盤と遅延の指標は最後のダウンロードセッションのみが対象です。"
 }

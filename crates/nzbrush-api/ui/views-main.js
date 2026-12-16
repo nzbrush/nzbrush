@@ -1116,6 +1116,69 @@
   }
 
   /* ==================== HISTORY ==================== */
+  // Use the same measurements for one job and for cross-page comparisons.
+  // Only keep non-sensitive fields needed by the selection bar.
+  function historyPerformance(items) {
+    const compare = items.length === 2;
+    const ms = (n) => n >= 1000 ? (n / 1000).toFixed(3) + " s" : n + " ms";
+    const rows = [];
+    function metric(label, read, format = ms) {
+      const values = items.map((item) => {
+        const perf = item.perf_telemetry || {};
+        return read(perf, perf.tail || {}, item);
+      });
+      if (values.every(v => v == null)) return;
+      const cells = values.map(v => `<dd>${v == null ? "—" : esc(format(v))}</dd>`).join("");
+      rows.push(`<div><dt>${esc(label)}</dt>${cells}</div>`);
+    }
+    if (compare) {
+      metric(I18N.t("Size"), (_, __, item) => item.bytes, n => I18N.formatBytes(n));
+      metric(I18N.t("Download"), (_, __, item) => item.download_time, n => I18N.formatDuration(n));
+    }
+    metric(I18N.t("perfWall"), p => p.last_article_received_ms != null ? p.time_to_complete_wall_ms : null);
+    metric(I18N.t("postProcessing"), p => p.postproc_total_ms);
+    metric(I18N.t("perfPercent"), (_, t) => t.last_1pct_ms);
+    metric(I18N.t("perfLast16"), (_, t) => t.last_16_articles_ms);
+    for (const pct of [50, 95, 99]) {
+      metric(I18N.t("perfLatency") + " P" + pct, (_, t) => t.article_latency_samples ? t["article_latency_p" + pct + "_ms"] : null);
+    }
+    metric(I18N.t("perfSlowest"), (_, t) => t.article_latency_samples ? t.slowest_article_ms : null);
+    metric(I18N.t("perfHedges"), (_, t) => t.hedges_sent == null ? null : t.hedges_won + " / " + t.hedges_sent, String);
+    metric(I18N.t("perfWire"), (_, t) => t.hedge_copy_wire_bytes, n => I18N.formatBytes(n));
+    metric(I18N.t("perfFirstWin"), (_, t) => t.hedge_first_win_ms);
+    metric(I18N.t("perfDisk"), p => p.disk_write_p95_ms);
+    metric("SQLite · COMMIT", p => p.db_commit_ms);
+    metric("Direct Unpack", p => p.direct_unpack_ms);
+    metric(I18N.t("perfDrain"), p => p.direct_unpack_drain_ms);
+    metric("PAR2 · " + I18N.t("Download"), p => p.supplemental_par2_download_ms);
+    metric("PAR2 · " + I18N.t("Verify"), p => p.par2_verify_ms);
+    metric(I18N.t("perfReread"), p => p.par2_reread_bytes, n => I18N.formatBytes(n));
+    metric("PAR2 · " + I18N.t("Repair"), p => p.par2_repair_ms);
+    metric(I18N.t("Unpack"), p => p.unpack_ms);
+    metric(I18N.t("Publish"), p => p.publish_ms);
+    metric(I18N.t("Script"), p => p.script_ms);
+    if (!rows.length) return "";
+    const head = compare ? `<div><dt>${esc(I18N.t("Completed"))}</dt>${items.map(item =>
+      `<dd><strong>${esc(item.name)}</strong><br>${esc(I18N.formatTimestamp(item.completed))}</dd>`).join("")}</div>` : "";
+    return `<details class="history-perf${compare ? " paired" : ""}" data-perf="${esc(items[0].nzo_id)}">
+      <summary>${esc(I18N.t(compare ? "perfCompare" : "perfTitle"))}</summary>
+      <p class="muted">${esc(I18N.t("perfNote"))}</p>
+      <dl>${head}${rows.join("")}</dl>
+    </details>`;
+  }
+
+  let lastComparisonHtml = "";
+  function updateComparison(items) {
+    const el = document.getElementById("history-comparison");
+    if (!el) return;
+    const html = items.length === 2 && items.every(Boolean) ? historyPerformance(items) : "";
+    el.hidden = !html;
+    if (html !== lastComparisonHtml) {
+      lastComparisonHtml = html;
+      el.innerHTML = html;
+    }
+  }
+
   function renderHistory() {
     const st = APP.state;
     const panel = document.getElementById("panel-history");
@@ -1147,6 +1210,7 @@
     );
 
     if (!h) {
+      updateComparison([]);
       const loadingHtml = `<tr><td colspan="7" class="muted">${esc(I18N.t("Loading history..."))}</td></tr>`;
       if (tbody && lastHistoryBodyHtml !== loadingHtml) {
         lastHistoryBodyHtml = loadingHtml;
@@ -1181,13 +1245,18 @@
     let retryableSelected = 0;
     for (const id of st.selectedHistoryIds) {
       const cur = slotById.get(id);
-      if (cur) selectedHistoryMeta.set(id, { status: cur.status, retry: !!cur.retry, name: cur.name });
+      if (cur) selectedHistoryMeta.set(id, {
+        nzo_id: id, status: cur.status, retry: !!cur.retry, name: cur.name, completed: cur.completed,
+        bytes: cur.bytes, download_time: cur.download_time, perf_telemetry: cur.perf_telemetry,
+      });
       const meta = cur || selectedHistoryMeta.get(id);
       if (meta && String(meta.status || "").toLowerCase() === "failed" && meta.retry) {
         retryableSelected++;
       }
     }
 
+    updateComparison(st.selectedHistoryIds.size === 2
+      ? Array.from(st.selectedHistoryIds, id => selectedHistoryMeta.get(id)) : []);
     if (selBar) {
       const n = st.selectedHistoryIds.size;
       selBar.hidden = n === 0;
@@ -1265,6 +1334,7 @@
                           <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
                         </div>
                         ${stageTimingsHtml}
+                        ${item.perf_telemetry ? historyPerformance([item]) : ""}
                         <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
                         <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
                         <div>${scriptHtml}</div>
@@ -1308,8 +1378,12 @@
         tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
           savedScroll.set(pre.dataset.scriptlogPre, { top: pre.scrollTop, left: pre.scrollLeft });
         });
+        const openReports = new Set(Array.from(tbody.querySelectorAll("details[data-perf][open]"), el => el.dataset.perf));
         lastHistoryBodyHtml = nextHistoryHtml;
         tbody.innerHTML = nextHistoryHtml;
+        tbody.querySelectorAll("details[data-perf]").forEach(el => {
+          if (openReports.has(el.dataset.perf)) el.open = true;
+        });
         tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
           const pos = savedScroll.get(pre.dataset.scriptlogPre);
           if (pos) {
@@ -2110,6 +2184,7 @@
     lastFilesBodyHtml = null;
     lastHistoryBodyHtml = null;
     historyBatchRetrying = false;
+    updateComparison([]);
     selectedHistoryMeta.clear();
     if (APP.state && APP.state.selectedQueueIds) APP.state.selectedQueueIds.clear();
     if (APP.state && APP.state.selectedHistoryIds) APP.state.selectedHistoryIds.clear();

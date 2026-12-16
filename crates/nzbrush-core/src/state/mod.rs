@@ -11,7 +11,7 @@ mod sql;
 
 pub use batch::{DownloadDbFlushBatch, FileDbFlushUpdate};
 pub use history_page::{HistoryFilter, HistoryPage};
-pub use perf::{JobPerfTelemetry, StageTimings};
+pub use perf::{DownloadTailTelemetry, JobPerfTelemetry, StageTimings};
 pub use records::{IndexerApiQuotaReservation, IndexerApiQuotaStatus};
 pub use segments::FileSegmentSummary;
 

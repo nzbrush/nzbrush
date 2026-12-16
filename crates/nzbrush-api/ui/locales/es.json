@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "El script previo a la cola rechazó esta tarea.",
   "The pre-queue script marked this job as failed. See History.": "El script previo a la cola marcó esta tarea como fallida. Consulta el historial.",
   "Already queued or history entry unavailable.": "Ya está en la cola o la entrada del historial no está disponible.",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "¿Descargar «{name}» de nuevo como una tarea nueva? Se conservará la entrada original del historial."
+  "Download “{name}” again as a new job? The original history entry will be kept.": "¿Descargar «{name}» de nuevo como una tarea nueva? Se conservará la entrada original del historial.",
+  "Performance": "Rendimiento",
+  "Compare performance": "Comparar rendimiento",
+  "Last valid article to completion": "Del último artículo válido al final",
+  "Last 1%": "Último 1 %",
+  "Last 16 articles": "Últimos 16 artículos",
+  "Article latency": "Latencia de artículos",
+  "Slowest article": "Artículo más lento",
+  "Hedges won / sent": "Solicitudes duplicadas ganadoras / enviadas",
+  "Hedge response bytes": "Datos recibidos por las copias",
+  "First winning copy latency": "Latencia de la primera copia ganadora",
+  "Disk write P95": "Escritura en disco P95",
+  "Direct Unpack drain": "Fin de la extracción directa",
+  "PAR2 reread": "Relectura PAR2",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "Las etapas pueden solaparse. Las métricas finales y de latencia corresponden a la última sesión de descarga."
 }

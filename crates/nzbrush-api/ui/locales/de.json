@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "Das Skript vor dem Einreihen hat diesen Auftrag abgelehnt.",
   "The pre-queue script marked this job as failed. See History.": "Das Skript vor dem Einreihen hat diesen Auftrag als fehlgeschlagen markiert. Siehe Verlauf.",
   "Already queued or history entry unavailable.": "Bereits in der Warteschlange oder Verlaufseintrag nicht verfügbar.",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "„{name}“ als neuen Auftrag erneut herunterladen? Der ursprüngliche Verlaufseintrag bleibt erhalten."
+  "Download “{name}” again as a new job? The original history entry will be kept.": "„{name}“ als neuen Auftrag erneut herunterladen? Der ursprüngliche Verlaufseintrag bleibt erhalten.",
+  "Performance": "Leistungsdetails",
+  "Compare performance": "Leistung vergleichen",
+  "Last valid article to completion": "Vom letzten gültigen Artikel bis zum Abschluss",
+  "Last 1%": "Letztes 1 %",
+  "Last 16 articles": "Letzte 16 Artikel",
+  "Article latency": "Artikellatenz",
+  "Slowest article": "Langsamster Artikel",
+  "Hedges won / sent": "Parallelkopien gewonnen / gesendet",
+  "Hedge response bytes": "Antwortdaten der Kopien",
+  "First winning copy latency": "Latenz der ersten schnelleren Kopie",
+  "Disk write P95": "Schreiblatenz P95",
+  "Direct Unpack drain": "Direktentpacken abschließen",
+  "PAR2 reread": "PAR2 erneut gelesen",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "Phasen können sich überschneiden. Endphase und Latenzen beziehen sich auf die letzte Downloadsitzung."
 }

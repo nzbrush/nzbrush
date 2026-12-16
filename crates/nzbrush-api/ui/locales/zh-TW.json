@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "入列前指令碼拒絕了此工作。",
   "The pre-queue script marked this job as failed. See History.": "入列前指令碼已將此工作標記為失敗，請查看歷史記錄。",
   "Already queued or history entry unavailable.": "相同工作已在佇列中，或原歷史記錄已無法使用。",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "要建立新工作重新下載「{name}」嗎？原歷史記錄會保留。"
+  "Download “{name}” again as a new job? The original history entry will be kept.": "要建立新工作重新下載「{name}」嗎？原歷史記錄會保留。",
+  "Performance": "效能詳情",
+  "Compare performance": "效能比較",
+  "Last valid article to completion": "最後一個有效分段至完成",
+  "Last 1%": "最後 1%",
+  "Last 16 articles": "最後 16 個分段",
+  "Article latency": "分段延遲",
+  "Slowest article": "最慢分段",
+  "Hedges won / sent": "推測請求勝出數 / 送出數",
+  "Hedge response bytes": "推測請求接收量",
+  "First winning copy latency": "首個勝出副本耗時",
+  "Disk write P95": "磁碟寫入 P95",
+  "Direct Unpack drain": "串流解壓縮收尾",
+  "PAR2 reread": "PAR2 重讀量",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "各階段可能重疊。尾段和延遲指標僅統計最後一次下載工作階段。"
 }

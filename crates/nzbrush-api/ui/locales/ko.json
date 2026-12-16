@@ -1216,5 +1216,19 @@
   "The pre-queue script rejected this job.": "대기열 추가 전 스크립트가 이 작업을 거부했습니다.",
   "The pre-queue script marked this job as failed. See History.": "대기열 추가 전 스크립트가 이 작업을 실패로 표시했습니다. 기록을 확인하세요.",
   "Already queued or history entry unavailable.": "이미 대기열에 있거나 기록을 사용할 수 없습니다.",
-  "Download “{name}” again as a new job? The original history entry will be kept.": "“{name}”을 새 작업으로 다시 다운로드할까요? 기존 기록은 유지됩니다."
+  "Download “{name}” again as a new job? The original history entry will be kept.": "“{name}”을 새 작업으로 다시 다운로드할까요? 기존 기록은 유지됩니다.",
+  "Performance": "성능 세부 정보",
+  "Compare performance": "성능 비교",
+  "Last valid article to completion": "마지막 유효 조각부터 완료까지",
+  "Last 1%": "마지막 1%",
+  "Last 16 articles": "마지막 16개 조각",
+  "Article latency": "조각 지연 시간",
+  "Slowest article": "가장 느린 조각",
+  "Hedges won / sent": "먼저 성공한 중복 요청 / 전송 수",
+  "Hedge response bytes": "중복 요청 수신량",
+  "First winning copy latency": "첫 우승 복사본의 응답 시간",
+  "Disk write P95": "디스크 쓰기 P95",
+  "Direct Unpack drain": "직접 압축 해제 마무리",
+  "PAR2 reread": "PAR2 다시 읽기",
+  "Stages may overlap. Tail and latency metrics cover the final download session.": "단계가 겹칠 수 있습니다. 마지막 구간과 지연 시간은 최종 다운로드 세션 기준입니다."
 }

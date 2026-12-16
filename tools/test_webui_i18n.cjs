@@ -1570,3 +1570,31 @@ test("queue ETA distinguishes a baseline from measured zero throughput", () => {
       (eta === "—" && getEl("queue-body").innerHTML.includes('data-label="ETA" class="cell-empty">')));
   }
 });
+
+test("history performance shows optional tail metrics and compares two selections across pages", () => {
+  const { window, getEl } = createWebUiHarness();
+  const st = window.NZB_APP.state;
+  st.authStatus = "authenticated";
+  const render = window.NZB_VIEWS_MAIN.renderHistory;
+  const report = getEl("history-comparison");
+  getEl("panel-history").hidden = false;
+  st.history = { slots: [{ nzo_id: "a", name: "A <img>", status: "Completed", bytes: 500, completed: 100,
+    perf_telemetry: { tail: { last_1pct_ms: 987, article_latency_samples: 0, hedges_sent: 3, hedges_won: 2 } } }] };
+  st.expandedHistoryIds.add("a");
+  st.selectedHistoryIds.add("a");
+  render();
+  assert.match(getEl("history-body").innerHTML, /987 ms/);
+  assert.doesNotMatch(getEl("history-body").innerHTML, /Article latency/);
+  assert.equal(report.hidden, true);
+  st.history.slots = [{ nzo_id: "b", name: "B", status: "Completed", bytes: 600, completed: 200 }];
+  st.selectedHistoryIds.add("b");
+  render();
+  assert.equal(report.hidden, false);
+  assert.match(report.innerHTML, /A &lt;img&gt;/);
+  assert.match(report.innerHTML, /<dd>987 ms<\/dd><dd>—<\/dd>/);
+  assert.match(report.innerHTML, /2 \/ 3/);
+  st.selectedHistoryIds.delete("a");
+  render();
+  assert.equal(report.innerHTML, "");
+  assert.equal(report.hidden, true);
+});

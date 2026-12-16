@@ -458,6 +458,13 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
     let now = jiff::Timestamp::now().as_second();
 
     let telemetry = JobPerfTelemetry {
+        tail: Some(nzbrush_core::state::DownloadTailTelemetry {
+            last_1pct_ms: Some(34),
+            hedges_sent: 2,
+            hedges_won: 1,
+            hedge_copy_wire_bytes: 428,
+            ..Default::default()
+        }),
         last_article_received_ms: Some(1840),
         last_request_finished_ms: Some(1845),
         network_drain_ms: 5,
@@ -506,6 +513,11 @@ async fn history_api_exposes_additive_perf_telemetry_preserving_sabnzbd_seconds(
 
         let s_perf = &slots[0];
         assert_eq!(s_perf["nzo_id"], "job-with-perf");
+        assert_eq!(s_perf["perf_telemetry"]["tail"]["last_1pct_ms"], 34);
+        assert_eq!(
+            s_perf["perf_telemetry"]["tail"]["hedge_copy_wire_bytes"],
+            428
+        );
         assert_eq!(s_perf["download_time"], 2);
         assert_eq!(s_perf["postproc_time"], 1);
         assert_eq!(s_perf["postproc_time_ms"], 86);

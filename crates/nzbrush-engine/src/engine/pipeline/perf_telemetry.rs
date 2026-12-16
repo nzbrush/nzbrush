@@ -40,6 +40,7 @@ pub(super) fn build_job_perf_telemetry(
     };
 
     JobPerfTelemetry {
+        tail: dl_perf.map(|d| d.tail),
         last_article_received_ms: dl_perf.and_then(|d| d.last_article_received_ms),
         last_request_finished_ms: dl_perf.and_then(|d| d.last_request_finished_ms),
         network_drain_ms: dl_perf.map_or(0, |d| d.network_drain_ms),
