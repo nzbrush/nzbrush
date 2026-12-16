@@ -1,5 +1,5 @@
 use nzbrush_core::config::{redact_url_secrets, IpVersion, SECRET_MASK};
-use nzbrush_core::state::{HistoryRecord, JobRecord};
+use nzbrush_core::state::{HistoryFilter, JobRecord};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -71,7 +71,7 @@ pub(crate) fn matches_queue_search(j: &JobRecord, raw_query: &str) -> bool {
 
 /// Structured search matcher for history records.
 /// Supports `cat:a,b` / `category:a,b`, `status:completed,failed`, plus plain name/fail-message substrings.
-pub(crate) fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool {
+pub(crate) fn refine_history_search(filter: &mut HistoryFilter, raw_query: &str) {
     let mut text_terms: Vec<String> = Vec::new();
     let mut cats: Vec<String> = Vec::new();
     let mut statuses: Vec<String> = Vec::new();
@@ -94,26 +94,19 @@ pub(crate) fn matches_history_search(h: &HistoryRecord, raw_query: &str) -> bool
         }
     }
 
-    if !cats.is_empty() {
-        let hcat = h.category.to_ascii_lowercase();
-        if !cats.iter().any(|c| c == &hcat) {
-            return false;
+    fn intersect(target: &mut Option<Vec<String>>, terms: Vec<String>) {
+        if terms.is_empty() {
+            return;
+        }
+        if let Some(values) = target {
+            values.retain(|v| terms.iter().any(|t| t.eq_ignore_ascii_case(v)));
+        } else {
+            *target = Some(terms);
         }
     }
-    if !statuses.is_empty() {
-        let hs = h.status.to_ascii_lowercase();
-        if !statuses.iter().any(|s| s == &hs) {
-            return false;
-        }
-    }
-    let name_l = h.name.to_ascii_lowercase();
-    let fail_l = h.fail_message.to_ascii_lowercase();
-    for term in &text_terms {
-        if !name_l.contains(term) && !fail_l.contains(term) {
-            return false;
-        }
-    }
-    true
+    intersect(&mut filter.categories, cats);
+    intersect(&mut filter.statuses, statuses);
+    filter.terms = text_terms;
 }
 
 /// changed the destination away from a previously stored endpoint.

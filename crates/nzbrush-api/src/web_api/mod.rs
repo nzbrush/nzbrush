@@ -4,8 +4,8 @@ mod migrate;
 
 use helpers::resolve_path_within_roots;
 pub(crate) use helpers::{
-    matches_history_search, matches_queue_search, parse_bool_opt, parse_bool_param,
-    parse_ip_version, rehydrate_masked_url,
+    matches_queue_search, parse_bool_opt, parse_bool_param, parse_ip_version,
+    refine_history_search, rehydrate_masked_url,
 };
 use integrations::{
     handle_del_indexer, handle_del_notification, handle_del_rss, handle_del_schedule,

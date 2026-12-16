@@ -347,6 +347,16 @@ async fn active_postproc_rows_merge_into_history_on_both_endpoints() {
         let tv = ep.get_json("mode=history&cat=tv").await;
         assert_eq!(tv["history"]["ppslots"], 0);
         assert_eq!(tv["history"]["noofslots"], 2);
+        let combined = ep
+            .get_json("mode=history&cat=tv,movies&search=category:TV+status:failed+FINAL&limit=1")
+            .await;
+        assert_eq!(slot_ids(&combined, "history"), ["final-1"]);
+        assert_eq!(combined["history"]["noofslots_total"], 5);
+        assert_eq!(combined["history"]["total_bytes"], 1024);
+        let conflict = ep
+            .get_json("mode=history&status=Completed&search=status:FAILED")
+            .await;
+        assert_eq!(conflict["history"]["noofslots"], 0);
         let search = ep.get_json("mode=history&search=active2").await;
         assert_eq!(slot_ids(&search, "history"), [ids[2].clone()]);
     }

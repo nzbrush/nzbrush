@@ -3,10 +3,10 @@ use crate::web_api;
 use axum::http::StatusCode;
 use nzbrush_core::config::{collect_config_secrets, redact_url_secrets, scrub_secrets_in_text};
 use nzbrush_core::is_secret_ref;
-use nzbrush_core::state::{HistoryRecord, HistoryTotals, StageLogEntry};
+use nzbrush_core::state::{HistoryFilter, HistoryRecord, StageLogEntry};
 use nzbrush_engine::engine::{ActiveHistoryRow, NzbEngine, RetryOutcome};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) fn handle_warnings(
@@ -142,25 +142,32 @@ pub(super) fn handle_history(
             .filter(|v| !v.is_empty())
     };
     let nzo_ids = list_param("nzo_ids");
-    let statuses = list_param("status");
+    let mut statuses = list_param("status");
     let cats: Option<Vec<String>> = cat.map(|c| {
         c.split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect()
     });
-    let matches = |h: &HistoryRecord| {
-        (!failed_only || h.status.eq_ignore_ascii_case("failed"))
-            && (failed_only || !completed_only || h.status.eq_ignore_ascii_case("completed"))
-            && cats
-                .as_ref()
-                .is_none_or(|cs| cs.iter().any(|c| h.category.eq_ignore_ascii_case(c)))
-            && search.is_none_or(|q| web_api::matches_history_search(h, q))
-            && nzo_ids.as_ref().is_none_or(|ids| ids.contains(&h.nzo_id))
-            && statuses
-                .as_ref()
-                .is_none_or(|ss| ss.iter().any(|st| h.status.eq_ignore_ascii_case(st)))
+    if failed_only || completed_only {
+        let required = if failed_only { "failed" } else { "completed" };
+        statuses = Some(match statuses {
+            Some(mut values) => {
+                values.retain(|v| v.eq_ignore_ascii_case(required));
+                values
+            }
+            None => vec![required.to_owned()],
+        });
+    }
+    let mut filter = HistoryFilter {
+        categories: cats,
+        statuses,
+        ids: nzo_ids,
+        ..Default::default()
     };
+    if let Some(query) = search {
+        web_api::refine_history_search(&mut filter, query);
+    }
 
     let start: usize = params
         .get("start")
@@ -180,14 +187,14 @@ pub(super) fn handle_history(
     } else {
         engine.active_postproc_history().unwrap_or_default()
     };
-    let active_ids: HashSet<String> = active_rows
+    let active_ids: Vec<String> = active_rows
         .iter()
         .map(|r| r.record.nzo_id.clone())
         .collect();
     let active_total = active_rows.len();
     let active: Vec<ActiveHistoryRow> = active_rows
         .into_iter()
-        .filter(|r| matches(&r.record))
+        .filter(|r| filter.matches(&r.record))
         .collect();
     let ppslots = active.len();
     let active_page: Vec<&ActiveHistoryRow> = active.iter().skip(start).take(limit).collect();
@@ -195,47 +202,21 @@ pub(super) fn handle_history(
     let final_limit = limit.saturating_sub(active_page.len());
 
     let now = jiff::Timestamp::now().as_second();
-    let unfiltered = !failed_only
-        && !completed_only
-        && cat.is_none()
-        && search.is_none()
-        && nzo_ids.is_none()
-        && statuses.is_none();
-    let (items, totals, final_unfiltered) = if sabconnect_history && unfiltered {
-        match engine.recent_history_page(archived, final_start, final_limit, now) {
-            Ok((page, totals)) => {
-                let count = totals.count;
-                (page, totals, count)
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "status": false, "error": e.to_string() }),
-                );
-            }
+    let scope = (!(sabconnect_history && archived)).then_some(archived);
+    // Active attempts take precedence even if their stale terminal row matches a filter.
+    let page = match engine.history_page(scope, &filter, &active_ids, final_start, final_limit, now)
+    {
+        Ok(page) => page,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "status": false, "error": e.to_string() }),
+            );
         }
-    } else {
-        let all_in_view = if sabconnect_history && archived {
-            engine.list_all_history()
-        } else {
-            engine.list_history(archived, false, None, None)
-        }
-        .unwrap_or_default();
-        let final_unfiltered = all_in_view.len();
-        let mut items = all_in_view;
-        // One attempt appears once per response: an active row wins over a stale final row.
-        items.retain(|h| !active_ids.contains(&h.nzo_id) && matches(h));
-        let mut totals = HistoryTotals::default();
-        for item in &items {
-            totals.record(item.completed, item.bytes, now);
-        }
-        let page = items
-            .into_iter()
-            .skip(final_start)
-            .take(final_limit)
-            .collect();
-        (page, totals, final_unfiltered)
     };
+    let totals = page.totals;
+    let final_unfiltered = page.unfiltered;
+    let items = page.rows;
 
     // explicitly omit deprecated fields `completeness`, `meta`, `series`, `id`, `script_log`
     let slots: Vec<Value> = active_page

@@ -163,32 +163,15 @@ impl StateStore {
         limit: usize,
         now: i64,
     ) -> Result<(Vec<HistoryRecord>, HistoryTotals)> {
-        let mut conn = self.read_conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        let filter = if include_archived {
-            ""
-        } else {
-            "WHERE archived = 0"
-        };
-        let ordered = format!("FROM history {filter} ORDER BY completed DESC, nzo_id");
-        let mut totals = HistoryTotals::default();
-        {
-            let mut stmt = tx
-                .prepare(&format!("SELECT completed, bytes {ordered}"))
-                .map_err(db_err)?;
-            let mut rows = stmt.query([]).map_err(db_err)?;
-            while let Some(row) = rows.next().map_err(db_err)? {
-                let bytes: i64 = row.get(1).map_err(db_err)?;
-                totals.record(row.get(0).map_err(db_err)?, bytes as u64, now);
-            }
-        }
-        let sql = format!("SELECT {HISTORY_SELECT_COLS} {ordered} LIMIT ?1 OFFSET ?2");
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let start = i64::try_from(start).unwrap_or(i64::MAX);
-        let page = query_rows(&tx, &sql, params![limit, start], row_to_history)?;
-        tx.commit().map_err(db_err)?;
-        let page = page.into_iter().map(|h| self.resolve_history(h)).collect();
-        Ok((page, totals))
+        let page = self.history_page(
+            (!include_archived).then_some(false),
+            &HistoryFilter::default(),
+            &[],
+            start,
+            limit,
+            now,
+        )?;
+        Ok((page.rows, page.totals))
     }
 
     pub fn list_all_history(&self) -> Result<Vec<HistoryRecord>> {

@@ -1565,3 +1565,111 @@ fn state_store_protects_and_resolves_passwords_via_secret_store() {
         None
     );
 }
+
+#[test]
+fn history_page_filters_totals_and_off_page_materialization() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    // The off-page log has the wrong SQLite type: decoding even one extra row would fail.
+    store
+        .conn
+        .lock()
+        .execute_batch(
+            "INSERT INTO history(nzo_id,name,nzb_name,category,pp,script,status,fail_message,
+          bytes,storage,path,completed,download_time,postproc_time,archived,stage_log_json)
+         VALUES
+         ('a','A_100%','','TV','','','Failed','损坏!',1,'','',4000000,0,0,0,'[]'),
+         ('b','A_100%','','tv','','','Failed','损坏!',2,'','',4000000,0,0,0,'[]'),
+         ('c','A_100%','','tv','','','Failed','损坏!',4,'','',3913600,0,0,0,'[]'),
+         ('d','A_100%','','tv','','','Failed','损坏!',8,'','',3395200,0,0,0,x'01'),
+         ('e','A_100%','','tv','','','Failed','损坏!',16,'','',1408000,0,0,0,'[]'),
+         ('f','A_100%','','tv','','','Failed','损坏!',32,'','',1000000,0,0,0,'[]'),
+         ('g','A_100%','','tv','','','Failed','损坏!',64,'','',1000000,0,0,1,'[]'),
+         ('h','AB100X','','tv','','','Failed','损坏!',128,'','',4000000,0,0,0,'[]');",
+        )
+        .unwrap();
+    let now = 4_000_000;
+    let mut filter = HistoryFilter {
+        terms: vec!["a_100%".into(), "损坏".into()],
+        categories: Some(vec!["Tv".into()]),
+        statuses: Some(vec!["failed".into()]),
+        ..Default::default()
+    };
+    let page = store
+        .history_page(Some(false), &filter, &["a".into()], 0, 2, now)
+        .unwrap();
+    assert_eq!(page.rows[0].nzo_id, "b");
+    assert_eq!(page.rows[1].nzo_id, "c");
+    assert_eq!(page.unfiltered, 7);
+    let t = page.totals;
+    assert_eq!(
+        (t.count, t.bytes, t.day_bytes, t.week_bytes, t.month_bytes),
+        (5, 62, 6, 14, 30)
+    );
+    let tail = store
+        .history_page(None, &filter, &[], usize::MAX, usize::MAX, now)
+        .unwrap();
+    assert!(tail.rows.is_empty());
+    assert_eq!(
+        (tail.totals.count, tail.totals.bytes, tail.unfiltered),
+        (7, 127, 8)
+    );
+    filter.terms.extend(vec!["100".into(); 20]);
+    filter.ids = Some(vec!["b".into(), "a".into(), "G".into()]);
+    let tied = store
+        .history_page(None, &filter, &[], 0, usize::MAX, now)
+        .unwrap();
+    assert_eq!(
+        tied.rows
+            .iter()
+            .map(|r| r.nzo_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    filter.ids = None;
+    assert_eq!(
+        store
+            .history_page(Some(true), &filter, &[], 0, 1, now)
+            .unwrap()
+            .rows[0]
+            .nzo_id,
+        "g"
+    );
+}
+
+#[test]
+#[ignore = "100k-row local comparison against full history materialization"]
+fn history_page_scale_100k() {
+    let dir = tempdir().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    store
+        .conn
+        .lock()
+        .execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000)
+         INSERT INTO history(nzo_id,name,nzb_name,category,pp,script,status,fail_message,
+          bytes,storage,path,completed,download_time,postproc_time)
+         SELECT printf('nzo_%d',i),'Title','','TV','','','Completed','',1024,'','',i,1,0 FROM ids;",
+        )
+        .unwrap();
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let full = store.list_history(false, false, None, None).unwrap();
+        let mut totals = HistoryTotals::default();
+        for r in &full {
+            totals.record(r.completed, r.bytes, 100000);
+        }
+        let legacy = started.elapsed();
+        let started = std::time::Instant::now();
+        let page = store
+            .history_page(Some(false), &HistoryFilter::default(), &[], 200, 20, 100000)
+            .unwrap();
+        let paged = started.elapsed();
+        eprintln!("100k history, start 200, limit 20: full={legacy:?}, paged={paged:?}");
+        assert_eq!(page.rows.len(), 20);
+        assert_eq!(page.rows[0].nzo_id, full[200].nzo_id);
+        assert_eq!(page.totals.count, totals.count);
+        assert_eq!(page.totals.bytes, totals.bytes);
+        assert_eq!(page.totals.day_bytes, totals.day_bytes);
+    }
+}

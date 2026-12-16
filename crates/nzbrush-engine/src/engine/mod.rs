@@ -804,6 +804,19 @@ impl NzbEngine {
             .mark_segments_verified_batch(nzo_id, file_index, updates, delta_job_bytes)
     }
 
+    pub fn history_page(
+        &self,
+        archived: Option<bool>,
+        filter: &nzbrush_core::state::HistoryFilter,
+        excluded: &[String],
+        start: usize,
+        limit: usize,
+        now: i64,
+    ) -> Result<nzbrush_core::state::HistoryPage> {
+        self.store
+            .history_page(archived, filter, excluded, start, limit, now)
+    }
+
     pub fn recent_history_page(
         &self,
         include_archived: bool,
