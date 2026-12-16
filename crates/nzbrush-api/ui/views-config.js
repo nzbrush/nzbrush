@@ -581,7 +581,7 @@
         </div>
         ${uiTable({
           headers: [I18N.t("Provider"), I18N.t("Host:Port"), I18N.t("Status / Live Conns"), I18N.t("Priority / Policy"), I18N.t("Usage & Articles"), I18N.t("Actions")],
-          emptyText: I18N.t("No NNTP providers configured yet (confirmed by server). Use the form below or Setup Wizard to add one."),
+          emptyText: I18N.t("No NNTP providers configured yet. Use the form below or Setup Wizard to add one."),
           rows: servers.map((sv) => {
             const st = sStats[sv.name] || {};
             const live = liveByName[sv.name] || {};

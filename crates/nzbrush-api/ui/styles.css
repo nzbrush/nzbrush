@@ -1507,6 +1507,11 @@ table.kv-table td {
   overflow-wrap: anywhere;
 }
 
+tbody tr:not(.detail-row) > td[colspan].muted {
+  text-align: center;
+  padding-block: 2rem;
+}
+
 tbody tr:nth-child(even) {
   background: var(--zebra);
 }
@@ -2702,7 +2707,7 @@ pre.log-box {
   table.responsive-cards tr:has(> td[colspan]):not(.detail-row) > td {
     display: block;
     text-align: center;
-    padding: 0.5rem 0;
+    padding: 1.5rem 0.5rem;
   }
 
   table.responsive-cards tr:has(> td[colspan]):not(.detail-row) > td::before {
