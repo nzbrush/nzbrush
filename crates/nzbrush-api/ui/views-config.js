@@ -1963,7 +1963,23 @@
     const editingIdxSig = editingIndexer
       ? `${editingIndexer.name}|${editingIndexer.credentialVersion}|${editingIndexer.revision}`
       : "";
-    const curHash = `${I18N.getLang()}|${sec}|${JSON.stringify(cfg)}|${editingServerName}|${editingCatName}|${editingRssName}|${editingIdxSig}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}|${JSON.stringify(st.specialMeta || [])}|${(st.notificationsLog || []).length}|${(st.sessions || []).length}`;
+    const secExtra =
+      sec === "server"
+        ? `${editingServerName}|${st.serverStats ? JSON.stringify(st.serverStats) : ""}|${st.status ? JSON.stringify(st.status.servers || []) : ""}`
+        : sec === "categories"
+        ? `${editingCatName}`
+        : sec === "rss"
+        ? `${editingRssName}|${JSON.stringify(editingRssFilters)}|${rssPreviewData ? JSON.stringify(rssPreviewData) : ""}`
+        : sec === "nzbsearch"
+        ? editingIdxSig
+        : sec === "special"
+        ? JSON.stringify(st.specialMeta || [])
+        : sec === "notify"
+        ? String((st.notificationsLog || []).length)
+        : sec === "general"
+        ? String((st.sessions || []).length)
+        : "";
+    const curHash = `${I18N.getLang()}|${sec}|${lockBanner ? 1 : 0}|${JSON.stringify(cfg)}|${secExtra}`;
     if (lastRenderedSection === sec && lastConfigHash === curHash) return;
     lastRenderedSection = sec;
     lastConfigHash = curHash;

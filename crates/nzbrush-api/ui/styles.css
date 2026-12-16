@@ -1675,6 +1675,25 @@ pre.log-box {
   font-size: 0.78rem;
   white-space: pre-wrap;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.detail-box,
+.detail-box code,
+.field-error,
+#panel-queue .job-title {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.detail-box button,
+.table-wrap thead th,
+.col-actions,
+.row-actions,
+.action-group {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* -------------------------------------------------------------- modal -- */

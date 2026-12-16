@@ -450,6 +450,11 @@
     );
   }
 
+  let lastQueueBodyHtml = null;
+  let lastFilesBodyHtml = null;
+  let lastHistoryBodyHtml = null;
+  let lastWizardRenderKey = null;
+
   function renderQueue() {
     const st = APP.state;
     const panel = document.getElementById("panel-queue");
@@ -470,7 +475,11 @@
     });
 
     if (!q) {
-      if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(I18N.t("Loading queue..."))}</td></tr>`;
+      const loadingHtml = `<tr><td colspan="8" class="muted">${esc(I18N.t("Loading queue..."))}</td></tr>`;
+      if (tbody && lastQueueBodyHtml !== loadingHtml) {
+        lastQueueBodyHtml = loadingHtml;
+        tbody.innerHTML = loadingHtml;
+      }
       return;
     }
 
@@ -505,102 +514,106 @@
     });
 
     if (tbody) {
-      if (!slots.length) {
-        const ppJobs = Number(q.pp_waiting || 0) + Number(q.pp_running || 0);
-        const msg =
-          totalCount > 0
-            ? I18N.t("No queue jobs match the current search/category filter.")
-            : ppJobs > 0
-            ? I18N.t("Queue empty. Post-processing {n} jobs (see History).", { n: ppJobs })
-            : I18N.t("Queue is empty (confirmed by server).");
-        tbody.innerHTML = `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
-      } else {
-        tbody.innerHTML = slots
-          .map((s) => {
-            const checked = st.selectedQueueIds.has(s.nzo_id);
-            const activity = s.activity || s.status;
-            const stage = I18N.stageLabel(activity);
-            const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing", "Fetching"].includes(activity);
-            const pillClass =
-              s.status === "Paused"
-                ? "warn"
-                : s.status === "Downloading" || s.status === "Fetching" || s.status === "Extracting" || s.status === "Verifying" || s.status === "Repairing"
-                ? "info"
-                : s.status === "Failed"
-                ? "danger"
-                : "";
-            const total = s.bytes_total;
-            const done = s.bytes_downloaded;
-            const left = s.bytes_left;
-            const unknownTotal = !(total > 0);
-            const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
-            const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
-              ? I18N.formatSpeed(s.payloadBps) : "—";
-            let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
-            // An ETA only means something for a job that will actually move; paused and
-            // waiting rows show a dash instead of "Unknown".
-            let etaText = "";
-            if (showTransferProgress) {
-              progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
-                pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total),
-              });
-              if (!unknownTotal && left <= 0) etaText = "0:00:00";
-              else if (!unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
-              else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
-            }
-            const prio = String(s.priority || "Normal");
-            const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(I18N.priority(prio))}</span>` : "";
-            const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
-            const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
-            const isPaused = s.status === "Paused";
-            // A PAR2 volume fetch belongs to post-processing: it can be aborted, not paused,
-            // moved or deleted from the queue.
-            const isFetching = s.status === "Fetching";
-            const name = esc(s.filename);
-            const menuKey = `q:${s.nzo_id}`;
-            const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
-            const actionsHtml = isFetching
-              ? menuBtn
-              : `${
-                  isPaused
-                    ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("resumeDownloads"))} ${name}" title="${esc(I18N.t("resumeDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
-                    : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("pauseDownloads"))} ${name}" title="${esc(I18N.t("pauseDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
-                }${menuBtn}`;
-            const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
-            const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
-            const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
-            return `
-              <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
-                <td data-label="${esc(I18N.t("Select"))}">
-                  <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
-                </td>
-                <td data-label="${esc(I18N.t("Job"))}">
-                  <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
-                  ${meta ? `<div class="job-meta">${meta}</div>` : ""}
-                  ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
-                </td>
-                <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
-                <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
-                <td data-label="${esc(I18N.t("Progress"))}">
-                  <div>${esc(progressText)}</div>
-                  ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
-                  ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
-                  ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
-                </td>
-                <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
-                <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
-                  <div>${esc(s.avg_age || "—")}</div>
-                  ${script ? `<div class="muted">${esc(script)}</div>` : ""}
-                </td>
-                <td data-label="" class="col-actions">
-                  <div class="row-actions">
-                    ${actionsHtml}
-                  </div>
-                </td>
-              </tr>
-            `;
-          })
-          .join("");
+      const nextQueueHtml = !slots.length
+        ? (() => {
+            const ppJobs = Number(q.pp_waiting || 0) + Number(q.pp_running || 0);
+            const msg =
+              totalCount > 0
+                ? I18N.t("No queue jobs match the current search/category filter.")
+                : ppJobs > 0
+                ? I18N.t("Queue empty. Post-processing {n} jobs (see History).", { n: ppJobs })
+                : I18N.t("Queue is empty (confirmed by server).");
+            return `<tr><td colspan="8" class="muted">${esc(msg)}</td></tr>`;
+          })()
+        : slots
+            .map((s) => {
+              const checked = st.selectedQueueIds.has(s.nzo_id);
+              const activity = s.activity || s.status;
+              const stage = I18N.stageLabel(activity);
+              const showTransferProgress = ["Downloading", "Queued", "Paused", "Grabbing", "Fetching"].includes(activity);
+              const pillClass =
+                s.status === "Paused"
+                  ? "warn"
+                  : s.status === "Downloading" || s.status === "Fetching" || s.status === "Extracting" || s.status === "Verifying" || s.status === "Repairing"
+                  ? "info"
+                  : s.status === "Failed"
+                  ? "danger"
+                  : "";
+              const total = s.bytes_total;
+              const done = s.bytes_downloaded;
+              const left = s.bytes_left;
+              const unknownTotal = !(total > 0);
+              const pct = unknownTotal ? 0 : Math.min(100, Math.floor(done / total * 1000) / 10);
+              const speed = q.sampledAtMs != null && Number.isFinite(s.payloadBps)
+                ? I18N.formatSpeed(s.payloadBps) : "—";
+              let progressText = I18N.t("downloadedSize", { size: I18N.formatBytes(done) });
+              // An ETA only means something for a job that will actually move; paused and
+              // waiting rows show a dash instead of "Unknown".
+              let etaText = "";
+              if (showTransferProgress) {
+                progressText = unknownTotal ? I18N.t("unknownSize") : I18N.t("downloadProgress", {
+                  pct, done: I18N.formatBytes(done), total: I18N.formatBytes(total),
+                });
+                if (!unknownTotal && left <= 0) etaText = "0:00:00";
+                else if (!unknownTotal && q.eta_known && s.status !== "Paused" && s.timeleft) etaText = s.timeleft;
+                else if (activity === "Downloading") etaText = I18N.t("etaUnknown");
+              }
+              const prio = String(s.priority || "Normal");
+              const prioHtml = prio !== "Normal" && prio !== "Paused" ? ` <span class="pill">${esc(I18N.priority(prio))}</span>` : "";
+              const labelsHtml = (s.labels || []).map((l) => `<span class="pill warn">${esc(l)}</span>`).join(" ");
+              const pwBadge = s.password ? `<span class="pill">PW</span>` : "";
+              const isPaused = s.status === "Paused";
+              // A PAR2 volume fetch belongs to post-processing: it can be aborted, not paused,
+              // moved or deleted from the queue.
+              const isFetching = s.status === "Fetching";
+              const name = esc(s.filename);
+              const menuKey = `q:${s.nzo_id}`;
+              const menuBtn = `<button type="button" class="ghost icon-btn sm" data-q-act="menu" data-id="${esc(s.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>`;
+              const actionsHtml = isFetching
+                ? menuBtn
+                : `${
+                    isPaused
+                      ? `<button type="button" class="ghost icon-btn sm" data-q-act="resume" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("resumeDownloads"))} ${name}" title="${esc(I18N.t("resumeDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></button>`
+                      : `<button type="button" class="ghost icon-btn sm" data-q-act="pause" data-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("pauseDownloads"))} ${name}" title="${esc(I18N.t("pauseDownloads"))}"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></button>`
+                  }${menuBtn}`;
+              const cat = s.cat && s.cat !== "*" ? esc(s.cat) : `<span class="muted">—</span>`;
+              const meta = [labelsHtml, pwBadge].filter(Boolean).join(" ");
+              const script = s.script && s.script !== "None" && s.script !== "Default" ? s.script : "";
+              return `
+                <tr data-nzo-id="${esc(s.nzo_id)}" class="${checked ? "selected-row" : ""}">
+                  <td data-label="${esc(I18N.t("Select"))}">
+                    <input type="checkbox" class="q-select" data-nzo-id="${esc(s.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} />
+                  </td>
+                  <td data-label="${esc(I18N.t("Job"))}">
+                    <div class="job-title" title="${esc(s.nzo_id)}">${name}</div>
+                    ${meta ? `<div class="job-meta">${meta}</div>` : ""}
+                    ${s.fail_message ? `<div class="field-error">${esc(s.fail_message)}</div>` : ""}
+                  </td>
+                  <td data-label="${esc(I18N.t("Stage"))}"><span class="pill ${pillClass}">${esc(stage)}</span>${prioHtml}</td>
+                  <td data-label="${esc(I18N.t("Category"))}"${s.cat && s.cat !== "*" ? "" : ` class="cell-empty"`}>${cat}</td>
+                  <td data-label="${esc(I18N.t("Progress"))}">
+                    <div>${esc(progressText)}</div>
+                    ${showTransferProgress ? `<div class="progress-bar" aria-hidden="true"><div class="progress-fill ${unknownTotal ? "indeterminate" : ""}" style="width:${unknownTotal ? 40 : pct}%"></div></div>` : ""}
+                    ${activity === "Downloading" ? `<div class="muted" title="${esc(I18N.t("speedHint"))}">${esc(I18N.t("downloadSpeed", { speed }))}</div>` : ""}
+                    ${s.direct_unpack ? `<div class="muted">${esc(I18N.t("directUnpackProgress", { progress: s.direct_unpack }))}</div>` : ""}
+                  </td>
+                  <td data-label="${esc(I18N.t("downloadEta"))}"${etaText ? "" : ` class="cell-empty"`}>${etaText ? esc(etaText) : `<span class="muted">—</span>`}</td>
+                  <td data-label="${esc(I18N.t("Age / Script"))}" class="q-extra-col ${prefs.extraColumns ? "" : "hide-col"} col-hide-sm">
+                    <div>${esc(s.avg_age || "—")}</div>
+                    ${script ? `<div class="muted">${esc(script)}</div>` : ""}
+                  </td>
+                  <td data-label="" class="col-actions">
+                    <div class="row-actions">
+                      ${actionsHtml}
+                    </div>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("");
+      if (nextQueueHtml !== lastQueueBodyHtml) {
+        lastQueueBodyHtml = nextQueueHtml;
+        tbody.innerHTML = nextQueueHtml;
       }
     }
 
@@ -629,32 +642,34 @@
     const tbody = document.getElementById("files-body");
     const files = st.openFilesData || [];
     if (!tbody) return;
-    if (!files.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="muted">${esc(I18N.t("No active files for this job."))}</td></tr>`;
-      return;
+    const nextFilesHtml = !files.length
+      ? `<tr><td colspan="6" class="muted">${esc(I18N.t("No active files for this job."))}</td></tr>`
+      : files
+          .map((f, idx) => {
+            const checked = st.selectedFileIds.has(f.nzf_id);
+            return `
+              <tr>
+                <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
+                <td data-label="${esc(I18N.t("Filename"))}" class="mono">${esc(f.filename)}</td>
+                <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.bytes))}</td>
+                <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(I18N.formatBytes(f.bytes_left))}</td>
+                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill">${esc(f.status)}</span></td>
+                <td data-label="${esc(I18N.t("Actions"))}">
+                  <div class="action-group">
+                    <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">${esc(I18N.t("Top"))}</button>
+                    <button type="button" class="secondary sm" data-f-act="up" data-nzf="${esc(f.nzf_id)}" data-pos="${Math.max(0, idx - 1)}">↑</button>
+                    <button type="button" class="secondary sm" data-f-act="down" data-nzf="${esc(f.nzf_id)}" data-pos="${idx + 1}">↓</button>
+                    <button type="button" class="secondary danger sm" data-f-act="del" data-nzf="${esc(f.nzf_id)}" title="${esc(I18N.t("fileSkipHint"))}">${esc(I18N.t("fileSkip"))}</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          })
+          .join("");
+    if (nextFilesHtml !== lastFilesBodyHtml) {
+      lastFilesBodyHtml = nextFilesHtml;
+      tbody.innerHTML = nextFilesHtml;
     }
-    tbody.innerHTML = files
-      .map((f, idx) => {
-        const checked = st.selectedFileIds.has(f.nzf_id);
-        return `
-          <tr>
-            <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="f-select" data-nzf-id="${esc(f.nzf_id)}" aria-label="${esc(I18N.t("Select"))} ${esc(f.filename)}" ${checked ? "checked" : ""} /></td>
-            <td data-label="${esc(I18N.t("Filename"))}" class="mono">${esc(f.filename)}</td>
-            <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(f.bytes))}</td>
-            <td data-label="${esc(I18N.t("transferRemaining"))}">${esc(I18N.formatBytes(f.bytes_left))}</td>
-            <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill">${esc(f.status)}</span></td>
-            <td data-label="${esc(I18N.t("Actions"))}">
-              <div class="action-group">
-                <button type="button" class="secondary sm" data-f-act="top" data-nzf="${esc(f.nzf_id)}">${esc(I18N.t("Top"))}</button>
-                <button type="button" class="secondary sm" data-f-act="up" data-nzf="${esc(f.nzf_id)}" data-pos="${Math.max(0, idx - 1)}">↑</button>
-                <button type="button" class="secondary sm" data-f-act="down" data-nzf="${esc(f.nzf_id)}" data-pos="${idx + 1}">↓</button>
-                <button type="button" class="secondary danger sm" data-f-act="del" data-nzf="${esc(f.nzf_id)}" title="${esc(I18N.t("fileSkipHint"))}">${esc(I18N.t("fileSkip"))}</button>
-              </div>
-            </td>
-          </tr>
-        `;
-      })
-      .join("");
   }
 
   function openEditJobModal(slot, triggerEl) {
@@ -1036,17 +1051,25 @@
     if (catSel) {
       const prev = catSel.value;
       const namedCats = st.cats.filter((c) => c !== "*");
-      catSel.innerHTML =
+      const nextHtml =
         `<option value="">${esc(I18N.t("Auto (detect)"))}</option>` +
         `<option value="*">${esc(I18N.t("Default (*)"))}</option>` +
         namedCats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-      if (prev === "" || prev === "*" || namedCats.includes(prev)) catSel.value = prev;
+      if (catSel.dataset.optSig !== nextHtml) {
+        catSel.dataset.optSig = nextHtml;
+        catSel.innerHTML = nextHtml;
+        if (prev === "" || prev === "*" || namedCats.includes(prev)) catSel.value = prev;
+      }
     }
     const scSel = document.getElementById("add-script");
     if (scSel) {
       const prev = scSel.value;
-      scSel.innerHTML = `<option value="Default">${esc(I18N.t("Default (inherit)"))}</option>` + uiOptions(st.scripts);
-      if (prev) scSel.value = prev;
+      const nextHtml = `<option value="Default">${esc(I18N.t("Default (inherit)"))}</option>` + uiOptions(st.scripts);
+      if (scSel.dataset.optSig !== nextHtml) {
+        scSel.dataset.optSig = nextHtml;
+        scSel.innerHTML = nextHtml;
+        if (prev) scSel.value = prev;
+      }
     }
   }
 
@@ -1076,7 +1099,11 @@
     });
 
     if (!h) {
-      if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(I18N.t("Loading history..."))}</td></tr>`;
+      const loadingHtml = `<tr><td colspan="7" class="muted">${esc(I18N.t("Loading history..."))}</td></tr>`;
+      if (tbody && lastHistoryBodyHtml !== loadingHtml) {
+        lastHistoryBodyHtml = loadingHtml;
+        tbody.innerHTML = loadingHtml;
+      }
       return;
     }
 
@@ -1107,95 +1134,107 @@
     }
 
     if (tbody) {
-      if (!slots.length) {
-        const msg = totalCount > 0 ? I18N.t("No history entries match your filter.") : I18N.t("No history entries in this view.");
-        tbody.innerHTML = `<tr><td colspan="7" class="muted">${esc(msg)}</td></tr>`;
-      } else {
-        tbody.innerHTML = slots
-          .map((item) => {
-            const checked = st.selectedHistoryIds.has(item.nzo_id);
-            const expanded = st.expandedHistoryIds.has(item.nzo_id);
-            const isFailed = String(item.status || "").toLowerCase() === "failed";
-            // Rows that are neither Completed nor Failed are jobs owned by post-processing:
-            // `Queued` waits for a PP slot, the rest name the stage that is actually running.
-            const isActive = !isFailed && item.status !== "Completed";
-            const isWaitingPP = isActive && item.status === "Queued";
-            const ppPaused = !!(st.queue && st.queue.pp_paused);
-            const pillClass = isFailed ? "danger" : item.status === "Completed" ? "ok" : isWaitingPP && ppPaused ? "warn" : "info";
-            const stageText = isWaitingPP ? I18N.stageLabel("WaitingPP") : I18N.stageLabel(item.status);
-            let detailRow = "";
-            if (expanded) {
-              const stages = (item.stage_log || [])
-                .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
-                .join("");
-              const slCache = st.scriptLogCache.get(item.nzo_id);
-              let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
-              if (slCache) {
-                if (slCache.error) {
-                  scriptHtml = `<div class="banner danger"><span>${esc(I18N.t("Script log unavailable"))}: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button></div>`;
-                } else if (!slCache.entries || !slCache.entries.length) {
-                  scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? I18N.t("Script produced no output (empty log).") : I18N.t("No post-processing script ran for this job.")}</div>`;
-                } else {
-                  const entriesText = slCache.entries
-                    .map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`)
-                    .join("\n---\n");
-                  scriptHtml = `
-                    <div class="row-between">
-                      <strong>${esc(I18N.t("Script Output"))} (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
-                      <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
-                    </div>
-                    <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
-                  `;
-                }
-              }
-              detailRow = `
-                <tr class="detail-row">
-                  <td colspan="7">
-                    <div class="detail-box stack">
-                      ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>${esc(I18N.t("Failure Reason:"))}</strong> ${esc(I18N.t("Unknown failure"))}</span></div>` : ""}
-                      <div class="grid-3">
-                        <div><strong>${esc(I18N.t("Completed:"))}</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
-                        <div><strong>${esc(I18N.t("Download / PP Time:"))}</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
-                        <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
+      const ppPaused = !!(st.queue && st.queue.pp_paused);
+      const nextHistoryHtml = !slots.length
+        ? `<tr><td colspan="7" class="muted">${esc(totalCount > 0 ? I18N.t("No history entries match your filter.") : I18N.t("No history entries in this view."))}</td></tr>`
+        : slots
+            .map((item) => {
+              const checked = st.selectedHistoryIds.has(item.nzo_id);
+              const expanded = st.expandedHistoryIds.has(item.nzo_id);
+              const isFailed = String(item.status || "").toLowerCase() === "failed";
+              // Rows that are neither Completed nor Failed are jobs owned by post-processing:
+              // `Queued` waits for a PP slot, the rest name the stage that is actually running.
+              const isActive = !isFailed && item.status !== "Completed";
+              const isWaitingPP = isActive && item.status === "Queued";
+              const pillClass = isFailed ? "danger" : item.status === "Completed" ? "ok" : isWaitingPP && ppPaused ? "warn" : "info";
+              const stageText = isWaitingPP ? I18N.stageLabel("WaitingPP") : I18N.stageLabel(item.status);
+              let detailRow = "";
+              if (expanded) {
+                const stages = (item.stage_log || [])
+                  .map((sl) => `<li><strong>${esc(sl.name)}:</strong> ${esc((sl.actions || []).join(" | "))}</li>`)
+                  .join("");
+                const slCache = st.scriptLogCache.get(item.nzo_id);
+                let scriptHtml = `<div class="muted">${esc(I18N.t("Loading script log..."))}</div>`;
+                if (slCache) {
+                  if (slCache.error) {
+                    scriptHtml = `<div class="banner danger"><span>${esc(I18N.t("Script log unavailable"))}: ${esc(slCache.error)}</span><button type="button" class="secondary sm" data-retry-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button></div>`;
+                  } else if (!slCache.entries || !slCache.entries.length) {
+                    scriptHtml = `<div class="muted">${item.script && item.script !== "None" ? I18N.t("Script produced no output (empty log).") : I18N.t("No post-processing script ran for this job.")}</div>`;
+                  } else {
+                    const entriesText = slCache.entries
+                      .map((e) => `[${e.stage}] ${e.script_name} (exit=${e.exit_code})\n${e.output || "(empty output)"}`)
+                      .join("\n---\n");
+                    scriptHtml = `
+                      <div class="row-between">
+                        <strong>${esc(I18N.t("Script Output"))} (${slCache.entries.map((e) => `${esc(e.script_name)} exit=${e.exit_code}`).join(", ")})</strong>
+                        <button type="button" class="secondary sm" data-copy-scriptlog="${esc(item.nzo_id)}">${esc(I18N.t("Copy Log"))}</button>
                       </div>
-                      <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
-                      <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
-                      <div>${scriptHtml}</div>
+                      <pre class="log-box" data-scriptlog-pre="${esc(item.nzo_id)}">${esc(entriesText)}</pre>
+                    `;
+                  }
+                }
+                detailRow = `
+                  <tr class="detail-row">
+                    <td colspan="7">
+                      <div class="detail-box stack">
+                        ${isFailed && !item.fail_message ? `<div class="banner danger"><span><strong>${esc(I18N.t("Failure Reason:"))}</strong> ${esc(I18N.t("Unknown failure"))}</span></div>` : ""}
+                        <div class="grid-3">
+                          <div><strong>${esc(I18N.t("Completed:"))}</strong> ${esc(I18N.formatTimestamp(item.completed))}</div>
+                          <div><strong>${esc(I18N.t("Download / PP Time:"))}</strong> ${esc(I18N.formatDuration(item.download_time))} / ${esc(I18N.formatDuration(item.postproc_time))}</div>
+                          <div><strong>${esc(I18N.t("Added (estimated):"))}</strong> ${esc(I18N.formatTimestamp(item.time_added))}</div>
+                        </div>
+                        <div><strong>${esc(I18N.t("Output Storage:"))}</strong> <code class="mono">${esc(item.storage || item.path || "(none)")}</code></div>
+                        <div><strong>${esc(I18N.t("Stage Log:"))}</strong> ${stages ? `<ul style="margin:0.35rem 0 0;padding-inline-start:1.25rem;">${stages}</ul>` : `<span class="muted">${esc(I18N.t("None recorded"))}</span>`}</div>
+                        <div>${scriptHtml}</div>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              }
+
+              const name = esc(item.name);
+              const menuKey = `h:${item.nzo_id}`;
+              const retryBtn = isFailed && item.retry
+                ? `<button type="button" class="secondary sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button>`
+                : "";
+              return `
+                <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
+                  <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} /></td>
+                  <td data-label="${esc(I18N.t("Job"))}">
+                    <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
+                      <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
+                    </button>
+                    ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
+                  </td>
+                  <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
+                  <td data-label="${esc(I18N.t("Category"))}"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
+                  <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.bytes))}</td>
+                  <td data-label="${esc(I18N.t("Completed"))}" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
+                  <td data-label="" class="col-actions">
+                    <div class="row-actions">
+                      ${retryBtn}
+                      <button type="button" class="ghost icon-btn sm" data-h-act="menu" data-id="${esc(item.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
                     </div>
                   </td>
                 </tr>
+                ${detailRow}
               `;
-            }
-
-            const name = esc(item.name);
-            const menuKey = `h:${item.nzo_id}`;
-            const retryBtn = isFailed && item.retry
-              ? `<button type="button" class="secondary sm" data-h-act="retry" data-id="${esc(item.nzo_id)}">${esc(I18N.t("retry"))}</button>`
-              : "";
-            return `
-              <tr data-h-id="${esc(item.nzo_id)}" class="${checked ? "selected-row" : ""}${expanded ? " expanded-row" : ""}">
-                <td data-label="${esc(I18N.t("Select"))}"><input type="checkbox" class="h-select" data-h-id="${esc(item.nzo_id)}" aria-label="${esc(I18N.t("Select"))} ${name}" ${checked ? "checked" : ""} /></td>
-                <td data-label="${esc(I18N.t("Job"))}">
-                  <button type="button" class="plain job-toggle" data-h-act="toggle" data-id="${esc(item.nzo_id)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(expanded ? I18N.t("hideDetails") : I18N.t("showDetails"))}">
-                    <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron"/></svg><span class="job-title">${name}</span>
-                  </button>
-                  ${isFailed && item.fail_message ? `<div class="field-error">${esc(item.fail_message)}</div>` : ""}
-                </td>
-                <td data-label="${esc(I18N.t("metricStatus"))}"><span class="pill ${pillClass}">${esc(stageText)}</span>${item.archive ? ` <span class="pill">${esc(I18N.t("Archived"))}</span>` : ""}${isWaitingPP && ppPaused ? `<div class="muted">${esc(I18N.t("ppPausedReason"))}</div>` : ""}${isActive && item.action_line ? `<div class="muted">${esc(item.action_line)}</div>` : ""}</td>
-                <td data-label="${esc(I18N.t("Category"))}"${item.category && item.category !== "*" ? "" : ` class="cell-empty"`}>${item.category && item.category !== "*" ? esc(item.category) : `<span class="muted">—</span>`}</td>
-                <td data-label="${esc(I18N.t("Size"))}">${esc(I18N.formatBytes(item.bytes))}</td>
-                <td data-label="${esc(I18N.t("Completed"))}" class="col-hide-sm">${isActive ? `<span class="muted">—</span>` : esc(I18N.formatTimestamp(item.completed))}</td>
-                <td data-label="" class="col-actions">
-                  <div class="row-actions">
-                    ${retryBtn}
-                    <button type="button" class="ghost icon-btn sm" data-h-act="menu" data-id="${esc(item.nzo_id)}" data-menu-key="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${APP.isMenuOpen(menuKey) ? "true" : "false"}" aria-label="${esc(I18N.t("More actions"))} ${name}" title="${esc(I18N.t("More actions"))}"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
-                  </div>
-                </td>
-              </tr>
-              ${detailRow}
-            `;
-          })
-          .join("");
+            })
+            .join("");
+      if (nextHistoryHtml !== lastHistoryBodyHtml) {
+        const savedScroll = new Map();
+        tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
+          savedScroll.set(pre.dataset.scriptlogPre, { top: pre.scrollTop, left: pre.scrollLeft });
+        });
+        lastHistoryBodyHtml = nextHistoryHtml;
+        tbody.innerHTML = nextHistoryHtml;
+        tbody.querySelectorAll("pre[data-scriptlog-pre]").forEach((pre) => {
+          const pos = savedScroll.get(pre.dataset.scriptlogPre);
+          if (pos) {
+            pre.scrollTop = pos.top;
+            pre.scrollLeft = pos.left;
+          }
+        });
       }
     }
 
@@ -1506,6 +1545,15 @@
     const panel = document.getElementById("panel-wizard");
     if (!panel || panel.hidden) return;
     const prefs = window.NZB_PREFS.get();
+    const wizKey = JSON.stringify({
+      step: wizardStep,
+      test: wizardTestResult,
+      lang: I18N.getLang(),
+      theme: prefs.theme,
+      skin: prefs.skin,
+    });
+    if (wizKey === lastWizardRenderKey) return;
+    lastWizardRenderKey = wizKey;
     panel.innerHTML = `
       <div class="card" style="max-width:680px;margin:0 auto;">
         <div class="row-between">

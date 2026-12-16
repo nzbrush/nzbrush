@@ -1711,11 +1711,69 @@
     if (!ae) return false;
     const tag = ae.tagName;
     const field = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.classList.contains("select-trigger");
-    if (field && ae.closest("#config-content, #panel-add, #panel-wizard")) {
+    if (field && ae.closest("#config-content, #panel-add, #panel-wizard, #status-content")) {
       return true;
     }
     return state.dirtyForms.size > 0;
   }
+
+  let isPointerDown = false;
+  let deferredRefreshPending = false;
+  let deferredRenderPending = false;
+
+  function hasActiveSelectionInActivePanel() {
+    if (typeof window.getSelection !== "function") return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !String(sel.toString() || "").length) return false;
+    const panel = document.getElementById(`panel-${state.route.tab}`);
+    if (!panel || panel.hidden) return false;
+    const nodeInPanel = (node) => {
+      if (!node) return false;
+      const el = node.nodeType === 1 ? node : node.parentNode;
+      return Boolean(el && typeof panel.contains === "function" && panel.contains(el));
+    };
+    return nodeInPanel(sel.anchorNode) || nodeInPanel(sel.focusNode);
+  }
+
+  function shouldDeferBackgroundUpdate() {
+    return isPointerDown || hasActiveSelectionInActivePanel() || hasActiveInlineEdit();
+  }
+
+  function flushDeferredUpdates() {
+    if (shouldDeferBackgroundUpdate()) return;
+    if (deferredRenderPending) {
+      deferredRenderPending = false;
+      renderAll();
+    }
+    if (deferredRefreshPending) {
+      deferredRefreshPending = false;
+      if (!document.hidden && !activeModal && state.authStatus === "authenticated") {
+        refreshActiveView(false);
+      }
+    }
+  }
+
+  document.addEventListener("pointerdown", () => {
+    isPointerDown = true;
+  }, true);
+  const clearPointerDown = () => {
+    if (!isPointerDown) return;
+    isPointerDown = false;
+    setTimeout(flushDeferredUpdates, 0);
+  };
+  document.addEventListener("pointerup", clearPointerDown, true);
+  document.addEventListener("pointercancel", clearPointerDown, true);
+  window.addEventListener("blur", clearPointerDown);
+  document.addEventListener("selectionchange", () => {
+    if (deferredRenderPending || deferredRefreshPending) {
+      setTimeout(flushDeferredUpdates, 0);
+    }
+  });
+  document.addEventListener("focusout", () => {
+    if (deferredRenderPending || deferredRefreshPending) {
+      setTimeout(flushDeferredUpdates, 0);
+    }
+  });
 
   function sampleJobRates(queue, previous, refreshSecs) {
     const now = performance.now();
@@ -1883,7 +1941,12 @@
       }
 
       await Promise.all(tasks);
-      renderAll();
+      if (!force && (isPointerDown || hasActiveSelectionInActivePanel())) {
+        deferredRenderPending = true;
+      } else {
+        deferredRenderPending = false;
+        renderAll();
+      }
     } finally {
       state.refreshInFlight = false;
     }
@@ -1895,7 +1958,10 @@
     if (secs <= 0 || state.authStatus !== "authenticated") return;
     state.pollTimer = setInterval(() => {
       if (document.hidden || activeModal) return;
-      if (state.route.tab === "config" && hasActiveInlineEdit()) return;
+      if (shouldDeferBackgroundUpdate()) {
+        deferredRefreshPending = true;
+        return;
+      }
       refreshActiveView(false);
     }, Math.max(1, secs) * 1000);
   }
