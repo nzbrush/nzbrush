@@ -1100,16 +1100,16 @@ impl NzbEngine {
                 StepEvent::Received(None) => {
                     rx_closed = true;
                 }
-                StepEvent::Received(Some(mut work_res)) => {
-                    if !hedges.accept(
-                        &mut work_res,
+                StepEvent::Received(Some(work_res)) => {
+                    let Some(work_res) = hedges.accept(
+                        work_res,
                         &dispatch_meta,
                         &streaming_par2,
                         &active_files,
                         &mut telemetry,
-                    ) {
+                    ) else {
                         continue;
-                    }
+                    };
                     let received_at = Instant::now();
                     hedges.reset_grace();
                     last_progress_at = received_at;
@@ -2012,6 +2012,14 @@ impl NzbEngine {
         if telemetry.hedges_sent > 0 {
             normalize_hedge_cancellations(&mut summary.cancelled_items, |id| hedges.redundant(id));
         }
+        hedges.reconcile_deferral(
+            &mut summary,
+            segments_ok == segments_total
+                && segments_missing == 0
+                && deferred_job_only_fallback.is_none()
+                && early_outcome.is_none()
+                && !control.is_stop_sending(),
+        );
         telemetry.nntp_pipeline = summary.pipeline_telemetry;
         telemetry.du_promoted_retries = du_session.promoted_retries();
         nzbrush_core::storage::trim_article_buf_pool(16 * 1024 * 1024);
