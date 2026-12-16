@@ -155,6 +155,15 @@ mod tests {
         e.pause_global_for(60, None).await;
         e.clear_queue_pause().await;
         assert!(e.is_global_paused());
+        assert_eq!(
+            e.diagnostics().last_pause_reason.as_deref(),
+            Some("Global download quota reached")
+        );
+        e.pause_global(Some("manual".into())).await;
+        e.resume_global().await;
+        assert!(e.is_quota_paused());
+        assert!(!e.global_paused.load(Ordering::SeqCst));
+        assert!(e.pause_until.lock().is_none());
         e.config.lock().quota_period = QuotaPeriod::None;
         assert!(!e.update_quota(|| now, 101, false, false));
         assert!(!e.is_global_paused());

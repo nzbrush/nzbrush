@@ -1168,7 +1168,10 @@ pub(crate) async fn route_api_mode(
         },
         "resume" => {
             engine.resume_global().await;
-            (StatusCode::OK, json!({ "status": true }))
+            (
+                StatusCode::OK,
+                json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+            )
         }
         "pause_all" => {
             engine.pause_global(Some("Manual pause all".into())).await;
@@ -1178,7 +1181,10 @@ pub(crate) async fn route_api_mode(
         "resume_all" => {
             engine.resume_global().await;
             engine.resume_pp();
-            (StatusCode::OK, json!({ "status": true }))
+            (
+                StatusCode::OK,
+                json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+            )
         }
         "pause_pp" => {
             engine.pause_pp();

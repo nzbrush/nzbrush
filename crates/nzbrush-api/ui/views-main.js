@@ -1814,7 +1814,7 @@
     document.getElementById("btn-refresh-now").addEventListener("click", () => APP.refreshActiveView(true));
 
     document.getElementById("btn-global-pause").addEventListener("click", () => postAndRefresh("pause"));
-    document.getElementById("btn-global-resume").addEventListener("click", () => postAndRefresh("resume"));
+    document.getElementById("btn-global-resume").addEventListener("click", () => APP.postAction("resume"));
     document.getElementById("btn-pp-resume").addEventListener("click", () => postAndRefresh("resume_pp"));
     document.getElementById("btn-more-actions").addEventListener("click", (ev) => openMoreActionsMenu(ev.currentTarget));
 

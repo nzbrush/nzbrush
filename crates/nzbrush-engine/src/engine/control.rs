@@ -731,6 +731,7 @@ impl NzbEngine {
         // quota still blocks downloads, without announcing an early resume.
         if self.quota_paused.load(Ordering::SeqCst) {
             self.global_paused.store(false, Ordering::SeqCst);
+            *self.last_pause_reason.lock() = None;
             return false;
         }
         let resumed = self.global_paused.swap(false, Ordering::SeqCst);
@@ -855,6 +856,7 @@ impl NzbEngine {
     pub async fn resume_global(&self) {
         let cleared_quota = self.quota_paused.load(Ordering::SeqCst);
         if self.update_quota(Timestamp::now, 0, false, false) {
+            self.clear_queue_pause().await;
             return;
         }
         let cleared_auth = {
@@ -917,6 +919,10 @@ impl NzbEngine {
                 None,
             )
             .await;
+    }
+
+    pub fn is_quota_paused(&self) -> bool {
+        self.quota_paused.load(Ordering::SeqCst)
     }
 
     pub fn is_global_paused(&self) -> bool {

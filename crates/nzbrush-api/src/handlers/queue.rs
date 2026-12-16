@@ -50,7 +50,10 @@ pub(super) async fn handle_queue(
             "resume" => {
                 if ids.is_empty() {
                     engine.resume_global().await;
-                    return (StatusCode::OK, json!({ "status": true }));
+                    return (
+                        StatusCode::OK,
+                        json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+                    );
                 }
                 let mut ok = true;
                 for id in ids {
@@ -198,7 +201,10 @@ pub(super) async fn handle_queue(
             "resume_all" => {
                 engine.resume_global().await;
                 engine.resume_pp();
-                return (StatusCode::OK, json!({ "status": true }));
+                return (
+                    StatusCode::OK,
+                    json!({ "status": true, "quota_paused": engine.is_quota_paused() }),
+                );
             }
             "delete_nzf" => {
                 let target_ids = if !value2.is_empty() {

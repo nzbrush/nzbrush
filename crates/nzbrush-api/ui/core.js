@@ -955,6 +955,7 @@
       return r;
     }
     if (typeof onSuccess === "function") await onSuccess(r);
+    if (r.data?.quota_paused && mode === "resume") showToast(tr("Quota reached"), "warn");
     const msg = typeof okMsg === "function" ? okMsg(r) : okMsg;
     if (msg) showToast(msg, "ok");
     if (refresh) await refreshActiveView(true);
@@ -2046,7 +2047,7 @@
     } else if (ev.key === "p" && state.authStatus === "authenticated" && state.queue) {
       ev.preventDefault();
       const m = state.queue.paused ? "resume" : "pause";
-      apiRequest(m, {}, { method: "POST" }).then(() => refreshActiveView(true));
+      postAction(m);
     }
   });
 
