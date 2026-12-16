@@ -158,6 +158,31 @@ fn ensure_backup_dir(dir: &Path) -> Result<()> {
                     dir.display()
                 )));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                        |e| {
+                            NzbError::SecurityBoundary(format!(
+                                "Auto-backup directory {} has permissive mode {:04o} and could not be tightened to 0700: {e}",
+                                dir.display(),
+                                mode
+                            ))
+                        },
+                    )?;
+                    let verified_mode =
+                        std::fs::symlink_metadata(dir)?.permissions().mode() & 0o777;
+                    if (verified_mode & 0o077) != 0 {
+                        return Err(NzbError::SecurityBoundary(format!(
+                            "Auto-backup directory {} retains permissive mode {:04o} after chmod 0700",
+                            dir.display(),
+                            verified_mode
+                        )));
+                    }
+                }
+            }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -925,5 +950,40 @@ mod tests {
                 .iter()
                 .any(|w| w.text.contains("Scheduled automatic backup failed")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_permissive_backup_directory_is_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let (engine, _cfg_path) = test_engine_with_secrets(&tmp);
+        let bdir = auto_backup_dir(&engine.config_snapshot());
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&bdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let report = engine
+            .run_auto_backup_now_at(Timestamp::from_second(1_775_350_000).unwrap())
+            .unwrap();
+        assert!(report.config_backup.is_some());
+        assert!(report.state_db_backup.is_some());
+        assert_eq!(
+            std::fs::symlink_metadata(&bdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "pre-existing 0755 backups dir must be tightened to 0700"
+        );
     }
 }
