@@ -1832,7 +1832,11 @@
     const srvs = (pv && pv.servers) || [];
     const cats = (pv && pv.categories) || [];
     const sortRules = (pv && pv.sorting) || [];
-    const sw = (pv && pv.switches) || null;
+    const switches = Array.isArray(pv && pv.switches) ? pv.switches : [];
+    const fmtSwitchVal = (val) => {
+      if (typeof val === "boolean") return val ? I18N.t("Yes") : I18N.t("No");
+      return String(val ?? "");
+    };
     const warns = (pv && pv.warnings) || [];
     const previewHtml = pv
       ? `<div class="stack" id="wiz-migrate-preview-out">
@@ -1902,18 +1906,18 @@
                : ""
            }
            ${
-             sw
-               ? `<div class="muted" style="font-size:0.9em;">
-                    <strong>${esc(I18N.t("Switches"))}:</strong>
-                    direct_unpack=${esc(sw.direct_unpack ? I18N.t("Yes") : I18N.t("No"))},
-                    flat_unpack=${esc(sw.flat_unpack ? I18N.t("Yes") : I18N.t("No"))},
-                    recursive_unpack=${esc(sw.recursive_unpack ? I18N.t("Yes") : I18N.t("No"))},
-                    pre_check=${esc(sw.pre_check ? I18N.t("Yes") : I18N.t("No"))},
-                    top_only=${esc(sw.top_only ? I18N.t("Yes") : I18N.t("No"))},
-                    max_art_tries=${esc(sw.max_art_tries)},
-                    history_retention=${esc(sw.history_retention)},
-                    quota_period=${esc(sw.quota_period)},
-                    quota_size=${esc(sw.quota_size)}
+             switches.length
+               ? `<div class="stack">
+                    <strong>${esc(I18N.t("Switches"))} (${switches.length})</strong>
+                    <ul class="muted" style="margin:0;padding-left:18px;">
+                      ${switches
+                        .map((item) => {
+                          const cur = fmtSwitchVal(item.current);
+                          const inc = fmtSwitchVal(item.incoming);
+                          return `<li><strong>${esc(item.name)}</strong>: ${esc(cur)} → ${esc(inc)}</li>`;
+                        })
+                        .join("")}
+                    </ul>
                   </div>`
                : ""
            }

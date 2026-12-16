@@ -150,7 +150,12 @@ pub fn import_legacy_ini_with_context(
     }
 
     // Apply [misc]
-    type MiscSetter = fn(&str, &mut Config) -> bool;
+    enum MiscOutcome {
+        Applied,
+        Skipped,
+        Warning(String),
+    }
+    type MiscSetter = fn(&str, &mut Config) -> MiscOutcome;
     for (ini_key, report_key, require_non_empty, setter) in [
         (
             "download_dir",
@@ -158,81 +163,104 @@ pub fn import_legacy_ini_with_context(
             true,
             (|v, c| {
                 c.download_dir = PathBuf::from(v);
-                true
+                MiscOutcome::Applied
             }) as MiscSetter,
         ),
         ("complete_dir", "complete_dir", true, |v, c| {
             c.complete_dir = PathBuf::from(v);
-            true
+            MiscOutcome::Applied
         }),
         ("dirscan_dir", "watch_dir", true, |v, c| {
             c.watch_dir = Some(PathBuf::from(v));
-            true
+            MiscOutcome::Applied
         }),
         ("script_dir", "script_dir", true, |v, c| {
             c.script_dir = Some(PathBuf::from(v));
-            true
+            MiscOutcome::Applied
         }),
         ("url_base", "url_base", false, |v, c| {
             c.url_base = v.to_string();
-            true
+            MiscOutcome::Applied
         }),
         ("port", "port", false, |v, c| {
-            v.parse::<u16>().map(|p| c.port = p).is_ok()
+            if let Ok(p) = v.parse::<u16>() {
+                c.port = p;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Skipped
+            }
         }),
         ("direct_unpack", "direct_unpack", false, |v, c| {
             c.direct_unpack = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("flat_unpack", "flat_unpack", false, |v, c| {
             c.flat_unpack = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("enable_recursive", "recursive_unpack", false, |v, c| {
             c.recursive_unpack = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("recursive_unpack", "recursive_unpack", false, |v, c| {
             c.recursive_unpack = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("pre_check", "pre_check", false, |v, c| {
             c.pre_check = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("top_only", "top_only", false, |v, c| {
             c.top_only = parse_ini_bool(v);
-            true
+            MiscOutcome::Applied
         }),
         ("max_art_tries", "max_art_tries", false, |v, c| {
-            v.trim()
-                .parse::<u32>()
-                .map(|n| c.max_art_tries = n.max(1))
-                .is_ok()
+            if let Ok(n) = v.trim().parse::<u32>() {
+                c.max_art_tries = n.max(1);
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Skipped
+            }
         }),
         ("history_retention", "history_retention", false, |v, c| {
             if let Some(policy) = parse_legacy_history_retention(v) {
                 c.history_retention = policy.to_string();
-                true
+                MiscOutcome::Applied
             } else {
-                false
+                MiscOutcome::Warning(format!(
+                    "Invalid history_retention value '{v}'; keeping existing setting"
+                ))
             }
         }),
         ("quota_period", "quota_period", false, |v, c| {
             if let Some(period) = parse_legacy_quota_period(v) {
                 c.quota_period = period;
-                true
+                MiscOutcome::Applied
             } else {
-                false
+                MiscOutcome::Warning(format!(
+                    "Invalid quota_period value '{v}'; keeping existing setting"
+                ))
             }
         }),
         ("quota_size", "quota_size", true, |v, c| {
-            c.quota_size_bytes = parse_size_or_bps(v);
-            true
+            if let Some(bytes) = parse_size_or_bps_strict(v) {
+                c.quota_size_bytes = bytes;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning(format!(
+                    "Invalid quota_size value '{v}'; keeping existing setting"
+                ))
+            }
         }),
         ("quota_size_bytes", "quota_size", true, |v, c| {
-            c.quota_size_bytes = parse_size_or_bps(v);
-            true
+            if let Some(bytes) = parse_size_or_bps_strict(v) {
+                c.quota_size_bytes = bytes;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning(format!(
+                    "Invalid quota_size_bytes value '{v}'; keeping existing setting"
+                ))
+            }
         }),
         (
             "allow_incomplete_nzb",
@@ -240,26 +268,37 @@ pub fn import_legacy_ini_with_context(
             false,
             |v, c| {
                 c.allow_incomplete_nzb = parse_ini_bool(v);
-                true
+                MiscOutcome::Applied
             },
         ),
         ("rss_rate", "rss_rate_mins", false, |v, c| {
-            v.parse::<u64>().map(|r| c.rss_rate_mins = r.max(1)).is_ok()
+            if let Ok(r) = v.parse::<u64>() {
+                c.rss_rate_mins = r.max(1);
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Skipped
+            }
         }),
         ("bandwidth_max", "bandwidth_max_bps", true, |v, c| {
-            c.bandwidth_max_bps = parse_size_or_bps(v);
-            true
+            if let Some(bps) = parse_size_or_bps_strict(v) {
+                c.bandwidth_max_bps = bps;
+                MiscOutcome::Applied
+            } else {
+                MiscOutcome::Warning(format!(
+                    "Invalid bandwidth_max value '{v}'; keeping existing setting"
+                ))
+            }
         }),
         ("bandwidth_perc", "speedlimit_percent", false, |v, c| {
             let Ok(raw_pct) = v.parse::<u8>() else {
-                return false;
+                return MiscOutcome::Skipped;
             };
             let pct = raw_pct.min(100);
             c.speedlimit_percent = Some(pct);
             if c.bandwidth_max_bps > 0 && pct > 0 {
                 c.bandwidth_limit_bps = ((c.bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
             }
-            true
+            MiscOutcome::Applied
         }),
         (
             "script_env_prefixes",
@@ -270,19 +309,29 @@ pub fn import_legacy_ini_with_context(
                     .split(',')
                     .filter_map(normalize_script_env_prefix)
                     .collect();
-                !explicit.is_empty() && {
+                if !explicit.is_empty() {
                     apply_legacy_script_env_prefixes(c, &explicit);
-                    true
+                    MiscOutcome::Applied
+                } else {
+                    MiscOutcome::Skipped
                 }
             },
         ),
     ] {
         if let Some(v) = misc
             .get(ini_key)
-            .filter(|s| !require_non_empty || !s.is_empty())
+            .filter(|s| !require_non_empty || !s.trim().is_empty())
         {
-            if setter(v, &mut cfg) {
-                report.imported_keys.push(report_key.into());
+            match setter(v, &mut cfg) {
+                MiscOutcome::Applied => {
+                    if !report.imported_keys.iter().any(|k| k == report_key) {
+                        report.imported_keys.push(report_key.into());
+                    }
+                }
+                MiscOutcome::Skipped => {}
+                MiscOutcome::Warning(msg) => {
+                    report.warnings.push(msg);
+                }
             }
         }
     }
@@ -511,11 +560,23 @@ pub fn import_legacy_ini_with_context(
                         .collect()
                 })
                 .unwrap_or_default();
-            let min_size_bytes = map
+            let min_size_bytes = match map
                 .get("min_size")
                 .or_else(|| map.get("min_size_bytes"))
-                .map(|s| parse_size_or_bps(s))
-                .unwrap_or(0);
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match parse_size_or_bps_strict(raw) {
+                    Some(bytes) => bytes,
+                    None => {
+                        report.warnings.push(format!(
+                            "Sorter '{name}' has invalid min_size '{raw}'; defaulting to 0"
+                        ));
+                        0
+                    }
+                },
+                None => 0,
+            };
             let multipart_label = map
                 .get("multipart_label")
                 .map(|s| s.trim().to_string())
@@ -875,48 +936,82 @@ fn split_ini_list(raw: &str) -> Vec<String> {
     out
 }
 
-fn parse_size_or_bps(s: &str) -> u64 {
-    let t = s.trim().to_ascii_uppercase();
-    for (suf, mult) in [
-        ("GB", 1024u64 * 1024 * 1024),
-        ("MB", 1024u64 * 1024),
-        ("KB", 1024u64),
-        ("G", 1024u64 * 1024 * 1024),
-        ("M", 1024u64 * 1024),
-        ("K", 1024u64),
-        ("B", 1u64),
-    ] {
-        if let Some(n) = t.strip_suffix(suf) {
-            if let Ok(v) = n.trim().parse::<f64>() {
-                return (v * mult as f64).round().max(0.0) as u64;
-            }
-        }
+const SIZE_UNIT_MULTIPLIERS: [(&str, u64); 13] = [
+    ("TIB", 1024 * 1024 * 1024 * 1024),
+    ("TB", 1024 * 1024 * 1024 * 1024),
+    ("T", 1024 * 1024 * 1024 * 1024),
+    ("GIB", 1024 * 1024 * 1024),
+    ("GB", 1024 * 1024 * 1024),
+    ("G", 1024 * 1024 * 1024),
+    ("MIB", 1024 * 1024),
+    ("MB", 1024 * 1024),
+    ("M", 1024 * 1024),
+    ("KIB", 1024),
+    ("KB", 1024),
+    ("K", 1024),
+    ("B", 1),
+];
+
+fn parse_non_negative_scaled(num: &str, mult: u64) -> Option<u64> {
+    let num = num.trim();
+    if num.is_empty() || num.starts_with('-') || num.starts_with('+') {
+        return None;
     }
-    t.parse::<u64>().unwrap_or(0)
+    if num.bytes().all(|b| b.is_ascii_digit()) {
+        return num.parse::<u64>().ok()?.checked_mul(mult);
+    }
+    let v: f64 = num.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let scaled = (v * mult as f64).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled >= (u64::MAX as f64) {
+        return None;
+    }
+    Some(scaled as u64)
 }
 
-fn parse_schedule_speedlimit(arg: &str, bandwidth_max_bps: u64) -> u64 {
+fn parse_size_or_bps_strict(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') || s.ends_with('%') {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<u64>().ok();
+    }
+    let up = s.to_ascii_uppercase();
+    for (suf, mult) in SIZE_UNIT_MULTIPLIERS {
+        if let Some(num) = up.strip_suffix(suf) {
+            return parse_non_negative_scaled(num, mult);
+        }
+    }
+    None
+}
+
+fn parse_schedule_speedlimit(arg: &str, bandwidth_max_bps: u64) -> Option<u64> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        return 0;
+        return Some(0);
     }
     if let Some(pct_str) = trimmed.strip_suffix('%') {
-        if let Ok(pct) = pct_str.trim().parse::<f64>() {
-            let clamped = pct.clamp(0.0, 100.0);
-            if bandwidth_max_bps > 0 {
-                return ((bandwidth_max_bps as f64) * clamped / 100.0).round() as u64;
-            }
+        let pct = pct_str.trim().parse::<f64>().ok()?;
+        if !pct.is_finite() || pct < 0.0 {
+            return None;
         }
-        return 0;
+        let clamped = pct.clamp(0.0, 100.0);
+        if bandwidth_max_bps > 0 {
+            return Some(((bandwidth_max_bps as f64) * clamped / 100.0).round() as u64);
+        }
+        return Some(0);
     }
     if bandwidth_max_bps > 0 && trimmed.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(pct) = trimmed.parse::<u64>() {
             if (1..=100).contains(&pct) {
-                return ((bandwidth_max_bps as u128 * pct as u128) / 100) as u64;
+                return Some(((bandwidth_max_bps as u128 * pct as u128) / 100) as u64);
             }
         }
     }
-    parse_size_or_bps(trimmed)
+    parse_size_or_bps_strict(trimmed)
 }
 
 fn parse_schedule_days(tok: &str) -> Option<Vec<u8>> {
@@ -954,7 +1049,7 @@ fn parse_legacy_schedule_action(
         "pause_post" => Some(ScheduleAction::PausePostProc),
         "resume_post" => Some(ScheduleAction::ResumePostProc),
         "speedlimit" | "speedlimit_abs" => Some(ScheduleAction::SpeedLimit {
-            bps: parse_schedule_speedlimit(arg, bandwidth_max_bps),
+            bps: parse_schedule_speedlimit(arg, bandwidth_max_bps)?,
         }),
         "enable_server" => Some(ScheduleAction::EnableServer {
             server: arg.to_string(),

@@ -842,3 +842,140 @@ fn test_optional_external_snapshot_migration_if_env_set() {
         );
     }
 }
+
+#[test]
+fn test_parse_size_or_bps_strict_units_and_rejections() {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+
+    assert_eq!(parse_size_or_bps_strict("0"), Some(0));
+    assert_eq!(parse_size_or_bps_strict("12345"), Some(12345));
+    assert_eq!(parse_size_or_bps_strict("512B"), Some(512));
+    assert_eq!(parse_size_or_bps_strict("64K"), Some(64 * KIB));
+    assert_eq!(parse_size_or_bps_strict("64KB"), Some(64 * KIB));
+    assert_eq!(parse_size_or_bps_strict("64KiB"), Some(64 * KIB));
+    assert_eq!(parse_size_or_bps_strict("128M"), Some(128 * MIB));
+    assert_eq!(parse_size_or_bps_strict("128MB"), Some(128 * MIB));
+    assert_eq!(parse_size_or_bps_strict("128MiB"), Some(128 * MIB));
+    assert_eq!(parse_size_or_bps_strict("500G"), Some(500 * GIB));
+    assert_eq!(parse_size_or_bps_strict("500GB"), Some(500 * GIB));
+    assert_eq!(parse_size_or_bps_strict("500GiB"), Some(500 * GIB));
+    assert_eq!(parse_size_or_bps_strict("1T"), Some(TIB));
+    assert_eq!(parse_size_or_bps_strict("1TB"), Some(TIB));
+    assert_eq!(parse_size_or_bps_strict("1TiB"), Some(TIB));
+    assert_eq!(parse_size_or_bps_strict("1.5G"), Some(GIB + 512 * MIB));
+    assert_eq!(parse_size_or_bps_strict(" 0.5 tb "), Some(512 * GIB));
+    assert_eq!(
+        parse_size_or_bps_strict(&u64::MAX.to_string()),
+        Some(u64::MAX)
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "-5G",
+        "-0",
+        "+5G",
+        "50%",
+        "invalid",
+        "bad",
+        "100XB",
+        "1.5",
+        "NaN",
+        "NaNG",
+        "infG",
+        "-infM",
+        "16777216TB",
+        "16777216.0TB",
+        "18446744073709551616",
+    ] {
+        assert_eq!(
+            parse_size_or_bps_strict(bad),
+            None,
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_quota_and_bandwidth_strict_ini_import_and_warnings() {
+    let dir = tempdir().unwrap();
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+
+    // 1. Valid 1TB and 500GiB parse accurately.
+    let (cfg_tb, rep_tb) =
+        import_legacy_ini("[misc]\nquota_size = 1TB\n", dir.path().join("tb")).unwrap();
+    assert_eq!(cfg_tb.quota_size_bytes, TIB);
+    assert!(rep_tb.imported_keys.iter().any(|k| k == "quota_size"));
+    assert!(rep_tb.warnings.is_empty());
+
+    let (cfg_gib, rep_gib) =
+        import_legacy_ini("[misc]\nquota_size = 500GiB\n", dir.path().join("gib")).unwrap();
+    assert_eq!(cfg_gib.quota_size_bytes, 500 * GIB);
+    assert!(rep_gib.imported_keys.iter().any(|k| k == "quota_size"));
+    assert!(rep_gib.warnings.is_empty());
+
+    // 2. Explicit 0 disables quota and marks imported.
+    let (cfg_zero, rep_zero) =
+        import_legacy_ini("[misc]\nquota_size = 0\n", dir.path().join("zero")).unwrap();
+    assert_eq!(cfg_zero.quota_size_bytes, 0);
+    assert!(rep_zero.imported_keys.iter().any(|k| k == "quota_size"));
+    assert!(rep_zero.warnings.is_empty());
+
+    // 3. Empty quota_size is skipped without warning and without marking imported.
+    let (cfg_empty, rep_empty) =
+        import_legacy_ini("[misc]\nquota_size = \n", dir.path().join("empty")).unwrap();
+    assert_eq!(cfg_empty.quota_size_bytes, 0);
+    assert!(!rep_empty.imported_keys.iter().any(|k| k == "quota_size"));
+    assert!(rep_empty.warnings.is_empty());
+
+    // 4. Invalid quota_size values do NOT mark imported and emit warnings.
+    for bad in ["50%", "invalid", "-5G", "16777216TB"] {
+        let ini = format!("[misc]\nquota_size = {bad}\n");
+        let (cfg_bad, rep_bad) =
+            import_legacy_ini(&ini, dir.path().join(format!("bad_{bad}"))).unwrap();
+        assert_eq!(cfg_bad.quota_size_bytes, 0);
+        assert!(
+            !rep_bad.imported_keys.iter().any(|k| k == "quota_size"),
+            "invalid quota_size '{bad}' must not be in imported_keys"
+        );
+        assert!(
+            rep_bad.warnings.iter().any(|w| w.contains("quota_size")),
+            "invalid quota_size '{bad}' must emit a warning, got: {:?}",
+            rep_bad.warnings
+        );
+    }
+
+    // 5. Invalid quota_size_bytes preserves an already-parsed quota_size and emits warning.
+    let (cfg_keep, rep_keep) = import_legacy_ini(
+        "[misc]\nquota_size = 100G\nquota_size_bytes = 50%\n",
+        dir.path().join("keep"),
+    )
+    .unwrap();
+    assert_eq!(cfg_keep.quota_size_bytes, 100 * GIB);
+    assert!(rep_keep.imported_keys.iter().any(|k| k == "quota_size"));
+    assert!(rep_keep
+        .warnings
+        .iter()
+        .any(|w| w.contains("quota_size_bytes")));
+
+    // 6. Unrecognized quota_period does NOT overwrite/mark imported and emits warning.
+    let (cfg_qp, rep_qp) =
+        import_legacy_ini("[misc]\nquota_period = yearly\n", dir.path().join("qp")).unwrap();
+    assert_eq!(cfg_qp.quota_period, QuotaPeriod::None);
+    assert!(!rep_qp.imported_keys.iter().any(|k| k == "quota_period"));
+    assert!(rep_qp.warnings.iter().any(|w| w.contains("quota_period")));
+
+    // 7. Invalid bandwidth_max does NOT mark imported and emits warning.
+    let (cfg_bw, rep_bw) =
+        import_legacy_ini("[misc]\nbandwidth_max = 50%\n", dir.path().join("bw")).unwrap();
+    assert_eq!(cfg_bw.bandwidth_max_bps, 0);
+    assert!(!rep_bw
+        .imported_keys
+        .iter()
+        .any(|k| k == "bandwidth_max_bps"));
+    assert!(rep_bw.warnings.iter().any(|w| w.contains("bandwidth_max")));
+}

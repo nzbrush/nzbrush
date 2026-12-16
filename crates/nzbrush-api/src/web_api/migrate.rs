@@ -8,6 +8,7 @@ use nzbrush_core::config::{
 use nzbrush_core::error::NzbError;
 use nzbrush_core::migrate::{import_legacy_ini_with_context, MigrationReport};
 use nzbrush_engine::engine::NzbEngine;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -223,6 +224,135 @@ fn preview_base_dir(cfg: &Config) -> std::path::PathBuf {
         .unwrap_or_else(|| cfg.admin_dir.clone())
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SwitchPlanItem {
+    name: &'static str,
+    current: Value,
+    incoming: Value,
+    action: &'static str,
+}
+
+fn push_switch_plan_item(
+    plan: &mut Vec<SwitchPlanItem>,
+    imported_keys: &HashSet<String>,
+    name: &'static str,
+    current: Value,
+    incoming: Value,
+) {
+    if !imported_keys.contains(name) {
+        return;
+    }
+    let action = if current != incoming {
+        "update"
+    } else {
+        "unchanged"
+    };
+    plan.push(SwitchPlanItem {
+        name,
+        current,
+        incoming,
+        action,
+    });
+}
+
+fn build_switch_plan(
+    live_cfg: &Config,
+    parsed_cfg: &Config,
+    imported_keys: &HashSet<String>,
+) -> Vec<SwitchPlanItem> {
+    let mut plan = Vec::new();
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "direct_unpack",
+        json!(live_cfg.direct_unpack),
+        json!(parsed_cfg.direct_unpack),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "flat_unpack",
+        json!(live_cfg.flat_unpack),
+        json!(parsed_cfg.flat_unpack),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "recursive_unpack",
+        json!(live_cfg.recursive_unpack),
+        json!(parsed_cfg.recursive_unpack),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "pre_check",
+        json!(live_cfg.pre_check),
+        json!(parsed_cfg.pre_check),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "top_only",
+        json!(live_cfg.top_only),
+        json!(parsed_cfg.top_only),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "max_art_tries",
+        json!(live_cfg.max_art_tries),
+        json!(parsed_cfg.max_art_tries),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "history_retention",
+        json!(live_cfg.history_retention),
+        json!(parsed_cfg.history_retention),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "quota_period",
+        json!(live_cfg.quota_period),
+        json!(parsed_cfg.quota_period),
+    );
+    push_switch_plan_item(
+        &mut plan,
+        imported_keys,
+        "quota_size",
+        json!(live_cfg.quota_size_bytes),
+        json!(parsed_cfg.quota_size_bytes),
+    );
+    plan
+}
+
+fn apply_switch_plan(
+    candidate: &mut Config,
+    parsed_cfg: &Config,
+    plan: &[SwitchPlanItem],
+) -> usize {
+    let mut applied = 0usize;
+    for item in plan {
+        match item.name {
+            "direct_unpack" => candidate.direct_unpack = parsed_cfg.direct_unpack,
+            "flat_unpack" => candidate.flat_unpack = parsed_cfg.flat_unpack,
+            "recursive_unpack" => candidate.recursive_unpack = parsed_cfg.recursive_unpack,
+            "pre_check" => candidate.pre_check = parsed_cfg.pre_check,
+            "top_only" => candidate.top_only = parsed_cfg.top_only,
+            "max_art_tries" => candidate.max_art_tries = parsed_cfg.max_art_tries,
+            "history_retention" => {
+                candidate.history_retention = parsed_cfg.history_retention.clone()
+            }
+            "quota_period" => candidate.quota_period = parsed_cfg.quota_period,
+            "quota_size" => candidate.quota_size_bytes = parsed_cfg.quota_size_bytes,
+            _ => continue,
+        }
+        applied += 1;
+    }
+    applied
+}
+
 /// Dry-run preview of a legacy `sabnzbd.ini` migration.
 /// Purely in-memory: performs zero disk writes, zero mutations, and redacts all secrets.
 pub(super) fn handle_migrate_preview(
@@ -307,17 +437,8 @@ pub(super) fn handle_migrate_preview(
         })
         .collect();
 
-    let switches = json!({
-        "direct_unpack": parsed.direct_unpack,
-        "flat_unpack": parsed.flat_unpack,
-        "recursive_unpack": parsed.recursive_unpack,
-        "pre_check": parsed.pre_check,
-        "top_only": parsed.top_only,
-        "max_art_tries": parsed.max_art_tries,
-        "history_retention": parsed.history_retention,
-        "quota_period": parsed.quota_period,
-        "quota_size": parsed.quota_size_bytes,
-    });
+    let imported_key_set: HashSet<String> = report.imported_keys.iter().cloned().collect();
+    let switches = build_switch_plan(&live_cfg, &parsed, &imported_key_set);
 
     (
         StatusCode::OK,
@@ -381,7 +502,7 @@ pub(super) fn handle_migrate_apply(
     let secrets = collect_ini_secrets(&parsed, &ini_text);
     let warnings = scrub_warnings(&report.warnings, &secrets);
     let parsed_cats = imported_categories(&parsed, &report);
-    let imported_key_set: HashSet<&str> = report.imported_keys.iter().map(String::as_str).collect();
+    let imported_key_set: HashSet<String> = report.imported_keys.iter().cloned().collect();
 
     let outcome = engine.try_update_config_with::<_, NzbError, _>(|candidate| {
         let mut out = MigrateApplyOutcome {
@@ -454,42 +575,8 @@ pub(super) fn handle_migrate_apply(
         }
 
         if import_switches {
-            if imported_key_set.contains("direct_unpack") {
-                candidate.direct_unpack = parsed.direct_unpack;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("flat_unpack") {
-                candidate.flat_unpack = parsed.flat_unpack;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("recursive_unpack") {
-                candidate.recursive_unpack = parsed.recursive_unpack;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("pre_check") {
-                candidate.pre_check = parsed.pre_check;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("top_only") {
-                candidate.top_only = parsed.top_only;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("max_art_tries") {
-                candidate.max_art_tries = parsed.max_art_tries;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("history_retention") {
-                candidate.history_retention = parsed.history_retention.clone();
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("quota_period") {
-                candidate.quota_period = parsed.quota_period;
-                out.imported_switches += 1;
-            }
-            if imported_key_set.contains("quota_size") {
-                candidate.quota_size_bytes = parsed.quota_size_bytes;
-                out.imported_switches += 1;
-            }
+            let switch_plan = build_switch_plan(candidate, &parsed, &imported_key_set);
+            out.imported_switches = apply_switch_plan(candidate, &parsed, &switch_plan);
         }
 
         Ok(out)

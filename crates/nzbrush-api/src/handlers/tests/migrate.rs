@@ -188,16 +188,73 @@ async fn test_migrate_preview_parses_sections_and_never_leaks_secrets() {
     assert_eq!(sorting[1]["sort_type"], "movie");
     assert_eq!(sorting[1]["is_active"], false);
 
-    let sw = &body["switches"];
-    assert_eq!(sw["direct_unpack"], false);
-    assert_eq!(sw["flat_unpack"], true);
-    assert_eq!(sw["recursive_unpack"], false);
-    assert_eq!(sw["pre_check"], true);
-    assert_eq!(sw["top_only"], true);
-    assert_eq!(sw["max_art_tries"], 7);
-    assert_eq!(sw["history_retention"], "days:14");
-    assert_eq!(sw["quota_period"], "month");
-    assert_eq!(sw["quota_size"], 500u64 * 1024 * 1024 * 1024);
+    let sw = body["switches"].as_array().unwrap();
+    assert_eq!(sw.len(), 9);
+    let find_sw = |name: &str| {
+        sw.iter()
+            .find(|item| item["name"] == name)
+            .unwrap_or_else(|| panic!("missing switch '{name}' in preview: {sw:?}"))
+    };
+    let check_sw = |name: &str, current: Value, incoming: Value, action: &str| {
+        let item = find_sw(name);
+        assert_eq!(item["current"], current, "current mismatch for {name}");
+        assert_eq!(item["incoming"], incoming, "incoming mismatch for {name}");
+        assert_eq!(item["action"], action, "action mismatch for {name}");
+    };
+    check_sw(
+        "direct_unpack",
+        serde_json::json!(before_cfg.direct_unpack),
+        serde_json::json!(false),
+        "update",
+    );
+    check_sw(
+        "flat_unpack",
+        serde_json::json!(before_cfg.flat_unpack),
+        serde_json::json!(true),
+        "update",
+    );
+    check_sw(
+        "recursive_unpack",
+        serde_json::json!(before_cfg.recursive_unpack),
+        serde_json::json!(false),
+        "update",
+    );
+    check_sw(
+        "pre_check",
+        serde_json::json!(before_cfg.pre_check),
+        serde_json::json!(true),
+        "update",
+    );
+    check_sw(
+        "top_only",
+        serde_json::json!(before_cfg.top_only),
+        serde_json::json!(true),
+        "update",
+    );
+    check_sw(
+        "max_art_tries",
+        serde_json::json!(before_cfg.max_art_tries),
+        serde_json::json!(7),
+        "update",
+    );
+    check_sw(
+        "history_retention",
+        serde_json::json!(before_cfg.history_retention),
+        serde_json::json!("days:14"),
+        "update",
+    );
+    check_sw(
+        "quota_period",
+        serde_json::json!(before_cfg.quota_period),
+        serde_json::json!("month"),
+        "update",
+    );
+    check_sw(
+        "quota_size",
+        serde_json::json!(before_cfg.quota_size_bytes),
+        serde_json::json!(500u64 * 1024 * 1024 * 1024),
+        "update",
+    );
 
     let warnings = body["warnings"].as_array().unwrap();
     assert!(
@@ -513,4 +570,122 @@ async fn test_migrate_empty_large_and_oversized_ini_limits() {
         .post_form_resp("mode=migrate_preview", &[("ini_text", oversized.as_str())])
         .await;
     assert_eq!(form_over.status(), 413);
+}
+
+#[tokio::test]
+async fn test_migrate_minimal_ini_switch_plan_alignment_and_preservation() {
+    const EXISTING_QUOTA: u64 = 250 * 1024 * 1024 * 1024;
+    let api = harness_with_config(|cfg| {
+        cfg.direct_unpack = false;
+        cfg.history_retention = "days:30".into();
+        cfg.quota_period = QuotaPeriod::Week;
+        cfg.quota_size_bytes = EXISTING_QUOTA;
+    })
+    .await;
+
+    let minimal_ini = "[misc]\ndirect_unpack = 1\n";
+
+    // Preview must contain ONLY `direct_unpack`, NOT default values for absent switches.
+    let preview = api
+        .post_form_json("mode=migrate_preview", &[("ini_text", minimal_ini)])
+        .await;
+    assert_eq!(preview["status"], true);
+    let switches = preview["switches"].as_array().unwrap();
+    assert_eq!(
+        switches.len(),
+        1,
+        "expected only direct_unpack: {switches:?}"
+    );
+    assert_eq!(switches[0]["name"], "direct_unpack");
+    assert_eq!(switches[0]["current"], false);
+    assert_eq!(switches[0]["incoming"], true);
+    assert_eq!(switches[0]["action"], "update");
+
+    // Applying switches updates ONLY `direct_unpack` and preserves history_retention & quota settings.
+    let applied = api
+        .post_form_json(
+            "mode=migrate_apply",
+            &[("ini_text", minimal_ini), ("import_switches", "1")],
+        )
+        .await;
+    assert_eq!(applied["status"], true);
+    assert_eq!(applied["imported"]["switches"], 1);
+
+    let after = api.engine.config_snapshot();
+    assert!(after.direct_unpack);
+    assert_eq!(after.history_retention, "days:30");
+    assert_eq!(after.quota_period, QuotaPeriod::Week);
+    assert_eq!(after.quota_size_bytes, EXISTING_QUOTA);
+
+    // Re-previewing after apply shows `action = "unchanged"`.
+    let preview_after = api
+        .post_form_json("mode=migrate_preview", &[("ini_text", minimal_ini)])
+        .await;
+    let switches_after = preview_after["switches"].as_array().unwrap();
+    assert_eq!(switches_after.len(), 1);
+    assert_eq!(switches_after[0]["name"], "direct_unpack");
+    assert_eq!(switches_after[0]["current"], true);
+    assert_eq!(switches_after[0]["incoming"], true);
+    assert_eq!(switches_after[0]["action"], "unchanged");
+}
+
+#[tokio::test]
+async fn test_migrate_invalid_quota_preserves_existing_and_valid_units_apply() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+    const EXISTING_QUOTA: u64 = 250 * GIB;
+
+    let api = harness_with_config(|cfg| {
+        cfg.quota_period = QuotaPeriod::Month;
+        cfg.quota_size_bytes = EXISTING_QUOTA;
+    })
+    .await;
+
+    // Invalid quota_size and quota_period must not appear in switches, must emit warnings,
+    // and must preserve live quota settings on apply.
+    for bad in ["50%", "invalid", "-5G"] {
+        let ini = format!("[misc]\nquota_size = {bad}\nquota_period = bogus\n");
+        let pv = api
+            .post_form_json("mode=migrate_preview", &[("ini_text", ini.as_str())])
+            .await;
+        assert_eq!(pv["status"], true);
+        assert!(
+            pv["switches"].as_array().unwrap().is_empty(),
+            "invalid quota '{bad}' must not appear in preview switches: {pv}"
+        );
+        let pv_warns = pv["warnings"].as_array().unwrap();
+        assert!(pv_warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("quota_size")));
+        assert!(pv_warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("quota_period")));
+
+        let ap = api
+            .post_form_json(
+                "mode=migrate_apply",
+                &[("ini_text", ini.as_str()), ("import_switches", "1")],
+            )
+            .await;
+        assert_eq!(ap["status"], true);
+        assert_eq!(ap["imported"]["switches"], 0);
+        let cfg = api.engine.config_snapshot();
+        assert_eq!(cfg.quota_size_bytes, EXISTING_QUOTA);
+        assert_eq!(cfg.quota_period, QuotaPeriod::Month);
+    }
+
+    // Valid 1TB and 500GiB update cleanly, and explicit 0 disables quota.
+    for (raw, expected) in [("1TB", TIB), ("500GiB", 500 * GIB), ("0", 0)] {
+        let ini = format!("[misc]\nquota_size = {raw}\n");
+        let ap = api
+            .post_form_json(
+                "mode=migrate_apply",
+                &[("ini_text", ini.as_str()), ("import_switches", "1")],
+            )
+            .await;
+        assert_eq!(ap["status"], true);
+        assert_eq!(ap["imported"]["switches"], 1);
+        assert!(ap["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(api.engine.config_snapshot().quota_size_bytes, expected);
+    }
 }
