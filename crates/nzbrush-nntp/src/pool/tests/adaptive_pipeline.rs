@@ -2017,3 +2017,50 @@ fn live_article_defaults_refresh_inherited_depth_and_new_stream_retries() {
     assert_eq!(providers[1].target_pipeline_depth(), 3);
     assert_eq!(providers[2].target_pipeline_depth(), 5);
 }
+
+#[tokio::test]
+async fn connection_depth_limits_only_the_slow_socket_within_a_provider() {
+    for adaptive in [false, true] {
+        let ids: Vec<_> = (0..160).map(|i| format!("<mixed-{i}@test>")).collect();
+        let payload = [vec![b'x'; 128], b"\r\n".to_vec()].concat().repeat(384);
+        let bodies: HashMap<_, _> = ids.iter().map(|id| (id.clone(), payload.clone())).collect();
+        let slow = MockServerState::raw(bodies.clone())
+            .with_delay(Duration::from_millis(130))
+            .into_arc();
+        let fast = MockServerState::raw(bodies)
+            .with_delay(Duration::from_millis(7))
+            .into_arc();
+        let (port, _srv) = spawn_mock_nntp_with_first(fast.clone(), Some(slow.clone())).await;
+        let mut cfg = make_server_cfg("mixed", port, 0, 2, 4);
+        cfg.adaptive_pipeline = adaptive;
+        cfg.max_pipeline_depth = 4;
+        let pool = Arc::new(ProviderPool::new(
+            vec![cfg],
+            ProxyConfig::default(),
+            4,
+            3,
+            0,
+            &[],
+        ));
+        let start = Instant::now();
+        let (results, summary) = collect_dynamic_stream(
+            &pool,
+            make_dyn_items(&ids, payload.len()),
+            FetchStreamOptions::default(),
+        )
+        .await;
+        assert!(summary.cancelled_items.is_empty());
+        assert_eq!(results.len(), ids.len());
+        for r in results {
+            assert!(r.outcome.unwrap() == payload);
+        }
+        let slow_prior = slow.in_flight_on_arrival.lock();
+        let fast_prior = fast.in_flight_on_arrival.lock();
+        eprintln!("adaptive={adaptive}, elapsed={:?}, slow in-flight before arrivals={slow_prior:?}, fast articles={}",start.elapsed(),fast_prior.len());
+        assert_eq!(slow.connections_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(fast.connections_accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(fast_prior.iter().max(), Some(&3));
+        assert_eq!(slow_prior.iter().max(), Some(&3));
+        assert_eq!(slow_prior.iter().skip(4).any(|&n| n == 0), adaptive);
+    }
+}

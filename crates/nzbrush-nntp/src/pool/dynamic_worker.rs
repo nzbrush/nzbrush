@@ -1,3 +1,5 @@
+mod connection_depth;
+
 use super::adaptive_depth::StreamPipelineTelemetry;
 use super::dynamic_error::{ConnRecovery, DynamicWorkerCtx};
 use super::dynamic_stream::{
@@ -268,6 +270,7 @@ impl ProviderPool {
         let mut permit = WorkerPermit::new(&provider);
         let mut conn: Option<TrackedWorkerConn<'_>> = None;
         let mut active_group: Option<String> = None;
+        let mut conn_adapt = connection_depth::ConnectionDepth::default();
         let mut prev_reply_done_at: Option<Instant> = None;
         let mut local_in_flight: VecDeque<DynamicQueuedItem> =
             VecDeque::with_capacity(initial_depth);
@@ -336,6 +339,11 @@ impl ProviderPool {
                     prev_reply_done_at = None;
                 }
                 continue;
+            }
+
+            // Never carry a slow link's penalty across checkout or reconnect.
+            if conn.is_none() || !provider.adaptive_pipeline_controller().is_adaptive() {
+                conn_adapt = connection_depth::ConnectionDepth::default();
             }
 
             // Step 1: Fill the sliding window ONLY when `stop_sending` is NOT set and not preempted.
@@ -456,7 +464,7 @@ impl ProviderPool {
                     let live = shared.lock().live_workers_by_provider[p_idx];
                     let fair_cap =
                         fair_share_depth_cap(max_inflight_hint, live, provider.max_connections());
-                    let target_depth = refill_depth(fair_cap);
+                    let target_depth = conn_adapt.cap(refill_depth(fair_cap));
                     if let Some(ref tel) = stream_telemetry {
                         tel.record_effective_depth(target_depth);
                     }
@@ -1090,6 +1098,26 @@ impl ProviderPool {
                         let queue_has_backlog = !self.is_downstream_backpressured()
                             && !local_memory_waited
                             && st.queue.iter().any(|q| !q.done_providers[p_idx]);
+                        let ctrl = provider.adaptive_pipeline_controller();
+                        if queue_has_backlog && ctrl.is_adaptive() && self.limiter.limit_bps() == 0
+                        {
+                            let active = provider.active_conn_count();
+                            if active > 1 {
+                                // Bound instantaneous rates (buffered responses)
+                                // by the provider's sustained per-socket share.
+                                let peer_bps = ctrl
+                                    .per_conn_bps_ewma()
+                                    .min(ctrl.bytes_per_sec_ewma() / active as u64);
+                                conn_adapt.observe(
+                                    wire_bytes.max(blen),
+                                    service_elapsed,
+                                    first_byte_rtt,
+                                    peer_bps,
+                                );
+                            } else {
+                                conn_adapt = connection_depth::ConnectionDepth::default();
+                            }
+                        }
                         provider.record_pipeline_command_metrics(
                             1,
                             wire_bytes.max(blen),
@@ -1115,7 +1143,7 @@ impl ProviderPool {
                                 st.live_workers_by_provider[p_idx],
                                 provider.max_connections(),
                             );
-                            let post_target_depth = refill_depth(fair_cap);
+                            let post_target_depth = conn_adapt.cap(refill_depth(fair_cap));
                             if let Some(ref tel) = stream_telemetry {
                                 tel.record_effective_depth(post_target_depth);
                             }

@@ -249,6 +249,13 @@ async fn write_body_or_430(
 }
 
 pub(super) async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, MockNntpHandle) {
+    spawn_mock_nntp_with_first(state, None).await
+}
+
+async fn spawn_mock_nntp_with_first(
+    state: Arc<MockServerState>,
+    mut first: Option<Arc<MockServerState>>,
+) -> (u16, MockNntpHandle) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
@@ -257,8 +264,8 @@ pub(super) async fn spawn_mock_nntp(state: Arc<MockServerState>) -> (u16, MockNn
                 break;
             };
             let _ = socket.set_nodelay(true);
-            state.connections_accepted.fetch_add(1, Ordering::SeqCst);
-            let st = Arc::clone(&state);
+            let st = first.take().unwrap_or_else(|| Arc::clone(&state));
+            st.connections_accepted.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let prev_active = st.active_sessions.fetch_add(1, Ordering::AcqRel);
                 struct SessionGuard(Arc<MockServerState>);
