@@ -54,8 +54,8 @@ use crate::auth::{
 use crate::format::format_api_response;
 use crate::search_tokens::{
     collect_indexer_secrets, find_valid_indexer_for_entry, is_token_still_valid_in_config,
-    sanitize_search_display_url, sanitize_upstream_field, scrub_secrets_in_text, TokenResourceRef,
-    SEARCH_TOKEN_INVALID_MSG,
+    sanitize_search_display_url, sanitize_search_guid, sanitize_upstream_field,
+    scrub_secrets_in_text, TokenResourceRef, SEARCH_TOKEN_INVALID_MSG,
 };
 use crate::web_api;
 use crate::{ApiState, MAX_FORM_TEXT_BYTES, MAX_UPLOAD_FILE_BYTES};
@@ -64,7 +64,9 @@ use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use nzbrush_core::config::{redact_url_secrets, redact_urls_in_text, Config, IndexerConfig};
+use nzbrush_core::config::{
+    collect_url_secret_values, redact_url_secrets, redact_urls_in_text, Config, IndexerConfig,
+};
 use nzbrush_engine::engine::LogQuery;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -965,7 +967,7 @@ pub(crate) async fn route_api_mode(
     state: ApiState,
     cfg: Config,
     mode: String,
-    mut params: HashMap<String, String>,
+    params: HashMap<String, String>,
     uploaded: Option<(String, Vec<u8>)>,
     caller: ApiCaller,
 ) -> (StatusCode, Value) {
@@ -1105,8 +1107,8 @@ pub(crate) async fn route_api_mode(
                         json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
                     );
                 }
-                let secrets = collect_indexer_secrets(&verify_cfg.indexers);
-                let (status, mut body) = match &entry.resource {
+                let mut secrets = collect_indexer_secrets(&verify_cfg.indexers);
+                let (resource_url_without_key, key_param) = match &entry.resource {
                     TokenResourceRef::KeylessIndexerResource {
                         base_url_without_key,
                         key_param,
@@ -1117,25 +1119,24 @@ pub(crate) async fn route_api_mode(
                                 json!({ "status": false, "error": SEARCH_TOKEN_INVALID_MSG }),
                             );
                         }
-                        let display_url = sanitize_search_display_url(
-                            &live_idx.name,
-                            base_url_without_key,
-                            &secrets,
-                        );
-                        let fetch = nzbrush_engine::engine::ManagedIndexerFetch {
-                            indexer_id: entry.indexer_id.clone(),
-                            credential_version: entry.credential_version,
-                            resource_url_without_key: base_url_without_key.clone(),
-                            key_param: key_param.clone(),
-                            display_url,
-                        };
-                        handle_add_managed_indexer_url(&engine, &params, fetch)
+                        (base_url_without_key.clone(), key_param.clone())
                     }
-                    TokenResourceRef::ExternalUrl(raw_url) => {
-                        params.insert("name".into(), raw_url.clone());
-                        handle_addurl(&engine, &params)
-                    }
+                    TokenResourceRef::ExternalUrl(raw_url) => (raw_url.clone(), None),
                 };
+                secrets.extend(collect_url_secret_values(&resource_url_without_key));
+                let display_url = sanitize_search_display_url(
+                    &live_idx.name,
+                    &resource_url_without_key,
+                    &secrets,
+                );
+                let fetch = nzbrush_engine::engine::ManagedIndexerFetch {
+                    indexer_id: entry.indexer_id.clone(),
+                    credential_version: entry.credential_version,
+                    resource_url_without_key,
+                    key_param,
+                    display_url,
+                };
+                let (status, mut body) = handle_add_managed_indexer_url(&engine, &params, fetch);
                 if let Some(err_str) = body.get("error").and_then(|v| v.as_str()) {
                     body["error"] = json!(scrub_secrets_in_text(err_str, &secrets));
                 }
@@ -1481,15 +1482,17 @@ pub(crate) async fn route_api_mode(
                         continue;
                     }
                     let tok = token_store.mint(live_idx, &it.download_url, now_ts);
+                    let mut item_secrets = all_secrets.clone();
+                    item_secrets.extend(collect_url_secret_values(&it.download_url));
                     let safe_url =
-                        sanitize_search_display_url(&it.indexer, &it.download_url, &all_secrets);
+                        sanitize_search_display_url(&it.indexer, &it.download_url, &item_secrets);
                     safe_items.push(json!({
-                        "indexer": sanitize_upstream_field(&it.indexer, &all_secrets),
-                        "guid": sanitize_upstream_field(&it.guid, &all_secrets),
-                        "title": sanitize_upstream_field(&it.title, &all_secrets),
+                        "indexer": sanitize_upstream_field(&it.indexer, &item_secrets),
+                        "guid": sanitize_search_guid(&it.guid, &item_secrets),
+                        "title": sanitize_upstream_field(&it.title, &item_secrets),
                         "download_url": safe_url,
                         "download_token": tok,
-                        "category": sanitize_upstream_field(&it.category, &all_secrets),
+                        "category": sanitize_upstream_field(&it.category, &item_secrets),
                         "size_bytes": it.size_bytes,
                         "pub_date": it.pub_date,
                     }));

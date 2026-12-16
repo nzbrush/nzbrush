@@ -1634,3 +1634,176 @@ async fn test_p2_01_archive_passwords_protected_in_db_wal_backup_and_recovered_o
         None
     );
 }
+
+#[tokio::test]
+async fn test_p1_02_mixed_apikey_and_signature_download_url_protected_in_db_wal_and_backup() {
+    const MIXED_SIG: &str = "SENTINEL_MIXED_SIG_998877";
+    const MIXED_H: &str = "SENTINEL_MIXED_H_665544";
+    let sentinels = [SENTINEL_SECRET, MIXED_SIG, MIXED_H];
+
+    // Spawn a local mock Newznab server returning a mixed download URL containing BOTH
+    // `apikey=<indexer_key>` AND independent signature params (`sig` + `h`), gated on `/api?t=get`.
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let nzb_gate = Arc::new(Notify::new());
+    let block_nzb = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let base_bg = base_url.clone();
+    let rec_bg = Arc::clone(&recorded);
+    let gate_bg = Arc::clone(&nzb_gate);
+    let block_bg = Arc::clone(&block_nzb);
+
+    let srv_handle = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api",
+            get(move |req: axum::extract::Request| {
+                let base = base_bg.clone();
+                let rec = Arc::clone(&rec_bg);
+                let gate = Arc::clone(&gate_bg);
+                let block = Arc::clone(&block_bg);
+                async move {
+                    let uri = req.uri().to_string();
+                    rec.lock().push(uri);
+                    let query = req.uri().query().unwrap_or("");
+                    let params: HashMap<String, String> =
+                        url::form_urlencoded::parse(query.as_bytes())
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect();
+                    if params.get("t").map(String::as_str) == Some("get") {
+                        if block.load(std::sync::atomic::Ordering::SeqCst) {
+                            gate.notified().await;
+                        }
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/x-nzb")],
+                            sample_nzb(),
+                        )
+                            .into_response();
+                    }
+                    let apikey = params.get("apikey").map(String::as_str).unwrap_or("");
+                    let enc_key: String =
+                        url::form_urlencoded::byte_serialize(apikey.as_bytes()).collect();
+                    let dl_url = format!(
+                        "{base}/api?t=get&amp;id=99&amp;apikey={enc_key}&amp;sig={MIXED_SIG}&amp;h={MIXED_H}"
+                    );
+                    let guid_url = format!(
+                        "{base}/details/99?apikey={enc_key}&amp;sig={MIXED_SIG}&amp;h={MIXED_H}"
+                    );
+                    let xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Mixed.Signed.Release.1080p</title>
+      <guid isPermaLink="true">{guid_url}</guid>
+      <link>{dl_url}</link>
+      <enclosure url="{dl_url}" length="61440" type="application/x-nzb" />
+      <newznab:attr name="category" value="2000" />
+    </item>
+  </channel>
+</rss>"#
+                    );
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/xml")],
+                        xml,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("nzbrush.toml");
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    cfg.save_toml(&cfg_path).unwrap();
+
+    let engine = NzbEngine::with_config_path(cfg, cfg_path).unwrap();
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    api.post_form_json(
+        "mode=set_indexer",
+        &[
+            ("name", "idx-mixed"),
+            ("url", &format!("{base_url}/api")),
+            ("api_key", SENTINEL_SECRET),
+            ("enabled", "1"),
+        ],
+    )
+    .await;
+
+    // 1. Search returns mixed URL item; response must NOT leak indexer key or independent sig/h.
+    let search_json = api.get_json("mode=search_indexers&q=mixed").await;
+    assert_no_sentinel_in_bytes(
+        "p1-02 search response",
+        search_json.to_string().as_bytes(),
+        &sentinels,
+    );
+    let download_token = search_json["search"]["items"][0]["download_token"]
+        .as_str()
+        .expect("expected download_token")
+        .to_string();
+
+    // 2. Redeem token -> enqueue fetch (stays pending in SQLite + WAL while server blocks on gate).
+    let add_json = api
+        .post_form_json("mode=addurl", &[("download_token", &download_token)])
+        .await;
+    assert_eq!(add_json["status"], true);
+    let nzo_id = add_json["nzo_ids"][0].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Export SQLite backup while fetch is pending and audit live .db, -wal, AND backup bytes.
+    let admin_dir = engine.config_snapshot().admin_dir;
+    let pending_backup = admin_dir.join("p1_02_pending_backup.db");
+    let bk_resp = api
+        .post_form_json("mode=backup", &[("value", "p1_02_pending_backup.db")])
+        .await;
+    assert_eq!(bk_resp["status"], true);
+    assert_eq!(bk_resp["redacted"], true);
+
+    assert_no_sentinel_in_db_and_wal("p1-02 pending sqlite", engine.state_db_path(), &sentinels);
+    assert_no_sentinel_in_file("p1-02 pending backup", &pending_backup, &sentinels);
+
+    // 4. Unblock download -> verify outbound request receives exact full params (apikey + sig + h)
+    //    and downloads cleanly without modifying the indexer.
+    block_nzb.store(false, std::sync::atomic::Ordering::SeqCst);
+    nzb_gate.notify_waiters();
+    assert!(
+        wait_for_job_status(&engine, &nzo_id, JobStatus::Queued).await,
+        "mixed signed indexer download must succeed cleanly when indexer is unchanged"
+    );
+
+    let dl_uri = recorded
+        .lock()
+        .iter()
+        .find(|u| u.contains("t=get"))
+        .cloned()
+        .expect("expected outbound t=get request");
+    let parsed_dl = url::Url::parse(&format!("{base_url}{dl_uri}")).unwrap();
+    let pairs: HashMap<String, String> = parsed_dl.query_pairs().into_owned().collect();
+    assert_eq!(pairs.get("t").map(String::as_str), Some("get"));
+    assert_eq!(pairs.get("id").map(String::as_str), Some("99"));
+    assert_eq!(
+        pairs.get("apikey").map(String::as_str),
+        Some(SENTINEL_SECRET)
+    );
+    assert_eq!(pairs.get("sig").map(String::as_str), Some(MIXED_SIG));
+    assert_eq!(pairs.get("h").map(String::as_str), Some(MIXED_H));
+
+    // 5. Post-download live .db, -wal, and backup remain 100% sentinel-free.
+    let post_backup = admin_dir.join("p1_02_post_backup.db");
+    let bk_post = api
+        .post_form_json("mode=backup", &[("value", "p1_02_post_backup.db")])
+        .await;
+    assert_eq!(bk_post["status"], true);
+    assert_no_sentinel_in_db_and_wal("p1-02 post sqlite", engine.state_db_path(), &sentinels);
+    assert_no_sentinel_in_file("p1-02 post backup", &post_backup, &sentinels);
+
+    srv_handle.abort();
+}

@@ -176,15 +176,16 @@ impl NzbEngine {
         self.enqueue_persisted_fetch_async(source, opts)
     }
 
-    /// Enqueue a managed Newznab indexer fetch asynchronously, persisting ONLY the secret-free
-    /// `(indexer_id, credential_version, resource_url_without_key, key_param)` descriptor in
-    /// SQLite and re-validating live indexer config before any outbound HTTP request.
+    /// Enqueue a managed Newznab indexer fetch asynchronously, storing sensitive/signed/query-bearing
+    /// resource URLs strictly in `SecretStore` (referenced by `resource_secret_ref`) while persisting
+    /// ONLY the secret-free `(indexer_id, credential_version, key_param)` descriptor in SQLite and
+    /// re-validating live indexer config before any outbound HTTP request.
     pub fn enqueue_managed_indexer_fetch_async(
         self: &Arc<Self>,
         fetch: ManagedIndexerFetch,
         opts: AddJobOptions,
     ) -> Result<String> {
-        let source = PersistedFetchSource::from_managed_indexer(fetch);
+        let source = PersistedFetchSource::from_managed_indexer(fetch, &self.secret_store)?;
         self.enqueue_persisted_fetch_async(source, opts)
     }
 
@@ -682,7 +683,8 @@ impl NzbEngine {
                     }
                 }
                 Err(e) => {
-                    let secrets = collect_config_secrets(&eng.config_snapshot());
+                    let mut secrets = collect_config_secrets(&eng.config_snapshot());
+                    secrets.extend(collect_url_secret_values(&url));
                     let raw_err = match &e {
                         NzbError::Config(msg) => msg.clone(),
                         other => other.to_string(),
@@ -715,7 +717,8 @@ impl NzbEngine {
             return;
         };
         let cfg = self.config_snapshot();
-        let secrets = collect_config_secrets(&cfg);
+        let mut secrets = collect_config_secrets(&cfg);
+        secrets.extend(collect_url_secret_values(raw_url));
         let safe_url_scrubbed = scrub_secrets_in_text(safe_url, &secrets);
         let replaced_suffix = if raw_url.is_empty() {
             reason_suffix.to_string()

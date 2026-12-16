@@ -4,7 +4,7 @@
 //! GUIDs, titles, or upstream error messages. Download tokens are single-use, TTL-bounded,
 //! capacity-bounded, and strictly bound to an indexer's stable `id` and `credential_version`.
 
-use nzbrush_core::config::{redact_url_secrets, Config, IndexerConfig, SECRET_MASK};
+use nzbrush_core::config::{redact_external_download_url, Config, IndexerConfig, SECRET_MASK};
 pub use nzbrush_core::config::{sanitize_upstream_field, scrub_secrets_in_text};
 use std::collections::HashMap;
 use url::Url;
@@ -274,7 +274,7 @@ pub fn sanitize_search_display_url(
                     None => host.to_string(),
                 };
                 let stripped = format!("{}://{}{}", parsed.scheme(), host_port, parsed.path());
-                let redacted = redact_url_secrets(&stripped);
+                let redacted = redact_external_download_url(&stripped);
                 return scrub_secrets_in_text(&redacted, secrets);
             }
         }
@@ -285,6 +285,20 @@ pub fn sanitize_search_display_url(
     } else {
         format!("{safe_name} /redacted")
     }
+}
+
+/// Sanitize a search item's `guid`: when it is an HTTP(S) URL, apply strict external download
+/// URL redaction (masking independent signatures, custom query values, fragments, and opaque
+/// path tokens) in addition to configured secret scrubbing.
+pub fn sanitize_search_guid(raw: &str, secrets: &[String]) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            let redacted = redact_external_download_url(trimmed);
+            return scrub_secrets_in_text(&redacted, secrets);
+        }
+    }
+    sanitize_upstream_field(raw, secrets)
 }
 
 #[cfg(test)]
@@ -399,5 +413,30 @@ mod tests {
         );
         assert!(!guid.contains("S3nt"), "guid leaked secret: {guid}");
         assert!(!guid.contains("OTHER"), "guid leaked apikey: {guid}");
+
+        // sanitize_search_display_url and sanitize_search_guid also mask independent signatures
+        // and opaque path tokens even when they are NOT in configured indexer secrets.
+        let disp_opaque = sanitize_search_display_url(
+            "idx-1",
+            "https://cdn.example/dl/abcdef0123456789abcdef0123456789/release.nzb?sig=SIG_999&h=H_888",
+            &[],
+        );
+        assert!(!disp_opaque.contains("abcdef0123456789"));
+        assert!(!disp_opaque.contains("SIG_999"));
+        assert!(!disp_opaque.contains("H_888"));
+        assert!(disp_opaque.ends_with("/release.nzb"));
+
+        let signed_guid = sanitize_search_guid(
+            "https://idx.example/details/abcdef0123456789abcdef0123456789?sig=SIG_999&h=H_888&custom=OPAQUE_VAL",
+            &[],
+        );
+        assert!(!signed_guid.contains("abcdef0123456789"));
+        assert!(!signed_guid.contains("SIG_999"));
+        assert!(!signed_guid.contains("H_888"));
+        assert!(!signed_guid.contains("OPAQUE_VAL"));
+        assert_eq!(
+            sanitize_search_guid("guid-plain-12345", &[]),
+            "guid-plain-12345"
+        );
     }
 }

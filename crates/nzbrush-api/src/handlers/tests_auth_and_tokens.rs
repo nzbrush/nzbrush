@@ -852,3 +852,280 @@ async fn test_rss_rate_below_recommended_minimum_warns_without_breaking_legacy()
     assert_eq!(ok["config"]["misc"]["rss_rate"], 30);
     assert!(ok.get("warning").is_none());
 }
+
+#[tokio::test]
+async fn test_p1_01_signed_search_download_links_stay_bound_to_indexer_version_while_queued() {
+    use nzbrush_core::state::JobStatus;
+    use nzbrush_engine::origin_rate_limit::OriginKey;
+    use std::time::Duration;
+
+    const SIGNED_SAME_SIG: &str = "SENTINEL_SIGNED_1";
+    const SIGNED_OFF_SIG: &str = "SENTINEL_SIGNED_2";
+
+    // Spawn off-origin CDN server first so the indexer mock can reference its URL.
+    let cdn_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_base = format!(
+        "http://127.0.0.1:{}",
+        cdn_listener.local_addr().unwrap().port()
+    );
+    let cdn_hits_bg = Arc::clone(&cdn_hits);
+    let cdn_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let hits = Arc::clone(&cdn_hits_bg);
+            async move {
+                hits.lock().push(uri.to_string());
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                    sample_nzb(),
+                )
+            }
+        }));
+        let _ = axum::serve(cdn_listener, app).await;
+    });
+
+    // Spawn indexer server serving Newznab search (/api) and same-origin signed downloads (/get).
+    let idx_dl_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let idx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idx_base = format!(
+        "http://127.0.0.1:{}",
+        idx_listener.local_addr().unwrap().port()
+    );
+    let idx_base_bg = idx_base.clone();
+    let cdn_base_bg = cdn_base.clone();
+    let idx_dl_hits_bg = Arc::clone(&idx_dl_hits);
+    let idx_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |uri: Uri| {
+            let idx_b = idx_base_bg.clone();
+            let cdn_b = cdn_base_bg.clone();
+            let hits = Arc::clone(&idx_dl_hits_bg);
+            async move {
+                let path = uri.path();
+                if path.starts_with("/get") {
+                    hits.lock().push(uri.to_string());
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-nzb")],
+                        sample_nzb(),
+                    );
+                }
+                let q = uri.query().unwrap_or("");
+                let (dl_url, guid_url) = if q.contains("off_origin") {
+                    (
+                        format!("{cdn_b}/dl?sig={SIGNED_OFF_SIG}"),
+                        format!("{cdn_b}/details?sig={SIGNED_OFF_SIG}"),
+                    )
+                } else {
+                    (
+                        format!("{idx_b}/get?sig={SIGNED_SAME_SIG}"),
+                        format!("{idx_b}/details?sig={SIGNED_SAME_SIG}"),
+                    )
+                };
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Signed.Release.2026</title>
+      <guid isPermaLink="true">{guid_url}</guid>
+      <enclosure url="{dl_url}" length="4096" type="application/x-nzb" />
+      <category>Movies</category>
+    </item>
+  </channel>
+</rss>"#
+                );
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    xml,
+                )
+            }
+        }));
+        let _ = axum::serve(idx_listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::with_base_dir(tmp.path().join("data"));
+    cfg.api_key = "test-api-key".into();
+    cfg.nzb_key = "test-nzb-key".into();
+    cfg.search_enabled = true;
+    cfg.proxy.no_proxy = vec!["*".into()];
+    let engine = NzbEngine::new(cfg).unwrap();
+    let scheduler = Arc::clone(engine.http_scheduler());
+    let api = TestApiHarness::from_state(tmp, ApiState::new(Arc::clone(&engine))).await;
+
+    api.post_form_json(
+        "mode=set_indexer",
+        &[
+            ("name", "idx-signed"),
+            ("url", &format!("{idx_base}/api")),
+            ("api_key", "SIGNED_IDX_KEY_V1"),
+            ("enabled", "1"),
+        ],
+    )
+    .await;
+
+    let wait_waiter = |origin: OriginKey| {
+        let sched = Arc::clone(&scheduler);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if sched.waiter_count_for(&origin) >= 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("timed out waiting for queued waiter on {origin}");
+        }
+    };
+
+    let wait_failed = |nzo_id: String| {
+        let eng = Arc::clone(&engine);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while tokio::time::Instant::now() < deadline {
+                let hist = eng.list_history(false, false, None, None).unwrap();
+                if let Some(row) = hist.into_iter().find(|h| h.nzo_id == nzo_id) {
+                    if row.status == "Failed" {
+                        return row;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for {nzo_id} to fail into history");
+        }
+    };
+
+    // Case 1: Same-origin signed download link (no apikey) queues behind rate limiter, then
+    // originating indexer key rotates while queued -> 0 outbound requests, 0 leaked permits.
+    let s1 = api.get_json("mode=search_indexers&q=same_origin").await;
+    assert!(
+        !s1.to_string().contains(SIGNED_SAME_SIG),
+        "search response must not leak independent signature: {s1}"
+    );
+    let tok1 = s1["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let idx_origin = OriginKey::from_url_str(&idx_base).unwrap();
+    let held1 = scheduler
+        .acquire(&idx_origin, None, Duration::from_secs(5), None, false)
+        .await
+        .unwrap();
+    let add1 = api
+        .post_form_json("mode=addurl", &[("download_token", &tok1)])
+        .await;
+    assert_eq!(add1["status"], true);
+    let nzo1 = add1["nzo_ids"][0].as_str().unwrap().to_string();
+    wait_waiter(idx_origin.clone()).await;
+
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-signed"), ("api_key", "SIGNED_IDX_KEY_V2")],
+    )
+    .await;
+    held1.finish_success();
+
+    let failed1 = wait_failed(nzo1).await;
+    assert!(
+        failed1
+            .fail_message
+            .contains("Indexer configuration changed"),
+        "unexpected fail_message 1: {}",
+        failed1.fail_message
+    );
+    assert!(
+        idx_dl_hits.lock().is_empty(),
+        "same-origin signed download must receive 0 requests after indexer key rotation: {:?}",
+        *idx_dl_hits.lock()
+    );
+    assert_eq!(scheduler.active_permits_for(&idx_origin), 0);
+    assert_eq!(scheduler.waiter_count_for(&idx_origin), 0);
+
+    // Case 2: Off-origin CDN signed download link queues behind CDN rate limiter, then
+    // originating indexer is disabled while queued -> 0 outbound requests, 0 leaked permits.
+    let s2 = api.get_json("mode=search_indexers&q=off_origin").await;
+    assert!(
+        !s2.to_string().contains(SIGNED_OFF_SIG),
+        "search response must not leak off-origin signature: {s2}"
+    );
+    let tok2 = s2["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cdn_origin = OriginKey::from_url_str(&cdn_base).unwrap();
+    let held2 = scheduler
+        .acquire(&cdn_origin, None, Duration::from_secs(5), None, false)
+        .await
+        .unwrap();
+    let add2 = api
+        .post_form_json("mode=addurl", &[("download_token", &tok2)])
+        .await;
+    assert_eq!(add2["status"], true);
+    let nzo2 = add2["nzo_ids"][0].as_str().unwrap().to_string();
+    wait_waiter(cdn_origin.clone()).await;
+
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-signed"), ("enabled", "0")],
+    )
+    .await;
+    held2.finish_success();
+
+    let failed2 = wait_failed(nzo2).await;
+    assert!(
+        failed2
+            .fail_message
+            .contains("Indexer configuration changed"),
+        "unexpected fail_message 2: {}",
+        failed2.fail_message
+    );
+    assert!(
+        cdn_hits.lock().is_empty(),
+        "off-origin signed download must receive 0 requests after indexer disable: {:?}",
+        *cdn_hits.lock()
+    );
+    assert_eq!(scheduler.active_permits_for(&cdn_origin), 0);
+    assert_eq!(scheduler.waiter_count_for(&cdn_origin), 0);
+
+    // Positive control: when originating indexer remains unchanged, off-origin signed link downloads cleanly.
+    api.post_form_json(
+        "mode=set_indexer",
+        &[("name", "idx-signed"), ("enabled", "1")],
+    )
+    .await;
+    let s3 = api.get_json("mode=search_indexers&q=off_origin").await;
+    let tok3 = s3["search"]["items"][0]["download_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let add3 = api
+        .post_form_json("mode=addurl", &[("download_token", &tok3)])
+        .await;
+    assert_eq!(add3["status"], true);
+    let nzo3 = add3["nzo_ids"][0].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut queued = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(job)) = engine.get_job(&nzo3) {
+            if job.status == JobStatus::Queued {
+                queued = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queued, "unchanged off-origin signed download must succeed");
+    assert!(
+        cdn_hits
+            .lock()
+            .iter()
+            .any(|u| u.contains(&format!("sig={SIGNED_OFF_SIG}"))),
+        "expected CDN hit with original signature, got {:?}",
+        *cdn_hits.lock()
+    );
+
+    idx_handle.abort();
+    cdn_handle.abort();
+}
